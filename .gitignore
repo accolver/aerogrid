@@ -1,0 +1,47 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Fuzzing & Testing Artifacts
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
+*.snap.new
+/mutants.out*/
+
+# Bridge / JS Tooling (GNOME Shell & KDE KWin)
+node_modules/
+*.shell-extension.zip
+
+# Packaging & Signing Artifacts
+*.dmg
+*.pkg
+*.app/
+*.msi
+*.wixobj
+*.wixpdb
+*.p12
+*.pfx
+*.cer
+*.key
+
+# macOS / Linux / Windows OS Junk
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+Desktop.ini
+*.sock
+*.lock
+
+# Editors / IDEs / Env
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.env
+.env.*
+!.env.example

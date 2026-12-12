@@ -1,0 +1,739 @@
+# Technical Design Document — AeroSpace Cross-Platform (`aerospace-rs`)
+
+- **Status:** **Final Hardened Rev 3** (Implementation-Ready — Hardened Across 2 Adversarial Review Rounds by 9 Specialist Red-Teamers)
+- **Target Platforms & Delivery Order:** **macOS 13+** (first) → **Linux X11 & Wayland (GNOME 46–51, KDE Plasma 6)** (second) → **Windows 10 1809+ / Windows 11** (third)
+- **Upstream Baseline Audited:** [`nikitabobko/AeroSpace`](https://github.com/nikitabobko/AeroSpace) commit `a35cf19` (45 commands, 26 config root keys, `config-version = 1 | 2`, 137 `axDumps/` fixtures)
+- **Companion Document:** [README.md](./README.md)
+
+---
+
+## Table of Contents
+
+1. [Overview, Goals, Non-Goals & Upstream Divergence Allowlist](#1-overview-goals-non-goals--upstream-divergence-allowlist)
+2. [Workspace & Crate Dependency Architecture](#2-workspace--crate-dependency-architecture)
+3. [Core Domain Model & Algorithms (`aero-core`)](#3-core-domain-model--algorithms-aero-core)
+4. [Configuration Schema, Compatibility & 5-Profile Layering (`aero-config`)](#4-configuration-schema-compatibility--5-profile-layering-aero-config)
+5. [CLI, Embedded Shell, Formatting & Hardened IPC (`aero-cli-args`, `aero-ipc`, `aero-cli`)](#5-cli-embedded-shell-formatting--hardened-ipc-aero-cli-args-aero-ipc-aero-cli)
+6. [Platform Boundary (`aero-platform`), 2-Lane Brain Actor & Dual Echo FSMs (`aero-daemon`)](#6-platform-boundary-aero-platform-2-lane-brain-actor--dual-echo-fsms-aero-daemon)
+7. [macOS Backend Specification (`aero-backend-macos` — Target #1)](#7-macos-backend-specification-aero-backend-macos--target-1)
+8. [Linux Backend Specification (`aero-backend-linux-x11` & `aero-backend-linux-wayland` — Target #2)](#8-linux-backend-specification-aero-backend-linux-x11--aero-backend-linux-wayland--target-2)
+9. [Windows Backend Specification (`aero-backend-windows` — Target #3)](#9-windows-backend-specification-aero-backend-windows--target-3)
+10. [Security Threat Model & 2-Phase WAL 4-Layer Crash Recovery](#10-security-threat-model--2-phase-wal-4-layer-crash-recovery)
+11. [Build, Signing, Packaging & Distribution Pipeline](#11-build-signing-packaging--distribution-pipeline)
+12. [5-Layer Verification Plan & Calibrated Performance Budgets](#12-5-layer-verification-plan--calibrated-performance-budgets)
+13. [Detailed Versioned Roadmap (`v0.1.0` → `v1.0.0`) & Risk Register](#13-detailed-versioned-roadmap-v010--v100--risk-register)
+
+---
+
+## 1. Overview, Goals, Non-Goals & Upstream Divergence Allowlist
+
+### 1.1 Architectural Mandate (Alternative A)
+`aerospace-rs` implements a **single pure-Rust window-management core** (`aero-core`) paired with thin, OS-native platform backends behind an asynchronous `PlatformBackend` trait.
+
+- **Hard Separation Invariant:** `aero-core`, `aero-config`, `aero-cli-args`, `aero-classify`, and `aero-platform` MUST compile with zero platform-windowing FFI dependencies, zero wall-clock reads (strictly injected `SimInstant`), and zero syscalls on every target OS. Platform backend crates MUST NOT own tiling tree state, normalization logic, workspace rules, DPI gap/resize math, or layout geometry.
+- **Why Alternative A over Alternatives B/C:**
+  - *Meta-WM transpilation (Alt B)* leaks semantics across AeroSpace, Sway, and GlazeWM (accordion padding, normalizations, `join-with`, floating focus projection, and embedded shell commands cannot map 1:1).
+  - *Standalone Smithay Wayland compositor (Alt C)* introduces multi-year DRM/KMS/PipeWire/XWayland/IME scope pre-1.0; our clean `PlatformBackend` boundary allows adding `aero-backend-linux-smithay` post-1.0 without altering `aero-core`.
+
+### 1.2 Explicit Non-Goals (Up to `v1.0.0`)
+- No custom window decorations/titlebars or status-bar UIs (SketchyBar, Polybar, Waybar, Zebar integrate via CLI & `subscribe` JSONL).
+- No disabling macOS System Integrity Protection (SIP) or injecting scripting additions into `Dock.app`.
+- No Windows kernel drivers, DLL injection, or reliance on `IVirtualDesktopManagerInternal` COM vtables (public `IVirtualDesktopManager` is used strictly read-only for desktop isolation).
+- No Sway/i3 IPC transpiler backend (architectural impedance mismatch — Sway/i3 own the tiling tree).
+- No standalone DRM/KMS Wayland compositor before `v1.0.0`.
+
+### 1.3 Upstream AeroSpace Practices Preserved vs. Intentional Divergence Allowlist
+
+Every intentional behavioral divergence from upstream `nikitabobko/AeroSpace` (`a35cf19`) is locked here as the **Layer 3 Differential Oracle Allowlist**:
+
+| Area | Upstream Behavior (`a35cf19`) | `aerospace-rs` Design | Oracle Classification |
+|---|---|---|---|
+| Tree typing & global state | Untyped `TreeNode` class + 239-line runtime `getChildParentRelation()` `die()` + `@MainActor` globals | Typed `SlotMap` arenas + closed `WindowPlacement` enum inside owned `WorldState: Clone + Send` | **Structural** (identical observable behavior) |
+| Concurrency & reentrancy | Reentrant `@MainActor` `async/await` sessions (`refresh.swift:198` hotfix) | 2-Lane Brain actor (immediate OS Causal Queue + serialized `ShellTransaction` lane) + off-thread `PlanCoordinator` & OS workers | **Bug Fix** (eliminates mid-layout GC & AST races) |
+| Weight sizing on monitor switch | Pixel-scaled `adaptiveWeight` can go negative moving from ultrawide to narrow monitor | Strictly positive proportional weights + largest-remainder pixel allocation + symmetric water-filling clamp | **Allowlisted Upgrade** (pixel-identical on fixed monitor; eliminates negative widths) |
+| Multi-level root absorption | Single `if` root absorption + child flatten (`normalizeContainers.swift:22`) | 1-pass idempotent `while` absorption in Subpass 1b | **Allowlisted Normalization Detail** |
+| Fullscreen MRU with `Invisible` tab | `layoutRecursive.swift:43` checks `mostRecentWindowRecursive` (includes `Invisible` tabs) | Checks `most_recent_inhabited_window` so an active tab can fullscreen while a background tab is `Invisible` | **Allowlisted Upgrade** |
+| Floating-window directional `focus` | Temporarily mutates live tree + async AX `getCenter()` (corrupts MRU) | Read-only `FloatingFocusProjection` with exact upstream-matching ephemeral MRU over cached/on-demand rects | **Allowlisted Upgrade** (identical focus target; zero MRU corruption & zero AX I/O) |
+| `run-callback` no-match exit code | `Int32ExitCode.succ` bug (`ExitCode.swift:17`) returns `2` when 0 `on-window-detected` match | Returns `0` when 0 callbacks match (`2` only on error) | **Allowlisted Upstream Bug Fix** |
+| Termination unhide on macOS | Serial across apps; omits `+ monitorVisibleRect.topLeftCorner` on secondary displays; POSIX signal UB; no disk WAL | GCD signal source + parallel `>= 1500ms` unhide + fixed secondary-monitor origin + 2-phase WAL + zero-AX watchdog launching `open -g -n <bundle> --args --recover-only` (idempotent read-before-restore) | **Bug Fix & Hardening** |
+| IPC socket path, framing & auth | `/tmp/bobko.aerospace-<user>.sock` (world-writable `/tmp`, no `flock`, 4 GiB untrusted alloc) | `dirhelper`-immune `0700` per-user runtime dir (`~/.local/state/aerospace-rs/s.sock` / `_CS_DARWIN_USER_CACHE_DIR` on macOS, `$XDG_RUNTIME_DIR` on Linux), `flock`, mutual peer auth, 1 MiB request cap, opt-in `--compat-tmp-socket` | **Security Hardening** |
+| Subscriber fan-out | Sequential `await` on `@MainActor` per subscriber | Per-subscriber 256-slot `RingBuf + Notify` writer task (`v2` emits `lagged`; `v1` drops oldest silently) | **Reliability Fix** |
+| Config diagnostics | Dotted `ConfigBacktrace` | Preserves `ConfigBacktrace` + `file:line:col` spans + Levenshtein suggestions | **UX Enhancement** |
+| macOS AX & UX engineering | Per-PID AX workers, 1s timeout, `AXEnhancedUserInterface`, `Size→Pos→Size`, 137 `axDumps`, Carbon hotkeys, Secure Input HUD, corner probe, proactive `closedWindowsCache`, `height - 1` | **Preserved faithfully** (batch-scoped `AXEnhancedUserInterface` with `needs_eui_restore` + `tiling_height_inset = 1`) | **Upstream Parity** |
+
+---
+
+## 2. Workspace & Crate Dependency Architecture
+
+```mermaid
+flowchart TD
+    CLI[aero-cli] --> ARGS[aero-cli-args]
+    CLI --> IPC[aero-ipc]
+
+    DAEMON[aero-daemon] --> CORE[aero-core]
+    DAEMON --> CONFIG[aero-config]
+    DAEMON --> IPC
+    DAEMON --> PLAT[aero-platform]
+    DAEMON --> CLS[aero-classify]
+    DAEMON -. "cfg(macos)" .-> MAC[aero-backend-macos]
+    DAEMON -. "cfg(linux)" .-> X11[aero-backend-linux-x11]
+    DAEMON -. "cfg(linux)" .-> WL[aero-backend-linux-wayland]
+    DAEMON -. "cfg(windows)" .-> WIN[aero-backend-windows]
+
+    CONFIG --> ARGS
+    CORE --> ARGS
+    CORE --> CONFIG
+    CORE --> PLAT
+    MAC --> PLAT
+    MAC --> CLS
+    X11 --> PLAT
+    X11 --> CLS
+    WL --> PLAT
+    WL --> CLS
+    WIN --> PLAT
+    WIN --> CLS
+```
+
+### Crate Contracts & Rules
+- **`aero-cli-args`**: Zero-heavy-dep crate shared by `aero-cli`, `aero-core`, and `aero-config`. Houses all 45+2 command arg structs, `LogicalWorkspaceName`, exact upstream embedded shell lexer/parser, `%{format-var}` parser, and `ExitCode` (`0 | 1 | 2`). Keeps `aero-cli` startup `< 5 ms`.
+- **`aero-config`**: `toml` + `toml_edit` span-aware parser for `config-version = 1 | 2` (all 26 root keys), non-fail-fast diagnostics, 5-profile `[os.*]` validation & sequential unbind/merge pipeline, `[key-mapping]` presets + `modifier-aliases`, and `DynamicConfigValue<T>`.
+- **`aero-classify`**: Pure zero-FFI crate containing all 4 window classification engines (`macos`, `x11`, `wayland`, `win32`) operating against abstract attribute traits so **every classifier and all 4 real-app dump corpora (`ax-dumps/`, `x11-dumps/`, `wayland-dumps/`, `win32-dumps/`) compile and run unconditionally on every CI OS**.
+- **`aero-platform`**: Pure interface crate defining `PlatformBackend`, `BackendCapabilities`, `PlatformError`, `CoordSpace`, `MonitorInfo`, `DesiredLayoutPlan`, `PlatformEvent`, `ApplyOutcome`, `PhysicalKey`/`LogicalKey`, `SimInstant`/`SimClock`, and **`MockPlatformBackend`** (feature-gated `test-support` so L1/L4 tests need no separate mock crate). Zero OS FFI.
+- **`aero-core`**: Pure deterministic WM engine (`WorldState`, `SlotMap` arenas, invariants `I1`–`I10`, 3-subpass normalization, DPI-aware proportional layout solver, command executor, Dual Echo FSMs). Zero threads, zero wall clocks (takes `now: SimInstant`), zero syscalls.
+- **`aero-ipc`**: Framed `v1`/`v2` wire protocol, `ClientRequest`/`ServerAnswer`/`ServerEvent`, mutual-auth UDS (`AF_UNIX`) and Windows Named Pipe transports, per-subscriber ring buffers.
+- **`aero-backend-*`**: Strictly target-gated via `[target.'cfg(target_os = "...")'.dependencies]`.
+- **`aero-daemon`**: Entrypoint binary (`aerospaced` / `AeroSpaceRS.app` / `aerospaced.exe`), 2-lane Brain actor (OS Causal Queue + serialized `ShellTransaction` lane + Coalesced Background Queue), off-Brain Tokio `PlanCoordinator`, `notify` parent-dir config watcher, 2-phase atomic WAL writer, `--recover-only` mode, and OS tray shell (plus dedicated zero-AX `aerospaced-watchdog` helper inside `AeroSpaceRS.app`).
+- **`aero-cli`**: Thin console binary (`aerospace` / `aerospace.exe` — separate console subsystem on Windows) depending ONLY on `aero-cli-args` + `aero-ipc` (**zero OS-windowing or D-Bus crates!**). `aerospace recover-windows` delegates cleanly via process spawn to `aerospaced --recover-only` (or exact-path `open -g -n -W <canonical_bundle> --args --recover-only --status-file <path>` on macOS — see §10.2).
+
+---
+
+## 3. Core Domain Model & Algorithms (`aero-core`)
+
+### 3.1 Typed Generational Arena (`WorldState`)
+
+All tree state lives inside a single owned value type `WorldState: Clone + Send` backed by `slotmap::SlotMap`. Distinct generational key types (`(idx: u32, gen: u32)`) eliminate ABA aliasing, dangling pointers, and upstream's 239-line runtime parent-child `die()` table at compile time.
+
+```rust
+use aero_platform::SimInstant;
+use slotmap::{new_key_type, SlotMap};
+use smallvec::SmallVec;
+use std::collections::{BTreeMap, HashMap};
+
+new_key_type! {
+    pub struct MonitorKey;
+    pub struct WorkspaceKey;
+    pub struct ContainerKey;
+    pub struct WindowKey;
+}
+
+/// Stable external window ID (`--window-id`, `AEROSPACE_WINDOW_ID`, `subscribe`).
+/// Decoupled from `WindowKey` and `Option<PlatformWindowHandle>` (which detaches on `Dead`
+/// tombstones and remaps atomically on macOS `experimental-native-tabs` swaps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WindowId(pub u64);
+
+/// Natural workspace sort key matching upstream `StringLogicalSegments`:
+/// numeric runs compare numerically and sort before strings ("1" < "2" < "10" < "A").
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LogicalWorkspaceName { /* pre-parsed segments + raw String */ }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TilingChild { Window(WindowKey), Container(ContainerKey) }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContainerParent { Workspace(WorkspaceKey), Container(ContainerKey) }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestorePlacement { Tiling, Floating, Reclassify }
+
+/// Closed placement enum replacing upstream's 6 shim containers + NilTreeNode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPlacement {
+    Tiling { parent: ContainerKey },
+    Floating { workspace: WorkspaceKey },
+    NativeFullscreen { workspace: WorkspaceKey, restore_to: RestorePlacement },
+    NativeHiddenApp { workspace: WorkspaceKey, restore_to: RestorePlacement },
+    /// Global (workspace-less, matching upstream `macosMinimizedWindowsContainer`).
+    /// Prevents dangling `WorkspaceKey` when the former empty workspace is GC'd;
+    /// unminimizing restores onto `global_focus.workspace`.
+    NativeMinimized { restore_to: RestorePlacement },
+    Popup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowLifeStatus { Alive, Invisible, Dead }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerLifeStatus { Alive, MustBeFlattened, DeadOrInvisible }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orientation { Horizontal, Vertical }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutKind { Tiles, Accordion }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MruPolicy { PromoteToFront, PreservePosition, InsertAtBack }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Manageability {
+    Managed,
+    Clamped { min_size: Size },
+    Unmanageable(UnmanageableReason), // AccessDenied (UIPI), NativeExclusiveFullscreen
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleHydrationState {
+    Unhydrated { detected_at: SimInstant }, // Eligible for one-shot title-rule re-eval within 500ms
+    Hydrated,
+}
+
+/// Transitional async window states stored on `WindowNode` without altering `WindowLifeStatus` or `I7`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingTransition {
+    PendingClose { deadline: SimInstant },            // Skipped by focus/balance-sizes; cancelled if "Save?" sheet keeps window alive
+    PendingNativeFullscreen { deadline: SimInstant }, // Excluded from corner-parking/cloaking if chained with `workspace`
+}
+```
+
+#### Secondary Indices, `PendingClose` Focus Semantics & Zero-Display Fallback
+`WorldState` fields are private to `aero-core::world`. All mutations run through atomic primitives (`attach_tiling_child`, `detach_tiling_child`, `set_window_placement`, `remap_window_handle`, `remove_window`, `reparent_workspace`, `normalize_workspace`):
+- `workspace_by_name: BTreeMap<LogicalWorkspaceName, WorkspaceKey>` (natural order everywhere).
+- `window_by_id: HashMap<WindowId, WindowKey>` (total bijection with `self.windows`).
+- `window_by_handle: HashMap<PlatformWindowHandle, WindowKey>` (exact bijection over `{ w | w.platform_handle.is_some() }`).
+- **`PendingClose` semantics:** Marking a focused window `PendingClose` immediately repairs `global_focus.window` to the next non-`PendingClose` MRU window (so chained `close; close` closes two distinct windows, never the same window twice) while recording a transient `last_closed_origin` for an immediately chained directional `focus` (`close; focus left`).
+- **Zero-Display Fallback:** Whenever the OS reports 0 displays (macOS lid close, RDP disconnect, DPMS blackout), `WorldState` retains a synthetic virtual fallback `MonitorNode` so `I5` and `I10` remain unconditionally satisfied.
+
+#### Executable Structural Invariants (`I1`–`I10`, verified via `WorldState::assert_invariants`)
+Verified under `#[cfg(debug_assertions)]` after commands and after every transition in `proptest`:
+- **I1 (Bidirectional Exactness):** `c.children` contains `child` iff `child.parent == Container(c)`, with zero duplicates.
+- **I2 (Acyclicity & Reachability):** Every `ContainerKey` in `self.containers` is reachable from exactly one `WorkspaceNode.root_tiling` (zero leaked arena slots).
+- **I3 (Window Partitioning & Bijections):** Every `WindowKey` appears in **exactly one** placement list matching `window.placement`; `window_by_id` is a total bijection with `self.windows`; `window_by_handle` is an exact bijection with `{ w ∈ windows | w.platform_handle.is_some() }`.
+- **I4 (MRU Permutation):** For every container `c`, `c.mru_order` is a duplicate-free permutation of `c.children`. For every workspace `ws`, `ws.mru_windows` is a duplicate-free permutation of **all** windows currently placed in `ws` (including `Invisible` and lock-frozen `Dead` tombstones until `remove_window`); callers filter `is_inhabited && !is_pending_close` on read.
+- **I5 (Workspace–Monitor Consistency):** At least one `MonitorNode` exists; every `WorkspaceKey` belongs to an existing `MonitorKey`; every `monitor.visible_workspace` is in `monitor.workspaces`; `workspace_by_name` is an exact bijection.
+- **I6 (Weight Positivity):** Every tiling node has `weight.is_finite() && weight >= MIN_WEIGHT` (`1e-4`).
+- **I7 (Post-Normalization Tightness):** After `normalize_workspace`:
+  - Root container ALWAYS has `r.life_status == Alive`.
+  - No empty non-root container exists.
+  - If `flatten_containers`: no non-root container has `children.len() == 1`, and `r.children` is not a single `Container`.
+  - For every non-root container `c`: `c.life_status` matches its exact inhabited count (`0 => DeadOrInvisible`, `1 if flatten => MustBeFlattened`, `_ => Alive`).
+  - If `opposite_orientation`: every `Alive` nested container has `orientation == nearest_alive_ancestor.orientation.opposite()`, and every `MustBeFlattened` container has `orientation == parent.orientation`.
+- **I8 (Focus Validity):** `global_focus.workspace` exists and equals its monitor's `visible_workspace`; if `global_focus.window == Some(w)`, then `w` exists, has a **workspace-bound** placement (`Tiling | Floating | NativeFullscreen | NativeHiddenApp` — NEVER `NativeMinimized` or `Popup`), and belongs to `global_focus.workspace` (`life_status != Alive` permitted only via explicit `focus --window-id` or lock-freeze). `set_window_placement` and `remove_window` immediately repair `global_focus.window` if invalidated; `focus --window-id` rejects `NativeMinimized`/`Popup` with exit `2`.
+- **I9 (Fullscreen Uniqueness & Auto-Clear on Visible Workspaces):** Post-layout on every **visible** workspace: at most one inhabited, non-`UserManipulating` tiling window has `is_fullscreen == true`, and it MUST equal `root_tiling.most_recent_inhabited_window`; no inhabited floating window on a visible workspace retains `is_fullscreen == true` post-layout.
+- **I10 (Monitor Workspace Partitioning):** Monitor workspace lists are pairwise disjoint, non-empty, and cover every workspace in `self.workspaces`.
+
+### 3.2 3-Subpass $O(N)$ Tree Normalization & `MustBeFlattened` Transparency
+Runs on every workspace after every command and every refresh:
+
+1. **Subpass 1a — Bottom-Up Empty Pruning:** Post-order traverse child containers; remove any empty non-root container from `parent.children`, `parent.mru_order`, and `self.containers`.
+2. **Subpass 1b — Pre-Order Root Absorption:** `while flatten_containers && r.children.len() == 1 && matches!(r.children[0], TilingChild::Container(_))`: absorb the sole child container's `orientation`, `layout`, `children`, and `mru_order` directly into `r`, reparent grandchildren to `r`, and delete the child container. *(Guarantees `root(H-tiles, [c(V-accordion, [W1])])` becomes `root(V-accordion, [W1])`.)*
+3. **Subpass 1c — Post-Order Non-Root Flattening & Tombstone Status:** For every remaining non-root container `c`:
+   - If `flatten_containers && c.children.len() == 1`: replace `Container(c)` in `parent.children` at `c`'s exact index with `sole_child`, replace `Container(c)` **in place** inside `parent.mru_order` (preserving MRU rank), transfer `c.weight`, update parent pointer, delete `c`.
+   - Compute `inhabited_count` across `c.children`: set `0 => DeadOrInvisible`, `1 if flatten_containers => MustBeFlattened`, `_ => Alive`. Force `r.life_status = Alive`.
+4. **Pass 2 — Top-Down Opposite Orientation:** When `enable-normalization-opposite-orientation-for-nested-containers = true`: `DeadOrInvisible` returns; `Alive` flips opposite `parent_orientation`; `MustBeFlattened` transparently adopts `parent_orientation`. Calling `change_orientation(c, target)` flips every `TilingContainer` along `c`'s ancestor chain up to root when enabled, letting Pass 2 cascade down.
+5. **Mandatory `MustBeFlattened` Transparency:** Every tree command (`layout`, `resize`, `join-with`, `move`, `deep_move_in`, `swap`, `FloatingFocusProjection`) and `attach_tiling_child` MUST resolve targets through `nearest_alive_tiling_parent()` and `resolved_through_must_be_flattened()` (debug-asserting no direct mutation/attachment onto a `MustBeFlattened` container).
+
+### 3.3 DPI-Aware Proportional Weight Layout Solver (`tiles`, `accordion`, `resize`, `fullscreen`)
+
+1. **Unified Coordinate-Space Scaling (`aero-core` owns ALL scaling!):**
+   - `MonitorInfo` carries `coord_space: CoordSpace::{Logical, Physical}`, `scale_factor: f64`, and `tiling_height_inset: u32` (`1` on macOS, `0` on Linux/Windows).
+   - `unit_scale = match monitor.coord_space { Logical => 1.0, Physical => monitor.scale_factor }`.
+   - Every user-configured length (`gaps.{inner,outer}.*`, `accordion-padding`, `resize` units, `min_tile_px = round(32.0 * unit_scale)`, `5pt` mouse drag deadzone, and floating-window cross-monitor size transfers) scales uniformly by `unit_scale` inside `aero-core`.
+   - Workspace physical tiling root starts at `work_area` minus scaled `outer_gaps`, subtracting `monitor.tiling_height_inset` **once** from root tiling physical height while leaving `virtual_rect`, `fullscreen`, `floating`, and `visible_rect` exact (`last_physical_rect == actual AX frame`).
+2. **`WEIGHT_AUTO` & `balance-sizes`:**
+   - `WEIGHT_AUTO` on insertion computes `mean(inhabited_siblings.weight)`, falling back to `mean(all_siblings.weight)`, else `1.0`.
+   - `balance-sizes` sets every inhabited child of every `.tiles` container recursively to `mean(inhabited_children.weight)` (preserving total weight scale relative to `Invisible` tombstones).
+3. **Proportional `tiles` Layout & Exact Odd-Gap Splitting:**
+   - Ideal float spans $s_i = \text{available\_span} \cdot (w_i / W)$ over inhabited children, rounded via **largest-remainder integer allocation** (ties broken by child index) so $\sum \text{span}_i = \text{available\_span}$ to the exact pixel with zero overlap.
+   - Odd inner gap $g$ splits as `left = g / 2`, `right = g - left` so every adjacent pair has exact gap `right + left == g` with zero 1px loss: single `(0, 0)`, first `(0, right)`, middle `(left, right)`, last `(left, 0)`.
+4. **`resize <width|height|smart|smart-opposite> ([+|-]<N> | <N>)` & Symmetric Water-Filling Clamping:**
+   - Resolve `(node, parent, orientation)` through `Alive` `.tiles` ancestors. If inhabited count $k \le 1$, no-op.
+   - Compute `virtual_span(parent)` via a pure on-demand recursive layout helper from `monitor.work_area - outer_gaps` whenever `parent.last_virtual_rect` is `None` or dirty (works identically on background workspaces and chained commands!).
+   - `ResizeMode::Add(px)` / `Sub(px)` / `Set(target_px)` (`px_delta = target_px * unit_scale - virtual_span * (w_node / W)`).
+   - **Symmetric Saturation-Safe Water-Filling Clamp (guarantees `I6` & constant `Σw` unconditionally!):**
+     - `eff_min = ((min_tile_px / virtual_span) * W).min(W / (k as f64)).max(MIN_WEIGHT)`.
+     - Clamp `w_delta = (px_delta / virtual_span) * W` symmetrically **before** distribution:
+       `w_delta = w_delta.clamp(eff_min - w_node, siblings.iter().map(|s| (w_s - eff_min).max(0.0)).sum())`.
+     - Add `w_delta` to `w_node` and iteratively distribute `-w_delta` across unclamped siblings (flooring each sibling at `w_s.min(eff_min)` on shrink/grow), transferring any residual to remaining slack siblings.
+   - **Mouse drag-resize:** Single-sided (`0..l_idx` or `r_idx+1..len`) and multi-level across all same-orientation `.tiles` ancestors using pre-drag `(weight_snapshot, virtual_span_snapshot)`.
+5. **`accordion` Layout:** Exact upstream priority order around `mru_index` using `p = round(accordion_padding * unit_scale)`: `k==1 -> (0,0)`, `i==0 -> (0,p)`, `i==k-1 -> (p,0)`, `i==mru-1 -> (0,2p)`, `i==mru+1 -> (2p,0)`, else `(p,p)`.
+6. **WM `fullscreen` (`--no-outer-gaps`):** On visible workspaces, tiling window with `is_fullscreen && self == root_tiling.most_recent_inhabited_window` fills `monitor.work_area` (if `no_outer_gaps_in_fullscreen`) or `work_area - outer_gaps`. Other inhabited non-`UserManipulating` tiling windows auto-clear `is_fullscreen = false`; floating fullscreen clears after its one-shot resize on the visible workspace.
+
+### 3.4 Floating Windows, Exact `FloatingFocusProjection` & Workspace Lifecycle
+- **Read-Only `FloatingFocusProjection` (Exact L3 Upstream Parity):**
+  - Unless `--ignore-floating`, ensure virtual rects are up-to-date via the pure on-demand layout helper (zero reliance on stale/`None` `last_virtual_rect`).
+  - For each alive floating window `fw` with `center = fw.floating_rect.map(|r| r.center()).unwrap_or(monitor.work_area.center())`:
+    1. Clamp `center` **only** for `find_window_recursively(root_tiling, virtual: true)` hit-testing; fallback to `(root_tiling, 0)` when the tiling tree is empty.
+    2. Resolve `(tiling_parent, ancestor_idx) = hit.nearest_alive_tiling_parent()`.
+    3. Compare **unclamped** `center.proj(orient) >= hit_center.proj(orient)` → `ancestor_idx + 1` else `ancestor_idx` (`Tiles`), or `len` else `0` (`Accordion`); sort projected floating entries descending by unclamped `center.proj(tiling_parent.orient)` with deterministic `WindowId` tie-breaker.
+    4. **Exact Ephemeral MRU Construction:** Initialize each container's ephemeral MRU from `c.mru_order`; for each projected floating window in descending `center.proj` order, simulate `push_or_raise` along its ancestor chain up to `root`; finally re-raise `workspace.most_recent_inhabited_window` along its ancestor chain (reproducing upstream `makeFloatingWindowsSeenAsTiling`'s exact perpendicular-focus winner with zero `WorldState` mutation!).
+    5. Applies to cardinal `focus`, `dfs-next`, `dfs-prev`, `dfs-index`, and `--boundaries-action wrap-around-the-workspace` (destination monitors on `all-monitors-outer-frame` are not projected).
+- **Workspace GC, Stubs, Force Assignment & Proactive `closed_windows_cache`:**
+  - `refresh_model` calls `force_assign_workspaces()` (instantiating every key in `workspace-to-monitor-force-assignment`), instantiates all `persistent-workspaces`, and GCs workspaces that are non-persistent, effectively empty, invisible, and unfocused.
+  - `get_stub_workspace(monitor)`: (1) `prev_visible_workspace` if invisible, on monitor, not force-assigned; (2) MRU workspace on monitor; (3) first positive integer `"1", "2", ...` that is empty, invisible, non-persistent, AND not in `workspace-to-monitor-force-assignment`.
+  - Startup focuses each monitor's minimum `LogicalWorkspaceName` before `smart_layout_at_startup` (`root.children.len() <= 3` → `Tiles`, else `Accordion`).
+  - **Proactive `closed_windows_cache: Option<WorldState>`:** Before removing any window on disappearance, snapshot `world.clone()` (unless already cached); clear on every tree-mutating command (`should_reset_closed_windows_cache`) or user drag/resize. Reappearing `WindowId`s match against the cache to restore exact tree, weights, and MRU across screen locks, Fast User Switching, and sleep blackouts.
+
+---
+
+## 4. Configuration Schema, Compatibility & 5-Profile Layering (`aero-config`)
+
+### 4.1 Discovery, Empty-File vs. Default-Config Semantics & Auto-Reload
+1. `--config-path <path>` (must exist; fatal if missing).
+2. Otherwise probe: macOS & Linux (`~/.aerospace.toml` and `${XDG_CONFIG_HOME:-~/.config}/aerospace/aerospace.toml`); Windows (`%USERPROFILE%\.aerospace.toml` and `%APPDATA%\aerospace\aerospace.toml`).
+3. Resolution: `0` found → embedded `default-config.toml` (`v2`, 31 persistent workspaces, `move-mouse monitor-lazy-center`, full bindings); `1` found (even empty `""`) → parse against `Config::default()` (`v1` + deprecation warning, `modes = {}`, `persistent-workspaces = []`); `>= 2` found → **fatal ambiguous config error** (`prevent_reload = true`).
+4. **`auto-reload-config = true`:** `notify` watches the **parent directory** (handles Vim/VSCode atomic save-via-rename) with a **200 ms** debounce.
+
+### 4.2 Full Verbatim Upstream `config-version = 1 | 2` Parity (All 26 Root Keys)
+All **26** upstream root keys are supported verbatim with exact non-empty-table validation:
+- `config-version = 1 | 2` (file-global; forbidden inside `[os.*]`; `v1` auto-derives `persistent-workspaces` **after** merging each target OS profile).
+- Lifecycle/hooks: `after-startup-command`, `after-login-command` (deprecated; only `[]` valid), `on-focus-changed`, `on-focused-monitor-changed`, `on-mode-changed`, `exec-on-workspace-change` (direct `argv`, no shell).
+- Tree/layout: `enable-normalization-flatten-containers` (cross-field error if `true` with any `split` binding), `enable-normalization-opposite-orientation-for-nested-containers`, `default-root-container-layout` (`tiles`|`accordion`|legacy `list`), `default-root-container-orientation` (`horizontal`|`vertical`|`auto`), `accordion-padding` (`30`), `gaps.{inner,outer}.*` (`DynamicConfigValue<i32>`, regex rules resolve via first matching sorted monitor).
+- Deprecated compatibility keys: `non-empty-workspaces-root-containers-layout-on-startup` (`'smart'` accepted silently with zero errors/warnings; others error), `indent-for-nested-containers-with-the-same-orientation` (deprecation error).
+- Behavior: `start-at-login`, `auto-reload-config`, `focus-follows-mouse.enabled`, `persistent-workspaces`, `workspace-to-monitor-force-assignment` (`main`, `secondary` [iff `monitors == 2`], 1-based index, case-insensitive regex).
+- macOS-specific keys: `automatically-unhide-macos-hidden-apps`, `experimental-native-tabs` (runtime change emits restart warning and keeps startup value; non-default values on Linux/Windows emit non-fatal warnings).
+- **Non-empty tables:** Reject `{}` on `[gaps]`, `[gaps.inner]`, `[gaps.outer]`, `[exec]`, `[key-mapping]`, `[focus-follows-mouse]`, `[mode.<name>]`, `[[on-window-detected]]`, legacy `if = {}` (allowing `mode.main.binding = {}`).
+- **`[exec]` exact rules:** `inherit-env-vars` (`true`), `env-vars` (`PWD` forbidden; `${VAR}` allows unmutated inherited env + self-reference to original inherited value, **forbidding** cross-reference to other keys in `env-vars`). On macOS, prepend `/opt/homebrew/bin:/opt/homebrew/sbin` whenever *both* `exec.inherit-env-vars` and `exec.env-vars` are omitted (even if `exec.shell` is set). `exec.shell = [...]` (used strictly by `exec-and-forget`, which bypasses the shell lexer verbatim) defaults to `['/bin/bash', '-c']` (fallback `/bin/sh`) on Unix and auto-resolves `pwsh.exe -NoProfile -NonInteractive -Command` → `powershell.exe -NoProfile -NonInteractive -Command` (or explicit `cmd.exe /C`) on Windows (warning if `inherit-env-vars = false` omits `SYSTEMROOT`/`COMSPEC`/`WINDIR`/`PATHEXT`).
+- **`[[on-window-detected]]`:** Supports modern `if = "test ..."` (`allow_exec_and_forget = false, allow_eval = false`) and legacy table matchers (`app-id`, `workspace`, `app-name-regex-substring`, `window-title-regex-substring`, `during-aerospace-startup`). Omitting `if` errors unless `check-further-callbacks = true`; any parse error discards that entire entry; linear-time Rust `regex`.
+
+### 4.3 Opt-In 5-Profile `[os.*]` Layering, Sequential `unbind`, Dual Keymaps & Extension Catalog
+- **5 Synthesized Validation Profiles (Validated on Every OS):**
+  `macos` (`base → [os.macos]`), `linux/x11` (`base → [os.linux] → [os.linux.x11]`), `linux/gnome` (`base → [os.linux] → [os.linux.wayland] → [os.linux.gnome]`), `linux/kde` (`base → [os.linux] → [os.linux.wayland] → [os.linux.kde]`), `windows` (`base → [os.windows]`).
+  - **Active-Backend Selection Rule:** On Linux, `[os.linux.x11]` vs `[os.linux.wayland]` + `[os.linux.gnome]`/`[os.linux.kde]` selects strictly by **active backend** (so GNOME-on-X11 and Plasma-on-X11 load `[os.linux.gnome]`/`[os.linux.kde]`, matching runtime `BackendCapabilities`!).
+  - Any root key (except `config-version`) may be overridden inside any `[os.*]` or nested backend overlay. Cross-field checks (`main` mode present, `flatten + split`, `BackendCapabilities` warnings) run on each final synthesized profile.
+- **Preserving `key = []` Grab-and-Swallow & Sequential `unbind` (Fixes Alias Collisions!):**
+  - `cmd-h = []` ALWAYS means `Shell.empty` (grab & swallow). `mode.<name>.unbind` is **forbidden at top-level** (strictly allowed inside `[os.*]` overlays only).
+  - For each overlay layer applied sequentially (`prev → overlay`):
+    1. If `overlay.mode.<m>.unbind = '*'` (or `clear-bindings = true`), wipe all inherited bindings for mode `<m>`. (Empty overlay `binding = {}` without `unbind = '*'` emits a warning so users don't expect it to wipe inherited keys.)
+    2. First remove any raw key notation listed in `overlay.mode.<m>.unbind` that exists verbatim in `prev` (**before** applying `overlay`'s new `modifier-aliases`, preventing false `cmd-h` vs `mod-h` duplicate-key collisions when switching `mod = 'super'`!).
+    3. Merge `[key-mapping]` (`preset`, `key-notation-to-key-code`, `modifier-aliases` — aliases apply strictly to modifier segments `parts[..len-1]`, never key segments) and resolve surviving keys using the profile's native key identity (`logical_key` on Linux unless `use-physical-preset = true`; `ansi_physical_key` on macOS/Windows).
+    4. Remove any remaining `overlay.mode.<m>.unbind` entries by resolved key (warning if an unbind matches nothing or unbinds+rebinds the same key in one layer).
+    5. Apply `overlay.mode.<m>.binding` by resolved key, replacing any colliding entry and adopting the overlay's `descriptionWithKeyNotation` (keeping `"cmd"` canonical display on macOS/`v1`).
+- **Dual Key Representation (`CompiledKeymap`):** Every binding carries both `logical_key: LogicalKey` (pre-preset, used by Linux X11/GNOME/KDE via live XKB Group-0 keysyms; warns if `key-notation-to-key-code` is set on Linux while `use-physical-preset = false`) and `ansi_physical_key: PhysicalKey` (post-preset incl. `PhysicalKey::IsoSection`, used by macOS Carbon & Windows Set-1 scan codes).
+- **Complete Cross-Platform Extension Key & `%{app-id}` Catalog:**
+
+| Extension Key | Scope | Type / Default | Purpose |
+|---|---|---|---|
+| `[ipc] require-session-token` | Global | `Bool` (`false`) | Requires 256-bit `0600` session token in `v2` handshake; hard-rejects `v1` & `--compat-tmp-socket`. |
+| `[key-mapping.modifier-aliases]` | Global / `[os.*]` | `Table<String, String>` (`{}`) | Logical modifier aliases (`mod = 'alt'`, `hyper = 'ctrl-alt-shift-super'`). |
+| `[exec] shell` | Global / `[os.*]` | `[String]` (OS default) | Shell argv for `exec-and-forget`. |
+| `[[on-window-detected]] os` | Global | `String \| [String]` | Restricts rule to `'macos' \| 'linux' \| 'windows'` alongside modern `if = "test ..."` or legacy `if = { ... }`. |
+| `[os.<p>.mode.<m>] unbind` | `[os.*]` only | `'*' \| [String]` | Explicit pass-through unbind of inherited base bindings. |
+| `[os.linux.key-mapping] use-physical-preset` | Linux | `Bool` (`false`) | Opt-in physical keycode matching instead of XKB Group-0 logical keysyms. |
+| `[os.linux.kde] modal-overlay` | KDE Plasma 6 | `Bool` (`false`) | Opt-in frameless QML focus-capture OSD for bare single-key modal modes. |
+| `[os.windows] hide-strategy` | Windows | `'cloak' \| 'minimize' \| 'hide'` (`'cloak'`) | Virtual workspace hiding strategy (with build-gated automatic fallback). |
+| `[os.windows] hotkey-backend` | Windows | `'low-level-hook' \| 'register-hotkey'` | Degraded `RegisterHotKey` fallback for locked-down corporate hosts. |
+| `[os.windows] mask-key-vk` | Windows | `u8` (`0xE8`) | Unassigned VK injected on suppressed `Win`/`Alt` chords. |
+
+- **Per-OS `%{app-id}` & Cross-OS `FormatVar`s:** `%{app-id}` (`%{app-bundle-id}` alias) resolves to: **macOS** `CFBundleIdentifier` (`org.mozilla.firefox`), **Linux Wayland** `xdg_toplevel.app_id` / `.desktop` stem (`org.mozilla.firefox` or `firefox`), **Linux X11** `WM_CLASS` class (`firefox`), **Windows** AppUserModelID for UWP/Packaged apps or lowercase executable stem (`firefox`) for classic Win32 apps. Additional `FormatVar`s: `%{os}`, `%{during-startup}`, `%{x11-wm-class}`, `%{x11-wm-instance}`, `%{x11-window-role}`, `%{wayland-app-id}`, `%{win32-exe-name}`, `%{win32-class-name}`, `%{win32-aumid}`, `%{macos-ax-subrole}`.
+
+### 4.4 Diagnostics & Reload Semantics
+Non-fail-fast accumulation (`ConfigBacktrace` + `file:line:col` + Levenshtein ≤ 2). Exact upstream `reload-config` stream polarity: **parse errors → `stdout`**, **warnings → `stderr`** (`--warnings-as-errors` moves warnings to `stdout`); fatal syntax/IO/ambiguity errors set `prevent_reload = true`; non-fatal semantic errors apply valid fields while exiting `2`.
+
+---
+
+## 5. CLI, Embedded Shell, Formatting & Hardened IPC (`aero-cli-args`, `aero-ipc`, `aero-cli`)
+
+### 5.1 Complete Command Inventory & Exact Embedded Shell Grammar
+All **45 upstream commands** (+ aliases `move-through`, `move-workspace-to-display`) plus **2 operational commands** (`recover-windows`, `install-bridge`):
+- **Tree & Layout (10):** `focus`, `focus-back-and-forth`, `move`, `join-with`, `split`, `swap`, `layout`, `resize`, `balance-sizes`, `flatten-workspace-tree`.
+- **Workspace & Monitor (7):** `workspace`, `workspace-back-and-forth`, `summon-workspace`, `move-node-to-workspace`, `focus-monitor`, `move-node-to-monitor`, `move-workspace-to-monitor`.
+- **Window & Input (7):** `fullscreen`, `close`, `close-all-windows-but-current`, `move-mouse`, `macos-native-fullscreen` *(alias `native-fullscreen`)*, `macos-native-minimize` *(alias `native-minimize`)*, `volume [--no-gui]` *(capability-gated via `VOLUME_CONTROL`)*.
+- **Inspection & Formatting (8):** `list-windows` *(supports `--app-id` alias)*, `list-workspaces`, `list-monitors`, `list-apps`, `list-modes` *(`--json`: `[{"mode-id": "..."}]`)*, `list-exec-env-vars`, `config`, `debug-windows`.
+- **Control, Scripting & Events (13):** `mode`, `enable`, `reload-config`, `subscribe`, `eval`, `test`, `test-not`, `true`, `false`, `echo`, `run-callback`, `trigger-binding`, `exec-and-forget` *(config-only)*.
+- **Operations (2):** `recover-windows`, `install-bridge (gnome|kde) [--resolve-conflicts]`.
+
+#### Exact Upstream Shell, Stdin, `enable off` & Parser Limits
+- **Shell grammar:** `Seq = Or (";" Or?)*`, `Or = And ("||" And)*`, `And = Pipe ("&&" Pipe)*`, **`Pipe = "(" Seq ")" | Cmd ("|" Cmd)*`** (subshells not pipeable; `;` required between newline-separated commands; whitespace around `'...'`/`"..."` quotes; `#` comments; `\` line continuation; `~=` carve-out; `pipefail` exit code; `refresh_model` after every `.cmd`).
+- **Safety Caps:** Max AST depth **`64`**, max recursive `trigger-binding`/`eval`/hook depth **`16`**, max commands/transaction **`1024`**.
+- **Target Precedence & Exit Codes:** `--window-id` > `--workspace` > `AEROSPACE_WINDOW_ID` > `AEROSPACE_WORKSPACE` > `globalFocus`. Exit codes: `0` = success/true, `1` = false (`test`/`test-not`/`false`), **`2` = all errors**.
+- **Stdin Matrix:** Max **1000 lines**; relative `workspace`/`move-node-to-workspace` require `--stdin` or `--no-stdin` when piped; `eval` supports `--stdin` only (no implicit-stdin error).
+- **`enable off` / `enable on`:** `enable off` sets `active_mode = None` (ungrabs all hotkeys, fires `mode-changed`/`on-mode-changed`), unhides/lays out all workspaces, prunes WAL, and rejects all RPC except `enable` and `subscribe`. `enable on` snapshots `last_floating_size` and activates `main`.
+- **`--read-only` Strict Allowlist:** ONLY `list-windows`, `list-workspaces`, `list-monitors`, `list-apps`, `list-modes`, `subscribe`, and `config` (redacting `[exec.env-vars]`). Explicitly forbids `list-exec-env-vars`, `trigger-binding`, `run-callback`, `reload-config`, `eval`, and all state mutations.
+
+### 5.2 Hardened IPC Transport, Mutual Auth & `v1`/`v2` Protocol
+
+| OS | Transport | Default Endpoint | Auth, Anti-Squatting & Path Hardening |
+|---|---|---|---|
+| **macOS** | `AF_UNIX` `SOCK_STREAM` | `<pw_dir>/.local/state/aerospace-rs/s.sock` (via thread-safe `getpwuid_r(geteuid())` — immune to 72h `dirhelper` purge & env scrubbing). If path `> 103` bytes, fallback to **`confstr(_CS_DARWIN_USER_CACHE_DIR)` + `aero-rs/s.sock`** (~64 bytes, `0700`, **not** purged by `dirhelper`'s `/T/` sweep!). | For long `AEROSPACE_SOCKET` overrides (`> 103` bytes), `fchdir(dir_fd)` + relative bind/connect is permitted **strictly while single-threaded at process startup** (else `ENAMETOOLONG` — Darwin has no `bindat(2)`!). `O_NOFOLLOW` on `0700` leaf dir only (avoids `/var` `ELOOP`); `fstat(uid == euid, mode & 0o077 == 0)`; `flock(s.lock)` before `unlinkat`; **`fchmodat(dir_fd, "s.sock", 0o600, AT_SYMLINK_NOFOLLOW)`** (`fchmod` returns `EINVAL` on macOS sockets); **mutual `getpeereid` / `LOCAL_PEERPID`**. Opt-in `--compat-tmp-socket`. |
+| **Linux** | `AF_UNIX` `SOCK_STREAM` | `$XDG_RUNTIME_DIR/aerospace-rs/aerospace.sock` → probe `/run/user/<euid>` (`0700` owned by `euid`) → fallback `${XDG_STATE_HOME:-$HOME/.local/state}/aerospace-rs/aerospace.sock` (zero `/tmp` DoS). | Same leaf `O_NOFOLLOW` + `fstat` + `flock` + `0600` sequence + **mutual `SO_PEERCRED`** (`uid == euid`). |
+| **Windows** | **Named Pipes** (`tokio::net::windows::named_pipe`) | `\\.\pipe\aerospace-rs-<user-sid>-s<session-id>` | **Two-stage factory:** Instance #0 uses `first_pipe_instance(true)`; instances #1..N in the eager accept loop MUST use **`first_pipe_instance(false)`**. Every instance sets `bInheritHandle = FALSE`, `reject_remote_clients(true)`, SDDL `D:(A;;GA;;;<USER_SID>)S:(ML;;NW;;;ME)`. **Strict Auth Sequence (Fixes `1368`/`1346`/Tokio Poisoning!):** (1) CLI connects with `SECURITY_SQOS_PRESENT \| SECURITY_IDENTIFICATION` and verifies pipe owner SID via **`GetSecurityInfo(handle, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION)`** BEFORE writing anything; (2) Server **reads the 4-byte LE version first** (`read_exact`, mandatory before `ImpersonateNamedPipeClient` or Windows fails `1368`!), then calls a **non-`async` function** `verify_pipe_client(handle)` wrapping `ImpersonateNamedPipeClient` in a `!Send` RAII `RevertGuard` (calling `RevertToSelf()`, aborting process if `RevertToSelf()` returns `FALSE`!) + **`OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, /* OpenAsSelf = */ TRUE)`** + `GetNamedPipeClientSessionId`, asserting `TokenUser == self_sid`, `session == self_session`, `client_il >= Medium (0x2000)`. |
+
+- **`AEROSPACE_SOCKET` Validation:** On Windows, reject any override not strictly starting with `\\.\pipe\` or containing `..` (blocks SMB/Net-NTLMv2 leak). On Unix, CLI enforces mutual peer UID verification before sending tokens or commands.
+- **Wire Protocol (`v1` Upstream Parity + `v2` Negotiated):**
+  - 4-byte `u32` LE version handshake; hard-reject `client_ver < 2` and `--compat-tmp-socket` whenever `[ipc] require-session-token = true` (`<runtime_dir>/session.token` `0600`). CLI auto-reconnects as `v1` if an upstream server replies `1` and closes.
+  - Framing: `[len: u32 LE][UTF-8 JSON]`; hard caps **`MAX_REQUEST_FRAME = 1 MiB`**, **`MAX_RESPONSE_FRAME = 16 MiB`**, max 64 RPC / 128 subscribers, **5 s read AND 5 s write timeouts**.
+  - `ServerAnswer.data`, `lagged`, and `v2`-only events strictly gated on `negotiated_version >= 2`; double-optional `windowId`/`workspace` + `v1` missing-key warning preserved.
+  - `subscribe`: `send_initial = true` default (`--no-send-initial`), initial `focused-workspace-changed` has `prevWorkspace == workspace`, skips `window-detected`/`binding-triggered`, sorted keys, runs even during `enable off`, backed by per-subscriber **`Arc<Mutex<RingBuf<ServerEvent, 256>>> + tokio::sync::Notify`** (truly drops oldest on overflow).
+
+---
+
+## 6. Platform Boundary (`aero-platform`), 2-Lane Brain Actor & Dual Echo FSMs (`aero-daemon`)
+
+### 6.1 `PlatformBackend` Trait, `BackendCapabilities` & `PlatformError`
+
+```rust
+bitflags! {
+    pub struct BackendCapabilities: u32 {
+        const MODAL_SINGLE_KEYS       = 1 << 0;
+        const MODAL_SWALLOWS_UNBOUND  = 1 << 1; // GNOME Main.pushModal swallows unbound keys
+        const DYNAMIC_HOTKEY_RELOAD   = 1 << 2;
+        const POINTER_WARP            = 1 << 3;
+        const POINTER_QUERY           = 1 << 4; // list-* --mouse & move-mouse *-lazy-center
+        const FOCUS_FOLLOWS_MOUSE     = 1 << 5;
+        const ASYNC_CONFIGURE         = 1 << 6;
+        const NATIVE_FULLSCREEN       = 1 << 7; // OFF on Windows
+        const NATIVE_MINIMIZE         = 1 << 8;
+        const WORKSPACE_CLEAN_UNMAP   = 1 << 9;
+        const VOLUME_CONTROL          = 1 << 10; // macOS AudioToolbox / Linux PipeWire-Pulse / Win32 CoreAudio
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PlatformError {
+    CapabilityUnsupported(&'static str),
+    AccessDenied,
+    BridgeDisconnected,
+    Timeout,
+    WindowGone,
+    WalFailed(String),
+    OsError(String),
+}
+
+pub trait PlatformBackend: Send + Sync {
+    fn capabilities(&self) -> BackendCapabilities;
+
+    /// Dispatched by the off-Brain `PlanCoordinator` in non-blocking stages:
+    /// Stage A (Phases 1-2 Show/Move) -> [WAL Ack + <=16ms Arrival Barrier] ->
+    /// Stage B (Phase 3 Hide + Phase 4 Focus [Focus-before-Unmap on X11]) ->
+    /// Stage C (Phase 5 WarpPointer after target frame lands).
+    fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>);
+    fn dispatch_hide_and_focus(&self, plan_id: u64, hides: Vec<WindowHideOp>, focus: Option<FocusOp>);
+    fn dispatch_warp_pointer(&self, plan_id: u64, point: Point);
+
+    /// All OS queries & non-layout controls execute off-Brain returning `PlatformEvent::RpcResult`.
+    fn set_active_bindings_async(&self, token: CommandToken, mode: &str, keymap: Arc<CompiledKeymap>);
+    fn request_full_refresh(&self, epoch: u64);
+    fn close_window_async(&self, token: CommandToken, handle: PlatformWindowHandle, quit_if_last: bool);
+    fn fetch_window_titles_async(&self, token: CommandToken, handles: Vec<PlatformWindowHandle>);
+    fn dump_window_debug_info_async(&self, token: CommandToken, handle: PlatformWindowHandle);
+    fn query_pointer_position_async(&self, token: CommandToken);
+    fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp); // includes `show_gui: bool`
+    fn set_login_item_async(&self, token: CommandToken, enabled: bool);
+
+    /// Synchronous bounded-timeout unhide/restore for clean shutdown ONLY (never in POSIX signal handlers!).
+    fn restore_all_windows_blocking(&self, entries: &[RecoveryEntry], timeout: Duration) -> RestoreSummary;
+}
+```
+
+### 6.2 2-Lane Brain Actor, Serialized `ShellTransaction` & Non-Blocking `PlanCoordinator`
+1. **2-Lane Scheduling (`aero-daemon` — Fixes Mid-Flight Suspended `Shell` AST Races!):**
+   - **Lane 1 — Immediate OS Causal Queue (FIFO by ingestion seq):** `Shutdown`, `SessionLock/Unlock`, `MonitorTopologyChanged`, `WindowDestroyed`, `WindowFocused`, `WindowCreated`, `WindowHandleRemapped`, `ApplyOutcome`, `RpcResult`, `UserDragStart/End`. Always reduces immediately (`< 0.5 ms`).
+   - **Lane 2 — Serialized `ShellTransaction` Command Lane (FIFO, strictly 1 active `ShellTransaction` at a time):** `Hotkey`, `IPC` mutating/Shell requests, `auto-reload-config`, tray commands, `on-window-detected` callbacks. *(Read-only `subscribe` and pure cached `list-*` queries bypass without blocking.)*
+   - **Coalesced Background Queue (drained when Lanes 1 & 2 are idle):** `WindowGeometryObserved` (latest per `WindowId`), `TitleChanged` (latest per `WindowId`), `FullRefreshRequested` (collapsed to 1).
+2. **Suspended `ShellTransaction` Safety:**
+   - When an AST command requires an async off-Brain RPC (`fetch_window_titles_async`, `debug-windows`, `reload-config` disk I/O, `volume`, `set_active_bindings_async`, `close_window_async` dispatch ack):
+     1. Flush any already-accumulated `DesiredLayoutPlan` to `PlanCoordinator`.
+     2. Hold a `tx_focus_guard` absorbing unsolicited OS `WindowFocused` events (never blocking explicit user click/drag or `WindowDestroyed`), anchor continuation targets by stable `WindowId`, attach a bounded `1.5 s` RPC deadline (cancelled immediately on `Shutdown`/`enable off`), and execute nested hooks (`on-focus-changed`/`on-mode-changed`) on the transaction's own continuation stack (within the depth-16 limit).
+   - **`close` resolution:** `close_window_async` resolves upon OS close-action dispatch (or window-count + `terminate()` for `--quit-if-last-window`), never waiting 1.5 s for `WindowDestroyed`; `PendingClose` handles chained `focus`/`balance-sizes` immediately for both `;` and `&&`.
+   - **Mode commit:** `active_mode` commits and `mode-changed`/`on-mode-changed` fire **only after** `set_active_bindings_async` returns `Ok` (returning exit `2` on `ModalAck { ok: false }` with zero spurious rollback events!).
+   - **Title Hydration:** Backends eagerly fetch initial title off-Brain before `WindowCreated` + subscribe to live title updates. If initial title is empty/placeholder, window enters `TitleHydrationState::Unhydrated { detected_at }`; a title update within `500 ms` runs `[[on-window-detected]]` at most once strictly for un-fired title-referencing rules.
+3. **Off-Brain Non-Blocking `PlanCoordinator` (Eliminates Per-PID Head-of-Line Blocking & WAL Deadlocks!):**
+   - OS workers NEVER block on `wal_seq`. Instead, Tokio's `PlanCoordinator`:
+     1. Enqueues `WalDelta(plan.wal_seq)` to the WAL writer and **immediately** dispatches Stage A (`dispatch_show_and_move`).
+     2. Awaits `WalResult { seq, Result<(), io::Error> }` with bounded timeout (`50 ms` Unix / `250 ms` Windows) AND a bounded `<= 16 ms` Phase-1/2 arrival barrier (so fast incoming windows render before outgoing windows hide, while a hung incoming app never stalls hiding!).
+     3. On WAL `Ok`: dispatches Stage B (`dispatch_hide_and_focus`), and dispatches Stage C (`dispatch_warp_pointer`) once the target window's Phase-2 `ApplyOutcome` lands (or times out).
+     4. On WAL `Err` / timeout: **fail-safe without deadlocking** — aborts Stage B hides for that plan (never hiding windows without WAL coverage!), emits `ApplyOutcome::WalFailed` to Brain, and raises a persistent tray/CLI warning.
+
+### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
+
+#### A. Focus Echo-Suppression FSM (Unified `focus_gen`)
+- Brain allocates a monotonic `focus_gen: u64` carried into `FocusOp` and mirrored to backend workers' `AtomicU64`.
+- `FocusExpectation { target: Option<WindowKey>, focus_gen, deadline: SimInstant, suppress_from_hiding: SmallVec<[WindowKey; 8]> }` stays active until **`ApplyOutcome::FocusApplied { focus_gen }` + `100 ms` settle** (hard cap `1200 ms`).
+- Absorbs stale pre-command focus events and hide-induced OS focus hops (never blocking explicit mouse-down click activation); runs a single native-focus reconciliation check post-settle so a rapid `Cmd+Tab` never strands keyboard input offscreen.
+- Every visible-layout/workspace plan arms `ffm_suppress_until = now + 100ms` requiring `>= 2px` pointer motion post-cooldown before FFM fires.
+
+#### B. Geometry Echo-Suppression FSM (Generation-Gated + `Hidden` State)
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Applying : Brain emits SetFrame(tx_gen, req_rect)
+    Idle --> Hidden : Workspace hides window
+    Idle --> UserManipulating : Authoritative drag start OR (btn_down & focused & drift > eps)
+
+    Applying --> Applying : Superseded SetFrame(tx_gen+1) [reset mismatch_count] OR intermediate echo
+    Applying --> Settling : ApplyOutcome::Applied(gen == expected_gen) AND observed ~= req_rect
+    Applying --> Clamped : ApplyOutcome::Clamped(gen == expected_gen) OR mismatch_count >= 2
+    Applying --> Idle : ApplyOutcome::DroppedStaleEpoch OR ApplyOutcome::HandleRemapped
+    Applying --> Hidden : Workspace hides window
+    Applying --> UserManipulating : User drag/resize starts (cancel worker job)
+
+    Settling --> Idle : quiet_window (50ms) elapses [clear Manageability::Clamped]
+    Settling --> Applying : New SetFrame(tx_gen+1)
+    Settling --> Hidden : Workspace hides window
+    Settling --> UserManipulating : User drag/resize starts
+
+    Clamped --> Applying : Desired req_rect changes > eps OR monitor/scale change OR explicit relayout OR unprompted shrink
+    Clamped --> Hidden : Workspace hides window
+    Clamped --> UserManipulating : User drag/resize starts
+    Clamped --> Idle : Window transitions to Floating
+
+    Hidden --> Applying : Workspace shows window (clears stale Clamped suppression!)
+    Hidden --> Idle : Window destroyed / unmanaged
+
+    UserManipulating --> Idle : Drag end / MouseUp / focus change / buttons==0 -> commit weights & snap-tile
+```
+
+- **Strict `tx_gen` Gating:** Drop `ApplyOutcome(gen)` with `gen < expected_gen`; tag `ApplyOutcome::WindowGone(WindowKey, PlatformWindowHandle)` so Brain ignores stale remapped handles. 8-slot `EchoLedger` retains superseded `req_rect`s + intermediate `Size→Pos→Size` cross-rects.
+- **Coord-Space Tolerance:** $\epsilon = 2$ logical points (`Logical`), or $\max(2, \lceil \text{scale\_factor} \rceil + 1)$ physical pixels (`Physical`; widened by $+\lceil \text{max\_scale} \rceil$ for GNOME XWayland).
+- **`settle_deadline` Circuit Breaker:** Separate `worker_acked` & `observed_matched`; bounded post-ack verify read; timeout expiry routes to `mismatch_count += 1` (1 retry, then `Clamped`).
+- **Safe `UserManipulating`:** Authoritative OS drag brackets on Windows/GNOME/KWin; `left_button_down && focused && !hidden && |observed - expected| > ε` on macOS/X11, with focus-change & `pressed_buttons == 0` escape hatches.
+
+### 6.4 Partial Failure & Screen-Lock Handling Matrix
+| Failure Mode | OS Signal | Brain / Worker Response |
+|---|---|---|
+| **Window vanished mid-apply** | `kAXErrorInvalidUIElement` / `BadWindow` / `BadMatch` / `ERROR_INVALID_WINDOW_HANDLE` | Per-window `ApplyOutcome::WindowGone(key, handle)`; ignored if `handle != window.platform_handle` (native tab remap!). Otherwise remove (with proactive `closed_windows_cache`), normalize, MRU focus repair, emit `tx_gen + 1`. |
+| **WAL write error / timeout** | `PlanCoordinator` `WalResult::Err` or deadline (`50ms`/`250ms`) | Abort Stage B Hides (fail-safe: never hide without WAL coverage), emit `ApplyOutcome::WalFailed`, surface tray/CLI error. |
+| **Clamped / min-size** | Post-settle divergence > $\epsilon$ | Trip circuit breaker → `Clamped`; exit on `req_rect` change, monitor/scale change, unprompted shrink, `Hidden`→show, or explicit `balance-sizes`/`flatten`/`layout`/`reload-config`. |
+| **Access denied / UIPI** | Win32 `ERROR_ACCESS_DENIED` (5), macOS SIP/sandbox helper | Mark `Manageability::Unmanageable(AccessDenied)`, remove from tiling tree (no blank gap), log once, surface in `debug-windows`. |
+| **Hung / slow app** | macOS `kAXErrorCannotComplete` with `elapsed >= 750ms`, Win32 `IsHungAppWindow` | Per-app worker isolates stall; backoff `1s → 2s → 5s`. **Never GC timed-out apps' windows.** Sub-750ms `kAXErrorCannotComplete` treated as transient startup error. |
+| **Screen lock / Sleep** | macOS proactive `closed_windows_cache` + `com.apple.screenIsLocked`/`screensDidSleep`/`loginwindow`; Linux `LockedHint` + `PrepareForSleep` + `ScreenSaver.ActiveChanged`; Windows `WTS_SESSION_LOCK`/`PBT_APMSUSPEND` | Freeze GC (`lock_frozen = true`) & ensure `pre_lock_world` snapshot exists. **3-way unlock merge:** `rearrange_monitors` → match surviving handles → prune absent handles after `1.5 s` settle grace. **Missed-unlock failsafe:** any live hotkey, IPC command, or non-lock focus clears `lock_frozen`. |
+| **Monitor hotplug mid-apply** | `CGDisplay`/`didChangeScreenParameters` / `RandR` / `WM_DISPLAYCHANGE` / `screensChanged` | Bump `topology_epoch`; workers emit `DroppedStaleEpoch` (`Applying → Idle`); debounce 50–250ms, run `rearrange_monitors`, re-solve layout. |
+
+---
+
+## 7. macOS Backend Specification (`aero-backend-macos` — Target #1)
+
+### 7.1 Crate Stack & Audited Raw FFI Surface
+Unify strictly on **`madsmtm/objc2`** (`objc2 0.6`, `block2 0.6`, `dispatch2 0.3`, `objc2-foundation`, `objc2-app-kit`, `objc2-core-foundation`, `objc2-core-graphics`, `objc2-application-services`, **`objc2-audio-toolbox` + `objc2-core-audio`** [for `VirtualMainVolume` + device enumeration], `objc2-service-management`, `objc2-io-kit` `0.3`, `libc`):
+- **Exactly 3 small audited `extern "C"` shims:**
+  1. `_AXUIElementGetWindow(element, &mut cg_wid) -> AXError` (`#[link(name = "ApplicationServices", kind = "framework")]`).
+  2. 8 Carbon HIToolbox functions linked strictly via **`#[link(name = "Carbon", kind = "framework")]`** (NOT `HIToolbox`!): `GetApplicationEventTarget`, `InstallEventHandler`, `RemoveEventHandler`, `CallNextEventHandler`, `RegisterEventHotKey`, `UnregisterEventHotKey`, `GetEventParameter`, `IsSecureEventInputEnabled`. All callbacks wrap `std::panic::catch_unwind` and use Carbon modifier masks (`0x0100`/`0x0200`/`0x0800`/`0x1000`).
+  3. `proc_name` + `proc_pidinfo(PROC_PIDTBSDINFO)` (`libSystem`, Secure Input culprit + anti-PID-recycling `process_start_time_us`).
+
+### 7.2 3-Tier Threading, 2-Bucket AX Workers & Safe Signals
+1. **OS Main Thread (`NSApplication::run()`, `MainThreadMarker`):** Owns `NSStatusBar` tray, `NSWorkspace` notifications, `NSApplication.didChangeScreenParametersNotification`, `NSDistributedNotificationCenter` (`com.apple.screenIsLocked`/`Unlocked`), `NSEvent` global monitors (**`leftMouseDown`**, `leftMouseUp`, `mouseMoved`), `NSPanel` Secure Input & Volume HUDs, Carbon hotkeys, and `NSRunningApplication::activateWithOptions(ActivateIgnoringOtherApps)`.
+   - **Signals (Zero POSIX UB):** Block `SIGTERM`/`SIGINT` on all threads at startup; receive via GCD `dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL)` forwarding `Shutdown` into Lane 1 — never running ObjC/AX in a POSIX signal handler.
+2. **Per-PID AX Worker Threads (`stack_size = 256–512 KiB` per tracked `pid_t`):**
+   - Stack-owns `CFRetained<AXUIElement>`, `HashMap<CGWindowID, AxWindowState>`, `Vec<AxSubscription>` (`AXObserver`s on `CFRunLoopGetCurrent()`), and persistent `needs_eui_restore: bool`.
+   - **2-Bucket Coalescing Mailbox (`Mutex<WorkerMailbox>`):** Bucket 1 (`Show`/`Move`, drained strictly first) + Bucket 2 (`Hide`), keyed by `CGWindowID` so latest op overwrites in-place (zero unbounded channels, zero intra-PID WAL blocking!), paired with version-0 `CFRunLoopSource` (`Arc` `retain`/`release` callbacks) and `stopped: AtomicBool` checked before `CFRunLoopRun()` and inside the perform callback before `CFRunLoopStop`.
+   - Retries failed startup `AXObserverAddNotification`; reaps idle `.accessory`/`.prohibited` workers with 0 windows after `30 s`; tracks `.prohibited`/`.accessory` → `.regular` transitions.
+3. **Tokio Runtime + 2-Lane Brain Actor + `PlanCoordinator`:** Hosts Brain, `PlanCoordinator`, UDS IPC, `subscribe` ring buffers, off-main `CGWindowListCopyWindowInfo` cache, and off-main `AXUIElementCopyElementAtPosition` FFM probes.
+
+### 7.3 Hardened Upstream macOS Solutions
+1. **5-Stage Classifier (`aero-classify::macos`, 137+ `ax-dumps/`):** Excludes `loginwindow`/`self_pid`; Stage 0 defers new windows while thread-safe **`CGEventSourceButtonState(CombinedSession, Left)`** is true; Stage 1 discards `_AXUIElementGetWindow == 0`; Stage 2 `CGWindowLayer` cache (2s TTL + `WindowDestroyed` eviction + Stage 5 bypass) enforces a **CI-verified No-Screen-Recording invariant** (read ONLY `kCGWindowNumber` + `kCGWindowLayer`; never `kCGWindowName`/`kCGWindowOwnerName` or `ScreenCaptureKit`; L5 asserts `CGPreflightScreenCaptureAccess() == false`); Stages 3–5 carry full upstream popup/dialog heuristics, `AXUIElementCopyMultipleAttributeValues` per-slot `kAXValueAXErrorType`, `kAXTitleChangedNotification`, and `normalizeLayoutReason` + `validateStillPopups`.
+2. **Atomic `experimental-native-tabs`:** Subscribes to `kAXMainWindowChangedNotification`, diffs `AxNativeTabGroupFingerprint` uncoalesced inside the per-PID worker, atomically transfers `AxWindowState` + per-window `AXObserver`s + queued mailbox ops from `old_handle` to `new_handle`, emits `WindowHandleRemapped` + `ApplyOutcome::HandleRemapped` (never `WindowGone`), and triggers Brain to update the `ArcSwap` shutdown snapshot and WAL if hidden.
+3. **Non-Blocking `AXEnhancedUserInterface` & `Size → Pos → Size`:** Startup `AXUIElementSetMessagingTimeout(system_wide, 1.0)`; hung-app backoff only when `kAXErrorCannotComplete` has `elapsed >= 750 ms`. Batch-scoped RAII EUI guard disables `AXEnhancedUserInterface` (if `true`) across a `SetFrame` batch (`Size → Position → Size`), restores on cancellation, `>= 100 ms` idle boundary, or clean shutdown; if restore times out on a hung app, sets `needs_eui_restore = true` (zero extra 2s stall!) and retries on the next wakeup/probe until it succeeds. Never sets `AXManualAccessibility = true`.
+4. **Dock-Aware Corner Parking, Focus, Hotkeys, Volume & TCC:**
+   - Primary display by `origin == (0, 0)` (never `NSScreen.main`); `tiling_height_inset = 1`; `OptimalHideCorner` probes 3 exterior points (`±2px` / `10%`, diagonal `10×`) + penalizes pinned Dock edges (`visibleRect` inset > 2px) + warns on all-corners-blocked 3-monitor layouts; 1px sliver (`(0, 0)` for `us.zoom.xos` `#527`).
+   - Unified `focus_gen` sequences `AXMain` + `AXRaise` strictly before Main-Thread **`target_ns_app.activateWithOptions(ActivateIgnoringOtherApps)`** (required on macOS 14/15+ for `LSUIElement = YES` daemons!), emitting `ApplyOutcome::FocusApplied { focus_gen }`. `FocusChanged` on a parked window (`!= last_known_native_focused`) switches workspace and unhides (`Cmd+Tab`/Dock); `reset_focus_to_desktop()` is a no-op with `last_known_native_focused` change-gating.
+   - Carbon hotkeys inspect every `RegisterEventHotKey` `OSStatus` (Sequoia 15.0–15.1 `-9868` hint), support `IsoSection`, reject `fn`/`globe`, unregister-before-clear on reload, refresh `IsSecureEventInputEnabled()` on `didActivateApplication` + `kAXFocusedUIElementChangedNotification`, and expose a tray-menu escape hatch (`"Exit <mode> → main"`).
+   - **`volume [--no-gui]`:** Uses `objc2-audio-toolbox` `kAudioHardwareServiceDeviceProperty_VirtualMainVolume` (`AudioObjectHasProperty` + `AudioObjectIsPropertySettable`, per-channel `1`/`2` fallback, clean error on fixed-volume HDMI/DP) + non-activating `NSPanel` volume HUD when `show_gui == true`.
+   - `LSUIElement = YES`, 2× Retina template `NSStatusBar` icon, `SMAppService.mainApp` (`RequiresApproval` & `/Applications` check), `app-sandbox = false`, scoped `tccutil reset` (explicit tray action or binary-version CDHash mismatch only).
+
+---
+
+## 8. Linux Backend Specification (`aero-backend-linux-x11` & `aero-backend-linux-wayland` — Target #2)
+
+### 8.1 Backend Auto-Detection, Session Startup & Zero-C-X11-Link Packaging
+1. **Strict Backend Selection Order (Prevents Killing GNOME/KDE-on-X11!):**
+   1. Explicit `--backend (x11|gnome|kde)` / `AEROSPACE_BACKEND`.
+   2. Probe Session D-Bus: `org.gnome.Shell` owned → **GNOME bridge** (Wayland & GNOME-X11, loads `[os.linux.gnome]` config profile); `org.kde.KWin` owned → **KDE Plasma 6 bridge** (Wayland & Plasma-X11, loads `[os.linux.kde]` config profile).
+   3. `WAYLAND_DISPLAY` set without GNOME/KDE → exit `2` with actionable unsupported-compositor message.
+   4. `DISPLAY` set → **`aero-backend-linux-x11`** (refusing `--replace` against `gnome-shell`/`kwin_x11` unless `--force`).
+2. **100% Pure-Rust X11 (Zero `libxcb` / Zero `libxkbcommon` / Zero `dlopen`!):** `aero-backend-linux-x11` uses **`x11rb::rust_connection::RustConnection`** and queries the live X server keymap directly via `x11rb::protocol::xkb::use_extension` + `xkb::get_map(MapPart::KEY_SYMS | MapPart::KEY_TYPES)` decoded with pure-Rust **`xkeysym`** (fallback `xproto::get_keyboard_mapping` for minimal VNC). Pure-Wayland distros (GNOME 50/51) require zero X11 shared libraries, while X11 users get 100% live `setxkbmap`, `xkbcomp`, and `xmodmap` fidelity!
+3. **Session Startup, Crash-Loop Protection & Tray:**
+   - Standalone X11 ships `/usr/share/xsessions/aerospace.desktop` (`set_login_item` no-ops with notice).
+   - Wayland DEs ship `aerospace-rs.service` (`systemd --user`): `[Unit] PartOf=graphical-session.target`, **`StartLimitIntervalSec=60s`**, **`StartLimitBurst=3`** (prevents infinite 5s crash-loops bypassing systemd's default 10s/5-burst window!), `[Service] Restart=on-failure`, `RestartSec=5s` (lets 3s bridge auto-restore complete deterministically before respawn).
+   - Tray: native `PanelMenu.Button` inside `bridges/gnome-shell/`, `StatusNotifierItem` (`ksni`) on KDE Plasma 6, silent no-op on standalone X11. Linux `VOLUME_CONTROL` uses PipeWire/PulseAudio (`libpulse` / D-Bus or `wpctl`/`pactl` check, scheduled in `v0.5.0`).
+
+### 8.2 Linux X11 Backend (`aero-backend-linux-x11` — 100% AeroSpace Parity)
+1. **ICCCM §2.8 Ownership & `--replace`:** Mapped 1×1 `WindowClass::INPUT_ONLY` offscreen `wm_check_win` (`x = -1, y = -1`, `override_redirect = true`) so `reset_focus_to_desktop()` cleanly calls `SetInputFocus(POINTER_ROOT, wm_check_win, fresh_ts)` with zero `BadMatch`. Real server timestamp via zero-length `PropertyNotify`, `WM_S{screen}`, `--replace` `DestroyNotify` wait (5s), `MANAGER` broadcast, `SubstructureRedirectMask | SubstructureNotifyMask` (catching `BadAccess`), `GrabServer` + `QueryTree` adoption (`VIEWABLE` + `IconicState`), graceful `SelectionClear` yield.
+2. **Full Event & Error Loop:** Single-threaded X11 I/O worker calling `wait_for_event_with_sequence()` + 64-bit `BTreeMap<u64, PendingOp>` correlating async `BadWindow`/`BadMatch`/`BadAccess`/`BadValue`. Handles `MapRequest` (map `DOCK`/`DESKTOP`/overlays; classify via `aero-classify::x11`) and `ConfigureRequest` (honor for `Floating`; reject for `Tiling` + mandatory **ICCCM §4.1.5 synthetic `ConfigureNotify`**).
+3. **ICCCM/EWMH, Struts & DPI:** Bulk `atom_manager!`; `_NET_SUPPORTING_WM_CHECK`, `_NET_SUPPORTED`, `_NET_CLIENT_LIST*`, `_NET_ACTIVE_WINDOW`, desktop arrays synced to `LogicalWorkspaceName` (incoming `_NET_CURRENT_DESKTOP` & `_NET_ACTIVE_WINDOW`: `source == 2` switches workspace, `1` sets `DEMANDS_ATTENTION`); **omit `_NET_WORKAREA` on heterogeneous multi-monitor setups** (matching i3). Root-relative `_NET_WM_STRUT_PARTIAL` against RandR 1.5 `get_monitors(root, true)` (50–100ms hotplug debounce); `Xft.dpi / 96.0` into `MonitorInfo { coord_space: Physical, scale_factor }`. All 4 ICCCM §4.1.7 focus models with monotonically advancing real timestamps (100ms Globally Active fallback), `WM_DELETE_WINDOW` / `kill_client`, `_GTK_FRAME_EXTENTS` shadow compensation (`border_width = 0`), ignore terminal `size_increment` when tiling.
+4. **Hiding, Focus-Before-Unmap & Input:** `UnmapWindow` + `WM_STATE = IconicState` + `_NET_WM_STATE_HIDDEN`. **Always transfer native focus to incoming visible window (or `wm_check_win`) BEFORE `UnmapWindow` on an outgoing focused window.** Never select `StructureNotifyMask` on client windows; `ignore_unmap: u32` absorbs real (`server_generated()`) echoes while synthetic (`!server_generated()`, `XWithdrawWindow`) and `DestroyNotify` always unmanage. Dynamic `NumLock`/`ScrollLock` discovery; per-mode `XGrabKey` resolved from **`logical_key`** via pure-Rust XKB Group-0 `GetMapReply` + `xkeysym` (reloaded on `MappingNotify`/`XkbMapNotify`); `GrabButton(Button1)` exclusively on unfocused windows + unconditional RAII `AllowEvents(REPLAY_POINTER, event.time)` + `flush()`; `EnterNotify` filtered strictly on `mode == NORMAL && detail != INFERIOR && seq > last_warp_seq`.
+
+### 8.3 Linux Wayland Backend (`aero-backend-linux-wayland` + DE Bridges)
+Shared async-configure reconciler + `aero-classify::wayland` + `first-frame` settling queue + Linux lock watcher subscribing to `org.freedesktop.login1.Session` `LockedHint` (`PropertiesChanged`), `PrepareForSleep`, `org.gnome.ScreenSaver.ActiveChanged`, and `org.freedesktop.ScreenSaver.ActiveChanged`.
+
+#### A. GNOME Shell ESM Bridge (`bridges/gnome-shell/`, GNOME 46–51, EGO-Compliant)
+- **EGO-Compliant `"user"` Session Mode (NO `unlock-dialog`!):** Omit `"session-modes"` from `metadata.json` so EGO review & `shexli` pass cleanly without lock-screen rejection. `disable()` executes **unconditional, synchronous full teardown** of all Shell signals, `PanelMenu.Button`, grabs, modals, D-Bus exports, and `gnome-bridge.sock`, AND unconditionally un-minimizes `hiddenByAerospace` with `Main.wm.skipNextEffect(actor)` (invisible behind the lock shield during screen lock; guarantees `gnome-extensions disable` never strands windows). `aerospaced` holds `lock_frozen = true` across screen lock via `ScreenSaver.ActiveChanged` + `LockedHint`, and on unlock `enable()` reconnects and reconciles against `pre_lock_world`, re-minimizing inactive workspaces cleanly with `Main.wm.skipNextEffect(actor)`.
+- **Authenticated IPC & Crash Recovery:** Connects to `$XDG_RUNTIME_DIR/aerospace-rs/gnome-bridge.sock` (`0600`) via `Gio.SocketClient` + `Gio.DataInputStream` (`Gio._promisify`, `Gio.Cancellable`, zero sync I/O, **1 MiB line cap**). Rust server authenticates peer via **`SO_PEERCRED.uid == geteuid()` AND `peer_pid == org.freedesktop.DBus.GetConnectionUnixProcessID("org.gnome.Shell")`** (works seamlessly on NixOS wrappers `.gnome-shell-wrapped`, immutable distros, and mid-session upgrades!). On socket EOF persisting **`> 3 s`**, extension auto-restores `hiddenByAerospace`, pops modals, and ungrabs accelerators. Exposes narrow `org.aerospace_rs.GnomeBridge.RecoverWindows()` D-Bus method for `aerospaced --recover-only`.
+- **`compat.js` & Window Ops:** Isolates GNOME 49 (`Mtk.Rectangle`, `unmaximize()`/`is_maximized()`), 50 (X11 removal), and 51 (sync `disable()`, **`(global.stage.context?.get_backend?.() ?? Clutter.get_default_backend()).get_default_seat()`** — NOT `global.context.get_backend()`!). Uses `get_frame_rect()`, `compat.unmaximize(win)` before `move_resize_frame(false, ...)` after `first-frame`, pins managed windows to workspace `0`, widens `ε` by `+ceil(max_scale)` for XWayland under `scale-monitor-framebuffer`. Hiding uses official **`Main.wm.skipNextEffect(actor)`** before BOTH `minimize()` and `unminimize()` + `pendingMinimizeOps` (external unminimize switches workspace).
+- **Hotkeys & `Main.pushModal`:** Always pass explicit `Meta.KeyBindingFlags` (`NONE` for repeatable, `IGNORE_AUTOREPEAT` for one-shot) to `global.display.grab_accelerator(accel, flags)` + `Main.wm.allowKeybinding(name, Shell.ActionMode.NORMAL)`, and **clear `Main.wm.allowKeybinding(name, Shell.ActionMode.NONE)` before every `ungrab_accelerator(action)` and in `disable()`**. Conflict scanner + `install-bridge gnome --resolve-conflicts`; `notify::shortcuts-inhibited` diagnostic; store `Clutter.Grab` for `Main.popModal(this._modalGrab)` + `ModalAck` (mode commits only on `ok: true`) + outside-click exit + 500ms `Escape` failsafe.
+
+#### B. KDE Plasma 6 KWin Bridge (`bridges/kwin-plasma6/`, Plasma 6.0–6.6+)
+- **Pure `X-Plasma-API=declarativescript` (`main.qml`, `import org.kde.kwin as KWin`):** Uses PascalCase **`KWin.Workspace.*`** and **two dedicated `KWin.DBusCall` objects**: (1) `pollCall` (`PollCommands` with `onFinished` + `onFailed`), (2) `pushCall` (16ms frame-coalesced `PushEventBatch`, max 1 in flight).
+- **10–15s Heartbeat `PollCommands` & D-Bus-PID Auth:** `zbus` service `org.aerospace_rs.KWinBridge` authenticates caller via **`peer_pid == GetConnectionUnixProcessID("org.kde.KWin")`** (NixOS-safe!). Signature: `PollCommands(bridge_instance_id, daemon_epoch, last_ack_seq) -> (daemon_epoch, next_seq, superseded, resync_required, commands_json)`, backed by a 256-entry `VecDeque` replay buffer, single-active-waiter `superseded = true`, and a **mandatory `10–15 s` server-side heartbeat ceiling** (`<` KWin `DBusCall`'s hardcoded 25 s timeout!) returning empty `"[]"` via `onFinished` so idle reading never triggers zero-arg `onFailed()`!
+- **Exact Plasma 6 `org.kde.kglobalaccel` `zbus` Contract (Avoids KDE Bug #524700 `SIGABRT`!):**
+  - Register dynamic user chords directly from `aerospaced` under component `"aerospace-rs"`: `doRegister(as)` → **`setShortcutKeys(as actionId, a(ai) keys, u 0x6 /* SetPresent | NoAutoloading */)`** with **every `(ai)` element padded to exactly 4 ints `[qt_key_combo, 0, 0, 0]`** (prevents `KF6 < 6.8.0` `SIGABRT` crashing `kwin_wayland`!) → resolve sanitized path via `getComponent("aerospace-rs") -> o` (`/component/aerospace_rs`) → subscribe to `org.kde.kglobalaccel.Component::globalShortcutPressed(s, s, x)` → teardown via **`unregister(s componentUnique, s actionUnique)`** + `Component.cleanUp()`.
+  - Clean up `"aerospace-rs"` shortcuts inside: (a) KWin bridge's 3s disconnect recovery via `KWin.DBusCall` (zero post-crash hotkey hijack!), (b) `aerospaced --recover-only`, and (c) `aerospaced` startup before re-registration.
+  - Omit `MODAL_SINGLE_KEYS`, `POINTER_WARP`, `POINTER_QUERY` from `BackendCapabilities` (opt-in `[os.linux.kde] modal-overlay = true` for frameless QML bare-key OSD).
+- **Window Mgmt, Focus & Recovery:** Classify via `aero-classify::wayland` (`normalWindow && !specialWindow && !popupWindow && !dock && !desktopWindow && !splash`), scope to `KWin.Workspace.currentActivity`, pin via **`window.desktops = [KWin.Workspace.desktops[0]]`**, clear **`window.tile = null`**, debounce `screensChanged` by `250 ms` (frozen on lock/sleep). Hide via `minimized = true` + `skipTaskbar`/`skipSwitcher`/`skipPager = true` paired with 3s disconnect auto-restore; focus via `Qt.callLater()` with focus-stealing diagnostic.
+
+---
+
+## 9. Windows Backend Specification (`aero-backend-windows` — Target #3)
+
+### 9.1 Threading, Normalized Set-1 Scan-Code `WH_KEYBOARD_LL` & Event Capture
+1. **Thread 1 — Dedicated Keyboard Hook Thread (`THREAD_PRIORITY_HIGHEST`) + Thread 1b — Dedicated Mask-Key Injector (`THREAD_PRIORITY_HIGHEST`):**
+   - Thread 1 runs ONLY `SetWindowsHookExW(WH_KEYBOARD_LL, ...)` + `GetMessageW` — zero COM, zero tray, zero WinEvents, zero `RefCell` borrows across Win32 calls (uses `Cell`/copy-out state).
+   - **Windows `KBDLLHOOKSTRUCT` Normalizer → 16 KiB `ArcSwap<ModeKeymap>`:**
+     - **Complete European `AltGr` Protection:** On `VK_LCONTROL` with `(scanCode & 0xFF00) == 0x0200`, record `altgr_lead_in` (do NOT set `ctrl`); when the paired `VK_RMENU` arrives immediately after, set `altgr_active = true` and **do NOT set `alt`** until `VK_RMENU` keyup (so `{ [ ] } @ | \` typing on DE/FR/ES/Nordic keyboards NEVER triggers `alt-7/8/9/0/q`!).
+     - **Self-Healing Modifiers (Clear-Only):** On non-modifier `KEYDOWN` with any local modifier bit set, verify via lock-free `GetAsyncKeyState(mod_vk)` (~100 ns) and **only clear** stale bits whose MSB is `0` (never set bits from `GetAsyncKeyState`, since `VK_LCONTROL` reports pressed during `AltGr`!); zero mask on `EVENT_SYSTEM_DESKTOPSWITCH`, `WTS_SESSION_UNLOCK`, `WTS_REMOTE_CONNECT`.
+     - **Hardware Set-1 Scan-Code Normalization:** Handle Windows's inverted `0x45` (`ext=1 → NumLock`, `ext=0 → Pause`), normalize `Alt+PrintScreen (0x54) → PrintScreen (0xB7)`, `Ctrl+Pause (0xC6) → Pause`, `0x56 → PhysicalKey::IsoSection`, keep `RShift` at `0x36`, extract `0xE0xx` prefixes cleanly without blind `& 0x7F` truncation, and pin zero-scancode `MapVirtualKeyExW` fallback to fixed **US-ANSI `HKL(0x00000409)`**.
+   - **Repeat Policy, `LLKHF_INJECTED` & Off-Hook `0xE8` Mask Injector:** Skip self-injections solely via CSPRNG `AERO_INPUT_TAG` in `dwExtraInfo` (preserving PowerToys/Kanata/AutoHotkey); 256-bit `held_keys` gates OS key-repeat strictly to repeatable bindings; 256-bit `suppressed_keys` swallows matching orphan `KEYUP`s. On suppressed `Win`/`Alt` chords, wake **Thread 1b** (lock-free event, `< 100 µs` wakeup — zero hook reentrancy and zero sibling-hook `LowLevelHooksTimeout` stall!) to inject unassigned **`0xE8` (configurable `[os.windows] mask-key-vk`) KeyDown + KeyUp** tagged with `AERO_INPUT_TAG`. Optional `[os.windows] hotkey-backend = 'register-hotkey'` fallback.
+2. **Thread 2 — Win32 Message Pump + STA COM Thread:**
+   - Hidden top-level window (`WS_OVERLAPPEDWINDOW`, never `ShowWindow`, NOT `HWND_MESSAGE`) handling `WM_DISPLAYCHANGE`, `WM_SETTINGCHANGE`/`SPI_SETWORKAREA`, `WM_DPICHANGED`, `WM_POWERBROADCAST`, `WM_WTSSESSION_CHANGE`, `TaskbarCreated`, **`WM_CLOSE`** (clean shutdown), and **`WM_ENDSESSION`** (`ENDSESSION_CLOSEAPP` → full recovery vs OS logoff → fast exit).
+   - 6 narrow `SetWinEventHook` ranges (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`) + `EVENT_SYSTEM_DESKTOPSWITCH`; 3-instruction callback into a bounded coalescing ring buffer (`OnceLock`).
+   - **UIPI-Safe Zero-IPC Title Reads:** Use **`GetWindowTextW`** guarded by `pid != self_pid` as the primary foreign-window title reader (reads `win32k` kernel cache directly — zero cross-process IPC, never hangs on hung apps, works across UIPI on elevated High-IL windows!). Reserve off-thread `SendMessageTimeoutW(WM_GETTEXT, SMTO_ABORTIFHUNG, 100)` only as an optional fallback for custom classes reporting empty kernel titles.
+   - Tracks `IsZoomed` deltas on `LOCATIONCHANGE`, 5s `IsWindow` reaper (paused during screen lock / 0 windows), `ThreadBound<TrayIcon>`, and `Local\AeroSpaceRS-SingleInstance` mutex (`S:(ML;;NW;;;ME)`, `bInheritHandle = FALSE`, acquired **only after** `--watchdog`/`--recover-only` CLI branching!).
+
+### 9.2 4-Stage Opt-Out Window Classifier (`aero-classify::win32`, `win32-dumps/` Tested)
+1. **Stage 1 (Ignore):** `!IsWindow`, `!IsWindowVisible` (unless `self_hidden_hwnds`), `DWMWA_CLOAKED != 0` (unless `self_cloaked_hwnds`), **`IVirtualDesktopManager::IsWindowOnCurrentVirtualDesktop(GetAncestor(hwnd, GA_ROOTOWNER))` returning definitive `Ok(FALSE)`** (fail **open** on `Err(_)` so fresh/elevated/owned windows are never falsely dropped!), `WS_CHILD | WS_DISABLED`, `WS_EX_NOACTIVATE`, `WS_EX_TOOLWINDOW && !WS_EX_APPWINDOW`, `WS_EX_LAYERED && WS_EX_TRANSPARENT`, `GW_OWNER != 0 && !WS_CAPTION`, or `<= 1px` utility windows.
+2. **Stage 2 (Noise Class Blocklist via `RealGetWindowClassW`):** Shell (`Progman`, `WorkerW`, `Shell_TrayWnd`, `Windows.UI.Core.CoreWindow`, `Xaml_WindowedPopupClass`, `XamlExplorerHostIslandWindow`, `MultitaskingViewFrame`), IME/menus (`IME`, `MSCTFIME UI`, `tooltips_class32`, `#32768`), Chromium helpers (`Chrome_RenderWidgetHostHWND`), WSLg/RDP (`OPContainerClass`, `IHWindowClass`).
+3. **Stage 3 (UWP / WinUI 3 / Electron Hydration):** For `ApplicationFrameHost.exe`, resolve child PID via `EnumChildWindows` + `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW`. Support WinUI 3 (`WS_EX_NOREDIRECTIONBITMAP`). Route `EVENT_OBJECT_NAMECHANGE` through Brain's 500ms `TitleHydrationState::Unhydrated` gate.
+4. **Stage 4 (Tile vs. Float vs. Fullscreen):** Native fullscreen → `!IsZoomed && frame.outset(1).contains(rcMonitor)` OR (`QUNS_RUNNING_D3D_FULL_SCREEN` scoped to `hwnd == GetForegroundWindow()` covering monitor); Default Float → `owner != 0 && IsWindowVisible(owner)`, `WS_EX_DLGMODALFRAME`, `!WS_THICKFRAME`, or splash screens; else `Tile`.
+
+### 9.3 Geometry, Per-Monitor DPI v2, DWM Shadow Borders & Encapsulated Two-Pass Moves
+- **DPI Setup:** `PerMonitorV2` manifest + runtime `SetProcessDpiAwarenessContext` accepting `ERROR_ACCESS_DENIED` and asserting `AreDpiAwarenessContextsEqual(..., PER_MONITOR_AWARE_V2)`; populates `MonitorInfo { coord_space: Physical, scale_factor: effective_dpi / 96.0 }`.
+- **Guarded DWM Shadow Insets:** Compute `ShadowInsets = DWMWA_EXTENDED_FRAME_BOUNDS - GetWindowRect` ONLY when `!IsIconic && !IsZoomed && IsWindowVisible && dwm_cloaked == 0 && ext.w > 0 && ext.h > 0`, clamped to `0..=ceil(24.0 * scale)`, with provisional re-measure for zero-inset `WS_THICKFRAME` windows.
+- **Per-Window `SetWindowPos` & Win11 Snap Hygiene:** Reject `BeginDeferWindowPos`; clear Win11 Snap arranged state via `SetWindowPlacement(SW_SHOWNORMAL)` on adoption; detect `SPI_GETWINARRANGING`/FancyZones at startup; `SetWindowPlacement(WPF_ASYNCWINDOWPLACEMENT)` + `SetWindowPos` (`SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_ASYNCWINDOWPOS`; `SWP_NOSENDCHANGING` defaults OFF; `SWP_FRAMECHANGED` only on style/maximize change).
+- **Encapsulated Cross-DPI Pass 1 → Pass 2:** Fully encapsulated inside `aero-backend-windows` before emitting `ApplyOutcome::Applied` (never on `SWP_ASYNCWINDOWPOS` return!): Pass 2 triggers on `GetDpiForWindow == dst_dpi` (150ms fallback + 350ms verify re-measuring `ShadowInsets`; Brain raises cross-DPI `settle_deadline` to `600 ms`).
+- **Monitors & Auto-Hide Taskbar:** `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` + EDID (duplicate-serial fallback); pause topology sync across `PBT_APMSUSPEND` → `PBT_APMRESUMEAUTOMATIC` + 250ms debounce; shrink auto-hide taskbar edge by `ceil(2.0 * scale_factor)` px.
+
+### 9.4 Workspace Hiding, Virtual Desktop Coexistence, Focus Unlock & Zero-Privilege `0x2000` Child De-Escalation
+- **Build-Gated `IApplicationView::SetCloak` + `ITaskbarList2` + `IVirtualDesktopManager` (`v0.6.0` Complete):**
+  - Verified build allowlist (`RtlGetVersion` `17763..=26100`) + startup dummy-HWND self-probe.
+  - Bundle `IApplicationViewCollection`, `ITaskbarList2`, **AND `IVirtualDesktopManager`** inside `ComShellClients` recreated atomically by `ComInit::with_retry` on `TaskbarCreated`, `RPC_E_DISCONNECTED`, and `0x800706BA` — **shipped in `v0.6.0`** with full HWND re-sync and `ignore_cloak`/`ignore_hide` counters.
+  - Query `IVirtualDesktopManager::IsWindowOnCurrentVirtualDesktop(GA_ROOTOWNER)` (fail-open on error) to ignore other-desktop windows and immediately re-cloak `self_cloaked_hwnds` if Explorer bulk-uncloaks upon returning to Desktop 1. Retry `GetViewForHwnd` (2× 25ms); prefer `minimize` fallback over destructive `SW_HIDE` for Electron/tray apps.
+- **Anti-Cheat-Safe Focus Unlock:** Try `SetForegroundWindow(hwnd)` first; invoke `AERO_INPUT_TAG` zero-delta `SendInput(INPUT_MOUSE)` only on failure & non-fullscreen-game. Empty workspace focuses `GetShellWindow()`.
+- **Two-Tier UIPI & Zero-Privilege Child De-Escalation (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`):**
+  - Query foreign PIDs via `PROCESS_QUERY_LIMITED_INFORMATION`; non-`ui_access` portable/Scoop builds check `TokenElevation` and gracefully skip elevated windows.
+  - Official WiX v5 MSI (`--features ui_access` in `%ProgramFiles%\AeroSpaceRS\`, `0x2010` IL, zero UAC prompts): stamp `S:(ML;;NW;;;ME)` on ALL kernel objects. Spawn `exec-and-forget` / `exec-on-workspace-change` children via **Raymond Chen's `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` pattern**: open `explorer.exe` (`GetShellWindow()` PID) with `OpenProcess(PROCESS_CREATE_PROCESS, FALSE, explorer_pid)` (requires **zero special privileges** from `0x2010`, unlike `CreateProcessWithTokenW` which fails `1314` without `SeImpersonatePrivilege`!) and call `CreateProcessW(EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, bInheritHandles = FALSE)` with `STARTUPINFOEXW` carrying `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS = &hExplorer`. Child inherits Explorer's clean **`0x2000` / `TokenUIAccess = 0`** token while preserving custom `lpEnvironment` and `argv`! *(If Explorer is mid-restart, brief bounded retry then fail-closed; if enterprise EDR blocks `PROCESS_CREATE_PROCESS`, fall back to `IShellDispatch2::ShellExecute` / non-`uiAccess` `aerospace.exe` trampoline with an explicit diagnostic.)*
+- **Windows `VOLUME_CONTROL` (`v0.7.0`):** Standard Win32 CoreAudio COM (`IMMDeviceEnumerator` → `IAudioEndpointVolume`).
+
+---
+
+## 10. Security Threat Model & 2-Phase WAL 4-Layer Crash Recovery
+
+### 10.1 Threat Matrix & Concrete Mitigations
+| Threat | Attack Vector | Mitigation |
+|---|---|---|
+| **Socket squatting / `/tmp` symlink TOCTOU / UNC NTLM leak** | Pre-created `/tmp` socket, or `AEROSPACE_SOCKET=\\evil.host\pipe\x` | macOS: `getpwuid_r` `~/.local/state/aerospace-rs/s.sock` (fallback `_CS_DARWIN_USER_CACHE_DIR`, `0700` leaf `O_NOFOLLOW`, `fchmodat`). Linux: `$XDG_RUNTIME_DIR` → `/run/user/<uid>` → `$XDG_STATE_HOME`. Windows: Named Pipe instance #0 `first_pipe_instance(true)` + SDDL `D:(A;;GA;;;<SID>)S:(ML;;NW;;;ME)` + reject non-`\\.\pipe\` `AEROSPACE_SOCKET`. |
+| **Untrusted local IPC / `v1` downgrade / Tokio token poison / secret leakage** | `v1` downgrade bypassing session token; spoofed server stealing token; `ImpersonateNamedPipeClient` across `.await`; `--read-only` dumping env secrets | Hard-reject `v1` & `--compat-tmp-socket` when `require-session-token = true`; **mutual peer auth** (server & CLI verify peer UID/SID; Windows reads 4-byte version first, verifies via non-`async` `!Send` `RevertGuard` + `OpenThreadToken(OpenAsSelf=TRUE)`, CLI checks `GetSecurityInfo` owner SID before writing); Linux Wayland bridges verified via D-Bus `GetConnectionUnixProcessID`; explicit `--read-only` allowlist forbidding `list-exec-env-vars`, `trigger-binding`, `run-callback`. |
+| **IPC & parser DoS** | 4 GiB frame, `((((...))))` stack overflow, `trigger-binding` cycle, 64 stalled RPC readers, slow `subscribe` reader | `1 MiB` request / `16 MiB` response caps, 5s read **AND write** timeouts, max AST depth `64`, max recursion `16`, max 1024 cmds/tx, per-subscriber 256-slot `RingBuf + Notify` dropping oldest. |
+| **Shell injection, FD inheritance & `0x2010` IL leakage** | Untrusted title in shell string; leaked IPC/pipe FDs; `uiAccess` children running at `0x2010` | Zero string interpolation (env vars `AEROSPACE_*` only); `CLOEXEC` / `bInheritHandle = FALSE` / `POSIX_SPAWN_CLOEXEC_DEFAULT`; detach children (`setsid` / `CREATE_NEW_PROCESS_GROUP`) + reaper; Windows `ui_access` spawns children via `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` on `explorer.exe` (`0x2000`, `TokenUIAccess = 0`). |
+| **Regex DoS on window titles** | Backtracking regex on crafted webpage title | Rust `regex` crate (linear $O(n)$ guarantee). |
+| **Torn journal / recycled handle / visible-window clobber** | Partial crash write, recycled HWND/CGWindowID/XID, or crash-after-unhide | 2-phase atomic `O_EXCL` temp + `rename` WAL with BLAKE3 torn-write checksum (OS `0700`/SID ACLs form tamper boundary); verify `os_boot_id` + dead `daemon_pid` + `(handle, pid, process_start_time)` on **all 3 OSes**; macOS idempotent read-before-restore + persisted `visible_rect` clamping. |
+
+### 10.2 2-Phase WAL 4-Layer Crash-Recovery Architecture (All 4 Backends Covered!)
+
+1. **Layer 1 — 2-Phase Page-Cache Atomic Write-Ahead Log (`recovery.json`):**
+   - Paths: macOS `~/Library/Application Support/io.aerospace-rs/recovery.json`; Linux `${XDG_STATE_HOME:-$HOME/.local/state}/aerospace-rs/recovery.json`; Windows `%LOCALAPPDATA%\AeroSpaceRS\recovery.json` (`FILE_SHARE_READ|DELETE` + bounded rename retry).
+   - **2-Phase Lifecycle:** (1) `PlanCoordinator` awaits `< 0.2 ms` page-cache atomic `write` + `rename` WAL **before** dispatching Stage B Hides (fail-safe: aborts hides if WAL fails); (2) after Stage A Show succeeds (including show-only plans & `enable off`), issues a non-blocking follow-up WAL prune removing newly visible windows.
+   - Schema: `{ schema_version, daemon_pid, os_boot_id, wal_seq, updated_at_ms, monitors: [{ display_id, visible_rect }], entries: [{ handle, pid, process_start_time, restore_rect, parked_corner_pos?, hide_method, taskbar_removed }], blake3_hex }`. Zero window titles stored.
+2. **Layer 2 — Platform-Native Out-of-Process Watchdogs & Wayland In-Compositor Auto-Restore:**
+   - **macOS (TCC-Safe Zero-AX Pipe Monitor!):** Dedicated signed `AeroSpaceRS.app/Contents/MacOS/aerospaced-watchdog` (`setpgid(0, 0)`, immune to `killall AeroSpaceRS`, **zero AX & zero AppKit calls!**). Pipe created single-threaded with `FD_CLOEXEC` on both ends and watchdog spawned via `posix_spawn(POSIX_SPAWN_CLOEXEC_DEFAULT)` duping `read_fd` to FD 3. Parent writes `b'C'` ONLY when `restore_all_windows_blocking` returns `failed == 0`. On `EOF`, watchdog acquires non-blocking `flock(<resolved_lock_path>)` (exiting if a restarted daemon holds it!) and launches **`/usr/bin/open -g -n <canonical_enclosing_app_bundle> --args --recover-only`** (derived from `current_exe() -> ../../..`, never `-a AeroSpaceRS`; sibling `aerospaced --recover-only` in unbundled dev) — spawning a **self-responsible** `AeroSpaceRS.app` process whose `CFBundleExecutable` directly satisfies `TCC.db`! Inside `--recover-only`: minimal `NSApplication::sharedApplication()` check-in, `proc_pidinfo` `process_start_time_us` check, parallel per-PID `_AXUIElementGetWindow`, and **idempotent read-before-restore** (read live `AXPosition`+`AXSize`; apply `Size → Position → Size` + EUI guard ONLY if actually near `parked_corner_pos` or `< 50%`/`< 40px` onscreen, clamped against persisted `visible_rect`, fallback `CGDisplayBounds` with `top += 40` notch/menubar inset!). If daemon startup hits `EWOULDBLOCK` on `flock` and `s.sock` returns `ECONNREFUSED`/`ENOENT` (watchdog recovering), daemon retries `flock` up to `3 s`.
+   - **Linux X11:** Inherited-pipe `--watchdog` (`setpgid(0, 0)`, single-threaded `FD_CLOEXEC` pipe) acquiring non-blocking `flock`, connecting to `$DISPLAY`, verifying surviving XIDs via `get_window_attributes`, calling `map_window` + `WM_STATE = NormalState` + removing `_NET_WM_STATE_HIDDEN`.
+   - **Linux Wayland (GNOME & KDE):** Both `bridges/gnome-shell/` and `bridges/kwin-plasma6/` run an in-compositor **3-second disconnect grace timer** restoring `hiddenByAerospace`, clearing `skipTaskbar`/`skipSwitcher`/`skipPager`, popping modals, and ungrabbing shortcuts (KDE explicitly calls `org.kde.kglobalaccel` `unregister` + `cleanUp` via `KWin.DBusCall`!).
+   - **Windows:** `aerospaced.exe` branches on `--watchdog` / `--recover-only` **before** acquiring `Local\AeroSpaceRS-SingleInstance`. Spawned via **`ShellExecuteExW`** (STA COM `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`, **`SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`** when `TokenUIAccess == 1`; `CreateProcessW` when `TokenUIAccess == 0`) passing `--watchdog --parent-pid <pid> --parent-creation-time <u64>` with a startup ready-event (`S:(ML;;NW;;;ME)`). Initializes STA COM, validates `GetProcessTimes`, blocks on `WaitForSingleObject(parent, INFINITE)`, exits if `GetSystemMetrics(SM_SHUTTINGDOWN) != 0`, `CleanExit` signaled, or non-blocking `WaitForSingleObject(SingleInstanceMutex, 0)` shows a restarted daemon; otherwise uncloaks (2s cap) + `ShowWindowAsync(SW_SHOWNA)` + `ITaskbarList2::AddTab` + clears border colors for verified `(hwnd, pid, creation_time)` entries.
+3. **Layer 3 — In-Process Clean Shutdown & Safe Panic Hooks:**
+   - Clean shutdown (GCD signal source on macOS, `signal-hook` thread on Linux, `WM_CLOSE` / `ENDSESSION_CLOSEAPP` / tray Quit on Windows) calls `restore_all_windows_blocking(>= 1500ms)` from an `ArcSwap` flat handle snapshot, emitting clean-exit sentinel **only when `failed == 0`**.
+   - `std::panic::set_hook`: macOS/Linux X11 log backtrace, leave `recovery.json` intact, and abort cleanly to Layer 2 watchdog (zero worker self-deadlock!). Windows spawns a fresh dedicated STA thread (500ms budget), leaving `CleanExit` unsignaled on partial failure so `--watchdog` finishes recovery.
+4. **Layer 4 — Startup Sweep & Thin-CLI `aerospace recover-windows`:**
+   - Startup sweep restores surviving `recovery.json` before initial enumeration.
+   - `aero-cli` (`aerospace recover-windows`) never links OS-windowing/D-Bus crates:
+     - **macOS:** Resolves exact bundle path from `canonicalize(current_exe())` (fallback `/Applications/AeroSpaceRS.app` → `~/Applications/AeroSpaceRS.app`, or sibling `aerospaced` in dev) and executes **`open -g -n -W <exact_bundle_path> --args --recover-only --status-file <state_dir>/recover-<pid>.json`**, reading the `0600` status JSON to print results and propagate real exit code `0 | 2` (`AXIsProcessTrusted()` checked inside `AeroSpaceRS --recover-only`).
+     - **Linux (X11, GNOME, KDE):** Invokes `aerospaced --recover-only` (X11 remaps from WAL; GNOME calls `org.aerospace_rs.GnomeBridge.RecoverWindows()`; KDE writes `0600` temp `.js` in `$XDG_RUNTIME_DIR/aerospace-rs/` → `org.kde.KWin /Scripting loadScript(path, name) -> id` → `/Scripting/Script<id> run()` → `stop()` → `unloadScript(name)` + `kglobalaccel` cleanup).
+     - **Windows:** Invokes `aerospaced.exe --recover-only --status-file <path>` (via `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI` + `WaitForSingleObject` on `uiAccess` installs, direct `CreateProcessW` on portable installs) and propagates status JSON + exit code.
+
+---
+
+## 11. Build, Signing, Packaging & Distribution Pipeline
+
+| Platform | Architectures | Signing & Trust | Distribution Artifacts | Critical Packaging Invariants |
+|---|---|---|---|---|
+| **macOS** | `aarch64` + `x86_64` (`lipo` universal) | Apple Developer ID Application + Hardened Runtime (**strictly inside-out `codesign`**, never `--deep`!) + `xcrun notarytool` + `xcrun stapler validate` | `AeroSpaceRS.app` (containing `AeroSpaceRS`, zero-AX `aerospaced-watchdog`, `aerospace` CLI) inside `.dmg`, Homebrew Cask | `LSUIElement = YES`, `app-sandbox = false`; Team ID Designated Requirement preserves TCC across upgrades; warn on `SMAppService` `RequiresApproval` or running outside `/Applications`. |
+| **Linux** | `x86_64`, `aarch64` | GPG-signed repos/tarballs; EGO (`shexli`, `"user"` mode) & KDE Store compliance | `.deb`, `.rpm`, AUR `PKGBUILD`, Nix Flake + `/usr/share/xsessions/aerospace.desktop` + `systemd --user` unit (`StartLimitIntervalSec=60s`, `StartLimitBurst=3`, `RestartSec=5s`) + `bridges/{gnome-shell,kwin-plasma6}` | Zero `libxcb`/`libxkbcommon` link (100% pure-Rust `x11rb` + `xkeysym`); pure-Rust `zbus`; `metadata.json` shell-version list (`46–51`) strictly matches CI-verified containers. |
+| **Windows** | `x86_64`, `aarch64` | Authenticode + RFC3161 SHA-256 via **Azure Artifact Signing** *(or approved fallback CA — **SignPath Foundation** OSS signing or **SSL.com eSigner / DigiCert KeyLocker** OV cloud HSM — verified before `v0.6.0`!)* | **Dual Artifacts:** (1) WiX v5 `.msi` (`--features ui_access`, `%ProgramFiles%\AeroSpaceRS\`, WinGet); (2) Portable `.zip` (**without** `ui_access`, Scoop) | Mandatory `ui_access` split; sign `.exe`s before `.msi`, then sign `.msi`; MSI `start-at-login` uses verified Logon Task / shell-launcher preserving `TokenUIAccess == 1` (cleaned on uninstall); WiX pre-`InstallValidate` graceful stop + `WM_CLOSE` (waits up to 2s for `--watchdog` exit). |
+
+---
+
+## 12. 5-Layer Verification Plan & Calibrated Performance Budgets
+
+### 12.1 5-Layer Verification Pyramid
+
+| Layer | Target Crates / Scope | Execution Environment | Cadence & Budget | Key Assertions |
+|---|---|---|---|---|
+| **L1: `proptest` State-Machine Invariants** | `aero-core` | `ubuntu`/`macos`/`windows` (no GUI) | Every PR (`256` cases, `< 5s`); Nightly (`10,000` cases) | Random 50–500 op streams (lifecycle, tombstones, `PendingTransition`, tree ops, shrink/saturation `resize`, monitor hotplug, lock/unlock). Asserts **`I1`–`I10`**, exact zero-overlap pixel partitioning (incl. odd gaps & mixed DPI), determinism, and `closed_windows_cache` restoration. |
+| **L2: Golden Snapshots, Upstream Ports & Dump Corpora** | `aero-core`, `aero-config`, `aero-cli-args`, `aero-ipc`, `aero-classify` | All 3 OSes (no GUI) | Every PR (`< 30s`) | All ~49 ported upstream suites in parallel; `insta` snapshots; offline classifier replay against **137+ `ax-dumps/`**, **`x11-dumps/`**, **`wayland-dumps/`**, **`win32-dumps/`**; 5-profile `[os.*]` matrix; JS/QML `eslint` + GNOME `shexli`. |
+| **L3: Upstream Differential Oracle** | `aero-config`, `aero-core`, `aero-cli-args` vs. `nikitabobko/AeroSpace` | Hosted `macos-15` (pinned Swift 6.2 via `setup-xcode`, `.build/` cached by upstream SHA) | **Every PR touching core/config/CLI (`< 60s`)** & Nightly | Minimal maintained patch on upstream `MonitorInfo.swift`/`TestWindow.swift` (multi-monitor arrays + `setAxFrame` rect recorder + JSON stdout dumper); diffs tree, focus, physical rects, exit codes against §1.3 allowlist. |
+| **L4: Adversarial `MockPlatformBackend` + `SimClock` + `cargo-fuzz`** | `aero-daemon`, `aero-ipc`, `aero-config`, `aero-cli-args` | All 3 OSes (no GUI) | Every PR (`< 25s` mock + `60s` fuzz smoke from `v0.1.0`); Nightly `15m/target` fuzz | Echo storms, rapid `tx_gen` resizes, suspended `ShellTransaction` concurrency, focus ping-pong, `min_size` clamps, `Hidden`→show unclamp, WAL error fail-safe, mid-apply `WindowGone` & tab remap, hung apps, UIPI `AccessDenied`, `v1` token-downgrade, 4 GiB frame, `((((...))))` depth cap, stalled `RingBuf` subscriber. |
+| **L5: Real-OS E2E Harnesses** | Full daemon + CLI + OS APIs | • **Linux X11 (Every PR, ~60s):** `Xvfb + RANDR + XTEST` dual-monitor (`xrandr --setmonitor`) + `x11rb` dummy clients<br>• **Linux Wayland (PR on `bridges/` & Nightly, ~4m):** Prebuilt GHCR containers (`dbus-run-session`, LLVMpipe) running `gnome-shell --wayland --headless --virtual-monitor 1920x1080 --virtual-monitor 1280x720` (latest stable PR; **GNOME 46 [Ubuntu 24.04]–51 + Rawhide nightly**) & `kwin_wayland --virtual --output-count 2 --width 1920 --height 1080` + virtual input injectors (`Clutter.Seat.create_virtual_device` / `kglobalaccel` D-Bus)<br>• **macOS (Nightly/Pre-release):** Self-hosted Apple Silicon Tart VM (auto-logged-in Aqua GUI, SIP **enabled**, TCC granted **only** to `AeroSpaceRS.app` via pre-authorized CI cert, **`CGVirtualDisplay` dual-monitor helper**, native Cocoa fixtures, asserting `CGPreflightScreenCaptureAccess() == false`, `kill -9` & `killall AeroSpaceRS` TCC recovery, zero visible-window clobber)<br>• **Windows:** (a) hosted `windows-latest` PR smoke (Named Pipe SDDL, **Low-IL/AppContainer rejection**, **`SECURITY_IDENTIFICATION` SQOS + 4-byte pre-read + High-IL auth**, `first_pipe_instance` loop, **`AEROSPACE_SOCKET=\\127.0.0.1\pipe\x` UNC rejection**, **`--watchdog`/`--recover-only` mutex coexistence**, manifest checks); (b) nightly interactive test-signing VM (`IddSampleDriver` 100%/150% multi-DPI, DWM/COM cloaking, `explorer.exe` kill+restart, Virtual Desktop switch, `TerminateProcess` watchdog); (c) Secure-Boot Release VM verifying real Authenticode MSI **`TokenUIAccess == 1`**, **`exec-and-forget` child `IL == 0x2000 && TokenUIAccess == 0` + custom env vars**, **logon autostart `TokenUIAccess == 1`**, **elevated-window watchdog uncloak**, and WiX upgrade/uninstall. | PR (X11 + Win smoke + latest Wayland) & Nightly (Full 3-OS) | Real tiled geometries within `1px` tolerance, struts, CSD/DWM shadow math, cross-DPI two-pass moves, modal hotkeys, `--replace` yield, `kill -9`/`TerminateProcess` WAL + watchdog recovery. Commercial apps (`Chrome`, `VS Code`, `JetBrains`, `Steam`, `Zoom`) validated on a documented physical-hardware pre-release checklist. |
+
+### 12.2 Calibrated Performance & Resource Budgets
+- **CLI cold-start + IPC round-trip (`aerospace workspace 2`):** `< 5 ms` p95 (Unix UDS & Windows Named Pipe).
+- **Brain actor synchronous transaction (reduce + normalize + layout + diff):** `< 0.5 ms` p99 (≤ 100 windows).
+- **WAL atomic page-cache write (Stage B gate):** `< 0.2 ms` p99.
+- **End-to-end hotkey → OS apply dispatch:** `< 16 ms` p95 (macOS Carbon, X11, GNOME, KDE `zbus` `kglobalaccel`, Windows `WH_KEYBOARD_LL`).
+- **Windows `WH_KEYBOARD_LL` callback execution:** `< 5 µs` p99 (zero `SendInput` on hook thread; telemetry warning > `10 ms`; OS eviction floor ~`300 ms`); dedicated `0xE8` injector wakeup `< 100 µs`.
+- **Idle CPU:** **`< 0.1%`** (zero tight polling sleeps; coarse maintenance timers suspended during screen lock or 0 managed windows).
+- **Calibrated Private Memory Budgets (50 windows / 15 apps):**
+  - **Linux (X11 / Wayland daemon):** `< 15 MB` PSS/RSS.
+  - **macOS (`AeroSpaceRS.app`):** `< 40 MB` `phys_footprint` (256–512 KiB AX worker stacks & 30s idle helper reaping).
+  - **Windows (`aerospaced.exe`):** `< 45 MB` Private Working Set.
+
+---
+
+## 13. Detailed Versioned Roadmap (`v0.1.0` → `v1.0.0`) & Risk Register
+
+### 13.1 Milestone Breakdown (macOS → Linux → Windows)
+
+- **`v0.1.0` — Pure Core, Config, Shell & Mock Foundation:**
+  - `aero-core` (`SlotMap`, `I1`–`I10`, tombstones, `PendingTransition`, 3-subpass normalization, DPI-aware proportional `tiles`/`accordion`, symmetric water-filling `resize`, exact `FloatingFocusProjection`, Geometry & Focus Echo FSMs with `SimInstant`), `aero-config` (all 26 root keys, `[]` swallow preserved, 5-profile `[os.*]`, sequential `mode.<name>.unbind`, dual keymaps), `aero-cli-args` (core command AST, exact shell grammar, depth caps, `%{format-var}`), `aero-ipc` (hardened Unix UDS `v1`/`v2`, ring-buffer `subscribe`), `aero-cli`, `aero-daemon` (2-lane Brain actor + `PlanCoordinator`), `MockPlatformBackend` (`aero-platform`) + `SimClock`, and day-1 `cargo-fuzz` harnesses.
+  - *Exit Gate:* L1, L2 (ported upstream core/config/wire tests), L4 adversarial fault injection, and `cargo-fuzz` smoke green on macOS, Linux, and Windows CI.
+- **`v0.2.0` — macOS Alpha (First Live OS):**
+  - `aero-classify::macos` (all 137+ `ax-dumps/` green across all CI OSes); minimal `AeroSpaceRS.app` (`LSUIElement = YES`, local dev signing) + `AXIsProcessTrustedWithOptions` startup gate.
+  - `aero-backend-macos` (`objc2`, 2-bucket coalescing per-PID AX workers with 256–512 KiB stacks, 1s timeout + 750ms discrimination, batch `AXEnhancedUserInterface` with `needs_eui_restore` + `Size→Pos→Size`, `tiling_height_inset = 1`, Dock-aware corner parking + Zoom quirk, Stage 0 `CGEventSourceButtonState` tab-drag deferral, Carbon hotkeys + `OSStatus` checks + `IsoSection`, unified `focus_gen`/`FocusApplied` + `ActivateIgnoringOtherApps`, `Cmd+Tab` unhide, `move-mouse`, proactive `closed_windows_cache`, GCD signal shutdown, 2-phase WAL + zero-AX `aerospaced-watchdog` [`posix_spawn` pipe] → `/usr/bin/open -g -n <canonical_bundle> --args --recover-only` with idempotent read-before-restore + `--status-file`), core live commands.
+  - *Exit Gate:* Daily-drivable single/multi-monitor macOS; all 137+ `ax-dumps/` pass; zero echo storms on Safari/Chrome/VS Code/Ghostty; `kill -9` & `killall AeroSpaceRS` restore 100% of hidden windows without clobbering visible windows.
+- **`v0.3.0` — macOS Beta (Drop-In Upstream Parity):**
+  - Full 45-command parity (incl. `volume [--no-gui]` via `objc2-audio-toolbox` `VirtualMainVolume` + `NSPanel` HUD, `debug-windows`, `macos-native-*`, `eval`, `test`/`test-not`, `subscribe`), one-sided multi-level mouse drag-resize, drag-to-swap, `visible_workspace`-scoped FFM, `leftMouseDown` click tracking, full `[[on-window-detected]]` + 500ms title hydration, `automatically-unhide-macos-hidden-apps`, `experimental-native-tabs` (atomic `WindowHandleRemapped` + observer/WAL transfer), 2× Retina tray + non-`main` mode escape, Secure Input IOKit HUD, `SMAppService`, 200ms `auto-reload-config`, inside-out Developer ID signing + notarization + Homebrew Cask.
+  - *Exit Gate:* **L3 Differential Oracle** (pinned Swift 6.2 driver) green with 0 unallowlisted divergences; L5 Tart Aqua VM + `CGVirtualDisplay` E2E green (asserting `CGPreflightScreenCaptureAccess() == false` & TCC-isolated `kill -9` recovery); unmodified `~/.aerospace.toml` runs verbatim.
+- **`v0.4.0` — Linux X11 Production Backend:**
+  - `aero-classify::x11` + `x11-dumps/`; `aero-backend-linux-x11` (100% pure-Rust `x11rb::rust_connection::RustConnection` + `xkb::get_map` + `xkeysym` — zero `libxcb`/`libxkbcommon`!, `WM_S0` `--replace` + `SelectionClear`, `MapRequest` + `ConfigureRequest` + synthetic `ConfigureNotify`, `wait_for_event_with_sequence()`, 4 ICCCM focus models with fresh server timestamps, root-relative `_NET_WM_STRUT_PARTIAL`, `_GTK_FRAME_EXTENTS`, `Xft.dpi` scaling, mapped `INPUT_ONLY` `wm_check_win`, focus-before-unmap, `UnmapWindow` + synthetic `UnmapNotify` state machine, inherited-pipe Linux `--watchdog`, lock-mask XKB Group-0 `XGrabKey`, `XGrabButton(Button1)` + RAII `REPLAY_POINTER`, drag-to-swap/resize, `warp_pointer` + sequence-filtered `EnterNotify`, `/usr/share/xsessions/aerospace.desktop`, `$XDG_RUNTIME_DIR` IPC + mutual `SO_PEERCRED`).
+  - *Exit Gate:* L5 `Xvfb + RANDR + XTEST` dual-monitor E2E (incl. `--replace` and `kill -9` watchdog recovery) passing on every PR.
+- **`v0.5.0` — Linux Wayland Support (GNOME & KDE Bridges):**
+  - Session auto-detection (`org.gnome.Shell`/`org.kde.KWin` D-Bus before `DISPLAY`), `systemd --user` unit (`StartLimitIntervalSec=60s`, `StartLimitBurst=3`, `RestartSec=5s`), `aero-classify::wayland` + `wayland-dumps/`, `aero-backend-linux-wayland` async reconciler + multi-signal Linux lock watcher, Linux `VOLUME_CONTROL` (PipeWire/PulseAudio).
+  - GNOME Shell 46–51 ESM bridge (EGO `"user"`-mode compliant, `compat.js` with `global.stage.context`, `Main.wm.skipNextEffect`, `grab_accelerator(flags)` + `allowKeybinding` cleanup + `--resolve-conflicts`, `Main.pushModal(grab)` + `ModalAck`, drag-to-swap/resize, D-Bus-PID-authenticated `gnome-bridge.sock`, 3s disconnect auto-restore + `RecoverWindows()`, native `PanelMenu.Button`).
+  - KDE Plasma 6 KWin `declarativescript` bridge (`main.qml`, `KWin.Workspace`, 2 `KWin.DBusCall` slots, `zbus` epoch/replay `PollCommands` with 10–15s heartbeat + D-Bus-PID auth, dynamic hotkeys via `zbus` `org.kde.kglobalaccel` `0x6` `SetPresent | NoAutoloading` + 4-int padded keys + crash cleanup, `window.tile = null`, `window.desktops = [Workspace.desktops[0]]`, `skipTaskbar`/`skipSwitcher`/`skipPager`, `Qt.callLater()` focus, 3s disconnect auto-restore + `/Scripting/Script<id>` recovery, `ksni` tray, opt-in `[os.linux.kde] modal-overlay`).
+  - `.deb`/`.rpm`/AUR/Nix Flake + `aerospace install-bridge (gnome|kde)`.
+  - *Exit Gate:* L5 prebuilt GHCR headless `gnome-shell` (46–51) & `kwin_wayland` E2E green; `shexli`/ESLint clean; shared macOS+Linux dotfile verified.
+- **`v0.6.0` — Windows Alpha (Win32 / DWM / Named Pipes):**
+  - `aero-classify::win32` + `win32-dumps/` (4-stage opt-out, `IVirtualDesktopManager` `GA_ROOTOWNER` + fail-open, `ApplicationFrameHost` UWP, WinUI 3, `NAMECHANGE` 500ms hydration, corrected fullscreen math, Win11 Snap blocklist).
+  - `aero-backend-windows`: 6-range `SetWinEventHook`, hidden top-level broadcast window (**`WM_CLOSE` + `ENDSESSION_CLOSEAPP` clean shutdown & `WTS_SESSION_UNLOCK`/`EVENT_SYSTEM_DESKTOPSWITCH` hook/modifier recovery in `v0.6.0`!**), STA COM pump, 5s reaper, UIPI-safe foreign-PID `GetWindowTextW`, `PerMonitorV2` + guarded `DWMWA_EXTENDED_FRAME_BOUNDS` + per-window `SetWindowPos` (`SWP_NOSENDCHANGING` off) + encapsulated cross-DPI Pass 1→2 + DPI-scaled auto-hide taskbar guard.
+  - Build-gated `IApplicationView::SetCloak` + `ITaskbarList2` + **`TaskbarCreated` full re-sync + `ComInit::with_retry` (incl. `IVirtualDesktopManager`) in `v0.6.0`** + Virtual Desktop coexistence + `ignore_cloak`/`ignore_hide` FSM.
+  - Dedicated `WH_KEYBOARD_LL` thread + normalized Set-1 scan-code `ArcSwap` table + `GetAsyncKeyState` clear-only self-healing + full `AltGr` guard (`VK_LCONTROL`+`VK_RMENU`) + dedicated `THREAD_PRIORITY_HIGHEST` `0xE8` injector + `suppressed_keys` + repeat policy; anti-cheat-safe `SendInput` focus unlock; split GUI/console exes over two-stage Named Pipes (non-`async` `ImpersonateNamedPipeClient(OpenAsSelf=TRUE)` post-4-byte-read + CLI `GetSecurityInfo`); pre-mutex `--watchdog`/`--recover-only` dispatch + `ShellExecuteExW` (`SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`) + atomic WAL; `pwsh`→`powershell.exe` `[exec]` auto-resolution; graceful UIPI skip.
+  - *Exit Gate:* L2 `win32-dumps/` + L5 hosted `windows-latest` Named Pipe SDDL/Low-IL/SQOS/High-IL/first-instance/UNC/mutex smoke tests green; `TerminateProcess` watchdog & `explorer.exe` restart restore 100% of windows.
+- **`v0.7.0` — Windows Beta (Feature Parity & Signed Packaging):**
+  - Full Windows parity: mouse drag-to-swap/resize, `focus-follows-mouse`, `move-mouse`, `volume` (Win32 CoreAudio `IAudioEndpointVolume`), `tray-icon` (`ThreadBound`), `on-window-detected` Win32 `FormatVar`s.
+  - Authenticode-signed (Azure Artifact Signing / SignPath / eSigner — verified before `v0.6.0`) dual artifacts: WiX v5 MSI (`--features ui_access`, **`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`** Explorer-token `0x2000` child de-escalation, verified logon task / autostart yielding `TokenUIAccess == 1`, WiX pre-`InstallValidate` clean stop, WinGet) + non-`ui_access` portable ZIP (Scoop).
+  - *Exit Gate:* Interactive multi-DPI VM (`IddSampleDriver`) E2E + Secure-Boot signed-MSI Release VM verifying `TokenUIAccess == 1`, child `0x2000` de-escalation + custom env vars, logon autostart, elevated-window watchdog uncloak, and clean upgrade/uninstall.
+- **`v0.8.0` — Cross-Platform Hardening, Security Audit & RC:**
+  - Full security audit across IPC mutual auth, `AEROSPACE_SOCKET`, `uiAccess` de-escalation, D-Bus PID bridge verification, `--read-only`, and 2-phase WAL recovery; 24h multi-OS soak tests + extended `cargo-fuzz` campaign + performance budget enforcement across all 3 OSes.
+  - *Exit Gate:* All 5 verification layers green on all 3 OSes; zero fuzz crashes, zero handle/memory leaks in 24h soak, zero P0/P1 issues.
+- **`v1.0.0` — General Availability (Stable Release):**
+  - Frozen compatibility guarantees (`config-version = 2` + 5-profile `[os.*]`, CLI flags/exit codes, `v1`/`v2` IPC & `subscribe` JSONL), official release channels across all 3 OSes, migration guide & cross-OS dotfile cookbook.
+  - *Exit Gate:* RC passes 100% automated CI gates + physical-hardware multi-monitor manual sign-off checklist across macOS, Linux (X11/GNOME/KDE), and Windows 10/11.
+
+### 13.2 Top Risks & Mitigations
+| Risk | Severity | Impact | Mitigation |
+|---|---|---|---|
+| **GNOME 6-month extension API churn** | High | Bridge breaks on Fedora/Ubuntu upgrades | Isolate all Mutter/Shell calls in `compat.js` (`global.stage.context`, `Mtk.Rectangle`); use official `Main.wm.skipNextEffect` & EGO `"user"` mode; run prebuilt GHCR container matrix across GNOME 46–51 + Rawhide nightly. |
+| **KDE `kglobalaccel` wire/crash sensitivity** | High | Malformed `QKeySequence` crashes `kwin_wayland` (`SIGABRT`) or leaves hijacked keys | Always send `0x6` (`SetPresent \| NoAutoloading`) + 4-int padded `[qt_key, 0, 0, 0]`; clean up `"aerospace-rs"` component in KWin 3s disconnect recovery, `recover-windows`, and daemon startup. |
+| **Windows `IApplicationView` COM change in future Win11 build** | Medium | Cloak hiding crashes or stops working | Verified OS build allowlist (`RtlGetVersion`) + startup dummy-HWND probe + automatic fallback to `minimize`; `ComInit::with_retry` (incl. `IVirtualDesktopManager`) + `TaskbarCreated` full re-sync. |
+| **Windows Authenticode CA eligibility (`uiAccess` hard-fails unsigned)** | High | Blocks MSI distribution channel | Complete CA validation before `v0.6.0` (Azure Artifact Signing, SignPath Foundation OSS, or SSL.com eSigner / DigiCert KeyLocker) + verify `TokenUIAccess == 1` & child `0x2000` de-escalation in Secure-Boot Release VM. |
+| **macOS TCC Accessibility breakage on updates or crash recovery** | High | Users think WM broke or watchdog/CLI hits `kAXErrorAPIDisabled` | Inside-out Apple Developer ID signing + notarization (Team ID Designated Requirement), zero-AX `aerospaced-watchdog` launching `/usr/bin/open -g -n <canonical_bundle> --args --recover-only`, exact-bundle `--status-file` CLI delegation. |
+| **Windows `WH_KEYBOARD_LL` eviction, `AltGr` clash, or stuck modifiers** | High | Dead hotkeys, broken European typing, or rogue typing after UAC/`Win+L` | Isolated `THREAD_PRIORITY_HIGHEST` hook thread + normalized Set-1 scan-code `ArcSwap` table (`< 5 µs`) + clear-only `GetAsyncKeyState` + full `AltGr` guard + dedicated `0xE8` injector thread + `WTS_SESSION_UNLOCK` reinstall. |
+| **Stranded or clobbered windows after crash** | Critical | Severe UX failure (missing or displaced user windows) | 2-phase page-cache atomic WAL + non-blocking fail-safe `PlanCoordinator` + idempotent read-before-restore on macOS + platform-native watchdogs / 3s Wayland in-compositor auto-restore + `recover-windows`. |
+| **Upstream AeroSpace spec drift during build** | Medium | Subtle incompatibility with newer user configs | Pin upstream baseline commit in `tests/differential/`, track upstream changelog, and gate core/config/CLI PRs on L3 Swift 6.2 differential oracle. |
