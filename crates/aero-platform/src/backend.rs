@@ -1,0 +1,621 @@
+//! `PlatformBackend` trait, non-blocking layout plan ops, platform events, and L1/L4 mock backend
+//! (TDD.md §6.1–§6.3, §10.2).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+
+use crate::{
+    BackendCapabilities, CompiledKeymap, MonitorInfo, PlatformError, PlatformWindowHandle, Point,
+    Rect, SimInstant, Size,
+};
+
+/// Correlation token tying an off-Brain async platform RPC back to its suspended `ShellTransaction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CommandToken(pub u64);
+
+/// Strategy used by a platform backend to hide windows belonging to inactive workspaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HideMethod {
+    /// macOS offscreen corner parking (leaves 1px corner anchor).
+    CornerPark,
+    /// Linux X11 `UnmapWindow` + `IconicState` + `_NET_WM_STATE_HIDDEN`.
+    X11Unmap,
+    /// Linux Wayland compositor minimize (`skipNextEffect` / `skipTaskbar`).
+    WaylandMinimize,
+    /// Windows `IApplicationView::SetCloak` + `ITaskbarList2::DeleteTab`.
+    Win32Cloak,
+}
+
+/// Phase 1–2 layout operation (unhide if needed, then move/resize to `target_rect`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowShowMoveOp {
+    pub handle: PlatformWindowHandle,
+    pub tx_gen: u64,
+    pub topology_epoch: u64,
+    pub unhide: bool,
+    pub target_rect: Rect,
+    /// Set when the window crosses monitors with differing scale factors (raises settle window).
+    pub cross_dpi_move: bool,
+}
+
+/// Phase 3 workspace-hiding operation (dispatched ONLY after WAL confirms `wal_seq`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowHideOp {
+    pub handle: PlatformWindowHandle,
+    pub tx_gen: u64,
+    pub topology_epoch: u64,
+    pub method: HideMethod,
+    /// Target corner anchor when `method == HideMethod::CornerPark`.
+    pub park_position: Option<Point>,
+    /// Safe visible rect persisted to WAL for crash-recovery restoration.
+    pub restore_rect: Rect,
+}
+
+/// Phase 4 OS focus operation carrying unified monotonic `focus_gen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusOp {
+    pub target: Option<PlatformWindowHandle>,
+    pub focus_gen: u64,
+    pub raise: bool,
+}
+
+/// Volume control request (`volume up/down/set/mute/unmute/mute-toggle`, TDD.md §6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VolumeOp {
+    Up { step: u8, show_gui: bool },
+    Down { step: u8, show_gui: bool },
+    Set { percent: u8, show_gui: bool },
+    Mute { show_gui: bool },
+    Unmute { show_gui: bool },
+    MuteToggle { show_gui: bool },
+}
+
+/// Crash-recovery entry persisted in the 2-phase atomic WAL (TDD.md §10.2).
+///
+/// Intentionally stores ZERO window titles or private content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryEntry {
+    pub handle: PlatformWindowHandle,
+    pub pid: u32,
+    pub process_start_time: u64,
+    pub restore_rect: Rect,
+    pub parked_corner_pos: Option<Point>,
+    pub hide_method: HideMethod,
+    pub taskbar_removed: bool,
+}
+
+/// Result returned by bounded synchronous clean-shutdown restoration (TDD.md §10.2 Layer 3).
+///
+/// The clean-exit watchdog sentinel is emitted ONLY when `failed == 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RestoreSummary {
+    pub restored: usize,
+    pub failed: usize,
+}
+
+impl RestoreSummary {
+    pub const fn all_restored(self) -> bool {
+        self.failed == 0
+    }
+}
+
+/// Pure, immutable layout diff emitted by `aero-core` and staged off-Brain by `PlanCoordinator`
+/// (TDD.md §6.1–§6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DesiredLayoutPlan {
+    pub plan_id: u64,
+    pub wal_seq: u64,
+    pub topology_epoch: u64,
+    pub show_and_move: Vec<WindowShowMoveOp>,
+    pub hides: Vec<WindowHideOp>,
+    pub recovery_entries: Vec<RecoveryEntry>,
+    pub focus: Option<FocusOp>,
+    pub warp_pointer: Option<Point>,
+    pub suppress_focus_from_hiding: SmallVec<[PlatformWindowHandle; 8]>,
+}
+
+impl DesiredLayoutPlan {
+    pub fn is_empty(&self) -> bool {
+        self.show_and_move.is_empty()
+            && self.hides.is_empty()
+            && self.focus.is_none()
+            && self.warp_pointer.is_none()
+    }
+}
+
+/// Per-window or per-stage completion outcome emitted by OS workers back to the Brain (TDD.md §6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApplyOutcome {
+    Applied {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        observed_rect: Rect,
+    },
+    Clamped {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        observed_rect: Rect,
+        min_size: Size,
+    },
+    Hidden {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+    },
+    FocusApplied {
+        focus_gen: u64,
+        target: Option<PlatformWindowHandle>,
+    },
+    DroppedStaleEpoch {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+    },
+    HandleRemapped {
+        old_handle: PlatformWindowHandle,
+        new_handle: PlatformWindowHandle,
+    },
+    WindowGone {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+    },
+    AccessDenied {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+    },
+    WalFailed {
+        plan_id: u64,
+        wal_seq: u64,
+        reason: String,
+    },
+}
+
+/// Async off-Brain RPC payloads returned in `PlatformEvent::RpcResult`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RpcPayload {
+    BindingsApplied {
+        mode: String,
+        warnings: Vec<String>,
+    },
+    CloseDispatched {
+        closed: bool,
+    },
+    WindowTitles(Vec<(PlatformWindowHandle, Option<String>)>),
+    WindowDebugInfo(String),
+    PointerPosition(Point),
+    VolumeAdjusted {
+        percent: Option<u8>,
+        muted: Option<bool>,
+    },
+    LoginItemUpdated {
+        enabled: bool,
+    },
+}
+
+/// Snapshot metadata reported when an OS window is discovered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowCreationInfo {
+    pub handle: PlatformWindowHandle,
+    pub pid: u32,
+    pub process_start_time: u64,
+    pub app_id: String,
+    pub app_name: String,
+    pub title: String,
+    pub frame: Rect,
+    pub is_floating_default: bool,
+    pub is_native_fullscreen: bool,
+    pub is_minimized: bool,
+}
+
+/// Normalized platform events fed into the Brain actor's Causal & Coalesced queues (TDD.md §6.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PlatformEvent {
+    ShutdownRequested,
+    SessionLocked {
+        at: SimInstant,
+    },
+    SessionUnlocked {
+        at: SimInstant,
+    },
+    MonitorTopologyChanged {
+        epoch: u64,
+        monitors: Vec<MonitorInfo>,
+    },
+    WindowCreated {
+        info: WindowCreationInfo,
+        at: SimInstant,
+    },
+    WindowDestroyed {
+        handle: PlatformWindowHandle,
+        at: SimInstant,
+    },
+    WindowHandleRemapped {
+        old_handle: PlatformWindowHandle,
+        new_handle: PlatformWindowHandle,
+    },
+    WindowFocused {
+        handle: Option<PlatformWindowHandle>,
+        explicit_user_click: bool,
+        at: SimInstant,
+    },
+    WindowGeometryObserved {
+        handle: PlatformWindowHandle,
+        rect: Rect,
+        left_mouse_down: bool,
+        at: SimInstant,
+    },
+    WindowTitleChanged {
+        handle: PlatformWindowHandle,
+        title: String,
+        at: SimInstant,
+    },
+    WindowStateChanged {
+        handle: PlatformWindowHandle,
+        is_native_fullscreen: Option<bool>,
+        is_minimized: Option<bool>,
+        is_app_hidden: Option<bool>,
+        at: SimInstant,
+    },
+    PointerMoved {
+        point: Point,
+        at: SimInstant,
+    },
+    UserDragStarted {
+        handle: PlatformWindowHandle,
+        at: SimInstant,
+    },
+    UserDragEnded {
+        handle: PlatformWindowHandle,
+        final_rect: Rect,
+        at: SimInstant,
+    },
+    HotkeyTriggered {
+        binding_id: u32,
+        at: SimInstant,
+    },
+    ApplyOutcome {
+        outcome: ApplyOutcome,
+        at: SimInstant,
+    },
+    RpcResult {
+        token: CommandToken,
+        result: Result<RpcPayload, PlatformError>,
+        at: SimInstant,
+    },
+    FullRefreshRequested {
+        epoch: u64,
+    },
+}
+
+/// Single external OS boundary mocked only in L1/L4 tests (`AGENTS.md §2.4`, `TDD.md §6.1`).
+///
+/// Every method except `restore_all_windows_blocking` is strictly non-blocking so the Brain
+/// actor and `PlanCoordinator` never stall on OS IPC.
+pub trait PlatformBackend: Send + Sync {
+    fn capabilities(&self) -> BackendCapabilities;
+
+    fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>);
+    fn dispatch_hide_and_focus(
+        &self,
+        plan_id: u64,
+        hides: Vec<WindowHideOp>,
+        focus: Option<FocusOp>,
+    );
+    fn dispatch_warp_pointer(&self, plan_id: u64, point: Point);
+
+    fn set_active_bindings_async(
+        &self,
+        token: CommandToken,
+        mode: &str,
+        keymap: Arc<CompiledKeymap>,
+    );
+    fn request_full_refresh(&self, epoch: u64);
+    fn close_window_async(
+        &self,
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        quit_if_last: bool,
+    );
+    fn fetch_window_titles_async(&self, token: CommandToken, handles: Vec<PlatformWindowHandle>);
+    fn dump_window_debug_info_async(&self, token: CommandToken, handle: PlatformWindowHandle);
+    fn query_pointer_position_async(&self, token: CommandToken);
+    fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp);
+    fn set_login_item_async(&self, token: CommandToken, enabled: bool);
+
+    /// Bounded synchronous unhide/restore for clean shutdown ONLY (never in POSIX signal handlers).
+    fn restore_all_windows_blocking(
+        &self,
+        entries: &[RecoveryEntry],
+        timeout: Duration,
+    ) -> RestoreSummary;
+}
+
+#[cfg(feature = "test-support")]
+pub mod mock {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::backend::{
+        CommandToken, FocusOp, PlatformBackend, RecoveryEntry, RestoreSummary, VolumeOp,
+        WindowHideOp, WindowShowMoveOp,
+    };
+    use crate::{BackendCapabilities, CompiledKeymap, PlatformWindowHandle, Point, Rect};
+
+    /// Recorded non-blocking call issued against [`MockPlatformBackend`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MockDispatch {
+        ShowAndMove {
+            plan_id: u64,
+            ops: Vec<WindowShowMoveOp>,
+        },
+        HideAndFocus {
+            plan_id: u64,
+            hides: Vec<WindowHideOp>,
+            focus: Option<FocusOp>,
+        },
+        WarpPointer {
+            plan_id: u64,
+            point: Point,
+        },
+        SetActiveBindings {
+            token: CommandToken,
+            mode: String,
+            binding_count: usize,
+        },
+        RequestFullRefresh {
+            epoch: u64,
+        },
+        CloseWindow {
+            token: CommandToken,
+            handle: PlatformWindowHandle,
+            quit_if_last: bool,
+        },
+        FetchTitles {
+            token: CommandToken,
+            handles: Vec<PlatformWindowHandle>,
+        },
+        DumpDebugInfo {
+            token: CommandToken,
+            handle: PlatformWindowHandle,
+        },
+        QueryPointer {
+            token: CommandToken,
+        },
+        AdjustVolume {
+            token: CommandToken,
+            op: VolumeOp,
+        },
+        SetLoginItem {
+            token: CommandToken,
+            enabled: bool,
+        },
+        RestoreBlocking {
+            entry_count: usize,
+            timeout_ms: u64,
+        },
+    }
+
+    #[derive(Debug, Default)]
+    struct MockState {
+        dispatches: Vec<MockDispatch>,
+        observed_rects: BTreeMap<PlatformWindowHandle, Rect>,
+        hidden: BTreeMap<PlatformWindowHandle, bool>,
+        focused: Option<PlatformWindowHandle>,
+        pointer: Point,
+        fail_restore_count: usize,
+    }
+
+    /// Deterministic in-memory `PlatformBackend` for L1/L4 vertical and fault-injection tests.
+    ///
+    /// Tracks real window geometry, hidden flags, focus, and pointer coordinates so tests assert
+    /// concrete OS-boundary outcomes rather than vacuous call-count expectations (`AGENTS.md §2.4`).
+    #[derive(Debug)]
+    pub struct MockPlatformBackend {
+        capabilities: BackendCapabilities,
+        state: Mutex<MockState>,
+    }
+
+    impl MockPlatformBackend {
+        pub fn new(capabilities: BackendCapabilities) -> Self {
+            Self {
+                capabilities,
+                state: Mutex::new(MockState::default()),
+            }
+        }
+
+        pub fn set_fail_restore_count(&self, count: usize) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.fail_restore_count = count;
+            }
+        }
+
+        pub fn dispatches(&self) -> Vec<MockDispatch> {
+            self.state
+                .lock()
+                .map(|g| g.dispatches.clone())
+                .unwrap_or_default()
+        }
+
+        pub fn observed_rect(&self, handle: PlatformWindowHandle) -> Option<Rect> {
+            self.state
+                .lock()
+                .ok()
+                .and_then(|g| g.observed_rects.get(&handle).copied())
+        }
+
+        pub fn is_hidden(&self, handle: PlatformWindowHandle) -> bool {
+            self.state
+                .lock()
+                .ok()
+                .and_then(|g| g.hidden.get(&handle).copied())
+                .unwrap_or(false)
+        }
+
+        pub fn focused_window(&self) -> Option<PlatformWindowHandle> {
+            self.state.lock().ok().and_then(|g| g.focused)
+        }
+
+        pub fn pointer_position(&self) -> Point {
+            self.state.lock().map(|g| g.pointer).unwrap_or_default()
+        }
+    }
+
+    impl PlatformBackend for MockPlatformBackend {
+        fn capabilities(&self) -> BackendCapabilities {
+            self.capabilities
+        }
+
+        fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>) {
+            if let Ok(mut guard) = self.state.lock() {
+                for op in &ops {
+                    if op.unhide {
+                        guard.hidden.insert(op.handle, false);
+                    }
+                    guard.observed_rects.insert(op.handle, op.target_rect);
+                }
+                guard
+                    .dispatches
+                    .push(MockDispatch::ShowAndMove { plan_id, ops });
+            }
+        }
+
+        fn dispatch_hide_and_focus(
+            &self,
+            plan_id: u64,
+            hides: Vec<WindowHideOp>,
+            focus: Option<FocusOp>,
+        ) {
+            if let Ok(mut guard) = self.state.lock() {
+                for hide in &hides {
+                    guard.hidden.insert(hide.handle, true);
+                }
+                if let Some(focus_op) = focus {
+                    guard.focused = focus_op.target;
+                }
+                guard.dispatches.push(MockDispatch::HideAndFocus {
+                    plan_id,
+                    hides,
+                    focus,
+                });
+            }
+        }
+
+        fn dispatch_warp_pointer(&self, plan_id: u64, point: Point) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.pointer = point;
+                guard
+                    .dispatches
+                    .push(MockDispatch::WarpPointer { plan_id, point });
+            }
+        }
+
+        fn set_active_bindings_async(
+            &self,
+            token: CommandToken,
+            mode: &str,
+            keymap: Arc<CompiledKeymap>,
+        ) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.dispatches.push(MockDispatch::SetActiveBindings {
+                    token,
+                    mode: mode.to_owned(),
+                    binding_count: keymap.bindings.len(),
+                });
+            }
+        }
+
+        fn request_full_refresh(&self, epoch: u64) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard
+                    .dispatches
+                    .push(MockDispatch::RequestFullRefresh { epoch });
+            }
+        }
+
+        fn close_window_async(
+            &self,
+            token: CommandToken,
+            handle: PlatformWindowHandle,
+            quit_if_last: bool,
+        ) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.dispatches.push(MockDispatch::CloseWindow {
+                    token,
+                    handle,
+                    quit_if_last,
+                });
+            }
+        }
+
+        fn fetch_window_titles_async(
+            &self,
+            token: CommandToken,
+            handles: Vec<PlatformWindowHandle>,
+        ) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard
+                    .dispatches
+                    .push(MockDispatch::FetchTitles { token, handles });
+            }
+        }
+
+        fn dump_window_debug_info_async(&self, token: CommandToken, handle: PlatformWindowHandle) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard
+                    .dispatches
+                    .push(MockDispatch::DumpDebugInfo { token, handle });
+            }
+        }
+
+        fn query_pointer_position_async(&self, token: CommandToken) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.dispatches.push(MockDispatch::QueryPointer { token });
+            }
+        }
+
+        fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard
+                    .dispatches
+                    .push(MockDispatch::AdjustVolume { token, op });
+            }
+        }
+
+        fn set_login_item_async(&self, token: CommandToken, enabled: bool) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard
+                    .dispatches
+                    .push(MockDispatch::SetLoginItem { token, enabled });
+            }
+        }
+
+        fn restore_all_windows_blocking(
+            &self,
+            entries: &[RecoveryEntry],
+            timeout: Duration,
+        ) -> RestoreSummary {
+            let Ok(mut guard) = self.state.lock() else {
+                return RestoreSummary {
+                    restored: 0,
+                    failed: entries.len(),
+                };
+            };
+            let failed = guard.fail_restore_count.min(entries.len());
+            let restored = entries.len().saturating_sub(failed);
+            for entry in entries.iter().take(restored) {
+                guard.hidden.insert(entry.handle, false);
+                guard
+                    .observed_rects
+                    .insert(entry.handle, entry.restore_rect);
+            }
+            let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            guard.dispatches.push(MockDispatch::RestoreBlocking {
+                entry_count: entries.len(),
+                timeout_ms,
+            });
+            RestoreSummary { restored, failed }
+        }
+    }
+}

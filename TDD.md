@@ -409,9 +409,9 @@ bitflags! {
 | `VOLUME_CONTROL` | Yes | Yes | Yes | Yes | Yes | AudioToolbox / PipeWire-Pulse / CoreAudio |
 
 ```rust
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PlatformError {
-    CapabilityUnsupported(&'static str),
+    CapabilityUnsupported(Cow<'static, str>),
     AccessDenied,
     BridgeDisconnected,
     Timeout,

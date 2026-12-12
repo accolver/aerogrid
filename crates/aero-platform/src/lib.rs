@@ -10,6 +10,15 @@ use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod backend;
+#[cfg(feature = "test-support")]
+pub use backend::mock;
+pub use backend::{
+    ApplyOutcome, CommandToken, DesiredLayoutPlan, FocusOp, HideMethod, PlatformBackend,
+    PlatformEvent, RecoveryEntry, RestoreSummary, RpcPayload, VolumeOp, WindowCreationInfo,
+    WindowHideOp, WindowShowMoveOp,
+};
+
 /// Monotonic simulated or injected timestamp in microseconds (TDD.md §3.1).
 ///
 /// Replaces `std::time::Instant` in `aero-core` so L1/L4 tests advance time
@@ -403,10 +412,10 @@ pub struct CompiledKeymap {
 }
 
 /// Normalized platform errors surfaced to the Brain and CLI (TDD.md §6.1).
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 pub enum PlatformError {
     #[error("backend capability unsupported: {0}")]
-    CapabilityUnsupported(&'static str),
+    CapabilityUnsupported(std::borrow::Cow<'static, str>),
     #[error("access denied by OS security boundary")]
     AccessDenied,
     #[error("compositor bridge disconnected")]
@@ -419,27 +428,6 @@ pub enum PlatformError {
     WalFailed(String),
     #[error("OS backend error: {0}")]
     OsError(String),
-}
-
-#[cfg(feature = "test-support")]
-pub mod mock {
-    use super::BackendCapabilities;
-
-    /// Deterministic in-memory `PlatformBackend` foundation for L1/L4 tests (expanded in Slice 2/4).
-    #[derive(Debug, Clone)]
-    pub struct MockPlatformBackend {
-        capabilities: BackendCapabilities,
-    }
-
-    impl MockPlatformBackend {
-        pub const fn new(capabilities: BackendCapabilities) -> Self {
-            Self { capabilities }
-        }
-
-        pub const fn capabilities(&self) -> BackendCapabilities {
-            self.capabilities
-        }
-    }
 }
 
 #[cfg(test)]
@@ -544,9 +532,81 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     #[test]
-    fn mock_platform_backend_exposes_configured_capabilities() {
+    fn mock_platform_backend_tracks_geometry_hides_focus_pointer_and_recovery() {
+        use std::time::Duration;
+
         let caps = BackendCapabilities::MODAL_SINGLE_KEYS | BackendCapabilities::POINTER_WARP;
         let backend = mock::MockPlatformBackend::new(caps);
         assert_eq!(backend.capabilities(), caps);
+
+        let h1 = PlatformWindowHandle(101);
+        let h2 = PlatformWindowHandle(202);
+        let r1 = Rect::new(0, 0, 960, 1080);
+        let r2 = Rect::new(960, 0, 960, 1080);
+
+        backend.dispatch_show_and_move(
+            1,
+            vec![WindowShowMoveOp {
+                handle: h1,
+                tx_gen: 1,
+                topology_epoch: 1,
+                unhide: true,
+                target_rect: r1,
+                cross_dpi_move: false,
+            }],
+        );
+        backend.dispatch_hide_and_focus(
+            1,
+            vec![WindowHideOp {
+                handle: h2,
+                tx_gen: 1,
+                topology_epoch: 1,
+                method: HideMethod::CornerPark,
+                park_position: Some(Point { x: 1919, y: 1079 }),
+                restore_rect: r2,
+            }],
+            Some(FocusOp {
+                target: Some(h1),
+                focus_gen: 1,
+                raise: true,
+            }),
+        );
+        backend.dispatch_warp_pointer(1, Point { x: 480, y: 540 });
+
+        assert_eq!(backend.observed_rect(h1), Some(r1));
+        assert!(!backend.is_hidden(h1));
+        assert!(backend.is_hidden(h2));
+        assert_eq!(backend.focused_window(), Some(h1));
+        assert_eq!(backend.pointer_position(), Point { x: 480, y: 540 });
+
+        backend.set_fail_restore_count(1);
+        let partial = backend.restore_all_windows_blocking(
+            &[
+                RecoveryEntry {
+                    handle: h2,
+                    pid: 42,
+                    process_start_time: 1_000,
+                    restore_rect: r2,
+                    parked_corner_pos: Some(Point { x: 1919, y: 1079 }),
+                    hide_method: HideMethod::CornerPark,
+                    taskbar_removed: false,
+                },
+                RecoveryEntry {
+                    handle: h1,
+                    pid: 42,
+                    process_start_time: 1_000,
+                    restore_rect: r1,
+                    parked_corner_pos: None,
+                    hide_method: HideMethod::CornerPark,
+                    taskbar_removed: false,
+                },
+            ],
+            Duration::from_millis(1500),
+        );
+        assert!(!partial.all_restored());
+        assert_eq!(partial.restored, 1);
+        assert_eq!(partial.failed, 1);
+        assert!(!backend.is_hidden(h2));
+        assert_eq!(backend.observed_rect(h2), Some(r2));
     }
 }

@@ -5,12 +5,38 @@
 //! Enforces zero `unsafe`, zero OS FFI, zero syscalls, and zero wall-clock reads
 //! (mechanically enforced by `crates/aero-core/clippy.toml` and `cargo xtask verify-deps`).
 
+pub mod commands;
+pub mod focus;
+pub mod layout;
+pub mod normalize;
+pub mod world;
+
 use aero_cli_args::LogicalWorkspaceName;
 use aero_config::{SynthesizedConfig, TargetProfile};
 use aero_platform::{BackendCapabilities, SimInstant};
 
-/// Pure core bootstrap state (expanded with full `SlotMap` `WorldState`, invariants `I1`-`I10`,
-/// 3-subpass normalization, proportional layout, and Dual Echo FSMs in Slice 2).
+pub use commands::{
+    CommandError, FocusTarget, LayoutToggleTarget, MonitorTarget, SplitOrientation, ToggleMode,
+};
+pub use focus::{
+    CardinalDirection, FloatingFocusProjection, FocusBoundaries, FocusBoundariesAction,
+    FocusOptions,
+};
+pub use layout::{
+    DragResizeSnapshot, DragSide, ResizeDimension, ResizeMode, WorkspaceLayoutOutput,
+    accordion_padding_for_index, allocate_proportional_spans, apply_water_filling_resize,
+    split_inner_gap_for_index,
+};
+pub use world::{
+    ContainerKey, ContainerLifeStatus, ContainerNode, ContainerParent, CoreSettings,
+    DEFAULT_MIN_TILE_LOGICAL_PX, DefaultRootOrientation, GapConfig, GlobalFocus, LastClosedOrigin,
+    LayoutKind, MIN_WEIGHT, Manageability, MonitorKey, MonitorNode, MruPolicy, NewWindowSpec,
+    Orientation, PendingTransition, RestorePlacement, TilingChild, TitleHydrationState,
+    UnmanageableReason, WindowId, WindowKey, WindowLifeStatus, WindowNode, WindowPlacement,
+    WorkspaceKey, WorkspaceNode, WorldState,
+};
+
+/// Pure core runtime bootstrap context tying together target profile, config, and start timestamp.
 #[derive(Debug, Clone)]
 pub struct CoreContext {
     pub profile: TargetProfile,
@@ -36,15 +62,67 @@ impl CoreContext {
 
 #[cfg(test)]
 mod tests {
+    use aero_platform::{CoordSpace, MonitorInfo, PlatformWindowHandle, Rect};
+
     use super::*;
+
+    fn test_monitor(
+        id: &str,
+        x: i32,
+        w: i32,
+        h: i32,
+        coord_space: CoordSpace,
+        scale: f64,
+        inset: u32,
+    ) -> MonitorInfo {
+        MonitorInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            is_primary: x == 0,
+            rect: Rect::new(x, 0, w, h),
+            work_area: Rect::new(x, 0, w, h),
+            coord_space,
+            scale_factor: scale,
+            tiling_height_inset: inset,
+        }
+    }
+
+    fn make_spec(handle: u64, rect: Rect) -> NewWindowSpec {
+        NewWindowSpec {
+            handle: PlatformWindowHandle(handle),
+            pid: 1000,
+            process_start_time: 1,
+            app_id: "org.test.app".to_owned(),
+            app_name: "TestApp".to_owned(),
+            title: format!("Window {handle}"),
+            initial_rect: rect,
+            detected_at: SimInstant(handle * 1_000),
+        }
+    }
+
+    fn must_insert(
+        world: &mut WorldState,
+        handle: u64,
+        rect: Rect,
+        placement: WindowPlacement,
+        focus: bool,
+    ) -> WindowKey {
+        let Some(wk) = world.insert_window(make_spec(handle, rect), placement, focus) else {
+            panic!("failed to insert window {handle}");
+        };
+        wk
+    }
+
+    fn must_ws_name(name: &str) -> LogicalWorkspaceName {
+        match LogicalWorkspaceName::parse(name) {
+            Ok(parsed) => parsed,
+            Err(err) => panic!("invalid workspace name '{name}': {err}"),
+        }
+    }
 
     #[test]
     fn core_context_uses_injected_sim_instant_and_profile_capabilities() {
-        let ws = LogicalWorkspaceName::parse("1").ok();
-        assert!(ws.is_some());
-        let Some(ws) = ws else {
-            return;
-        };
+        let ws = must_ws_name("1");
         let cfg = SynthesizedConfig {
             persistent_workspaces: vec![ws.clone()],
             ..SynthesizedConfig::default()
@@ -56,5 +134,745 @@ mod tests {
                 .contains(BackendCapabilities::MODAL_SINGLE_KEYS)
         );
         assert!(ctx.has_persistent_workspace(&ws));
+    }
+
+    #[test]
+    fn pre_order_root_absorption_preserves_sole_child_layout_and_orientation() {
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                0,
+                1920,
+                1080,
+                CoordSpace::Logical,
+                2.0,
+                1,
+            )],
+            CoreSettings::default(),
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+
+        // Build `root(H-tiles, [c(V-accordion, [W1, W2])])` purely via public commands (`join-with` + `layout`),
+        // then remove W2 and re-enable flattening -> root absorbs c's Vertical Accordion!
+        world.settings.flatten_containers = false;
+        let w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 800, 600),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w2 = must_insert(
+            &mut world,
+            2,
+            Rect::new(0, 0, 800, 600),
+            WindowPlacement::Tiling { parent: root },
+            false,
+        );
+        assert_eq!(world.cmd_join_with(CardinalDirection::Right), Ok(true));
+        assert_eq!(world.cmd_layout(&[LayoutToggleTarget::Accordion]), Ok(true));
+        assert!(world.remove_window(w2));
+
+        world.settings.flatten_containers = true;
+        world.normalize_workspace(ws);
+        world.assert_invariants(true, false);
+
+        assert_eq!(world.containers()[root].orientation, Orientation::Vertical);
+        assert_eq!(world.containers()[root].layout, LayoutKind::Accordion);
+        assert_eq!(
+            world.containers()[root].children(),
+            &[TilingChild::Window(w1)]
+        );
+    }
+
+    #[test]
+    fn proportional_tiles_odd_gaps_and_macos_height_inset_partition_exact_pixels() {
+        let settings = CoreSettings {
+            gaps: GapConfig {
+                inner_horizontal: 5, // odd gap: 2 + 3 == 5!
+                inner_vertical: 0,
+                outer_left: 10,
+                outer_right: 10,
+                outer_top: 10,
+                outer_bottom: 10,
+            },
+            ..CoreSettings::default()
+        };
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "mac",
+                0,
+                1000,
+                800,
+                CoordSpace::Logical,
+                2.0,
+                1,
+            )],
+            settings,
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+
+        let w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 300, 300),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w2 = must_insert(
+            &mut world,
+            2,
+            Rect::new(0, 0, 300, 300),
+            WindowPlacement::Tiling { parent: root },
+            false,
+        );
+        let w3 = must_insert(
+            &mut world,
+            3,
+            Rect::new(0, 0, 300, 300),
+            WindowPlacement::Tiling { parent: root },
+            false,
+        );
+
+        world.normalize_workspace(ws);
+        let out = world.layout_workspace(ws);
+        world.assert_invariants(true, true);
+        assert_eq!(out.window_rects.len(), 3);
+
+        // Available width = 1000 - 20 = 980. 3 equal weights -> 327, 327, 326 (exact sum = 980).
+        // Odd inner gap 5 splits (0,3), (2,3), (2,0) -> adjacent gaps are exact 5px!
+        let r1 = world.windows()[w1].last_physical_rect;
+        let r2 = world.windows()[w2].last_physical_rect;
+        let r3 = world.windows()[w3].last_physical_rect;
+        assert!(r1.is_some() && r2.is_some() && r3.is_some());
+        if let (Some(r1), Some(r2), Some(r3)) = (r1, r2, r3) {
+            assert_eq!(r2.x - r1.right(), 5);
+            assert_eq!(r3.x - r2.right(), 5);
+            assert_eq!(r1.x, 10);
+            assert_eq!(r3.right(), 990);
+            // Physical height has macOS `tiling_height_inset = 1` subtracted ONCE: 800 - 20 - 1 = 779.
+            assert_eq!(r1.height, 779);
+            assert_eq!(r2.height, 779);
+            assert_eq!(r3.height, 779);
+        }
+        // Virtual rects have ZERO inner gap and ZERO height inset: exact partition of [10..990] x [10..790].
+        let v1 = world.windows()[w1].last_virtual_rect;
+        let v2 = world.windows()[w2].last_virtual_rect;
+        let v3 = world.windows()[w3].last_virtual_rect;
+        if let (Some(v1), Some(v2), Some(v3)) = (v1, v2, v3) {
+            assert_eq!(v1.right(), v2.x);
+            assert_eq!(v2.right(), v3.x);
+            assert_eq!(v1.width + v2.width + v3.width, 980);
+            assert_eq!(v1.height, 780);
+        }
+    }
+
+    #[test]
+    fn water_filling_resize_preserves_total_weight_and_i6_under_extreme_deltas() {
+        let mut weights = [1.0, 1.0, 1.0];
+        let initial_sum: f64 = weights.iter().sum();
+
+        // Grow beyond total span: siblings clamp at eff_min, sum stays constant.
+        apply_water_filling_resize(&mut weights, 0, 100_000.0, 1000.0, 32.0);
+        let sum_after_grow: f64 = weights.iter().sum();
+        assert!((sum_after_grow - initial_sum).abs() < 1e-9);
+        assert!(weights.iter().all(|&w| w >= MIN_WEIGHT));
+        assert!(weights[1] > MIN_WEIGHT && weights[2] > MIN_WEIGHT);
+
+        // Shrink massively: target clamps at eff_min, sum stays constant.
+        apply_water_filling_resize(&mut weights, 0, -100_000.0, 1000.0, 32.0);
+        let sum_after_shrink: f64 = weights.iter().sum();
+        assert!((sum_after_shrink - initial_sum).abs() < 1e-9);
+        assert!(weights.iter().all(|&w| w >= MIN_WEIGHT));
+
+        // NaN min_tile_px and huge finite weights must never produce NaN or wrong span sums (M4).
+        let mut w_nan = [1.0, 2.0, 3.0];
+        apply_water_filling_resize(&mut w_nan, 0, 100.0, 1000.0, f64::NAN);
+        assert!(w_nan.iter().all(|w| w.is_finite() && *w >= MIN_WEIGHT));
+
+        let extreme_spans = allocate_proportional_spans(1920, &[f64::MAX, f64::MAX]);
+        assert_eq!(extreme_spans.as_slice(), &[960, 960]);
+    }
+
+    #[test]
+    fn floating_focus_projection_is_read_only_and_navigates_between_tiling_and_floating() {
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                0,
+                1000,
+                800,
+                CoordSpace::Physical,
+                1.5,
+                0,
+            )],
+            CoreSettings::default(),
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+
+        let left_tile = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 500, 800),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let right_tile = must_insert(
+            &mut world,
+            2,
+            Rect::new(500, 0, 500, 800),
+            WindowPlacement::Tiling { parent: root },
+            false,
+        );
+        // Floating window centered at x=300 (inside left_tile [0..500], to the right of left_tile's center 250).
+        let mid_float = must_insert(
+            &mut world,
+            3,
+            Rect::new(250, 300, 100, 200),
+            WindowPlacement::Floating { workspace: ws },
+            false,
+        );
+
+        world.normalize_workspace(ws);
+        let _ = world.layout_workspace(ws);
+        assert_eq!(world.global_focus().window, Some(left_tile));
+
+        // Focusing right from left_tile should land on mid_float, then right_tile!
+        assert_eq!(
+            world.cmd_focus(
+                FocusTarget::Direction(CardinalDirection::Right),
+                FocusOptions::default()
+            ),
+            Ok(true)
+        );
+        assert_eq!(world.global_focus().window, Some(mid_float));
+
+        assert_eq!(
+            world.cmd_focus(
+                FocusTarget::Direction(CardinalDirection::Right),
+                FocusOptions::default()
+            ),
+            Ok(true)
+        );
+        assert_eq!(world.global_focus().window, Some(right_tile));
+
+        // Ignoring floating skips mid_float straight back to left_tile.
+        assert_eq!(
+            world.cmd_focus(
+                FocusTarget::Direction(CardinalDirection::Left),
+                FocusOptions {
+                    ignore_floating: true,
+                    ..FocusOptions::default()
+                }
+            ),
+            Ok(true)
+        );
+        assert_eq!(world.global_focus().window, Some(left_tile));
+    }
+
+    #[test]
+    fn pending_close_repairs_focus_immediately_and_closed_windows_cache_restores_selectively() {
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                0,
+                1920,
+                1080,
+                CoordSpace::Logical,
+                1.0,
+                0,
+            )],
+            CoreSettings::default(),
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+
+        let w1 = must_insert(
+            &mut world,
+            10,
+            Rect::new(0, 0, 960, 1080),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w2 = must_insert(
+            &mut world,
+            20,
+            Rect::new(960, 0, 960, 1080),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        assert_eq!(world.global_focus().window, Some(w2));
+
+        // Marking focused w2 PendingClose immediately shifts focus to w1 (so `close; close` hits both!).
+        world.mark_pending_close(w2, SimInstant(1_500_000));
+        assert_eq!(world.global_focus().window, Some(w1));
+        world.assert_invariants(true, false);
+
+        // Expire deadline -> w2 remains alive (e.g., "Save?" dialog cancelled close).
+        world.expire_pending_transitions(SimInstant(2_000_000));
+        assert!(!world.windows()[w2].is_pending_close());
+
+        // Simulate blackout + monitor change + new window + selective reappearance (H1):
+        // restoring handle 10 must NOT resurrect handle 20, clobber monitors, wipe w3, or rewind WindowId.
+        assert!(world.on_window_disappeared(PlatformWindowHandle(10)));
+        assert!(world.on_window_disappeared(PlatformWindowHandle(20)));
+        assert_eq!(world.windows().len(), 0);
+        assert!(world.has_closed_windows_cache());
+
+        world.sync_monitors(vec![test_monitor(
+            "m_new",
+            0,
+            2560,
+            1440,
+            CoordSpace::Logical,
+            2.0,
+            0,
+        )]);
+        let cur_root = world.workspaces()[world.global_focus().workspace].root_tiling();
+        let w3 = must_insert(
+            &mut world,
+            30,
+            Rect::new(0, 0, 800, 600),
+            WindowPlacement::Tiling { parent: cur_root },
+            true,
+        );
+        let w3_id = world.windows()[w3].id;
+
+        assert!(world.try_restore_from_closed_windows_cache(PlatformWindowHandle(10)));
+        // Only handle 10 + w3 exist (handle 20 is NOT resurrected, w3 is NOT wiped, monitor stays "m_new").
+        assert_eq!(world.windows().len(), 2);
+        assert!(world.window_by_handle(PlatformWindowHandle(10)).is_some());
+        assert!(world.window_by_handle(PlatformWindowHandle(20)).is_none());
+        assert!(world.window_by_handle(PlatformWindowHandle(30)).is_some());
+        assert_eq!(world.monitors()[world.monitor_order()[0]].info.id, "m_new");
+        let Some(restored_10) = world.window_by_handle(PlatformWindowHandle(10)) else {
+            panic!("restored handle 10 missing");
+        };
+        assert!(world.windows()[restored_10].id > w3_id);
+
+        // Second reappearing handle 20 can STILL restore from the preserved cache!
+        assert!(world.try_restore_from_closed_windows_cache(PlatformWindowHandle(20)));
+        assert_eq!(world.windows().len(), 3);
+        world.assert_invariants(true, false);
+    }
+
+    #[test]
+    fn zero_display_sync_synthesizes_virtual_fallback_and_minimized_focus_rejected() {
+        let mut world = WorldState::new(Vec::new(), CoreSettings::default());
+        world.assert_invariants(true, false);
+        assert_eq!(world.monitors().len(), 1);
+        let initial_ws = world.global_focus().workspace;
+
+        let min_win = must_insert(
+            &mut world,
+            99,
+            Rect::new(0, 0, 500, 500),
+            WindowPlacement::NativeMinimized {
+                restore_to: RestorePlacement::Tiling,
+            },
+            true,
+        );
+        let min_id = world.windows()[min_win].id;
+        assert_eq!(world.global_focus().window, None);
+        assert_eq!(
+            world.cmd_focus(FocusTarget::WindowId(min_id), FocusOptions::default()),
+            Err(CommandError::UnfocusableWindow)
+        );
+        world.assert_invariants(true, false);
+
+        // Syncing from 0-display fallback to real monitors adopts the fallback workspace (M2),
+        // keeping focus on `initial_ws` instead of kicking focus to a spurious empty workspace!
+        world.sync_monitors(vec![
+            test_monitor("d1", 0, 1920, 1080, CoordSpace::Physical, 1.0, 0),
+            test_monitor("d2", 1920, 2560, 1440, CoordSpace::Physical, 1.5, 0),
+        ]);
+        assert_eq!(world.monitors().len(), 2);
+        assert_eq!(world.global_focus().workspace, initial_ws);
+        world.assert_invariants(true, false);
+
+        world.sync_monitors(Vec::new());
+        assert_eq!(world.monitors().len(), 1);
+        world.assert_invariants(true, false);
+    }
+
+    #[test]
+    fn move_across_must_be_flattened_tombstones_and_move_out_match_upstream() {
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                0,
+                1920,
+                1080,
+                CoordSpace::Logical,
+                1.0,
+                0,
+            )],
+            CoreSettings::default(),
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+
+        // Build `root(H) = [W1, W2, sub_V([W3, W_inv])]`, then make W_inv Invisible so sub_V is MustBeFlattened!
+        let w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 500, 500),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w2 = must_insert(
+            &mut world,
+            2,
+            Rect::new(0, 0, 500, 500),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w3 = must_insert(
+            &mut world,
+            3,
+            Rect::new(0, 0, 500, 500),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w_inv = must_insert(
+            &mut world,
+            4,
+            Rect::new(0, 0, 500, 500),
+            WindowPlacement::Tiling { parent: root },
+            false,
+        );
+
+        assert_eq!(world.cmd_join_with(CardinalDirection::Right), Ok(true));
+        world.set_window_life_status(w_inv, WindowLifeStatus::Invisible);
+        world.normalize_workspace(ws);
+
+        // Verify sub_V is MustBeFlattened and focus W2, then move Right -> W2 must cross past C_mbf, NOT teleport to index 0 (C1)!
+        assert!(world.focus_window(w2, false));
+        assert_eq!(world.cmd_move(CardinalDirection::Right), Ok(true));
+        let children = world.containers()[root].children();
+        assert_eq!(children[0], TilingChild::Window(w1));
+        assert_eq!(children[children.len() - 1], TilingChild::Window(w2));
+
+        // Make W3 visible and test wrapping an Accordion root via perpendicular `cmd_move(Down)` -> outer root MUST become Tiles (C1)!
+        world.set_window_life_status(w_inv, WindowLifeStatus::Alive);
+        assert!(world.cmd_flatten_workspace_tree(ws));
+        assert!(world.focus_window(w3, false));
+        assert_eq!(world.cmd_layout(&[LayoutToggleTarget::Accordion]), Ok(true));
+        assert_eq!(world.containers()[root].layout, LayoutKind::Accordion);
+        assert_eq!(world.cmd_move(CardinalDirection::Down), Ok(true));
+        assert_eq!(world.containers()[root].layout, LayoutKind::Tiles);
+        assert_eq!(world.containers()[root].orientation, Orientation::Vertical);
+        world.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn pending_close_does_not_alter_i7_and_chained_focus_uses_closed_origin() {
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                0,
+                1920,
+                1080,
+                CoordSpace::Logical,
+                1.0,
+                0,
+            )],
+            CoreSettings::default(),
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+
+        // Build [W1(MRU#2), W2(middle), W3(right, focused)] and run `mark_pending_close(W3); cmd_focus(Left)` (H2).
+        let w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 640, 1080),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w2 = must_insert(
+            &mut world,
+            2,
+            Rect::new(640, 0, 640, 1080),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w3 = must_insert(
+            &mut world,
+            3,
+            Rect::new(1280, 0, 640, 1080),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        // Make W1 MRU#2, W3 MRU#1 (so MRU repair would jump to W1, while geometric Left of W3 is W2!).
+        assert!(world.focus_window(w1, false));
+        assert!(world.focus_window(w3, false));
+        let _ = world.layout_workspace(ws);
+
+        world.mark_pending_close(w3, SimInstant(1_500));
+        assert_eq!(world.global_focus().window, Some(w1)); // immediate MRU repair
+        // Immediately chained `focus left` MUST focus W2 (left of closed W3), NOT hit left boundary from W1!
+        assert_eq!(
+            world.cmd_focus(
+                FocusTarget::Direction(CardinalDirection::Left),
+                FocusOptions::default()
+            ),
+            Ok(true)
+        );
+        assert_eq!(world.global_focus().window, Some(w2));
+
+        // Also test C2: PendingClose inside a 2-child subcontainer + normalize + expire + cmd_focus NEVER panics on I7!
+        world.expire_pending_transitions(SimInstant(2_000));
+        assert!(world.focus_window(w2, false));
+        assert_eq!(world.cmd_join_with(CardinalDirection::Right), Ok(true));
+        world.mark_pending_close(w2, SimInstant(3_000));
+        world.normalize_workspace(ws);
+        world.assert_invariants(true, false);
+        world.expire_pending_transitions(SimInstant(4_000));
+        assert_eq!(
+            world.cmd_focus(
+                FocusTarget::Direction(CardinalDirection::Left),
+                FocusOptions::default()
+            ),
+            Ok(true)
+        );
+        world.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn directional_focus_descends_snapped_leaf_and_join_with_nested_uses_deep_move_in() {
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                0,
+                1920,
+                1080,
+                CoordSpace::Logical,
+                1.0,
+                0,
+            )],
+            CoreSettings::default(),
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+
+        // Build `root(H) = [W1, sub_V([sub_H([W2, W3]), W4])]` with W3 MRU inside sub_H.
+        let w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 500, 500),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w2 = must_insert(
+            &mut world,
+            2,
+            Rect::new(0, 0, 500, 500),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w3 = must_insert(
+            &mut world,
+            3,
+            Rect::new(0, 0, 500, 500),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let _w4 = must_insert(
+            &mut world,
+            4,
+            Rect::new(0, 0, 500, 500),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+
+        // Join W3 with W4 -> sub_V([W3, W4]); focus W2 and join-with Right -> deep_move_in into sub_V (C4)!
+        assert!(world.focus_window(w3, false));
+        assert_eq!(world.cmd_join_with(CardinalDirection::Right), Ok(true));
+        assert!(world.focus_window(w2, false));
+        assert_eq!(world.cmd_join_with(CardinalDirection::Right), Ok(true));
+        // sub_V MUST still be Vertical (NOT wrapped & flipped to Horizontal)!
+        let TilingChild::Container(sub_v) = world.containers()[root].children()[1] else {
+            panic!("expected sub_V container at root[1]");
+        };
+        assert_eq!(world.containers()[sub_v].orientation, Orientation::Vertical);
+
+        // `deep_move_in` inserted `w2` at index `deepTargetIndex + 1` -> `sub_V = [w3, w2, w4]`.
+        // Join `w3` Down with `w2` -> creates `sub_H([w3, w2])` inside `sub_V`!
+        assert!(world.focus_window(w3, false));
+        assert_eq!(world.cmd_join_with(CardinalDirection::Down), Ok(true));
+        // Make `w2` (rightmost) MRU inside `sub_H`, then focus `w1` and focus Right ->
+        // MUST snap to `w3` (leftmost of `sub_H`), NOT MRU `w2` (C3)!
+        assert!(world.focus_window(w2, false));
+        assert!(world.focus_window(w1, false));
+        assert_eq!(
+            world.cmd_focus(
+                FocusTarget::Direction(CardinalDirection::Right),
+                FocusOptions::default()
+            ),
+            Ok(true)
+        );
+        assert_eq!(world.global_focus().window, Some(w3));
+        world.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn layout_split_summon_and_monitor_direction_edge_cases() {
+        let mut settings = CoreSettings {
+            flatten_containers: false,
+            opposite_orientation: true,
+            ..CoreSettings::default()
+        };
+        let ws2_name = must_ws_name("2");
+        settings
+            .force_assigned_workspaces
+            .insert(ws2_name.clone(), 1);
+
+        let mut world = WorldState::new(
+            vec![
+                test_monitor("m1", -1920, 1920, 1080, CoordSpace::Logical, 1.0, 0),
+                test_monitor("m2", 0, 1920, 1080, CoordSpace::Logical, 1.0, 0),
+            ],
+            settings,
+        );
+        let ws1 = world.global_focus().workspace;
+        let root1 = world.workspaces()[ws1].root_tiling();
+
+        // H6: `cmd_split` on 1-child root flips parent orientation in-place.
+        let w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(-1900, 0, 400, 400),
+            WindowPlacement::Tiling { parent: root1 },
+            true,
+        );
+        assert_eq!(world.cmd_split(SplitOrientation::Vertical), Ok(true));
+        assert_eq!(world.containers()[root1].orientation, Orientation::Vertical);
+        assert_eq!(world.containers()[root1].children().len(), 1);
+
+        // H6: `cmd_layout` rejects tiling specs on Floating and rejects NativeFullscreen.
+        assert_eq!(world.cmd_layout(&[LayoutToggleTarget::Floating]), Ok(true));
+        assert_eq!(
+            world.cmd_layout(&[LayoutToggleTarget::Tiles, LayoutToggleTarget::Horizontal]),
+            Err(CommandError::UnsupportedForPlacement)
+        );
+        assert_eq!(world.cmd_layout(&[LayoutToggleTarget::Tiling]), Ok(true));
+        assert!(world.set_window_placement(
+            w1,
+            WindowPlacement::NativeFullscreen {
+                workspace: ws1,
+                restore_to: RestorePlacement::Tiling,
+            },
+            None,
+            MruPolicy::PromoteToFront,
+        ));
+        assert_eq!(
+            world.cmd_layout(&[LayoutToggleTarget::Floating]),
+            Err(CommandError::UnsupportedForPlacement)
+        );
+
+        // H5: `cmd_summon_workspace` rejects force-assigned ws2 (pinned to m2/idx 1) when focused on m1 (idx 0)!
+        let m1_key = world.monitor_order()[0];
+        let m1_ws = world.monitors()[m1_key].visible_workspace();
+        assert!(world.focus_workspace(m1_ws));
+        assert_eq!(
+            world.cmd_summon_workspace(&ws2_name),
+            Err(CommandError::WorkspaceForceAssigned)
+        );
+        assert_eq!(world.global_focus().workspace, m1_ws);
+
+        // M1: Horizontal dual-monitor setup with `Up` + `wrap=true` returns None (no orthogonal wrap!).
+        assert_eq!(
+            focus::find_monitor_in_direction(&world, m1_key, CardinalDirection::Up, true),
+            None
+        );
+        assert_eq!(
+            focus::find_monitor_in_direction(&world, m1_key, CardinalDirection::Right, false),
+            Some(world.monitor_order()[1])
+        );
+        world.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn drag_resize_single_sided_accordion_padding_and_extreme_gap_clamping() {
+        // H3 + M4: `accordion_padding_for_index` priority & `usize::MAX` overflow safety.
+        assert_eq!(accordion_padding_for_index(30, 0, 4, 2), (0, 30));
+        assert_eq!(accordion_padding_for_index(30, 3, 4, 2), (30, 0));
+        assert_eq!(accordion_padding_for_index(30, 1, 4, 2), (0, 60));
+        assert_eq!(accordion_padding_for_index(30, 2, 4, 1), (60, 0));
+        assert_eq!(accordion_padding_for_index(30, 1, 4, usize::MAX), (30, 30));
+
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                -1920,
+                1920,
+                1080,
+                CoordSpace::Logical,
+                1.0,
+                0,
+            )],
+            CoreSettings::default(),
+        );
+        let ws1 = world.global_focus().workspace;
+        let root1 = world.workspaces()[ws1].root_tiling();
+        let m1_key = world.monitor_order()[0];
+
+        let w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(-1900, 0, 400, 400),
+            WindowPlacement::Tiling { parent: root1 },
+            true,
+        );
+        let w2 = must_insert(
+            &mut world,
+            2,
+            Rect::new(-1500, 0, 400, 400),
+            WindowPlacement::Tiling { parent: root1 },
+            false,
+        );
+        let w3 = must_insert(
+            &mut world,
+            3,
+            Rect::new(-1000, 0, 400, 400),
+            WindowPlacement::Tiling { parent: root1 },
+            false,
+        );
+        let _ = world.layout_workspace(ws1);
+
+        // H7: Single-sided drag-resize leaves opposite-side sibling untouched, rejects NaN & stale snapshots.
+        let snaps = world.snapshot_drag_resize(w2, Orientation::Horizontal);
+        assert_eq!(snaps.len(), 1);
+        let w1_before = world.windows()[w1].weight;
+        assert!(!world.apply_drag_resize_snapshot(&snaps[0], DragSide::After, f64::NAN));
+        assert!(world.apply_drag_resize_snapshot(&snaps[0], DragSide::After, 200.0));
+        assert!((world.windows()[w1].weight - w1_before).abs() < 1e-12);
+        assert!(world.windows()[w2].weight > w1_before);
+        assert!(world.windows()[w3].weight < w1_before);
+        assert!(world.remove_window(w3));
+        assert!(!world.apply_drag_resize_snapshot(&snaps[0], DragSide::After, 100.0));
+
+        // H4: Extreme gaps exceeding container span never escape monitor work_area.
+        world.settings.gaps = GapConfig {
+            inner_horizontal: 5000,
+            inner_vertical: 5000,
+            outer_left: 5000,
+            outer_right: 5000,
+            outer_top: 5000,
+            outer_bottom: 5000,
+        };
+        let _ = world.layout_workspace(ws1);
+        let mon_wa = world.monitors()[m1_key].info.work_area;
+        for w in [w1, w2] {
+            let Some(r) = world.windows()[w].last_physical_rect else {
+                panic!("missing physical rect for {w:?}");
+            };
+            assert!(mon_wa.contains_rect(r), "{r:?} escaped {mon_wa:?}");
+        }
+        world.assert_invariants(true, true);
     }
 }

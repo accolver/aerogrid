@@ -10,6 +10,12 @@ publish = false
 aero-cli-args.workspace = true
 aero-config.workspace = true
 aero-platform.workspace = true
+slotmap.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true
