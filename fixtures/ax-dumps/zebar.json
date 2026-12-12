@@ -1,0 +1,21 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/zebar.json5",
+  "bundle_id": "com.glzr.zebar",
+  "activation_policy": "accessory",
+  "window_level": 0,
+  "cg_window_id": 10742,
+  "app_focused_window_id": 10742,
+  "subrole": "AXStandardWindow",
+  "identifier": null,
+  "title": "<redacted>",
+  "is_focused": false,
+  "is_main": true,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": null,
+  "fullscreen_button": null,
+  "zoom_button": null,
+  "minimize_button": null,
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": true
+}

@@ -1,0 +1,21 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/scenario_firefox_google_meet_share_window/04_firefox.json5",
+  "bundle_id": "org.mozilla.firefox",
+  "activation_policy": "regular",
+  "window_level": null,
+  "cg_window_id": 14,
+  "app_focused_window_id": 307,
+  "subrole": "AXDialog",
+  "identifier": null,
+  "title": "<redacted>",
+  "is_focused": false,
+  "is_main": false,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": null,
+  "fullscreen_button": null,
+  "zoom_button": null,
+  "minimize_button": null,
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": true
+}

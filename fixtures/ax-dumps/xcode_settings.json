@@ -1,0 +1,27 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/xcode_settings.json5",
+  "bundle_id": "com.apple.dt.Xcode",
+  "activation_policy": "regular",
+  "window_level": 0,
+  "cg_window_id": 28237,
+  "app_focused_window_id": 28237,
+  "subrole": "AXDialog",
+  "identifier": null,
+  "title": "<redacted>",
+  "is_focused": false,
+  "is_main": false,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": {
+    "enabled": true
+  },
+  "fullscreen_button": null,
+  "zoom_button": {
+    "enabled": true
+  },
+  "minimize_button": {
+    "enabled": true
+  },
+  "expected_window_type": "dialog",
+  "expected_is_dialog_heuristic": true
+}

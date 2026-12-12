@@ -1,0 +1,29 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/intellij.json5",
+  "bundle_id": "com.jetbrains.intellij",
+  "activation_policy": "regular",
+  "window_level": 0,
+  "cg_window_id": 13585,
+  "app_focused_window_id": 13585,
+  "subrole": "AXStandardWindow",
+  "identifier": null,
+  "title": "<redacted>",
+  "is_focused": false,
+  "is_main": true,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": {
+    "enabled": true
+  },
+  "fullscreen_button": {
+    "enabled": true
+  },
+  "zoom_button": {
+    "enabled": true
+  },
+  "minimize_button": {
+    "enabled": true
+  },
+  "expected_window_type": "window",
+  "expected_is_dialog_heuristic": false
+}

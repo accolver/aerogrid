@@ -1,0 +1,21 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/slack_huddle_share_screen_target_picker.json5",
+  "bundle_id": "com.tinyspeck.slackmacgap",
+  "activation_policy": "regular",
+  "window_level": 1000,
+  "cg_window_id": 6155,
+  "app_focused_window_id": null,
+  "subrole": "AXSystemDialog",
+  "identifier": null,
+  "title": "",
+  "is_focused": false,
+  "is_main": false,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": null,
+  "fullscreen_button": null,
+  "zoom_button": null,
+  "minimize_button": null,
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": true
+}

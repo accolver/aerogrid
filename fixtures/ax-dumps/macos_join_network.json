@@ -1,0 +1,27 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/macos_join_network.json5",
+  "bundle_id": "com.apple.CaptiveNetworkAssistant",
+  "activation_policy": "accessory",
+  "window_level": 8,
+  "cg_window_id": 9780,
+  "app_focused_window_id": 9780,
+  "subrole": "AXStandardWindow",
+  "identifier": "_NS:96",
+  "title": "<redacted>",
+  "is_focused": false,
+  "is_main": true,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": {
+    "enabled": true
+  },
+  "fullscreen_button": null,
+  "zoom_button": {
+    "enabled": false
+  },
+  "minimize_button": {
+    "enabled": false
+  },
+  "expected_window_type": "dialog",
+  "expected_is_dialog_heuristic": true
+}

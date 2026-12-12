@@ -1,0 +1,27 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/slack_huddle_share_screen_floating_popup.json5",
+  "bundle_id": "com.tinyspeck.slackmacgap",
+  "activation_policy": "regular",
+  "window_level": 1001,
+  "cg_window_id": 22408,
+  "app_focused_window_id": 22408,
+  "subrole": "AXStandardWindow",
+  "identifier": null,
+  "title": "<redacted>",
+  "is_focused": false,
+  "is_main": true,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": {
+    "enabled": true
+  },
+  "fullscreen_button": null,
+  "zoom_button": {
+    "enabled": false
+  },
+  "minimize_button": {
+    "enabled": true
+  },
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": true
+}

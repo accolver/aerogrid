@@ -1,0 +1,21 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/raycast.json5",
+  "bundle_id": "com.raycast.macos",
+  "activation_policy": "accessory",
+  "window_level": 8,
+  "cg_window_id": 26499,
+  "app_focused_window_id": 26499,
+  "subrole": "AXSystemDialog",
+  "identifier": null,
+  "title": "",
+  "is_focused": false,
+  "is_main": true,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": null,
+  "fullscreen_button": null,
+  "zoom_button": null,
+  "minimize_button": null,
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": true
+}

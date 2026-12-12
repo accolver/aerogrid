@@ -1,0 +1,21 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/chrome_pip.json5",
+  "bundle_id": "com.google.Chrome",
+  "activation_policy": "regular",
+  "window_level": 3,
+  "cg_window_id": 14413,
+  "app_focused_window_id": 14413,
+  "subrole": "AXStandardWindow",
+  "identifier": null,
+  "title": "<redacted>",
+  "is_focused": false,
+  "is_main": true,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": null,
+  "fullscreen_button": null,
+  "zoom_button": null,
+  "minimize_button": null,
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": false
+}

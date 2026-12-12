@@ -1,0 +1,29 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/safari.json5",
+  "bundle_id": "com.apple.Safari",
+  "activation_policy": "regular",
+  "window_level": 0,
+  "cg_window_id": 14665,
+  "app_focused_window_id": 14665,
+  "subrole": "AXStandardWindow",
+  "identifier": "SafariWindow?IsSecure=false&UUID=00000000-0000-0000-0000-000000000001",
+  "title": "<redacted>",
+  "is_focused": false,
+  "is_main": true,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": {
+    "enabled": true
+  },
+  "fullscreen_button": {
+    "enabled": true
+  },
+  "zoom_button": {
+    "enabled": true
+  },
+  "minimize_button": {
+    "enabled": true
+  },
+  "expected_window_type": "window",
+  "expected_is_dialog_heuristic": false
+}

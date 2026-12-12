@@ -1,0 +1,21 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/rex_command_palette.json5",
+  "bundle_id": "com.superlogical.rex",
+  "activation_policy": "regular",
+  "window_level": 0,
+  "cg_window_id": 36168,
+  "app_focused_window_id": 36168,
+  "subrole": "AXSystemDialog",
+  "identifier": null,
+  "title": "",
+  "is_focused": false,
+  "is_main": false,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": null,
+  "fullscreen_button": null,
+  "zoom_button": null,
+  "minimize_button": null,
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": true
+}

@@ -1,0 +1,21 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/macos_capslock_popup_textedit.json5",
+  "bundle_id": "com.apple.TextEdit",
+  "activation_policy": "regular",
+  "window_level": 3,
+  "cg_window_id": 194,
+  "app_focused_window_id": 195,
+  "subrole": "AXDialog",
+  "identifier": null,
+  "title": "",
+  "is_focused": false,
+  "is_main": false,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": null,
+  "fullscreen_button": null,
+  "zoom_button": null,
+  "minimize_button": null,
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": true
+}

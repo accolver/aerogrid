@@ -1,0 +1,27 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/transmission_torrent_inspector.json5",
+  "bundle_id": "org.m0k.transmission",
+  "activation_policy": "regular",
+  "window_level": 0,
+  "cg_window_id": 3008,
+  "app_focused_window_id": 3008,
+  "subrole": "AXFloatingWindow",
+  "identifier": "_NS:135",
+  "title": "<redacted>",
+  "is_focused": true,
+  "is_main": false,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": {
+    "enabled": true
+  },
+  "fullscreen_button": null,
+  "zoom_button": {
+    "enabled": true
+  },
+  "minimize_button": {
+    "enabled": false
+  },
+  "expected_window_type": "dialog",
+  "expected_is_dialog_heuristic": true
+}

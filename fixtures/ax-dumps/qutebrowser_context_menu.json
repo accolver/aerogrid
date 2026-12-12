@@ -1,0 +1,21 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/qutebrowser_context_menu.json5",
+  "bundle_id": "org.qutebrowser.qutebrowser",
+  "activation_policy": "regular",
+  "window_level": 101,
+  "cg_window_id": 4820,
+  "app_focused_window_id": 4815,
+  "subrole": "AXDialog",
+  "identifier": null,
+  "title": "",
+  "is_focused": false,
+  "is_main": false,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": null,
+  "fullscreen_button": null,
+  "zoom_button": null,
+  "minimize_button": null,
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": false
+}

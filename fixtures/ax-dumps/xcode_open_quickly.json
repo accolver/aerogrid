@@ -1,0 +1,27 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/xcode_open_quickly.json5",
+  "bundle_id": "com.apple.dt.Xcode",
+  "activation_policy": "regular",
+  "window_level": 0,
+  "cg_window_id": 28188,
+  "app_focused_window_id": 28188,
+  "subrole": "AXDialog",
+  "identifier": "open_quickly",
+  "title": "",
+  "is_focused": false,
+  "is_main": false,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": {
+    "enabled": false
+  },
+  "fullscreen_button": null,
+  "zoom_button": {
+    "enabled": true
+  },
+  "minimize_button": {
+    "enabled": false
+  },
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": true
+}

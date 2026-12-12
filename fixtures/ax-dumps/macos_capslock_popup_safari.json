@@ -1,0 +1,21 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/macos_capslock_popup_safari.json5",
+  "bundle_id": "com.apple.Safari",
+  "activation_policy": "regular",
+  "window_level": 3,
+  "cg_window_id": 45,
+  "app_focused_window_id": 46,
+  "subrole": "AXDialog",
+  "identifier": null,
+  "title": "",
+  "is_focused": false,
+  "is_main": false,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": null,
+  "fullscreen_button": null,
+  "zoom_button": null,
+  "minimize_button": null,
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": true
+}

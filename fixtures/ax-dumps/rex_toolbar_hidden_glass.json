@@ -1,0 +1,29 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/rex_toolbar_hidden_glass.json5",
+  "bundle_id": "com.superlogical.rex",
+  "activation_policy": "regular",
+  "window_level": 0,
+  "cg_window_id": 32699,
+  "app_focused_window_id": 32699,
+  "subrole": "AXStandardWindow",
+  "identifier": null,
+  "title": "<redacted>",
+  "is_focused": false,
+  "is_main": true,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": {
+    "enabled": false
+  },
+  "fullscreen_button": {
+    "enabled": false
+  },
+  "zoom_button": {
+    "enabled": false
+  },
+  "minimize_button": {
+    "enabled": false
+  },
+  "expected_window_type": "window",
+  "expected_is_dialog_heuristic": false
+}

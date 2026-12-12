@@ -1,0 +1,29 @@
+{
+  "source": "upstream-aerospace@a35cf19/axDumps/firefox_pip.json5",
+  "bundle_id": "org.mozilla.firefox",
+  "activation_policy": "regular",
+  "window_level": 3,
+  "cg_window_id": 14336,
+  "app_focused_window_id": 14336,
+  "subrole": "AXStandardWindow",
+  "identifier": null,
+  "title": "<redacted>",
+  "is_focused": false,
+  "is_main": true,
+  "is_fullscreen": false,
+  "is_minimized": false,
+  "close_button": {
+    "enabled": true
+  },
+  "fullscreen_button": {
+    "enabled": true
+  },
+  "zoom_button": {
+    "enabled": true
+  },
+  "minimize_button": {
+    "enabled": false
+  },
+  "expected_window_type": "popup",
+  "expected_is_dialog_heuristic": true
+}
