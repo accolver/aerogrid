@@ -14,5 +14,10 @@ path = "src/main.rs"
 aero-cli-args.workspace = true
 aero-ipc.workspace = true
 
+[dev-dependencies]
+aero-ipc = { workspace = true, features = ["server"] }
+tempfile.workspace = true
+tokio.workspace = true
+
 [lints]
 workspace = true

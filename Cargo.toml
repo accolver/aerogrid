@@ -28,14 +28,20 @@ aero-ipc = { path = "crates/aero-ipc" }
 aero-platform = { path = "crates/aero-platform" }
 
 bitflags = { version = "2.9", features = ["serde"] }
+blake3 = "1.5"
+getrandom = "0.4"
 insta = { version = "1.42", features = ["json"] }
+libc = "0.2"
+notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
 proptest = "1.6"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 slotmap = { version = "1.0", features = ["serde"] }
 smallvec = { version = "1.13", features = ["serde"] }
+tempfile = "3.15"
 thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 toml_edit = { version = "0.22", features = ["parse"] }
 
 [workspace.lints.rust]

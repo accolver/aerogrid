@@ -1,0 +1,585 @@
+#![allow(unsafe_code)]
+
+//! Audited Unix domain socket security primitives (`TDD.md §5.2`, `AGENTS.md §4–§5`).
+//!
+//! All `unsafe` FFI calls into `libc` are strictly contained in this module, every block carries
+//! a `// SAFETY:` justification, all opened descriptors set `O_CLOEXEC`, and zero paths use `/tmp`
+//! or `$TMPDIR`.
+
+use std::ffi::CString;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+/// Returns the current effective user ID (`geteuid(2)`).
+#[must_use]
+pub fn current_euid() -> u32 {
+    // SAFETY: `geteuid` is thread-safe, takes no pointers, and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Verifies the peer's effective UID over a connected Unix domain socket using `SO_PEERCRED`
+/// (Linux) or `getpeereid` (macOS/BSD), enforcing `peer_uid == current_euid()` (`TDD.md §5.2`).
+pub fn verify_peer_uid(fd: RawFd) -> io::Result<u32> {
+    let expected = current_euid();
+    let peer_uid = query_peer_uid(fd)?;
+    if peer_uid != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("IPC peer UID mismatch: expected {expected}, got {peer_uid}"),
+        ));
+    }
+    Ok(peer_uid)
+}
+
+#[cfg(target_os = "linux")]
+fn query_peer_uid(fd: RawFd) -> io::Result<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = u32::try_from(std::mem::size_of::<libc::ucred>())
+        .map_err(|_| io::Error::other("ucred size overflow"))?;
+    // SAFETY: `fd` is a valid connected AF_UNIX socket descriptor passed by the caller; `cred`
+    // is a properly aligned mutable `libc::ucred` whose exact byte size is passed in `len`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if usize::try_from(len).ok() != Some(std::mem::size_of::<libc::ucred>()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SO_PEERCRED returned truncated ucred payload",
+        ));
+    }
+    Ok(cred.uid)
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+fn query_peer_uid(fd: RawFd) -> io::Result<u32> {
+    let mut uid: libc::uid_t = u32::MAX;
+    let mut gid: libc::gid_t = u32::MAX;
+    // SAFETY: `fd` is a valid connected AF_UNIX socket descriptor; `uid` and `gid` are valid
+    // aligned stack output pointers owned exclusively by this frame.
+    let rc = unsafe { libc::getpeereid(fd, &raw mut uid, &raw mut gid) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+fn query_peer_uid(_fd: RawFd) -> io::Result<u32> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "peer credential verification is unsupported on this Unix target",
+    ))
+}
+
+/// Resolves the hardened default Unix domain socket path for the active OS (`TDD.md §5.2`).
+///
+/// Never uses `/tmp` or macOS `$TMPDIR` (`_CS_DARWIN_USER_TEMP_DIR`).
+pub fn resolve_default_socket_path() -> io::Result<PathBuf> {
+    if let Ok(override_path) = std::env::var("AEROSPACE_SOCKET") {
+        if !override_path.is_empty() {
+            return Ok(PathBuf::from(override_path));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        resolve_macos_default_socket_path()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        resolve_linux_default_socket_path()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_linux_default_socket_path() -> io::Result<PathBuf> {
+    let euid = current_euid();
+    if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        if !xdg_runtime.is_empty() {
+            return Ok(PathBuf::from(xdg_runtime)
+                .join("aerospace-rs")
+                .join("aerospace.sock"));
+        }
+    }
+
+    let run_user = PathBuf::from(format!("/run/user/{euid}"));
+    if is_owned_0700_dir(&run_user, euid) {
+        return Ok(run_user.join("aerospace-rs").join("aerospace.sock"));
+    }
+
+    let state_base = if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME") {
+        if xdg_state.is_empty() {
+            home_dir_path()?.join(".local").join("state")
+        } else {
+            PathBuf::from(xdg_state)
+        }
+    } else {
+        home_dir_path()?.join(".local").join("state")
+    };
+    Ok(state_base.join("aerospace-rs").join("aerospace.sock"))
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_default_socket_path() -> io::Result<PathBuf> {
+    const MAX_SUN_PATH_BYTES: usize = 103;
+    let pw_home = resolve_passwd_home_dir(current_euid())?;
+    let primary = pw_home
+        .join(".local")
+        .join("state")
+        .join("aerospace-rs")
+        .join("s.sock");
+    if primary.as_os_str().as_bytes().len() <= MAX_SUN_PATH_BYTES {
+        return Ok(primary);
+    }
+    let cache_dir = darwin_user_cache_dir()?;
+    Ok(cache_dir.join("aero-rs").join("s.sock"))
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_passwd_home_dir(uid: u32) -> io::Result<PathBuf> {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut buf_size = 4096usize;
+    let mut buf = vec![0u8; buf_size];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    loop {
+        // SAFETY: `getpwuid_r` is thread-safe; `pwd`, `buf`, and `result` are valid non-overlapping
+        // mutable buffers owned by this frame, with exact capacity passed in `buf.len()`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &raw mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_size < 65_536 {
+            buf_size = buf_size.saturating_mul(2);
+            buf.resize(buf_size, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "failed to resolve user home directory via getpwuid_r",
+            ));
+        }
+        break;
+    }
+    // SAFETY: `rc == 0` and `result` is non-null, so `pwd` is initialized and `pw_dir` points
+    // to a NUL-terminated string inside `buf`.
+    let dir_cstr = unsafe {
+        let initialized = pwd.assume_init_ref();
+        if initialized.pw_dir.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "passwd entry has null pw_dir",
+            ));
+        }
+        std::ffi::CStr::from_ptr(initialized.pw_dir)
+    };
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(
+        dir_cstr.to_bytes(),
+    )))
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_user_cache_dir() -> io::Result<PathBuf> {
+    let mut buf = vec![0u8; 1024];
+    // SAFETY: `confstr(_CS_DARWIN_USER_CACHE_DIR, ...)` writes at most `buf.len()` bytes
+    // (including trailing NUL) into our valid stack-owned vector buffer.
+    let n = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_CACHE_DIR,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if n == 0 || n > buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "failed to resolve _CS_DARWIN_USER_CACHE_DIR",
+        ));
+    }
+    let trimmed = &buf[..n.saturating_sub(1)];
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(trimmed)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn home_dir_path() -> io::Result<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME environment variable unset"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_owned_0700_dir(path: &Path, expected_uid: u32) -> bool {
+    let Ok(c_path) = path_to_cstring(path) else {
+        return false;
+    };
+    // SAFETY: `open` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` only reads kernel
+    // metadata on a NUL-terminated path and never follows a leaf symlink.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: `fd >= 0` is a freshly opened owned descriptor transferred immediately to `OwnedFd`.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    verify_dir_fd_owner_and_mode(owned.as_raw_fd(), expected_uid).is_ok()
+}
+
+fn verify_dir_fd_owner_and_mode(fd: RawFd, expected_uid: u32) -> io::Result<()> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `fd` is an open directory descriptor; `st` is valid aligned mutable storage.
+    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` succeeded, initializing `st`.
+    let stat = unsafe { st.assume_init() };
+    if stat.st_uid != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "IPC directory owner mismatch: expected uid {expected_uid}, found {}",
+                stat.st_uid
+            ),
+        ));
+    }
+    if (stat.st_mode & 0o077) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "IPC directory permissions too permissive: {:04o} (must be 0700)",
+                stat.st_mode & 0o777
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn path_to_cstring(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains embedded NUL byte",
+        )
+    })
+}
+
+/// Hardened RAII guard owning the locked `0700` leaf directory, `flock(s.lock)` descriptor,
+/// bound socket filename, and optional `0600` `session.token` (`TDD.md §5.2`).
+#[derive(Debug)]
+pub struct HardenedSocketDir {
+    dir_fd: OwnedFd,
+    _lock_fd: OwnedFd,
+    dir_path: PathBuf,
+    sock_name: CString,
+    token_created: bool,
+}
+
+impl HardenedSocketDir {
+    /// Creates/verifies the `0700` leaf directory (`O_NOFOLLOW` + `fstat`), acquires exclusive
+    /// non-blocking `flock(s.lock)`, and unlinks any stale socket file before binding.
+    pub fn prepare(socket_path: &Path) -> io::Result<Self> {
+        let dir_path = socket_path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC socket path has no parent directory",
+            )
+        })?;
+        let sock_file_name = socket_path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC socket path has no file name",
+            )
+        })?;
+        let sock_name = CString::new(sock_file_name.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket file name contains embedded NUL",
+            )
+        })?;
+
+        if let Some(grandparent) = dir_path.parent() {
+            if !grandparent.as_os_str().is_empty() {
+                fs::create_dir_all(grandparent)?;
+            }
+        }
+        let mut dir_builder = fs::DirBuilder::new();
+        dir_builder.mode(0o700);
+        match dir_builder.create(dir_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+
+        let dir_cstr = path_to_cstring(dir_path)?;
+        // SAFETY: `open` with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` opens only a real directory
+        // leaf without following symlinks and prevents FD inheritance into child processes.
+        let raw_dir_fd = unsafe {
+            libc::open(
+                dir_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_dir_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_dir_fd >= 0` is a newly created descriptor transferred to `OwnedFd`.
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir_fd) };
+        verify_dir_fd_owner_and_mode(dir_fd.as_raw_fd(), current_euid())?;
+
+        let lock_name =
+            CString::new("s.lock").map_err(|_| io::Error::other("invalid static lock filename"))?;
+        // SAFETY: `openat` uses our verified `dir_fd` with `O_NOFOLLOW | O_CLOEXEC` and `0600`.
+        let raw_lock_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                lock_name.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_lock_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_lock_fd >= 0` is owned exclusively by this frame until stored in `Self`.
+        let lock_fd = unsafe { OwnedFd::from_raw_fd(raw_lock_fd) };
+
+        // SAFETY: `flock` on our valid owned `lock_fd` is non-blocking (`LOCK_EX | LOCK_NB`).
+        let flock_rc = unsafe { libc::flock(lock_fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if flock_rc != 0 {
+            let err = io::Error::last_os_error();
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("another aerospaced instance holds s.lock: {err}"),
+            ));
+        }
+
+        // Unlink any stale socket strictly AFTER acquiring `flock(s.lock)`.
+        // SAFETY: `unlinkat` operates on our verified `dir_fd` and NUL-terminated `sock_name`.
+        let unlink_rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), sock_name.as_ptr(), 0) };
+        if unlink_rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(err);
+            }
+        }
+
+        Ok(Self {
+            dir_fd,
+            _lock_fd: lock_fd,
+            dir_path: dir_path.to_path_buf(),
+            sock_name,
+            token_created: false,
+        })
+    }
+
+    /// Sets `0600` permissions on the bound socket via `fchmodat(..., AT_SYMLINK_NOFOLLOW)`
+    /// (works reliably on both Linux and macOS where `fchmod` on a socket returns `EINVAL`).
+    pub fn chmod_socket_0600(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        let flags: libc::c_int = 0;
+        #[cfg(not(target_os = "linux"))]
+        let flags: libc::c_int = libc::AT_SYMLINK_NOFOLLOW;
+
+        // SAFETY: `dir_fd` is our verified `0700` leaf directory FD and `sock_name` is a valid
+        // NUL-terminated filename inside it.
+        let rc = unsafe {
+            libc::fchmodat(
+                self.dir_fd.as_raw_fd(),
+                self.sock_name.as_ptr(),
+                0o600,
+                flags,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Atomically writes `session.token` (`0600`) inside the verified `0700` runtime directory.
+    pub fn write_session_token_0600(&mut self, token_hex: &str) -> io::Result<PathBuf> {
+        let tmp_name = CString::new("session.token.tmp")
+            .map_err(|_| io::Error::other("invalid static tmp filename"))?;
+        let final_name = CString::new("session.token")
+            .map_err(|_| io::Error::other("invalid static token filename"))?;
+
+        // Clean up any leftover temp file before `O_EXCL` create.
+        // SAFETY: `dir_fd` is valid and owned; `tmp_name` is NUL-terminated.
+        unsafe {
+            let _ = libc::unlinkat(self.dir_fd.as_raw_fd(), tmp_name.as_ptr(), 0);
+        }
+
+        // SAFETY: `openat` creates a fresh `0600` regular file inside verified `dir_fd` with
+        // `O_EXCL | O_NOFOLLOW | O_CLOEXEC`.
+        let raw_fd = unsafe {
+            libc::openat(
+                self.dir_fd.as_raw_fd(),
+                tmp_name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd >= 0` is exclusively owned; `File::from_raw_fd` takes ownership & closes it.
+        let mut file = unsafe { fs::File::from_raw_fd(raw_fd) };
+        file.write_all(token_hex.as_bytes())?;
+        file.flush()?;
+        drop(file);
+
+        // SAFETY: atomic rename strictly within the verified `0700` `dir_fd`.
+        let rename_rc = unsafe {
+            libc::renameat(
+                self.dir_fd.as_raw_fd(),
+                tmp_name.as_ptr(),
+                self.dir_fd.as_raw_fd(),
+                final_name.as_ptr(),
+            )
+        };
+        if rename_rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.token_created = true;
+        Ok(self.dir_path.join("session.token"))
+    }
+
+    /// Removes any stale `session.token` inside the verified `0700` leaf directory when token
+    /// authentication is disabled, preventing stale/corrupt token files from breaking clients.
+    pub fn remove_session_token_if_present(&mut self) -> io::Result<()> {
+        let final_name = CString::new("session.token")
+            .map_err(|_| io::Error::other("invalid static token filename"))?;
+        // SAFETY: `unlinkat` operates strictly within our verified `0700` `dir_fd`.
+        let rc = unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), final_name.as_ptr(), 0) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(err);
+            }
+        }
+        self.token_created = false;
+        Ok(())
+    }
+}
+
+impl Drop for HardenedSocketDir {
+    fn drop(&mut self) {
+        // SAFETY: `dir_fd` is still open and owned until after `drop` finishes; unlinking our
+        // own socket and session token on clean shutdown is best-effort.
+        unsafe {
+            let _ = libc::unlinkat(self.dir_fd.as_raw_fd(), self.sock_name.as_ptr(), 0);
+            if self.token_created {
+                if let Ok(tok) = CString::new("session.token") {
+                    let _ = libc::unlinkat(self.dir_fd.as_raw_fd(), tok.as_ptr(), 0);
+                }
+            }
+        }
+    }
+}
+
+/// Safely reads `<socket_dir>/session.token` anchored to the verified `0700` parent directory
+/// (`O_DIRECTORY | O_NOFOLLOW`), using `openat(..., O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)` to
+/// prevent symlink TOCTOU and FIFO blocking hangs (`TDD.md §5.2`, `§10.1`).
+pub fn read_sibling_session_token(socket_path: &Path) -> io::Result<Option<String>> {
+    let Some(dir_path) = socket_path.parent() else {
+        return Ok(None);
+    };
+    let dir_cstr = path_to_cstring(dir_path)?;
+    // SAFETY: `open` opens only an existing non-symlink directory with `O_CLOEXEC`.
+    let raw_dir_fd = unsafe {
+        libc::open(
+            dir_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_dir_fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: `raw_dir_fd >= 0` is freshly opened and transferred immediately to `OwnedFd`.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir_fd) };
+    let euid = current_euid();
+    verify_dir_fd_owner_and_mode(dir_fd.as_raw_fd(), euid)?;
+
+    let tok_name = CString::new("session.token")
+        .map_err(|_| io::Error::other("invalid static token filename"))?;
+    // SAFETY: `openat` uses verified `dir_fd` with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` so a
+    // malicious FIFO or symlink cannot block or redirect the open.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            tok_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: `raw_fd >= 0` is freshly opened and transferred immediately to `File`.
+    let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `file.as_raw_fd()` is open; `st` is valid aligned mutable storage.
+    if unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` succeeded, initializing `st`.
+    let stat = unsafe { st.assume_init() };
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || stat.st_uid != euid
+        || (stat.st_mode & 0o077) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "session.token must be a regular 0600 file owned by current user",
+        ));
+    }
+    let mut buf = String::new();
+    file.take(256).read_to_string(&mut buf)?;
+    let trimmed = buf.trim().to_owned();
+    Ok((!trimmed.is_empty()).then_some(trimmed))
+}

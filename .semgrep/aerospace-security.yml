@@ -155,6 +155,23 @@ rules:
       - pattern: mpsc::channel(...)
       - pattern: mpsc::unbounded_channel(...)
 
+  - id: aerospace.rust.libc-fchmod-socket
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Do not call `libc::fchmod` on Unix domain sockets (returns EINVAL on macOS; use
+      `libc::fchmodat` anchored to a verified `0700` `dir_fd`, TDD.md §5.2).
+    metadata:
+      category: security
+      cwe: "CWE-276: Incorrect Default Permissions"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**"
+    pattern-either:
+      - pattern: libc::fchmod(...)
+      - pattern: fchmod(...)
+
   - id: aerospace.js.bridge-eval-and-banned-gnome-apis
     languages: [javascript]
     severity: ERROR

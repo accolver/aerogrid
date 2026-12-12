@@ -1,0 +1,530 @@
+//! 2-Phase Page-Cache Atomic Write-Ahead Log (`recovery.json`, `TDD.md §10.2` Layer 1).
+//!
+//! Stores strictly crash-recovery metadata (`handle`, `pid`, `process_start_time`,
+//! `restore_rect`, `parked_corner_pos`, `hide_method`, `taskbar_removed`, and monitor
+//! `visible_rect`s) — ZERO window titles or private content.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use aero_platform::{RecoveryEntry, Rect};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Current WAL JSON schema version.
+pub const WAL_SCHEMA_VERSION: u32 = 1;
+/// Hard cap on on-disk `recovery.json` file size (`16 MiB`, prevents OOM on corrupted files).
+pub const MAX_WAL_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Persisted display `visible_rect` used during crash recovery to clamp restored windows safely
+/// onto onscreen work areas (`TDD.md §10.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalMonitorEntry {
+    pub display_id: String,
+    pub visible_rect: Rect,
+}
+
+/// Checksummed WAL payload (all fields except `blake3_hex`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalPayload {
+    pub schema_version: u32,
+    pub daemon_pid: u32,
+    pub os_boot_id: String,
+    pub wal_seq: u64,
+    pub updated_at_ms: u64,
+    pub monitors: Vec<WalMonitorEntry>,
+    pub entries: Vec<RecoveryEntry>,
+}
+
+/// On-disk WAL document with BLAKE3 torn-write integrity checksum (`TDD.md §10.1–§10.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalDocument {
+    #[serde(flatten)]
+    pub payload: WalPayload,
+    pub blake3_hex: String,
+}
+
+#[derive(Debug, Error)]
+pub enum WalError {
+    #[error("WAL I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("WAL JSON serialization/parse error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("unsupported WAL schema version {0} (expected {WAL_SCHEMA_VERSION})")]
+    UnsupportedSchema(u32),
+    #[error("WAL BLAKE3 checksum mismatch (possible torn write or corruption)")]
+    ChecksumMismatch,
+}
+
+impl WalDocument {
+    /// Builds a signed [`WalDocument`] by computing the canonical BLAKE3 digest over `payload`.
+    pub fn seal(payload: WalPayload) -> Result<Self, WalError> {
+        let blake3_hex = compute_payload_blake3_hex(&payload)?;
+        Ok(Self {
+            payload,
+            blake3_hex,
+        })
+    }
+
+    /// Verifies schema version and BLAKE3 integrity digest against the payload.
+    pub fn verify(&self) -> Result<(), WalError> {
+        if self.payload.schema_version != WAL_SCHEMA_VERSION {
+            return Err(WalError::UnsupportedSchema(self.payload.schema_version));
+        }
+        let expected = compute_payload_blake3_hex(&self.payload)?;
+        if !aero_ipc::constant_time_eq(expected.as_bytes(), self.blake3_hex.as_bytes()) {
+            return Err(WalError::ChecksumMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Computes the lowercase hexadecimal BLAKE3 digest over the canonical JSON encoding of `payload`.
+pub fn compute_payload_blake3_hex(payload: &WalPayload) -> Result<String, WalError> {
+    let bytes = serde_json::to_vec(payload)?;
+    let hash = blake3::hash(&bytes);
+    Ok(hash.to_hex().to_string())
+}
+
+/// Resolves the platform-canonical WAL path (`TDD.md §10.2`, never `$TMPDIR` or `/tmp`).
+pub fn resolve_default_wal_path() -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "HOME is unset; cannot resolve macOS WAL path",
+            )
+        })?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("io.aerospace-rs")
+            .join("recovery.json"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "LOCALAPPDATA is unset; cannot resolve Windows WAL path",
+            )
+        })?;
+        Ok(PathBuf::from(local_app_data)
+            .join("AeroSpaceRS")
+            .join("recovery.json"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let state_base = match std::env::var_os("XDG_STATE_HOME") {
+            Some(v) if !v.is_empty() => PathBuf::from(v),
+            _ => {
+                let home = std::env::var_os("HOME").ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "HOME is unset; cannot resolve Linux WAL path",
+                    )
+                })?;
+                PathBuf::from(home).join(".local").join("state")
+            }
+        };
+        Ok(state_base.join("aerospace-rs").join("recovery.json"))
+    }
+}
+
+/// Best-effort OS boot identifier stored in `recovery.json` so stale journals from prior boots
+/// are never replayed against recycled PIDs/handles (`TDD.md §10.1`).
+///
+/// Must be stable across process invocations within the same OS boot (never PID-derived!).
+pub fn current_os_boot_id() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.boottime"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
+    }
+    "os-boot-unknown".to_owned()
+}
+
+/// Reads and verifies an on-disk `recovery.json` file. Returns `Ok(None)` if absent.
+///
+/// Refuses symlinks, non-regular files, and files exceeding [`MAX_WAL_FILE_BYTES`].
+pub fn read_and_verify_wal(path: &Path) -> Result<Option<WalDocument>, WalError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(WalError::Io(err)),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(WalError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "WAL recovery.json must be a regular non-symlink file",
+        )));
+    }
+    if meta.len() > MAX_WAL_FILE_BYTES {
+        return Err(WalError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("WAL recovery.json exceeds {MAX_WAL_FILE_BYTES} byte cap"),
+        )));
+    }
+    let bytes = fs::read(path)?;
+    let doc: WalDocument = serde_json::from_slice(&bytes)?;
+    doc.verify()?;
+    Ok(Some(doc))
+}
+
+/// Abstraction over the 2-phase WAL writer so L4 tests can inject deterministic write/timeout faults
+/// without mocking internal daemon logic (`TDD.md §10.2`, `AGENTS.md §2.4`).
+pub trait WalWriter: Send + Sync {
+    /// Phase-1 WAL commit BEFORE Stage B window hides.
+    fn write_wal(&self, doc: &WalDocument) -> io::Result<()>;
+
+    /// Phase-2 non-blocking follow-up prune AFTER Stage A shows succeed.
+    fn prune_wal(&self, doc: &WalDocument) -> io::Result<()>;
+}
+
+/// Real page-cache atomic WAL writer (`O_CREAT | O_EXCL` `0600` temp file + atomic `rename`,
+/// zero blocking `fsync` on the hot path for `< 0.2 ms` p99, `TDD.md §10.2`).
+///
+/// Serializes disk writes and enforces monotonic `wal_seq` so a delayed background thread can
+/// never overwrite a newer `recovery.json` with an older sequence number.
+#[derive(Debug)]
+pub struct DiskWalWriter {
+    path: PathBuf,
+    temp_seq: AtomicU64,
+    last_written_seq: Mutex<u64>,
+}
+
+impl DiskWalWriter {
+    #[must_use]
+    pub const fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            temp_seq: AtomicU64::new(1),
+            last_written_seq: Mutex::new(0),
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_atomic(&self, doc: &WalDocument) -> io::Result<()> {
+        let mut seq_guard = self
+            .last_written_seq
+            .lock()
+            .map_err(|_| io::Error::other("WAL write lock poisoned"))?;
+        if doc.payload.wal_seq < *seq_guard {
+            return Ok(());
+        }
+
+        let Some(parent) = self.path.parent() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WAL path has no parent directory",
+            ));
+        };
+        ensure_private_dir(parent)?;
+
+        let bytes = serde_json::to_vec(doc)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("recovery.json");
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+        let write_result = (|| -> io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.flush()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        *seq_guard = doc.payload.wal_seq;
+        Ok(())
+    }
+}
+
+impl WalWriter for DiskWalWriter {
+    fn write_wal(&self, doc: &WalDocument) -> io::Result<()> {
+        self.write_atomic(doc)
+    }
+
+    fn prune_wal(&self, doc: &WalDocument) -> io::Result<()> {
+        self.write_atomic(doc)
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    if let Some(grandparent) = dir.parent() {
+        if !grandparent.as_os_str().is_empty() {
+            fs::create_dir_all(grandparent)?;
+        }
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("WAL directory '{}' must not be a symlink", dir.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != aero_ipc::unix_sec::current_euid() || (meta.mode() & 0o077) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "WAL directory '{}' must be owned by current user with 0700 permissions",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fault-injecting in-memory WAL writer for deterministic L4 tests (`TDD.md §12.1 L4`).
+#[derive(Debug, Default)]
+pub struct FaultWalWriter {
+    state: Mutex<FaultWalState>,
+}
+
+#[derive(Debug, Default)]
+struct FaultWalState {
+    fail_next_writes: usize,
+    fail_next_prunes: usize,
+    fail_reason: String,
+    writes: Vec<WalDocument>,
+    prunes: Vec<WalDocument>,
+    latest: Option<WalDocument>,
+}
+
+impl FaultWalWriter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configures the next `count` Phase-1 WAL writes to fail with `reason`.
+    pub fn fail_next_writes(&self, count: usize, reason: impl Into<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_next_writes = count;
+            guard.fail_reason = reason.into();
+        }
+    }
+
+    /// Configures the next `count` Phase-2 WAL prunes to fail with `reason`.
+    pub fn fail_next_prunes(&self, count: usize, reason: impl Into<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_next_prunes = count;
+            guard.fail_reason = reason.into();
+        }
+    }
+
+    #[must_use]
+    pub fn recorded_writes(&self) -> Vec<WalDocument> {
+        self.state
+            .lock()
+            .map(|g| g.writes.clone())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn recorded_prunes(&self) -> Vec<WalDocument> {
+        self.state
+            .lock()
+            .map(|g| g.prunes.clone())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn latest(&self) -> Option<WalDocument> {
+        self.state.lock().ok().and_then(|g| g.latest.clone())
+    }
+}
+
+impl WalWriter for FaultWalWriter {
+    fn write_wal(&self, doc: &WalDocument) -> io::Result<()> {
+        let Ok(mut guard) = self.state.lock() else {
+            return Err(io::Error::other("WAL fault-writer mutex poisoned"));
+        };
+        if guard.fail_next_writes > 0 {
+            guard.fail_next_writes -= 1;
+            let msg = if guard.fail_reason.is_empty() {
+                "injected WAL write failure".to_owned()
+            } else {
+                guard.fail_reason.clone()
+            };
+            return Err(io::Error::other(msg));
+        }
+        guard.writes.push(doc.clone());
+        guard.latest = Some(doc.clone());
+        Ok(())
+    }
+
+    fn prune_wal(&self, doc: &WalDocument) -> io::Result<()> {
+        let Ok(mut guard) = self.state.lock() else {
+            return Err(io::Error::other("WAL fault-writer mutex poisoned"));
+        };
+        if guard.fail_next_prunes > 0 {
+            guard.fail_next_prunes -= 1;
+            let msg = if guard.fail_reason.is_empty() {
+                "injected WAL prune failure".to_owned()
+            } else {
+                guard.fail_reason.clone()
+            };
+            return Err(io::Error::other(msg));
+        }
+        guard.prunes.push(doc.clone());
+        guard.latest = Some(doc.clone());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aero_platform::{HideMethod, PlatformWindowHandle, Point};
+
+    use super::*;
+
+    fn sample_payload(seq: u64) -> WalPayload {
+        WalPayload {
+            schema_version: WAL_SCHEMA_VERSION,
+            daemon_pid: 4242,
+            os_boot_id: "boot-abc".to_owned(),
+            wal_seq: seq,
+            updated_at_ms: 1_700_000_000,
+            monitors: vec![WalMonitorEntry {
+                display_id: "m1".to_owned(),
+                visible_rect: Rect::new(0, 0, 1920, 1080),
+            }],
+            entries: vec![RecoveryEntry {
+                handle: PlatformWindowHandle(7),
+                pid: 9001,
+                process_start_time: 123_456,
+                restore_rect: Rect::new(100, 100, 800, 600),
+                parked_corner_pos: Some(Point::new(1919, 1079)),
+                hide_method: HideMethod::CornerPark,
+                taskbar_removed: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn disk_wal_atomic_roundtrip_and_blake3_tamper_detection() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("failed to create tempdir");
+        };
+        let wal_path = tmp.path().join("state").join("recovery.json");
+        let writer = DiskWalWriter::new(wal_path.clone());
+
+        let Ok(doc) = WalDocument::seal(sample_payload(1)) else {
+            panic!("seal failed");
+        };
+        assert!(writer.write_wal(&doc).is_ok());
+
+        // Serialized WAL must contain zero window titles and verify cleanly.
+        let Ok(raw) = fs::read_to_string(&wal_path) else {
+            panic!("read raw wal failed");
+        };
+        assert!(!raw.contains("title"));
+        let Ok(Some(loaded)) = read_and_verify_wal(&wal_path) else {
+            panic!("expected verified WAL doc");
+        };
+        assert_eq!(loaded, doc);
+
+        // Corrupt a single byte in the payload -> BLAKE3 check MUST catch torn/tampered file!
+        let tampered = raw.replace("9001", "9002");
+        assert!(fs::write(&wal_path, tampered).is_ok());
+        assert!(matches!(
+            read_and_verify_wal(&wal_path),
+            Err(WalError::ChecksumMismatch)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_wal_rejects_world_readable_dir_and_symlink_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("failed to create tempdir");
+        };
+        let loose_dir = tmp.path().join("loose");
+        assert!(fs::create_dir(&loose_dir).is_ok());
+        assert!(fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o755)).is_ok());
+
+        let writer = DiskWalWriter::new(loose_dir.join("recovery.json"));
+        let Ok(doc) = WalDocument::seal(sample_payload(1)) else {
+            panic!("seal failed");
+        };
+        let err = writer.write_wal(&doc);
+        assert!(err.is_err(), "0755 WAL directory MUST be rejected");
+
+        // Symlinked WAL file MUST be rejected by `read_and_verify_wal`.
+        let priv_dir = tmp.path().join("priv");
+        let real_wal = priv_dir.join("recovery.json");
+        let priv_writer = DiskWalWriter::new(real_wal.clone());
+        assert!(priv_writer.write_wal(&doc).is_ok());
+
+        let link_wal = priv_dir.join("link.json");
+        assert!(symlink(&real_wal, &link_wal).is_ok());
+        assert!(
+            read_and_verify_wal(&link_wal).is_err(),
+            "symlinked WAL file MUST be rejected"
+        );
+    }
+}

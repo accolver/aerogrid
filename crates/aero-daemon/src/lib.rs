@@ -1,0 +1,22 @@
+#![forbid(unsafe_code)]
+
+//! `aero-daemon` library crate: 2-lane Brain actor, Dual Echo-Suppression FSMs,
+//! off-Brain `PlanCoordinator`, 2-phase atomic WAL, and config watcher (`TDD.md §6, §10`).
+
+pub mod brain;
+pub mod coordinator;
+pub mod echo;
+pub mod wal;
+pub mod watcher;
+
+pub use brain::runtime::{DaemonHandle, HeadlessMockBackend};
+pub use brain::{BrainConfig, CompletedIpcReply, DaemonBrain, DispatchedPlanPacket};
+pub use coordinator::{PlanCoordinator, PlanCoordinatorConfig};
+pub use echo::{
+    FocusEchoFsm, GeometryEchoFsm, GeometryState, SetFrameRequest, geometry_tolerance_px,
+};
+pub use wal::{
+    DiskWalWriter, FaultWalWriter, WAL_SCHEMA_VERSION, WalDocument, WalError, WalMonitorEntry,
+    WalPayload, WalWriter, read_and_verify_wal, resolve_default_wal_path,
+};
+pub use watcher::{CONFIG_WATCH_DEBOUNCE, ConfigWatcherHandle, spawn_config_watcher};

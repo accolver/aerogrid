@@ -29,6 +29,12 @@ pub use backend::{
 pub struct SimInstant(pub u64);
 
 impl SimInstant {
+    /// Returns a new instant offset forward by `us` microseconds (saturating).
+    #[must_use]
+    pub const fn saturating_add_us(self, us: u64) -> Self {
+        Self(self.0.saturating_add(us))
+    }
+
     /// Returns a new instant offset forward by `millis` milliseconds (saturating).
     #[must_use]
     pub const fn plus_millis(self, millis: u64) -> Self {
@@ -91,11 +97,25 @@ pub struct Point {
     pub y: i32,
 }
 
+impl Point {
+    #[must_use]
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+}
+
 /// Non-negative 2D integer dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Size {
     pub width: i32,
     pub height: i32,
+}
+
+impl Size {
+    #[must_use]
+    pub const fn new(width: i32, height: i32) -> Self {
+        Self { width, height }
+    }
 }
 
 /// Canonical top-left-origin rectangle (`x`, `y`, `width`, `height`).

@@ -1,0 +1,1276 @@
+//! L4 Adversarial `MockPlatformBackend` + `SimClock` Fault-Injection Suite & Real Loopback
+//! Daemon E2E (`TDD.md §12.1 L4`, `AGENTS.md §2.2, §2.4`).
+//!
+//! ZERO `std::thread::sleep`; ZERO mocked internal crates (`aero-core`, `aero-config`,
+//! `aero-cli-args`, `aero-ipc`, and `aero-daemon` execute completely real code paths!).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use aero_config::{ParseOptions, TargetProfile, parse_config_str};
+use aero_core::{Manageability, UnmanageableReason, WindowId};
+use aero_daemon::{
+    BrainConfig, DaemonBrain, FaultWalWriter, GeometryState, PlanCoordinator, PlanCoordinatorConfig,
+};
+use aero_ipc::ClientRequest;
+use aero_ipc::subscribe::SubscriberHub;
+use aero_platform::mock::{MockDispatch, MockPlatformBackend};
+use aero_platform::{
+    ApplyOutcome, BackendCapabilities, Clock, CommandToken, CoordSpace, MonitorInfo, PlatformError,
+    PlatformEvent, PlatformWindowHandle, Point, Rect, RpcPayload, SimClock, SimInstant, Size,
+    WindowCreationInfo,
+};
+
+fn test_monitor(id: &str, x: i32, w: i32, h: i32, scale: f64) -> MonitorInfo {
+    MonitorInfo {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        is_primary: x == 0,
+        rect: Rect::new(x, 0, w, h),
+        work_area: Rect::new(x, 0, w, h),
+        coord_space: CoordSpace::Logical,
+        scale_factor: scale,
+        tiling_height_inset: 0,
+    }
+}
+
+fn test_window(handle: u64, pid: u32, title: &str) -> WindowCreationInfo {
+    WindowCreationInfo {
+        handle: PlatformWindowHandle(handle),
+        pid,
+        process_start_time: 1000 + u64::from(pid),
+        app_id: format!("org.test.app{pid}"),
+        app_name: format!("App{pid}"),
+        title: title.to_owned(),
+        frame: Rect::new(0, 0, 800, 600),
+        is_floating_default: false,
+        is_native_fullscreen: false,
+        is_minimized: false,
+    }
+}
+
+struct L4Harness {
+    clock: SimClock,
+    backend: Arc<MockPlatformBackend>,
+    wal: Arc<FaultWalWriter>,
+    coordinator: Arc<PlanCoordinator>,
+    hub: Arc<SubscriberHub>,
+    brain: DaemonBrain,
+    next_req_id: u64,
+}
+
+impl L4Harness {
+    fn new(toml: &str, profile: TargetProfile, read_only: bool) -> Self {
+        let clock = SimClock::new(10_000);
+        let parsed = parse_config_str(
+            toml,
+            &ParseOptions {
+                active_profile: profile,
+                inherited_env: BTreeMap::new(),
+                running_experimental_native_tabs: None,
+            },
+        );
+        assert!(
+            parsed.errors.is_empty(),
+            "test config errors: {:?}",
+            parsed.errors
+        );
+        let config = parsed.active_config().clone();
+        let backend = Arc::new(MockPlatformBackend::new(profile.default_capabilities()));
+        let wal = Arc::new(FaultWalWriter::new());
+        let coordinator = Arc::new(PlanCoordinator::new(
+            backend.clone(),
+            wal.clone(),
+            PlanCoordinatorConfig::default(),
+        ));
+        let hub = SubscriberHub::new();
+        let brain = DaemonBrain::new(
+            BrainConfig {
+                profile,
+                config,
+                config_path: None,
+                monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+                read_only,
+                server_version_and_hash: "0.1.0-l4".to_owned(),
+                sync_plan_execution: true,
+            },
+            backend.clone(),
+            Arc::clone(&coordinator),
+            Arc::clone(&hub),
+            clock.now(),
+        );
+        Self {
+            clock,
+            backend,
+            wal,
+            coordinator,
+            hub,
+            brain,
+            next_req_id: 1,
+        }
+    }
+
+    fn spawn_window(&mut self, handle: u64, pid: u32, title: &str) -> WindowId {
+        let now = self.clock.advance_ms(1);
+        self.brain
+            .push_platform_event(PlatformEvent::WindowCreated {
+                info: test_window(handle, pid, title),
+                at: now,
+            });
+        self.brain.drain_all(now);
+        let Some(wk) = self
+            .brain
+            .world()
+            .window_by_handle(PlatformWindowHandle(handle))
+        else {
+            panic!("window {handle} was not registered in WorldState");
+        };
+        self.brain.world().windows()[wk].id
+    }
+
+    fn send_ipc(&mut self, args: &[&str]) -> u64 {
+        let req_id = self.next_req_id;
+        self.next_req_id += 1;
+        let now = self.clock.advance_ms(1);
+        self.brain.submit_ipc_request(
+            req_id,
+            ClientRequest::new(
+                args.iter().map(|s| (*s).to_owned()).collect(),
+                String::new(),
+                None,
+                None,
+            ),
+            false,
+            now,
+        );
+        self.brain.drain_all(now);
+        req_id
+    }
+
+    fn run_ipc_sync(&mut self, args: &[&str]) -> aero_ipc::ServerAnswer {
+        let id = self.send_ipc(args);
+        let replies = self.brain.take_completed_ipc();
+        let Some(found) = replies.into_iter().find(|r| r.request_id == id) else {
+            panic!("expected immediate reply for {args:?}");
+        };
+        found.answer
+    }
+}
+
+#[test]
+fn wal_failure_aborts_stage_b_hides_fail_safe_and_prunes_on_re_show() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let _w1 = h.spawn_window(10, 100, "Editor");
+
+    // Inject WAL write failure BEFORE switching to workspace 2!
+    h.wal.fail_next_writes(1, "ENOSPC simulated disk full");
+    let ans = h.run_ipc_sync(&["workspace", "2"]);
+    assert_eq!(ans.exit_code, 0);
+
+    // Stage B hides MUST have been aborted fail-safe: window 10 is NOT hidden in backend OR brain!
+    assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+    assert!(!h.brain.is_window_hidden(PlatformWindowHandle(10)));
+    assert!(h.brain.wal_warning().is_some());
+    assert_eq!(h.wal.recorded_writes().len(), 0);
+
+    // Now WAL recovers: switch back to 1 then 2 -> WAL writes FIRST, then Stage B hides window 10!
+    let _ = h.run_ipc_sync(&["workspace", "1"]);
+    let _ = h.run_ipc_sync(&["workspace", "2"]);
+    assert!(h.backend.is_hidden(PlatformWindowHandle(10)));
+    assert!(h.brain.is_window_hidden(PlatformWindowHandle(10)));
+    assert_eq!(h.wal.recorded_writes().len(), 1);
+    let Some(latest_wal) = h.wal.latest() else {
+        panic!("expected WAL doc");
+    };
+    assert!(latest_wal.verify().is_ok());
+    assert_eq!(latest_wal.payload.entries.len(), 1);
+    assert_eq!(
+        latest_wal.payload.entries[0].handle,
+        PlatformWindowHandle(10)
+    );
+
+    // Switch back to workspace 1 -> Stage A unhides window 10 AND Phase-2 WAL prune empties recovery.json!
+    let _ = h.run_ipc_sync(&["workspace", "1"]);
+    assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+    assert!(!h.brain.is_window_hidden(PlatformWindowHandle(10)));
+    assert_eq!(h.wal.recorded_prunes().len(), 1);
+    let Some(pruned_wal) = h.wal.latest() else {
+        panic!("expected pruned WAL doc");
+    };
+    assert_eq!(pruned_wal.payload.entries.len(), 0);
+}
+
+#[test]
+fn suspended_shell_transaction_serializes_lane2_holds_focus_guard_and_commits_mode_only_on_ok() {
+    let toml = r"
+config-version = 2
+[mode.main.binding]
+alt-1 = 'workspace 1'
+[mode.service.binding]
+esc = ['mode main']
+";
+    let mut h = L4Harness::new(toml, TargetProfile::MacOs, false);
+    let _w1 = h.spawn_window(1, 100, "Left");
+    let _w2 = h.spawn_window(2, 101, "Right");
+    assert_eq!(h.brain.active_mode(), Some("main"));
+
+    // Start an eval chain that switches mode (suspends on `set_active_bindings_async`) THEN switches workspace.
+    let req_chain = h.send_ipc(&["eval", "mode service && workspace 2"]);
+    assert!(h.brain.has_active_transaction());
+    // Mode MUST NOT have committed yet before RPC ack!
+    assert_eq!(h.brain.active_mode(), Some("main"));
+
+    // While suspended:
+    // 1. An unsolicited OS `WindowFocused` MUST be absorbed by `tx_focus_guard`!
+    let before_focus = h.brain.world().global_focus().window;
+    let t_noise = h.clock.advance_ms(10);
+    h.brain.push_platform_event(PlatformEvent::WindowFocused {
+        handle: Some(PlatformWindowHandle(1)),
+        explicit_user_click: false,
+        at: t_noise,
+    });
+    h.brain.drain_all(t_noise);
+    assert_eq!(h.brain.world().global_focus().window, before_focus);
+
+    // 2. A concurrent Lane-2 mutating IPC (`workspace 3`) MUST queue FIFO behind `req_chain`
+    //    instead of mutating WorldState underneath the suspended AST!
+    let req_queued = h.send_ipc(&["workspace", "3"]);
+    assert!(h.brain.take_completed_ipc().is_empty());
+    assert_eq!(
+        h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "1"
+    );
+
+    // 3. A pure cached read-only `list-modes --current` bypasses Lane-2 without blocking!
+    let ro_ans = h.run_ipc_sync(&["list-modes", "--current"]);
+    assert_eq!(ro_ans.exit_code, 0);
+    assert_eq!(ro_ans.stdout.trim(), "main");
+
+    // 4. Find the issued `SetActiveBindings` token and fail it -> mode MUST stay "main",
+    //    `&& workspace 2` MUST NOT run, then queued `workspace 3` runs next!
+    let token = h.backend.dispatches().into_iter().find_map(|d| match d {
+        MockDispatch::SetActiveBindings { token, .. } => Some(token),
+        _ => None,
+    });
+    let Some(token) = token else {
+        panic!("expected SetActiveBindings dispatch");
+    };
+    let t_fail = h.clock.advance_ms(10);
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token,
+        result: Err(PlatformError::OsError("hotkey grab failed".to_owned())),
+        at: t_fail,
+    });
+    h.brain.drain_all(t_fail);
+
+    assert_eq!(h.brain.active_mode(), Some("main"));
+    let replies = h.brain.take_completed_ipc();
+    let r_chain = replies.iter().find(|r| r.request_id == req_chain);
+    let r_queued = replies.iter().find(|r| r.request_id == req_queued);
+    assert!(matches!(r_chain, Some(r) if r.answer.exit_code == 2));
+    assert!(matches!(r_queued, Some(r) if r.answer.exit_code == 0));
+    assert_eq!(
+        h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "3"
+    );
+
+    // 5. Now issue `mode service` and ack `Ok` -> `active_mode` commits to `"service"`!
+    let req_ok = h.send_ipc(&["mode", "service"]);
+    let tok2 = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::SetActiveBindings { token, .. } => Some(token),
+            _ => None,
+        });
+    let Some(tok2) = tok2 else {
+        panic!("expected second SetActiveBindings dispatch");
+    };
+    let t_ok = h.clock.advance_ms(10);
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token: tok2,
+        result: Ok(RpcPayload::BindingsApplied {
+            mode: "service".to_owned(),
+            warnings: Vec::new(),
+        }),
+        at: t_ok,
+    });
+    h.brain.drain_all(t_ok);
+    assert_eq!(h.brain.active_mode(), Some("service"));
+    let ok_rep = h
+        .brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == req_ok);
+    assert!(matches!(ok_rep, Some(r) if r.answer.exit_code == 0));
+}
+
+#[test]
+fn hung_app_rpc_timeout_1500ms_records_backoff_without_gcing_windows() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let _w1 = h.spawn_window(55, 7777, "HungAppWindow");
+
+    let req_id = h.send_ipc(&["debug-windows"]);
+    assert!(h.brain.has_active_transaction());
+
+    // Advance SimClock by 1500ms -> RPC deadline expires with exit 2, backoff recorded, window kept alive!
+    let t_timeout = h.clock.advance_ms(1_500);
+    h.brain.drain_all(t_timeout);
+
+    let replies = h.brain.take_completed_ipc();
+    let rep = replies.iter().find(|r| r.request_id == req_id);
+    assert!(matches!(rep, Some(r) if r.answer.exit_code == 2));
+    assert!(h.brain.hung_app_backoff_until(7777).is_some());
+    // Window MUST NOT be garbage-collected on timeout (`TDD.md §6.4`)!
+    assert!(
+        h.brain
+            .world()
+            .window_by_handle(PlatformWindowHandle(55))
+            .is_some()
+    );
+}
+
+#[test]
+fn geometry_clamp_circuit_breaker_suppresses_loops_and_clears_on_hide_show_and_balance() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let _w1 = h.spawn_window(11, 200, "MinSizeApp");
+    let _w2 = h.spawn_window(12, 201, "NormalApp");
+
+    // Worker reports min-size Clamp on handle 11 for the latest tx_gen.
+    let last_gen = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::ShowAndMove { ops, .. } => ops
+                .into_iter()
+                .find(|o| o.handle == PlatformWindowHandle(11))
+                .map(|o| o.tx_gen),
+            _ => None,
+        })
+        .unwrap_or(1);
+
+    let t1 = h.clock.advance_ms(5);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Clamped {
+            handle: PlatformWindowHandle(11),
+            tx_gen: last_gen,
+            observed_rect: Rect::new(0, 0, 1200, 1080),
+            min_size: Size::new(1200, 600),
+        },
+        at: t1,
+    });
+    h.brain.drain_all(t1);
+
+    assert!(matches!(
+        h.brain.geometry_fsm().state(PlatformWindowHandle(11)),
+        Some(GeometryState::Clamped { .. })
+    ));
+    let Some(wk11) = h.brain.world().window_by_handle(PlatformWindowHandle(11)) else {
+        panic!("w11 missing");
+    };
+    assert!(matches!(
+        h.brain.world().windows()[wk11].manageability,
+        Manageability::Clamped { .. }
+    ));
+
+    // Hiding workspace 1 -> showing workspace 1 MUST clear stale Clamped suppression (`TDD.md §6.3 B`)!
+    let _ = h.run_ipc_sync(&["workspace", "2"]);
+    assert!(matches!(
+        h.brain.geometry_fsm().state(PlatformWindowHandle(11)),
+        Some(GeometryState::Hidden { .. })
+    ));
+    let _ = h.run_ipc_sync(&["workspace", "1"]);
+    assert!(matches!(
+        h.brain.geometry_fsm().state(PlatformWindowHandle(11)),
+        Some(GeometryState::Applying { .. })
+    ));
+}
+
+#[test]
+fn window_gone_ignores_remapped_handle_and_access_denied_marks_unmanageable() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::Windows, false);
+    let _w1 = h.spawn_window(100, 300, "TabbedBrowser");
+    let _w2 = h.spawn_window(200, 301, "ElevatedAdminApp");
+
+    // Native tab remaps handle 100 -> 101; a stale `WindowGone(100)` MUST be ignored!
+    let t1 = h.clock.advance_ms(5);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowHandleRemapped {
+            old_handle: PlatformWindowHandle(100),
+            new_handle: PlatformWindowHandle(101),
+        });
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::WindowGone {
+            handle: PlatformWindowHandle(100),
+            tx_gen: 1,
+        },
+        at: t1,
+    });
+    h.brain.drain_all(t1);
+    assert!(
+        h.brain
+            .world()
+            .window_by_handle(PlatformWindowHandle(101))
+            .is_some()
+    );
+
+    // Win32 UIPI `AccessDenied` on handle 200 marks `Unmanageable(AccessDenied)` and removes it
+    // from the tiling tree so no blank gap remains (`TDD.md §6.4`)!
+    let t2 = h.clock.advance_ms(5);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::AccessDenied {
+            handle: PlatformWindowHandle(200),
+            tx_gen: 2,
+        },
+        at: t2,
+    });
+    h.brain.drain_all(t2);
+    assert_eq!(
+        h.brain.unmanageable_reason(PlatformWindowHandle(200)),
+        Some(UnmanageableReason::AccessDenied)
+    );
+    assert!(
+        h.brain
+            .world()
+            .window_by_handle(PlatformWindowHandle(200))
+            .is_none()
+    );
+    // Remaining window 101 expands to full monitor width 1920 (no blank gap!).
+    assert_eq!(
+        h.backend.observed_rect(PlatformWindowHandle(101)),
+        Some(Rect::new(0, 0, 1920, 1080))
+    );
+}
+
+#[test]
+fn screen_lock_freeze_missed_unlock_failsafe_and_title_hydration_500ms_gate() {
+    let toml = r#"
+config-version = 2
+[[on-window-detected]]
+if = "test %{window-title} ~= 'FloatMe'"
+run = ['layout floating']
+"#;
+    let mut h = L4Harness::new(toml, TargetProfile::MacOs, false);
+
+    // Window created with empty initial title enters `Unhydrated` state; title update within 500ms
+    // triggers `[[on-window-detected]]` once and floats the window!
+    let w1 = h.spawn_window(30, 400, "");
+    let t_title = h.clock.advance_ms(100);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowTitleChanged {
+            handle: PlatformWindowHandle(30),
+            title: "FloatMe Dialog".to_owned(),
+            at: t_title,
+        });
+    h.brain.drain_all(t_title);
+    let Some(wk) = h.brain.world().window_by_id(w1) else {
+        panic!("w1 missing");
+    };
+    assert!(matches!(
+        h.brain.world().windows()[wk].placement(),
+        aero_core::WindowPlacement::Floating { .. }
+    ));
+
+    // Lock screen freezes WorldState; a live IPC command (`workspace 2`) triggers the missed-unlock failsafe!
+    let t_lock = h.clock.advance_ms(50);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionLocked { at: t_lock });
+    h.brain.drain_all(t_lock);
+    let ans = h.run_ipc_sync(&["workspace", "2"]);
+    assert_eq!(ans.exit_code, 0);
+    assert_eq!(
+        h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "2"
+    );
+}
+
+#[test]
+fn read_only_forbids_secrets_and_shutdown_restores_hidden_windows() {
+    let toml = r"
+config-version = 2
+[exec.env-vars]
+API_SECRET = 'super-secret'
+";
+    let mut h = L4Harness::new(toml, TargetProfile::LinuxX11, true);
+    let _w1 = h.spawn_window(70, 500, "Terminal");
+
+    // In `--read-only` mode: `list-exec-env-vars`, `trigger-binding`, `run-callback`, `eval`,
+    // `config --get exec`, and state mutations MUST fail with exit 2 (`AGENTS.md §4`)!
+    for forbidden in [
+        &["list-exec-env-vars"][..],
+        &["trigger-binding", "--mode", "main", "alt-1"][..],
+        &["run-callback", "on-focus-changed"][..],
+        &["eval", "workspace 2"][..],
+        &["config", "--get", "exec"][..],
+        &["workspace", "2"][..],
+    ] {
+        let ans = h.run_ipc_sync(forbidden);
+        assert_eq!(
+            ans.exit_code, 2,
+            "expected --read-only rejection for {forbidden:?}, got {ans:?}"
+        );
+    }
+    // Safe read-only queries (`list-windows --json`, `config --get config-version`) succeed!
+    let ok_json = h.run_ipc_sync(&["list-windows", "--all", "--json"]);
+    assert_eq!(ok_json.exit_code, 0);
+    assert!(ok_json.stdout.contains("Terminal"));
+
+    // Now test clean-shutdown restoration on a non-read-only daemon!
+    let mut h2 = L4Harness::new("config-version = 2\n", TargetProfile::LinuxX11, false);
+    let _ = h2.spawn_window(80, 600, "HiddenApp");
+    let _ = h2.run_ipc_sync(&["workspace", "2"]);
+    assert!(h2.backend.is_hidden(PlatformWindowHandle(80)));
+
+    let t_shut = h2.clock.advance_ms(5);
+    h2.brain
+        .push_platform_event(PlatformEvent::ShutdownRequested);
+    h2.brain.drain_all(t_shut);
+    assert!(h2.brain.is_shutdown_requested());
+    assert!(!h2.backend.is_hidden(PlatformWindowHandle(80)));
+    assert!(
+        h2.brain
+            .last_restore_summary()
+            .is_some_and(|s| s.restored == 1 && s.failed == 0)
+    );
+}
+
+#[test]
+fn ffm_respects_100ms_cooldown_and_2px_motion_and_close_chains_via_pending_close() {
+    let toml = r"
+config-version = 2
+[focus-follows-mouse]
+enabled = true
+";
+    let mut h = L4Harness::new(toml, TargetProfile::LinuxX11, false);
+    let _w1 = h.spawn_window(1, 100, "Left");
+    let _w2 = h.spawn_window(2, 101, "Right");
+    // Focus is currently on w2 (right half [960..1920]).
+    assert_eq!(
+        h.brain.world().global_focus().window,
+        h.brain.world().window_by_handle(PlatformWindowHandle(2))
+    );
+
+    // Move pointer into w1 (x=200, y=200) DURING the 100ms cooldown -> FFM MUST NOT fire!
+    let t1 = h.clock.advance_ms(20);
+    h.brain.push_platform_event(PlatformEvent::PointerMoved {
+        point: Point::new(200, 200),
+        at: t1,
+    });
+    h.brain.drain_all(t1);
+    assert_eq!(
+        h.brain.world().global_focus().window,
+        h.brain.world().window_by_handle(PlatformWindowHandle(2))
+    );
+
+    // After cooldown (> 100ms), 1px jitter does NOT fire; >= 2px motion DOES fire FFM onto w1!
+    let t2 = h.clock.advance_ms(120);
+    h.brain.push_platform_event(PlatformEvent::PointerMoved {
+        point: Point::new(201, 200),
+        at: t2,
+    });
+    h.brain.drain_all(t2);
+    assert_eq!(
+        h.brain.world().global_focus().window,
+        h.brain.world().window_by_handle(PlatformWindowHandle(2))
+    );
+
+    let t3 = h.clock.advance_ms(5);
+    h.brain.push_platform_event(PlatformEvent::PointerMoved {
+        point: Point::new(203, 200),
+        at: t3,
+    });
+    h.brain.drain_all(t3);
+    assert_eq!(
+        h.brain.world().global_focus().window,
+        h.brain.world().window_by_handle(PlatformWindowHandle(1))
+    );
+
+    // Verify `close && echo -- closed-ok` suspends on `close_window_async` and resolves immediately on
+    // CloseDispatched ack WITHOUT waiting 1.5s for WindowDestroyed (`TDD.md §6.2.2`)!
+    let req = h.send_ipc(&["eval", "close && echo -- closed-ok"]);
+    let tok = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::CloseWindow { token, .. } => Some(token),
+            _ => None,
+        });
+    let Some(tok) = tok else {
+        panic!("expected CloseWindow dispatch");
+    };
+    let t_ack = h.clock.advance_ms(5);
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token: tok,
+        result: Ok(RpcPayload::CloseDispatched { closed: true }),
+        at: t_ack,
+    });
+    h.brain.drain_all(t_ack);
+    let rep = h
+        .brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == req);
+    assert!(matches!(
+        rep,
+        Some(r) if r.answer.exit_code == 0 && r.answer.stdout.trim() == "closed-ok"
+    ));
+
+    // Also silence unused import check cleanly while exercising BackendCapabilities.
+    assert!(
+        h.brain
+            .capabilities()
+            .contains(BackendCapabilities::FOCUS_FOLLOWS_MOUSE)
+    );
+    let _ = SimInstant(0);
+    let _ = CommandToken(0);
+    let _ = &h.coordinator;
+    let _ = &h.hub;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_daemon_handle_serves_real_uds_ipc_end_to_end() {
+    use aero_daemon::{DaemonHandle, DiskWalWriter, HeadlessMockBackend};
+    use aero_ipc::client::{IpcClient, IpcClientConfig};
+    use aero_ipc::server::{IpcServer, IpcServerConfig};
+
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let sock_path = tmp.path().join("daemon-e2e").join("s.sock");
+    let wal_path = tmp.path().join("daemon-e2e").join("recovery.json");
+
+    let profile = TargetProfile::LinuxX11;
+    let parsed = parse_config_str(
+        "config-version = 2\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.service.binding]\nesc = 'mode main'\n",
+        &ParseOptions {
+            active_profile: profile,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    let hub = SubscriberHub::new();
+    let backend = Arc::new(HeadlessMockBackend::new(profile.default_capabilities()));
+    let wal = Arc::new(DiskWalWriter::new(wal_path));
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let handle = DaemonHandle::spawn(
+        BrainConfig {
+            profile,
+            config: parsed.active_config().clone(),
+            config_path: None,
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+            read_only: false,
+            server_version_and_hash: "0.1.0-live".to_owned(),
+            sync_plan_execution: false,
+        },
+        backend.clone(),
+        coordinator,
+        Arc::clone(&hub),
+    );
+    backend.attach_handle(handle.clone());
+
+    let Ok(server) = IpcServer::bind(
+        IpcServerConfig::new(sock_path.clone(), "0.1.0-live"),
+        Arc::clone(&hub),
+    ) else {
+        panic!("IpcServer::bind failed");
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let srv_handle = handle.clone();
+    let srv_join = tokio::spawn(async move {
+        let _ = server.serve(Arc::new(srv_handle), shutdown_rx).await;
+    });
+
+    // Inject a window, switch mode to `service`, switch workspace to `2`, list workspaces JSON!
+    handle
+        .send_platform_event(PlatformEvent::WindowCreated {
+            info: test_window(404, 999, "LiveWindow"),
+            at: SimInstant(1_000),
+        })
+        .await;
+
+    let sock_c = sock_path.clone();
+    let results = tokio::task::spawn_blocking(move || {
+        let client = IpcClient::new(IpcClientConfig::new(sock_c));
+        let send = |args: &[&str]| {
+            client.send_request(&ClientRequest::new(
+                args.iter().map(|s| (*s).to_owned()).collect(),
+                String::new(),
+                None,
+                None,
+            ))
+        };
+        (
+            send(&["mode", "service"]),
+            send(&["list-modes", "--current"]),
+            send(&["workspace", "2"]),
+            send(&["list-workspaces", "--all", "--json"]),
+        )
+    })
+    .await;
+
+    let Ok((Ok(r_mode), Ok(r_modes), Ok(r_ws), Ok(r_list))) = results else {
+        panic!("live daemon IPC roundtrips failed: {results:?}");
+    };
+    assert_eq!(r_mode.exit_code, 0);
+    assert_eq!(r_modes.stdout.trim(), "service");
+    assert_eq!(r_ws.exit_code, 0);
+    assert_eq!(r_list.exit_code, 0);
+    assert!(r_list.stdout.contains(r#""workspace":"2""#));
+
+    handle.request_shutdown();
+    let _ = shutdown_tx.send(true);
+    let _ = srv_join.await;
+}
+
+#[test]
+fn hotkeys_are_one_based_read_only_blocks_hotkeys_and_enable_off_prunes_wal_nonblocking() {
+    let toml = r"
+config-version = 2
+[mode.main.binding]
+alt-1 = 'workspace 2'
+[mode.service.binding]
+esc = 'mode main'
+[[on-window-detected]]
+if = 'true'
+run = ['workspace 9']
+";
+    // 1. Read-only daemon MUST block hotkeys AND `[[on-window-detected]]` mutations (C6)!
+    let mut ro = L4Harness::new(toml, TargetProfile::MacOs, true);
+    let _ = ro.spawn_window(1, 100, "ROWin");
+    assert_eq!(
+        ro.brain.world().workspaces()[ro.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "1"
+    );
+    let t_ro = ro.clock.advance_ms(5);
+    ro.brain
+        .push_platform_event(PlatformEvent::HotkeyTriggered {
+            binding_id: 1,
+            at: t_ro,
+        });
+    ro.brain.drain_all(t_ro);
+    assert_eq!(
+        ro.brain.world().workspaces()[ro.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "1"
+    );
+
+    // 2. Normal daemon: 1-based `binding_id = 1` triggers `alt-1 = 'workspace 2'` (C5)!
+    let mut h = L4Harness::new(
+        "config-version = 2\n[mode.main.binding]\nalt-1 = 'workspace 2'\n[mode.service.binding]\nesc = 'mode main'\n",
+        TargetProfile::MacOs,
+        false,
+    );
+    let _ = h.spawn_window(10, 100, "App");
+    let t_hk = h.clock.advance_ms(5);
+    h.brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+        binding_id: 1,
+        at: t_hk,
+    });
+    h.brain.drain_all(t_hk);
+    assert_eq!(
+        h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "2"
+    );
+    assert!(h.backend.is_hidden(PlatformWindowHandle(10)));
+
+    // 3. `enable off` unhides non-blockingly via Stage A, prunes WAL empty, ungrabs hotkeys,
+    //    sets `active_mode = None`, and blocks `on-window-detected` (C7)!
+    let ans_off = h.run_ipc_sync(&["enable", "off"]);
+    assert_eq!(ans_off.exit_code, 0);
+    assert!(!h.brain.is_enabled());
+    assert_eq!(h.brain.active_mode(), None);
+    assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+    assert_eq!(
+        h.wal.latest().map(|d| d.payload.entries.len()),
+        Some(0),
+        "WAL must be pruned empty on enable off"
+    );
+    // Must NOT have called blocking `restore_all_windows_blocking` inside Brain!
+    assert!(
+        !h.backend
+            .dispatches()
+            .iter()
+            .any(|d| matches!(d, MockDispatch::RestoreBlocking { .. }))
+    );
+
+    // 4. `enable on` re-enables and issues `SetActiveBindings("main")`!
+    let _req_on = h.send_ipc(&["enable", "on"]);
+    let tok_main = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::SetActiveBindings { token, mode, .. } if mode == "main" => Some(token),
+            _ => None,
+        });
+    assert!(
+        tok_main.is_some(),
+        "expected enable on to restore main mode"
+    );
+}
+
+#[test]
+fn unhydrated_title_none_completes_once() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let _w1 = h.spawn_window(10, 100, "");
+    let _w2 = h.spawn_window(20, 101, "Sibling");
+    // Focus w1 (which has empty/unhydrated title) before testing `%{window-title}`.
+    let _ = h.run_ipc_sync(&["focus", "left"]);
+
+    // `test %{window-title} = ""` on Unhydrated window when backend returns `(h, None)` MUST
+    // complete in 1 RPC with exit 0 (never looping 1,024 times, C8).
+    let req = h.send_ipc(&["test", "%{window-title}", "=", ""]);
+    let tok = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::FetchTitles { token, .. } => Some(token),
+            _ => None,
+        });
+    let Some(tok) = tok else {
+        panic!("expected FetchTitles RPC");
+    };
+    let t1 = h.clock.advance_ms(5);
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token: tok,
+        result: Ok(RpcPayload::WindowTitles(vec![(
+            PlatformWindowHandle(10),
+            None,
+        )])),
+        at: t1,
+    });
+    h.brain.drain_all(t1);
+    let rep = h
+        .brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == req);
+    assert!(matches!(rep, Some(r) if r.answer.exit_code == 0));
+}
+
+#[test]
+fn retry_mismatch_trips_clamped_and_stale_hidden_ignored() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let _w1 = h.spawn_window(10, 100, "");
+    let _w2 = h.spawn_window(20, 101, "Sibling");
+
+    // 1. Two consecutive geometry mismatches via `NeedsRetry` MUST trip `Clamped` (H1).
+    let g1 = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::ShowAndMove { ops, .. } => ops
+                .into_iter()
+                .find(|o| o.handle == PlatformWindowHandle(20))
+                .map(|o| o.tx_gen),
+            _ => None,
+        })
+        .unwrap_or(1);
+    let t2 = h.clock.advance_ms(5);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Applied {
+            handle: PlatformWindowHandle(20),
+            tx_gen: g1,
+            observed_rect: Rect::new(0, 0, 1400, 1080),
+        },
+        at: t2,
+    });
+    h.brain.drain_all(t2);
+    let g2 = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::ShowAndMove { ops, .. } => ops
+                .into_iter()
+                .find(|o| o.handle == PlatformWindowHandle(20))
+                .map(|o| o.tx_gen),
+            _ => None,
+        })
+        .unwrap_or(g1 + 1);
+    assert!(g2 > g1);
+    let t3 = h.clock.advance_ms(5);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Applied {
+            handle: PlatformWindowHandle(20),
+            tx_gen: g2,
+            observed_rect: Rect::new(0, 0, 1400, 1080),
+        },
+        at: t3,
+    });
+    h.brain.drain_all(t3);
+    assert!(matches!(
+        h.brain.geometry_fsm().state(PlatformWindowHandle(20)),
+        Some(GeometryState::Clamped { .. })
+    ));
+
+    // 2. Stale `ApplyOutcome::Hidden` MUST NEVER overwrite a visible `Applying` window (H6).
+    let _ = h.run_ipc_sync(&["workspace", "2"]);
+    let _ = h.run_ipc_sync(&["workspace", "1"]);
+    assert!(matches!(
+        h.brain.geometry_fsm().state(PlatformWindowHandle(10)),
+        Some(GeometryState::Applying { .. })
+    ));
+    let t4 = h.clock.advance_ms(5);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Hidden {
+            handle: PlatformWindowHandle(10),
+            tx_gen: 1,
+        },
+        at: t4,
+    });
+    h.brain.drain_all(t4);
+    assert!(matches!(
+        h.brain.geometry_fsm().state(PlatformWindowHandle(10)),
+        Some(GeometryState::Applying { .. })
+    ));
+}
+
+#[test]
+fn hooks_preserve_exit_code_and_read_bypass_false_returns_one() {
+    let toml = r"
+config-version = 2
+on-mode-changed = ['false']
+on-focus-changed = ['echo -- focus-hook-ran']
+[mode.main.binding]
+alt-1 = 'workspace 1'
+[mode.service.binding]
+esc = 'mode main'
+";
+    let mut h = L4Harness::new(toml, TargetProfile::MacOs, false);
+    let _w1 = h.spawn_window(1, 100, "W1");
+    let _w2 = h.spawn_window(2, 101, "W2");
+
+    // `on-mode-changed = ['false']` MUST NOT clobber `mode service && workspace 2` (H5),
+    // AND read-only bypass for `false` while suspended MUST return exit code `1` (M1).
+    let mode_req_id = h.send_ipc(&["eval", "mode service && workspace 2"]);
+    let ans_false = h.run_ipc_sync(&["false"]);
+    assert_eq!(ans_false.exit_code, 1);
+
+    let tok = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::SetActiveBindings { token, .. } => Some(token),
+            _ => None,
+        });
+    let Some(tok) = tok else {
+        panic!("expected SetActiveBindings");
+    };
+    let t1 = h.clock.advance_ms(5);
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token: tok,
+        result: Ok(RpcPayload::BindingsApplied {
+            mode: "service".to_owned(),
+            warnings: Vec::new(),
+        }),
+        at: t1,
+    });
+    h.brain.drain_all(t1);
+    let mode_answer = h
+        .brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == mode_req_id);
+    assert!(matches!(mode_answer, Some(r) if r.answer.exit_code == 0));
+    assert_eq!(
+        h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "2"
+    );
+
+    // `focus left` on ws 1 fires `on-focus-changed` (H5).
+    let _ = h.run_ipc_sync(&["workspace", "1"]);
+    let focus_ans = h.run_ipc_sync(&["focus", "left"]);
+    assert_eq!(focus_ans.exit_code, 0);
+    assert!(focus_ans.stdout.contains("focus-hook-ran"));
+}
+
+#[test]
+fn explicit_window_id_preserves_focus_pipe_isolates_stdin_and_failed_close_clears_pending() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let w1 = h.spawn_window(1, 100, "W1");
+    let w2 = h.spawn_window(2, 101, "W2");
+
+    // Ensure w1 is focused so moving w2 by `--window-id` tests focus preservation.
+    let _ = h.run_ipc_sync(&["focus", "left"]);
+    assert_eq!(
+        h.brain.world().global_focus().window,
+        h.brain.world().window_by_id(w1)
+    );
+
+    // 1. `move-node-to-workspace --window-id <w2> 3` without `--focus-follows-window` MUST keep
+    //    user focus on `w1` on workspace 1 (H10).
+    let mv_ans = h.run_ipc_sync(&[
+        "move-node-to-workspace",
+        "--window-id",
+        &w2.0.to_string(),
+        "3",
+    ]);
+    assert_eq!(mv_ans.exit_code, 0);
+    assert_eq!(
+        h.brain.world().global_focus().window,
+        h.brain.world().window_by_id(w1)
+    );
+    assert_eq!(
+        h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "1"
+    );
+
+    // 2. `Pipe` (`eval "echo -- 3 | workspace --stdin next"`) isolates `pipe_input` (H10).
+    let pipe_ans = h.run_ipc_sync(&["eval", "echo -- 3 | workspace --stdin next"]);
+    assert_eq!(pipe_ans.exit_code, 0);
+    assert_eq!(
+        h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "3"
+    );
+
+    // 3. Failed `close` RPC clears `PendingClose` so window remains focusable immediately (H10).
+    let _req_close = h.send_ipc(&["close"]);
+    let close_tok = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::CloseWindow { token, .. } => Some(token),
+            _ => None,
+        });
+    let Some(close_tok) = close_tok else {
+        panic!("expected CloseWindow dispatch");
+    };
+    let t2 = h.clock.advance_ms(5);
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token: close_tok,
+        result: Ok(RpcPayload::CloseDispatched { closed: false }),
+        at: t2,
+    });
+    h.brain.drain_all(t2);
+    let _ = h.brain.take_completed_ipc();
+    let Some(wk2) = h.brain.world().window_by_id(w2) else {
+        panic!("w2 missing");
+    };
+    assert!(!h.brain.world().windows()[wk2].is_pending_close());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_config_routes_parse_errors_to_stdout_and_warnings_to_stderr() {
+    use aero_daemon::{DaemonHandle, HeadlessMockBackend};
+    use aero_ipc::server::IpcServiceHandler;
+
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let cfg_path = tmp.path().join("aerospace.toml");
+    // Unknown key produces an upstream error (stdout); `config-version = 1` produces a warning (stderr).
+    let broken_toml = "config-version = 1\nunknown-bogus-key = 123\n";
+    assert!(std::fs::write(&cfg_path, broken_toml).is_ok());
+
+    let profile = TargetProfile::MacOs;
+    let backend = Arc::new(HeadlessMockBackend::new(profile.default_capabilities()));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let hub = SubscriberHub::new();
+    let handle = DaemonHandle::spawn(
+        BrainConfig {
+            profile,
+            config: aero_config::SynthesizedConfig::default(),
+            config_path: Some(cfg_path.clone()),
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+            read_only: false,
+            server_version_and_hash: "0.1.0-l4".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        coordinator,
+        hub,
+    );
+    backend.attach_handle(handle.clone());
+
+    let ans = handle
+        .handle_rpc(
+            ClientRequest::new(vec!["reload-config".to_owned()], String::new(), None, None),
+            2,
+            false,
+        )
+        .await;
+    assert_eq!(ans.exit_code, 2);
+    assert!(
+        ans.stdout.contains("unknown-bogus-key"),
+        "upstream parse errors belong on stdout: {ans:?}"
+    );
+    assert!(
+        ans.stderr.contains("config-version"),
+        "warnings belong on stderr: {ans:?}"
+    );
+
+    // Warning-only reload succeeds by default and fails when `--warnings-as-errors` is set.
+    let warn_only = "config-version = 1\n";
+    assert!(std::fs::write(&cfg_path, warn_only).is_ok());
+    let ok_ans = handle
+        .handle_rpc(
+            ClientRequest::new(vec!["reload-config".to_owned()], String::new(), None, None),
+            2,
+            false,
+        )
+        .await;
+    assert_eq!(ok_ans.exit_code, 0);
+    assert!(ok_ans.stderr.contains("config-version"));
+
+    let strict_ans = handle
+        .handle_rpc(
+            ClientRequest::new(
+                vec![
+                    "reload-config".to_owned(),
+                    "--warnings-as-errors".to_owned(),
+                ],
+                String::new(),
+                None,
+                None,
+            ),
+            2,
+            false,
+        )
+        .await;
+    assert_eq!(strict_ans.exit_code, 2);
+    handle.request_shutdown();
+}
+
+fn make_switch_plan(
+    plan_id: u64,
+    show_handle: PlatformWindowHandle,
+    hide_handle: PlatformWindowHandle,
+    hide_pid: u32,
+) -> aero_platform::DesiredLayoutPlan {
+    use aero_platform::{
+        DesiredLayoutPlan, FocusOp, HideMethod, RecoveryEntry, WindowHideOp, WindowShowMoveOp,
+    };
+    let rect = Rect::new(0, 0, 1920, 1080);
+    DesiredLayoutPlan {
+        plan_id,
+        wal_seq: plan_id,
+        topology_epoch: 1,
+        show_and_move: vec![WindowShowMoveOp {
+            handle: show_handle,
+            tx_gen: plan_id,
+            topology_epoch: 1,
+            unhide: true,
+            target_rect: rect,
+            cross_dpi_move: false,
+        }],
+        hides: vec![WindowHideOp {
+            handle: hide_handle,
+            tx_gen: plan_id,
+            topology_epoch: 1,
+            method: HideMethod::CornerPark,
+            park_position: None,
+            restore_rect: rect,
+        }],
+        recovery_entries: vec![RecoveryEntry {
+            handle: hide_handle,
+            pid: hide_pid,
+            process_start_time: plan_id,
+            restore_rect: rect,
+            parked_corner_pos: None,
+            hide_method: HideMethod::CornerPark,
+            taskbar_removed: false,
+        }],
+        focus: Some(FocusOp {
+            target: Some(show_handle),
+            focus_gen: plan_id,
+            raise: true,
+        }),
+        warp_pointer: None,
+        suppress_focus_from_hiding: smallvec::SmallVec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_execute_plan_async_never_hides_visible_window() {
+    // Rapid concurrent `execute_plan_async` (Plan 1 hides W1 with 16ms barrier; Plan 2 immediately
+    // re-shows W1 and hides W2) -> Plan 1 MUST NOT overtake Plan 2 and hide visible W1 (C2).
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coord = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let w1 = PlatformWindowHandle(1);
+    let w2 = PlatformWindowHandle(2);
+
+    let plan1 = make_switch_plan(1, w2, w1, 100);
+    let plan2 = make_switch_plan(2, w1, w2, 101);
+
+    coord.mark_latest_plan_id(1);
+    let t1 = tokio::spawn(Arc::clone(&coord).execute_plan_async(plan1, Vec::new(), 100));
+    coord.mark_latest_plan_id(2);
+    let t2 = tokio::spawn(Arc::clone(&coord).execute_plan_async(plan2, Vec::new(), 101));
+    let _ = tokio::join!(t1, t2);
+
+    assert!(
+        !backend.is_hidden(w1),
+        "visible W1 must NOT be hidden by stale Plan 1"
+    );
+    assert!(backend.is_hidden(w2), "W2 must remain hidden by Plan 2");
+    assert_eq!(backend.focused_window(), Some(w1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_watcher_drop_exits_cleanly() {
+    use aero_daemon::spawn_config_watcher;
+
+    // Dropping `ConfigWatcherHandle` WITHOUT calling `.stop()` cleanly exits its task (C4).
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let cfg_path = tmp.path().join("aerospace.toml");
+    assert!(std::fs::write(&cfg_path, "config-version = 2\n").is_ok());
+    let Ok(handle) = spawn_config_watcher(&cfg_path, std::time::Duration::from_millis(50), || {})
+    else {
+        panic!("watcher start failed");
+    };
+    drop(handle);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+}

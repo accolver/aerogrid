@@ -74,6 +74,7 @@ flowchart TD
 
     DAEMON[aero-daemon] --> CORE[aero-core]
     DAEMON --> CONFIG[aero-config]
+    DAEMON --> ARGS
     DAEMON --> IPC
     DAEMON --> PLAT[aero-platform]
     DAEMON --> CLS[aero-classify]

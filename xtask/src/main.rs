@@ -372,6 +372,7 @@ fn allowed_workspace_normal_deps(crate_name: &str) -> Option<&'static [&'static 
         "aero-daemon" => Some(&[
             "aero-core",
             "aero-config",
+            "aero-cli-args",
             "aero-ipc",
             "aero-platform",
             "aero-classify",

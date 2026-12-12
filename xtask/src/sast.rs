@@ -19,6 +19,7 @@ const REQUIRED_SEMGREP_RULE_IDS: &[&str] = &[
     "aerospace.rust.unsafe-transmute",
     "aerospace.rust.tmpdir-daemon-state",
     "aerospace.rust.tokio-mpsc-subscriber",
+    "aerospace.rust.libc-fchmod-socket",
     "aerospace.js.bridge-eval-and-banned-gnome-apis",
     "aerospace.json.gnome-unlock-dialog",
     "aerospace.actions.untrusted-expression-in-run",
@@ -568,6 +569,38 @@ fn check_rust_security_patterns(
 
     if in_prod_code
         && tok.kind == TokenKind::Ident
+        && tok.text == "fchmod"
+        && ctx.tokens.get(idx + 1).is_some_and(|t| t.text == "(")
+        && !has_sast_allow(ctx.lines, tok.line, "libc-fchmod")
+    {
+        findings.push(SastFinding {
+            rule_id: "sast.rust.libc-fchmod",
+            path: ctx.rel_path.to_path_buf(),
+            line: tok.line,
+            message: "avoid `libc::fchmod` on sockets (returns EINVAL on macOS; use `fchmodat` on verified dir_fd; TDD.md §5.2)".to_owned(),
+        });
+    }
+
+    if in_prod_code
+        && tok.kind == TokenKind::Ident
+        && matches!(tok.text.as_str(), "open" | "openat")
+        && idx >= 2
+        && ctx.tokens.get(idx - 1).is_some_and(|t| t.text == "::")
+        && ctx.tokens.get(idx - 2).is_some_and(|t| t.text == "libc")
+        && ctx.tokens.get(idx + 1).is_some_and(|t| t.text == "(")
+        && !call_args_contain_ident(ctx.tokens, idx + 1, "O_CLOEXEC")
+        && !has_sast_allow(ctx.lines, tok.line, "libc-open-cloexec")
+    {
+        findings.push(SastFinding {
+            rule_id: "sast.rust.libc-open-cloexec",
+            path: ctx.rel_path.to_path_buf(),
+            line: tok.line,
+            message: "every `libc::open`/`libc::openat` call MUST include `O_CLOEXEC` to prevent FD leaks into child processes (AGENTS.md §4)".to_owned(),
+        });
+    }
+
+    if in_prod_code
+        && tok.kind == TokenKind::Ident
         && ctx.command_aliases.contains(&tok.text)
         && ctx.tokens.get(idx + 1).is_some_and(|t| t.text == "::")
         && ctx
@@ -653,6 +686,24 @@ fn collect_command_aliases(tokens: &[Token]) -> BTreeSet<String> {
         idx += 1;
     }
     aliases
+}
+
+fn call_args_contain_ident(tokens: &[Token], open_paren_idx: usize, needle: &str) -> bool {
+    let mut depth = 0usize;
+    for tok in &tokens[open_paren_idx..] {
+        match tok.text.as_str() {
+            "(" => depth += 1,
+            ")" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return false;
+                }
+            }
+            text if tok.kind == TokenKind::Ident && text == needle => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_suspicious_shell_command(tokens: &[Token], arg_start_idx: usize) -> bool {
@@ -1961,6 +2012,32 @@ jobs:
         assert_eq!(
             findings.len(),
             REQUIRED_SEMGREP_RULE_IDS.len() - 1,
+            "got: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn rust_sast_flags_libc_fchmod_and_open_without_cloexec() {
+        let src = r"
+pub fn bad_fd_ops(p: *const libc::c_char, fd: i32) {
+    unsafe {
+        let _ = libc::open(p, libc::O_RDONLY);
+        let _ = libc::openat(fd, p, libc::O_RDONLY | libc::O_NOFOLLOW);
+        let _ = libc::fchmod(fd, 0o600);
+        // Good call with O_CLOEXEC should NOT trigger:
+        let _ = libc::open(p, libc::O_RDONLY | libc::O_CLOEXEC);
+    }
+}
+";
+        let findings = scan_rust_source(Path::new("crates/aero-ipc/src/unix_sec.rs"), src);
+        let ids: Vec<&str> = findings.iter().map(|f| f.rule_id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "sast.rust.libc-open-cloexec",
+                "sast.rust.libc-open-cloexec",
+                "sast.rust.libc-fchmod",
+            ],
             "got: {findings:?}"
         );
     }

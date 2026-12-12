@@ -1001,6 +1001,18 @@ impl WorldState {
         self.last_closed_origin = None;
     }
 
+    pub fn has_pending_transitions(&self) -> bool {
+        self.windows
+            .values()
+            .any(|w| w.pending_transition.is_some())
+    }
+
+    pub fn clear_pending_transition(&mut self, win: WindowKey) {
+        if let Some(w_node) = self.windows.get_mut(win) {
+            w_node.pending_transition = None;
+        }
+    }
+
     pub fn set_lock_frozen(&mut self, frozen: bool) {
         self.lock_frozen = frozen;
         if frozen {
@@ -1589,6 +1601,42 @@ impl WorldState {
         if status != WindowLifeStatus::Alive && self.global_focus.window == Some(win) {
             self.global_focus.window =
                 self.most_recent_focusable_window(self.global_focus.workspace);
+        }
+    }
+
+    /// Updates a window's [`Manageability`] state (`Managed`, `Clamped`, `Unmanageable`).
+    pub fn set_window_manageability(&mut self, win: WindowKey, manageability: Manageability) {
+        if let Some(w_node) = self.windows.get_mut(win) {
+            w_node.manageability = manageability;
+        }
+    }
+
+    /// Marks whether the user is actively dragging/resizing `win` (`GeometryState::UserManipulating`).
+    pub fn set_window_user_manipulating(&mut self, win: WindowKey, manipulating: bool) {
+        if let Some(w_node) = self.windows.get_mut(win) {
+            w_node.is_user_manipulating = manipulating;
+        }
+    }
+
+    /// Updates a floating window's cached frame and `last_restore_rect`.
+    pub fn set_window_floating_rect(&mut self, win: WindowKey, rect: Rect) {
+        if let Some(w_node) = self.windows.get_mut(win) {
+            w_node.floating_rect = Some(rect);
+            w_node.last_restore_rect = rect;
+        }
+    }
+
+    /// Updates a window's cached title string.
+    pub fn set_window_title(&mut self, win: WindowKey, title: String) {
+        if let Some(w_node) = self.windows.get_mut(win) {
+            w_node.title = title;
+        }
+    }
+
+    /// Updates a window's title-hydration state (`Unhydrated` -> `Hydrated`).
+    pub fn set_window_title_hydration(&mut self, win: WindowKey, state: TitleHydrationState) {
+        if let Some(w_node) = self.windows.get_mut(win) {
+            w_node.title_hydration = state;
         }
     }
 

@@ -1,0 +1,1594 @@
+//! Full command execution table for [`DaemonBrain`] covering all 45 upstream + 2 operational
+//! commands (`TDD.md §5.1`, `§6.2`).
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use aero_cli_args::{
+    CallbackKind, CardinalOrDfsArg, CmdArgs, DirectionArg, ExitCode, FocusBoundariesActionArg,
+    FocusBoundariesArg, FocusTargetArg, LayoutDescription, LogicalWorkspaceName, MonitorTargetArg,
+    MouseTarget, NextPrev, ParsedCmd, ResizeDimensionArg, ResizeUnitsArg, Shell, SplitArg,
+    ToggleArg, VolumeAction, WorkspaceTarget, parse_shell_commands,
+};
+use aero_config::{ParseOptions, parse_config_str, resolve_monitor_description};
+use aero_core::{
+    CardinalDirection, FocusBoundaries, FocusBoundariesAction, FocusOptions, FocusTarget,
+    LayoutToggleTarget, Manageability, MonitorTarget, Orientation, ResizeDimension, ResizeMode,
+    SplitOrientation, ToggleMode, WindowId, WindowKey, WindowPlacement, WorkspaceKey,
+};
+use aero_platform::{BackendCapabilities, Point, VolumeOp};
+
+use super::format_eval::{
+    FormatContext, build_core_settings, eval_test_predicate, format_echo_args, run_config_query,
+    run_list_apps, run_list_modes, run_list_monitors, run_list_windows, run_list_workspaces,
+};
+use super::{
+    ActiveTransaction, CmdStepOutcome, DaemonBrain, PENDING_TRANSITION_TIMEOUT_US, PendingRpcKind,
+};
+
+impl DaemonBrain {
+    /// Executes one leaf [`CmdArgs`] inside an active Lane-2 `ShellTransaction`.
+    pub(super) fn execute_single_cmd(
+        &mut self,
+        cmd: &CmdArgs,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        if (self.read_only_daemon || tx.is_read_only()) && !cmd.kind().is_allowed_in_read_only() {
+            return CmdStepOutcome::Finished {
+                exit_code: ExitCode::Error.as_i32(),
+                stdout: String::new(),
+                stderr: format!(
+                    "Command '{}' is forbidden in --read-only mode",
+                    cmd.kind().as_str()
+                ),
+            };
+        }
+        if !self.enabled && !cmd.kind().is_allowed_when_disabled() {
+            return CmdStepOutcome::Finished {
+                exit_code: ExitCode::Error.as_i32(),
+                stdout: String::new(),
+                stderr: "AeroSpace is disabled".to_owned(),
+            };
+        }
+
+        match cmd {
+            CmdArgs::Focus { .. }
+            | CmdArgs::FocusBackAndForth
+            | CmdArgs::Move { .. }
+            | CmdArgs::JoinWith { .. }
+            | CmdArgs::Split { .. }
+            | CmdArgs::Swap { .. }
+            | CmdArgs::Layout { .. }
+            | CmdArgs::Resize { .. }
+            | CmdArgs::BalanceSizes { .. }
+            | CmdArgs::FlattenWorkspaceTree { .. } => self.exec_tree_cmd(cmd, tx),
+
+            CmdArgs::Workspace { .. }
+            | CmdArgs::WorkspaceBackAndForth
+            | CmdArgs::SummonWorkspace { .. }
+            | CmdArgs::MoveNodeToWorkspace { .. }
+            | CmdArgs::FocusMonitor { .. }
+            | CmdArgs::MoveNodeToMonitor { .. }
+            | CmdArgs::MoveWorkspaceToMonitor { .. } => self.exec_workspace_monitor_cmd(cmd, tx),
+
+            CmdArgs::Fullscreen { .. }
+            | CmdArgs::Close { .. }
+            | CmdArgs::CloseAllWindowsButCurrent { .. }
+            | CmdArgs::MoveMouse { .. }
+            | CmdArgs::MacosNativeFullscreen { .. }
+            | CmdArgs::MacosNativeMinimize { .. }
+            | CmdArgs::Volume { .. } => self.exec_window_input_cmd(cmd, tx),
+
+            CmdArgs::ListWindows { .. }
+            | CmdArgs::ListWorkspaces { .. }
+            | CmdArgs::ListMonitors { .. }
+            | CmdArgs::ListApps { .. }
+            | CmdArgs::ListModes { .. }
+            | CmdArgs::ListExecEnvVars
+            | CmdArgs::Config { .. }
+            | CmdArgs::DebugWindows { .. } => self.exec_inspect_cmd(cmd, tx),
+
+            CmdArgs::Mode { .. }
+            | CmdArgs::Enable { .. }
+            | CmdArgs::ReloadConfig { .. }
+            | CmdArgs::Eval { .. }
+            | CmdArgs::Test { .. }
+            | CmdArgs::TestNot { .. }
+            | CmdArgs::True
+            | CmdArgs::False
+            | CmdArgs::Echo { .. }
+            | CmdArgs::RunCallback { .. }
+            | CmdArgs::TriggerBinding { .. }
+            | CmdArgs::ExecAndForget { .. }
+            | CmdArgs::Subscribe { .. }
+            | CmdArgs::RecoverWindows
+            | CmdArgs::InstallBridge { .. } => self.exec_control_script_cmd(cmd, tx),
+        }
+    }
+
+    /// Pure cached read-only execution path used both inside transactions and on the read-only bypass.
+    pub(super) fn execute_pure_read_cmd(
+        &self,
+        cmd: &CmdArgs,
+        read_only: bool,
+    ) -> Result<String, String> {
+        let ctx = FormatContext {
+            world: &self.world,
+            profile: self.profile,
+            during_startup: self.during_startup,
+        };
+        match cmd {
+            CmdArgs::ListWindows {
+                monitors,
+                focused,
+                workspaces,
+                pid,
+                app_bundle_id,
+                format,
+                output_only_count,
+                json,
+            } => run_list_windows(
+                &ctx,
+                monitors,
+                *focused,
+                workspaces,
+                *pid,
+                app_bundle_id.as_deref(),
+                format,
+                *output_only_count,
+                *json,
+                self.last_pointer_pos,
+            ),
+            CmdArgs::ListWorkspaces {
+                on_monitors,
+                visible,
+                empty,
+                format,
+                output_only_count,
+                json,
+            } => run_list_workspaces(
+                &ctx,
+                on_monitors,
+                *visible,
+                *empty,
+                format,
+                *output_only_count,
+                *json,
+                self.last_pointer_pos,
+            ),
+            CmdArgs::ListMonitors {
+                focused,
+                mouse,
+                format,
+                output_only_count,
+                json,
+            } => run_list_monitors(
+                &ctx,
+                *focused,
+                *mouse,
+                format,
+                *output_only_count,
+                *json,
+                self.last_pointer_pos,
+            ),
+            CmdArgs::ListApps {
+                macos_native_hidden,
+                format,
+                output_only_count,
+                json,
+            } => run_list_apps(
+                &ctx,
+                *macos_native_hidden,
+                format,
+                *output_only_count,
+                *json,
+            ),
+            CmdArgs::ListModes {
+                current,
+                output_only_count,
+                json,
+            } => run_list_modes(
+                &self.config,
+                self.active_mode.as_deref(),
+                *current,
+                *output_only_count,
+                *json,
+            ),
+            CmdArgs::Config { mode } => {
+                run_config_query(&self.config, self.config_path.as_deref(), mode, read_only)
+            }
+            CmdArgs::True => Ok(String::new()),
+            CmdArgs::False => Err(String::new()),
+            _ => Err("Unsupported read bypass command".to_owned()),
+        }
+    }
+
+    fn exec_tree_cmd(&mut self, cmd: &CmdArgs, tx: &ActiveTransaction) -> CmdStepOutcome {
+        match cmd {
+            CmdArgs::Focus {
+                target,
+                ignore_floating,
+                boundaries,
+                boundaries_action,
+                fail_if_fullscreen,
+                fail_if_macos_native_fullscreen,
+            } => {
+                if let Some(err) = self.check_focus_fullscreen_guards(
+                    *fail_if_fullscreen,
+                    *fail_if_macos_native_fullscreen,
+                ) {
+                    return fail_outcome(err);
+                }
+                self.exec_focus_cmd(*target, *ignore_floating, *boundaries, *boundaries_action)
+            }
+            CmdArgs::FocusBackAndForth => {
+                let Some(prev) = self.prev_focused_window else {
+                    return fail_outcome("No previously focused window");
+                };
+                if self.world.focus_window(prev, false) {
+                    ok_outcome(String::new())
+                } else {
+                    fail_outcome("Previously focused window is no longer focusable")
+                }
+            }
+            CmdArgs::Move {
+                direction,
+                window_id,
+                ..
+            } => {
+                if let Err(err) = self.focus_explicit_window_if_set(*window_id, tx) {
+                    return fail_outcome(err);
+                }
+                result_bool_outcome(self.world.cmd_move(map_dir(*direction)))
+            }
+            CmdArgs::JoinWith {
+                direction,
+                window_id,
+            } => {
+                if let Err(err) = self.focus_explicit_window_if_set(*window_id, tx) {
+                    return fail_outcome(err);
+                }
+                result_bool_outcome(self.world.cmd_join_with(map_dir(*direction)))
+            }
+            CmdArgs::Split { arg, window_id } => {
+                if let Err(err) = self.focus_explicit_window_if_set(*window_id, tx) {
+                    return fail_outcome(err);
+                }
+                let s = match arg {
+                    SplitArg::Horizontal => SplitOrientation::Horizontal,
+                    SplitArg::Vertical => SplitOrientation::Vertical,
+                    SplitArg::Opposite => SplitOrientation::Opposite,
+                };
+                result_bool_outcome(self.world.cmd_split(s))
+            }
+            CmdArgs::Swap {
+                target, window_id, ..
+            } => {
+                if let Err(err) = self.focus_explicit_window_if_set(*window_id, tx) {
+                    return fail_outcome(err);
+                }
+                let dir = match target {
+                    CardinalOrDfsArg::Direction(d) => map_dir(*d),
+                    CardinalOrDfsArg::Dfs(aero_cli_args::DfsNextPrev::DfsNext) => {
+                        CardinalDirection::Right
+                    }
+                    CardinalOrDfsArg::Dfs(aero_cli_args::DfsNextPrev::DfsPrev) => {
+                        CardinalDirection::Left
+                    }
+                };
+                result_bool_outcome(self.world.cmd_swap(dir))
+            }
+            CmdArgs::Layout {
+                toggle_between,
+                window_id,
+                for_next_detected_window,
+                ..
+            } => self.exec_layout_cmd(toggle_between, *window_id, *for_next_detected_window, tx),
+            CmdArgs::Resize {
+                dimension,
+                units,
+                window_id,
+            } => self.exec_resize_cmd(*dimension, *units, *window_id, tx),
+            CmdArgs::BalanceSizes { workspace } => {
+                let ws = self.resolve_workspace(workspace.as_ref(), tx);
+                self.clear_all_clamped_windows();
+                self.world.cmd_balance_sizes(ws);
+                ok_outcome(String::new())
+            }
+            CmdArgs::FlattenWorkspaceTree { workspace } => {
+                let ws = self.resolve_workspace(workspace.as_ref(), tx);
+                self.clear_all_clamped_windows();
+                let _ = self.world.cmd_flatten_workspace_tree(ws);
+                ok_outcome(String::new())
+            }
+            _ => fail_outcome("Unreachable tree command"),
+        }
+    }
+
+    fn check_focus_fullscreen_guards(
+        &self,
+        fail_if_fullscreen: bool,
+        fail_if_macos_native_fullscreen: bool,
+    ) -> Option<&'static str> {
+        let wk = self.world.global_focus().window?;
+        let win = &self.world.windows()[wk];
+        if fail_if_fullscreen && win.is_fullscreen {
+            return Some("Focused window is fullscreen");
+        }
+        if fail_if_macos_native_fullscreen
+            && matches!(win.placement(), WindowPlacement::NativeFullscreen { .. })
+        {
+            return Some("Focused window is in native fullscreen");
+        }
+        None
+    }
+
+    fn exec_focus_cmd(
+        &mut self,
+        target: FocusTargetArg,
+        ignore_floating: bool,
+        boundaries: FocusBoundariesArg,
+        boundaries_action: FocusBoundariesActionArg,
+    ) -> CmdStepOutcome {
+        let ft = match target {
+            FocusTargetArg::Direction(d) => FocusTarget::Direction(map_dir(d)),
+            FocusTargetArg::DfsRelative(aero_cli_args::DfsNextPrev::DfsNext) => {
+                FocusTarget::DfsNext
+            }
+            FocusTargetArg::DfsRelative(aero_cli_args::DfsNextPrev::DfsPrev) => {
+                FocusTarget::DfsPrev
+            }
+            FocusTargetArg::DfsIndex(i) => FocusTarget::DfsIndex(i as usize),
+            FocusTargetArg::WindowId(id) => FocusTarget::WindowId(WindowId(id)),
+        };
+        let opts = FocusOptions {
+            ignore_floating,
+            boundaries: match boundaries {
+                FocusBoundariesArg::Workspace => FocusBoundaries::Workspace,
+                FocusBoundariesArg::AllMonitorsOuterFrame => FocusBoundaries::AllMonitorsOuterFrame,
+            },
+            boundaries_action: match boundaries_action {
+                FocusBoundariesActionArg::Stop => FocusBoundariesAction::Stop,
+                FocusBoundariesActionArg::Fail => FocusBoundariesAction::Fail,
+                FocusBoundariesActionArg::WrapAroundTheWorkspace => {
+                    FocusBoundariesAction::WrapAroundTheWorkspace
+                }
+                FocusBoundariesActionArg::WrapAroundAllMonitors => {
+                    FocusBoundariesAction::WrapAroundAllMonitors
+                }
+            },
+        };
+        result_bool_outcome(self.world.cmd_focus(ft, opts))
+    }
+
+    fn exec_layout_cmd(
+        &mut self,
+        toggle_between: &[LayoutDescription],
+        window_id: Option<u64>,
+        for_next_detected_window: bool,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        if for_next_detected_window {
+            self.next_window_layout_override = toggle_between.first().copied();
+            return ok_outcome(String::new());
+        }
+        if let Err(err) = self.focus_explicit_window_if_set(window_id, tx) {
+            return fail_outcome(err);
+        }
+        self.clear_all_clamped_windows();
+        let mapped = map_layout_targets(toggle_between);
+        let res = self.world.cmd_layout(&mapped);
+        if let Some(wk) = self.world.global_focus().window {
+            if matches!(
+                self.world.windows()[wk].placement(),
+                WindowPlacement::Floating { .. }
+            ) {
+                if let Some(h) = self.world.windows()[wk].platform_handle() {
+                    self.geometry_fsm.on_transition_to_floating(h);
+                }
+            }
+        }
+        result_bool_outcome(res)
+    }
+
+    fn exec_resize_cmd(
+        &mut self,
+        dimension: ResizeDimensionArg,
+        units: ResizeUnitsArg,
+        window_id: Option<u64>,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        if let Err(err) = self.focus_explicit_window_if_set(window_id, tx) {
+            return fail_outcome(err);
+        }
+        let dim = match dimension {
+            ResizeDimensionArg::Width => ResizeDimension::Width,
+            ResizeDimensionArg::Height => ResizeDimension::Height,
+            ResizeDimensionArg::Smart => ResizeDimension::Smart,
+            ResizeDimensionArg::SmartOpposite => ResizeDimension::SmartOpposite,
+        };
+        let mode = match units {
+            ResizeUnitsArg::Set(n) => ResizeMode::Set(i32::try_from(n).unwrap_or(i32::MAX)),
+            ResizeUnitsArg::Add(n) => ResizeMode::Add(i32::try_from(n).unwrap_or(i32::MAX)),
+            ResizeUnitsArg::Subtract(n) => ResizeMode::Sub(i32::try_from(n).unwrap_or(i32::MAX)),
+        };
+        result_bool_outcome(self.world.cmd_resize(dim, mode))
+    }
+
+    fn exec_workspace_monitor_cmd(
+        &mut self,
+        cmd: &CmdArgs,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        match cmd {
+            CmdArgs::Workspace {
+                target,
+                auto_back_and_forth,
+                wrap_around,
+                fail_if_noop,
+                explicit_stdin,
+            } => self.exec_workspace_switch(
+                target,
+                *auto_back_and_forth,
+                *wrap_around,
+                *fail_if_noop,
+                *explicit_stdin,
+                tx,
+            ),
+            CmdArgs::WorkspaceBackAndForth => match self.world.cmd_workspace_back_and_forth() {
+                Ok(_) => ok_outcome(String::new()),
+                Err(err) => fail_outcome(err.to_string()),
+            },
+            CmdArgs::SummonWorkspace {
+                target,
+                fail_if_noop,
+            } => {
+                let cur_ws = self.world.global_focus().workspace;
+                if *fail_if_noop && &self.world.workspaces()[cur_ws].name == target {
+                    return fail_outcome("Workspace is already focused on current monitor");
+                }
+                match self.world.cmd_summon_workspace(target) {
+                    Ok(_) => ok_outcome(String::new()),
+                    Err(err) => fail_outcome(err.to_string()),
+                }
+            }
+            CmdArgs::MoveNodeToWorkspace {
+                target,
+                wrap_around,
+                fail_if_noop,
+                window_id,
+                focus_follows_window,
+                explicit_stdin,
+            } => self.exec_move_node_to_workspace(
+                target,
+                *wrap_around,
+                *fail_if_noop,
+                *window_id,
+                *focus_follows_window,
+                *explicit_stdin,
+                tx,
+            ),
+            CmdArgs::FocusMonitor {
+                target,
+                wrap_around,
+            } => match self.resolve_monitor_target(target, *wrap_around) {
+                Ok(mt) => match self.world.cmd_focus_monitor(mt) {
+                    Ok(_) => ok_outcome(String::new()),
+                    Err(err) => fail_outcome(err.to_string()),
+                },
+                Err(err) => fail_outcome(err),
+            },
+            CmdArgs::MoveNodeToMonitor {
+                target,
+                wrap_around,
+                window_id,
+                focus_follows_window,
+                fail_if_noop,
+            } => self.exec_move_node_to_monitor(
+                target,
+                *wrap_around,
+                *window_id,
+                *focus_follows_window,
+                *fail_if_noop,
+                tx,
+            ),
+            CmdArgs::MoveWorkspaceToMonitor {
+                target,
+                wrap_around,
+                workspace,
+            } => {
+                let prev_focus = self.world.global_focus();
+                if let Some(ws_name) = workspace {
+                    let _ = self.world.cmd_workspace(ws_name);
+                }
+                let out = match self.resolve_monitor_target(target, *wrap_around) {
+                    Ok(mt) => match self.world.cmd_move_workspace_to_monitor(mt) {
+                        Ok(_) => ok_outcome(String::new()),
+                        Err(err) => fail_outcome(err.to_string()),
+                    },
+                    Err(err) => fail_outcome(err),
+                };
+                if workspace.is_some() {
+                    let _ = self.world.focus_workspace(prev_focus.workspace);
+                    if let Some(pw) = prev_focus.window {
+                        let _ = self.world.focus_window(pw, false);
+                    }
+                }
+                out
+            }
+            _ => fail_outcome("Unreachable workspace/monitor command"),
+        }
+    }
+
+    fn exec_workspace_switch(
+        &mut self,
+        target: &WorkspaceTarget,
+        auto_back_and_forth: bool,
+        wrap_around: bool,
+        fail_if_noop: bool,
+        explicit_stdin: Option<bool>,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        let cur_ws = self.world.global_focus().workspace;
+        let Some(name) =
+            self.resolve_workspace_target(target, wrap_around, explicit_stdin, &tx.pipe_input)
+        else {
+            return fail_outcome("No target workspace available");
+        };
+        if self.world.workspaces()[cur_ws].name == name {
+            if auto_back_and_forth {
+                return match self.world.cmd_workspace_back_and_forth() {
+                    Ok(_) => ok_outcome(String::new()),
+                    Err(err) => fail_outcome(err.to_string()),
+                };
+            }
+            if fail_if_noop {
+                return fail_outcome("Already on target workspace");
+            }
+            return ok_outcome(String::new());
+        }
+        let _ = self.world.cmd_workspace(&name);
+        ok_outcome(String::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_move_node_to_workspace(
+        &mut self,
+        target: &WorkspaceTarget,
+        wrap_around: bool,
+        fail_if_noop: bool,
+        window_id: Option<u64>,
+        focus_follows_window: bool,
+        explicit_stdin: Option<bool>,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        let prev_focus = self.world.global_focus();
+        let restore_prev_focus =
+            !focus_follows_window && (window_id.is_some() || tx.anchor_window.is_some());
+        if let Err(err) = self.focus_explicit_window_if_set(window_id, tx) {
+            return fail_outcome(err);
+        }
+        let Some(name) =
+            self.resolve_workspace_target(target, wrap_around, explicit_stdin, &tx.pipe_input)
+        else {
+            if restore_prev_focus {
+                self.restore_saved_focus(prev_focus);
+            }
+            return fail_outcome("No target workspace available");
+        };
+        let before_ws = self
+            .world
+            .global_focus()
+            .window
+            .and_then(|wk| self.world.window_workspace(wk));
+        let out = match self
+            .world
+            .cmd_move_node_to_workspace(&name, focus_follows_window)
+        {
+            Ok(after_ws) if before_ws == Some(after_ws) && fail_if_noop => {
+                fail_outcome("Window is already on target workspace")
+            }
+            Ok(_) => ok_outcome(String::new()),
+            Err(err) => fail_outcome(err.to_string()),
+        };
+        if restore_prev_focus {
+            self.restore_saved_focus(prev_focus);
+        }
+        out
+    }
+
+    fn exec_move_node_to_monitor(
+        &mut self,
+        target: &MonitorTargetArg,
+        wrap_around: bool,
+        window_id: Option<u64>,
+        focus_follows_window: bool,
+        fail_if_noop: bool,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        let prev_focus = self.world.global_focus();
+        let restore_prev_focus =
+            !focus_follows_window && (window_id.is_some() || tx.anchor_window.is_some());
+        if let Err(err) = self.focus_explicit_window_if_set(window_id, tx) {
+            return fail_outcome(err);
+        }
+        let mt = match self.resolve_monitor_target(target, wrap_around) {
+            Ok(mt) => mt,
+            Err(err) => {
+                if restore_prev_focus {
+                    self.restore_saved_focus(prev_focus);
+                }
+                return fail_outcome(err);
+            }
+        };
+        let Some(target_mk) = self.resolve_monitor_key(mt) else {
+            if restore_prev_focus {
+                self.restore_saved_focus(prev_focus);
+            }
+            return fail_outcome("Target monitor not found");
+        };
+        let target_ws_name = self.world.workspaces()
+            [self.world.monitors()[target_mk].visible_workspace()]
+        .name
+        .clone();
+        let before_ws = self
+            .world
+            .global_focus()
+            .window
+            .and_then(|wk| self.world.window_workspace(wk));
+        let out = match self
+            .world
+            .cmd_move_node_to_workspace(&target_ws_name, focus_follows_window)
+        {
+            Ok(after_ws) if before_ws == Some(after_ws) && fail_if_noop => {
+                fail_outcome("Window is already on target monitor")
+            }
+            Ok(_) => ok_outcome(String::new()),
+            Err(err) => fail_outcome(err.to_string()),
+        };
+        if restore_prev_focus {
+            self.restore_saved_focus(prev_focus);
+        }
+        out
+    }
+
+    fn restore_saved_focus(&mut self, saved: aero_core::GlobalFocus) {
+        if self.world.workspaces().contains_key(saved.workspace) {
+            let _ = self.world.focus_workspace(saved.workspace);
+        }
+        if let Some(wk) = saved.window {
+            if self.world.windows().contains_key(wk) {
+                let _ = self.world.focus_window(wk, false);
+            }
+        }
+    }
+
+    fn exec_window_input_cmd(&mut self, cmd: &CmdArgs, tx: &ActiveTransaction) -> CmdStepOutcome {
+        match cmd {
+            CmdArgs::Fullscreen {
+                toggle,
+                no_outer_gaps,
+                fail_if_noop,
+                window_id,
+            } => {
+                if let Err(err) = self.focus_explicit_window_if_set(*window_id, tx) {
+                    return fail_outcome(err);
+                }
+                let mode = match toggle {
+                    ToggleArg::On => ToggleMode::On,
+                    ToggleArg::Off => ToggleMode::Off,
+                    ToggleArg::Toggle => ToggleMode::Toggle,
+                };
+                match self.world.cmd_fullscreen(mode, *no_outer_gaps) {
+                    Ok(false) if *fail_if_noop => fail_outcome("Fullscreen state unchanged"),
+                    Ok(true | false) => ok_outcome(String::new()),
+                    Err(err) => fail_outcome(err.to_string()),
+                }
+            }
+            CmdArgs::Close {
+                quit_if_last_window,
+                window_id,
+            } => self.exec_close_cmd(*quit_if_last_window, *window_id, tx),
+            CmdArgs::CloseAllWindowsButCurrent {
+                quit_if_last_window,
+            } => self.exec_close_all_but_current(*quit_if_last_window),
+            CmdArgs::MoveMouse {
+                target,
+                fail_if_noop,
+            } => self.exec_move_mouse_cmd(*target, *fail_if_noop),
+            CmdArgs::MacosNativeFullscreen { window_id, .. } => {
+                if !self
+                    .backend
+                    .capabilities()
+                    .contains(BackendCapabilities::NATIVE_FULLSCREEN)
+                {
+                    return fail_outcome("Platform backend does not support NATIVE_FULLSCREEN");
+                }
+                let Some(wk) = self.resolve_target_window(*window_id, tx) else {
+                    return fail_outcome("No target window for native-fullscreen");
+                };
+                self.world.mark_pending_native_fullscreen(
+                    wk,
+                    self.now.saturating_add_us(PENDING_TRANSITION_TIMEOUT_US),
+                );
+                ok_outcome(String::new())
+            }
+            CmdArgs::MacosNativeMinimize { window_id } => {
+                if !self
+                    .backend
+                    .capabilities()
+                    .contains(BackendCapabilities::NATIVE_MINIMIZE)
+                {
+                    return fail_outcome("Platform backend does not support NATIVE_MINIMIZE");
+                }
+                let Some(wk) = self.resolve_target_window(*window_id, tx) else {
+                    return fail_outcome("No target window for native-minimize");
+                };
+                let _ = self.world.set_window_placement(
+                    wk,
+                    WindowPlacement::NativeMinimized {
+                        restore_to: aero_core::RestorePlacement::Tiling,
+                    },
+                    None,
+                    aero_core::MruPolicy::PreservePosition,
+                );
+                ok_outcome(String::new())
+            }
+            CmdArgs::Volume { action, gui } => self.exec_volume_cmd(*action, *gui),
+            _ => fail_outcome("Unreachable window/input command"),
+        }
+    }
+
+    fn exec_close_cmd(
+        &mut self,
+        quit_if_last_window: bool,
+        window_id: Option<u64>,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        let Some(wk) = self.resolve_target_window(window_id, tx) else {
+            return fail_outcome("No target window to close");
+        };
+        let win = &self.world.windows()[wk];
+        let pid = win.pid;
+        let Some(handle) = win.platform_handle() else {
+            return fail_outcome("Target window has no platform handle");
+        };
+        self.world.mark_pending_close(
+            wk,
+            self.now.saturating_add_us(PENDING_TRANSITION_TIMEOUT_US),
+        );
+        let token = self.alloc_cmd_token();
+        self.backend
+            .close_window_async(token, handle, quit_if_last_window);
+        CmdStepOutcome::Suspend {
+            token,
+            kind: PendingRpcKind::CloseWindow { window_key: wk },
+            pid_hint: Some(pid),
+        }
+    }
+
+    fn exec_close_all_but_current(&mut self, quit_if_last_window: bool) -> CmdStepOutcome {
+        let ws = self.world.global_focus().workspace;
+        let keep = self.world.global_focus().window;
+        let targets: Vec<(WindowKey, aero_platform::PlatformWindowHandle)> = self
+            .world
+            .windows()
+            .iter()
+            .filter(|&(wk, w)| {
+                Some(wk) != keep
+                    && w.is_focusable_inhabited()
+                    && self.world.window_workspace(wk) == Some(ws)
+            })
+            .filter_map(|(wk, w)| w.platform_handle().map(|h| (wk, h)))
+            .collect();
+        for (wk, handle) in targets {
+            self.world.mark_pending_close(
+                wk,
+                self.now.saturating_add_us(PENDING_TRANSITION_TIMEOUT_US),
+            );
+            let tok = self.alloc_cmd_token();
+            self.backend
+                .close_window_async(tok, handle, quit_if_last_window);
+        }
+        ok_outcome(String::new())
+    }
+
+    fn exec_move_mouse_cmd(&mut self, target: MouseTarget, fail_if_noop: bool) -> CmdStepOutcome {
+        if !self
+            .backend
+            .capabilities()
+            .contains(BackendCapabilities::POINTER_WARP)
+        {
+            return fail_outcome("Platform backend does not support POINTER_WARP");
+        }
+        let needs_query = matches!(
+            target,
+            MouseTarget::MonitorLazyCenter | MouseTarget::WindowLazyCenter
+        );
+        if needs_query && self.last_pointer_pos.is_none() {
+            if !self
+                .backend
+                .capabilities()
+                .contains(BackendCapabilities::POINTER_QUERY)
+            {
+                return fail_outcome("Platform backend does not support POINTER_QUERY");
+            }
+            let token = self.alloc_cmd_token();
+            self.backend.query_pointer_position_async(token);
+            return CmdStepOutcome::Suspend {
+                token,
+                kind: PendingRpcKind::QueryPointerForMoveMouse {
+                    target,
+                    fail_if_noop,
+                },
+                pid_hint: None,
+            };
+        }
+        let (code, err) =
+            self.apply_move_mouse_with_pointer(target, fail_if_noop, self.last_pointer_pos);
+        CmdStepOutcome::Finished {
+            exit_code: code,
+            stdout: String::new(),
+            stderr: err,
+        }
+    }
+
+    fn exec_volume_cmd(&mut self, action: VolumeAction, gui: bool) -> CmdStepOutcome {
+        if !self
+            .backend
+            .capabilities()
+            .contains(BackendCapabilities::VOLUME_CONTROL)
+        {
+            return fail_outcome("Platform backend does not support VOLUME_CONTROL");
+        }
+        let op = match action {
+            VolumeAction::Up => VolumeOp::Up {
+                step: 5,
+                show_gui: gui,
+            },
+            VolumeAction::Down => VolumeOp::Down {
+                step: 5,
+                show_gui: gui,
+            },
+            VolumeAction::Set(percent) => VolumeOp::Set {
+                percent,
+                show_gui: gui,
+            },
+            VolumeAction::MuteOn => VolumeOp::Mute { show_gui: gui },
+            VolumeAction::MuteOff => VolumeOp::Unmute { show_gui: gui },
+            VolumeAction::MuteToggle => VolumeOp::MuteToggle { show_gui: gui },
+        };
+        let token = self.alloc_cmd_token();
+        self.backend.adjust_volume_async(token, op);
+        CmdStepOutcome::Suspend {
+            token,
+            kind: PendingRpcKind::Volume,
+            pid_hint: None,
+        }
+    }
+
+    fn exec_inspect_cmd(&mut self, cmd: &CmdArgs, tx: &ActiveTransaction) -> CmdStepOutcome {
+        match cmd {
+            CmdArgs::ListExecEnvVars => {
+                let mut lines: Vec<String> = self
+                    .config
+                    .exec
+                    .resolved_env
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                lines.sort();
+                ok_outcome(lines.join("\n"))
+            }
+            CmdArgs::DebugWindows { window_id } => {
+                let Some(wk) = self.resolve_target_window(*window_id, tx) else {
+                    let mut out = String::new();
+                    if !self.unmanageable_handles.is_empty() {
+                        let _ =
+                            write!(out, "unmanageable_handles: {:?}", self.unmanageable_handles);
+                    }
+                    return ok_outcome(out);
+                };
+                let win = &self.world.windows()[wk];
+                let pid = win.pid;
+                let Some(handle) = win.platform_handle() else {
+                    return fail_outcome("Target window has no platform handle");
+                };
+                let token = self.alloc_cmd_token();
+                self.backend.dump_window_debug_info_async(token, handle);
+                CmdStepOutcome::Suspend {
+                    token,
+                    kind: PendingRpcKind::DebugWindow { handle },
+                    pid_hint: Some(pid),
+                }
+            }
+            _ => match self.execute_pure_read_cmd(cmd, tx.is_read_only()) {
+                Ok(stdout) => ok_outcome(stdout),
+                Err(stderr) => fail_outcome(stderr),
+            },
+        }
+    }
+
+    fn exec_control_script_cmd(&mut self, cmd: &CmdArgs, tx: &ActiveTransaction) -> CmdStepOutcome {
+        match cmd {
+            CmdArgs::True | CmdArgs::ExecAndForget { .. } => ok_outcome(String::new()),
+            CmdArgs::False => CmdStepOutcome::Finished {
+                exit_code: ExitCode::False.as_i32(),
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            CmdArgs::Echo {
+                is_stderr,
+                window_id,
+                args,
+            } => self.exec_echo_cmd(*is_stderr, *window_id, args, tx),
+            CmdArgs::Test { lhs, op, rhs } | CmdArgs::TestNot { lhs, op, rhs } => self
+                .exec_test_cmd(
+                    cmd,
+                    *lhs,
+                    *op,
+                    rhs,
+                    matches!(cmd, CmdArgs::TestNot { .. }),
+                    tx,
+                ),
+            CmdArgs::Mode { target_mode } => self.exec_mode_cmd(target_mode),
+            CmdArgs::Enable {
+                target_state,
+                fail_if_noop,
+            } => self.exec_enable_cmd(*target_state, *fail_if_noop),
+            CmdArgs::ReloadConfig {
+                dry_run,
+                warnings_as_errors,
+                ..
+            } => self.exec_reload_config(*dry_run, *warnings_as_errors),
+            CmdArgs::Eval {
+                use_stdin,
+                shell_expr,
+            } => {
+                let expr = if *use_stdin {
+                    tx.pipe_input.as_str()
+                } else {
+                    shell_expr.as_str()
+                };
+                match parse_shell_commands(expr, false, false) {
+                    ParsedCmd::Cmd(sub_shell) => CmdStepOutcome::PushShell {
+                        shell: sub_shell,
+                        anchor_window: None,
+                        anchor_workspace: None,
+                        increment_depth: true,
+                    },
+                    ParsedCmd::Help(help) => ok_outcome(help),
+                    ParsedCmd::Failure { msg, .. } => fail_outcome(msg),
+                }
+            }
+            CmdArgs::TriggerBinding { mode, binding } => {
+                let Some(mode_cfg) = self.config.modes.get(mode) else {
+                    return fail_outcome(format!("Unknown mode '{mode}'"));
+                };
+                let Some(binding) = mode_cfg.bindings.get(binding) else {
+                    return fail_outcome(format!("Unknown binding '{binding}' in mode '{mode}'"));
+                };
+                CmdStepOutcome::PushShell {
+                    shell: binding.commands.clone(),
+                    anchor_window: None,
+                    anchor_workspace: None,
+                    increment_depth: true,
+                }
+            }
+            CmdArgs::RunCallback {
+                callback,
+                window_id,
+                ..
+            } => self.exec_run_callback_cmd(*callback, *window_id, tx),
+            CmdArgs::Subscribe { .. } | CmdArgs::RecoverWindows | CmdArgs::InstallBridge { .. } => {
+                fail_outcome(format!(
+                    "'{}' is handled at the transport/CLI layer",
+                    cmd.kind().as_str()
+                ))
+            }
+            _ => fail_outcome("Unreachable control/script command"),
+        }
+    }
+
+    fn exec_echo_cmd(
+        &self,
+        is_stderr: bool,
+        window_id: Option<u64>,
+        args: &[Vec<aero_cli_args::InterToken<aero_cli_args::InterVar>>],
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        let ctx = FormatContext {
+            world: &self.world,
+            profile: self.profile,
+            during_startup: self.during_startup,
+        };
+        let wk = self.resolve_target_window(window_id, tx);
+        let ws = self.resolve_workspace(None, tx);
+        match format_echo_args(&ctx, wk, ws, args) {
+            Ok(rendered) => CmdStepOutcome::Finished {
+                exit_code: 0,
+                stdout: if is_stderr {
+                    String::new()
+                } else {
+                    rendered.clone()
+                },
+                stderr: if is_stderr { rendered } else { String::new() },
+            },
+            Err(err) => fail_outcome(err),
+        }
+    }
+
+    fn exec_run_callback_cmd(
+        &mut self,
+        callback: CallbackKind,
+        window_id: Option<u64>,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        match callback {
+            CallbackKind::OnFocusChanged => CmdStepOutcome::PushShell {
+                shell: self.config.on_focus_changed.clone(),
+                anchor_window: window_id.map(WindowId),
+                anchor_workspace: None,
+                increment_depth: true,
+            },
+            CallbackKind::OnFocusedMonitorChanged => CmdStepOutcome::PushShell {
+                shell: self.config.on_focused_monitor_changed.clone(),
+                anchor_window: None,
+                anchor_workspace: None,
+                increment_depth: true,
+            },
+            CallbackKind::OnWindowDetected => {
+                // Execute matching `[[on-window-detected]]` rules inline on `tx.frames` (enforcing
+                // `MAX_TX_RECURSION_DEPTH = 16`) without filtering by `fired_window_callbacks`!
+                let Some(wk) = self.resolve_target_window(window_id, tx) else {
+                    return ok_outcome(String::new());
+                };
+                let wid = self.world.windows()[wk].id;
+                let ctx = FormatContext {
+                    world: &self.world,
+                    profile: self.profile,
+                    during_startup: self.during_startup,
+                };
+                let mut runs = Vec::new();
+                for cb in &self.config.on_window_detected {
+                    if super::format_eval::callback_matches_window(&ctx, cb, wk) {
+                        runs.push(cb.run.clone());
+                        if !cb.check_further_callbacks {
+                            break;
+                        }
+                    }
+                }
+                if runs.is_empty() {
+                    ok_outcome(String::new())
+                } else {
+                    CmdStepOutcome::PushShell {
+                        shell: Shell::Seq(runs),
+                        anchor_window: Some(wid),
+                        anchor_workspace: None,
+                        increment_depth: true,
+                    }
+                }
+            }
+        }
+    }
+
+    fn exec_test_cmd(
+        &mut self,
+        cmd: &CmdArgs,
+        lhs: aero_cli_args::FormatVar,
+        op: aero_cli_args::InfixOperator,
+        rhs: &str,
+        negate: bool,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        let wk = self.resolve_target_window(None, tx);
+        if matches!(
+            lhs,
+            aero_cli_args::FormatVar::Window(aero_cli_args::WindowFormatVar::WindowTitle)
+        ) {
+            if let Some(wk) = wk {
+                if matches!(
+                    self.world.windows()[wk].title_hydration,
+                    aero_core::TitleHydrationState::Unhydrated { .. }
+                ) {
+                    if let Some(handle) = self.world.windows()[wk].platform_handle() {
+                        let pid = self.world.windows()[wk].pid;
+                        let token = self.alloc_cmd_token();
+                        self.backend.fetch_window_titles_async(token, vec![handle]);
+                        return CmdStepOutcome::Suspend {
+                            token,
+                            kind: PendingRpcKind::FetchTitlesThenResume {
+                                cmd: cmd.clone(),
+                                requested_handles: vec![handle],
+                            },
+                            pid_hint: Some(pid),
+                        };
+                    }
+                }
+            }
+        }
+        let ctx = FormatContext {
+            world: &self.world,
+            profile: self.profile,
+            during_startup: self.during_startup,
+        };
+        let ws = self.resolve_workspace(None, tx);
+        match eval_test_predicate(&ctx, wk, ws, lhs, op, rhs, negate) {
+            Ok(true) => ok_outcome(String::new()),
+            Ok(false) => CmdStepOutcome::Finished {
+                exit_code: ExitCode::False.as_i32(),
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Err(err) => fail_outcome(err),
+        }
+    }
+
+    fn exec_mode_cmd(&mut self, target_mode: &str) -> CmdStepOutcome {
+        if !self.config.modes.contains_key(target_mode) {
+            return fail_outcome(format!("Unknown mode '{target_mode}'"));
+        }
+        let keymap = self
+            .config
+            .keymaps
+            .iter()
+            .find(|km| km.mode == target_mode)
+            .cloned()
+            .unwrap_or_else(|| aero_platform::CompiledKeymap {
+                mode: target_mode.to_owned(),
+                bindings: Vec::new(),
+            });
+        let token = self.alloc_cmd_token();
+        self.backend
+            .set_active_bindings_async(token, target_mode, Arc::new(keymap));
+        CmdStepOutcome::Suspend {
+            token,
+            kind: PendingRpcKind::SetActiveMode {
+                target_mode: target_mode.to_owned(),
+            },
+            pid_hint: None,
+        }
+    }
+
+    fn exec_enable_cmd(&mut self, target_state: ToggleArg, fail_if_noop: bool) -> CmdStepOutcome {
+        let want = match target_state {
+            ToggleArg::On => true,
+            ToggleArg::Off => false,
+            ToggleArg::Toggle => !self.enabled,
+        };
+        if want == self.enabled {
+            if fail_if_noop {
+                return fail_outcome("Enable state unchanged");
+            }
+            return ok_outcome(String::new());
+        }
+        self.enabled = want;
+        if want {
+            self.last_dispatched_rects.clear();
+            let restore_mode = if self.config.modes.contains_key("main") {
+                Some("main".to_owned())
+            } else {
+                self.config.modes.keys().next().cloned()
+            };
+            if let Some(mode_name) = restore_mode {
+                return self.exec_mode_cmd(&mode_name);
+            }
+            ok_outcome(String::new())
+        } else {
+            // Non-blocking disable (`TDD.md §5.1`, `AGENTS.md §1.2`):
+            // 1. Drop queued non-`enable` transactions;
+            self.lane2_tx_queue.clear();
+            // 2. Emit non-blocking Stage A unhide plan so `PlanCoordinator` unhides off-Brain
+            //    and prunes `recovery.json` (never blocking Brain 1500ms or leaving stale WAL!);
+            self.emit_enable_off_unhide_plan();
+            // 3. Ungrab OS hotkeys & emit `ModeChanged { mode: None }`!
+            self.active_mode = None;
+            let tok = self.alloc_cmd_token();
+            self.backend.set_active_bindings_async(
+                tok,
+                "",
+                Arc::new(aero_platform::CompiledKeymap {
+                    mode: String::new(),
+                    bindings: Vec::new(),
+                }),
+            );
+            self.hub
+                .publish(&aero_ipc::ServerEvent::ModeChanged { mode: None });
+            ok_outcome(String::new())
+        }
+    }
+
+    fn exec_reload_config(&mut self, dry_run: bool, warnings_as_errors: bool) -> CmdStepOutcome {
+        let Some(path) = self.config_path.clone() else {
+            return ok_outcome(String::new());
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return fail_outcome(format!("Failed to read config file '{}'", path.display()));
+        };
+        self.apply_reloaded_config_toml(&raw, dry_run, warnings_as_errors)
+    }
+
+    /// Parses and applies a reloaded TOML document (`TDD.md §4.4`):
+    /// - Parse errors -> `stdout`, warnings -> `stderr` (or `stdout` if `--warnings-as-errors`)
+    /// - Re-binds active mode keymap (falling back to `"main"` if active mode was removed)
+    /// - Passes real host `std::env::vars()` as `inherited_env`.
+    pub(super) fn apply_reloaded_config_toml(
+        &mut self,
+        raw: &str,
+        dry_run: bool,
+        warnings_as_errors: bool,
+    ) -> CmdStepOutcome {
+        let opts = ParseOptions {
+            active_profile: self.profile,
+            inherited_env: std::env::vars().collect(),
+            running_experimental_native_tabs: Some(self.config.experimental_native_tabs),
+        };
+        let parsed = parse_config_str(raw, &opts);
+        let mut error_lines: Vec<String> = parsed
+            .errors
+            .iter()
+            .map(aero_config::ConfigDiagnostic::format_upstream)
+            .collect();
+        let mut warning_lines: Vec<String> = parsed
+            .warnings
+            .iter()
+            .map(aero_config::ConfigDiagnostic::format_upstream)
+            .collect();
+        if warnings_as_errors {
+            error_lines.append(&mut warning_lines);
+        }
+        let has_errors = !error_lines.is_empty();
+
+        if !dry_run && parsed.allow_reload_config() {
+            let new_cfg = parsed.active_config().clone();
+            let monitors: Vec<_> = self
+                .world
+                .monitor_order()
+                .iter()
+                .map(|&mk| self.world.monitors()[mk].info.clone())
+                .collect();
+            self.world.settings = build_core_settings(&new_cfg, &monitors);
+            self.config = new_cfg;
+            self.clear_all_clamped_windows();
+            self.world.gc_and_sync_workspaces();
+            self.world.refresh_model();
+
+            // Repair active_mode if removed by new config and re-bind OS hotkeys!
+            let target_mode = self
+                .active_mode
+                .as_ref()
+                .filter(|m| self.config.modes.contains_key(*m))
+                .cloned()
+                .or_else(|| {
+                    self.config
+                        .modes
+                        .contains_key("main")
+                        .then(|| "main".to_owned())
+                })
+                .or_else(|| self.config.modes.keys().next().cloned());
+            self.active_mode.clone_from(&target_mode);
+            if self.enabled {
+                if let Some(ref mode_name) = target_mode {
+                    let keymap = self
+                        .config
+                        .keymaps
+                        .iter()
+                        .find(|km| &km.mode == mode_name)
+                        .cloned()
+                        .unwrap_or_else(|| aero_platform::CompiledKeymap {
+                            mode: mode_name.clone(),
+                            bindings: Vec::new(),
+                        });
+                    let tok = self.alloc_cmd_token();
+                    self.backend
+                        .set_active_bindings_async(tok, mode_name, Arc::new(keymap));
+                }
+            }
+        }
+
+        CmdStepOutcome::Finished {
+            exit_code: if has_errors {
+                ExitCode::Error.as_i32()
+            } else {
+                0
+            },
+            stdout: error_lines.join("\n"),
+            stderr: warning_lines.join("\n"),
+        }
+    }
+
+    pub(super) fn apply_move_mouse_with_pointer(
+        &mut self,
+        target: MouseTarget,
+        fail_if_noop: bool,
+        pointer: Option<Point>,
+    ) -> (i32, String) {
+        let gf = self.world.global_focus();
+        let rect = match target {
+            MouseTarget::MonitorLazyCenter | MouseTarget::MonitorForceCenter => {
+                let mk = self.world.workspaces()[gf.workspace].monitor();
+                self.world.monitors()[mk].info.work_area
+            }
+            MouseTarget::WindowLazyCenter | MouseTarget::WindowForceCenter => {
+                let Some(wk) = gf.window else {
+                    return (
+                        ExitCode::Error.as_i32(),
+                        "No focused window for move-mouse".to_owned(),
+                    );
+                };
+                let win = &self.world.windows()[wk];
+                win.last_physical_rect
+                    .or(win.floating_rect)
+                    .unwrap_or(win.last_restore_rect)
+            }
+        };
+        let is_lazy = matches!(
+            target,
+            MouseTarget::MonitorLazyCenter | MouseTarget::WindowLazyCenter
+        );
+        if is_lazy && pointer.is_some_and(|pt| rect.contains_point(pt)) {
+            if fail_if_noop {
+                return (
+                    ExitCode::Error.as_i32(),
+                    "Mouse is already inside target rect".to_owned(),
+                );
+            }
+            return (0, String::new());
+        }
+        self.pending_warp_pointer = Some(rect.center());
+        (0, String::new())
+    }
+
+    fn resolve_target_window(
+        &self,
+        explicit_id: Option<u64>,
+        tx: &ActiveTransaction,
+    ) -> Option<WindowKey> {
+        if let Some(id) = explicit_id {
+            return self.world.window_by_id(WindowId(id));
+        }
+        if let Some(id) = tx.anchor_window {
+            if let Some(wk) = self.world.window_by_id(id) {
+                if !self.world.windows()[wk].is_pending_close() {
+                    return Some(wk);
+                }
+            }
+        }
+        self.world.global_focus().window
+    }
+
+    fn focus_explicit_window_if_set(
+        &mut self,
+        explicit_id: Option<u64>,
+        tx: &ActiveTransaction,
+    ) -> Result<(), String> {
+        let want_id = explicit_id.map(WindowId).or(tx.anchor_window);
+        if let Some(id) = want_id {
+            let wk = self
+                .world
+                .window_by_id(id)
+                .ok_or_else(|| format!("Window {} not found", id.0))?;
+            if !self.world.focus_window(wk, false) {
+                return Err(format!("Window {} is not focusable", id.0));
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_workspace(
+        &self,
+        explicit: Option<&LogicalWorkspaceName>,
+        tx: &ActiveTransaction,
+    ) -> WorkspaceKey {
+        if let Some(name) = explicit.or(tx.anchor_workspace.as_ref()) {
+            if let Some(&ws) = self.world.workspace_by_name().get(name) {
+                return ws;
+            }
+        }
+        self.world.global_focus().workspace
+    }
+
+    fn resolve_workspace_target(
+        &self,
+        target: &WorkspaceTarget,
+        wrap_around: bool,
+        explicit_stdin: Option<bool>,
+        stdin: &str,
+    ) -> Option<LogicalWorkspaceName> {
+        match target {
+            WorkspaceTarget::Direct(name) => Some(name.clone()),
+            WorkspaceTarget::Relative(rel) => {
+                let candidates: Vec<LogicalWorkspaceName> = match explicit_stdin {
+                    Some(true) => stdin
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .filter_map(|l| LogicalWorkspaceName::parse(l).ok())
+                        .collect(),
+                    Some(false) => self.world.workspace_by_name().keys().cloned().collect(),
+                    None => {
+                        let from_pipe: Vec<_> = stdin
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .filter_map(|l| LogicalWorkspaceName::parse(l).ok())
+                            .collect();
+                        if from_pipe.is_empty() {
+                            self.world.workspace_by_name().keys().cloned().collect()
+                        } else {
+                            from_pipe
+                        }
+                    }
+                };
+                if candidates.is_empty() {
+                    return None;
+                }
+                let cur_name = &self.world.workspaces()[self.world.global_focus().workspace].name;
+                let idx = candidates.iter().position(|n| n == cur_name).unwrap_or(0);
+                let next_idx = match rel {
+                    NextPrev::Next => {
+                        if idx + 1 < candidates.len() {
+                            idx + 1
+                        } else if wrap_around {
+                            0
+                        } else {
+                            idx
+                        }
+                    }
+                    NextPrev::Prev => {
+                        if idx > 0 {
+                            idx - 1
+                        } else if wrap_around {
+                            candidates.len() - 1
+                        } else {
+                            0
+                        }
+                    }
+                };
+                candidates.get(next_idx).cloned()
+            }
+        }
+    }
+
+    fn resolve_monitor_target(
+        &self,
+        target: &MonitorTargetArg,
+        wrap_around: bool,
+    ) -> Result<MonitorTarget, String> {
+        match target {
+            MonitorTargetArg::Direction(d) => Ok(MonitorTarget::Direction {
+                dir: map_dir(*d),
+                wrap: wrap_around,
+            }),
+            MonitorTargetArg::Relative(NextPrev::Next) => {
+                Ok(MonitorTarget::Next { wrap: wrap_around })
+            }
+            MonitorTargetArg::Relative(NextPrev::Prev) => {
+                Ok(MonitorTarget::Prev { wrap: wrap_around })
+            }
+            MonitorTargetArg::Patterns(descs) => {
+                let monitors: Vec<_> = self
+                    .world
+                    .monitor_order()
+                    .iter()
+                    .map(|&mk| self.world.monitors()[mk].info.clone())
+                    .collect();
+                for desc in descs {
+                    if let Some(matched) = resolve_monitor_description(desc, &monitors) {
+                        if let Some(idx) = monitors.iter().position(|m| m.id == matched.id) {
+                            return Ok(MonitorTarget::Index(idx));
+                        }
+                    }
+                }
+                Err("No monitor matched target pattern".to_owned())
+            }
+        }
+    }
+
+    fn resolve_monitor_key(&self, target: MonitorTarget) -> Option<aero_core::MonitorKey> {
+        let cur_mk = self.world.workspaces()[self.world.global_focus().workspace].monitor();
+        let order = self.world.monitor_order();
+        let cur_idx = order.iter().position(|&k| k == cur_mk)?;
+        match target {
+            MonitorTarget::Index(i) => order.get(i).copied(),
+            MonitorTarget::Next { wrap } => {
+                if cur_idx + 1 < order.len() {
+                    Some(order[cur_idx + 1])
+                } else if wrap {
+                    order.first().copied()
+                } else {
+                    None
+                }
+            }
+            MonitorTarget::Prev { wrap } => {
+                if cur_idx > 0 {
+                    Some(order[cur_idx - 1])
+                } else if wrap {
+                    order.last().copied()
+                } else {
+                    None
+                }
+            }
+            MonitorTarget::Direction { dir, wrap } => {
+                aero_core::focus::find_monitor_in_direction(&self.world, cur_mk, dir, wrap)
+            }
+        }
+    }
+
+    fn clear_all_clamped_windows(&mut self) {
+        let cleared = self.geometry_fsm.clear_all_clamped();
+        for h in cleared {
+            if let Some(wk) = self.world.window_by_handle(h) {
+                self.world
+                    .set_window_manageability(wk, Manageability::Managed);
+            }
+        }
+        self.last_dispatched_rects.clear();
+    }
+}
+
+const fn map_dir(dir: DirectionArg) -> CardinalDirection {
+    match dir {
+        DirectionArg::Left => CardinalDirection::Left,
+        DirectionArg::Right => CardinalDirection::Right,
+        DirectionArg::Up => CardinalDirection::Up,
+        DirectionArg::Down => CardinalDirection::Down,
+    }
+}
+
+fn map_layout_targets(descs: &[LayoutDescription]) -> Vec<LayoutToggleTarget> {
+    let mut out = Vec::with_capacity(descs.len());
+    for &d in descs {
+        match d {
+            LayoutDescription::Tiles => out.push(LayoutToggleTarget::Tiles),
+            LayoutDescription::Accordion => out.push(LayoutToggleTarget::Accordion),
+            LayoutDescription::Horizontal => out.push(LayoutToggleTarget::Horizontal),
+            LayoutDescription::Vertical => out.push(LayoutToggleTarget::Vertical),
+            LayoutDescription::HTiles => {
+                out.push(LayoutToggleTarget::Horizontal);
+                out.push(LayoutToggleTarget::Tiles);
+            }
+            LayoutDescription::VTiles => {
+                out.push(LayoutToggleTarget::Vertical);
+                out.push(LayoutToggleTarget::Tiles);
+            }
+            LayoutDescription::HAccordion => {
+                out.push(LayoutToggleTarget::Horizontal);
+                out.push(LayoutToggleTarget::Accordion);
+            }
+            LayoutDescription::VAccordion => {
+                out.push(LayoutToggleTarget::Vertical);
+                out.push(LayoutToggleTarget::Accordion);
+            }
+            LayoutDescription::Tiling => out.push(LayoutToggleTarget::Tiling),
+            LayoutDescription::Floating => out.push(LayoutToggleTarget::Floating),
+        }
+    }
+    out
+}
+
+fn result_bool_outcome<E: std::fmt::Display>(res: Result<bool, E>) -> CmdStepOutcome {
+    match res {
+        Ok(true | false) => ok_outcome(String::new()),
+        Err(err) => fail_outcome(err.to_string()),
+    }
+}
+
+fn ok_outcome(stdout: String) -> CmdStepOutcome {
+    CmdStepOutcome::Finished {
+        exit_code: 0,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+fn fail_outcome(stderr: impl Into<String>) -> CmdStepOutcome {
+    CmdStepOutcome::Finished {
+        exit_code: ExitCode::Error.as_i32(),
+        stdout: String::new(),
+        stderr: stderr.into(),
+    }
+}
+
+#[allow(dead_code)]
+const fn _assert_orientation_imported(_: Orientation) {}
