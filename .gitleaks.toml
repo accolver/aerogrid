@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore build artifacts and dependency install directories"
+paths = [
+    '''(^|/)target/''',
+    '''(^|/)node_modules/''',
+]

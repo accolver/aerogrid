@@ -26,14 +26,15 @@ Every AI coding assistant working in this repository **must** read this file fir
 ## 2. Testing & Automated Verification Policy
 
 ### 2.1 Mandatory Fast Inner-Loop (Run After Every Code Change)
-After **every** meaningful edit — before moving on to the next task — run the fast automated loop (or the equivalent `cargo xtask check` once scaffolded):
+After **every** meaningful edit — before moving on to the next task — run the fast automated loop (`cargo xtask check` executes steps 1–4 using the fast offline built-in SAST checks; run `cargo xtask security` explicitly to also invoke `cargo deny --locked check` and installed external scanners):
 
 1. **Formatting:** `cargo fmt --all -- --check`
-2. **Strict Linting:** `cargo clippy --workspace --all-targets -- -D warnings` (enforcing workspace `clippy.toml` `disallowed-methods` / `disallowed-types`)
-3. **Unit, Doc & Core Invariant Tests:** `cargo test --workspace --lib --bins --doc` (or `cargo nextest run --workspace`), including L1 `proptest` and L2 `insta` / `aero-classify` dump suites
-4. **Bridge Linting (whenever `bridges/` is touched):** `eslint` + GNOME `shexli`
+2. **Strict Linting:** `cargo clippy --workspace --all-targets -- -D warnings` and `--all-features` (enforcing workspace & per-crate `clippy.toml` `disallowed-methods` / `disallowed-types`)
+3. **Architecture & SAST Guardrails:** `cargo xtask verify-deps` & `cargo xtask security` (DAG/purity checks, `// SAFETY:` audit, banned OS/FFI/IPC/shell/bridge/workflow patterns, secret scan, `cargo deny --locked check`, plus `opengrep`/`semgrep`, `cargo-audit`, `gitleaks`, `zizmor` when installed)
+4. **Unit, Doc & Core Invariant Tests:** `cargo test --workspace --all-targets --all-features` & `cargo test --workspace --doc --all-features` (or `cargo nextest run --workspace --all-features`), including L1 `proptest` and L2 `insta` / `aero-classify` dump suites
+5. **Bridge Linting (whenever `bridges/` is touched):** `eslint` + GNOME `shexli`
 
-Never leave formatting drift, compiler/clippy warnings, or failing unit tests behind between steps.
+Never leave formatting drift, compiler/clippy warnings, SAST findings, or failing unit tests behind between steps.
 
 ### 2.2 Mandatory Test Coverage Across the 5-Layer Pyramid (`TDD.md §12.1`)
 No feature, command, config key, heuristic, protocol field, or bug fix is complete without automated tests matching its layer(s):
@@ -51,8 +52,12 @@ No feature, command, config key, heuristic, protocol field, or bug fix is comple
 ### 2.3 Mechanical Architecture, Security & Performance Automation (Scaffolded in `v0.1.0` / CI)
 Turn key rules into automated CI gates rather than relying on manual vigilance alone:
 
-- **Crate Purity & Dependency DAG Gate (`cargo xtask verify-deps` + `cargo-deny`):** Fail CI if pure crates pull in OS-windowing/FFI/runtime deps, if `aero-cli` pulls in GUI/D-Bus crates, or if dependency advisories/licenses/duplicates (`cargo deny check`, `cargo audit`) or unused deps (`cargo machete`) fail.
-- **Static API Bans (`clippy.toml`):** Mechanically disallow `std::time::Instant::now` in `aero-core`, `std::thread::sleep` in L1–L4 tests, and known-broken OS APIs (e.g., `BeginDeferWindowPos`, `CreateProcessWithTokenW` in `aero-backend-windows`).
+- **Crate Purity & Dependency DAG Gate (`cargo xtask verify-deps` + `cargo-deny`):** Fail CI if pure crates pull in OS-windowing/FFI/runtime deps, if `aero-cli` pulls in GUI/D-Bus crates (checked across `--target all`), or if dependency advisories/licenses/duplicates (`cargo deny --locked check`, `cargo audit`) or unused deps (`cargo machete`) fail.
+- **Automated Multi-Engine SAST & Secret Scanning (`cargo xtask security` + `.semgrep/aerospace-security.yml` + `.github/workflows/security.yml`):**
+  - **Local & PR Built-in SAST (`cargo xtask security`):** Zero-dependency static checks verifying banned macOS/Linux/Windows APIs (§4), `Command::new` shell-spawn auditing, `extern` callback `catch_unwind` guards, GNOME/KDE bridge safety rules, GitHub Actions least-privilege & expression-injection guards, hardcoded secret patterns, and `.semgrep/aerospace-security.yml` completeness — plus automatically invoking `cargo-deny`, `opengrep`/`semgrep`, `cargo-audit`, `gitleaks`, and `zizmor` whenever present (`--strict-tools` fails if missing).
+  - **CI Deep SAST (`.github/workflows/security.yml`):** Runs on every PR, push to `main`, and weekly schedule — **CodeQL v4** (`rust`, `actions`; add `javascript-typescript` when `bridges/` lands in `v0.5.0`), **Opengrep** against `.semgrep/aerospace-security.yml` (SARIF upload), **RustSec `cargo-audit` + `cargo-deny`**, **Gitleaks** full-history secret scanning, and **zizmor** (`pedantic`) GitHub Actions auditing.
+  - **SAST Rule-Growth Discipline:** Whenever a security vulnerability, OS FFI trap, or `// SAST-ALLOW(...)` bypass is discovered during red-teaming or bug fixing, encode a new rule (plus negative test) in BOTH `xtask/src/sast.rs` and `.semgrep/aerospace-security.yml` in the same PR. Never silence a SAST finding with `// SAST-ALLOW(<rule>): <reason>` without a concrete, audited justification explaining why the invariant holds.
+- **Static API Bans (`clippy.toml`):** Mechanically disallow `std::time::Instant` / `SystemTime` across all 5 pure crates (`#![forbid(unsafe_code, clippy::disallowed_methods, clippy::disallowed_types)]`), `std::thread::sleep` / `park_timeout` workspace-wide, and known-broken OS APIs (§4).
 - **Binary & Linking Audits (CI on release/PR builds):**
   - Linux: `ldd` / `readelf -d` asserting `aerospaced` has **zero** dynamic links to `libxcb` or `libxkbcommon`.
   - macOS: `otool -L` asserting `AeroSpaceRS` never links `ScreenCaptureKit` or `HIToolbox` directly and `aerospaced-watchdog` never links `AppKit`; verify inside-out `codesign --verify --strict`.
@@ -97,7 +102,7 @@ Required **after implementation & tests pass**, before declaring any feature or 
 2. **Invariant & contract compliance:** Do `I1`–`I10`, `< 0.5 ms` Brain purity, `SimInstant` usage, `#[forbid(unsafe_code)]`, and `TDD.md` specs hold?
 3. **Hostile inputs & fault modes:** Malformed IPC/TOML/shell inputs, rapid key-repeat, hung apps, vanished/remapped windows mid-apply, WAL write failures, `SIGKILL`/reboot/Explorer-restart/screen-lock races.
 4. **`unsafe` & FFI soundness:** Every `unsafe` block audited for thread affinity, lifetime/ownership, null/error handling, and `catch_unwind` at `extern "C"` boundaries.
-5. **Footgun regression check:** Verify none of the banned anti-patterns in §4 were reintroduced.
+5. **Footgun & SAST regression check:** Verify none of the banned anti-patterns in §4 were reintroduced, audit any new `// SAST-ALLOW(...)` annotations, and confirm new threat surfaces have matching rules in `xtask/src/sast.rs` and `.semgrep/aerospace-security.yml`.
 
 Fix every valid `CRITICAL`/`HIGH` finding (and document or fix `MEDIUM` findings) and re-run the full verification suite before sign-off.
 
@@ -158,12 +163,11 @@ These rules protect against verified OS/systems traps already caught during desi
 Work in **small, vertical, milestone-scoped slices**. Before declaring any implementation task complete, verify every applicable gate:
 
 1. **Design Gate:** Changes align with [TDD.md](./TDD.md) (or `TDD.md`/`README.md` updated and pre-implementation adversarial review completed for design changes).
-2. **Code Quality & Supply-Chain Hygiene:**
-   - `cargo fmt --all -- --check`
-   - `cargo clippy --workspace --all-targets -- -D warnings`
-   - `cargo deny check` & `cargo machete` (advisories, licenses, bans, unused deps)
-   - `cargo xtask verify-deps` (crate DAG & pure-crate isolation)
-   - Zero unapproved `unsafe` blocks; every `unsafe` has a `// SAFETY:` comment.
+2. **Code Quality, SAST & Supply-Chain Hygiene:**
+   - `cargo xtask check` (runs `fmt --check`, `clippy -D warnings` default + `--all-features`, `verify-deps`, built-in SAST, workspace tests, and doc tests)
+   - `cargo xtask security` (runs built-in SAST, `cargo deny --locked check`, plus installed external SAST tools: `opengrep`/`semgrep`, `cargo-audit`, `gitleaks`, `zizmor`)
+   - `cargo machete` (zero unused dependencies)
+   - Zero unapproved `unsafe` blocks or `// SAST-ALLOW(...)` bypasses; every `unsafe` has a `// SAFETY:` comment.
 3. **Real-Path Verification:**
    - L1 `proptest` invariants (`I1`–`I10`) pass.
    - L2 unit, doc, `insta` snapshots, 5-profile config tests, and `aero-classify` dump fixtures pass (`eslint` + `shexli` if `bridges/` touched).

@@ -10,6 +10,8 @@ use std::process::{Command, ExitCode};
 
 use serde::Deserialize;
 
+mod sast;
+
 const PURE_CRATES: &[&str] = &[
     "aero-core",
     "aero-config",
@@ -198,6 +200,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("verify-deps") if args.len() == 1 => run_verify_deps(),
+        Some("security") if args.len() == 1 => run_security(false),
+        Some("security") if args.len() == 2 && args[1] == "--strict-tools" => run_security(true),
         Some("check") if args.len() == 1 => run_check(),
         Some("-h" | "--help" | "help") if args.len() == 1 => {
             print_usage();
@@ -222,9 +226,16 @@ fn print_usage() {
     println!(
         "Usage: cargo xtask <command>\n\n\
          Commands:\n  \
-           verify-deps  Verify crate DAG, pure-crate isolation, forbid attrs, clippy bans, and // SAFETY: comments\n  \
-           check        Run fmt, clippy (default + all features), verify-deps, workspace tests, and doc tests"
+           verify-deps                Verify crate DAG, pure-crate isolation, forbid attrs, clippy bans, and // SAFETY: comments\n  \
+           security [--strict-tools]  Run built-in SAST (Rust, bridges, workflows, secrets), cargo-deny, and installed SAST scanners\n  \
+           check                      Run fmt, clippy (default + all features), verify-deps, built-in SAST, workspace tests, and doc tests"
     );
+}
+
+fn run_security(strict_tools: bool) -> Result<(), String> {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let metadata = load_cargo_metadata(&cargo)?;
+    sast::run_security_suite(&metadata.workspace_root, strict_tools)
 }
 
 fn run_check() -> Result<(), String> {
@@ -254,6 +265,8 @@ fn run_check() -> Result<(), String> {
         ],
     )?;
     run_verify_deps()?;
+    let metadata = load_cargo_metadata(&cargo)?;
+    sast::run_builtin_sast(&metadata.workspace_root)?;
     run_cmd(&cargo, &["test", "--workspace", "--all-targets"])?;
     run_cmd(
         &cargo,
@@ -607,7 +620,7 @@ fn verify_pure_crate_targets_and_zero_unsafe(metadata: &CargoMetadata) -> Vec<St
             match fs::read_to_string(&file) {
                 Ok(source) => {
                     for tok in tokenize_rust(&source) {
-                        if tok.text == "unsafe" {
+                        if tok.kind == TokenKind::Ident && tok.text == "unsafe" {
                             violations.push(format!(
                                 "pure crate `{}` forbids `unsafe` anywhere, found at {}:{}",
                                 pkg.name,
@@ -852,27 +865,46 @@ fn verify_unsafe_safety_comments(workspace_root: &Path) -> Vec<String> {
     violations
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             if path.file_name().and_then(|n| n.to_str()) == Some("target") {
                 continue;
             }
             collect_rs_files(&path, out);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        {
             out.push(path);
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenKind {
+    Ident,
+    Punct,
+    StringLit,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Token {
-    text: String,
-    line: usize,
+pub(crate) struct Token {
+    pub(crate) kind: TokenKind,
+    pub(crate) text: String,
+    pub(crate) line: usize,
 }
 
 fn find_unjustified_unsafe_lines(source: &str) -> Vec<usize> {
@@ -881,7 +913,7 @@ fn find_unjustified_unsafe_lines(source: &str) -> Vec<usize> {
     let mut bad_lines = Vec::new();
 
     for (idx, token) in tokens.iter().enumerate() {
-        if token.text != "unsafe" {
+        if token.kind != TokenKind::Ident || token.text != "unsafe" {
             continue;
         }
         let is_declaration = is_unsafe_fn_or_trait_decl(&tokens, idx);
@@ -896,11 +928,23 @@ fn find_unjustified_unsafe_lines(source: &str) -> Vec<usize> {
 }
 
 fn is_unsafe_fn_or_trait_decl(tokens: &[Token], unsafe_idx: usize) -> bool {
-    match tokens.get(unsafe_idx + 1).map(|t| t.text.as_str()) {
-        Some("fn" | "trait") => true,
-        Some("extern") => {
-            // `unsafe extern fn` or `unsafe extern "C" fn` (string literal is skipped by tokenizer).
-            tokens.get(unsafe_idx + 2).is_some_and(|t| t.text == "fn")
+    let Some(next) = tokens.get(unsafe_idx + 1) else {
+        return false;
+    };
+    if next.kind != TokenKind::Ident {
+        return false;
+    }
+    match next.text.as_str() {
+        "fn" | "trait" => true,
+        "extern" => {
+            // `unsafe extern fn` or `unsafe extern "C" fn`
+            match tokens.get(unsafe_idx + 2) {
+                Some(tok) if tok.kind == TokenKind::Ident && tok.text == "fn" => true,
+                Some(tok) if tok.kind == TokenKind::StringLit => tokens
+                    .get(unsafe_idx + 3)
+                    .is_some_and(|t| t.kind == TokenKind::Ident && t.text == "fn"),
+                _ => false,
+            }
         }
         _ => false,
     }
@@ -973,7 +1017,7 @@ fn has_preceding_safety_comment(
     false
 }
 
-fn count_brackets_outside_strings(line: &str) -> i32 {
+pub(crate) fn count_brackets_outside_strings(line: &str) -> i32 {
     let bytes = line.as_bytes();
     let mut idx = 0usize;
     let mut in_string = false;
@@ -996,7 +1040,7 @@ fn count_brackets_outside_strings(line: &str) -> i32 {
     balance
 }
 
-fn tokenize_rust(source: &str) -> Vec<Token> {
+pub(crate) fn tokenize_rust(source: &str) -> Vec<Token> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -1030,35 +1074,32 @@ fn tokenize_rust(source: &str) -> Vec<Token> {
             continue;
         }
         // Raw string literal: r"...", r#"..."#, br"...", cr"..."
-        if let Some((next_pos, added_lines)) = try_skip_raw_string(bytes, pos) {
+        if let Some((next_pos, added_lines, content)) = try_read_raw_string(bytes, pos) {
+            tokens.push(Token {
+                kind: TokenKind::StringLit,
+                text: content,
+                line,
+            });
             pos = next_pos;
             line += added_lines;
             continue;
         }
         // Raw identifier: r#<ident> (must follow raw-string check so r#"..."# is handled first)
-        if byte == b'r'
-            && pos + 2 < len
-            && bytes[pos + 1] == b'#'
-            && (bytes[pos + 2].is_ascii_alphabetic() || bytes[pos + 2] == b'_')
-        {
-            let start = pos;
-            pos += 3;
-            while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
-                pos += 1;
-            }
-            if let Ok(ident) = std::str::from_utf8(&bytes[start..pos]) {
-                tokens.push(Token {
-                    text: ident.to_owned(),
-                    line,
-                });
-            }
+        if let Some((next_pos, tok)) = try_read_raw_ident(bytes, pos, line) {
+            tokens.push(tok);
+            pos = next_pos;
             continue;
         }
         // Normal/byte/c string literal: "...", b"...", c"..."
         if byte == b'"'
             || ((byte == b'b' || byte == b'c') && pos + 1 < len && bytes[pos + 1] == b'"')
         {
-            let (next_pos, added_lines) = skip_quoted_string(bytes, pos);
+            let (next_pos, added_lines, content) = read_quoted_string(bytes, pos);
+            tokens.push(Token {
+                kind: TokenKind::StringLit,
+                text: content,
+                line,
+            });
             pos = next_pos;
             line += added_lines;
             continue;
@@ -1070,38 +1111,99 @@ fn tokenize_rust(source: &str) -> Vec<Token> {
         }
         // Identifier
         if byte.is_ascii_alphabetic() || byte == b'_' {
-            let start = pos;
-            pos += 1;
-            while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
-                pos += 1;
+            let (next_pos, tok) = read_ident_token(bytes, pos, line);
+            if let Some(tok) = tok {
+                tokens.push(tok);
             }
-            if let Ok(ident) = std::str::from_utf8(&bytes[start..pos]) {
-                tokens.push(Token {
-                    text: ident.to_owned(),
-                    line,
-                });
-            }
+            pos = next_pos;
             continue;
         }
-        // Punctuation tokens needed for `#![forbid(a, b::c)]`
-        if byte == b':' && pos + 1 < len && bytes[pos + 1] == b':' {
-            tokens.push(Token {
-                text: "::".to_owned(),
-                line,
-            });
-            pos += 2;
+        // Punctuation tokens
+        if let Some((next_pos, tok)) = try_read_punct_token(bytes, pos, line) {
+            tokens.push(tok);
+            pos = next_pos;
             continue;
-        }
-        if matches!(byte, b'#' | b'!' | b'[' | b']' | b'(' | b')' | b'{' | b',') {
-            tokens.push(Token {
-                text: char::from(byte).to_string(),
-                line,
-            });
         }
         pos += 1;
     }
 
     tokens
+}
+
+fn try_read_raw_ident(bytes: &[u8], start: usize, line: usize) -> Option<(usize, Token)> {
+    if bytes.get(start) != Some(&b'r') || bytes.get(start + 1) != Some(&b'#') {
+        return None;
+    }
+    let first = *bytes.get(start + 2)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut pos = start + 3;
+    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+        pos += 1;
+    }
+    let ident = std::str::from_utf8(&bytes[start..pos]).ok()?;
+    Some((
+        pos,
+        Token {
+            kind: TokenKind::Ident,
+            text: ident.to_owned(),
+            line,
+        },
+    ))
+}
+
+fn read_ident_token(bytes: &[u8], start: usize, line: usize) -> (usize, Option<Token>) {
+    let mut pos = start + 1;
+    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+        pos += 1;
+    }
+    let tok = std::str::from_utf8(&bytes[start..pos])
+        .ok()
+        .map(|ident| Token {
+            kind: TokenKind::Ident,
+            text: ident.to_owned(),
+            line,
+        });
+    (pos, tok)
+}
+
+fn try_read_punct_token(bytes: &[u8], pos: usize, line: usize) -> Option<(usize, Token)> {
+    let byte = bytes[pos];
+    if byte == b':' && bytes.get(pos + 1) == Some(&b':') {
+        return Some((
+            pos + 2,
+            Token {
+                kind: TokenKind::Punct,
+                text: "::".to_owned(),
+                line,
+            },
+        ));
+    }
+    if byte == b'-' && bytes.get(pos + 1) == Some(&b'>') {
+        return Some((
+            pos + 2,
+            Token {
+                kind: TokenKind::Punct,
+                text: "->".to_owned(),
+                line,
+            },
+        ));
+    }
+    if matches!(
+        byte,
+        b'#' | b'!' | b'[' | b']' | b'(' | b')' | b'{' | b'}' | b',' | b';' | b'.' | b'<' | b'>'
+    ) {
+        return Some((
+            pos + 1,
+            Token {
+                kind: TokenKind::Punct,
+                text: char::from(byte).to_string(),
+                line,
+            },
+        ));
+    }
+    None
 }
 
 fn skip_block_comment(bytes: &[u8], start: usize) -> (usize, usize) {
@@ -1125,12 +1227,14 @@ fn skip_block_comment(bytes: &[u8], start: usize) -> (usize, usize) {
     (pos, newlines)
 }
 
-fn skip_quoted_string(bytes: &[u8], start: usize) -> (usize, usize) {
+fn read_quoted_string(bytes: &[u8], start: usize) -> (usize, usize, String) {
     let mut pos = start;
     if bytes[pos] != b'"' {
         pos += 1;
     }
     pos += 1;
+    let content_start = pos;
+    let mut content_end = pos;
     let mut newlines = 0usize;
     while pos < bytes.len() {
         match bytes[pos] {
@@ -1146,6 +1250,7 @@ fn skip_quoted_string(bytes: &[u8], start: usize) -> (usize, usize) {
                 }
             }
             b'"' => {
+                content_end = pos;
                 pos += 1;
                 break;
             }
@@ -1156,10 +1261,11 @@ fn skip_quoted_string(bytes: &[u8], start: usize) -> (usize, usize) {
             _ => pos += 1,
         }
     }
-    (pos, newlines)
+    let text = String::from_utf8_lossy(&bytes[content_start..content_end]).into_owned();
+    (pos, newlines, text)
 }
 
-fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+fn try_read_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize, String)> {
     let mut pos = start;
     if matches!(bytes.get(pos), Some(b'b' | b'c')) {
         pos += 1;
@@ -1177,6 +1283,7 @@ fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
         return None;
     }
     pos += 1;
+    let content_start = pos;
     let mut newlines = 0usize;
     while pos < bytes.len() {
         if bytes[pos] == b'\n' {
@@ -1190,12 +1297,14 @@ fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
                 matched += 1;
             }
             if matched == hashes {
-                return Some((pos + 1 + hashes, newlines));
+                let text = String::from_utf8_lossy(&bytes[content_start..pos]).into_owned();
+                return Some((pos + 1 + hashes, newlines, text));
             }
         }
         pos += 1;
     }
-    Some((bytes.len(), newlines))
+    let text = String::from_utf8_lossy(&bytes[content_start..]).into_owned();
+    Some((bytes.len(), newlines, text))
 }
 
 fn try_skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {

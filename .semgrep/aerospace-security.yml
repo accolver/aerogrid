@@ -1,0 +1,222 @@
+rules:
+  - id: aerospace.rust.command-shell-injection
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Spawning a shell (`sh`, `bash`, `zsh`, `dash`, `cmd`, `powershell`, `pwsh`) or formatting
+      arguments into shell flags risks command injection. Pass dynamic window/workspace data
+      strictly via `AEROSPACE_*` environment variables and audit shell spawns (AGENTS.md §4,
+      TDD.md §10.1).
+    metadata:
+      category: security
+      cwe: "CWE-78: OS Command Injection"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**"
+    pattern-either:
+      - patterns:
+          - pattern: Command::new($SH)
+          - metavariable-regex:
+              metavariable: $SH
+              regex: '(?i)^"(/(usr/)?bin/)?(sh|bash|zsh|dash|cmd(\.exe)?|powershell(\.exe)?|pwsh(\.exe)?)"$'
+      - pattern: $CMD.arg("-c").arg(format!(...))
+      - pattern: $CMD.arg("-c").arg(&format!(...))
+      - pattern: $CMD.arg("/C").arg(format!(...))
+      - pattern: $CMD.arg("/c").arg(format!(...))
+      - pattern: $CMD.arg("/C").arg(&format!(...))
+      - pattern: $CMD.arg("/c").arg(&format!(...))
+      - pattern: $CMD.args(["-c", &format!(...)])
+      - pattern: $CMD.args(["/C", &format!(...)])
+      - pattern: $CMD.args(["/c", &format!(...)])
+
+  - id: aerospace.rust.banned-windows-apis
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Banned Windows API detected. `CreateProcessWithTokenW`/`CreateProcessAsUserW` fail with
+      ERROR_PRIVILEGE_NOT_HELD (1314) under uiAccess="true" (use PROC_THREAD_ATTRIBUTE_PARENT_PROCESS
+      on explorer.exe); `BeginDeferWindowPos` stalls cross-process tiling; `HWND_MESSAGE` drops
+      broadcast messages; `SWP_NOSENDCHANGING` breaks app min-size invariants (AGENTS.md §4).
+    metadata:
+      category: security
+      cwe: "CWE-269: Improper Privilege Management"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**"
+    pattern-either:
+      - pattern: CreateProcessWithTokenW(...)
+      - pattern: CreateProcessAsUserW(...)
+      - pattern: BeginDeferWindowPos(...)
+      - pattern: SetWindowCompositionAttribute(...)
+      - pattern: HWND_MESSAGE
+      - pattern: SWP_NOSENDCHANGING
+
+  - id: aerospace.rust.banned-macos-apis
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Banned macOS API or framework detected. Never read `kCGWindowName`/`kCGWindowOwnerName` or
+      link `ScreenCaptureKit` (Sequoia Screen Recording nags), never link `HIToolbox` directly,
+      never set `"AXManualAccessibility"`, never call `NSScreen::mainScreen` or
+      `pressedMouseButtons` off-main, and never use `_CS_DARWIN_USER_TEMP_DIR` (AGENTS.md §4).
+    metadata:
+      category: security
+      cwe: "CWE-276: Incorrect Default Permissions"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**"
+    pattern-either:
+      - pattern: kCGWindowName
+      - pattern: kCGWindowOwnerName
+      - pattern: AXManualAccessibility
+      - pattern: '"AXManualAccessibility"'
+      - pattern: ScreenCaptureKit
+      - pattern: '"ScreenCaptureKit"'
+      - pattern: '"HIToolbox"'
+      - pattern: _CS_DARWIN_USER_TEMP_DIR
+      - pattern: '"_CS_DARWIN_USER_TEMP_DIR"'
+      - pattern: NSScreen::main(...)
+      - pattern: NSScreen::mainScreen(...)
+      - pattern: NSEvent::pressedMouseButtons(...)
+
+  - id: aerospace.rust.unsafe-transmute
+    languages: [rust]
+    severity: WARNING
+    message: >-
+      Avoid `mem::transmute` / `mem::transmute_copy`; prefer safe `from_ne_bytes`/`to_ne_bytes`,
+      `try_from`, or explicit pointer casts audited with `// SAFETY:` comments (AGENTS.md §5.1).
+    metadata:
+      category: security
+      cwe: "CWE-704: Incorrect Type Conversion or Cast"
+      confidence: MEDIUM
+    paths:
+      include:
+        - "crates/**"
+    pattern-either:
+      - pattern: std::mem::transmute(...)
+      - pattern: core::mem::transmute(...)
+      - pattern: mem::transmute(...)
+      - pattern: transmute(...)
+      - pattern: std::mem::transmute_copy(...)
+      - pattern: core::mem::transmute_copy(...)
+      - pattern: mem::transmute_copy(...)
+      - pattern: transmute_copy(...)
+
+  - id: aerospace.rust.tmpdir-daemon-state
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Do not use `std::env::temp_dir()` or `$TMPDIR` for IPC sockets, lockfiles, or crash-recovery
+      journals in daemon/IPC/macOS code (72-hour macOS dirhelper deletion & env split-brain;
+      AGENTS.md §4).
+    metadata:
+      category: security
+      cwe: "CWE-377: Insecure Temporary File"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/aero-ipc/src/**"
+        - "crates/aero-daemon/src/**"
+        - "crates/aero-backend-macos/src/**"
+    patterns:
+      - pattern-not-inside: |
+          #[cfg(test)]
+          mod $MOD {
+            ...
+          }
+      - pattern-either:
+          - pattern: std::env::temp_dir()
+          - pattern: env::temp_dir()
+          - pattern: temp_dir()
+          - pattern: std::env::var("TMPDIR")
+          - pattern: env::var("TMPDIR")
+          - pattern: std::env::var_os("TMPDIR")
+          - pattern: env::var_os("TMPDIR")
+
+  - id: aerospace.rust.tokio-mpsc-subscriber
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Do not use `tokio::sync::mpsc` in `aero-ipc` for subscriber event queues expecting
+      drop-oldest semantics (`tokio::mpsc` rejects newest — use bounded `RingBuf + Notify`,
+      AGENTS.md §4).
+    metadata:
+      category: correctness
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/aero-ipc/src/**"
+    pattern-either:
+      - pattern: tokio::sync::mpsc::channel(...)
+      - pattern: tokio::sync::mpsc::unbounded_channel(...)
+      - pattern: mpsc::channel(...)
+      - pattern: mpsc::unbounded_channel(...)
+
+  - id: aerospace.js.bridge-eval-and-banned-gnome-apis
+    languages: [javascript]
+    severity: ERROR
+    message: >-
+      Banned GNOME Shell / JS bridge pattern: never use `eval`/`Function`, never monkey-patch
+      `Main.wm._minimizeWindow`, never call `global.context.get_backend()` (breaks GNOME 51),
+      and never make `disable()` async (AGENTS.md §4).
+    metadata:
+      category: security
+      cwe: "CWE-95: Eval Injection"
+      confidence: HIGH
+    paths:
+      include:
+        - "bridges/**"
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: $OBJ["eval"]
+      - pattern: new Function(...)
+      - pattern: Function(...)
+      - pattern: Main.wm._minimizeWindow = ...
+      - pattern: global.context.get_backend(...)
+      - pattern: |
+          class $CLS {
+            ...
+            async disable(...) { ... }
+            ...
+          }
+      - pattern: |
+          async function disable(...) { ... }
+      - pattern: |
+          disable = async (...) => { ... }
+
+  - id: aerospace.json.gnome-unlock-dialog
+    languages: [json]
+    severity: ERROR
+    message: >-
+      Never declare `"unlock-dialog"` in `bridges/gnome-shell/metadata.json` (rejected by EGO
+      security review; AGENTS.md §4, TDD.md §8.3).
+    metadata:
+      category: security
+      cwe: "CWE-284: Improper Access Control"
+      confidence: HIGH
+    paths:
+      include:
+        - "bridges/gnome-shell/metadata.json"
+    pattern: '"unlock-dialog"'
+
+  - id: aerospace.actions.untrusted-expression-in-run
+    languages: [yaml]
+    severity: ERROR
+    message: >-
+      Never interpolate attacker-controlled GitHub event fields directly inside workflow `run:`
+      scripts (GitHub Actions command injection). Pass values through `env:` instead.
+    metadata:
+      category: security
+      cwe: "CWE-78: OS Command Injection"
+      confidence: HIGH
+    paths:
+      include:
+        - ".github/workflows/**"
+    patterns:
+      - pattern: "run: $SCRIPT"
+      - metavariable-regex:
+          metavariable: $SCRIPT
+          regex: '(?is)\$\{\{[^}]*\b(github\.(head_ref|event\.(issue|pull_request|comment|review|review_comment|discussion|head_commit|commits|pages|workflow_run|inputs)\b)|inputs\.)'
