@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "Use SimClock in L1-L4 tests or bounded polling in L5 E2E (AGENTS.md §2.4)" },
+    { path = "std::thread::park_timeout", reason = "Use SimClock or explicit async/channel deadlines instead of thread parking (AGENTS.md §2.4)" },
+]

@@ -1,0 +1,10 @@
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "Pure crates must remain clock-pure; inject SimInstant/SimClock (TDD.md §1.1, AGENTS.md §1.2)" },
+    { path = "std::time::SystemTime::now", reason = "Pure crates must remain clock-pure; inject SimInstant/SimClock (TDD.md §1.1, AGENTS.md §1.2)" },
+    { path = "std::thread::sleep", reason = "Pure crates must never sleep or block (TDD.md §1.1, AGENTS.md §2.4)" },
+    { path = "std::thread::park_timeout", reason = "Pure crates must never park or block (TDD.md §1.1, AGENTS.md §2.4)" },
+]
+disallowed-types = [
+    { path = "std::time::Instant", reason = "Use aero_platform::SimInstant instead of wall-clock Instant in pure crates (TDD.md §1.1)" },
+    { path = "std::time::SystemTime", reason = "Use aero_platform::SimInstant instead of wall-clock SystemTime in pure crates (TDD.md §1.1)" },
+]

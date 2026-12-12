@@ -1,0 +1,18 @@
+[package]
+name = "aero-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "aerospace"
+path = "src/main.rs"
+
+[dependencies]
+aero-cli-args.workspace = true
+aero-ipc.workspace = true
+
+[lints]
+workspace = true

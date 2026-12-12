@@ -69,6 +69,7 @@ Every intentional behavioral divergence from upstream `nikitabobko/AeroSpace` (`
 flowchart TD
     CLI[aero-cli] --> ARGS[aero-cli-args]
     CLI --> IPC[aero-ipc]
+    IPC --> ARGS
 
     DAEMON[aero-daemon] --> CORE[aero-core]
     DAEMON --> CONFIG[aero-config]
@@ -81,6 +82,7 @@ flowchart TD
     DAEMON -. "cfg(windows)" .-> WIN[aero-backend-windows]
 
     CONFIG --> ARGS
+    CONFIG --> PLAT
     CORE --> ARGS
     CORE --> CONFIG
     CORE --> PLAT
@@ -100,7 +102,7 @@ flowchart TD
 - **`aero-classify`**: Pure zero-FFI crate containing all 4 window classification engines (`macos`, `x11`, `wayland`, `win32`) operating against abstract attribute traits so **every classifier and all 4 real-app dump corpora (`ax-dumps/`, `x11-dumps/`, `wayland-dumps/`, `win32-dumps/`) compile and run unconditionally on every CI OS**.
 - **`aero-platform`**: Pure interface crate defining `PlatformBackend`, `BackendCapabilities`, `PlatformError`, `CoordSpace`, `MonitorInfo`, `DesiredLayoutPlan`, `PlatformEvent`, `ApplyOutcome`, `PhysicalKey`/`LogicalKey`, `SimInstant`/`SimClock`, and **`MockPlatformBackend`** (feature-gated `test-support` so L1/L4 tests need no separate mock crate). Zero OS FFI.
 - **`aero-core`**: Pure deterministic WM engine (`WorldState`, `SlotMap` arenas, invariants `I1`–`I10`, 3-subpass normalization, DPI-aware proportional layout solver, command executor, Dual Echo FSMs). Zero threads, zero wall clocks (takes `now: SimInstant`), zero syscalls.
-- **`aero-ipc`**: Framed `v1`/`v2` wire protocol, `ClientRequest`/`ServerAnswer`/`ServerEvent`, mutual-auth UDS (`AF_UNIX`) and Windows Named Pipe transports, per-subscriber ring buffers.
+- **`aero-ipc`**: Framed `v1`/`v2` wire protocol, `ClientRequest`/`ServerAnswer`/`ServerEvent`, mutual-auth UDS (`AF_UNIX`) and Windows Named Pipe transports, per-subscriber ring buffers. Splits `server` (Tokio async) from default lightweight `std` blocking client so `aero-cli` compiles with zero async-runtime overhead (`< 5 ms` cold start).
 - **`aero-backend-*`**: Strictly target-gated via `[target.'cfg(target_os = "...")'.dependencies]`.
 - **`aero-daemon`**: Entrypoint binary (`aerospaced` / `AeroSpaceRS.app` / `aerospaced.exe`), 2-lane Brain actor (OS Causal Queue + serialized `ShellTransaction` lane + Coalesced Background Queue), off-Brain Tokio `PlanCoordinator`, `notify` parent-dir config watcher, 2-phase atomic WAL writer, `--recover-only` mode, and OS tray shell (plus dedicated zero-AX `aerospaced-watchdog` helper inside `AeroSpaceRS.app`).
 - **`aero-cli`**: Thin console binary (`aerospace` / `aerospace.exe` — separate console subsystem on Windows) depending ONLY on `aero-cli-args` + `aero-ipc` (**zero OS-windowing or D-Bus crates!**). `aerospace recover-windows` delegates cleanly via process spawn to `aerospaced --recover-only` (or exact-path `open -g -n -W <canonical_bundle> --args --recover-only --status-file <path>` on macOS — see §10.2).
@@ -388,7 +390,25 @@ bitflags! {
         const VOLUME_CONTROL          = 1 << 10; // macOS AudioToolbox / Linux PipeWire-Pulse / Win32 CoreAudio
     }
 }
+```
 
+#### Canonical 5-Profile `BackendCapabilities` Matrix
+
+| Capability Bit | `macos` | `linux/x11` | `linux/gnome` | `linux/kde` | `windows` | Notes |
+|---|---|---|---|---|---|---|
+| `MODAL_SINGLE_KEYS` | Yes | Yes | Yes | No *(opt-in)* | Yes | KDE requires opt-in `[os.linux.kde] modal-overlay = true` |
+| `MODAL_SWALLOWS_UNBOUND` | No | No | Yes | No | No | GNOME `Main.pushModal` swallows unbound keys in modal modes |
+| `DYNAMIC_HOTKEY_RELOAD` | Yes | Yes | Yes | Yes | Yes | Runtime hotkey rebind without daemon restart |
+| `POINTER_WARP` | Yes | Yes | Yes | No | Yes | GNOME uses Clutter virtual pointer; KWin Wayland lacks warp |
+| `POINTER_QUERY` | Yes | Yes | Yes | No | Yes | Used by `list-* --mouse` and `move-mouse *-lazy-center` |
+| `FOCUS_FOLLOWS_MOUSE` | Yes | Yes | No | No | Yes | Wayland forbids global pointer tracking outside surfaces |
+| `ASYNC_CONFIGURE` | No | No | Yes | Yes | Yes | Wayland async configure & Win32 `SWP_ASYNCWINDOWPOS`/cross-DPI |
+| `NATIVE_FULLSCREEN` | Yes | Yes | Yes | Yes | No | Windows lacks a dedicated OS-level fullscreen Space/protocol |
+| `NATIVE_MINIMIZE` | Yes | Yes | Yes | Yes | Yes | Supported across all 5 backends |
+| `WORKSPACE_CLEAN_UNMAP` | No | Yes | Yes | Yes | Yes | macOS corner-park leaves 1px edge bleed; others unmap/minimize/cloak cleanly |
+| `VOLUME_CONTROL` | Yes | Yes | Yes | Yes | Yes | AudioToolbox / PipeWire-Pulse / CoreAudio |
+
+```rust
 #[derive(Debug, Clone)]
 pub enum PlatformError {
     CapabilityUnsupported(&'static str),

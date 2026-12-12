@@ -1,0 +1,16 @@
+[package]
+name = "aero-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aero-cli-args.workspace = true
+aero-platform.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

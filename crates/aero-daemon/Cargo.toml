@@ -1,0 +1,21 @@
+[package]
+name = "aero-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "aerospaced"
+path = "src/main.rs"
+
+[dependencies]
+aero-classify.workspace = true
+aero-config.workspace = true
+aero-core.workspace = true
+aero-ipc.workspace = true
+aero-platform.workspace = true
+
+[lints]
+workspace = true

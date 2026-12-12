@@ -35,6 +35,7 @@ Thumbs.db
 Desktop.ini
 *.sock
 *.lock
+!Cargo.lock
 
 # Editors / IDEs / Env
 .vscode/
