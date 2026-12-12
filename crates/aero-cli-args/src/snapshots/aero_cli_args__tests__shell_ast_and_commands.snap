@@ -1,0 +1,58 @@
+---
+source: crates/aero-cli-args/src/lib.rs
+expression: ast
+---
+{
+  "Or": [
+    {
+      "And": [
+        {
+          "Cmd": {
+            "Test": {
+              "lhs": {
+                "App": "AppBundleId"
+              },
+              "op": "Equals",
+              "rhs": "org.mozilla.firefox"
+            }
+          }
+        },
+        {
+          "Seq": [
+            {
+              "Cmd": {
+                "Layout": {
+                  "toggle_between": [
+                    "Floating"
+                  ],
+                  "window_id": null,
+                  "workspace": null,
+                  "root": false,
+                  "fail_if_noop": false,
+                  "for_next_detected_window": false
+                }
+              }
+            },
+            {
+              "Cmd": {
+                "MoveNodeToWorkspace": {
+                  "target": {
+                    "Direct": "2"
+                  },
+                  "wrap_around": false,
+                  "fail_if_noop": false,
+                  "window_id": null,
+                  "focus_follows_window": false,
+                  "explicit_stdin": null
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "Cmd": "WorkspaceBackAndForth"
+    }
+  ]
+}

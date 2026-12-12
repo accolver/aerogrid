@@ -1,0 +1,193 @@
+---
+source: crates/aero-config/src/lib.rs
+expression: summary
+---
+{
+  "linux/gnome": {
+    "bindings": {
+      "cmd-1": [
+        "mod-1",
+        "1",
+        "1"
+      ],
+      "cmd-2": [
+        "mod-2",
+        "2",
+        "2"
+      ],
+      "cmd-h": [
+        "mod-h",
+        "h",
+        "h"
+      ],
+      "cmd-j": [
+        "mod-j",
+        "j",
+        "y"
+      ]
+    },
+    "exec_shell": [
+      "/bin/bash",
+      "-c"
+    ],
+    "inner_horizontal": {
+      "Constant": 8
+    },
+    "kde_modal_overlay": false,
+    "outer_top": {
+      "Constant": 28
+    },
+    "require_session_token": true,
+    "windows_mask_vk": 232
+  },
+  "linux/kde": {
+    "bindings": {
+      "cmd-1": [
+        "mod-1",
+        "1",
+        "1"
+      ],
+      "cmd-2": [
+        "mod-2",
+        "2",
+        "2"
+      ],
+      "cmd-h": [
+        "mod-h",
+        "h",
+        "h"
+      ],
+      "cmd-j": [
+        "mod-j",
+        "j",
+        "y"
+      ]
+    },
+    "exec_shell": [
+      "/bin/bash",
+      "-c"
+    ],
+    "inner_horizontal": {
+      "Constant": 8
+    },
+    "kde_modal_overlay": true,
+    "outer_top": {
+      "Constant": 28
+    },
+    "require_session_token": true,
+    "windows_mask_vk": 232
+  },
+  "linux/x11": {
+    "bindings": {
+      "cmd-1": [
+        "mod-1",
+        "1",
+        "1"
+      ],
+      "cmd-2": [
+        "mod-2",
+        "2",
+        "2"
+      ],
+      "cmd-h": [
+        "mod-h",
+        "h",
+        "h"
+      ],
+      "cmd-j": [
+        "mod-j",
+        "j",
+        "y"
+      ]
+    },
+    "exec_shell": [
+      "/bin/bash",
+      "-c"
+    ],
+    "inner_horizontal": {
+      "Constant": 8
+    },
+    "kde_modal_overlay": false,
+    "outer_top": {
+      "Constant": 28
+    },
+    "require_session_token": true,
+    "windows_mask_vk": 232
+  },
+  "macos": {
+    "bindings": {
+      "alt-1": [
+        "mod-1",
+        "1",
+        "1"
+      ],
+      "alt-h": [
+        "mod-h",
+        "h",
+        "h"
+      ],
+      "alt-y": [
+        "mod-j",
+        "j",
+        "y"
+      ],
+      "cmd-h": [
+        "cmd-h",
+        "h",
+        "h"
+      ]
+    },
+    "exec_shell": [
+      "/bin/bash",
+      "-c"
+    ],
+    "inner_horizontal": {
+      "Constant": 8
+    },
+    "kde_modal_overlay": false,
+    "outer_top": {
+      "Constant": 10
+    },
+    "require_session_token": true,
+    "windows_mask_vk": 232
+  },
+  "windows": {
+    "bindings": {
+      "alt-1": [
+        "mod-1",
+        "1",
+        "1"
+      ],
+      "alt-h": [
+        "mod-h",
+        "h",
+        "h"
+      ],
+      "alt-y": [
+        "mod-j",
+        "j",
+        "y"
+      ],
+      "cmd-h": [
+        "cmd-h",
+        "h",
+        "h"
+      ]
+    },
+    "exec_shell": [
+      "pwsh.exe",
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command"
+    ],
+    "inner_horizontal": {
+      "Constant": 8
+    },
+    "kde_modal_overlay": false,
+    "outer_top": {
+      "Constant": 10
+    },
+    "require_session_token": true,
+    "windows_mask_vk": 232
+  }
+}

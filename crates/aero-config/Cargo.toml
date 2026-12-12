@@ -9,8 +9,15 @@ publish = false
 [dependencies]
 aero-cli-args.workspace = true
 aero-platform.workspace = true
+bitflags.workspace = true
+regex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

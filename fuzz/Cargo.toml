@@ -1,0 +1,27 @@
+[package]
+name = "aerospace-rs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+aero-cli-args = { path = "../crates/aero-cli-args" }
+aero-config = { path = "../crates/aero-config" }
+
+[[bin]]
+name = "fuzz_shell_parser"
+path = "fuzz_targets/fuzz_shell_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_config_parser"
+path = "fuzz_targets/fuzz_config_parser.rs"
+test = false
+doc = false
+bench = false

@@ -11,6 +11,7 @@ members = [
     "crates/aero-cli",
     "xtask",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -27,12 +28,15 @@ aero-ipc = { path = "crates/aero-ipc" }
 aero-platform = { path = "crates/aero-platform" }
 
 bitflags = { version = "2.9", features = ["serde"] }
+insta = { version = "1.42", features = ["json"] }
 proptest = "1.6"
+regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 slotmap = { version = "1.0", features = ["serde"] }
 smallvec = { version = "1.13", features = ["serde"] }
 thiserror = "2.0"
+toml_edit = { version = "0.22", features = ["parse"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1,0 +1,10 @@
+---
+source: crates/aero-config/src/lib.rs
+expression: formatted
+---
+[
+  "[ERROR] acordion-padding (3:1): Unknown top-level key. Did you mean 'accordion-padding'?",
+  "[ERROR] mode.main.unbind (5:1): mode.<name>.unbind is only allowed inside [os.*] overlays; use `key = []` to grab and swallow a shortcut",
+  "[ERROR] mode.main.binding.alt-bad (8:11): Can't parse 'sideways'. Possible values: (left|down|up|right|dfs-next|dfs-prev)",
+  "[ERROR] mode.main.binding.alt-bad (8:1): Can't parse the key in 'alt-bad' binding"
+]
