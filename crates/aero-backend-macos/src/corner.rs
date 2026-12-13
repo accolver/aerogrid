@@ -1,0 +1,475 @@
+//! macOS display normalization, `tiling_height_inset = 1`, Dock-aware `OptimalHideCorner`,
+//! and upstream corner-parking geometry (`TDD.md §7.3.4`, `MacWindow.swift`, `refresh.swift`).
+
+use aero_platform::{CoordSpace, MonitorInfo, Point, Rect, Size};
+
+/// Upstream macOS Zoom bundle ID requiring `0px` corner offset (`#527`, `MacWindow.swift:162,167`).
+pub const ZOOM_BUNDLE_ID: &str = "us.zoom.xos";
+
+/// Raw `AppKit`/CoreGraphics display descriptor fed by the macOS driver into [`normalize_macos_monitors`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawMacOsDisplay {
+    /// Stable `CGDirectDisplayID` formatted as string (never array index, `M1`).
+    pub cg_display_id: u32,
+    pub name: String,
+    /// Full display frame in `AppKit` bottom-left coordinates (`f64` logical points).
+    pub appkit_frame: AppKitRect,
+    /// Usable visible frame excluding menu bar & Dock in `AppKit` bottom-left coordinates (`f64`).
+    pub appkit_visible_frame: AppKitRect,
+    pub backing_scale_factor: f64,
+}
+
+/// Floating-point `AppKit` bottom-left-origin rectangle (`NSRect` / `CGRect`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppKitRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl AppKitRect {
+    #[must_use]
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Preferred offscreen hide corner for a macOS monitor (`TDD.md §7.3.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OptimalHideCorner {
+    BottomLeft,
+    BottomRight,
+}
+
+/// Result of [`compute_optimal_hide_corner`] including multi-monitor warning metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptimalHideCornerResult {
+    pub corner: OptimalHideCorner,
+    /// `true` iff BOTH bottom corners collide with adjacent displays (e.g. 3-monitor T-layout).
+    /// Dock edges never trigger this warning (`H1`).
+    pub all_corners_blocked: bool,
+    pub bottom_left_monitor_score: u32,
+    pub bottom_right_monitor_score: u32,
+}
+
+/// Converts a bottom-left `AppKit` `NSRect` into top-left CoreGraphics/AX coordinates using the
+/// primary monitor's height (`withYAxisFlipped.swift`), rounding edges post-flip so `.5`-pt menu
+/// bars never overflow `work_area.bottom() > rect.bottom()` (`M1`, `M3`).
+#[must_use]
+pub fn appkit_rect_to_top_left(appkit: AppKitRect, primary_height: f64) -> Rect {
+    let left = round_f64_to_i32(appkit.x);
+    let right = round_f64_to_i32(appkit.x + appkit.width.max(0.0));
+    let top = round_f64_to_i32(primary_height - (appkit.y + appkit.height.max(0.0)));
+    let bottom = round_f64_to_i32(primary_height - appkit.y);
+    Rect::new(
+        left,
+        top,
+        right.saturating_sub(left).max(0),
+        bottom.saturating_sub(top).max(0),
+    )
+}
+
+/// Normalizes raw macOS displays into canonical `MonitorInfo` sorted left-to-right, top-to-bottom
+/// (`(rect.x, rect.y, id)`), identifying the primary monitor strictly by `origin == (0, 0)` (falling
+/// back to index `0` during transient display reconfiguration) with `CoordSpace::Logical` and
+/// `tiling_height_inset = 1` (`TDD.md §7.3.4`, `M1`).
+#[must_use]
+pub fn normalize_macos_monitors(raw: &[RawMacOsDisplay]) -> Vec<MonitorInfo> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+
+    let primary_idx = raw
+        .iter()
+        .position(|d| d.appkit_frame.x == 0.0 && d.appkit_frame.y == 0.0)
+        .unwrap_or(0);
+    let primary_height = raw[primary_idx].appkit_frame.height;
+
+    let mut monitors: Vec<MonitorInfo> = raw
+        .iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            let rect = appkit_rect_to_top_left(d.appkit_frame, primary_height);
+            let work_area = appkit_rect_to_top_left(d.appkit_visible_frame, primary_height);
+            let scale = if d.backing_scale_factor.is_finite() && d.backing_scale_factor > 0.0 {
+                d.backing_scale_factor
+            } else {
+                1.0
+            };
+            MonitorInfo {
+                id: format!("cg-display-{}", d.cg_display_id),
+                name: d.name.clone(),
+                is_primary: idx == primary_idx,
+                rect,
+                work_area,
+                coord_space: CoordSpace::Logical,
+                scale_factor: scale,
+                tiling_height_inset: 1,
+            }
+        })
+        .collect();
+
+    monitors.sort_by(|a, b| {
+        a.rect
+            .x
+            .cmp(&b.rect.x)
+            .then_with(|| a.rect.y.cmp(&b.rect.y))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    monitors
+}
+
+/// Computes the optimal offscreen hide corner for `monitors[monitor_idx]` (`refresh.swift:166-188`,
+/// `TDD.md §7.3.4`, `H1`).
+///
+/// Compares `(monitor_collision_score, side_dock_penalty)` lexicographically so an adjacent
+/// display strictly outweighs a side-pinned Dock, a bottom-pinned Dock stays neutral (`0` on both
+/// corners), and ties break to [`OptimalHideCorner::BottomRight`] matching upstream `<`.
+#[must_use]
+pub fn compute_optimal_hide_corner(
+    monitor_idx: usize,
+    monitors: &[MonitorInfo],
+) -> OptimalHideCornerResult {
+    const DIAGONAL_WEIGHT: u32 = 10;
+    let Some(monitor) = monitors.get(monitor_idx) else {
+        return OptimalHideCornerResult {
+            corner: OptimalHideCorner::BottomRight,
+            all_corners_blocked: false,
+            bottom_left_monitor_score: 0,
+            bottom_right_monitor_score: 0,
+        };
+    };
+
+    let x_off = (monitor.rect.width / 10).max(1);
+    let y_off = (monitor.rect.height / 10).max(1);
+
+    let left_edge_x = monitor.rect.x;
+    let right_edge_x = monitor.rect.right();
+    let bot_y = monitor.rect.bottom();
+
+    // Upstream 3 exterior probe points per corner (`refresh.swift:170-177`).
+    let right_probe_1 = Point::new(right_edge_x.saturating_add(2), bot_y.saturating_sub(y_off));
+    let right_probe_2 = Point::new(right_edge_x.saturating_sub(x_off), bot_y.saturating_add(2));
+    let right_probe_3 = Point::new(right_edge_x.saturating_add(2), bot_y.saturating_add(2));
+
+    let left_probe_1 = Point::new(left_edge_x.saturating_sub(2), bot_y.saturating_sub(y_off));
+    let left_probe_2 = Point::new(left_edge_x.saturating_add(x_off), bot_y.saturating_add(2));
+    let left_probe_3 = Point::new(left_edge_x.saturating_sub(2), bot_y.saturating_add(2));
+
+    let mut left_collision_score: u32 = 0;
+    let mut right_collision_score: u32 = 0;
+    for (idx, other) in monitors.iter().enumerate() {
+        if idx == monitor_idx {
+            continue;
+        }
+        left_collision_score = left_collision_score
+            .saturating_add(u32::from(other.rect.contains_point(left_probe_1)))
+            .saturating_add(u32::from(other.rect.contains_point(left_probe_2)))
+            .saturating_add(
+                DIAGONAL_WEIGHT.saturating_mul(u32::from(other.rect.contains_point(left_probe_3))),
+            );
+        right_collision_score = right_collision_score
+            .saturating_add(u32::from(other.rect.contains_point(right_probe_1)))
+            .saturating_add(u32::from(other.rect.contains_point(right_probe_2)))
+            .saturating_add(
+                DIAGONAL_WEIGHT.saturating_mul(u32::from(other.rect.contains_point(right_probe_3))),
+            );
+    }
+
+    // Side-pinned Dock tie-breaker (`visibleRect` inset > 2px on left or right only; bottom Dock
+    // affects both corners equally and stays 0 on both sides, `H1`).
+    let left_inset = monitor.work_area.x.saturating_sub(monitor.rect.x);
+    let right_inset = monitor
+        .rect
+        .right()
+        .saturating_sub(monitor.work_area.right());
+    let left_dock_penalty = u32::from(left_inset > 2);
+    let right_dock_penalty = u32::from(right_inset > 2);
+
+    let corner = if (left_collision_score, left_dock_penalty)
+        < (right_collision_score, right_dock_penalty)
+    {
+        OptimalHideCorner::BottomLeft
+    } else {
+        OptimalHideCorner::BottomRight
+    };
+
+    OptimalHideCornerResult {
+        corner,
+        all_corners_blocked: left_collision_score > 0 && right_collision_score > 0,
+        bottom_left_monitor_score: left_collision_score,
+        bottom_right_monitor_score: right_collision_score,
+    }
+}
+
+/// Computes the exact macOS corner-park anchor point matching upstream `MacWindow.swift:158-172`
+/// (`C2`).
+///
+/// - Normal apps leave a 1px anchor inside `work_area` so macOS `WindowServer` does not reject or
+///   snap the window back onscreen.
+/// - `us.zoom.xos` (`#527`) uses a `0px` offset instead of `1px` so macOS does not jump Zoom
+///   offscreen.
+/// - If `corner == BottomLeft` and `window_size.width <= 0`, falls through to `BottomRight`
+///   matching upstream `guard let s = ... else { fallthrough }`.
+#[must_use]
+pub fn compute_park_position(
+    corner: OptimalHideCorner,
+    work_area: Rect,
+    window_size: Size,
+    app_id: &str,
+) -> Point {
+    let is_zoom = app_id == ZOOM_BUNDLE_ID;
+    match corner {
+        OptimalHideCorner::BottomLeft if window_size.width > 0 => {
+            if is_zoom {
+                Point::new(
+                    work_area.x.saturating_sub(window_size.width),
+                    work_area.bottom(),
+                )
+            } else {
+                Point::new(
+                    work_area
+                        .x
+                        .saturating_sub(window_size.width)
+                        .saturating_add(1),
+                    work_area.bottom().saturating_sub(1),
+                )
+            }
+        }
+        OptimalHideCorner::BottomLeft | OptimalHideCorner::BottomRight => {
+            if is_zoom {
+                Point::new(work_area.right(), work_area.bottom())
+            } else {
+                Point::new(
+                    work_area.right().saturating_sub(1),
+                    work_area.bottom().saturating_sub(1),
+                )
+            }
+        }
+    }
+}
+
+/// End-to-end pure corner-park planner invoked by `MacOsEngine::plan_corner_park_position` (`C3`).
+#[must_use]
+pub fn plan_macos_corner_park_position(
+    monitor: &MonitorInfo,
+    all_monitors: &[MonitorInfo],
+    window_size: Size,
+    app_id: &str,
+) -> Point {
+    let corner = all_monitors
+        .iter()
+        .position(|m| m.id == monitor.id)
+        .or_else(|| all_monitors.iter().position(|m| m.rect == monitor.rect))
+        .map_or(OptimalHideCorner::BottomRight, |idx| {
+            compute_optimal_hide_corner(idx, all_monitors).corner
+        });
+    compute_park_position(corner, monitor.work_area, window_size, app_id)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn round_f64_to_i32(val: f64) -> i32 {
+    if !val.is_finite() {
+        return 0;
+    }
+    val.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mon(id: &str, rect: Rect, work_area: Rect, is_primary: bool) -> MonitorInfo {
+        MonitorInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            is_primary,
+            rect,
+            work_area,
+            coord_space: CoordSpace::Logical,
+            scale_factor: 2.0,
+            tiling_height_inset: 1,
+        }
+    }
+
+    #[test]
+    fn appkit_y_flip_rounds_after_flip_and_sorts_monitors_with_origin_primary() {
+        // Primary display (1440x900) at origin (0,0); secondary (1920x1080) placed to the LEFT.
+        let raw = vec![
+            RawMacOsDisplay {
+                cg_display_id: 20,
+                name: "Left External".to_owned(),
+                appkit_frame: AppKitRect::new(-1920.0, -180.0, 1920.0, 1080.0),
+                appkit_visible_frame: AppKitRect::new(-1920.0, -180.0, 1920.0, 1055.0),
+                backing_scale_factor: 1.0,
+            },
+            RawMacOsDisplay {
+                cg_display_id: 10,
+                name: "Built-in Retina".to_owned(),
+                appkit_frame: AppKitRect::new(0.0, 0.0, 1440.0, 900.0),
+                appkit_visible_frame: AppKitRect::new(0.0, 70.4, 1440.0, 804.6),
+                backing_scale_factor: 2.0,
+            },
+        ];
+
+        let normalized = normalize_macos_monitors(&raw);
+        assert_eq!(normalized.len(), 2);
+        // Sorted left-to-right by rect.x -> Left External first, Built-in second.
+        assert_eq!(normalized[0].id, "cg-display-20");
+        assert!(!normalized[0].is_primary);
+        assert_eq!(normalized[0].rect, Rect::new(-1920, 0, 1920, 1080));
+        assert_eq!(normalized[0].work_area, Rect::new(-1920, 25, 1920, 1055));
+        assert_eq!(normalized[0].tiling_height_inset, 1);
+
+        assert_eq!(normalized[1].id, "cg-display-10");
+        assert!(normalized[1].is_primary);
+        assert_eq!(normalized[1].rect, Rect::new(0, 0, 1440, 900));
+        // 900.0 - (70.4 + 804.6) = 25.0 exact after flip!
+        assert_eq!(normalized[1].work_area, Rect::new(0, 25, 1440, 805));
+    }
+
+    #[test]
+    fn optimal_hide_corner_avoids_adjacent_monitor_and_lexicographically_breaks_dock_ties() {
+        // Side-by-side equal-height monitors; right monitor has a RIGHT-pinned Dock (inset 60px).
+        // Even with a right-pinned Dock, the left adjacent monitor collision MUST strictly win,
+        // keeping right monitor's corner on BottomRight (`H1`)!
+        let left = mon(
+            "m-left",
+            Rect::new(-1920, 0, 1920, 1080),
+            Rect::new(-1920, 25, 1920, 1055),
+            false,
+        );
+        let right_with_right_dock = mon(
+            "m-right",
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(0, 25, 1860, 1055),
+            true,
+        );
+        let pair = [left, right_with_right_dock];
+
+        // Left monitor: right edge touches `m-right` -> chooses BottomLeft!
+        let res_left = compute_optimal_hide_corner(0, &pair);
+        assert_eq!(res_left.corner, OptimalHideCorner::BottomLeft);
+        assert!(!res_left.all_corners_blocked);
+
+        // Right monitor: left edge touches `m-left` (score 1 vs 0) -> chooses BottomRight despite right Dock!
+        let res_right = compute_optimal_hide_corner(1, &pair);
+        assert_eq!(res_right.corner, OptimalHideCorner::BottomRight);
+        assert!(!res_right.all_corners_blocked);
+
+        // Single monitor with bottom Dock (neutral) -> upstream tie-break chooses BottomRight.
+        let single_bottom_dock = [mon(
+            "m1",
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(0, 25, 1920, 985),
+            true,
+        )];
+        let res_bot = compute_optimal_hide_corner(0, &single_bottom_dock);
+        assert_eq!(res_bot.corner, OptimalHideCorner::BottomRight);
+        assert!(!res_bot.all_corners_blocked);
+
+        // Single monitor with RIGHT-pinned Dock -> tie-breaks away from Dock to BottomLeft!
+        let single_right_dock = [mon(
+            "m1",
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(0, 25, 1850, 1055),
+            true,
+        )];
+        assert_eq!(
+            compute_optimal_hide_corner(0, &single_right_dock).corner,
+            OptimalHideCorner::BottomLeft
+        );
+
+        // 3-monitor T-layout: middle monitor sandwiched on both left and right -> `all_corners_blocked = true`!
+        let triple = [
+            mon(
+                "m1",
+                Rect::new(-1920, 0, 1920, 1080),
+                Rect::new(-1920, 25, 1920, 1055),
+                false,
+            ),
+            mon(
+                "m2",
+                Rect::new(0, 0, 1920, 1080),
+                Rect::new(0, 25, 1920, 1055),
+                true,
+            ),
+            mon(
+                "m3",
+                Rect::new(1920, 0, 1920, 1080),
+                Rect::new(1920, 25, 1920, 1055),
+                false,
+            ),
+        ];
+        let res_mid = compute_optimal_hide_corner(1, &triple);
+        assert!(res_mid.all_corners_blocked);
+        assert!(res_mid.bottom_left_monitor_score > 0 && res_mid.bottom_right_monitor_score > 0);
+    }
+
+    #[test]
+    fn park_position_matches_upstream_sliver_zoom_zero_offset_and_zero_width_fallthrough() {
+        let wa = Rect::new(0, 25, 1920, 1055); // bottom = 1080, right = 1920
+        let win_sz = Size::new(800, 600);
+
+        // Standard app: 1px sliver inside bottom-left or bottom-right of work_area.
+        assert_eq!(
+            compute_park_position(
+                OptimalHideCorner::BottomRight,
+                wa,
+                win_sz,
+                "com.apple.Safari"
+            ),
+            Point::new(1919, 1079)
+        );
+        assert_eq!(
+            compute_park_position(
+                OptimalHideCorner::BottomLeft,
+                wa,
+                win_sz,
+                "com.apple.Safari"
+            ),
+            Point::new(-799, 1079)
+        );
+
+        // `us.zoom.xos` (#527): 0px corner offset (NEVER top-left visible `(0, 25)`!).
+        assert_eq!(
+            compute_park_position(OptimalHideCorner::BottomRight, wa, win_sz, ZOOM_BUNDLE_ID),
+            Point::new(1920, 1080)
+        );
+        assert_eq!(
+            compute_park_position(OptimalHideCorner::BottomLeft, wa, win_sz, ZOOM_BUNDLE_ID),
+            Point::new(-800, 1080)
+        );
+
+        // Unknown/zero width on BottomLeft falls through to BottomRight (`MacWindow.swift:161`).
+        assert_eq!(
+            compute_park_position(
+                OptimalHideCorner::BottomLeft,
+                wa,
+                Size::new(0, 600),
+                "com.apple.Safari"
+            ),
+            Point::new(1919, 1079)
+        );
+    }
+
+    #[test]
+    fn half_point_notched_menubar_never_overflows_work_area_bottom() {
+        let monitors = normalize_macos_monitors(&[RawMacOsDisplay {
+            cg_display_id: 1,
+            name: "MacBook Notch".to_owned(),
+            appkit_frame: AppKitRect::new(0.0, 0.0, 1600.0, 1000.0),
+            appkit_visible_frame: AppKitRect::new(0.0, 0.0, 1600.0, 962.5),
+            backing_scale_factor: 2.0,
+        }]);
+        assert_eq!(monitors[0].rect, Rect::new(0, 0, 1600, 1000));
+        assert_eq!(monitors[0].work_area, Rect::new(0, 38, 1600, 962));
+        assert!(monitors[0].work_area.bottom() <= monitors[0].rect.bottom());
+    }
+}

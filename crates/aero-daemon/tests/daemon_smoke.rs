@@ -271,3 +271,231 @@ async fn aerospaced_auto_discovers_default_config_and_rejects_ambiguous_configs(
         "expected ambiguity diagnostic listing both files, got: {stderr}"
     );
 }
+
+#[cfg(unix)]
+fn run_recover_only_cmd(
+    bin: &std::path::Path,
+    wal_path: &std::path::Path,
+    sock_path: &std::path::Path,
+    status_path: &std::path::Path,
+    extra_args: &[&str],
+) -> (Option<i32>, aero_ipc::RecoveryStatusReport) {
+    use aero_ipc::unix_sec::read_private_file_0600_bounded;
+    use aero_ipc::{MAX_RECOVERY_STATUS_BYTES, RecoveryStatusReport};
+
+    let out = Command::new(bin)
+        .arg("--recover-only")
+        .args(extra_args)
+        .args([
+            "--wal-path",
+            wal_path.to_str().unwrap_or_default(),
+            "--socket",
+            sock_path.to_str().unwrap_or_default(),
+            "--status-file",
+            status_path.to_str().unwrap_or_default(),
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("recover-only failed: {e}"));
+    let bytes = read_private_file_0600_bounded(status_path, MAX_RECOVERY_STATUS_BYTES)
+        .unwrap_or_else(|e| panic!("0600 status read failed: {e}"));
+    let rep = RecoveryStatusReport::from_json_bytes(&bytes)
+        .unwrap_or_else(|e| panic!("parse report failed: {e}"));
+    (out.status.code(), rep)
+}
+
+#[cfg(unix)]
+#[test]
+fn aerospaced_recover_only_enforces_lock_authority_0600_status_and_watchdog_handoff() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use aero_daemon::{WAL_SCHEMA_VERSION, WalDocument, WalPayload};
+    use aero_ipc::unix_sec::{SocketLockAttempt, try_acquire_socket_lock};
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_aerospaced"));
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let state_dir = tmp.path().join("state");
+    assert!(std::fs::create_dir_all(&state_dir).is_ok());
+    assert!(std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).is_ok());
+
+    let wal_path = state_dir.join("recovery.json");
+    let sock_path = state_dir.join("s.sock");
+    let status_path = state_dir.join("recover-status.json");
+
+    // 1. Absent WAL -> exit 0 + `0600` status JSON with `ok: true`.
+    let (code1, rep1) = run_recover_only_cmd(&bin, &wal_path, &sock_path, &status_path, &[]);
+    assert_eq!(code1, Some(0));
+    assert!(rep1.ok && rep1.exit_code == 0 && rep1.message.contains("no WAL found"));
+
+    // 2. Live daemon holding `s.lock` -> manual `--recover-only` refuses with exit 2 + `0600` error JSON (`C2`, `C5`)!
+    let live_doc = WalDocument::seal(WalPayload {
+        schema_version: WAL_SCHEMA_VERSION,
+        daemon_pid: std::process::id(),
+        os_boot_id: aero_daemon::current_os_boot_id(),
+        wal_seq: 9,
+        updated_at_ms: 1_000,
+        monitors: Vec::new(),
+        entries: Vec::new(),
+    })
+    .unwrap_or_else(|e| panic!("seal WAL failed: {e}"));
+    assert!(std::fs::write(&wal_path, serde_json::to_vec(&live_doc).unwrap_or_default()).is_ok());
+    let live_lock = match try_acquire_socket_lock(&sock_path) {
+        Ok(SocketLockAttempt::Acquired(g)) => g,
+        other => panic!("failed to hold test s.lock: {other:?}"),
+    };
+    let (code2, rep2) = run_recover_only_cmd(&bin, &wal_path, &sock_path, &status_path, &[]);
+    assert_eq!(code2, Some(2));
+    assert!(!rep2.ok && rep2.exit_code == 2 && rep2.message.contains("s.lock"));
+
+    // 3. Watchdog holding `s.lock` + `--watchdog-holds-lock` even while `daemon_pid` is still a
+    //    zombie / exiting PID (`std::process::id()`) -> SUCCEEDS cleanly (`C2` fix)!
+    let (code_wd, rep_wd) = run_recover_only_cmd(
+        &bin,
+        &wal_path,
+        &sock_path,
+        &status_path,
+        &["--watchdog-holds-lock"],
+    );
+    assert_eq!(code_wd, Some(0));
+    assert!(rep_wd.ok && rep_wd.exit_code == 0);
+    drop(live_lock);
+
+    // 4. Stale boot ID -> STILL discarded safely even under `--watchdog-holds-lock` (Guard 1 always runs)!
+    let stale_doc = WalDocument::seal(WalPayload {
+        schema_version: WAL_SCHEMA_VERSION,
+        daemon_pid: 999_999,
+        os_boot_id: "prior-boot-uuid-0000".to_owned(),
+        wal_seq: 10,
+        updated_at_ms: 1_000,
+        monitors: Vec::new(),
+        entries: Vec::new(),
+    })
+    .unwrap_or_else(|e| panic!("seal stale WAL failed: {e}"));
+    assert!(
+        std::fs::write(
+            &wal_path,
+            serde_json::to_vec(&stale_doc).unwrap_or_default()
+        )
+        .is_ok()
+    );
+    let (code3, rep3) = run_recover_only_cmd(
+        &bin,
+        &wal_path,
+        &sock_path,
+        &status_path,
+        &["--watchdog-holds-lock"],
+    );
+    assert_eq!(code3, Some(0));
+    assert!(rep3.ok && rep3.exit_code == 0 && rep3.message.contains("discarded stale WAL"));
+    assert!(!wal_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn aerospaced_watchdog_and_cli_recover_windows_handoff_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    use aero_daemon::{WAL_SCHEMA_VERSION, WalDocument, WalPayload};
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_aerospaced"));
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let state_dir = tmp.path().join("state");
+    assert!(std::fs::create_dir_all(&state_dir).is_ok());
+    assert!(std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).is_ok());
+    let wal_path = state_dir.join("recovery.json");
+    let sock_path = state_dir.join("s.sock");
+
+    let live_doc = WalDocument::seal(WalPayload {
+        schema_version: WAL_SCHEMA_VERSION,
+        daemon_pid: std::process::id(),
+        os_boot_id: aero_daemon::current_os_boot_id(),
+        wal_seq: 11,
+        updated_at_ms: 1_000,
+        monitors: Vec::new(),
+        entries: Vec::new(),
+    })
+    .unwrap_or_else(|e| panic!("seal WAL failed: {e}"));
+
+    // 1. Real sibling `aerospaced-watchdog` <-> real `aerospaced` crash-recovery handoff (`C2`, `M6`):
+    //    Write WAL with live `daemon_pid == std::process::id()` (simulating macOS zombie / SMP race),
+    //    drop watchdog stdin pipe -> real `aerospaced-watchdog` acquires `s.lock`, spawns sibling
+    //    `aerospaced --recover-only --watchdog-holds-lock`, verifies & consumes WAL cleanly!
+    let sibling_watchdog = bin.with_file_name("aerospaced-watchdog");
+    if sibling_watchdog.is_file() {
+        assert!(
+            std::fs::write(&wal_path, serde_json::to_vec(&live_doc).unwrap_or_default()).is_ok()
+        );
+        let mut wd = Command::new(&sibling_watchdog)
+            .args([
+                "--socket",
+                sock_path.to_str().unwrap_or_default(),
+                "--wal-path",
+                wal_path.to_str().unwrap_or_default(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn real watchdog failed: {e}"));
+        drop(wd.stdin.take());
+        assert_eq!(
+            wd.wait()
+                .unwrap_or_else(|e| panic!("wait real watchdog failed: {e}"))
+                .code(),
+            Some(0)
+        );
+        assert!(
+            !wal_path.exists(),
+            "real watchdog -> real aerospaced MUST recover & consume WAL even when daemon_pid is still exiting/zombie"
+        );
+    }
+
+    // 2. Real sibling `aerospace recover-windows` CLI end-to-end (`M6`):
+    //    Verifies `0600` status-file roundtrip AND automatic temp status-file cleanup!
+    let sibling_cli = bin.with_file_name("aerospace");
+    if sibling_cli.is_file() {
+        let cli_home = tmp.path().join("cli-home");
+        let cli_state = cli_home.join(".local").join("state");
+        assert!(std::fs::create_dir_all(&cli_state).is_ok());
+        assert!(
+            std::fs::set_permissions(&cli_state, std::fs::Permissions::from_mode(0o700)).is_ok()
+        );
+        let cli_out = Command::new(&sibling_cli)
+            .env("HOME", &cli_home)
+            .env("XDG_STATE_HOME", &cli_state)
+            .env_remove("AEROSPACE_SOCKET")
+            .env_remove("XDG_RUNTIME_DIR")
+            .arg("recover-windows")
+            .output()
+            .unwrap_or_else(|e| panic!("run real aerospace recover-windows failed: {e}"));
+        assert_eq!(
+            cli_out.status.code(),
+            Some(0),
+            "cli stderr: {}",
+            String::from_utf8_lossy(&cli_out.stderr)
+        );
+        let cli_stdout = String::from_utf8_lossy(&cli_out.stdout);
+        assert!(
+            cli_stdout.contains("no WAL found"),
+            "expected status report message via 0600 status file, got: {cli_stdout}"
+        );
+        // Verify CLI RAII guard cleaned up its temporary `recover-*.json` status file!
+        let leftover: Vec<_> = std::fs::read_dir(cli_state.join("aerospace-rs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("recover-"))
+            .collect();
+        assert_eq!(
+            leftover.len(),
+            0,
+            "CLI must remove temporary status file after reading: {leftover:?}"
+        );
+    }
+}

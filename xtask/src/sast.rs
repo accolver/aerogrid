@@ -18,6 +18,7 @@ const REQUIRED_SEMGREP_RULE_IDS: &[&str] = &[
     "aerospace.rust.banned-macos-apis",
     "aerospace.rust.unsafe-transmute",
     "aerospace.rust.tmpdir-daemon-state",
+    "aerospace.rust.macos-unsafe-open",
     "aerospace.rust.tokio-mpsc-subscriber",
     "aerospace.rust.libc-fchmod-socket",
     "aerospace.js.bridge-eval-and-banned-gnome-apis",
@@ -440,6 +441,8 @@ pub fn scan_rust_source(rel_path: &Path, source: &str) -> Vec<SastFinding> {
         is_prod_file: rel_str.contains("/src/") || rel_str.ends_with("/build.rs"),
         forbids_tmpdir: rel_str.starts_with("crates/aero-ipc/src/")
             || rel_str.starts_with("crates/aero-daemon/src/")
+            || rel_str.starts_with("crates/aero-watchdog/src/")
+            || rel_str.starts_with("crates/aero-cli/src/")
             || rel_str.starts_with("crates/aero-backend-macos/src/"),
         is_ipc_src: rel_str.starts_with("crates/aero-ipc/src/"),
         test_ranges: collect_cfg_test_token_ranges(&tokens),
@@ -619,7 +622,169 @@ fn check_rust_security_patterns(
         });
     }
 
+    if in_prod_code
+        && tok.kind == TokenKind::Ident
+        && ctx.command_aliases.contains(&tok.text)
+        && ctx.tokens.get(idx + 1).is_some_and(|t| t.text == "::")
+        && ctx
+            .tokens
+            .get(idx + 2)
+            .is_some_and(|t| t.kind == TokenKind::Ident && t.text == "new")
+        && ctx.tokens.get(idx + 3).is_some_and(|t| t.text == "(")
+        && !has_sast_allow(ctx.lines, tok.line, "macos-open")
+    {
+        check_macos_open_command(ctx, idx + 4, tok.line, findings);
+    }
+
     check_extern_fn_catch_unwind(ctx, idx, tok, findings);
+}
+
+fn is_forbidden_macos_open_flag(flag: &str) -> bool {
+    if !flag.starts_with('-') || flag.starts_with("--") || flag.len() < 2 {
+        return false;
+    }
+    let rest = &flag[1..];
+    rest.bytes().all(|b| b.is_ascii_alphabetic()) && rest.bytes().any(|b| matches!(b, b'a' | b'b'))
+}
+
+fn find_assigned_command_var<'a>(
+    ctx: &'a RustScanCtx<'_>,
+    cmd_ident_idx: usize,
+) -> Option<&'a str> {
+    // Walk backward over optional `std::process::` prefix before `Command::new(...)`.
+    let mut start = cmd_ident_idx;
+    while start >= 2
+        && ctx.tokens[start - 1].kind == TokenKind::Punct
+        && ctx.tokens[start - 1].text == "::"
+        && ctx.tokens[start - 2].kind == TokenKind::Ident
+    {
+        start -= 2;
+    }
+    if start < 2
+        || ctx.tokens[start - 1].kind != TokenKind::Punct
+        || ctx.tokens[start - 1].text != "="
+    {
+        return None;
+    }
+    let var_tok = &ctx.tokens[start - 2];
+    if var_tok.kind != TokenKind::Ident {
+        return None;
+    }
+    // Verify preceding `let` or `let mut`.
+    let is_let_binding = (start >= 3
+        && ctx.tokens[start - 3].kind == TokenKind::Ident
+        && ctx.tokens[start - 3].text == "let")
+        || (start >= 4
+            && ctx.tokens[start - 3].kind == TokenKind::Ident
+            && ctx.tokens[start - 3].text == "mut"
+            && ctx.tokens[start - 4].kind == TokenKind::Ident
+            && ctx.tokens[start - 4].text == "let");
+    is_let_binding.then_some(var_tok.text.as_str())
+}
+
+fn check_macos_open_command(
+    ctx: &RustScanCtx<'_>,
+    arg_start: usize,
+    line: usize,
+    findings: &mut Vec<SastFinding>,
+) {
+    let Some(first_arg) = ctx.tokens.get(arg_start) else {
+        return;
+    };
+    if first_arg.kind != TokenKind::StringLit {
+        return;
+    }
+    if first_arg.text == "open" {
+        findings.push(SastFinding {
+            rule_id: "sast.rust.macos-unsafe-open",
+            path: ctx.rel_path.to_path_buf(),
+            line,
+            message: "never invoke bare `Command::new(\"open\")` (PATH-hijackable; use absolute `/usr/bin/open` with exact bundle path; TDD.md §10.2)".to_owned(),
+        });
+        return;
+    }
+    if first_arg.text != "/usr/bin/open" {
+        return;
+    }
+
+    // 1. Scan chained calls on the same statement up to `;` (stopping at `"--args"`).
+    let mut cur = arg_start + 1;
+    let mut saw_double_dash_args = false;
+    while let Some(t) = ctx.tokens.get(cur) {
+        if t.text == ";" {
+            cur += 1;
+            break;
+        }
+        if t.kind == TokenKind::StringLit {
+            if t.text == "--args" {
+                saw_double_dash_args = true;
+            } else if !saw_double_dash_args && is_forbidden_macos_open_flag(&t.text) {
+                findings.push(SastFinding {
+                    rule_id: "sast.rust.macos-unsafe-open",
+                    path: ctx.rel_path.to_path_buf(),
+                    line: t.line,
+                    message: format!(
+                        "never pass `{}` (`-a`/`-b`) to `/usr/bin/open` (resolves ambiguous bundle; pass exact canonical bundle path; TDD.md §10.2)",
+                        t.text
+                    ),
+                });
+                return;
+            }
+        }
+        cur += 1;
+    }
+
+    // 2. Track two-statement idiom (`let mut c = Command::new("/usr/bin/open"); c.args([...]);`)
+    //    within the enclosing block scope (`H6`).
+    let cmd_ident_idx = arg_start.saturating_sub(4);
+    let Some(var_name) = find_assigned_command_var(ctx, cmd_ident_idx) else {
+        return;
+    };
+    let mut brace_depth: i32 = 0;
+    while let Some(t) = ctx.tokens.get(cur) {
+        if t.kind == TokenKind::Punct {
+            if t.text == "{" {
+                brace_depth += 1;
+            } else if t.text == "}" {
+                brace_depth -= 1;
+                if brace_depth < 0 {
+                    break;
+                }
+            }
+        }
+        if t.kind == TokenKind::Ident
+            && t.text == var_name
+            && ctx.tokens.get(cur + 1).is_some_and(|p| p.text == ".")
+            && ctx.tokens.get(cur + 2).is_some_and(|m| {
+                m.kind == TokenKind::Ident && matches!(m.text.as_str(), "arg" | "args")
+            })
+        {
+            let mut stmt = cur + 3;
+            while let Some(st) = ctx.tokens.get(stmt) {
+                if st.text == ";" || st.text == "}" {
+                    break;
+                }
+                if st.kind == TokenKind::StringLit {
+                    if st.text == "--args" {
+                        saw_double_dash_args = true;
+                    } else if !saw_double_dash_args && is_forbidden_macos_open_flag(&st.text) {
+                        findings.push(SastFinding {
+                            rule_id: "sast.rust.macos-unsafe-open",
+                            path: ctx.rel_path.to_path_buf(),
+                            line: st.line,
+                            message: format!(
+                                "never pass `{}` (`-a`/`-b`) to `/usr/bin/open` (resolves ambiguous bundle; pass exact canonical bundle path; TDD.md §10.2)",
+                                st.text
+                            ),
+                        });
+                        return;
+                    }
+                }
+                stmt += 1;
+            }
+        }
+        cur += 1;
+    }
 }
 
 fn check_extern_fn_catch_unwind(
@@ -2039,6 +2204,60 @@ pub fn bad_fd_ops(p: *const libc::c_char, fd: i32) {
                 "sast.rust.libc-fchmod",
             ],
             "got: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn rust_sast_flags_bare_open_and_open_dash_a_and_watchdog_tmpdir() {
+        let bad_open = r#"
+use std::process::Command;
+pub fn bad_launch() {
+    let _ = Command::new("open").arg("/Applications/AeroSpaceRS.app");
+    let _ = Command::new("/usr/bin/open").args(["-g", "-a", "AeroSpaceRS"]);
+    // Two-statement idiom with `-a`, `-b`, and combined short flag `-ga` MUST all be caught (`H6`)!
+    let mut c1 = Command::new("/usr/bin/open");
+    c1.args(["-g", "-a", "AeroSpaceRS"]);
+    let mut c2 = std::process::Command::new("/usr/bin/open");
+    c2.arg("-b").arg("io.aerospace-rs.daemon");
+    let mut c3 = Command::new("/usr/bin/open");
+    c3.arg("-gna").arg("AeroSpaceRS");
+    // Good canonical launch (including `-a` strictly AFTER `--args`) must NOT trigger:
+    let mut good = Command::new("/usr/bin/open");
+    good.args(["-g", "-n", "-W"]).arg("/Applications/AeroSpaceRS.app").args(["--args", "--recover-only", "-a"]);
+}
+"#;
+        let open_findings = scan_rust_source(Path::new("crates/aero-cli/src/main.rs"), bad_open);
+        let open_ids: Vec<&str> = open_findings.iter().map(|f| f.rule_id).collect();
+        assert_eq!(
+            open_ids,
+            vec![
+                "sast.rust.macos-unsafe-open",
+                "sast.rust.macos-unsafe-open",
+                "sast.rust.macos-unsafe-open",
+                "sast.rust.macos-unsafe-open",
+                "sast.rust.macos-unsafe-open",
+            ],
+            "got: {open_findings:?}"
+        );
+
+        let bad_tmpdir = r"
+pub fn bad_state() -> std::path::PathBuf {
+    std::env::temp_dir()
+}
+";
+        assert_eq!(
+            scan_rust_source(Path::new("crates/aero-watchdog/src/main.rs"), bad_tmpdir)
+                .iter()
+                .map(|f| f.rule_id)
+                .collect::<Vec<_>>(),
+            vec!["sast.rust.tmpdir-state"]
+        );
+        assert_eq!(
+            scan_rust_source(Path::new("crates/aero-cli/src/main.rs"), bad_tmpdir)
+                .iter()
+                .map(|f| f.rule_id)
+                .collect::<Vec<_>>(),
+            vec!["sast.rust.tmpdir-state"]
         );
     }
 }

@@ -8,12 +8,19 @@
 
 #[cfg(unix)]
 pub mod client;
+pub mod recovery;
 #[cfg(feature = "server")]
 pub mod server;
 #[cfg(feature = "server")]
 pub mod subscribe;
 #[cfg(unix)]
 pub mod unix_sec;
+
+pub use recovery::{
+    MAX_RECOVERY_STATUS_BYTES, RecoveryLaunchTarget, RecoveryStatusReport,
+    resolve_cli_recovery_launch, resolve_enclosing_app_bundle, resolve_enclosing_app_bundle_with,
+    resolve_macos_recovery_launch_with,
+};
 
 use std::io::{self, Read, Write};
 use std::time::Duration;

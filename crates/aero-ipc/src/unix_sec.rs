@@ -21,6 +21,94 @@ pub fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Checks whether a Unix process ID is currently alive (zombie-aware on Linux via `/proc` and on
+/// macOS via `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)` checking `pbsi_status != SZOMB` — `TDD.md §10.2`, `C2`).
+#[must_use]
+pub fn is_unix_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(pid_i32) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid_i32 <= 0 {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(close_paren) = stat.rfind(')') {
+                let state = stat[close_paren + 1..]
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .unwrap_or('?');
+                return !matches!(state, 'Z' | 'X');
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+        let expected_size =
+            libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>()).unwrap_or(0);
+        // SAFETY: `info` is valid aligned writable storage of `expected_size` bytes for
+        // `PROC_PIDT_SHORTBSDINFO`; `proc_pidinfo` writes at most `expected_size` bytes.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid_i32,
+                libc::PROC_PIDT_SHORTBSDINFO,
+                0,
+                info.as_mut_ptr().cast::<libc::c_void>(),
+                expected_size,
+            )
+        };
+        if n >= expected_size && expected_size > 0 {
+            // SAFETY: `proc_pidinfo` returned `>= size_of::<proc_bsdshortinfo>()`, initializing `info`.
+            let info = unsafe { info.assume_init() };
+            return info.pbsi_status != libc::SZOMB;
+        }
+    }
+
+    // SAFETY: `kill(pid, 0)` sends no signal and only checks process existence/permission.
+    let rc = unsafe { libc::kill(pid_i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Resolves a hardened private per-user state directory (strictly ignoring `AEROSPACE_SOCKET`,
+/// `/tmp`, and `$TMPDIR` — `TDD.md §5.2, §10.2`, `AGENTS.md §4`).
+pub fn resolve_private_state_dir() -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let pw_home = resolve_passwd_home_dir(current_euid())?;
+        Ok(pw_home.join(".local").join("state").join("aerospace-rs"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let euid = current_euid();
+        if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
+            let p = PathBuf::from(&xdg_runtime);
+            if !xdg_runtime.is_empty() && p.is_absolute() {
+                return Ok(p.join("aerospace-rs"));
+            }
+        }
+        let run_user = PathBuf::from(format!("/run/user/{euid}"));
+        if is_owned_0700_dir(&run_user, euid) {
+            return Ok(run_user.join("aerospace-rs"));
+        }
+        let state_base = match std::env::var_os("XDG_STATE_HOME") {
+            Some(v) if !v.is_empty() && Path::new(&v).is_absolute() => PathBuf::from(v),
+            _ => home_dir_path()?.join(".local").join("state"),
+        };
+        Ok(state_base.join("aerospace-rs"))
+    }
+}
+
 /// Verifies the peer's effective UID over a connected Unix domain socket using `SO_PEERCRED`
 /// (Linux) or `getpeereid` (macOS/BSD), enforcing `peer_uid == current_euid()` (`TDD.md §5.2`).
 pub fn verify_peer_uid(fd: RawFd) -> io::Result<u32> {
@@ -240,10 +328,13 @@ fn darwin_user_cache_dir() -> io::Result<PathBuf> {
 
 #[cfg(not(target_os = "macos"))]
 fn home_dir_path() -> io::Result<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME environment variable unset"))
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(&home);
+        if !home.is_empty() && p.is_absolute() {
+            return Ok(p);
+        }
+    }
+    resolve_current_user_home_dir()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -657,4 +748,260 @@ pub fn read_sibling_session_token(socket_path: &Path) -> io::Result<Option<Strin
     file.take(256).read_to_string(&mut buf)?;
     let trimmed = buf.trim().to_owned();
     Ok((!trimmed.is_empty()).then_some(trimmed))
+}
+
+/// Atomically writes a `0600` regular file inside a verified `0700` leaf directory using
+/// `O_DIRECTORY | O_NOFOLLOW`, `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, and `renameat`
+/// (`TDD.md §10.2`, `C5`).
+pub fn write_private_file_0600_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir_path = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private file path has no parent directory",
+        )
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private file path has no file name",
+        )
+    })?;
+    let file_name_bytes = file_name.as_bytes();
+    if file_name_bytes.is_empty()
+        || file_name_bytes.contains(&b'/')
+        || file_name_bytes == b"."
+        || file_name_bytes == b".."
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid private file name",
+        ));
+    }
+    let final_cstr = CString::new(file_name_bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file name contains embedded NUL byte",
+        )
+    })?;
+
+    if let Some(grandparent) = dir_path.parent() {
+        if !grandparent.as_os_str().is_empty() {
+            fs::create_dir_all(grandparent)?;
+        }
+    }
+    let mut dir_builder = fs::DirBuilder::new();
+    dir_builder.mode(0o700);
+    match dir_builder.create(dir_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+
+    let dir_cstr = path_to_cstring(dir_path)?;
+    // SAFETY: `open` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` opens only a real
+    // non-symlink directory leaf and never leaks FDs to child processes.
+    let raw_dir_fd = unsafe {
+        libc::open(
+            dir_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_dir_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_dir_fd >= 0` is freshly opened and transferred immediately to `OwnedFd`.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir_fd) };
+    verify_dir_fd_owner_and_mode(dir_fd.as_raw_fd(), current_euid())?;
+
+    let mut nonce = [0u8; 8];
+    fill_time_nonce(&mut nonce);
+    let tmp_name_str = format!(
+        ".tmp.{}.{:016x}",
+        std::process::id(),
+        u64::from_le_bytes(nonce)
+    );
+    let tmp_cstr = CString::new(tmp_name_str)
+        .map_err(|_| io::Error::other("generated temp filename contains NUL"))?;
+
+    // SAFETY: `openat` creates a fresh `0600` regular file inside verified `0700` `dir_fd` with
+    // `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            tmp_cstr.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd >= 0` is exclusively owned; `File::from_raw_fd` takes ownership & closes it.
+    let mut file = unsafe { fs::File::from_raw_fd(raw_fd) };
+    let write_res = file.write_all(bytes).and_then(|()| file.flush());
+    drop(file);
+    if let Err(err) = write_res {
+        // SAFETY: cleanup of our own temp file strictly inside verified `dir_fd`.
+        unsafe {
+            let _ = libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+        }
+        return Err(err);
+    }
+
+    // SAFETY: atomic `renameat` strictly inside verified `0700` `dir_fd`.
+    let rename_rc = unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            tmp_cstr.as_ptr(),
+            dir_fd.as_raw_fd(),
+            final_cstr.as_ptr(),
+        )
+    };
+    if rename_rc != 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: cleanup of our own temp file strictly inside verified `dir_fd`.
+        unsafe {
+            let _ = libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Safely reads a bounded `0600` regular file anchored to a verified `0700` parent directory using
+/// `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` + `fstat` ownership/mode checks (`TDD.md §10.2`, `C5`).
+pub fn read_private_file_0600_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let dir_path = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private file path has no parent directory",
+        )
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private file path has no file name",
+        )
+    })?;
+    let name_cstr = CString::new(file_name.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file name contains embedded NUL byte",
+        )
+    })?;
+    let dir_cstr = path_to_cstring(dir_path)?;
+    // SAFETY: `open` opens only an existing non-symlink directory with `O_CLOEXEC`.
+    let raw_dir_fd = unsafe {
+        libc::open(
+            dir_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_dir_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_dir_fd >= 0` is freshly opened and transferred immediately to `OwnedFd`.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir_fd) };
+    let euid = current_euid();
+    verify_dir_fd_owner_and_mode(dir_fd.as_raw_fd(), euid)?;
+
+    // SAFETY: `openat` anchored to verified `dir_fd` with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`
+    // prevents symlink TOCTOU and FIFO blocking hangs.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            name_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd >= 0` is freshly opened and transferred immediately to `File`.
+    let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `file.as_raw_fd()` is open; `st` is valid aligned mutable storage.
+    if unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` succeeded, initializing `st`.
+    let stat = unsafe { st.assume_init() };
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || stat.st_uid != euid
+        || (stat.st_mode & 0o077) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private file must be a regular 0600 file owned by current user",
+        ));
+    }
+
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut out = Vec::new();
+    file.take(limit).read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("private file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(out)
+}
+
+fn fill_time_nonce(out: &mut [u8; 8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let mixed = nanos ^ seq.rotate_left(17) ^ u64::from(std::process::id()).rotate_left(33);
+    *out = mixed.to_le_bytes();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn unix_pid_liveness_detects_self_and_rejects_zero() {
+        assert!(is_unix_pid_alive(std::process::id()));
+        assert!(!is_unix_pid_alive(0));
+    }
+
+    #[test]
+    fn private_file_0600_atomic_roundtrips_and_rejects_symlinks_and_permissive_dirs() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir failed");
+        };
+        let state_dir = tmp.path().join("state");
+        let target = state_dir.join("status.json");
+        assert!(write_private_file_0600_atomic(&target, br#"{"ok":true}"#).is_ok());
+        let Ok(bytes) = read_private_file_0600_bounded(&target, 1024) else {
+            panic!("read failed");
+        };
+        assert_eq!(bytes, br#"{"ok":true}"#);
+
+        // Oversized read rejected.
+        assert!(read_private_file_0600_bounded(&target, 4).is_err());
+
+        // Symlink file rejected on read.
+        let link = state_dir.join("link.json");
+        assert!(symlink(&target, &link).is_ok());
+        assert!(read_private_file_0600_bounded(&link, 1024).is_err());
+
+        // World-readable file rejected on read.
+        assert!(fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).is_ok());
+        assert!(read_private_file_0600_bounded(&target, 1024).is_err());
+
+        // Permissive parent directory rejected on write.
+        let bad_dir = tmp.path().join("bad_dir");
+        assert!(fs::create_dir(&bad_dir).is_ok());
+        assert!(fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o755)).is_ok());
+        assert!(write_private_file_0600_atomic(&bad_dir.join("s.json"), b"x").is_err());
+    }
 }

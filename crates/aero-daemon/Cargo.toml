@@ -33,6 +33,7 @@ tokio.workspace = true
 aero-backend-linux-x11.workspace = true
 
 [dev-dependencies]
+aero-backend-macos.workspace = true
 aero-platform = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 

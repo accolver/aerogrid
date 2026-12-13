@@ -2,14 +2,15 @@
 
 //! `aerospaced` daemon binary entrypoint (`TDD.md §5.2, §6.2, §8.1, §10.2`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode as StdExitCode;
 
+#[cfg(target_os = "linux")]
+use aero_daemon::is_linux_pid_alive;
 use aero_daemon::{
-    current_os_boot_id, is_linux_pid_alive, read_and_verify_wal, remove_wal_if_present,
-    resolve_default_wal_path,
+    current_os_boot_id, read_and_verify_wal, remove_wal_if_present, resolve_default_wal_path,
 };
-use aero_ipc::PROTOCOL_VERSION_V2;
+use aero_ipc::{PROTOCOL_VERSION_V2, RecoveryStatusReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum RequestedBackend {
@@ -27,6 +28,7 @@ struct DaemonCliFlags {
     config_path: Option<PathBuf>,
     socket_path: Option<PathBuf>,
     wal_path: Option<PathBuf>,
+    status_file: Option<PathBuf>,
     display: Option<String>,
     parent_pid: Option<u32>,
     backend: RequestedBackend,
@@ -34,6 +36,7 @@ struct DaemonCliFlags {
     replace: bool,
     force: bool,
     recover_only: bool,
+    watchdog_holds_lock: bool,
     watchdog: bool,
     no_watchdog: bool,
     compat_tmp_socket: bool,
@@ -95,6 +98,13 @@ fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliFlags, String> {
                     .ok_or_else(|| "--wal-path requires a path".to_owned())?;
                 flags.wal_path = Some(PathBuf::from(val));
             }
+            "--status-file" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--status-file requires a path".to_owned())?;
+                flags.status_file = Some(PathBuf::from(val));
+            }
             "--display" => {
                 idx += 1;
                 let val = args
@@ -124,6 +134,7 @@ fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliFlags, String> {
             "--replace" => flags.replace = true,
             "--force" => flags.force = true,
             "--recover-only" => flags.recover_only = true,
+            "--watchdog-holds-lock" => flags.watchdog_holds_lock = true,
             "--watchdog" => flags.watchdog = true,
             "--no-watchdog" => flags.no_watchdog = true,
             "--compat-tmp-socket" => flags.compat_tmp_socket = true,
@@ -150,7 +161,7 @@ fn run_args(args: &[String]) -> u8 {
         println!(
             "aerospaced {} (IPC v{PROTOCOL_VERSION_V2})\n\
              USAGE: aerospaced [--backend auto|x11|mock] [--config-path <path>] [--socket <path>] \
-             [--wal-path <path>] [--display <d>] [--replace] [--force] [--read-only] \
+             [--wal-path <path>] [--status-file <path>] [--display <d>] [--replace] [--force] [--read-only] \
              [--mock-backend] [--recover-only] [--watchdog] [--no-watchdog] [--compat-tmp-socket]",
             env!("CARGO_PKG_VERSION")
         );
@@ -237,80 +248,231 @@ fn run_auto_entry(flags: DaemonCliFlags) -> u8 {
     }
 }
 
-/// Validates WAL boot-ID / live-daemon guards and replays eligible X11 recovery entries (`C2`).
+fn finish_recover_only(flags: &DaemonCliFlags, report: &RecoveryStatusReport) -> u8 {
+    if report.ok {
+        println!("{}", report.message);
+    } else {
+        eprintln!("ERROR: {}", report.message);
+    }
+    if let Some(ref status_path) = flags.status_file {
+        if let Ok(bytes) = report.to_json_bytes() {
+            #[cfg(unix)]
+            let write_res = aero_ipc::unix_sec::write_private_file_0600_atomic(status_path, &bytes);
+            #[cfg(not(unix))]
+            let write_res = std::fs::write(status_path, &bytes);
+            if let Err(err) = write_res {
+                eprintln!(
+                    "ERROR: failed to write recovery status file '{}': {err}",
+                    status_path.display()
+                );
+                return 2;
+            }
+        }
+    }
+    u8::try_from(report.exit_code.clamp(0, 255)).unwrap_or(2)
+}
+
+#[cfg(unix)]
+enum RecoveryLockGuardResult {
+    Proceed(Option<std::os::fd::OwnedFd>),
+    Refuse(String),
+}
+
+#[cfg(unix)]
+fn check_and_acquire_recovery_lock(
+    flags: &DaemonCliFlags,
+    caller_holds_lock: bool,
+    wal_daemon_pid: u32,
+) -> RecoveryLockGuardResult {
+    use aero_ipc::unix_sec::{
+        SocketLockAttempt, is_unix_pid_alive, resolve_default_socket_path, try_acquire_socket_lock,
+    };
+
+    if flags.force {
+        return RecoveryLockGuardResult::Proceed(None);
+    }
+
+    let sock = flags
+        .socket_path
+        .clone()
+        .or_else(|| resolve_default_socket_path().ok());
+
+    if let Some(ref sock_path) = sock {
+        if std::os::unix::net::UnixStream::connect(sock_path).is_ok() {
+            return RecoveryLockGuardResult::Refuse(format!(
+                "refusing recover-only while aerospaced IPC socket '{}' is live (pass --force to override)",
+                sock_path.display()
+            ));
+        }
+        if caller_holds_lock {
+            // Watchdog already verified parent death and holds `s.lock` exclusively (`C2`).
+            return RecoveryLockGuardResult::Proceed(None);
+        }
+        return match try_acquire_socket_lock(sock_path) {
+            Ok(SocketLockAttempt::Acquired(guard)) => RecoveryLockGuardResult::Proceed(Some(guard)),
+            Ok(SocketLockAttempt::DirectoryMissing) => RecoveryLockGuardResult::Proceed(None),
+            Ok(SocketLockAttempt::HeldByAnotherProcess) => RecoveryLockGuardResult::Refuse(
+                "refusing recover-only while another aerospaced or watchdog instance holds s.lock \
+                 (pass --force to override)"
+                    .to_owned(),
+            ),
+            Err(_) => {
+                if wal_daemon_pid != std::process::id() && is_unix_pid_alive(wal_daemon_pid) {
+                    RecoveryLockGuardResult::Refuse(format!(
+                        "refusing recover-only while aerospaced PID {wal_daemon_pid} appears alive \
+                         (pass --force to override)"
+                    ))
+                } else {
+                    RecoveryLockGuardResult::Proceed(None)
+                }
+            }
+        };
+    }
+
+    if !caller_holds_lock
+        && wal_daemon_pid != std::process::id()
+        && is_unix_pid_alive(wal_daemon_pid)
+    {
+        return RecoveryLockGuardResult::Refuse(format!(
+            "refusing recover-only while aerospaced PID {wal_daemon_pid} appears alive \
+             (pass --force to override)"
+        ));
+    }
+    RecoveryLockGuardResult::Proceed(None)
+}
+
+/// Validates WAL boot-ID / live-daemon guards and replays eligible recovery entries (`C2`, `C4`, `C5`).
+///
+/// Routes EVERY exit path through [`finish_recover_only`] so `--status-file` always receives the
+/// real status and diagnostic message even on macOS `LaunchServices` `/usr/bin/open -g -n -W` launches.
 fn run_recover_only(flags: &DaemonCliFlags, holds_lock_exclusively: bool) -> u8 {
     let wal_path = match &flags.wal_path {
         Some(p) => p.clone(),
         None => match resolve_default_wal_path() {
             Ok(p) => p,
             Err(err) => {
-                eprintln!("ERROR: cannot resolve WAL path: {err}");
-                return 2;
+                let rep = RecoveryStatusReport::error(
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    format!("cannot resolve WAL path: {err}"),
+                );
+                return finish_recover_only(flags, &rep);
             }
         },
     };
     let doc = match read_and_verify_wal(&wal_path) {
         Ok(None) => {
-            println!("recover-only: no WAL found at {}", wal_path.display());
-            return 0;
+            let rep = RecoveryStatusReport::ok(
+                None,
+                0,
+                0,
+                0,
+                format!("recover-only: no WAL found at {}", wal_path.display()),
+            );
+            return finish_recover_only(flags, &rep);
         }
         Ok(Some(doc)) => doc,
         Err(err) => {
-            eprintln!("ERROR: WAL verification failed: {err}");
-            return 2;
+            let rep = RecoveryStatusReport::error(
+                None,
+                0,
+                0,
+                0,
+                0,
+                format!("WAL verification failed: {err}"),
+            );
+            return finish_recover_only(flags, &rep);
         }
     };
 
-    // Guard 1: never replay a stale journal from an earlier OS boot against recycled XIDs (`C2`).
+    // Guard 1: never replay a stale journal from an earlier OS boot against recycled IDs (`C2`).
     let live_boot_id = current_os_boot_id();
     if !flags.force
         && doc.payload.os_boot_id != live_boot_id
         && doc.payload.os_boot_id != "os-boot-unknown"
     {
         let _ = remove_wal_if_present(&wal_path);
-        println!(
-            "recover-only: discarded stale WAL from prior boot (wal_boot={}, live_boot={})",
-            doc.payload.os_boot_id, live_boot_id
+        let rep = RecoveryStatusReport::ok(
+            Some(doc.payload.wal_seq),
+            0,
+            0,
+            doc.payload.entries.len(),
+            format!(
+                "recover-only: discarded stale WAL from prior boot (wal_boot={}, live_boot={})",
+                doc.payload.os_boot_id, live_boot_id
+            ),
         );
-        return 0;
+        return finish_recover_only(flags, &rep);
     }
 
-    // Guard 2: when invoked manually without holding `s.lock`, refuse to disrupt a live daemon!
-    if !holds_lock_exclusively
-        && !flags.force
-        && doc.payload.daemon_pid != std::process::id()
-        && is_linux_pid_alive(doc.payload.daemon_pid)
-    {
-        eprintln!(
-            "ERROR: refusing recover-only while aerospaced PID {} appears alive (pass --force to override)",
-            doc.payload.daemon_pid
-        );
-        return 2;
-    }
+    // Guard 2: serialize against live daemons and concurrent manual recoveries via `s.lock` + `s.sock` (`C2`).
+    #[cfg(unix)]
+    let _manual_lock_guard = match check_and_acquire_recovery_lock(
+        flags,
+        holds_lock_exclusively || flags.watchdog_holds_lock,
+        doc.payload.daemon_pid,
+    ) {
+        RecoveryLockGuardResult::Proceed(guard) => guard,
+        RecoveryLockGuardResult::Refuse(reason) => {
+            let rep = RecoveryStatusReport::error(Some(doc.payload.wal_seq), 0, 0, 0, 0, reason);
+            return finish_recover_only(flags, &rep);
+        }
+    };
+    #[cfg(not(unix))]
+    let _ = holds_lock_exclusively;
 
+    let rep = execute_verified_wal_recovery(flags, &wal_path, &doc.payload);
+    finish_recover_only(flags, &rep)
+}
+
+fn execute_verified_wal_recovery(
+    flags: &DaemonCliFlags,
+    wal_path: &Path,
+    payload: &aero_daemon::wal::WalPayload,
+) -> RecoveryStatusReport {
     #[cfg(target_os = "linux")]
     {
         let summary = aero_backend_linux_x11::recover_x11_windows_from_wal(
             flags.display.as_deref(),
-            &doc.payload.entries,
+            &payload.entries,
         );
         if summary.all_restored() {
-            let _ = remove_wal_if_present(&wal_path);
+            let _ = remove_wal_if_present(wal_path);
         }
-        println!(
+        let msg = format!(
             "recover-only: verified WAL seq={} (restored={}, failed={})",
-            doc.payload.wal_seq, summary.restored, summary.failed
+            payload.wal_seq, summary.restored, summary.failed
         );
-        if summary.all_restored() { 0 } else { 2 }
+        if summary.all_restored() {
+            RecoveryStatusReport::ok(Some(payload.wal_seq), summary.restored, 0, 0, msg)
+        } else {
+            RecoveryStatusReport::error(
+                Some(payload.wal_seq),
+                summary.restored,
+                0,
+                0,
+                summary.failed,
+                msg,
+            )
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        println!(
-            "recover-only: verified WAL seq={} with {} tracked entries (native OS restore lands in platform milestones)",
-            doc.payload.wal_seq,
-            doc.payload.entries.len()
-        );
-        0
+        let _ = (flags, wal_path);
+        RecoveryStatusReport::ok(
+            Some(payload.wal_seq),
+            0,
+            0,
+            0,
+            format!(
+                "recover-only: verified WAL seq={} with {} tracked entries (native OS restore lands in platform milestones)",
+                payload.wal_seq,
+                payload.entries.len()
+            ),
+        )
     }
 }
 
@@ -676,8 +838,8 @@ fn build_x11_startup_config(
 
 /// Binds `IpcServer` with a bounded 3-second retry when `s.lock` is held temporarily by our own
 /// Layer-2 `--watchdog` finishing crash recovery (distinguished by `s.sock` being unreachable,
-/// `TDD.md §10.2` Layer 2, `C5`).
-#[cfg(target_os = "linux")]
+/// `TDD.md §10.2` Layer 2, `C2`, `C5`).
+#[cfg(unix)]
 async fn bind_ipc_server_with_watchdog_retry(
     ipc_cfg: aero_ipc::server::IpcServerConfig,
     hub: std::sync::Arc<aero_ipc::subscribe::SubscriberHub>,
@@ -903,7 +1065,7 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
         BrainConfig, DaemonHandle, DiskWalWriter, HeadlessMockBackend, PlanCoordinator,
         PlanCoordinatorConfig,
     };
-    use aero_ipc::server::{IpcServer, IpcServerConfig};
+    use aero_ipc::server::IpcServerConfig;
     use aero_ipc::subscribe::SubscriberHub;
     use aero_platform::{CoordSpace, MonitorInfo, Rect};
 
@@ -927,7 +1089,7 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
     ipc_cfg.compat_tmp_socket = flags.compat_tmp_socket;
     ipc_cfg.read_only = flags.read_only;
 
-    let server = match IpcServer::bind(ipc_cfg, Arc::clone(&hub)) {
+    let server = match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub)).await {
         Ok(s) => s,
         Err(err) => {
             eprintln!("ERROR: failed to bind IPC server: {err}");

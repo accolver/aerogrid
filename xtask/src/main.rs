@@ -28,6 +28,7 @@ const REQUIRED_WORKSPACE_CRATES: &[&str] = &[
     "aero-platform",
     "aero-ipc",
     "aero-cli",
+    "aero-watchdog",
     "aero-daemon",
     "xtask",
 ];
@@ -51,6 +52,12 @@ const FORBIDDEN_PURE_NORMAL_EXACT: &[&str] = &[
     "mio",
     "futures-executor",
     "objc2",
+    "block2",
+    "dispatch2",
+    "accessibility",
+    "accessibility-sys",
+    "screencapturekit",
+    "hitoolbox",
     "core-foundation",
     "core-graphics",
     "cocoa",
@@ -93,6 +100,12 @@ const FORBIDDEN_PURE_DEV_EXACT: &[&str] = &[
     "mio",
     "futures-executor",
     "objc2",
+    "block2",
+    "dispatch2",
+    "accessibility",
+    "accessibility-sys",
+    "screencapturekit",
+    "hitoolbox",
     "core-foundation",
     "core-graphics",
     "cocoa",
@@ -124,6 +137,12 @@ const FORBIDDEN_CLI_EXACT: &[&str] = &[
     "mio",
     "futures-executor",
     "objc2",
+    "block2",
+    "dispatch2",
+    "accessibility",
+    "accessibility-sys",
+    "screencapturekit",
+    "hitoolbox",
     "core-foundation",
     "core-graphics",
     "cocoa",
@@ -315,13 +334,31 @@ fn run_verify_deps() -> Result<(), String> {
     )?;
     violations.extend(verify_cli_tree_output(&cli_tree_output));
 
+    let watchdog_tree_output = run_cmd_capture(
+        &cargo,
+        &[
+            "tree",
+            "-p",
+            "aero-watchdog",
+            "--target",
+            "all",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ],
+    )?;
+    violations.extend(verify_watchdog_tree_output(&watchdog_tree_output));
+
     violations.extend(verify_pure_crate_targets_and_zero_unsafe(&metadata));
     violations.extend(verify_clippy_ban_configs(&metadata.workspace_root));
     violations.extend(verify_unsafe_safety_comments(&metadata.workspace_root));
 
     if violations.is_empty() {
         println!(
-            "verify-deps: OK (checked DAG, {} pure crates, aero-cli all-target isolation, clippy clock/sleep bans, and // SAFETY: comments)",
+            "verify-deps: OK (checked DAG, {} pure crates, aero-cli & aero-watchdog all-target isolation, clippy clock/sleep bans, and // SAFETY: comments)",
             PURE_CRATES.len()
         );
         Ok(())
@@ -369,6 +406,7 @@ fn allowed_workspace_normal_deps(crate_name: &str) -> Option<&'static [&'static 
         "aero-core" => Some(&["aero-cli-args", "aero-config", "aero-platform"]),
         "aero-ipc" => Some(&["aero-cli-args"]),
         "aero-cli" => Some(&["aero-cli-args", "aero-ipc"]),
+        "aero-watchdog" => Some(&["aero-ipc"]),
         "aero-daemon" => Some(&[
             "aero-core",
             "aero-config",
@@ -447,22 +485,7 @@ fn verify_workspace_metadata(metadata: &CargoMetadata) -> Vec<String> {
             &mut violations,
         );
 
-        if crate_name == "aero-backend-linux-x11" || crate_name == "aero-daemon" {
-            const FORBIDDEN_X11_C_DEPS: &[&str] = &[
-                "xcb",
-                "xkbcommon",
-                "libloading",
-                "dlopen2",
-                "as-raw-xcb-connection",
-            ];
-            for dep_name in collect_transitive(member_id, &pkg_names, &edges, false) {
-                if FORBIDDEN_X11_C_DEPS.contains(&dep_name) {
-                    violations.push(format!(
-                        "Linux X11 crate `{crate_name}` transitively depends on forbidden C-X11/dlopen crate `{dep_name}`"
-                    ));
-                }
-            }
-        }
+        verify_platform_forbidden_deps(crate_name, member_id, &pkg_names, &edges, &mut violations);
 
         if PURE_CRATES.contains(&crate_name) {
             for dep_name in collect_transitive(member_id, &pkg_names, &edges, false) {
@@ -491,6 +514,47 @@ fn verify_workspace_metadata(metadata: &CargoMetadata) -> Vec<String> {
     }
 
     violations
+}
+
+fn verify_platform_forbidden_deps(
+    crate_name: &str,
+    member_id: &str,
+    pkg_names: &BTreeMap<&str, &str>,
+    edges: &BTreeMap<&str, Vec<(&str, bool)>>,
+    violations: &mut Vec<String>,
+) {
+    if crate_name == "aero-backend-linux-x11" || crate_name == "aero-daemon" {
+        const FORBIDDEN_X11_C_DEPS: &[&str] = &[
+            "xcb",
+            "xkbcommon",
+            "libloading",
+            "dlopen2",
+            "as-raw-xcb-connection",
+        ];
+        for dep_name in collect_transitive(member_id, pkg_names, edges, false) {
+            if FORBIDDEN_X11_C_DEPS.contains(&dep_name) {
+                violations.push(format!(
+                    "Linux X11 crate `{crate_name}` transitively depends on forbidden C-X11/dlopen crate `{dep_name}`"
+                ));
+            }
+        }
+    }
+
+    if crate_name == "aero-backend-macos" || crate_name == "aero-daemon" {
+        const FORBIDDEN_MACOS_DEPS: &[&str] = &[
+            "objc2-screen-capture-kit",
+            "screencapturekit",
+            "screen-capture-kit",
+            "hitoolbox",
+        ];
+        for dep_name in collect_transitive(member_id, pkg_names, edges, false) {
+            if FORBIDDEN_MACOS_DEPS.contains(&dep_name) {
+                violations.push(format!(
+                    "macOS/daemon crate `{crate_name}` transitively depends on forbidden crate `{dep_name}` (AGENTS.md §4)"
+                ));
+            }
+        }
+    }
 }
 
 fn verify_direct_workspace_dag(
@@ -560,6 +624,14 @@ fn collect_transitive<'a>(
 }
 
 fn verify_cli_tree_output(tree_stdout: &str) -> Vec<String> {
+    verify_isolated_binary_tree_output("aero-cli", tree_stdout)
+}
+
+fn verify_watchdog_tree_output(tree_stdout: &str) -> Vec<String> {
+    verify_isolated_binary_tree_output("aero-watchdog", tree_stdout)
+}
+
+fn verify_isolated_binary_tree_output(crate_name: &str, tree_stdout: &str) -> Vec<String> {
     let mut violations = Vec::new();
     for line in tree_stdout.lines() {
         let trimmed = line.trim();
@@ -569,12 +641,12 @@ fn verify_cli_tree_output(tree_stdout: &str) -> Vec<String> {
         let Some(pkg_name) = trimmed.split_whitespace().next() else {
             continue;
         };
-        if pkg_name == "aero-cli" {
+        if pkg_name == crate_name {
             continue;
         }
         if matches_forbidden(pkg_name, FORBIDDEN_CLI_EXACT, FORBIDDEN_CLI_PREFIXES) {
             violations.push(format!(
-                "`aero-cli` isolated dependency tree pulls forbidden crate `{pkg_name}`"
+                "`{crate_name}` isolated dependency tree pulls forbidden crate `{pkg_name}`"
             ));
         }
     }
@@ -582,6 +654,7 @@ fn verify_cli_tree_output(tree_stdout: &str) -> Vec<String> {
 }
 
 fn verify_pure_crate_targets_and_zero_unsafe(metadata: &CargoMetadata) -> Vec<String> {
+    const ZERO_UNSAFE_EXTRA_CRATES: &[&str] = &["aero-watchdog"];
     let mut violations = Vec::new();
     let workspace_set: BTreeSet<&str> = metadata
         .workspace_members
@@ -590,7 +663,9 @@ fn verify_pure_crate_targets_and_zero_unsafe(metadata: &CargoMetadata) -> Vec<St
         .collect();
 
     for pkg in &metadata.packages {
-        if !workspace_set.contains(pkg.id.as_str()) || !PURE_CRATES.contains(&pkg.name.as_str()) {
+        let is_pure = PURE_CRATES.contains(&pkg.name.as_str());
+        let is_extra_zero_unsafe = ZERO_UNSAFE_EXTRA_CRATES.contains(&pkg.name.as_str());
+        if !workspace_set.contains(pkg.id.as_str()) || (!is_pure && !is_extra_zero_unsafe) {
             continue;
         }
 
@@ -606,7 +681,7 @@ fn verify_pure_crate_targets_and_zero_unsafe(metadata: &CargoMetadata) -> Vec<St
                             target.src_path.display()
                         ));
                     }
-                    if target.kind.iter().any(|k| k == "lib") {
+                    if is_pure && target.kind.iter().any(|k| k == "lib") {
                         for required_lint in
                             ["clippy::disallowed_methods", "clippy::disallowed_types"]
                         {
@@ -628,7 +703,10 @@ fn verify_pure_crate_targets_and_zero_unsafe(metadata: &CargoMetadata) -> Vec<St
             }
         }
         if checked_targets == 0 {
-            violations.push(format!("pure crate `{}` has no Rust targets", pkg.name));
+            violations.push(format!(
+                "zero-unsafe crate `{}` has no Rust targets",
+                pkg.name
+            ));
         }
 
         let crate_dir = metadata.workspace_root.join("crates").join(&pkg.name);
@@ -641,7 +719,7 @@ fn verify_pure_crate_targets_and_zero_unsafe(metadata: &CargoMetadata) -> Vec<St
                     for tok in tokenize_rust(&source) {
                         if tok.kind == TokenKind::Ident && tok.text == "unsafe" {
                             violations.push(format!(
-                                "pure crate `{}` forbids `unsafe` anywhere, found at {}:{}",
+                                "zero-unsafe crate `{}` forbids `unsafe` anywhere, found at {}:{}",
                                 pkg.name,
                                 file.display(),
                                 tok.line
@@ -1211,7 +1289,19 @@ fn try_read_punct_token(bytes: &[u8], pos: usize, line: usize) -> Option<(usize,
     }
     if matches!(
         byte,
-        b'#' | b'!' | b'[' | b']' | b'(' | b')' | b'{' | b'}' | b',' | b';' | b'.' | b'<' | b'>'
+        b'#' | b'!'
+            | b'['
+            | b']'
+            | b'('
+            | b')'
+            | b'{'
+            | b'}'
+            | b','
+            | b';'
+            | b'.'
+            | b'<'
+            | b'>'
+            | b'='
     ) {
         return Some((
             pos + 1,
@@ -1557,5 +1647,15 @@ pub fn ok_multiline_attr_and_raw_ident() {
             4,
             "expected 4 violations, got lines: {bad_lines:?}"
         );
+    }
+
+    #[test]
+    fn watchdog_tree_rejects_tokio_objc2_and_backend_crates() {
+        let ok_tree = "aero-watchdog v0.1.0\naero-ipc v0.1.0\nserde v1.0.219\n";
+        assert_eq!(verify_watchdog_tree_output(ok_tree), Vec::<String>::new());
+
+        let bad_tree = "aero-watchdog v0.1.0\ntokio v1.43.0\nobjc2-app-kit v0.3.0\naero-backend-macos v0.1.0\n";
+        let violations = verify_watchdog_tree_output(bad_tree);
+        assert_eq!(violations.len(), 3, "got: {violations:?}");
     }
 }

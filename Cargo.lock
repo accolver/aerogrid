@@ -16,6 +16,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aero-backend-macos"
+version = "0.1.0"
+dependencies = [
+ "aero-classify",
+ "aero-platform",
+]
+
+[[package]]
 name = "aero-classify"
 version = "0.1.0"
 dependencies = [
@@ -76,6 +84,7 @@ name = "aero-daemon"
 version = "0.1.0"
 dependencies = [
  "aero-backend-linux-x11",
+ "aero-backend-macos",
  "aero-classify",
  "aero-cli-args",
  "aero-config",
@@ -117,6 +126,14 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror",
+]
+
+[[package]]
+name = "aero-watchdog"
+version = "0.1.0"
+dependencies = [
+ "aero-ipc",
+ "tempfile",
 ]
 
 [[package]]

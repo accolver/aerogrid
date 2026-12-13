@@ -1,0 +1,20 @@
+[package]
+name = "aero-watchdog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "aerospaced-watchdog"
+path = "src/main.rs"
+
+[dependencies]
+aero-ipc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

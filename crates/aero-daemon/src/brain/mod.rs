@@ -1503,6 +1503,16 @@ impl DaemonBrain {
                 new_handle,
             } => {
                 self.handle_window_remapped(old_handle, new_handle);
+                // Transition interrupted `Applying` geometry FSM cleanly to `Idle` (`H5`).
+                let tol = self.tolerance_for_handle(Some(new_handle));
+                let _ = self.geometry_fsm.on_apply_outcome(
+                    &ApplyOutcome::HandleRemapped {
+                        old_handle,
+                        new_handle,
+                    },
+                    tol,
+                    self.now,
+                );
             }
             other => {
                 let tol = self.tolerance_for_handle(outcome_handle(&other));
@@ -2388,18 +2398,42 @@ impl DaemonBrain {
                 }
             } else if !self.hidden_handles.contains(&handle) && !win.is_pending_native_fullscreen()
             {
-                let park_pos = if hide_method == HideMethod::CornerPark {
-                    Some(Point::new(
-                        mon_info.work_area.right().saturating_sub(1),
-                        mon_info.work_area.bottom().saturating_sub(1),
-                    ))
-                } else {
-                    None
-                };
                 let restore_rect = win
                     .last_physical_rect
                     .or(win.floating_rect)
                     .unwrap_or(win.last_restore_rect);
+                let park_pos = if hide_method == HideMethod::CornerPark {
+                    let all_monitors: Vec<MonitorInfo> = self
+                        .world
+                        .monitor_order()
+                        .iter()
+                        .map(|&mk| self.world.monitors()[mk].info.clone())
+                        .collect();
+                    let win_size = match win.manageability {
+                        Manageability::Clamped { min_size } => aero_platform::Size::new(
+                            restore_rect.width.max(min_size.width),
+                            restore_rect.height.max(min_size.height),
+                        ),
+                        _ => aero_platform::Size::new(restore_rect.width, restore_rect.height),
+                    };
+                    Some(
+                        self.backend
+                            .plan_corner_park_position(
+                                mon_info,
+                                &all_monitors,
+                                win_size,
+                                &win.app_id,
+                            )
+                            .unwrap_or_else(|| {
+                                Point::new(
+                                    mon_info.work_area.right().saturating_sub(1),
+                                    mon_info.work_area.bottom().saturating_sub(1),
+                                )
+                            }),
+                    )
+                } else {
+                    None
+                };
                 self.hidden_handles.insert(handle);
                 self.geometry_fsm.on_hide(handle, tx_gen);
                 if diff.suppress_focus_from_hiding.len() < 8 {

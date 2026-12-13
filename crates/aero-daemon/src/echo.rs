@@ -495,10 +495,18 @@ impl GeometryEchoFsm {
                 new_handle,
             } => {
                 self.remap_handle(*old_handle, *new_handle);
+                // Per `TDD.md §6.3 B` (`Applying --> Idle : HandleRemapped`), only clear active
+                // `Applying` / `Settling` states; preserve `Hidden`, `Clamped`, `UserManipulating`,
+                // and `Idle`'s `last_expected_rect` across background tab switches (`H2`).
                 if let Some(entry) = self.windows.get_mut(new_handle) {
-                    entry.state = GeometryState::Idle {
-                        last_expected_rect: None,
-                    };
+                    if matches!(
+                        entry.state,
+                        GeometryState::Applying { .. } | GeometryState::Settling { .. }
+                    ) {
+                        entry.state = GeometryState::Idle {
+                            last_expected_rect: None,
+                        };
+                    }
                 }
                 GeometryOutcomeAction::None
             }
@@ -943,5 +951,51 @@ mod tests {
         assert!(!fsm.should_fire_ffm(Point::new(201, 200), SimInstant(120_000)));
         // >= 2px motion post-cooldown DOES fire FFM!
         assert!(fsm.should_fire_ffm(Point::new(202, 200), SimInstant(121_000)));
+    }
+
+    #[test]
+    fn handle_remapped_preserves_hidden_and_clamped_while_clearing_applying() {
+        let mut fsm = GeometryEchoFsm::new();
+        let h_hidden = PlatformWindowHandle(10);
+        let h_hidden_new = PlatformWindowHandle(11);
+        fsm.on_hide(h_hidden, 1);
+        let _ = fsm.on_apply_outcome(
+            &ApplyOutcome::HandleRemapped {
+                old_handle: h_hidden,
+                new_handle: h_hidden_new,
+            },
+            2,
+            SimInstant(10_000),
+        );
+        assert!(matches!(
+            fsm.state(h_hidden_new),
+            Some(GeometryState::Hidden { .. })
+        ));
+
+        let h_apply = PlatformWindowHandle(20);
+        let h_apply_new = PlatformWindowHandle(21);
+        assert!(fsm.prepare_set_frame(SetFrameRequest {
+            handle: h_apply,
+            tx_gen: 2,
+            req_rect: Rect::new(0, 0, 800, 600),
+            prev_rect: None,
+            cross_dpi: false,
+            tolerance: 2,
+            now: SimInstant(20_000),
+        }));
+        let _ = fsm.on_apply_outcome(
+            &ApplyOutcome::HandleRemapped {
+                old_handle: h_apply,
+                new_handle: h_apply_new,
+            },
+            2,
+            SimInstant(21_000),
+        );
+        assert!(matches!(
+            fsm.state(h_apply_new),
+            Some(GeometryState::Idle {
+                last_expected_rect: None
+            })
+        ));
     }
 }

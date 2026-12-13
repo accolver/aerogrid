@@ -165,30 +165,208 @@ fn read_capped_stdin<R: BufRead>(
 }
 
 fn run_local_recover_windows() -> i32 {
-    let daemon_bin = std::env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            let sibling = exe.with_file_name(if cfg!(windows) {
-                "aerospaced.exe"
-            } else {
-                "aerospaced"
-            });
-            sibling.is_file().then_some(sibling)
-        })
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(if cfg!(windows) {
-                "aerospaced.exe"
-            } else {
-                "aerospaced"
-            })
-        });
+    #[cfg(unix)]
+    {
+        run_local_recover_windows_unix()
+    }
+    #[cfg(not(unix))]
+    {
+        let exe = std::env::current_exe().ok();
+        let target = aero_ipc::resolve_cli_recovery_launch(exe.as_deref(), None);
+        let daemon_bin = match target {
+            aero_ipc::RecoveryLaunchTarget::DaemonBinary(p)
+            | aero_ipc::RecoveryLaunchTarget::MacOsAppBundle(p) => p,
+        };
+        match Command::new(&daemon_bin).arg("--recover-only").status() {
+            Ok(status) => status.code().unwrap_or(ExitCode::Error.as_i32()),
+            Err(err) => {
+                eprintln!(
+                    "ERROR: failed to launch '{}' --recover-only: {err}",
+                    daemon_bin.display()
+                );
+                ExitCode::Error.as_i32()
+            }
+        }
+    }
+}
 
-    match Command::new(&daemon_bin).arg("--recover-only").status() {
-        Ok(status) => status.code().unwrap_or(ExitCode::Error.as_i32()),
+#[cfg(unix)]
+fn wait_recovery_child_bounded(
+    child: &mut std::process::Child,
+    max_wait: std::time::Duration,
+    target: &aero_ipc::RecoveryLaunchTarget,
+) -> Result<std::process::ExitStatus, i32> {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (_tx, rx) = mpsc::channel::<()>();
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    eprintln!("ERROR: recovery process timed out after 15s ({target:?})");
+                    return Err(ExitCode::Error.as_i32());
+                }
+                let _ = rx.recv_timeout(Duration::from_millis(20));
+            }
+            Err(err) => {
+                eprintln!("ERROR: failed waiting for recovery process: {err}");
+                return Err(ExitCode::Error.as_i32());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn emit_recovery_fallback(
+    child: &mut std::process::Child,
+    exit_status: std::process::ExitStatus,
+    target: &aero_ipc::RecoveryLaunchTarget,
+    status_path: &std::path::Path,
+) -> i32 {
+    use std::io::Read;
+
+    let mut stdout_buf = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        let _ = out
+            .take(aero_ipc::MAX_RECOVERY_STATUS_BYTES as u64)
+            .read_to_end(&mut stdout_buf);
+    }
+    let mut stderr_buf = Vec::new();
+    if let Some(err_stream) = child.stderr.take() {
+        let _ = err_stream
+            .take(aero_ipc::MAX_RECOVERY_STATUS_BYTES as u64)
+            .read_to_end(&mut stderr_buf);
+    }
+    let stdout = String::from_utf8_lossy(&stdout_buf);
+    let stderr = String::from_utf8_lossy(&stderr_buf);
+    if !stdout.is_empty() {
+        print!("{stdout}");
+    }
+    if !stderr.is_empty() {
+        eprint!("{stderr}");
+    }
+    if matches!(target, aero_ipc::RecoveryLaunchTarget::MacOsAppBundle(_)) {
+        eprintln!(
+            "ERROR: macOS recovery bundle exited without writing status file '{}'",
+            status_path.display()
+        );
+        return ExitCode::Error.as_i32();
+    }
+    exit_status.code().unwrap_or(ExitCode::Error.as_i32())
+}
+
+#[cfg(unix)]
+fn run_local_recover_windows_unix() -> i32 {
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use aero_ipc::unix_sec::{
+        read_private_file_0600_bounded, resolve_current_user_home_dir, resolve_private_state_dir,
+    };
+    use aero_ipc::{
+        MAX_RECOVERY_STATUS_BYTES, RecoveryLaunchTarget, RecoveryStatusReport,
+        resolve_cli_recovery_launch,
+    };
+
+    struct StatusFileGuard(PathBuf);
+    impl Drop for StatusFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let state_dir = match resolve_private_state_dir() {
+        Ok(dir) => dir,
         Err(err) => {
+            eprintln!("ERROR: cannot resolve private state directory for recovery: {err}");
+            return ExitCode::Error.as_i32();
+        }
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let status_path = state_dir.join(format!("recover-{}-{nanos}.json", std::process::id()));
+    let _ = std::fs::remove_file(&status_path);
+    let _guard = StatusFileGuard(status_path.clone());
+
+    let exe = std::env::current_exe().ok();
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty() && std::path::Path::new(v).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| resolve_current_user_home_dir().ok());
+    let target = resolve_cli_recovery_launch(exe.as_deref(), home.as_deref());
+
+    let mut cmd = match &target {
+        RecoveryLaunchTarget::MacOsAppBundle(bundle) => {
+            if !bundle.is_absolute() {
+                eprintln!(
+                    "ERROR: refusing non-absolute macOS app bundle path '{}'",
+                    bundle.display()
+                );
+                return ExitCode::Error.as_i32();
+            }
+            let mut c = Command::new("/usr/bin/open");
+            c.args(["-g", "-n", "-W"])
+                .arg(bundle)
+                .args(["--args", "--recover-only", "--status-file"])
+                .arg(&status_path);
+            c
+        }
+        RecoveryLaunchTarget::DaemonBinary(bin) => {
+            let mut c = Command::new(bin);
+            c.args(["--recover-only", "--status-file"])
+                .arg(&status_path);
+            c
+        }
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("ERROR: failed to launch recovery ({target:?}): {err}");
+            return ExitCode::Error.as_i32();
+        }
+    };
+
+    let exit_status =
+        match wait_recovery_child_bounded(&mut child, Duration::from_secs(15), &target) {
+            Ok(status) => status,
+            Err(code) => return code,
+        };
+
+    match read_private_file_0600_bounded(&status_path, MAX_RECOVERY_STATUS_BYTES) {
+        Ok(bytes) => match RecoveryStatusReport::from_json_bytes(&bytes) {
+            Ok(report) => {
+                if report.ok {
+                    println!("{}", report.message);
+                } else {
+                    eprintln!("ERROR: {}", report.message);
+                }
+                report.exit_code
+            }
+            Err(err) => {
+                eprintln!("ERROR: {err}");
+                ExitCode::Error.as_i32()
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            emit_recovery_fallback(&mut child, exit_status, &target, &status_path)
+        }
+        Err(err) => {
+            // Hard-fail on PermissionDenied (symlink/wrong mode/FIFO) or InvalidData (>64 KiB, `M6`)!
             eprintln!(
-                "ERROR: failed to launch '{}' --recover-only: {err}",
-                daemon_bin.display()
+                "ERROR: invalid recovery status file '{}': {err}",
+                status_path.display()
             );
             ExitCode::Error.as_i32()
         }

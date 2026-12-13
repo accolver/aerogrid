@@ -1867,3 +1867,420 @@ async fn read_only_daemon_never_starts_watcher_and_symlink_retarget_recreates_wa
     handle.request_shutdown();
     let _ = srv.await;
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn brain_with_macos_engine_aligns_zoom_wal_corner_park_handle_remap_and_desktop_focus() {
+    use std::sync::Mutex;
+
+    use aero_backend_macos::{
+        AppKitRect, AxCallResult, AxErrorCode, CarbonHotkeySpec, DiscoveredMacOsWindow,
+        MacOsEngine, MacOsEngineConfig, MacOsSystemDriver, ObservedTabWindow, RawMacOsDisplay,
+        ZOOM_BUNDLE_ID, normalize_macos_monitors,
+    };
+    use aero_classify::macos::{
+        AxAttr, AxButtonState, AxNativeTabGroupFingerprint, MacosActivationPolicy, MacosAxSnapshot,
+        MacosHiddenAppPolicy,
+    };
+    use aero_platform::{Clock, PlatformError, Size, VolumeOp};
+
+    struct TestMacDriver {
+        frames: Mutex<BTreeMap<PlatformWindowHandle, Rect>>,
+        parked_calls: Mutex<Vec<(PlatformWindowHandle, Point)>>,
+    }
+
+    impl TestMacDriver {
+        fn new() -> Self {
+            Self {
+                frames: Mutex::new(BTreeMap::new()),
+                parked_calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl MacOsSystemDriver for TestMacDriver {
+        fn is_left_mouse_button_down(&self) -> bool {
+            false
+        }
+        fn cg_window_layer_snapshot(&self) -> Vec<(u32, i32)> {
+            vec![(101, 0), (102, 0)]
+        }
+        fn macos_version(&self) -> Option<(u32, u32)> {
+            Some((15, 2))
+        }
+        fn replace_carbon_hotkeys(
+            &self,
+            _specs: &[CarbonHotkeySpec],
+        ) -> Vec<(CarbonHotkeySpec, i32)> {
+            Vec::new()
+        }
+        fn ax_get_enhanced_user_interface(&self, _pid: u32) -> AxCallResult<bool> {
+            AxCallResult::ok(false, 50)
+        }
+        fn ax_set_enhanced_user_interface(&self, _pid: u32, _enabled: bool) -> AxCallResult<()> {
+            AxCallResult::ok((), 50)
+        }
+        fn ax_set_window_size(
+            &self,
+            _pid: u32,
+            handle: PlatformWindowHandle,
+            size: Size,
+        ) -> AxCallResult<()> {
+            if let Ok(mut g) = self.frames.lock() {
+                let e = g.entry(handle).or_default();
+                e.width = size.width;
+                e.height = size.height;
+            }
+            AxCallResult::ok((), 50)
+        }
+        fn ax_set_window_position(
+            &self,
+            _pid: u32,
+            handle: PlatformWindowHandle,
+            origin: Point,
+        ) -> AxCallResult<()> {
+            if let Ok(mut g) = self.frames.lock() {
+                let e = g.entry(handle).or_default();
+                e.x = origin.x;
+                e.y = origin.y;
+            }
+            if let Ok(mut calls) = self.parked_calls.lock() {
+                calls.push((handle, origin));
+            }
+            AxCallResult::ok((), 50)
+        }
+        fn ax_get_window_frame(
+            &self,
+            _pid: u32,
+            handle: PlatformWindowHandle,
+        ) -> AxCallResult<Rect> {
+            match self
+                .frames
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&handle).copied())
+            {
+                Some(r) => AxCallResult::ok(r, 50),
+                None => AxCallResult::err(AxErrorCode::InvalidUIElement, 50),
+            }
+        }
+        fn ax_raise_and_make_main(
+            &self,
+            _pid: u32,
+            _handle: PlatformWindowHandle,
+        ) -> AxCallResult<()> {
+            AxCallResult::ok((), 50)
+        }
+        fn ax_close_window(
+            &self,
+            _pid: u32,
+            _h: PlatformWindowHandle,
+            _q: bool,
+        ) -> AxCallResult<bool> {
+            AxCallResult::ok(true, 50)
+        }
+        fn ax_fetch_window_title(
+            &self,
+            _pid: u32,
+            _h: PlatformWindowHandle,
+        ) -> AxCallResult<Option<String>> {
+            AxCallResult::ok(Some("Zoom".to_owned()), 50)
+        }
+        fn ax_dump_window_debug_info(
+            &self,
+            _pid: u32,
+            _h: PlatformWindowHandle,
+        ) -> AxCallResult<String> {
+            AxCallResult::ok("ok".to_owned(), 50)
+        }
+        fn ax_unsubscribe_window(&self, _pid: u32, _h: PlatformWindowHandle) {}
+        fn ax_subscribe_window(&self, _pid: u32, _h: PlatformWindowHandle) {}
+        fn activate_app_on_main_thread(
+            &self,
+            _pid: u32,
+            _gen: u64,
+            still_current: Box<dyn FnOnce() -> bool + Send>,
+        ) -> bool {
+            still_current()
+        }
+        fn warp_pointer(&self, _point: Point) {}
+        fn query_pointer_position(&self) -> Result<Point, PlatformError> {
+            Ok(Point::new(0, 0))
+        }
+        fn adjust_volume(
+            &self,
+            _op: VolumeOp,
+        ) -> Result<(Option<u8>, Option<bool>), PlatformError> {
+            Ok((Some(50), Some(false)))
+        }
+        fn set_login_item(&self, enabled: bool) -> Result<bool, PlatformError> {
+            Ok(enabled)
+        }
+        fn process_start_time_us(&self, _pid: u32) -> Option<u64> {
+            Some(99_000)
+        }
+    }
+
+    // Two side-by-side equal-height monitors: left monitor `(-1920, 0, 1920, 1080)` must choose
+    // `BottomLeft` so hidden windows never bleed onto the right display!
+    let monitors = normalize_macos_monitors(&[
+        RawMacOsDisplay {
+            cg_display_id: 2,
+            name: "Left".to_owned(),
+            appkit_frame: AppKitRect::new(-1920.0, 0.0, 1920.0, 1080.0),
+            appkit_visible_frame: AppKitRect::new(-1920.0, 0.0, 1920.0, 1055.0),
+            backing_scale_factor: 1.0,
+        },
+        RawMacOsDisplay {
+            cg_display_id: 1,
+            name: "Primary".to_owned(),
+            appkit_frame: AppKitRect::new(0.0, 0.0, 1920.0, 1080.0),
+            appkit_visible_frame: AppKitRect::new(0.0, 0.0, 1920.0, 1055.0),
+            backing_scale_factor: 2.0,
+        },
+    ]);
+    assert_eq!(monitors[0].rect, Rect::new(-1920, 0, 1920, 1080));
+    assert_eq!(monitors[1].rect, Rect::new(0, 0, 1920, 1080));
+
+    let driver = Arc::new(TestMacDriver::new());
+    let clock = Arc::new(SimClock::new(1_000));
+    let event_buf: Arc<Mutex<Vec<PlatformEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_ref = Arc::clone(&event_buf);
+
+    assert_eq!(
+        MacOsEngine::<TestMacDriver>::macos_capabilities(),
+        TargetProfile::MacOs.default_capabilities(),
+        "MacOsEngine capabilities MUST match TargetProfile::MacOs and TDD.md §6.1 (`H1`)"
+    );
+
+    let engine = Arc::new(MacOsEngine::new(
+        Arc::clone(&driver),
+        clock.clone(),
+        Arc::new(move |ev| {
+            if let Ok(mut g) = ev_ref.lock() {
+                g.push(ev);
+            }
+        }),
+        MacOsEngineConfig {
+            self_pid: 9999,
+            experimental_native_tabs: true,
+            hidden_app_policy: MacosHiddenAppPolicy::ParkHiddenApps,
+            initial_monitors: monitors.clone(),
+        },
+    ));
+
+    let wal = Arc::new(FaultWalWriter::new());
+    let coord = Arc::new(PlanCoordinator::new(
+        engine.clone(),
+        wal.clone(),
+        PlanCoordinatorConfig::default(),
+    ));
+    let hub = SubscriberHub::new();
+    let cfg = parse_config_str(
+        "config-version = 2\npersistent-workspaces = ['1', '2', '3']\n[mode.main.binding]\nalt-1 = 'workspace 1'\nalt-2 = 'workspace 2'\nalt-3 = 'workspace 3'\n",
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: Some(true),
+        },
+    )
+    .active_config()
+    .clone();
+
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: cfg,
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: monitors.clone(),
+            read_only: false,
+            server_version_and_hash: "0.2.0-test".to_owned(),
+            sync_plan_execution: true,
+        },
+        engine.clone(),
+        coord,
+        hub,
+        clock.now(),
+    );
+
+    let drain_engine_events = |buf: &Arc<Mutex<Vec<PlatformEvent>>>| -> Vec<PlatformEvent> {
+        buf.lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    };
+
+    // Focus left monitor (`monitors[0]` at `(-1920, 0)`) by switching to workspace `"1"`.
+    let t0 = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        1,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "1".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t0,
+    );
+    brain.drain_all(t0);
+    let _ = drain_engine_events(&event_buf);
+
+    // Discover Zoom window 101 through the real `MacOsEngine` -> `aero-classify::macos` pipeline!
+    let h101 = PlatformWindowHandle(101);
+    if let Ok(mut g) = driver.frames.lock() {
+        g.insert(h101, Rect::new(-1920, 25, 1920, 1054));
+    }
+    let tab_fp = AxNativeTabGroupFingerprint {
+        ax_subrole: "AXStandardWindow".to_owned(),
+        has_close_button: true,
+        has_fullscreen_button: true,
+        has_minimize_button: true,
+    };
+    let zoom_snapshot = MacosAxSnapshot {
+        cg_window_id: 101,
+        bundle_id: Some(ZOOM_BUNDLE_ID.to_owned()),
+        activation_policy: MacosActivationPolicy::Regular,
+        subrole: AxAttr::Present("AXStandardWindow".to_owned()),
+        title: AxAttr::Present("Zoom Meeting".to_owned()),
+        is_fullscreen: AxAttr::Present(false),
+        is_minimized: AxAttr::Present(false),
+        close_button: AxButtonState::present(true),
+        fullscreen_button: AxButtonState::present(true),
+        zoom_button: AxButtonState::present(true),
+        minimize_button: AxButtonState::present(true),
+        ..MacosAxSnapshot::default()
+    };
+    assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+        pid: 700,
+        app_id: ZOOM_BUNDLE_ID.to_owned(),
+        app_name: "zoom.us".to_owned(),
+        title: "Zoom Meeting".to_owned(),
+        frame: Rect::new(-1920, 25, 1920, 1054),
+        app_is_hidden: false,
+        snapshot: zoom_snapshot,
+        tab_fingerprint: Some(tab_fp.clone()),
+    }));
+    let t1 = clock.advance_ms(1);
+    for ev in drain_engine_events(&event_buf) {
+        brain.push_platform_event(ev);
+    }
+    brain.drain_all(t1);
+    // Feed initial layout apply outcomes back cleanly.
+    let t1b = clock.advance_ms(1);
+    for ev in drain_engine_events(&event_buf) {
+        brain.push_platform_event(ev);
+    }
+    brain.drain_all(t1b);
+
+    // Switch left monitor from workspace `"1"` to empty workspace `"3"` -> Zoom hides at `BottomLeft`
+    // with `0px` offset: `x = -1920 - 1920 = -3840`, `y = 25 + 1055 = 1080`!
+    // BOTH WAL `parked_corner_pos` AND `MacOsEngine`'s `ax_set_position` MUST agree (`C2`, `C3`)!
+    let t2 = clock.advance_ms(2);
+    brain.submit_ipc_request(
+        2,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "3".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t2,
+    );
+    brain.drain_all(t2);
+
+    // Feed MacOsEngine's emitted FocusApplied(target: None) back into Brain -> settles FocusEchoFsm (`H7`)!
+    let t3 = clock.advance_ms(1);
+    for ev in drain_engine_events(&event_buf) {
+        brain.push_platform_event(ev);
+    }
+    brain.drain_all(t3);
+    assert!(
+        brain
+            .focus_fsm()
+            .expectation()
+            .is_some_and(|e| e.settled_until.is_some() && e.target.is_none()),
+        "empty workspace desktop focus MUST settle FocusEchoFsm immediately via FocusApplied(None) (`H7`), got: {:?}",
+        brain.focus_fsm().expectation()
+    );
+
+    let wal_doc = wal
+        .latest()
+        .unwrap_or_else(|| panic!("expected WAL document after hide"));
+    let zoom_entry = wal_doc
+        .payload
+        .entries
+        .iter()
+        .find(|e| e.handle == h101)
+        .unwrap_or_else(|| panic!("expected Zoom entry in WAL: {wal_doc:?}"));
+    // Left monitor work_area = (-1920, 25, 1920, 1055), tiled Zoom width = 1920 -> BottomLeft 0px offset = (-3840, 1080)!
+    assert_eq!(
+        zoom_entry.parked_corner_pos,
+        Some(Point::new(-3840, 1080)),
+        "WAL parked_corner_pos MUST match MacOsEngine's BottomLeft Zoom 0px offset (`C2`, `C3`)"
+    );
+    let parked_calls = driver
+        .parked_calls
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    assert!(
+        parked_calls.contains(&(h101, Point::new(-3840, 1080))),
+        "MacOsEngine driver MUST have parked Zoom at exact WAL point (-3840, 1080); calls: {parked_calls:?}"
+    );
+
+    // Test `H5`: switch back to workspace `"1"` (enters `Applying`), then trigger real native tab
+    // remap via `MacOsEngine::on_native_tab_focused` -> emits `WindowHandleRemapped` +
+    // `WindowTitleChanged` + `ApplyOutcome::HandleRemapped`, transitioning `GeometryEchoFsm` cleanly
+    // to `Idle` on the new handle without 350ms timeout!
+    let t4 = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        3,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "1".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t4,
+    );
+    brain.drain_all(t4);
+    let _ = drain_engine_events(&event_buf);
+
+    let h102 = PlatformWindowHandle(102);
+    if let Ok(mut g) = driver.frames.lock() {
+        g.insert(h102, Rect::new(-1920, 25, 1920, 1054));
+    }
+    assert!(engine.on_main_window_changed(
+        700,
+        &[ObservedTabWindow {
+            cg_window_id: 102,
+            title: "Zoom Tab 2".to_owned(),
+            fingerprint: tab_fp,
+        }],
+    ));
+    let t5 = clock.advance_ms(1);
+    for ev in drain_engine_events(&event_buf) {
+        brain.push_platform_event(ev);
+    }
+    brain.drain_all(t5);
+    assert!(
+        matches!(
+            brain.geometry_fsm().state(h102),
+            Some(GeometryState::Idle { .. })
+        ),
+        "ApplyOutcome::HandleRemapped MUST transition GeometryEchoFsm to Idle (`H5`), got: {:?}",
+        brain.geometry_fsm().state(h102)
+    );
+    assert_eq!(
+        brain
+            .world()
+            .window_by_handle(h102)
+            .map(|wk| brain.world().windows()[wk].title.as_str()),
+        Some("Zoom Tab 2"),
+        "native tab remap MUST also propagate WindowTitleChanged to WorldState (`H5`)"
+    );
+}

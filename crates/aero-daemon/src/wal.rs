@@ -90,16 +90,14 @@ pub fn compute_payload_blake3_hex(payload: &WalPayload) -> Result<String, WalErr
 }
 
 /// Resolves the platform-canonical WAL path (`TDD.md §10.2`, never `$TMPDIR` or `/tmp`).
+///
+/// Rejects empty or relative `HOME` / `XDG_STATE_HOME` values and falls back to `getpwuid_r` on
+/// Unix when `HOME` is unset/empty/relative (`M2`).
 pub fn resolve_default_wal_path() -> io::Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var_os("HOME").ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "HOME is unset; cannot resolve macOS WAL path",
-            )
-        })?;
-        Ok(PathBuf::from(home)
+        let home = resolve_unix_wal_home()?;
+        Ok(home
             .join("Library")
             .join("Application Support")
             .join("io.aerospace-rs")
@@ -107,12 +105,14 @@ pub fn resolve_default_wal_path() -> io::Result<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "LOCALAPPDATA is unset; cannot resolve Windows WAL path",
-            )
-        })?;
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "LOCALAPPDATA is unset or relative; cannot resolve Windows WAL path",
+                )
+            })?;
         Ok(PathBuf::from(local_app_data)
             .join("AeroSpaceRS")
             .join("recovery.json"))
@@ -120,19 +120,22 @@ pub fn resolve_default_wal_path() -> io::Result<PathBuf> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let state_base = match std::env::var_os("XDG_STATE_HOME") {
-            Some(v) if !v.is_empty() => PathBuf::from(v),
-            _ => {
-                let home = std::env::var_os("HOME").ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "HOME is unset; cannot resolve Linux WAL path",
-                    )
-                })?;
-                PathBuf::from(home).join(".local").join("state")
-            }
+            Some(v) if !v.is_empty() && Path::new(&v).is_absolute() => PathBuf::from(v),
+            _ => resolve_unix_wal_home()?.join(".local").join("state"),
         };
         Ok(state_base.join("aerospace-rs").join("recovery.json"))
     }
+}
+
+#[cfg(unix)]
+fn resolve_unix_wal_home() -> io::Result<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(&home);
+        if !home.is_empty() && path.is_absolute() {
+            return Ok(path);
+        }
+    }
+    aero_ipc::unix_sec::resolve_current_user_home_dir()
 }
 
 /// Best-effort OS boot identifier stored in `recovery.json` so stale journals from prior boots

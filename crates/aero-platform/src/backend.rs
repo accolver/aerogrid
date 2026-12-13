@@ -299,6 +299,21 @@ pub enum PlatformEvent {
 pub trait PlatformBackend: Send + Sync {
     fn capabilities(&self) -> BackendCapabilities;
 
+    /// Pure zero-RPC corner-park coordinate planner (`TDD.md §6.1, §7.3.4`).
+    ///
+    /// Keeps `WindowHideOp.park_position` and pre-hide WAL `RecoveryEntry.parked_corner_pos`
+    /// identical on macOS (honoring adjacent-monitor/Dock avoidance and the `us.zoom.xos` 0px
+    /// corner offset). Returns `None` on backends that do not corner-park.
+    fn plan_corner_park_position(
+        &self,
+        _monitor: &MonitorInfo,
+        _all_monitors: &[MonitorInfo],
+        _window_size: Size,
+        _app_id: &str,
+    ) -> Option<Point> {
+        None
+    }
+
     fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>);
     fn dispatch_hide_and_focus(
         &self,

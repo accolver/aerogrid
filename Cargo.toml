@@ -8,6 +8,8 @@ members = [
     "crates/aero-core",
     "crates/aero-ipc",
     "crates/aero-backend-linux-x11",
+    "crates/aero-backend-macos",
+    "crates/aero-watchdog",
     "crates/aero-daemon",
     "crates/aero-cli",
     "xtask",
@@ -22,6 +24,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 aero-backend-linux-x11 = { path = "crates/aero-backend-linux-x11" }
+aero-backend-macos = { path = "crates/aero-backend-macos" }
 aero-classify = { path = "crates/aero-classify" }
 aero-cli-args = { path = "crates/aero-cli-args" }
 aero-config = { path = "crates/aero-config" }

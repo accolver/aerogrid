@@ -120,6 +120,8 @@ rules:
       include:
         - "crates/aero-ipc/src/**"
         - "crates/aero-daemon/src/**"
+        - "crates/aero-watchdog/src/**"
+        - "crates/aero-cli/src/**"
         - "crates/aero-backend-macos/src/**"
     patterns:
       - pattern-not-inside: |
@@ -135,6 +137,60 @@ rules:
           - pattern: env::var("TMPDIR")
           - pattern: std::env::var_os("TMPDIR")
           - pattern: env::var_os("TMPDIR")
+
+  - id: aerospace.rust.macos-unsafe-open
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Never invoke bare `Command::new("open")` (PATH-hijackable) or pass `"-a"`/`"-b"` (including
+      combined short flags like `"-ga"`) to `/usr/bin/open` (ambiguous LaunchServices lookup).
+      Always invoke `/usr/bin/open` with `-g -n -W` and an exact canonical absolute `.app` bundle
+      path (TDD.md §10.2).
+    metadata:
+      category: security
+      cwe: "CWE-426: Untrusted Search Path"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**"
+    patterns:
+      - pattern-not-inside: |
+          #[cfg(test)]
+          mod $MOD {
+            ...
+          }
+      - pattern-either:
+          - pattern: Command::new("open")
+          - pattern: std::process::Command::new("open")
+          - patterns:
+              - pattern-either:
+                  - pattern: Command::new("/usr/bin/open").arg($FLAG)
+                  - pattern: std::process::Command::new("/usr/bin/open").arg($FLAG)
+                  - pattern: Command::new("/usr/bin/open").args([..., $FLAG, ...])
+                  - pattern: std::process::Command::new("/usr/bin/open").args([..., $FLAG, ...])
+              - metavariable-regex:
+                  metavariable: $FLAG
+                  regex: '^"-[a-zA-Z]*[ab][a-zA-Z]*"$'
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      let mut $CMD = Command::new("/usr/bin/open");
+                      ...
+                  - pattern-inside: |
+                      let $CMD = Command::new("/usr/bin/open");
+                      ...
+                  - pattern-inside: |
+                      let mut $CMD = std::process::Command::new("/usr/bin/open");
+                      ...
+                  - pattern-inside: |
+                      let $CMD = std::process::Command::new("/usr/bin/open");
+                      ...
+              - pattern-either:
+                  - pattern: $CMD.arg($FLAG)
+                  - pattern: $CMD.args([..., $FLAG, ...])
+              - metavariable-regex:
+                  metavariable: $FLAG
+                  regex: '^"-[a-zA-Z]*[ab][a-zA-Z]*"$'
 
   - id: aerospace.rust.tokio-mpsc-subscriber
     languages: [rust]
