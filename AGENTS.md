@@ -1,6 +1,6 @@
 # AGENTS.md — Engineering Rules & Best Practices for AI Coding Assistants
 
-This repository (`aerospace-rs`) is a single-repo, cross-platform Rust tiling window manager mimicking [`nikitabobko/AeroSpace`](https://github.com/nikitabobko/AeroSpace) across **macOS (first) → Linux (X11 & Wayland) → Windows**.
+This repository (**AeroGrid**, `github.com/accolver/aerogrid`) is a single-repo, cross-platform Rust tiling window manager mimicking [`nikitabobko/AeroSpace`](https://github.com/nikitabobko/AeroSpace) across **macOS (first) → Linux (X11 & Wayland) → Windows**.
 
 Every AI coding assistant working in this repository **must** read this file first, followed by [README.md](./README.md) and the relevant sections of [TDD.md](./TDD.md), before designing or writing code.
 

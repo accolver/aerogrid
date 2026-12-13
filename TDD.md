@@ -1,6 +1,7 @@
-# Technical Design Document — AeroSpace Cross-Platform (`aerospace-rs`)
+# Technical Design Document — AeroGrid (`aerogrid`)
 
-- **Status:** **Final Hardened Rev 3** (Implementation-Ready — Hardened Across 2 Adversarial Review Rounds by 9 Specialist Red-Teamers)
+- **Repository:** [`github.com/accolver/aerogrid`](https://github.com/accolver/aerogrid)
+- **Status:** **Final Hardened Rev 3** (Active Implementation — Hardened Across 2 Adversarial Review Rounds by 9 Specialist Red-Teamers)
 - **Target Platforms & Delivery Order:** **macOS 13+** (first) → **Linux X11 & Wayland (GNOME 46–51, KDE Plasma 6)** (second) → **Windows 10 1809+ / Windows 11** (third)
 - **Upstream Baseline Audited:** [`nikitabobko/AeroSpace`](https://github.com/nikitabobko/AeroSpace) commit `a35cf19` (45 commands, 26 config root keys, `config-version = 1 | 2`, 137 `axDumps/` fixtures)
 - **Companion Document:** [README.md](./README.md)
@@ -28,7 +29,7 @@
 ## 1. Overview, Goals, Non-Goals & Upstream Divergence Allowlist
 
 ### 1.1 Architectural Mandate (Alternative A)
-`aerospace-rs` implements a **single pure-Rust window-management core** (`aero-core`) paired with thin, OS-native platform backends behind an asynchronous `PlatformBackend` trait.
+**AeroGrid** (`aerogrid`, internal crate namespace `aero-*`) implements a **single pure-Rust window-management core** (`aero-core`) paired with thin, OS-native platform backends behind an asynchronous `PlatformBackend` trait.
 
 - **Hard Separation Invariant:** `aero-core`, `aero-config`, `aero-cli-args`, `aero-classify`, and `aero-platform` MUST compile with zero platform-windowing FFI dependencies, zero wall-clock reads (strictly injected `SimInstant`), and zero syscalls on every target OS. Platform backend crates MUST NOT own tiling tree state, normalization logic, workspace rules, DPI gap/resize math, or layout geometry.
 - **Why Alternative A over Alternatives B/C:**
@@ -46,7 +47,7 @@
 
 Every intentional behavioral divergence from upstream `nikitabobko/AeroSpace` (`a35cf19`) is locked here as the **Layer 3 Differential Oracle Allowlist**:
 
-| Area | Upstream Behavior (`a35cf19`) | `aerospace-rs` Design | Oracle Classification |
+| Area | Upstream Behavior (`a35cf19`) | AeroGrid Design | Oracle Classification |
 |---|---|---|---|
 | Tree typing & global state | Untyped `TreeNode` class + 239-line runtime `getChildParentRelation()` `die()` + `@MainActor` globals | Typed `SlotMap` arenas + closed `WindowPlacement` enum inside owned `WorldState: Clone + Send` | **Structural** (identical observable behavior) |
 | Concurrency & reentrancy | Reentrant `@MainActor` `async/await` sessions (`refresh.swift:198` hotfix) | 2-Lane Brain actor (immediate OS Causal Queue + serialized `ShellTransaction` lane) + off-thread `PlanCoordinator` & OS workers | **Bug Fix** (eliminates mid-layout GC & AST races) |

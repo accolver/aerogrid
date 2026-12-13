@@ -1,8 +1,17 @@
-# AeroSpace Cross-Platform (`aerospace-rs`)
+# AeroGrid (`aerogrid`)
 
-> **Status:** Architecture & Design Phase — **Final Hardened Rev 3** (Verified via 2 full adversarial review rounds across 9 specialist red-teamers; see [TDD.md](./TDD.md) for the implementation-ready Technical Design Document)
+> **Status:** Active Implementation — **`v0.1.0` Pure Core + `v0.2.0` macOS Classifier (137 `ax-dumps/`) + `v0.4.0` Pure-Rust Linux X11 Backend** complete and verified (see [TDD.md](./TDD.md) for the canonical Technical Design Document)
 
-A single-repository, cross-platform, i3-inspired tiling window manager written in **Rust** that brings the exact tree paradigm, modal keybindings, CLI/IPC workflow, and `~/.aerospace.toml` configuration of [`nikitabobko/AeroSpace`](https://github.com/nikitabobko/AeroSpace) to **macOS, Linux (X11 & Wayland), and Windows**.
+**AeroGrid** (`github.com/accolver/aerogrid`) is a single-repository, cross-platform, i3-inspired tiling window manager written in **Rust** that brings the exact tree paradigm, modal keybindings, CLI/IPC workflow, and drop-in `~/.aerospace.toml` configuration of [`nikitabobko/AeroSpace`](https://github.com/nikitabobko/AeroSpace) to **macOS, Linux (X11 & Wayland), and Windows**.
+
+> **Quick Start (macOS & Linux):**
+> ```bash
+> git clone https://github.com/accolver/aerogrid.git && cd aerogrid
+> cargo xtask check                                    # fmt, clippy (-D warnings), DAG/SAST, full tests
+> cargo test --workspace --all-targets --all-features  # L1 proptest, L2 snapshots/dumps, L4 adversarial, Linux L5 Xvfb E2E
+> ```
+> - **Linux X11 (live today):** Run `cargo run --bin aerospaced -- --backend x11 --display :0` (or against `Xvfb`/`Xephyr`), then control it with `cargo run --bin aerospace -- list-monitors`.
+> - **macOS (today):** Builds cleanly and runs the entire pure core, CLI/UDS `--mock-backend` daemon, and all 137 upstream `ax-dumps/` macOS classifier tests (`cargo test -p aero-classify`). Native live macOS tiling (`aero-backend-macos` via `objc2` / Carbon / Accessibility APIs) is next (`v0.2.0` Slice 2).
 
 ---
 
@@ -152,10 +161,11 @@ We explicitly carry forward upstream's real-world fixes—rather than rediscover
 ## 6. Repository Structure
 
 ```text
-aerospace-rs/
+aerogrid/
 ├── Cargo.toml
 ├── README.md                        # High-level vision, architecture & roadmap (this file)
 ├── TDD.md                           # Implementation-ready Technical Design Document
+├── AGENTS.md                        # Engineering rules, SAST guardrails & verification policy
 ├── crates/
 │   ├── aero-core/                   # Pure WorldState, SlotMap tree, 3-subpass norm, proportional layout, dual FSMs
 │   ├── aero-cli-args/               # CLI arg parser, embedded shell AST, %{format-var} engine
