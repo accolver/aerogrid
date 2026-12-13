@@ -2302,7 +2302,7 @@ async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_resto
     ));
     let hub = SubscriberHub::new();
     let cfg = parse_config_str(
-        "config-version = 2\npersistent-workspaces = ['1', '2']\n[mode.main.binding]\n",
+        "config-version = 2\npersistent-workspaces = ['1', '2']\nautomatically-unhide-macos-hidden-apps = true\n[mode.main.binding]\n",
         &ParseOptions {
             active_profile: TargetProfile::MacOs,
             ..ParseOptions::default()
@@ -2424,4 +2424,1232 @@ async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_resto
         !backend.is_hidden(h2),
         "late plan queued after wait_in_flight_idle MUST NOT hide windows (`H1`)"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn exec_and_forget_workspace_change_and_after_startup_run_real_processes_and_respect_read_only()
+ {
+    let dir = match tempfile::tempdir() {
+        Ok(d) => d,
+        Err(err) => panic!("tempdir failed: {err}"),
+    };
+    let startup_out = dir.path().join("startup.txt");
+    let ws_out = dir.path().join("ws_change.txt");
+    let eaf_out = dir.path().join("eaf.txt");
+    let ro_out = dir.path().join("ro_should_not_exist.txt");
+
+    let toml = format!(
+        r#"
+config-version = 2
+persistent-workspaces = ['1', '2']
+after-startup-command = ['exec-and-forget printf "%s|%s\n" "$CUSTOM_EXEC_VAR" "${{CARGO_MANIFEST_DIR:-none}}" >> "$STARTUP_OUT"']
+exec-on-workspace-change = ['/bin/sh', '-c', 'printf "%s|%s|%s\n" "$CUSTOM_EXEC_VAR" "$AEROSPACE_PREV_WORKSPACE" "$AEROSPACE_FOCUSED_WORKSPACE" >> "$WS_OUT"']
+
+[exec]
+inherit-env-vars = false
+shell = ['/bin/sh', '-c']
+
+[exec.env-vars]
+PATH = '/usr/bin:/bin'
+HOME = '{home}'
+CUSTOM_EXEC_VAR = 'aerogrid-ok'
+STARTUP_OUT = '{startup}'
+WS_OUT = '{ws}'
+EAF_OUT = '{eaf}'
+RO_OUT = '{ro}'
+
+[mode.main.binding]
+alt-e = 'exec-and-forget printf "%s" "$CUSTOM_EXEC_VAR" > "$EAF_OUT"'
+alt-r = 'exec-and-forget printf pwn > "$RO_OUT"'
+"#,
+        home = dir.path().display(),
+        startup = startup_out.display(),
+        ws = ws_out.display(),
+        eaf = eaf_out.display(),
+        ro = ro_out.display(),
+    );
+
+    let parsed = parse_config_str(
+        &toml,
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            ..ParseOptions::default()
+        },
+    );
+    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+
+    let backend = Arc::new(aero_daemon::HeadlessMockBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let hub = SubscriberHub::new();
+    let handle = DaemonHandle::spawn(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: parsed.active_config().clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 2.0)],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: false,
+        },
+        backend.clone(),
+        coordinator,
+        hub,
+    );
+    backend.attach_handle(handle.clone());
+
+    // 1. `after-startup-command` does NOT run until explicitly triggered after IPC bind (`H1`).
+    assert!(!startup_out.exists());
+    handle.trigger_after_startup().await;
+    // Second trigger is a strict no-op (`after_startup_dispatched` one-shot guard; `>>` append catches double-runs `H3c`).
+    handle.trigger_after_startup().await;
+
+    let wait_for_file = |path: std::path::PathBuf| async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if !content.is_empty() {
+                    return content;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for non-empty file {}", path.display());
+    };
+
+    assert_eq!(
+        wait_for_file(startup_out.clone()).await,
+        "aerogrid-ok|none\n"
+    );
+    // Give any hypothetical duplicate spawn time to append a second line, then re-verify single line (`H3c`).
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        std::fs::read_to_string(&startup_out).unwrap_or_default(),
+        "aerogrid-ok|none\n"
+    );
+
+    // 2. Switching workspace fires `exec-on-workspace-change` with resolved_env + AEROSPACE_* vars.
+    let ws_ans = aero_ipc::server::IpcServiceHandler::handle_rpc(
+        &handle,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "2".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        2,
+        false,
+    )
+    .await;
+    assert_eq!(ws_ans.exit_code, 0);
+    assert_eq!(wait_for_file(ws_out.clone()).await, "aerogrid-ok|1|2\n");
+
+    // 2b. `enable off` MUST suppress `exec-on-workspace-change` (`M5`).
+    let off_ans = aero_ipc::server::IpcServiceHandler::handle_rpc(
+        &handle,
+        ClientRequest::new(
+            vec!["enable".to_owned(), "off".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        2,
+        false,
+    )
+    .await;
+    assert_eq!(off_ans.exit_code, 0);
+    let _ = aero_ipc::server::IpcServiceHandler::handle_rpc(
+        &handle,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "1".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        2,
+        false,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        std::fs::read_to_string(&ws_out).unwrap_or_default(),
+        "aerogrid-ok|1|2\n",
+        "enable off MUST block exec-on-workspace-change (`M5`)"
+    );
+    let on_ans = aero_ipc::server::IpcServiceHandler::handle_rpc(
+        &handle,
+        ClientRequest::new(
+            vec!["enable".to_owned(), "on".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        2,
+        false,
+    )
+    .await;
+    assert_eq!(on_ans.exit_code, 0);
+
+    // 3. Direct CLI `exec-and-forget` is config-only (rejected exit 2); invoking via `trigger-binding`
+    //    executes when authenticated and is strictly blocked in `--read-only` mode!
+    let direct_cli = aero_ipc::server::IpcServiceHandler::handle_rpc(
+        &handle,
+        ClientRequest::new(
+            vec!["exec-and-forget".to_owned(), "echo nope".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        2,
+        false,
+    )
+    .await;
+    assert_eq!(direct_cli.exit_code, 2);
+
+    let eaf_ans = aero_ipc::server::IpcServiceHandler::handle_rpc(
+        &handle,
+        ClientRequest::new(
+            vec![
+                "trigger-binding".to_owned(),
+                "--mode".to_owned(),
+                "main".to_owned(),
+                "alt-e".to_owned(),
+            ],
+            String::new(),
+            None,
+            None,
+        ),
+        2,
+        false,
+    )
+    .await;
+    assert_eq!(eaf_ans.exit_code, 0, "stderr: {}", eaf_ans.stderr);
+    assert_eq!(wait_for_file(eaf_out).await, "aerogrid-ok");
+
+    let ro_ans = aero_ipc::server::IpcServiceHandler::handle_rpc(
+        &handle,
+        ClientRequest::new(
+            vec![
+                "trigger-binding".to_owned(),
+                "--mode".to_owned(),
+                "main".to_owned(),
+                "alt-r".to_owned(),
+            ],
+            String::new(),
+            None,
+            None,
+        ),
+        2,
+        true,
+    )
+    .await;
+    assert_eq!(ro_ans.exit_code, 2);
+    assert!(!ro_out.exists());
+
+    handle.request_shutdown();
+
+    // 4. Daemon-wide `--read-only` MUST suppress `after-startup-command` and `exec-on-workspace-change` (`M5`).
+    let ro_startup = dir.path().join("ro_daemon_startup.txt");
+    let ro_ws = dir.path().join("ro_daemon_ws.txt");
+    let ro_toml = format!(
+        r#"
+config-version = 2
+persistent-workspaces = ['1', '2']
+after-startup-command = ['exec-and-forget printf bad >> "{startup}"']
+exec-on-workspace-change = ['/bin/sh', '-c', 'printf bad >> "{ws}"']
+[exec]
+shell = ['/bin/sh', '-c']
+[mode.main.binding]
+"#,
+        startup = ro_startup.display(),
+        ws = ro_ws.display(),
+    );
+    let ro_parsed = parse_config_str(
+        &ro_toml,
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            ..ParseOptions::default()
+        },
+    );
+    let ro_backend = Arc::new(aero_daemon::HeadlessMockBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let ro_coord = Arc::new(PlanCoordinator::new(
+        ro_backend.clone(),
+        Arc::new(FaultWalWriter::new()),
+        PlanCoordinatorConfig::default(),
+    ));
+    let ro_handle = DaemonHandle::spawn(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: ro_parsed.active_config().clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 2.0)],
+            read_only: true,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: false,
+        },
+        ro_backend.clone(),
+        ro_coord,
+        SubscriberHub::new(),
+    );
+    ro_backend.attach_handle(ro_handle.clone());
+    ro_handle.trigger_after_startup().await;
+    let _ = aero_ipc::server::IpcServiceHandler::handle_rpc(
+        &ro_handle,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "2".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        2,
+        false,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !ro_startup.exists(),
+        "--read-only daemon MUST suppress after-startup-command (`M5`)"
+    );
+    assert!(
+        !ro_ws.exists(),
+        "--read-only daemon MUST suppress exec-on-workspace-change (`M5`)"
+    );
+    ro_handle.request_shutdown();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn macos_native_fullscreen_and_minimize_dispatch_ax_preserve_restore_to_and_never_corner_park() {
+    use aero_backend_macos::{
+        AppKitRect, AxCallResult, AxErrorCode, CarbonHotkeySpec, DiscoveredMacOsWindow,
+        MacOsEngine, MacOsEngineConfig, MacOsSystemDriver, RawMacOsDisplay,
+        normalize_macos_monitors,
+    };
+    use aero_classify::macos::{
+        AxAttr, AxButtonState, MacosActivationPolicy, MacosAxSnapshot, MacosHiddenAppPolicy,
+    };
+    use aero_core::{RestorePlacement, WindowPlacement};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct NativeStateMacDriver {
+        frames: Mutex<BTreeMap<PlatformWindowHandle, Rect>>,
+        parked: Mutex<Vec<(PlatformWindowHandle, Point)>>,
+        fullscreen: Mutex<BTreeMap<PlatformWindowHandle, bool>>,
+        minimized: Mutex<BTreeMap<PlatformWindowHandle, bool>>,
+        unhid_pids: Mutex<Vec<u32>>,
+        ops_log: Mutex<Vec<(&'static str, PlatformWindowHandle)>>,
+    }
+
+    impl MacOsSystemDriver for NativeStateMacDriver {
+        fn is_left_mouse_button_down(&self) -> bool {
+            false
+        }
+        fn cg_window_layer_snapshot(&self) -> Vec<(u32, i32)> {
+            Vec::new()
+        }
+        fn macos_version(&self) -> Option<(u32, u32)> {
+            Some((15, 1))
+        }
+        fn replace_carbon_hotkeys(
+            &self,
+            _specs: &[CarbonHotkeySpec],
+        ) -> Vec<(CarbonHotkeySpec, i32)> {
+            Vec::new()
+        }
+        fn ax_get_enhanced_user_interface(&self, _pid: u32) -> AxCallResult<bool> {
+            AxCallResult::ok(false, 10)
+        }
+        fn ax_set_enhanced_user_interface(&self, _pid: u32, _enabled: bool) -> AxCallResult<()> {
+            AxCallResult::ok((), 10)
+        }
+        fn ax_set_window_size(
+            &self,
+            _pid: u32,
+            handle: PlatformWindowHandle,
+            size: Size,
+        ) -> AxCallResult<()> {
+            if let Ok(mut g) = self.frames.lock() {
+                let e = g.entry(handle).or_default();
+                e.width = size.width;
+                e.height = size.height;
+            }
+            AxCallResult::ok((), 10)
+        }
+        fn ax_set_window_position(
+            &self,
+            _pid: u32,
+            handle: PlatformWindowHandle,
+            origin: Point,
+        ) -> AxCallResult<()> {
+            if let Ok(mut g) = self.frames.lock() {
+                let e = g.entry(handle).or_default();
+                e.x = origin.x;
+                e.y = origin.y;
+            }
+            if origin.x >= 1900 || origin.y >= 1070 {
+                if let Ok(mut p) = self.parked.lock() {
+                    p.push((handle, origin));
+                }
+                if let Ok(mut log) = self.ops_log.lock() {
+                    log.push(("park", handle));
+                }
+            } else if let Ok(mut log) = self.ops_log.lock() {
+                log.push(("move", handle));
+            }
+            AxCallResult::ok((), 10)
+        }
+        fn ax_get_window_frame(
+            &self,
+            _pid: u32,
+            handle: PlatformWindowHandle,
+        ) -> AxCallResult<Rect> {
+            let r = self
+                .frames
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&handle).copied())
+                .unwrap_or(Rect::new(0, 25, 800, 600));
+            AxCallResult::ok(r, 10)
+        }
+        fn ax_raise_and_make_main(
+            &self,
+            _pid: u32,
+            _handle: PlatformWindowHandle,
+        ) -> AxCallResult<()> {
+            AxCallResult::ok((), 10)
+        }
+        fn ax_close_window(
+            &self,
+            _pid: u32,
+            _handle: PlatformWindowHandle,
+            _quit_if_last: bool,
+        ) -> AxCallResult<bool> {
+            AxCallResult::ok(true, 10)
+        }
+        fn ax_fetch_window_title(
+            &self,
+            _pid: u32,
+            _handle: PlatformWindowHandle,
+        ) -> AxCallResult<Option<String>> {
+            AxCallResult::ok(Some("Win".to_owned()), 10)
+        }
+        fn ax_dump_window_debug_info(
+            &self,
+            _pid: u32,
+            _handle: PlatformWindowHandle,
+        ) -> AxCallResult<String> {
+            AxCallResult::ok("debug".to_owned(), 10)
+        }
+        fn ax_set_native_window_state(
+            &self,
+            _pid: u32,
+            handle: PlatformWindowHandle,
+            op: aero_platform::NativeWindowStateOp,
+        ) -> AxCallResult<(bool, bool)> {
+            if let Ok(mut log) = self.ops_log.lock() {
+                log.push(("set_native_state", handle));
+            }
+            match op {
+                aero_platform::NativeWindowStateOp::SetFullscreen(desired) => {
+                    let Ok(mut g) = self.fullscreen.lock() else {
+                        return AxCallResult::err(AxErrorCode::Failure(-1), 10);
+                    };
+                    let cur = g.get(&handle).copied().unwrap_or(false);
+                    let target = desired.unwrap_or(!cur);
+                    g.insert(handle, target);
+                    AxCallResult::ok((target != cur, target), 10)
+                }
+                aero_platform::NativeWindowStateOp::Minimize => {
+                    let Ok(mut g) = self.minimized.lock() else {
+                        return AxCallResult::err(AxErrorCode::Failure(-1), 10);
+                    };
+                    let cur = g.get(&handle).copied().unwrap_or(false);
+                    g.insert(handle, true);
+                    AxCallResult::ok((!cur, true), 10)
+                }
+            }
+        }
+        fn ax_unsubscribe_window(&self, _pid: u32, _handle: PlatformWindowHandle) {}
+        fn ax_subscribe_window(&self, _pid: u32, _handle: PlatformWindowHandle) {}
+        fn unhide_app_on_main_thread_async(&self, pid: u32) {
+            if let Ok(mut g) = self.unhid_pids.lock() {
+                g.push(pid);
+            }
+        }
+        fn activate_app_on_main_thread(
+            &self,
+            _pid: u32,
+            _focus_gen: u64,
+            still_current: Box<dyn FnOnce() -> bool + Send>,
+        ) -> bool {
+            still_current()
+        }
+        fn warp_pointer(&self, _point: Point) {}
+        fn query_pointer_position(&self) -> Result<Point, PlatformError> {
+            Ok(Point::new(100, 100))
+        }
+        fn adjust_volume(
+            &self,
+            _op: aero_platform::VolumeOp,
+        ) -> Result<(Option<u8>, Option<bool>), PlatformError> {
+            Ok((None, None))
+        }
+        fn set_login_item(&self, enabled: bool) -> Result<bool, PlatformError> {
+            Ok(enabled)
+        }
+        fn process_start_time_us(&self, pid: u32) -> Option<u64> {
+            Some(10_000 + u64::from(pid))
+        }
+    }
+
+    let clock = Arc::new(SimClock::new(1_000));
+    let event_buf: Arc<Mutex<Vec<PlatformEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_ref = Arc::clone(&event_buf);
+    let driver = Arc::new(NativeStateMacDriver::default());
+    let monitors = normalize_macos_monitors(&[RawMacOsDisplay {
+        cg_display_id: 1,
+        name: "Built-in".to_owned(),
+        appkit_frame: AppKitRect::new(0.0, 0.0, 1920.0, 1080.0),
+        appkit_visible_frame: AppKitRect::new(0.0, 0.0, 1920.0, 1055.0),
+        backing_scale_factor: 2.0,
+    }]);
+    let engine = Arc::new(MacOsEngine::new(
+        Arc::clone(&driver),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(move |ev| {
+            if let Ok(mut g) = sink_ref.lock() {
+                g.push(ev);
+            }
+        }),
+        MacOsEngineConfig {
+            self_pid: 9999,
+            experimental_native_tabs: false,
+            hidden_app_policy: MacosHiddenAppPolicy::ParkHiddenApps,
+            initial_monitors: monitors.clone(),
+        },
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        engine.clone(),
+        wal.clone(),
+        PlanCoordinatorConfig::default(),
+    ));
+    let cfg = parse_config_str(
+        "config-version = 2\npersistent-workspaces = ['1', '2']\nautomatically-unhide-macos-hidden-apps = true\n[mode.main.binding]\n",
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            ..ParseOptions::default()
+        },
+    );
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: cfg.active_config().clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors,
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        engine.clone(),
+        coordinator,
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    let drain_engine = |buf: &Arc<Mutex<Vec<PlatformEvent>>>, b: &mut DaemonBrain, c: &SimClock| {
+        let evs: Vec<PlatformEvent> = buf
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let t = c.advance_ms(1);
+        for ev in evs {
+            b.push_platform_event(ev);
+        }
+        b.drain_all(t);
+    };
+
+    let make_snap = |wid: u32, subrole: &str| MacosAxSnapshot {
+        cg_window_id: wid,
+        bundle_id: Some("com.apple.Safari".to_owned()),
+        activation_policy: MacosActivationPolicy::Regular,
+        subrole: AxAttr::Present(subrole.to_owned()),
+        title: AxAttr::Present(format!("Win {wid}")),
+        is_fullscreen: AxAttr::Present(false),
+        is_minimized: AxAttr::Present(false),
+        close_button: AxButtonState::present(true),
+        fullscreen_button: AxButtonState::present(true),
+        zoom_button: AxButtonState::present(true),
+        minimize_button: AxButtonState::present(true),
+        ..MacosAxSnapshot::default()
+    };
+
+    let h_float = PlatformWindowHandle(801);
+    let h_tile = PlatformWindowHandle(802);
+    assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+        pid: 500,
+        app_id: "com.apple.Safari".to_owned(),
+        app_name: "Safari".to_owned(),
+        title: "Tiled".to_owned(),
+        frame: Rect::new(0, 25, 960, 1054),
+        app_is_hidden: false,
+        snapshot: make_snap(802, "AXStandardWindow"),
+        tab_fingerprint: None,
+    }));
+    assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+        pid: 500,
+        app_id: "com.apple.Safari".to_owned(),
+        app_name: "Safari".to_owned(),
+        title: "Floating".to_owned(),
+        frame: Rect::new(200, 200, 600, 400),
+        app_is_hidden: false,
+        snapshot: make_snap(801, "AXStandardWindow"),
+        tab_fingerprint: None,
+    }));
+    drain_engine(&event_buf, &mut brain, &clock);
+
+    // Put `h_float` into floating layout and enter macOS native fullscreen via CLI command.
+    let run_cmd = |id: u64,
+                   args: &[&str],
+                   b: &mut DaemonBrain,
+                   buf: &Arc<Mutex<Vec<PlatformEvent>>>,
+                   c: &SimClock| {
+        let t = c.advance_ms(1);
+        b.submit_ipc_request(
+            id,
+            ClientRequest::new(
+                args.iter().map(|s| (*s).to_owned()).collect(),
+                String::new(),
+                None,
+                None,
+            ),
+            false,
+            t,
+        );
+        b.drain_all(t);
+        drain_engine(buf, b, c);
+        drain_engine(buf, b, c);
+        b.take_completed_ipc()
+            .into_iter()
+            .find(|r| r.request_id == id)
+            .unwrap_or_else(|| panic!("missing reply for request {id}"))
+            .answer
+    };
+
+    let wid_float = brain.world().window_by_handle(h_float).map_or_else(
+        || panic!("missing h_float"),
+        |wk| brain.world().windows()[wk].id.0,
+    );
+    let ans = run_cmd(
+        1,
+        &["layout", "--window-id", &wid_float.to_string(), "floating"],
+        &mut brain,
+        &event_buf,
+        &clock,
+    );
+    assert_eq!(ans.exit_code, 0);
+
+    let ans_fs = run_cmd(
+        2,
+        &[
+            "macos-native-fullscreen",
+            "--window-id",
+            &wid_float.to_string(),
+            "on",
+        ],
+        &mut brain,
+        &event_buf,
+        &clock,
+    );
+    assert_eq!(ans_fs.exit_code, 0);
+    assert_eq!(
+        driver
+            .fullscreen
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&h_float).copied()),
+        Some(true)
+    );
+    let wk_float = brain
+        .world()
+        .window_by_handle(h_float)
+        .unwrap_or_else(|| panic!("missing wk_float"));
+    assert!(matches!(
+        brain.world().windows()[wk_float].placement(),
+        WindowPlacement::NativeFullscreen {
+            restore_to: RestorePlacement::Floating,
+            ..
+        }
+    ));
+    brain.world().assert_invariants(true, true);
+
+    // `C1`: follow-up OS `WindowStateChanged { is_native_fullscreen: Some(true) }` after `RpcResult`
+    // MUST preserve `restore_to: RestorePlacement::Floating` (never overwrite with `Tiling`!).
+    let t_dup_fs = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h_float,
+        is_native_fullscreen: Some(true),
+        is_minimized: None,
+        is_app_hidden: None,
+        at: t_dup_fs,
+    });
+    brain.drain_all(t_dup_fs);
+    assert!(
+        matches!(
+            brain.world().windows()[wk_float].placement(),
+            WindowPlacement::NativeFullscreen {
+                restore_to: RestorePlacement::Floating,
+                ..
+            }
+        ),
+        "follow-up OS fullscreen notification MUST preserve RestorePlacement::Floating (`C1`)"
+    );
+    brain.world().assert_invariants(true, true);
+
+    // `--fail-if-noop` returns exit 2 when already fullscreen!
+    let ans_noop = run_cmd(
+        3,
+        &[
+            "macos-native-fullscreen",
+            "--window-id",
+            &wid_float.to_string(),
+            "--fail-if-noop",
+            "on",
+        ],
+        &mut brain,
+        &event_buf,
+        &clock,
+    );
+    assert_eq!(ans_noop.exit_code, 2);
+
+    // Switch to workspace `"2"` AFTER 1.5s transition window: `h_tile` MUST park, while
+    // `h_float` (`NativeFullscreen`) MUST NEVER be corner-parked or written to WAL (`C5`)!
+    let _ = clock.advance_ms(2_000);
+    let ans_ws2 = run_cmd(4, &["workspace", "2"], &mut brain, &event_buf, &clock);
+    assert_eq!(ans_ws2.exit_code, 0);
+    let parked_handles: Vec<PlatformWindowHandle> = driver
+        .parked
+        .lock()
+        .map(|g| g.iter().map(|(h, _)| *h).collect())
+        .unwrap_or_default();
+    assert!(parked_handles.contains(&h_tile));
+    assert!(
+        !parked_handles.contains(&h_float),
+        "NativeFullscreen window MUST NEVER be corner-parked on workspace switch (`C5`)"
+    );
+    assert!(
+        wal.latest()
+            .is_some_and(|w| !w.payload.entries.iter().any(|e| e.handle == h_float)),
+        "NativeFullscreen window MUST NOT be written into recovery WAL"
+    );
+
+    // `H1`: chained `workspace 1; macos-native-fullscreen --window-id <tile> on` on currently
+    // corner-parked `h_tile` MUST unhide/move `h_tile` BEFORE calling `ax_set_native_window_state`!
+    let wk_tile = brain
+        .world()
+        .window_by_handle(h_tile)
+        .unwrap_or_else(|| panic!("missing wk_tile"));
+    let wid_tile = brain.world().windows()[wk_tile].id.0;
+    if let Ok(mut log) = driver.ops_log.lock() {
+        log.clear();
+    }
+    let chain_script = format!("workspace 1; macos-native-fullscreen --window-id {wid_tile} on");
+    let ans_chain = run_cmd(5, &["eval", &chain_script], &mut brain, &event_buf, &clock);
+    assert_eq!(ans_chain.exit_code, 0, "stderr: {}", ans_chain.stderr);
+    let tile_ops: Vec<&'static str> = driver
+        .ops_log
+        .lock()
+        .map(|g| {
+            g.iter()
+                .filter(|(_, h)| *h == h_tile)
+                .map(|(op, _)| *op)
+                .collect()
+        })
+        .unwrap_or_default();
+    let move_idx = tile_ops.iter().position(|&op| op == "move");
+    let native_idx = tile_ops.iter().position(|&op| op == "set_native_state");
+    assert!(
+        matches!((move_idx, native_idx), (Some(m), Some(n)) if m < n),
+        "chained workspace switch + native fullscreen MUST unhide/move before AXFullScreen (`H1`), ops: {tile_ops:?}"
+    );
+    assert!(matches!(
+        brain.world().windows()[wk_tile].placement(),
+        WindowPlacement::NativeFullscreen {
+            restore_to: RestorePlacement::Tiling,
+            ..
+        }
+    ));
+    // Exit fullscreen on `h_tile` so it returns to `Tiling`.
+    assert_eq!(
+        run_cmd(
+            6,
+            &[
+                "macos-native-fullscreen",
+                "--window-id",
+                &wid_tile.to_string(),
+                "off",
+            ],
+            &mut brain,
+            &event_buf,
+            &clock,
+        )
+        .exit_code,
+        0
+    );
+    assert!(matches!(
+        brain.world().windows()[wk_tile].placement(),
+        WindowPlacement::Tiling { .. }
+    ));
+
+    // Exit native fullscreen on `h_float` -> restores `Floating` (`restore_to` preserved!),
+    // then minimize, verify follow-up `is_minimized: Some(true)` preserves `Floating` (`C1`),
+    // verify `NativeMinimized` is NEVER corner-parked on workspace switch (`M5`),
+    // verify sibling `Cmd+H` does NOT overwrite `NativeMinimized` (`C1`),
+    // and verify `AXWindowDeminiaturized` dual-flag event restores `Floating` (`M2`)!
+    assert_eq!(
+        run_cmd(
+            7,
+            &[
+                "macos-native-fullscreen",
+                "--window-id",
+                &wid_float.to_string(),
+                "off",
+            ],
+            &mut brain,
+            &event_buf,
+            &clock,
+        )
+        .exit_code,
+        0
+    );
+    assert!(matches!(
+        brain.world().windows()[wk_float].placement(),
+        WindowPlacement::Floating { .. }
+    ));
+
+    assert_eq!(
+        run_cmd(
+            8,
+            &[
+                "macos-native-minimize",
+                "--window-id",
+                &wid_float.to_string()
+            ],
+            &mut brain,
+            &event_buf,
+            &clock,
+        )
+        .exit_code,
+        0
+    );
+    assert!(matches!(
+        brain.world().windows()[wk_float].placement(),
+        WindowPlacement::NativeMinimized {
+            restore_to: RestorePlacement::Floating,
+        }
+    ));
+
+    // Follow-up OS `is_minimized: Some(true)` preserves `RestorePlacement::Floating` (`C1`).
+    let t_dup_min = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h_float,
+        is_native_fullscreen: None,
+        is_minimized: Some(true),
+        is_app_hidden: None,
+        at: t_dup_min,
+    });
+    brain.drain_all(t_dup_min);
+    assert!(matches!(
+        brain.world().windows()[wk_float].placement(),
+        WindowPlacement::NativeMinimized {
+            restore_to: RestorePlacement::Floating,
+        }
+    ));
+
+    // `M5`: switching workspace while `h_float` is `NativeMinimized` MUST NEVER corner-park it!
+    if let Ok(mut p) = driver.parked.lock() {
+        p.clear();
+    }
+    let _ = clock.advance_ms(2_000);
+    assert_eq!(
+        run_cmd(9, &["workspace", "2"], &mut brain, &event_buf, &clock).exit_code,
+        0
+    );
+    let parked_after_min: Vec<PlatformWindowHandle> = driver
+        .parked
+        .lock()
+        .map(|g| g.iter().map(|(h, _)| *h).collect())
+        .unwrap_or_default();
+    assert!(
+        !parked_after_min.contains(&h_float),
+        "NativeMinimized window MUST NEVER be corner-parked on workspace switch (`M5`)"
+    );
+    assert_eq!(
+        run_cmd(10, &["workspace", "1"], &mut brain, &event_buf, &clock).exit_code,
+        0
+    );
+
+    // `C1` + `M1`: with `automatically-unhide-macos-hidden-apps = true`, first 3 hides spaced 300ms
+    // apart trigger `unhide_app_on_main_thread_async` and keep `h_tile` tiled; 4th trips breaker,
+    // emits `is_app_hidden = true`, parks `h_tile` into `NativeHiddenApp`, AND leaves sibling
+    // `h_float` untouched as `NativeMinimized`!
+    for i in 0..3 {
+        let _ = clock.advance_ms(300);
+        engine.on_app_hidden_state_changed(500, true);
+        drain_engine(&event_buf, &mut brain, &clock);
+        assert_eq!(
+            driver
+                .unhid_pids
+                .lock()
+                .map(|g| g.len())
+                .unwrap_or_default(),
+            i + 1,
+            "hide #{} with auto-unhide ON MUST dispatch unhide (`H3b`)",
+            i + 1
+        );
+        assert!(matches!(
+            brain.world().windows()[wk_tile].placement(),
+            WindowPlacement::Tiling { .. }
+        ));
+    }
+    // 4th rapid hide trips breaker -> emits `is_app_hidden = true` -> `h_tile` becomes `NativeHiddenApp`
+    // while `h_float` stays `NativeMinimized` (`C1`, `M1`)!
+    let _ = clock.advance_ms(300);
+    engine.on_app_hidden_state_changed(500, true);
+    drain_engine(&event_buf, &mut brain, &clock);
+    assert_eq!(
+        driver
+            .unhid_pids
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or_default(),
+        3
+    );
+    assert!(
+        matches!(
+            brain.world().windows()[wk_tile].placement(),
+            WindowPlacement::NativeHiddenApp {
+                restore_to: RestorePlacement::Tiling,
+                ..
+            }
+        ),
+        "breaker-tripped hide MUST park window into NativeHiddenApp (`M1`)"
+    );
+    assert!(
+        matches!(
+            brain.world().windows()[wk_float].placement(),
+            WindowPlacement::NativeMinimized {
+                restore_to: RestorePlacement::Floating,
+            }
+        ),
+        "Cmd+H MUST NOT overwrite sibling NativeMinimized placement (`C1`)"
+    );
+
+    // Unhide restores `h_tile` to `Tiling`, and `AXWindowDeminiaturized` restores `h_float` to `Floating`.
+    engine.on_app_hidden_state_changed(500, false);
+    drain_engine(&event_buf, &mut brain, &clock);
+    assert!(matches!(
+        brain.world().windows()[wk_tile].placement(),
+        WindowPlacement::Tiling { .. }
+    ));
+
+    let t_demin = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h_float,
+        is_native_fullscreen: Some(false),
+        is_minimized: Some(false),
+        is_app_hidden: None,
+        at: t_demin,
+    });
+    brain.drain_all(t_demin);
+    assert!(matches!(
+        brain.world().windows()[wk_float].placement(),
+        WindowPlacement::Floating { .. }
+    ));
+
+    // `H3b`: after 31s breaker cooldown, `enable off` genuinely pauses auto-unhide: a subsequent
+    // hide MUST NOT increment `unhid_pids` and MUST park `h_tile` into `NativeHiddenApp`
+    // (and duplicate `is_app_hidden: Some(true)` on `h_float` preserves `RestorePlacement::Floating`!).
+    let _ = clock.advance_ms(31_000);
+    assert_eq!(
+        run_cmd(11, &["enable", "off"], &mut brain, &event_buf, &clock).exit_code,
+        0
+    );
+    let _ = clock.advance_ms(300);
+    engine.on_app_hidden_state_changed(500, true);
+    drain_engine(&event_buf, &mut brain, &clock);
+    assert_eq!(
+        driver
+            .unhid_pids
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or_default(),
+        3,
+        "enable off MUST stop auto-unhide even after cooldown (`H3b`)"
+    );
+    assert!(matches!(
+        brain.world().windows()[wk_tile].placement(),
+        WindowPlacement::NativeHiddenApp {
+            restore_to: RestorePlacement::Tiling,
+            ..
+        }
+    ));
+    assert!(matches!(
+        brain.world().windows()[wk_float].placement(),
+        WindowPlacement::NativeHiddenApp {
+            restore_to: RestorePlacement::Floating,
+            ..
+        }
+    ));
+    // Duplicate `Cmd+H` while already `NativeHiddenApp` MUST preserve `RestorePlacement::Floating` (`C1`).
+    let t_dup_hide = clock.advance_ms(300);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h_float,
+        is_native_fullscreen: None,
+        is_minimized: None,
+        is_app_hidden: Some(true),
+        at: t_dup_hide,
+    });
+    brain.drain_all(t_dup_hide);
+    assert!(matches!(
+        brain.world().windows()[wk_float].placement(),
+        WindowPlacement::NativeHiddenApp {
+            restore_to: RestorePlacement::Floating,
+            ..
+        }
+    ));
+    brain.world().assert_invariants(false, false);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pending_close_not_cleared_by_window_state_changed_and_expiry_reemits_plan() {
+    let clock = SimClock::new(1_000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let cfg = parse_config_str(
+        "config-version = 2\npersistent-workspaces = ['1', '2']\n[mode.main.binding]\n",
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            ..ParseOptions::default()
+        },
+    );
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: cfg.active_config().clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 2.0)],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        coordinator,
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    let h1 = PlatformWindowHandle(9101);
+    let h2 = PlatformWindowHandle(9102);
+    for (h, title) in [(h1, "One"), (h2, "Two")] {
+        let t = clock.advance_ms(1);
+        brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: WindowCreationInfo {
+                handle: h,
+                pid: 77,
+                process_start_time: 100,
+                app_id: "com.apple.Safari".to_owned(),
+                app_name: "Safari".to_owned(),
+                title: title.to_owned(),
+                frame: Rect::new(0, 25, 800, 600),
+                is_floating_default: false,
+                is_native_fullscreen: false,
+                is_minimized: false,
+            },
+            at: t,
+        });
+    }
+    brain.drain_all(clock.now());
+    let wk1 = brain
+        .world()
+        .window_by_handle(h1)
+        .unwrap_or_else(|| panic!("missing h1"));
+    let wk2 = brain
+        .world()
+        .window_by_handle(h2)
+        .unwrap_or_else(|| panic!("missing h2"));
+    let wid1 = brain.world().windows()[wk1].id.0;
+    let wid2 = brain.world().windows()[wk2].id.0;
+
+    // 1. Issue `close` on `h1` (RPC stays suspended); an unrelated `WindowStateChanged` MUST NOT
+    //    clear `PendingClose` (`M3`).
+    let t1 = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        1,
+        ClientRequest::new(
+            vec![
+                "close".to_owned(),
+                "--window-id".to_owned(),
+                wid1.to_string(),
+            ],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t1,
+    );
+    brain.drain_all(t1);
+    assert!(brain.world().windows()[wk1].is_pending_close());
+
+    let t2 = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h1,
+        is_native_fullscreen: Some(false),
+        is_minimized: Some(false),
+        is_app_hidden: None,
+        at: t2,
+    });
+    brain.drain_all(t2);
+    assert!(
+        brain.world().windows()[wk1].is_pending_close(),
+        "WindowStateChanged MUST NOT clear PendingClose (`M3`)"
+    );
+
+    // Resolve the close RPC as `CloseDispatched { closed: true }` (simulating an app showing a
+    // "Save changes?" modal where the user clicks Cancel, so `WindowDestroyed` never arrives).
+    // While `PendingClose` is active, `h1` is skipped from layout; once we switch to workspace "2"
+    // and the 1.5s pending transition expires, `tick()` MUST re-emit the layout plan so `h1` hides (`M3`)!
+    let close_token = backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::CloseWindow { token, .. } => Some(token),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected Close RPC"));
+    let t3 = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::RpcResult {
+        token: close_token,
+        result: Ok(RpcPayload::CloseDispatched { closed: true }),
+        at: t3,
+    });
+    brain.drain_all(t3);
+    assert!(brain.world().windows()[wk1].is_pending_close());
+
+    // Switch to workspace "2" while `h1` is still `PendingClose`: `h2` hides immediately, `h1` does not.
+    let t4 = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        2,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "2".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t4,
+    );
+    brain.drain_all(t4);
+    assert!(backend.is_hidden(h2));
+    assert!(
+        !backend.is_hidden(h1),
+        "window MUST NOT be hidden while PendingClose is active"
+    );
+
+    // Advance past 1.5s pending transition deadline -> `drain_all()` expires `PendingClose` AND
+    // re-emits the layout plan so off-workspace `h1` hides cleanly (`M3`)!
+    let t5 = clock.advance_ms(1_600);
+    brain.drain_all(t5);
+    assert!(!brain.world().windows()[wk1].is_pending_close());
+    assert!(
+        backend.is_hidden(h1),
+        "expire_pending_transitions MUST re-emit layout plan so cancelled-close window hides (`M3`)"
+    );
+
+    // 2. Switch back to workspace "1", issue `macos-native-fullscreen on` on `h2` whose RPC times out
+    //    at 1000ms -> `apply_native_window_state_applied(Err(Timeout))` MUST clear `PendingNativeFullscreen`
+    //    and allow a queued `workspace 2` to hide `h2` cleanly (`M3`)!
+    let t6 = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        3,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "1".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t6,
+    );
+    brain.drain_all(t6);
+    assert!(!backend.is_hidden(h2));
+
+    let t7 = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        4,
+        ClientRequest::new(
+            vec![
+                "macos-native-fullscreen".to_owned(),
+                "--window-id".to_owned(),
+                wid2.to_string(),
+                "on".to_owned(),
+            ],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t7,
+    );
+    brain.submit_ipc_request(
+        5,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "2".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t7,
+    );
+    brain.drain_all(t7);
+    assert!(brain.world().windows()[wk2].is_pending_native_fullscreen());
+
+    let t8 = clock.advance_ms(1_600);
+    brain.drain_all(t8);
+    assert!(!brain.world().windows()[wk2].is_pending_native_fullscreen());
+    assert!(
+        backend.is_hidden(h2),
+        "timed-out SetNativeWindowState RPC MUST clear pending transition and allow workspace 2 hide (`M3`)"
+    );
+    brain.world().assert_invariants(true, true);
 }

@@ -14,21 +14,27 @@ rules:
     paths:
       include:
         - "crates/**"
-    pattern-either:
-      - patterns:
-          - pattern: Command::new($SH)
-          - metavariable-regex:
-              metavariable: $SH
-              regex: '(?i)^"(/(usr/)?bin/)?(sh|bash|zsh|dash|cmd(\.exe)?|powershell(\.exe)?|pwsh(\.exe)?)"$'
-      - pattern: $CMD.arg("-c").arg(format!(...))
-      - pattern: $CMD.arg("-c").arg(&format!(...))
-      - pattern: $CMD.arg("/C").arg(format!(...))
-      - pattern: $CMD.arg("/c").arg(format!(...))
-      - pattern: $CMD.arg("/C").arg(&format!(...))
-      - pattern: $CMD.arg("/c").arg(&format!(...))
-      - pattern: $CMD.args(["-c", &format!(...)])
-      - pattern: $CMD.args(["/C", &format!(...)])
-      - pattern: $CMD.args(["/c", &format!(...)])
+    patterns:
+      - pattern-not-inside: |
+          #[cfg(test)]
+          mod $MOD {
+            ...
+          }
+      - pattern-either:
+          - patterns:
+              - pattern: Command::new($SH)
+              - metavariable-regex:
+                  metavariable: $SH
+                  regex: '(?i)^"(/(usr/)?bin/)?(sh|bash|zsh|dash|cmd(\.exe)?|powershell(\.exe)?|pwsh(\.exe)?)"$'
+          - pattern: $CMD.arg("-c").arg(format!(...))
+          - pattern: $CMD.arg("-c").arg(&format!(...))
+          - pattern: $CMD.arg("/C").arg(format!(...))
+          - pattern: $CMD.arg("/c").arg(format!(...))
+          - pattern: $CMD.arg("/C").arg(&format!(...))
+          - pattern: $CMD.arg("/c").arg(&format!(...))
+          - pattern: $CMD.args(["-c", &format!(...)])
+          - pattern: $CMD.args(["/C", &format!(...)])
+          - pattern: $CMD.args(["/c", &format!(...)])
 
   - id: aerospace.rust.banned-windows-apis
     languages: [rust]

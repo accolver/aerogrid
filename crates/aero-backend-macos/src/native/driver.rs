@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aero_platform::{
-    PlatformError, PlatformWindowHandle, Point, RecoveryEntry, Rect, RestoreSummary, Size, VolumeOp,
+    NativeWindowStateOp, PlatformError, PlatformWindowHandle, Point, RecoveryEntry, Rect,
+    RestoreSummary, Size, VolumeOp,
 };
 use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
@@ -28,7 +29,7 @@ use crate::native::ffi::process_start_time_us;
 use crate::native::worker::{
     PidWorkerEngineCallbacks, PidWorkerPool, tls_ax_close_window, tls_ax_dump_debug,
     tls_ax_fetch_title, tls_ax_get_eui, tls_ax_get_frame, tls_ax_raise_and_make_main,
-    tls_ax_set_eui, tls_ax_set_position, tls_ax_set_size,
+    tls_ax_set_eui, tls_ax_set_native_window_state, tls_ax_set_position, tls_ax_set_size,
 };
 use crate::recovery::MacOsRecoveryMonitor;
 use crate::tabs::ObservedTabWindow;
@@ -234,6 +235,28 @@ impl MacOsSystemDriver for LiveMacOsDriver {
         handle: PlatformWindowHandle,
     ) -> AxCallResult<String> {
         tls_ax_dump_debug(pid, handle)
+    }
+
+    fn ax_set_native_window_state(
+        &self,
+        pid: u32,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+    ) -> AxCallResult<(bool, bool)> {
+        tls_ax_set_native_window_state(pid, handle, op)
+    }
+
+    fn unhide_app_on_main_thread_async(&self, pid: u32) {
+        let Ok(pid_i32) = libc::pid_t::try_from(pid) else {
+            return;
+        };
+        DispatchQueue::main().exec_async(move || {
+            if let Some(app) =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(pid_i32)
+            {
+                let _ = app.unhide();
+            }
+        });
     }
 
     fn ax_unsubscribe_window(&self, pid: u32, handle: PlatformWindowHandle) {

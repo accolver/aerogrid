@@ -1133,6 +1133,8 @@ async fn serve_x11_until_shutdown(
             .serve_returning_guard(handle_for_ipc, server_shutdown_rx)
             .await
     });
+    // Trigger `after-startup-command` strictly AFTER adoption + IPC accept loop start (`H1`, `M4`).
+    handle.trigger_after_startup().await;
 
     wait_for_termination_signal(daemon_shutdown_rx).await;
     let _ = server_shutdown_tx.send(true);
@@ -1226,7 +1228,9 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let daemon_shutdown_rx = handle.subscribe_shutdown();
+    let handle_for_startup = handle.clone();
     let ipc_task = tokio::spawn(async move { server.serve(Arc::new(handle), shutdown_rx).await });
+    handle_for_startup.trigger_after_startup().await;
 
     wait_for_termination_signal(daemon_shutdown_rx).await;
     let _ = shutdown_tx.send(true);
@@ -1396,7 +1400,7 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
         self_pid: std::process::id(),
         experimental_native_tabs: synthesized.experimental_native_tabs,
         hidden_app_policy: MacosHiddenAppPolicy::from_config_flag(
-            synthesized.automatically_unhide_macos_hidden_apps,
+            !flags.read_only && synthesized.automatically_unhide_macos_hidden_apps,
         ),
         clock,
         event_sink: Arc::new(move |ev| sink_for_engine.push(ev)),
@@ -1487,13 +1491,15 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
         let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
         let mut daemon_shutdown_rx = handle.subscribe_shutdown();
         let handle_for_ipc = Arc::new(handle.clone());
+        let handle_for_startup = handle.clone();
         let ipc_task_slot: Arc<Mutex<Option<tokio::task::JoinHandle<_>>>> =
             Arc::new(Mutex::new(None));
         let ipc_task_slot_for_start = Arc::clone(&ipc_task_slot);
         let rt_handle_for_start = rt_handle.clone();
         let req_shutdown = Arc::clone(&live.request_shutdown);
 
-        // Started strictly AFTER `hooks_slot` is populated & GCD signals are armed (`H1`).
+        // Started strictly AFTER `hooks_slot` is populated, GCD signals are armed, and initial
+        // regular apps are queued onto Per-PID workers (`H1`).
         let start_serving = Box::new(move || {
             let task = rt_handle_for_start.spawn(async move {
                 server
@@ -1510,6 +1516,9 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
                     }
                 }
                 req_shutdown();
+            });
+            let _startup_task = rt_handle_for_start.spawn(async move {
+                handle_for_startup.trigger_after_startup().await;
             });
         });
 

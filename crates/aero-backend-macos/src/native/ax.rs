@@ -20,7 +20,8 @@ use aero_classify::macos::{
     AxAttr, AxButtonState, AxNativeTabGroupFingerprint, MacosActivationPolicy, MacosAxSnapshot,
 };
 use aero_platform::{
-    ApplyOutcome, PlatformError, PlatformWindowHandle, Point, RecoveryEntry, Rect, SimInstant, Size,
+    ApplyOutcome, NativeWindowStateOp, PlatformError, PlatformWindowHandle, Point, RecoveryEntry,
+    Rect, SimInstant, Size,
 };
 use objc2_application_services::{
     AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
@@ -482,6 +483,61 @@ pub(crate) fn ax_raise_and_make_main(win: &AXUIElement) -> AxCallResult<()> {
         AxCallResult::ok((), elapsed)
     } else {
         AxCallResult::err(map_ax_error(raise_err), elapsed)
+    }
+}
+
+/// Sets or toggles `AXFullScreen` or sets `AXMinimized = true` on a window element, reading the
+/// live AX attribute first so `--fail-if-noop` and `Toggle` are exact (`C5`).
+pub(crate) fn ax_set_native_window_state(
+    win: &AXUIElement,
+    op: NativeWindowStateOp,
+) -> AxCallResult<(bool, bool)> {
+    match op {
+        NativeWindowStateOp::SetFullscreen(desired) => {
+            let cur_res = ax_copy_bool_attr(win, "AXFullScreen");
+            let current = match cur_res.value {
+                Ok(v) => v,
+                Err(AxErrorCode::Failure(AX_ERROR_NO_VALUE_CODE)) => false,
+                Err(code) => return AxCallResult::err(code, cur_res.elapsed_us),
+            };
+            let target = desired.unwrap_or(!current);
+            if target == current {
+                return AxCallResult::ok((false, current), cur_res.elapsed_us);
+            }
+            let started = Instant::now();
+            let attr = CFString::from_str("AXFullScreen");
+            let val = CFBoolean::new(target);
+            // SAFETY: Valid `AXUIElement`, `CFString`, and static `CFBoolean` references.
+            let err = unsafe { win.set_attribute_value(&attr, val.as_ref()) };
+            let total_us = cur_res.elapsed_us.saturating_add(elapsed_us_since(started));
+            if err == AXError::Success {
+                AxCallResult::ok((true, target), total_us)
+            } else {
+                AxCallResult::err(map_ax_error(err), total_us)
+            }
+        }
+        NativeWindowStateOp::Minimize => {
+            let cur_res = ax_copy_bool_attr(win, "AXMinimized");
+            let current = match cur_res.value {
+                Ok(v) => v,
+                Err(AxErrorCode::Failure(AX_ERROR_NO_VALUE_CODE)) => false,
+                Err(code) => return AxCallResult::err(code, cur_res.elapsed_us),
+            };
+            if current {
+                return AxCallResult::ok((false, true), cur_res.elapsed_us);
+            }
+            let started = Instant::now();
+            let attr = CFString::from_str("AXMinimized");
+            let val = CFBoolean::new(true);
+            // SAFETY: Valid `AXUIElement`, `CFString`, and static `CFBoolean` references.
+            let err = unsafe { win.set_attribute_value(&attr, val.as_ref()) };
+            let total_us = cur_res.elapsed_us.saturating_add(elapsed_us_since(started));
+            if err == AXError::Success {
+                AxCallResult::ok((true, true), total_us)
+            } else {
+                AxCallResult::err(map_ax_error(err), total_us)
+            }
+        }
     }
 }
 

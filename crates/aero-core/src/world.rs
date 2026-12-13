@@ -159,6 +159,7 @@ pub enum TitleHydrationState {
 pub enum PendingTransition {
     PendingClose { deadline: SimInstant },
     PendingNativeFullscreen { deadline: SimInstant },
+    PendingNativeMinimize { deadline: SimInstant },
 }
 
 /// Per-monitor gap settings in logical units (scaled uniformly by `MonitorInfo::unit_scale()`).
@@ -346,6 +347,17 @@ impl WindowNode {
             self.pending_transition,
             Some(PendingTransition::PendingNativeFullscreen { .. })
         )
+    }
+
+    pub const fn is_pending_native_minimize(&self) -> bool {
+        matches!(
+            self.pending_transition,
+            Some(PendingTransition::PendingNativeMinimize { .. })
+        )
+    }
+
+    pub const fn is_pending_native_transition(&self) -> bool {
+        self.is_pending_native_fullscreen() || self.is_pending_native_minimize()
     }
 
     /// True iff this window is alive and not currently pending close (eligible for focus/tiling).
@@ -1697,8 +1709,17 @@ impl WorldState {
         }
     }
 
+    /// Marks `win` as `PendingNativeMinimize` (excluded from workspace hide/parking while
+    /// transitioning, TDD.md §3.1).
+    pub fn mark_pending_native_minimize(&mut self, win: WindowKey, deadline: SimInstant) {
+        if let Some(w_node) = self.windows.get_mut(win) {
+            w_node.pending_transition = Some(PendingTransition::PendingNativeMinimize { deadline });
+        }
+    }
+
     /// Cancels expired `PendingTransition`s (e.g. if a "Save?" dialog kept a window alive).
-    pub fn expire_pending_transitions(&mut self, now: SimInstant) {
+    /// Returns `true` if any transition expired so the Brain can re-emit a layout plan (`C5`).
+    pub fn expire_pending_transitions(&mut self, now: SimInstant) -> bool {
         let mut any_close_expired = false;
         let expired: Vec<WindowKey> = self
             .windows
@@ -1708,14 +1729,14 @@ impl WorldState {
                     any_close_expired = true;
                     Some(wk)
                 }
-                Some(PendingTransition::PendingNativeFullscreen { deadline })
-                    if now >= deadline =>
-                {
-                    Some(wk)
-                }
+                Some(
+                    PendingTransition::PendingNativeFullscreen { deadline }
+                    | PendingTransition::PendingNativeMinimize { deadline },
+                ) if now >= deadline => Some(wk),
                 _ => None,
             })
             .collect();
+        let any_expired = !expired.is_empty();
         for wk in expired {
             if let Some(w) = self.windows.get_mut(wk) {
                 w.pending_transition = None;
@@ -1727,6 +1748,7 @@ impl WorldState {
         if any_close_expired && self.global_focus.window.is_none() {
             self.repair_focus_if_invalid();
         }
+        any_expired
     }
 
     /// Atomically remaps a window's OS handle (macOS `experimental-native-tabs` swap, `I3`).

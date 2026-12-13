@@ -696,46 +696,114 @@ impl DaemonBrain {
                 target,
                 fail_if_noop,
             } => self.exec_move_mouse_cmd(*target, *fail_if_noop),
-            CmdArgs::MacosNativeFullscreen { window_id, .. } => {
-                if !self
-                    .backend
-                    .capabilities()
-                    .contains(BackendCapabilities::NATIVE_FULLSCREEN)
-                {
-                    return fail_outcome("Platform backend does not support NATIVE_FULLSCREEN");
-                }
-                let Some(wk) = self.resolve_target_window(*window_id, tx) else {
-                    return fail_outcome("No target window for native-fullscreen");
-                };
-                self.world.mark_pending_native_fullscreen(
-                    wk,
-                    self.now.saturating_add_us(PENDING_TRANSITION_TIMEOUT_US),
-                );
-                ok_outcome(String::new())
-            }
+            CmdArgs::MacosNativeFullscreen {
+                toggle,
+                fail_if_noop,
+                window_id,
+            } => self.exec_macos_native_fullscreen(*toggle, *fail_if_noop, *window_id, tx),
             CmdArgs::MacosNativeMinimize { window_id } => {
-                if !self
-                    .backend
-                    .capabilities()
-                    .contains(BackendCapabilities::NATIVE_MINIMIZE)
-                {
-                    return fail_outcome("Platform backend does not support NATIVE_MINIMIZE");
-                }
-                let Some(wk) = self.resolve_target_window(*window_id, tx) else {
-                    return fail_outcome("No target window for native-minimize");
-                };
-                let _ = self.world.set_window_placement(
-                    wk,
-                    WindowPlacement::NativeMinimized {
-                        restore_to: aero_core::RestorePlacement::Tiling,
-                    },
-                    None,
-                    aero_core::MruPolicy::PreservePosition,
-                );
-                ok_outcome(String::new())
+                self.exec_macos_native_minimize(*window_id, tx)
             }
             CmdArgs::Volume { action, gui } => self.exec_volume_cmd(*action, *gui),
             _ => fail_outcome("Unreachable window/input command"),
+        }
+    }
+
+    fn exec_macos_native_fullscreen(
+        &mut self,
+        toggle: ToggleArg,
+        fail_if_noop: bool,
+        window_id: Option<u64>,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        if !self
+            .backend
+            .capabilities()
+            .contains(BackendCapabilities::NATIVE_FULLSCREEN)
+        {
+            return fail_outcome("Platform backend does not support NATIVE_FULLSCREEN");
+        }
+        let Some(wk) = self.resolve_target_window(window_id, tx) else {
+            return fail_outcome("No target window for native-fullscreen");
+        };
+        let win = &self.world.windows()[wk];
+        if win.is_pending_close() {
+            return fail_outcome("Target window is pending close");
+        }
+        let Some(handle) = win.platform_handle() else {
+            return fail_outcome("Target window has no platform handle");
+        };
+        let pid = win.pid;
+        let desired = match toggle {
+            ToggleArg::On => Some(true),
+            ToggleArg::Off => Some(false),
+            ToggleArg::Toggle => None,
+        };
+        let op = aero_platform::NativeWindowStateOp::SetFullscreen(desired);
+        // Flush any pending workspace unhide/reposition plan strictly BEFORE marking the window
+        // pending-native or dispatching `AXFullScreen` so chained commands like
+        // `workspace 2; macos-native-fullscreen on` unhide the window first (`H1`).
+        self.emit_layout_plan();
+        self.world.mark_pending_native_fullscreen(
+            wk,
+            self.now.saturating_add_us(PENDING_TRANSITION_TIMEOUT_US),
+        );
+        let token = self.alloc_cmd_token();
+        self.dispatch_or_defer_native_window_state(token, handle, op);
+        CmdStepOutcome::Suspend {
+            token,
+            kind: PendingRpcKind::SetNativeWindowState {
+                window_key: wk,
+                handle,
+                op,
+                fail_if_noop,
+            },
+            pid_hint: Some(pid),
+        }
+    }
+
+    fn exec_macos_native_minimize(
+        &mut self,
+        window_id: Option<u64>,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        if !self
+            .backend
+            .capabilities()
+            .contains(BackendCapabilities::NATIVE_MINIMIZE)
+        {
+            return fail_outcome("Platform backend does not support NATIVE_MINIMIZE");
+        }
+        let Some(wk) = self.resolve_target_window(window_id, tx) else {
+            return fail_outcome("No target window for native-minimize");
+        };
+        let win = &self.world.windows()[wk];
+        if win.is_pending_close() {
+            return fail_outcome("Target window is pending close");
+        }
+        let Some(handle) = win.platform_handle() else {
+            return fail_outcome("Target window has no platform handle");
+        };
+        let pid = win.pid;
+        let op = aero_platform::NativeWindowStateOp::Minimize;
+        // Flush any pending workspace unhide/reposition plan strictly BEFORE marking the window
+        // pending-native or dispatching `AXMinimized` (`H1`).
+        self.emit_layout_plan();
+        self.world.mark_pending_native_minimize(
+            wk,
+            self.now.saturating_add_us(PENDING_TRANSITION_TIMEOUT_US),
+        );
+        let token = self.alloc_cmd_token();
+        self.dispatch_or_defer_native_window_state(token, handle, op);
+        CmdStepOutcome::Suspend {
+            token,
+            kind: PendingRpcKind::SetNativeWindowState {
+                window_key: wk,
+                handle,
+                op,
+                fail_if_noop: false,
+            },
+            pid_hint: Some(pid),
         }
     }
 
@@ -911,7 +979,23 @@ impl DaemonBrain {
 
     fn exec_control_script_cmd(&mut self, cmd: &CmdArgs, tx: &ActiveTransaction) -> CmdStepOutcome {
         match cmd {
-            CmdArgs::True | CmdArgs::ExecAndForget { .. } => ok_outcome(String::new()),
+            CmdArgs::True => ok_outcome(String::new()),
+            CmdArgs::ExecAndForget { command_line } => {
+                if self.read_only_daemon || tx.is_read_only() {
+                    return fail_outcome(
+                        "Command 'exec-and-forget' is forbidden in --read-only mode",
+                    );
+                }
+                if self.config.exec.shell.first().is_none_or(String::is_empty) {
+                    return fail_outcome("Cannot run exec-and-forget: [exec].shell is empty");
+                }
+                self.enqueue_exec_job(crate::exec::PendingExecJob::ShellScript {
+                    shell: self.config.exec.shell.clone(),
+                    script: command_line.clone(),
+                    env: self.config.exec.resolved_env.clone(),
+                });
+                ok_outcome(String::new())
+            }
             CmdArgs::False => CmdStepOutcome::Finished {
                 exit_code: ExitCode::False.as_i32(),
                 stdout: String::new(),
@@ -1164,6 +1248,7 @@ impl DaemonBrain {
         }
         self.enabled = want;
         self.config_generation = self.config_generation.saturating_add(1);
+        self.sync_runtime_backend_config();
         if want {
             self.last_dispatched_rects.clear();
             let restore_mode = if self.config.modes.contains_key("main") {
@@ -1300,6 +1385,7 @@ impl DaemonBrain {
             self.config_path = loaded.active_path;
             self.last_loaded_config_hash = Some(loaded.content_hash);
             self.config_generation = self.config_generation.saturating_add(1);
+            self.sync_runtime_backend_config();
             self.clear_all_clamped_windows();
             self.world.gc_and_sync_workspaces();
             self.world.refresh_model();

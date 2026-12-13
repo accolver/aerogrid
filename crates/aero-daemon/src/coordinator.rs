@@ -169,6 +169,22 @@ impl PlanCoordinator {
         let _guard = self.stage_lock.lock().await;
     }
 
+    /// Dispatches a deferred native window-state RPC strictly AFTER any in-flight Stage A/B plan
+    /// finishes holding `stage_lock` (`H1`).
+    pub async fn dispatch_native_window_state_serialized(
+        &self,
+        token: aero_platform::CommandToken,
+        handle: PlatformWindowHandle,
+        op: aero_platform::NativeWindowStateOp,
+    ) {
+        let _guard = self.stage_lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        self.backend
+            .set_native_window_state_async(token, handle, op);
+    }
+
     /// Clean-shutdown synchronous restore (`TDD.md §10.2` Layer 3).
     #[must_use]
     pub fn restore_all_windows_blocking(&self, timeout: Duration) -> RestoreSummary {

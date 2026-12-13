@@ -134,6 +134,9 @@ enum X11Command {
         token: CommandToken,
         enabled: bool,
     },
+    SetNativeWindowState {
+        token: CommandToken,
+    },
     RestoreAndShutdown {
         entries: Vec<RecoveryEntry>,
         reply_tx: mpsc::SyncSender<RestoreSummary>,
@@ -496,6 +499,15 @@ impl PlatformBackend for X11Backend {
 
     fn set_login_item_async(&self, token: CommandToken, enabled: bool) {
         self.enqueue(X11Command::SetLoginItem { token, enabled });
+    }
+
+    fn set_native_window_state_async(
+        &self,
+        token: CommandToken,
+        _handle: PlatformWindowHandle,
+        _op: aero_platform::NativeWindowStateOp,
+    ) {
+        self.enqueue(X11Command::SetNativeWindowState { token });
     }
 
     fn restore_all_windows_blocking(
@@ -1028,6 +1040,15 @@ impl X11Worker {
                 self.emit(PlatformEvent::RpcResult {
                     token,
                     result: Ok(RpcPayload::LoginItemUpdated { enabled }),
+                    at: self.now_sim(),
+                });
+            }
+            X11Command::SetNativeWindowState { token } => {
+                self.emit(PlatformEvent::RpcResult {
+                    token,
+                    result: Err(PlatformError::CapabilityUnsupported(
+                        "Linux X11 native fullscreen/minimize RPC lands in v0.4.0".into(),
+                    )),
                     at: self.now_sim(),
                 });
             }

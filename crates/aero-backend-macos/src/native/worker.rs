@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use aero_classify::macos::{AxAttr, LOCK_SCREEN_BUNDLE_ID, MacosActivationPolicy};
-use aero_platform::{PlatformWindowHandle, Point, Rect, Size};
+use aero_platform::{NativeWindowStateOp, PlatformWindowHandle, Point, Rect, Size};
 use objc2_application_services::{AXError, AXObserver, AXUIElement};
 use objc2_core_foundation::{
     CFAbsoluteTimeGetCurrent, CFEqual, CFRetained, CFRunLoop, CFRunLoopSource,
@@ -41,8 +41,9 @@ use crate::eui::{AxCallResult, AxErrorCode};
 use crate::native::ax::{
     ax_copy_bool_attr, ax_copy_focused_window_id, ax_copy_string_attr, ax_copy_windows,
     ax_dump_debug_info, ax_fetch_title, ax_get_eui, ax_get_frame, ax_press_close_button,
-    ax_raise_and_make_main, ax_read_window_snapshot, ax_set_eui, ax_set_position, ax_set_size,
-    ax_window_id, is_left_mouse_button_down, new_app_element_with_timeout,
+    ax_raise_and_make_main, ax_read_window_snapshot, ax_set_eui, ax_set_native_window_state,
+    ax_set_position, ax_set_size, ax_window_id, is_left_mouse_button_down,
+    new_app_element_with_timeout,
 };
 use crate::tabs::ObservedTabWindow;
 
@@ -1033,6 +1034,23 @@ pub(crate) fn tls_ax_dump_debug(pid: u32, handle: PlatformWindowHandle) -> AxCal
     .unwrap_or_else(|| AxCallResult::err(AxErrorCode::Failure(-25200), 0))
 }
 
+pub(crate) fn tls_ax_set_native_window_state(
+    pid: u32,
+    handle: PlatformWindowHandle,
+    op: NativeWindowStateOp,
+) -> AxCallResult<(bool, bool)> {
+    let Ok(wid) = u32::try_from(handle.0) else {
+        return AxCallResult::err(AxErrorCode::InvalidUIElement, 0);
+    };
+    with_tls_state(pid, |st| {
+        let Some(win) = lookup_or_refresh_window_in_tls(st, wid) else {
+            return AxCallResult::err(AxErrorCode::InvalidUIElement, 0);
+        };
+        ax_set_native_window_state(&win, op)
+    })
+    .unwrap_or_else(|| AxCallResult::err(AxErrorCode::Failure(-25200), 0))
+}
+
 /// `CoreFoundation` `retain` callback for `Arc<WorkerShared>`.
 // SAFETY: Invoked by `CoreFoundation` with the raw `Arc<WorkerShared>` pointer supplied at creation;
 // body catches all panics so unwinding never crosses FFI (`AGENTS.md §5.1`).
@@ -1245,24 +1263,36 @@ unsafe extern "C-unwind" fn worker_maintenance_timer_cb(
         if shared.stop_requested.load(Ordering::SeqCst) {
             return;
         }
-        let should_reap = with_tls_state(shared.pid, |st| {
-            if !st.app_observer_installed {
+        // Return `(rescan_meta, should_reap)` and strictly drop `TLS_AX_STATE` borrow BEFORE
+        // calling `enumerate_app_windows_on_worker` so `RefCell::borrow_mut` never re-enters (`H2`)!
+        let (rescan_meta, should_reap) = with_tls_state(shared.pid, |st| {
+            let was_installed = st.app_observer_installed;
+            if !was_installed {
                 ensure_app_observer_in_tls(st);
             }
             let pending_wids: Vec<u32> = st.pending_window_subs.keys().copied().collect();
             for wid in pending_wids {
                 subscribe_window_in_tls(st, wid);
             }
-            if let Some(since) = st.accessory_idle_since {
-                if st.windows.is_empty()
-                    && since.elapsed().as_secs_f64() >= IDLE_ACCESSORY_REAP_SECS
-                {
-                    return true;
-                }
-            }
-            false
+            let newly_installed_meta = if !was_installed && st.app_observer_installed {
+                st.app_meta.clone()
+            } else {
+                None
+            };
+            let reap = newly_installed_meta.is_none()
+                && st.accessory_idle_since.is_some_and(|since| {
+                    st.windows.is_empty()
+                        && since.elapsed().as_secs_f64() >= IDLE_ACCESSORY_REAP_SECS
+                });
+            (newly_installed_meta, reap)
         })
-        .unwrap_or(false);
+        .unwrap_or((None, false));
+
+        if let Some(meta) = rescan_meta {
+            let eng = shared.engine.upgrade();
+            enumerate_app_windows_on_worker(shared, &meta, eng.as_deref(), true);
+            return;
+        }
 
         if should_reap {
             shared.stop_requested.store(true, Ordering::SeqCst);

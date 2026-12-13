@@ -155,6 +155,30 @@ pub(crate) fn ignore_termination_signals_for_gcd() {
     }
 }
 
+/// Resets `SIGTERM` and `SIGINT` dispositions back to `SIG_DFL` and unblocks the signal mask in
+/// the spawned child (`C1`, `H4`).
+///
+/// Required for every child spawned after `ignore_termination_signals_for_gcd()` (such as
+/// `exec-and-forget` and `exec-on-workspace-change` processes) because POSIX preserves both
+/// `SIG_IGN` and blocked signal masks across `exec`, which would otherwise break `Ctrl+C` and
+/// `kill` in user terminals and scripts.
+pub fn configure_child_default_signals(cmd: &mut Command) {
+    // SAFETY: The `pre_exec` closure runs after `fork()` and strictly invokes async-signal-safe
+    // `libc::signal(..., SIG_DFL)`, `libc::sigemptyset`, and `libc::sigprocmask` with zero heap
+    // allocations, locks, Objective-C, or panics.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            let _ = libc::signal(libc::SIGINT, libc::SIG_DFL);
+            let mut empty = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+            if libc::sigemptyset(empty.as_mut_ptr()) == 0 {
+                let _ = libc::sigprocmask(libc::SIG_SETMASK, empty.as_ptr(), std::ptr::null_mut());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Spawns sibling `aerospaced-watchdog` in its own process group (`process_group(0)` via Apple's
 /// `posix_spawn` fast path, avoiding `fork()` after `AppKit`/Tokio initialization, `M6`), immune
 /// to `killall AeroSpaceRS` with an inherited `CLOEXEC` stdin pipe (`C4`, `H5`).
@@ -182,4 +206,50 @@ pub fn spawn_macos_watchdog_child(
         .stderr(Stdio::null())
         .process_group(0);
     cmd.spawn()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
+    use super::*;
+
+    #[test]
+    fn configure_child_default_signals_restores_sigterm_and_sigint_from_sig_ign_and_blocked_mask() {
+        for (sig, cmd_str) in [
+            (libc::SIGTERM, "kill -TERM $$"),
+            (libc::SIGINT, "kill -INT $$"),
+        ] {
+            let mut cmd = Command::new(Path::new("/bin/sh"));
+            cmd.arg("-c").arg(cmd_str);
+            // First poison BOTH `SIG_IGN` AND the blocked signal mask strictly inside the child
+            // process (without mutating the test runner's own signal state), then run
+            // `configure_child_default_signals` so deleting its body guaranteed fails this test (`H3`).
+            // SAFETY: Async-signal-safe `libc::signal`/`sigemptyset`/`sigaddset`/`sigprocmask` only.
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                    let _ = libc::signal(libc::SIGINT, libc::SIG_IGN);
+                    let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+                    if libc::sigemptyset(mask.as_mut_ptr()) == 0 {
+                        let _ = libc::sigaddset(mask.as_mut_ptr(), libc::SIGTERM);
+                        let _ = libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT);
+                        let _ =
+                            libc::sigprocmask(libc::SIG_BLOCK, mask.as_ptr(), std::ptr::null_mut());
+                    }
+                    Ok(())
+                });
+            }
+            configure_child_default_signals(&mut cmd);
+            let status = match cmd.status() {
+                Ok(s) => s,
+                Err(err) => panic!("failed to run /bin/sh child signal test: {err}"),
+            };
+            assert_eq!(
+                status.signal(),
+                Some(sig),
+                "child MUST terminate by signal {sig} even after prior SIG_IGN + SIG_BLOCK"
+            );
+        }
+    }
 }

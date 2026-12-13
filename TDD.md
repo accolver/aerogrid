@@ -201,6 +201,7 @@ pub enum TitleHydrationState {
 pub enum PendingTransition {
     PendingClose { deadline: SimInstant },            // Skipped by focus/balance-sizes; cancelled if "Save?" sheet keeps window alive
     PendingNativeFullscreen { deadline: SimInstant }, // Excluded from corner-parking/cloaking if chained with `workspace`
+    PendingNativeMinimize { deadline: SimInstant },   // Excluded from corner-parking/cloaking while native minimize RPC is in flight
 }
 ```
 
@@ -459,6 +460,13 @@ pub trait PlatformBackend: Send + Sync {
     fn query_pointer_position_async(&self, token: CommandToken);
     fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp); // includes `show_gui: bool`
     fn set_login_item_async(&self, token: CommandToken, enabled: bool);
+    fn set_native_window_state_async(
+        &self,
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+    );
+    fn on_runtime_config_changed(&self, _cfg: RuntimeBackendConfig) {}
 
     /// Synchronous bounded-timeout unhide/restore for clean shutdown ONLY (never in POSIX signal handlers!).
     fn restore_all_windows_blocking(&self, entries: &[RecoveryEntry], timeout: Duration) -> RestoreSummary;
@@ -471,7 +479,7 @@ pub trait PlatformBackend: Send + Sync {
    - **Lane 2 — Serialized `ShellTransaction` Command Lane (FIFO, strictly 1 active `ShellTransaction` at a time):** `Hotkey`, `IPC` mutating/Shell requests, `auto-reload-config`, tray commands, `on-window-detected` callbacks. *(Read-only `subscribe` and pure cached `list-*` queries bypass without blocking.)*
    - **Coalesced Background Queue (drained when Lanes 1 & 2 are idle):** `WindowGeometryObserved` (latest per `WindowId`), `TitleChanged` (latest per `WindowId`), `FullRefreshRequested` (collapsed to 1).
 2. **Suspended `ShellTransaction` Safety:**
-   - When an AST command requires an async off-Brain RPC (`fetch_window_titles_async`, `debug-windows`, `reload-config` disk I/O, `volume`, `set_active_bindings_async`, `close_window_async` dispatch ack):
+   - When an AST command requires an async off-Brain RPC (`fetch_window_titles_async`, `debug-windows`, `reload-config` disk I/O, `volume`, `set_active_bindings_async`, `close_window_async` dispatch ack, `set_native_window_state_async`):
      1. Flush any already-accumulated `DesiredLayoutPlan` to `PlanCoordinator`.
      2. Hold a `tx_focus_guard` absorbing unsolicited OS `WindowFocused` events (never blocking explicit user click/drag or `WindowDestroyed`), anchor continuation targets by stable `WindowId`, attach a bounded `1.5 s` RPC deadline (cancelled immediately on `Shutdown`/`enable off`), and execute nested hooks (`on-focus-changed`/`on-mode-changed`) on the transaction's own continuation stack (within the depth-16 limit).
    - **`close` resolution:** `close_window_async` resolves upon OS close-action dispatch (or window-count + `terminate()` for `--quit-if-last-window`), never waiting 1.5 s for `WindowDestroyed`; `PendingClose` handles chained `focus`/`balance-sizes` immediately for both `;` and `&&`.

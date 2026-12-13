@@ -568,11 +568,11 @@ where
     // 7. Install GCD `SIGTERM`/`SIGINT` signal sources & Main-Thread NS observers (`C4`, `M6`).
     install_signals_and_observers(self_pid, &engine, &pool, frontmost_pid, &trigger_shutdown);
 
-    // 8. Start IPC server & shutdown bridge now that `hooks_slot` is populated (`H1`).
-    start_serving();
-
-    // 9. Enumerate running regular apps onto Per-PID workers and enter `NSApplication::run()`.
+    // 8. Queue initial regular apps onto Per-PID workers BEFORE starting IPC / `after-startup-command` (`H1`).
     enumerate_all_regular_apps_on_main(self_pid, &pool);
+
+    // 9. Start IPC server, shutdown bridge & `after-startup-command` now that `hooks_slot` is populated (`H1`).
+    start_serving();
     app.run();
 
     MAIN_THREAD_STATE.with(|cell| {

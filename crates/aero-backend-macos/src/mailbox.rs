@@ -14,11 +14,21 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aero_platform::{
-    CommandToken, FocusOp, PlatformWindowHandle, RecoveryEntry, WindowHideOp, WindowShowMoveOp,
+    CommandToken, FocusOp, NativeWindowStateOp, PlatformWindowHandle, RecoveryEntry, WindowHideOp,
+    WindowShowMoveOp,
 };
 
 /// Hard cap on non-coalesced control operations per Per-PID worker mailbox (`AGENTS.md §5.2`).
 pub const MAX_CONTROL_OPS: usize = 64;
+
+/// Failure reason returned by [`WorkerMailbox::push_control`] (`H2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushControlError {
+    /// Worker mailbox has already been marked stopped (app terminated or shutting down).
+    Stopped,
+    /// Bounded control queue (`MAX_CONTROL_OPS`) is full.
+    Full,
+}
 
 /// Non-coalesced control operation routed to a Per-PID AX worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +46,11 @@ pub enum WorkerControlOp {
         token: CommandToken,
         handle: PlatformWindowHandle,
     },
+    SetNativeState {
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+    },
     RestoreBatch {
         entries: Vec<RecoveryEntry>,
     },
@@ -47,7 +62,8 @@ impl WorkerControlOp {
         match self {
             Self::Close { token, .. }
             | Self::FetchTitles { token, .. }
-            | Self::DumpDebug { token, .. } => Some(*token),
+            | Self::DumpDebug { token, .. }
+            | Self::SetNativeState { token, .. } => Some(*token),
             Self::RestoreBatch { .. } => None,
         }
     }
@@ -59,14 +75,16 @@ impl WorkerControlOp {
 /// 1. `restores` & `closes` (urgent lifecycle / clean-shutdown)
 /// 2. `show_and_move` (Bucket 1 — unhide & position incoming windows first)
 /// 3. `focus` (coalesced highest `focus_gen`, strictly AFTER same-PID unhide/move!)
-/// 4. `hides` (Bucket 2 — park outgoing windows last)
-/// 5. `queries` (`FetchTitles`, `DumpDebug`)
+/// 4. `native_states` (`AXFullScreen` / `AXMinimized`, after show/focus so chained cmds work!)
+/// 5. `hides` (Bucket 2 — park outgoing windows last)
+/// 6. `queries` (`FetchTitles`, `DumpDebug`)
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DrainedWorkerBatch {
     pub restores: Vec<Vec<RecoveryEntry>>,
     pub closes: Vec<(CommandToken, PlatformWindowHandle, bool)>,
     pub show_and_move: Vec<WindowShowMoveOp>,
     pub focus: Option<FocusOp>,
+    pub native_states: Vec<(CommandToken, PlatformWindowHandle, NativeWindowStateOp)>,
     pub hides: Vec<WindowHideOp>,
     pub queries: Vec<WorkerControlOp>,
 }
@@ -78,6 +96,7 @@ impl DrainedWorkerBatch {
             && self.closes.is_empty()
             && self.show_and_move.is_empty()
             && self.focus.is_none()
+            && self.native_states.is_empty()
             && self.hides.is_empty()
             && self.queries.is_empty()
     }
@@ -172,15 +191,28 @@ impl WorkerMailbox {
 
     /// Enqueues a bounded non-coalesced control op (`MAX_CONTROL_OPS = 64`).
     ///
-    /// On `Close(handle)`, immediately cancels any pending `show_move`/`hide` for `handle`.
-    /// Returns `Err(op)` if the bounded queue is full so the caller can reply `PlatformError::Timeout`.
-    pub fn push_control(&mut self, op: WorkerControlOp) -> Result<(), WorkerControlOp> {
-        if self.control.len() >= MAX_CONTROL_OPS {
-            return Err(op);
+    /// Rejects pushes immediately with [`PushControlError::Stopped`] if the worker is already
+    /// stopped (`H2`), preventing lost tokens and leaked threads on concurrent app termination.
+    /// On `Close(handle)`, immediately cancels any pending `show_move`/`hide` for `handle`; on
+    /// `SetNativeState(handle)`, cancels any pending `hide` for `handle`.
+    pub fn push_control(&mut self, op: WorkerControlOp) -> Result<(), PushControlError> {
+        if self.is_stopped() {
+            return Err(PushControlError::Stopped);
         }
-        if let WorkerControlOp::Close { handle, .. } = op {
-            self.show_move.remove(&handle);
-            self.hide.remove(&handle);
+        if self.control.len() >= MAX_CONTROL_OPS {
+            return Err(PushControlError::Full);
+        }
+        match op {
+            WorkerControlOp::Close { handle, .. } => {
+                self.show_move.remove(&handle);
+                self.hide.remove(&handle);
+            }
+            WorkerControlOp::SetNativeState { handle, .. } => {
+                self.hide.remove(&handle);
+            }
+            WorkerControlOp::FetchTitles { .. }
+            | WorkerControlOp::DumpDebug { .. }
+            | WorkerControlOp::RestoreBatch { .. } => {}
         }
         self.control.push_back(op);
         Ok(())
@@ -222,7 +254,8 @@ impl WorkerMailbox {
         for ctrl in &mut self.control {
             match ctrl {
                 WorkerControlOp::Close { handle, .. }
-                | WorkerControlOp::DumpDebug { handle, .. } => {
+                | WorkerControlOp::DumpDebug { handle, .. }
+                | WorkerControlOp::SetNativeState { handle, .. } => {
                     if *handle == old_handle {
                         *handle = new_handle;
                     }
@@ -271,11 +304,36 @@ impl WorkerMailbox {
                     handle,
                     quit_if_last,
                 } => batch.closes.push((token, handle, quit_if_last)),
+                WorkerControlOp::SetNativeState { token, handle, op } => {
+                    batch.native_states.push((token, handle, op));
+                }
                 other @ (WorkerControlOp::FetchTitles { .. }
                 | WorkerControlOp::DumpDebug { .. }) => batch.queries.push(other),
             }
         }
         batch
+    }
+
+    /// Drains all queued control ops returning their `(token, is_fetch_titles)` metadata when a
+    /// worker is terminated or unavailable so Brain never stalls 1.5 s awaiting lost tokens (`C5`).
+    pub fn drain_cancelled_control_tokens(&mut self) -> Vec<(CommandToken, bool)> {
+        let mut out = Vec::new();
+        while let Some(op) = self.control.pop_front() {
+            if let Some(tok) = op.token() {
+                let is_fetch = matches!(op, WorkerControlOp::FetchTitles { .. });
+                out.push((tok, is_fetch));
+            }
+        }
+        out
+    }
+
+    /// Removes a specific control op by `token` (used if waking the worker fails immediately, `C5`).
+    pub fn remove_control_by_token(&mut self, token: CommandToken) -> bool {
+        if let Some(pos) = self.control.iter().position(|op| op.token() == Some(token)) {
+            let _ = self.control.remove(pos);
+            return true;
+        }
+        false
     }
 }
 
@@ -362,10 +420,7 @@ mod tests {
             token: CommandToken(999),
             handle: PlatformWindowHandle(1),
         });
-        assert_eq!(
-            overflow.err().and_then(|o| o.token()),
-            Some(CommandToken(999))
-        );
+        assert_eq!(overflow, Err(PushControlError::Full));
     }
 
     #[test]
@@ -398,6 +453,60 @@ mod tests {
                 token: CommandToken(3),
                 handles: vec![new, PlatformWindowHandle(30)],
             }]
+        );
+    }
+
+    #[test]
+    fn mailbox_set_native_state_cancels_hide_remaps_and_rejects_when_stopped() {
+        let mut mb = WorkerMailbox::new();
+        let old = PlatformWindowHandle(40);
+        let new = PlatformWindowHandle(41);
+
+        assert!(mb.push_hide(hide(40, 1, 1)));
+        assert_eq!(
+            mb.push_control(WorkerControlOp::SetNativeState {
+                token: CommandToken(11),
+                handle: old,
+                op: NativeWindowStateOp::SetFullscreen(Some(true)),
+            }),
+            Ok(())
+        );
+        mb.remap_handle(old, new);
+        let batch = mb.drain_batch();
+        assert!(
+            batch.hides.is_empty(),
+            "SetNativeState MUST cancel queued hide for the same handle"
+        );
+        assert_eq!(
+            batch.native_states,
+            vec![(
+                CommandToken(11),
+                new,
+                NativeWindowStateOp::SetFullscreen(Some(true))
+            )]
+        );
+
+        // Once stopped, `push_control` MUST reject with `Stopped` (`H2`), and `drain_cancelled_control_tokens`
+        // returns any previously queued tokens cleanly.
+        assert_eq!(
+            mb.push_control(WorkerControlOp::SetNativeState {
+                token: CommandToken(12),
+                handle: new,
+                op: NativeWindowStateOp::Minimize,
+            }),
+            Ok(())
+        );
+        mb.mark_stopped();
+        assert_eq!(
+            mb.push_control(WorkerControlOp::DumpDebug {
+                token: CommandToken(13),
+                handle: new,
+            }),
+            Err(PushControlError::Stopped)
+        );
+        assert_eq!(
+            mb.drain_cancelled_control_tokens(),
+            vec![(CommandToken(12), false)]
         );
     }
 }

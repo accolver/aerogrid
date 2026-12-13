@@ -54,7 +54,7 @@ slotmap = { version = "1.0", features = ["serde"] }
 smallvec = { version = "1.13", features = ["serde"] }
 tempfile = "3.15"
 thiserror = "2.0"
-tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "sync", "time"] }
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time"] }
 toml_edit = { version = "0.22", features = ["parse"] }
 x11rb = { version = "0.14", default-features = false, features = ["randr", "xkb"] }
 xkeysym = "0.2"

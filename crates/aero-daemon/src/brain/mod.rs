@@ -34,9 +34,9 @@ use aero_ipc::subscribe::SubscriberHub;
 use aero_ipc::{ClientRequest, ServerAnswer, ServerEvent};
 use aero_platform::{
     ApplyOutcome, BackendCapabilities, CommandToken, DesiredLayoutPlan, FocusOp, HideMethod,
-    MonitorInfo, PlatformBackend, PlatformError, PlatformEvent, PlatformWindowHandle, Point,
-    RecoveryEntry, Rect, RestoreSummary, RpcPayload, SimInstant, WindowCreationInfo, WindowHideOp,
-    WindowShowMoveOp,
+    MonitorInfo, NativeWindowStateOp, PlatformBackend, PlatformError, PlatformEvent,
+    PlatformWindowHandle, Point, RecoveryEntry, Rect, RestoreSummary, RpcPayload,
+    RuntimeBackendConfig, SimInstant, WindowCreationInfo, WindowHideOp, WindowShowMoveOp,
 };
 use smallvec::SmallVec;
 
@@ -46,6 +46,7 @@ use crate::echo::{
     FocusEchoFsm, GeometryEchoFsm, GeometryObservationAction, GeometryOutcomeAction,
     SetFrameRequest, geometry_tolerance_px,
 };
+use crate::exec::{MAX_PENDING_EXEC_JOBS, PendingExecJob};
 use crate::wal::WalMonitorEntry;
 
 use self::format_eval::{
@@ -108,6 +109,9 @@ pub struct DispatchedPlanPacket {
     pub plan: DesiredLayoutPlan,
     pub monitors: Vec<WalMonitorEntry>,
     pub now_ms: u64,
+    /// Deferred native window-state RPCs (`macos-native-*`) that MUST dispatch strictly AFTER
+    /// Stage A/B of this plan (e.g. chained `workspace 2; macos-native-fullscreen on`, `H1`).
+    pub after_plan_native_states: Vec<(CommandToken, PlatformWindowHandle, NativeWindowStateOp)>,
 }
 
 /// Origin metadata for a Lane-2 `ShellTransaction`.
@@ -153,6 +157,12 @@ pub(super) enum PendingRpcKind {
     ReloadConfig {
         dry_run: bool,
         warnings_as_errors: bool,
+    },
+    SetNativeWindowState {
+        window_key: WindowKey,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+        fail_if_noop: bool,
     },
 }
 
@@ -365,7 +375,11 @@ pub struct DaemonBrain {
 
     pub(super) completed_ipc: VecDeque<CompletedIpcReply>,
     pub(super) pending_async_plans: VecDeque<DispatchedPlanPacket>,
+    pub(super) pending_async_native_states:
+        VecDeque<(CommandToken, PlatformWindowHandle, NativeWindowStateOp)>,
     pub(super) pending_async_reloads: VecDeque<PendingReloadRequest>,
+    pub(super) pending_exec_jobs: VecDeque<PendingExecJob>,
+    pub(super) after_startup_dispatched: bool,
     pub(super) sync_plan_execution: bool,
     pub(super) now: SimInstant,
 }
@@ -408,7 +422,7 @@ impl DaemonBrain {
             cfg.config.modes.keys().next().cloned()
         };
 
-        Self {
+        let brain = Self {
             world,
             profile: cfg.profile,
             config: cfg.config,
@@ -464,10 +478,15 @@ impl DaemonBrain {
             bg_full_refresh_epoch: None,
             completed_ipc: VecDeque::new(),
             pending_async_plans: VecDeque::new(),
+            pending_async_native_states: VecDeque::new(),
             pending_async_reloads: VecDeque::new(),
+            pending_exec_jobs: VecDeque::new(),
+            after_startup_dispatched: false,
             sync_plan_execution: cfg.sync_plan_execution,
             now,
-        }
+        };
+        brain.sync_runtime_backend_config();
+        brain
     }
 
     // --- Read-only inspection getters (used by tests & runtime) ---
@@ -592,8 +611,62 @@ impl DaemonBrain {
         self.pending_async_plans.drain(..).collect()
     }
 
+    pub fn take_pending_async_native_states(
+        &mut self,
+    ) -> Vec<(CommandToken, PlatformWindowHandle, NativeWindowStateOp)> {
+        self.pending_async_native_states.drain(..).collect()
+    }
+
     pub fn take_pending_async_reloads(&mut self) -> Vec<PendingReloadRequest> {
         self.pending_async_reloads.drain(..).collect()
+    }
+
+    pub fn take_pending_exec_jobs(&mut self) -> Vec<PendingExecJob> {
+        self.pending_exec_jobs.drain(..).collect()
+    }
+
+    /// Synchronizes effective dynamic runtime config toggles (`C4`) to the platform backend.
+    pub(super) fn sync_runtime_backend_config(&self) {
+        self.backend
+            .on_runtime_config_changed(RuntimeBackendConfig {
+                automatically_unhide_macos_hidden_apps: self.enabled
+                    && !self.read_only_daemon
+                    && self.config.automatically_unhide_macos_hidden_apps,
+            });
+    }
+
+    /// Enqueues `after-startup-command` at most once strictly after IPC bind/serve, initial keymap
+    /// installation, and initial window adoption kick-off (`H1`).
+    pub fn enqueue_after_startup_command(&mut self) -> bool {
+        if self.after_startup_dispatched
+            || self.read_only_daemon
+            || !self.enabled
+            || self.shutdown_requested
+            || matches!(self.config.after_startup_command, Shell::Empty)
+        {
+            return false;
+        }
+        self.after_startup_dispatched = true;
+        self.lane2_tx_queue.push_back(QueuedTransaction {
+            origin: TransactionOrigin::Internal,
+            shell: self.config.after_startup_command.clone(),
+            anchor_window: None,
+            anchor_workspace: None,
+        });
+        true
+    }
+
+    pub(super) fn enqueue_exec_job(&mut self, job: PendingExecJob) {
+        if self.shutdown_requested || self.read_only_daemon {
+            return;
+        }
+        if self.pending_exec_jobs.len() >= MAX_PENDING_EXEC_JOBS {
+            eprintln!(
+                "WARN: Brain pending exec queue full ({MAX_PENDING_EXEC_JOBS}); dropping exec job"
+            );
+            return;
+        }
+        self.pending_exec_jobs.push_back(job);
     }
 
     /// Computes initial `subscribe` snapshot events (`TDD.md §5.2`):
@@ -802,8 +875,11 @@ impl DaemonBrain {
             self.drive_lane2();
         }
 
-        // 2. PendingClose / PendingNativeFullscreen expirations + post-unlock 1.5s settle grace.
-        self.world.expire_pending_transitions(self.now);
+        // 2. PendingClose / PendingNativeFullscreen / PendingNativeMinimize expirations + post-unlock 1.5s settle grace.
+        if self.world.expire_pending_transitions(self.now) {
+            self.emit_layout_plan();
+            self.publish_state_diff_events();
+        }
         if let Some(deadline) = self.unlock_prune_deadline {
             if self.now >= deadline {
                 self.unlock_prune_deadline = None;
@@ -1156,6 +1232,7 @@ impl DaemonBrain {
 
     fn handle_shutdown_requested(&mut self) {
         self.shutdown_requested = true;
+        self.pending_exec_jobs.clear();
         self.cancel_active_transaction("daemon shutting down");
         if self.defer_shutdown_restore {
             return;
@@ -1373,6 +1450,23 @@ impl DaemonBrain {
         }
     }
 
+    pub(super) fn dispatch_or_defer_native_window_state(
+        &mut self,
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+    ) {
+        if let Some(last_pkt) = self.pending_async_plans.back_mut() {
+            last_pkt.after_plan_native_states.push((token, handle, op));
+        } else if self.sync_plan_execution {
+            self.backend
+                .set_native_window_state_async(token, handle, op);
+        } else {
+            self.pending_async_native_states
+                .push_back((token, handle, op));
+        }
+    }
+
     fn handle_window_state_changed(
         &mut self,
         handle: PlatformWindowHandle,
@@ -1383,45 +1477,105 @@ impl DaemonBrain {
         let Some(wk) = self.world.window_by_handle(handle) else {
             return;
         };
+        // Clear ONLY the matching pending transition variant — never clobber `PendingClose` (`M3`)!
+        let clear_fs = is_native_fullscreen.is_some()
+            && self.world.windows()[wk].is_pending_native_fullscreen();
+        let clear_min =
+            is_minimized.is_some() && self.world.windows()[wk].is_pending_native_minimize();
+        if clear_fs || clear_min {
+            self.world.clear_pending_transition(wk);
+        }
         let cur_ws = self
             .world
             .window_workspace(wk)
             .unwrap_or(self.world.global_focus().workspace);
-        if let Some(fs) = is_native_fullscreen {
-            let placement = if fs {
-                WindowPlacement::NativeFullscreen {
-                    workspace: cur_ws,
-                    restore_to: restore_kind_for(self.world.windows()[wk].placement()),
+        let cur_placement = self.world.windows()[wk].placement();
+
+        if is_native_fullscreen == Some(true) {
+            // Idempotent when already `NativeFullscreen` (prevents follow-up OS event from
+            // clobbering `restore_to` after `RpcResult`, `C1`).
+            if !matches!(cur_placement, WindowPlacement::NativeFullscreen { .. }) {
+                if self.hidden_handles.remove(&handle) {
+                    self.coordinator.forget_handle(handle);
                 }
-            } else {
-                // Force re-dispatch of tiled/floating geometry on fullscreen exit (`M2`).
                 self.last_dispatched_rects.remove(&handle);
                 self.last_dispatched_floating.remove(&handle);
-                restored_placement_for(&self.world, wk, cur_ws)
-            };
+                let placement = WindowPlacement::NativeFullscreen {
+                    workspace: cur_ws,
+                    restore_to: restore_kind_for(cur_placement),
+                };
+                let _ =
+                    self.world
+                        .set_window_placement(wk, placement, None, MruPolicy::PromoteToFront);
+            }
+        } else if is_minimized == Some(true) {
+            if !matches!(cur_placement, WindowPlacement::NativeMinimized { .. }) {
+                if self.hidden_handles.remove(&handle) {
+                    self.coordinator.forget_handle(handle);
+                }
+                self.last_dispatched_rects.remove(&handle);
+                self.last_dispatched_floating.remove(&handle);
+                let placement = WindowPlacement::NativeMinimized {
+                    restore_to: restore_kind_for(cur_placement),
+                };
+                let _ = self.world.set_window_placement(
+                    wk,
+                    placement,
+                    None,
+                    MruPolicy::PreservePosition,
+                );
+            }
+        } else if is_app_hidden == Some(true) {
+            // ONLY park `Tiling | Floating` windows into `NativeHiddenApp` — NEVER overwrite
+            // `NativeFullscreen` / `NativeMinimized` / existing `NativeHiddenApp` (`C1`).
+            // Note: `MacOsEngine` suppresses emitting `is_app_hidden: Some(true)` while
+            // auto-unhide is active and NOT circuit-breaker suppressed (`M1`).
+            if matches!(
+                cur_placement,
+                WindowPlacement::Tiling { .. } | WindowPlacement::Floating { .. }
+            ) {
+                if self.hidden_handles.remove(&handle) {
+                    self.coordinator.forget_handle(handle);
+                }
+                self.last_dispatched_rects.remove(&handle);
+                self.last_dispatched_floating.remove(&handle);
+                let placement = WindowPlacement::NativeHiddenApp {
+                    workspace: cur_ws,
+                    restore_to: restore_kind_for(cur_placement),
+                };
+                let _ = self.world.set_window_placement(
+                    wk,
+                    placement,
+                    None,
+                    MruPolicy::PreservePosition,
+                );
+            }
+        } else if is_native_fullscreen == Some(false)
+            && matches!(cur_placement, WindowPlacement::NativeFullscreen { .. })
+        {
+            self.last_dispatched_rects.remove(&handle);
+            self.last_dispatched_floating.remove(&handle);
+            let placement = restored_placement_for(&self.world, wk, cur_ws);
             let _ = self
                 .world
                 .set_window_placement(wk, placement, None, MruPolicy::PromoteToFront);
-        } else if let Some(min) = is_minimized {
-            let placement = if min {
-                WindowPlacement::NativeMinimized {
-                    restore_to: restore_kind_for(self.world.windows()[wk].placement()),
-                }
-            } else {
-                restored_placement_for(&self.world, wk, cur_ws)
-            };
+        } else if is_minimized == Some(false)
+            && matches!(cur_placement, WindowPlacement::NativeMinimized { .. })
+        {
+            self.last_dispatched_rects.remove(&handle);
+            self.last_dispatched_floating.remove(&handle);
+            let placement = restored_placement_for(&self.world, wk, cur_ws);
             let _ =
                 self.world
                     .set_window_placement(wk, placement, None, MruPolicy::PreservePosition);
-        } else if let Some(hidden) = is_app_hidden {
-            let placement = if hidden {
-                WindowPlacement::NativeHiddenApp {
-                    workspace: cur_ws,
-                    restore_to: restore_kind_for(self.world.windows()[wk].placement()),
-                }
-            } else {
-                restored_placement_for(&self.world, wk, cur_ws)
-            };
+        } else if is_app_hidden == Some(false)
+            && matches!(cur_placement, WindowPlacement::NativeHiddenApp { .. })
+        {
+            // ALWAYS honor `is_app_hidden == Some(false)` even after `reload-config` flips
+            // `automatically-unhide-macos-hidden-apps` from `false -> true` (`C4`, `M2`).
+            self.last_dispatched_rects.remove(&handle);
+            self.last_dispatched_floating.remove(&handle);
+            let placement = restored_placement_for(&self.world, wk, cur_ws);
             let _ =
                 self.world
                     .set_window_placement(wk, placement, None, MruPolicy::PreservePosition);
@@ -2083,13 +2237,16 @@ impl DaemonBrain {
         result: Result<RpcPayload, PlatformError>,
     ) {
         let Some(mut tx) = self.active_tx.take() else {
+            log_unmatched_rpc_result(&result);
             return;
         };
         let Some(rpc) = tx.suspended.take() else {
+            log_unmatched_rpc_result(&result);
             self.active_tx = Some(tx);
             return;
         };
         if rpc.token != token {
+            log_unmatched_rpc_result(&result);
             tx.suspended = Some(rpc);
             self.active_tx = Some(tx);
             return;
@@ -2173,6 +2330,22 @@ impl DaemonBrain {
                 let msg = format!("Config reload timed out or failed: {err}");
                 record_cmd_output(tx, ExitCode::Error.as_i32(), &msg, "");
             }
+            (
+                PendingRpcKind::SetNativeWindowState {
+                    window_key,
+                    handle,
+                    op,
+                    fail_if_noop,
+                },
+                res,
+            ) => self.apply_native_window_state_applied(
+                tx,
+                window_key,
+                handle,
+                op,
+                fail_if_noop,
+                res,
+            ),
             (_, Err(err)) => {
                 let msg = format!("Platform RPC failed: {err}");
                 record_cmd_output(tx, ExitCode::Error.as_i32(), "", &msg);
@@ -2246,10 +2419,140 @@ impl DaemonBrain {
 
     pub(super) fn cancel_active_transaction(&mut self, reason: &str) {
         if let Some(tx) = self.active_tx.take() {
+            if let Some(rpc) = tx.suspended {
+                match rpc.kind {
+                    PendingRpcKind::CloseWindow { window_key }
+                    | PendingRpcKind::SetNativeWindowState { window_key, .. } => {
+                        self.world.clear_pending_transition(window_key);
+                    }
+                    _ => {}
+                }
+            }
             if let TransactionOrigin::Ipc { request_id, .. } = tx.origin {
                 self.push_ipc_reply(
                     request_id,
                     ServerAnswer::fail(reason, &self.server_version_and_hash),
+                );
+            }
+        }
+    }
+
+    fn reconcile_native_window_placement(
+        &mut self,
+        window_key: WindowKey,
+        fallback_handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+        active: bool,
+    ) {
+        if !self.world.windows().contains_key(window_key) {
+            return;
+        }
+        // Always consult live handle in case `experimental-native-tabs` remapped mid-RPC (`M2`).
+        let live_handle = self.world.windows()[window_key]
+            .platform_handle()
+            .unwrap_or(fallback_handle);
+        let cur_ws = self
+            .world
+            .window_workspace(window_key)
+            .unwrap_or(self.world.global_focus().workspace);
+        let cur_placement = self.world.windows()[window_key].placement();
+
+        // Reconcile `WorldState` placement against live `active` even when `changed == false`
+        // (repairs drift and ensures `emit_layout_plan()` runs after clearing pending state, `M3`).
+        let next = match (op, active) {
+            (NativeWindowStateOp::SetFullscreen(_), true)
+                if !matches!(cur_placement, WindowPlacement::NativeFullscreen { .. }) =>
+            {
+                Some((
+                    true,
+                    WindowPlacement::NativeFullscreen {
+                        workspace: cur_ws,
+                        restore_to: restore_kind_for(cur_placement),
+                    },
+                    MruPolicy::PromoteToFront,
+                ))
+            }
+            (NativeWindowStateOp::SetFullscreen(_), false)
+                if matches!(cur_placement, WindowPlacement::NativeFullscreen { .. }) =>
+            {
+                Some((
+                    false,
+                    restored_placement_for(&self.world, window_key, cur_ws),
+                    MruPolicy::PromoteToFront,
+                ))
+            }
+            (NativeWindowStateOp::Minimize, true)
+                if !matches!(cur_placement, WindowPlacement::NativeMinimized { .. }) =>
+            {
+                Some((
+                    true,
+                    WindowPlacement::NativeMinimized {
+                        restore_to: restore_kind_for(cur_placement),
+                    },
+                    MruPolicy::PreservePosition,
+                ))
+            }
+            (NativeWindowStateOp::Minimize, false)
+                if matches!(cur_placement, WindowPlacement::NativeMinimized { .. }) =>
+            {
+                Some((
+                    false,
+                    restored_placement_for(&self.world, window_key, cur_ws),
+                    MruPolicy::PreservePosition,
+                ))
+            }
+            _ => None,
+        };
+        if let Some((forget_hidden, placement, mru)) = next {
+            if forget_hidden && self.hidden_handles.remove(&live_handle) {
+                self.coordinator.forget_handle(live_handle);
+            }
+            self.last_dispatched_rects.remove(&live_handle);
+            self.last_dispatched_floating.remove(&live_handle);
+            let _ = self
+                .world
+                .set_window_placement(window_key, placement, None, mru);
+        }
+        self.emit_layout_plan();
+        self.publish_state_diff_events();
+    }
+
+    fn apply_native_window_state_applied(
+        &mut self,
+        tx: &mut ActiveTransaction,
+        window_key: WindowKey,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+        fail_if_noop: bool,
+        result: Result<RpcPayload, PlatformError>,
+    ) {
+        self.world.clear_pending_transition(window_key);
+        match result {
+            Ok(RpcPayload::NativeWindowStateApplied { changed, active }) => {
+                self.reconcile_native_window_placement(window_key, handle, op, active);
+                if !changed && fail_if_noop {
+                    record_cmd_output(
+                        tx,
+                        ExitCode::Error.as_i32(),
+                        "",
+                        "Native window state unchanged",
+                    );
+                } else {
+                    record_cmd_output(tx, 0, "", "");
+                }
+            }
+            Err(err) => {
+                self.emit_layout_plan();
+                let msg = format!("Platform RPC failed: {err}");
+                record_cmd_output(tx, ExitCode::Error.as_i32(), "", &msg);
+            }
+            Ok(_) => {
+                self.emit_layout_plan();
+                record_cmd_output(
+                    tx,
+                    ExitCode::Error.as_i32(),
+                    "",
+                    "Mismatched platform RPC payload",
                 );
             }
         }
@@ -2379,6 +2682,11 @@ impl DaemonBrain {
                     _ => continue,
                 };
                 let was_hidden = self.hidden_handles.contains(&handle);
+                // Do not emit `AXPosition`/`AXSize` moves against an already-visible window while
+                // a native fullscreen/minimize transition RPC is in flight (`H1`).
+                if win.is_pending_native_transition() && !was_hidden {
+                    continue;
+                }
                 let prev_rect = self.last_dispatched_rects.get(&handle).copied();
                 let prev_floating = self.last_dispatched_floating.get(&handle).copied();
                 if (was_hidden
@@ -2409,7 +2717,11 @@ impl DaemonBrain {
                         cross_dpi_move: false,
                     });
                 }
-            } else if !self.hidden_handles.contains(&handle) && !win.is_pending_native_fullscreen()
+            } else if matches!(
+                win.placement(),
+                WindowPlacement::Tiling { .. } | WindowPlacement::Floating { .. }
+            ) && !self.hidden_handles.contains(&handle)
+                && !win.is_pending_native_transition()
             {
                 let restore_rect = win
                     .last_physical_rect
@@ -2562,6 +2874,7 @@ impl DaemonBrain {
                 plan,
                 monitors,
                 now_ms,
+                after_plan_native_states: Vec::new(),
             });
         }
     }
@@ -2585,7 +2898,8 @@ impl DaemonBrain {
         let cur_ws = self.world.workspaces()[gf.workspace].name.clone();
         let cur_wid = gf.window.map(|wk| self.world.windows()[wk].id);
         let cur_mk = self.world.workspaces()[gf.workspace].monitor();
-        let cur_mon = &self.world.monitors()[cur_mk].info;
+        let cur_mon_id = self.world.monitors()[cur_mk].info.id.clone();
+        let cur_mon_name = self.world.monitors()[cur_mk].info.name.clone();
 
         if gf.window != self.last_known_focused_window {
             if self.last_known_focused_window.is_some() {
@@ -2599,12 +2913,32 @@ impl DaemonBrain {
                 workspace: cur_ws.as_str().to_owned(),
                 prev_workspace: prev.as_str().to_owned(),
             });
+            if self.enabled && !self.read_only_daemon {
+                if let Some((program, args)) = self.config.exec_on_workspace_change.split_first() {
+                    if !program.is_empty() {
+                        let mut env = self.config.exec.resolved_env.clone();
+                        env.insert(
+                            "AEROSPACE_FOCUSED_WORKSPACE".to_owned(),
+                            cur_ws.as_str().to_owned(),
+                        );
+                        env.insert(
+                            "AEROSPACE_PREV_WORKSPACE".to_owned(),
+                            prev.as_str().to_owned(),
+                        );
+                        self.enqueue_exec_job(PendingExecJob::DirectArgv {
+                            program: program.clone(),
+                            args: args.to_vec(),
+                            env,
+                        });
+                    }
+                }
+            }
         }
-        if cur_mon.id != self.last_pub_monitor_id {
-            self.last_pub_monitor_id = cur_mon.id.clone();
+        if cur_mon_id != self.last_pub_monitor_id {
+            self.last_pub_monitor_id.clone_from(&cur_mon_id);
             self.hub.publish(&ServerEvent::FocusedMonitorChanged {
-                monitor_id: cur_mon.id.clone(),
-                monitor_name: cur_mon.name.clone(),
+                monitor_id: cur_mon_id,
+                monitor_name: cur_mon_name,
             });
         }
         if cur_wid != self.last_pub_focus_window {
@@ -2686,7 +3020,10 @@ const fn restore_kind_for(placement: WindowPlacement) -> RestorePlacement {
     match placement {
         WindowPlacement::Floating { .. } => RestorePlacement::Floating,
         WindowPlacement::Tiling { .. } => RestorePlacement::Tiling,
-        _ => RestorePlacement::Reclassify,
+        WindowPlacement::NativeFullscreen { restore_to, .. }
+        | WindowPlacement::NativeMinimized { restore_to }
+        | WindowPlacement::NativeHiddenApp { restore_to, .. } => restore_to,
+        WindowPlacement::Popup => RestorePlacement::Reclassify,
     }
 }
 
@@ -2752,6 +3089,14 @@ fn record_cmd_output(tx: &mut ActiveTransaction, exit_code: i32, stdout: &str, s
     }
     if !stderr.is_empty() {
         append_line(&mut tx.stderr_acc, stderr);
+    }
+}
+
+fn log_unmatched_rpc_result(result: &Result<RpcPayload, PlatformError>) {
+    if let Ok(RpcPayload::BindingsApplied { mode, warnings }) = result {
+        for warning in warnings {
+            eprintln!("WARN: hotkey binding warning (mode '{mode}'): {warning}");
+        }
     }
 }
 

@@ -77,6 +77,24 @@ pub enum VolumeOp {
     MuteToggle { show_gui: bool },
 }
 
+/// Native OS window-state mutation request (`macos-native-fullscreen` / `macos-native-minimize`,
+/// `TDD.md §6.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeWindowStateOp {
+    /// Set or toggle OS-native fullscreen (`Some(true)` = on, `Some(false)` = off, `None` = toggle).
+    SetFullscreen(Option<bool>),
+    /// Minimize the target window natively via the OS API.
+    Minimize,
+}
+
+/// Dynamic runtime settings propagated from `DaemonBrain` to `PlatformBackend` across startup,
+/// `reload-config`, and `enable on|off` (`TDD.md §6.1, §7.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeBackendConfig {
+    /// Effective macOS auto-unhide toggle (`enabled && !read_only && config.automatically_unhide_macos_hidden_apps`).
+    pub automatically_unhide_macos_hidden_apps: bool,
+}
+
 /// Crash-recovery entry persisted in the 2-phase atomic WAL (TDD.md §10.2).
 ///
 /// Intentionally stores ZERO window titles or private content.
@@ -194,6 +212,10 @@ pub enum RpcPayload {
     },
     LoginItemUpdated {
         enabled: bool,
+    },
+    NativeWindowStateApplied {
+        changed: bool,
+        active: bool,
     },
 }
 
@@ -341,6 +363,16 @@ pub trait PlatformBackend: Send + Sync {
     fn query_pointer_position_async(&self, token: CommandToken);
     fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp);
     fn set_login_item_async(&self, token: CommandToken, enabled: bool);
+    fn set_native_window_state_async(
+        &self,
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+    );
+
+    /// Propagates live runtime configuration toggles (e.g. `automatically-unhide-macos-hidden-apps`,
+    /// `enable on|off`, `reload-config`) without blocking Brain (`TDD.md §6.1`).
+    fn on_runtime_config_changed(&self, _cfg: RuntimeBackendConfig) {}
 
     /// Bounded synchronous unhide/restore for clean shutdown ONLY (never in POSIX signal handlers).
     fn restore_all_windows_blocking(
@@ -357,8 +389,8 @@ pub mod mock {
     use std::time::Duration;
 
     use crate::backend::{
-        CommandToken, FocusOp, PlatformBackend, RecoveryEntry, RestoreSummary, VolumeOp,
-        WindowHideOp, WindowShowMoveOp,
+        CommandToken, FocusOp, NativeWindowStateOp, PlatformBackend, RecoveryEntry, RestoreSummary,
+        RuntimeBackendConfig, VolumeOp, WindowHideOp, WindowShowMoveOp,
     };
     use crate::{BackendCapabilities, CompiledKeymap, PlatformWindowHandle, Point, Rect};
 
@@ -410,6 +442,12 @@ pub mod mock {
             token: CommandToken,
             enabled: bool,
         },
+        SetNativeWindowState {
+            token: CommandToken,
+            handle: PlatformWindowHandle,
+            op: NativeWindowStateOp,
+        },
+        RuntimeConfigChanged(RuntimeBackendConfig),
         RestoreBlocking {
             entry_count: usize,
             timeout_ms: u64,
@@ -424,6 +462,7 @@ pub mod mock {
         focused: Option<PlatformWindowHandle>,
         pointer: Point,
         fail_restore_count: usize,
+        last_runtime_config: Option<RuntimeBackendConfig>,
     }
 
     /// Deterministic in-memory `PlatformBackend` for L1/L4 vertical and fault-injection tests.
@@ -478,6 +517,10 @@ pub mod mock {
 
         pub fn pointer_position(&self) -> Point {
             self.state.lock().map(|g| g.pointer).unwrap_or_default()
+        }
+
+        pub fn last_runtime_config(&self) -> Option<RuntimeBackendConfig> {
+            self.state.lock().ok().and_then(|g| g.last_runtime_config)
         }
     }
 
@@ -607,6 +650,28 @@ pub mod mock {
                 guard
                     .dispatches
                     .push(MockDispatch::SetLoginItem { token, enabled });
+            }
+        }
+
+        fn set_native_window_state_async(
+            &self,
+            token: CommandToken,
+            handle: PlatformWindowHandle,
+            op: NativeWindowStateOp,
+        ) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard
+                    .dispatches
+                    .push(MockDispatch::SetNativeWindowState { token, handle, op });
+            }
+        }
+
+        fn on_runtime_config_changed(&self, cfg: RuntimeBackendConfig) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.last_runtime_config = Some(cfg);
+                guard
+                    .dispatches
+                    .push(MockDispatch::RuntimeConfigChanged(cfg));
             }
         }
 

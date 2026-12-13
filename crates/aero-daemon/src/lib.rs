@@ -7,6 +7,7 @@ pub mod brain;
 pub mod config_discovery;
 pub mod coordinator;
 pub mod echo;
+pub mod exec;
 pub mod wal;
 pub mod watcher;
 
@@ -22,6 +23,7 @@ pub use coordinator::{PlanCoordinator, PlanCoordinatorConfig};
 pub use echo::{
     FocusEchoFsm, GeometryEchoFsm, GeometryState, SetFrameRequest, geometry_tolerance_px,
 };
+pub use exec::{ExecDispatcher, MAX_PENDING_EXEC_JOBS, PendingExecJob};
 pub use wal::{
     DiskWalWriter, FaultWalWriter, WAL_SCHEMA_VERSION, WalDocument, WalError, WalMonitorEntry,
     WalPayload, WalWriter, current_os_boot_id, is_linux_pid_alive, read_and_verify_wal,

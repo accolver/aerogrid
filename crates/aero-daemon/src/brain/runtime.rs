@@ -16,15 +16,16 @@ use aero_ipc::server::IpcServiceHandler;
 use aero_ipc::subscribe::SubscriberHub;
 use aero_ipc::{ClientRequest, ServerAnswer, ServerEvent};
 use aero_platform::{
-    ApplyOutcome, BackendCapabilities, CommandToken, CompiledKeymap, FocusOp, PlatformBackend,
-    PlatformEvent, PlatformWindowHandle, Point, RecoveryEntry, Rect, RestoreSummary, RpcPayload,
-    SimInstant, VolumeOp, WindowHideOp, WindowShowMoveOp,
+    ApplyOutcome, BackendCapabilities, CommandToken, CompiledKeymap, FocusOp, NativeWindowStateOp,
+    PlatformBackend, PlatformEvent, PlatformWindowHandle, Point, RecoveryEntry, Rect,
+    RestoreSummary, RpcPayload, SimInstant, VolumeOp, WindowHideOp, WindowShowMoveOp,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::brain::{BrainConfig, DaemonBrain, DispatchedPlanPacket, PendingReloadRequest};
 use crate::config_discovery::{LoadedConfigSource, load_config_source_blocking};
 use crate::coordinator::PlanCoordinator;
+use crate::exec::ExecDispatcher;
 use crate::watcher::{CONFIG_WATCH_DEBOUNCE, ConfigWatcherHandle, spawn_config_watcher_on};
 
 /// Bounded capacity for internal Brain actor command/event channel (`AGENTS.md §5.2`).
@@ -57,6 +58,7 @@ enum ActorMsg {
         result: Result<LoadedConfigSource, String>,
     },
     TriggerManualWatcherReload,
+    RunAfterStartup,
     StopWithoutRestore {
         done: oneshot::Sender<()>,
     },
@@ -218,6 +220,12 @@ impl DaemonHandle {
         let _ = self.tx.try_send(ActorMsg::TriggerManualWatcherReload);
     }
 
+    /// Triggers one-shot `after-startup-command` execution strictly after IPC bind/serve, initial
+    /// keymap installation, and initial window adoption kick-off (`H1`, `M4`).
+    pub async fn trigger_after_startup(&self) {
+        let _ = self.tx.send(ActorMsg::RunAfterStartup).await;
+    }
+
     /// Requests graceful actor shutdown (invoking `ShutdownRequested` restore path).
     pub fn request_shutdown(&self) {
         let _ = self
@@ -312,6 +320,7 @@ async fn run_actor_loop(
     let mut pending_replies: BTreeMap<u64, oneshot::Sender<ServerAnswer>> = BTreeMap::new();
     let mut sweep = tokio::time::interval(DEADLINE_SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let exec_dispatcher = ExecDispatcher::spawn();
     let mut watcher = WatcherState::default();
     reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
 
@@ -327,7 +336,7 @@ async fn run_actor_loop(
                         let is_shutdown = matches!(ev, PlatformEvent::ShutdownRequested);
                         brain.push_platform_event(ev);
                         brain.drain_all(now);
-                        flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, started);
+                        flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, &exec_dispatcher, started);
                         if is_shutdown {
                             break;
                         }
@@ -337,6 +346,7 @@ async fn run_actor_loop(
                             &mut pending_replies,
                             &coordinator,
                             &plan_feedback_tx,
+                            &exec_dispatcher,
                             started,
                             &mut watcher,
                         );
@@ -345,26 +355,28 @@ async fn run_actor_loop(
                         pending_replies.insert(request_id, reply);
                         brain.submit_ipc_request(request_id, request, read_only, now);
                         brain.drain_all(now);
-                        flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, started);
+                        flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, &exec_dispatcher, started);
                         reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
                         maybe_apply_deferred_watcher_reload(
                             &mut brain,
                             &mut pending_replies,
                             &coordinator,
                             &plan_feedback_tx,
+                            &exec_dispatcher,
                             started,
                             &mut watcher,
                         );
                     }
                     ActorMsg::ConfigReloadLoaded { token, result } => {
                         brain.resume_config_reload(token, result, now);
-                        flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, started);
+                        flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, &exec_dispatcher, started);
                         reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
                         maybe_apply_deferred_watcher_reload(
                             &mut brain,
                             &mut pending_replies,
                             &coordinator,
                             &plan_feedback_tx,
+                            &exec_dispatcher,
                             started,
                             &mut watcher,
                         );
@@ -402,6 +414,22 @@ async fn run_actor_loop(
                             );
                         }
                     }
+                    ActorMsg::RunAfterStartup => {
+                        if brain.enqueue_after_startup_command() {
+                            brain.drain_all(now);
+                            flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, &exec_dispatcher, started);
+                            reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
+                            maybe_apply_deferred_watcher_reload(
+                                &mut brain,
+                                &mut pending_replies,
+                                &coordinator,
+                                &plan_feedback_tx,
+                                &exec_dispatcher,
+                                started,
+                                &mut watcher,
+                            );
+                        }
+                    }
                     ActorMsg::WatcherReloadLoaded {
                         watcher_epoch,
                         from_watcher,
@@ -417,6 +445,7 @@ async fn run_actor_loop(
                                     &mut pending_replies,
                                     &coordinator,
                                     &plan_feedback_tx,
+                                    &exec_dispatcher,
                                     started,
                                     &mut watcher,
                                 );
@@ -437,13 +466,14 @@ async fn run_actor_loop(
                 if brain.has_pending_deadlines() {
                     let now = sim_now(started);
                     brain.expire_deadlines(now);
-                    flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, started);
+                    flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, &exec_dispatcher, started);
                     reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
                     maybe_apply_deferred_watcher_reload(
                         &mut brain,
                         &mut pending_replies,
                         &coordinator,
                         &plan_feedback_tx,
+                        &exec_dispatcher,
                         started,
                         &mut watcher,
                     );
@@ -454,7 +484,7 @@ async fn run_actor_loop(
                     let now = sim_now(started);
                     brain.push_platform_event(PlatformEvent::ShutdownRequested);
                     brain.drain_all(now);
-                    flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, started);
+                    flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, &exec_dispatcher, started);
                     break;
                 }
             }
@@ -558,6 +588,7 @@ fn maybe_apply_deferred_watcher_reload(
     pending_replies: &mut BTreeMap<u64, oneshot::Sender<ServerAnswer>>,
     coordinator: &Arc<PlanCoordinator>,
     plan_feedback_tx: &mpsc::Sender<ActorMsg>,
+    exec_dispatcher: &ExecDispatcher,
     started: Instant,
     watcher: &mut WatcherState,
 ) {
@@ -574,18 +605,21 @@ fn maybe_apply_deferred_watcher_reload(
             pending_replies,
             coordinator,
             plan_feedback_tx,
+            exec_dispatcher,
             started,
             watcher,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_watcher_reload_result(
     brain: &mut DaemonBrain,
     result: Result<LoadedConfigSource, String>,
     pending_replies: &mut BTreeMap<u64, oneshot::Sender<ServerAnswer>>,
     coordinator: &Arc<PlanCoordinator>,
     plan_feedback_tx: &mpsc::Sender<ActorMsg>,
+    exec_dispatcher: &ExecDispatcher,
     started: Instant,
     watcher: &mut WatcherState,
 ) {
@@ -603,6 +637,7 @@ fn apply_watcher_reload_result(
                 pending_replies,
                 coordinator,
                 plan_feedback_tx,
+                exec_dispatcher,
                 started,
             );
             reconcile_config_watcher(brain, plan_feedback_tx, watcher);
@@ -618,6 +653,7 @@ fn flush_outputs(
     pending_replies: &mut BTreeMap<u64, oneshot::Sender<ServerAnswer>>,
     coordinator: &Arc<PlanCoordinator>,
     plan_feedback_tx: &mpsc::Sender<ActorMsg>,
+    exec_dispatcher: &ExecDispatcher,
     started: Instant,
 ) {
     for completed in brain.take_completed_ipc() {
@@ -633,8 +669,22 @@ fn flush_outputs(
             started,
         );
     }
+    for (token, handle, op) in brain.take_pending_async_native_states() {
+        let coord = Arc::clone(coordinator);
+        tokio::spawn(async move {
+            coord
+                .dispatch_native_window_state_serialized(token, handle, op)
+                .await;
+        });
+    }
     for req in brain.take_pending_async_reloads() {
         spawn_config_reload_load(req, plan_feedback_tx.clone());
+    }
+    let exec_jobs = brain.take_pending_exec_jobs();
+    if !brain.is_shutdown_requested() {
+        for job in exec_jobs {
+            exec_dispatcher.try_dispatch(job);
+        }
     }
 }
 
@@ -655,9 +705,15 @@ fn spawn_plan_execution(
     started: Instant,
 ) {
     tokio::spawn(async move {
-        let outcomes = coordinator
+        let after_states = packet.after_plan_native_states;
+        let outcomes = Arc::clone(&coordinator)
             .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
             .await;
+        for (token, handle, op) in after_states {
+            coordinator
+                .dispatch_native_window_state_serialized(token, handle, op)
+                .await;
+        }
         for outcome in outcomes {
             let _ = feedback_tx
                 .send(ActorMsg::PlatformEvent(PlatformEvent::ApplyOutcome {
@@ -688,6 +744,8 @@ pub struct HeadlessMockBackend {
 struct HeadlessState {
     rects: BTreeMap<PlatformWindowHandle, Rect>,
     hidden: BTreeMap<PlatformWindowHandle, bool>,
+    native_fullscreen: BTreeMap<PlatformWindowHandle, bool>,
+    native_minimized: BTreeMap<PlatformWindowHandle, bool>,
     focused: Option<PlatformWindowHandle>,
     pointer: Point,
 }
@@ -873,6 +931,69 @@ impl PlatformBackend for HeadlessMockBackend {
             result: Ok(RpcPayload::LoginItemUpdated { enabled }),
             at: SimInstant(0),
         });
+    }
+
+    fn set_native_window_state_async(
+        &self,
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+    ) {
+        let (changed, active, state_ev) = if let Ok(mut guard) = self.state.lock() {
+            match op {
+                NativeWindowStateOp::SetFullscreen(desired) => {
+                    let cur = guard
+                        .native_fullscreen
+                        .get(&handle)
+                        .copied()
+                        .unwrap_or(false);
+                    let target = desired.unwrap_or(!cur);
+                    let changed = target != cur;
+                    guard.native_fullscreen.insert(handle, target);
+                    (
+                        changed,
+                        target,
+                        changed.then_some(PlatformEvent::WindowStateChanged {
+                            handle,
+                            is_native_fullscreen: Some(target),
+                            is_minimized: None,
+                            is_app_hidden: None,
+                            at: SimInstant(0),
+                        }),
+                    )
+                }
+                NativeWindowStateOp::Minimize => {
+                    let cur = guard
+                        .native_minimized
+                        .get(&handle)
+                        .copied()
+                        .unwrap_or(false);
+                    let changed = !cur;
+                    guard.native_minimized.insert(handle, true);
+                    (
+                        changed,
+                        true,
+                        changed.then_some(PlatformEvent::WindowStateChanged {
+                            handle,
+                            is_native_fullscreen: None,
+                            is_minimized: Some(true),
+                            is_app_hidden: None,
+                            at: SimInstant(0),
+                        }),
+                    )
+                }
+            }
+        } else {
+            (false, false, None)
+        };
+        self.emit(PlatformEvent::RpcResult {
+            token,
+            result: Ok(RpcPayload::NativeWindowStateApplied { changed, active }),
+            at: SimInstant(0),
+        });
+        if let Some(ev) = state_ev {
+            self.emit(ev);
+        }
     }
 
     fn restore_all_windows_blocking(

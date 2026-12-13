@@ -14,9 +14,9 @@ pub mod backend;
 #[cfg(feature = "test-support")]
 pub use backend::mock;
 pub use backend::{
-    ApplyOutcome, CommandToken, DesiredLayoutPlan, FocusOp, HideMethod, PlatformBackend,
-    PlatformEvent, RecoveryEntry, RestoreSummary, RpcPayload, VolumeOp, WindowCreationInfo,
-    WindowHideOp, WindowShowMoveOp,
+    ApplyOutcome, CommandToken, DesiredLayoutPlan, FocusOp, HideMethod, NativeWindowStateOp,
+    PlatformBackend, PlatformEvent, RecoveryEntry, RestoreSummary, RpcPayload,
+    RuntimeBackendConfig, VolumeOp, WindowCreationInfo, WindowHideOp, WindowShowMoveOp,
 };
 
 /// Monotonic simulated or injected timestamp in microseconds (TDD.md §3.1).
