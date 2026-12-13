@@ -394,26 +394,50 @@ fn run_tokio_daemon(flags: DaemonCliFlags, use_x11: bool) -> u8 {
 }
 
 #[cfg(unix)]
+struct LoadedStartupConfig {
+    synthesized: aero_config::SynthesizedConfig,
+    resolved_path: Option<PathBuf>,
+    content_hash: Option<[u8; 32]>,
+}
+
+#[cfg(unix)]
 fn load_startup_config(
     config_path: Option<&std::path::Path>,
     profile: aero_config::TargetProfile,
-) -> Result<aero_config::SynthesizedConfig, u8> {
-    use aero_config::{ParseOptions, parse_config_str};
+) -> Result<LoadedStartupConfig, u8> {
+    use aero_config::{ParseOptions, default_config, parse_config_str};
+    use aero_daemon::{ConfigDiscovery, discover_config_file_from_env};
 
-    let Some(path) = config_path else {
-        return Ok(aero_config::SynthesizedConfig::default());
+    let opts = ParseOptions {
+        active_profile: profile,
+        inherited_env: std::env::vars().collect(),
+        running_experimental_native_tabs: None,
     };
-    let raw = match std::fs::read_to_string(path) {
+
+    let path = match discover_config_file_from_env(config_path) {
+        ConfigDiscovery::DefaultEmbedded => {
+            return Ok(LoadedStartupConfig {
+                synthesized: default_config(&opts).active_config().clone(),
+                resolved_path: None,
+                content_hash: None,
+            });
+        }
+        ConfigDiscovery::Ambiguous(candidates) => {
+            eprintln!(
+                "ERROR: {}",
+                ConfigDiscovery::format_ambiguous_error(&candidates)
+            );
+            return Err(2);
+        }
+        ConfigDiscovery::File(p) => std::path::absolute(&p).unwrap_or(p),
+    };
+
+    let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(err) => {
             eprintln!("ERROR: failed to read config '{}': {err}", path.display());
             return Err(2);
         }
-    };
-    let opts = ParseOptions {
-        active_profile: profile,
-        inherited_env: std::env::vars().collect(),
-        running_experimental_native_tabs: None,
     };
     let res = parse_config_str(&raw, &opts);
     if !res.allow_reload_config() {
@@ -422,7 +446,18 @@ fn load_startup_config(
         }
         return Err(2);
     }
-    Ok(res.active_config().clone())
+    for e in &res.errors {
+        eprintln!("WARN: config error (non-fatal): {}", e.format_upstream());
+    }
+    for w in &res.warnings {
+        eprintln!("WARN: {}", w.format_upstream());
+    }
+    let content_hash = *blake3::hash(raw.as_bytes()).as_bytes();
+    Ok(LoadedStartupConfig {
+        synthesized: res.active_config().clone(),
+        resolved_path: Some(path),
+        content_hash: Some(content_hash),
+    })
 }
 
 #[cfg(unix)]
@@ -719,8 +754,12 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
     use aero_platform::{PlatformEvent, SimInstant};
 
     let profile = TargetProfile::LinuxX11;
-    let synthesized = match load_startup_config(flags.config_path.as_deref(), profile) {
-        Ok(cfg) => cfg,
+    let LoadedStartupConfig {
+        synthesized,
+        resolved_path: resolved_config_path,
+        content_hash: initial_config_hash,
+    } = match load_startup_config(flags.config_path.as_deref(), profile) {
+        Ok(loaded) => loaded,
         Err(code) => return code,
     };
     let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
@@ -777,13 +816,13 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
         wal,
         PlanCoordinatorConfig::default(),
     ));
-    let auto_reload = synthesized.auto_reload_config;
-    let watch_config_path = flags.config_path.clone();
     let handle = DaemonHandle::spawn_with_clock_origin(
         BrainConfig {
             profile,
             config: synthesized,
-            config_path: flags.config_path,
+            explicit_config_path: flags.config_path.clone(),
+            config_path: resolved_config_path,
+            initial_config_hash,
             monitors: x11_start.monitors,
             read_only: flags.read_only,
             server_version_and_hash: env!("CARGO_PKG_VERSION").to_owned(),
@@ -813,28 +852,8 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
     }
     deferred_sink.attach(handle.clone()).await;
 
-    let _watcher_guard =
-        maybe_spawn_watcher(auto_reload, flags.read_only, watch_config_path, &handle);
     serve_x11_until_shutdown(server, handle, coordinator, backend, watchdog, &wal_path).await;
     0
-}
-
-#[cfg(unix)]
-fn maybe_spawn_watcher(
-    auto_reload: bool,
-    read_only: bool,
-    watch_config_path: Option<PathBuf>,
-    handle: &aero_daemon::DaemonHandle,
-) -> Option<aero_daemon::ConfigWatcherHandle> {
-    if !auto_reload || read_only {
-        return None;
-    }
-    let path = watch_config_path?;
-    let reload_handle = handle.clone();
-    aero_daemon::spawn_config_watcher(&path, aero_daemon::CONFIG_WATCH_DEBOUNCE, move || {
-        reload_handle.try_trigger_config_reload();
-    })
-    .ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -889,8 +908,12 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
     use aero_platform::{CoordSpace, MonitorInfo, Rect};
 
     let profile = default_host_profile();
-    let synthesized = match load_startup_config(flags.config_path.as_deref(), profile) {
-        Ok(cfg) => cfg,
+    let LoadedStartupConfig {
+        synthesized,
+        resolved_path: resolved_config_path,
+        content_hash: initial_config_hash,
+    } = match load_startup_config(flags.config_path.as_deref(), profile) {
+        Ok(loaded) => loaded,
         Err(code) => return code,
     };
     let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
@@ -920,13 +943,12 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
         PlanCoordinatorConfig::default(),
     ));
 
-    let auto_reload = synthesized.auto_reload_config;
-    let watch_config_path = flags.config_path.clone();
-
     let brain_cfg = BrainConfig {
         profile,
         config: synthesized,
-        config_path: flags.config_path,
+        explicit_config_path: flags.config_path,
+        config_path: resolved_config_path,
+        initial_config_hash,
         monitors: vec![MonitorInfo {
             id: "mock-display-1".to_owned(),
             name: "Mock Primary Display".to_owned(),
@@ -944,9 +966,6 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
 
     let handle = DaemonHandle::spawn(brain_cfg, backend.clone(), coordinator, hub);
     backend.attach_handle(handle.clone());
-
-    let _watcher_guard =
-        maybe_spawn_watcher(auto_reload, flags.read_only, watch_config_path, &handle);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let daemon_shutdown_rx = handle.subscribe_shutdown();

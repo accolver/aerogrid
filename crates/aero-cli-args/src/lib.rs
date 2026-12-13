@@ -19,7 +19,8 @@ pub use cmd::{
     LayoutDescription, ListFormatSpec, MonitorDescription, MonitorIdFilter, MonitorTargetArg,
     MouseTarget, MoveBoundariesActionArg, NextPrev, ParsedCmd, ResizeDimensionArg, ResizeUnitsArg,
     ServerEventType, SplitArg, ToggleArg, VolumeAction, WorkspaceFilter, WorkspaceTarget,
-    default_format_for, parse_cmd_args, parse_monitor_description, parse_shell_commands,
+    default_format_for, describe_shell_command_str, join_shell_args, parse_cmd_args,
+    parse_monitor_description, parse_shell_commands, parse_shell_commands_with_description,
 };
 pub use format::{
     AeroObjKind, AppFormatVar, FormatError, FormatVar, InterToken, InterVar, MonitorFormatVar,

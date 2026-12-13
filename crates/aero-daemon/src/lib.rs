@@ -4,13 +4,20 @@
 //! off-Brain `PlanCoordinator`, 2-phase atomic WAL, and config watcher (`TDD.md §6, §10`).
 
 pub mod brain;
+pub mod config_discovery;
 pub mod coordinator;
 pub mod echo;
 pub mod wal;
 pub mod watcher;
 
 pub use brain::runtime::{DaemonHandle, HeadlessMockBackend};
-pub use brain::{BrainConfig, CompletedIpcReply, DaemonBrain, DispatchedPlanPacket};
+pub use brain::{
+    BrainConfig, CompletedIpcReply, DaemonBrain, DispatchedPlanPacket, PendingReloadRequest,
+};
+pub use config_discovery::{
+    ConfigDiscovery, LoadedConfigSource, discover_config_file, discover_config_file_from_env,
+    discover_config_file_windows, load_config_source_blocking,
+};
 pub use coordinator::{PlanCoordinator, PlanCoordinatorConfig};
 pub use echo::{
     FocusEchoFsm, GeometryEchoFsm, GeometryState, SetFrameRequest, geometry_tolerance_px,
@@ -20,4 +27,6 @@ pub use wal::{
     WalPayload, WalWriter, current_os_boot_id, is_linux_pid_alive, read_and_verify_wal,
     remove_wal_if_present, resolve_default_wal_path,
 };
-pub use watcher::{CONFIG_WATCH_DEBOUNCE, ConfigWatcherHandle, spawn_config_watcher};
+pub use watcher::{
+    CONFIG_WATCH_DEBOUNCE, ConfigWatcherHandle, spawn_config_watcher, spawn_config_watcher_on,
+};

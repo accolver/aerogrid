@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use aero_cli_args::format::{InterToken, raw_interpolation_tokens};
 use aero_cli_args::{
     CmdArgs, InfixOperator, LogicalWorkspaceName, MonitorDescription, ParsedCmd, Shell,
-    parse_monitor_description, parse_shell_commands,
+    parse_monitor_description, parse_shell_commands, parse_shell_commands_with_description,
 };
 
 use crate::keymap::{KeyCode, KeyMappingConfig, KeyPreset, Modifiers, is_valid_key_notation};
@@ -192,19 +192,45 @@ pub(super) fn parse_shell_of_commands(
     backtrace: &str,
     ctx: &mut FieldParseCtx<'_>,
 ) -> Option<Shell<CmdArgs>> {
+    parse_shell_of_commands_with_description(node, backtrace, ctx).map(|(shell, _)| shell)
+}
+
+/// Parses a TOML string or array of shell command strings in a single pass, returning BOTH the
+/// typed AST and the canonical upstream `shellOfCommandsDescription` rendered by `aerospace config`
+/// (`ConfigCommand.swift`, `parseCmdArgs.swift:53-60`).
+pub(super) fn parse_shell_of_commands_with_description(
+    node: TomlNode<'_>,
+    backtrace: &str,
+    ctx: &mut FieldParseCtx<'_>,
+) -> Option<(Shell<CmdArgs>, String)> {
     if let Some(raw_str) = node.as_str() {
-        return parse_config_cmd_str(raw_str, true, false, backtrace, node.span(), ctx);
+        let (shell, desc_shell) = parse_config_cmd_str_with_description(
+            raw_str,
+            true,
+            false,
+            backtrace,
+            node.span(),
+            ctx,
+        )?;
+        return Some((shell, desc_shell.build_description(&String::clone)));
     }
     if let Some(items) = node.as_array() {
         let mut seq = Vec::with_capacity(items.len());
+        let mut desc_nodes: Vec<Shell<String>> = Vec::with_capacity(items.len());
         let mut had_error = false;
         for (idx, elem) in items.into_iter().enumerate() {
             let elem_bt = join_index(backtrace, idx);
             if let Some(raw_str) = elem.as_str() {
-                if let Some(cmd) =
-                    parse_config_cmd_str(raw_str, true, false, &elem_bt, elem.span(), ctx)
-                {
+                if let Some((cmd, desc_shell)) = parse_config_cmd_str_with_description(
+                    raw_str,
+                    true,
+                    false,
+                    &elem_bt,
+                    elem.span(),
+                    ctx,
+                ) {
                     seq.push(cmd);
+                    desc_nodes.push(desc_shell);
                 } else {
                     had_error = true;
                 }
@@ -218,7 +244,12 @@ pub(super) fn parse_shell_of_commands(
                 );
             }
         }
-        return (!had_error).then(|| Shell::new_compound(seq, Shell::Seq));
+        if had_error {
+            return None;
+        }
+        let desc_shell = Shell::new_compound(desc_nodes, Shell::Seq);
+        let desc = desc_shell.build_description(&String::clone);
+        return Some((Shell::new_compound(seq, Shell::Seq), desc));
     }
     ctx.sink.error(
         backtrace,
@@ -227,6 +258,27 @@ pub(super) fn parse_shell_of_commands(
         expected_type_msg("string or array", node.toml_type()),
     );
     None
+}
+
+fn parse_config_cmd_str_with_description(
+    raw: &str,
+    allow_exec_and_forget: bool,
+    allow_eval: bool,
+    backtrace: &str,
+    span: Option<std::ops::Range<usize>>,
+    ctx: &mut FieldParseCtx<'_>,
+) -> Option<(Shell<CmdArgs>, Shell<String>)> {
+    match parse_shell_commands_with_description(raw, allow_exec_and_forget, allow_eval) {
+        ParsedCmd::Cmd((shell, desc_shell)) => {
+            validate_shell_regexes(&shell, backtrace, span.as_ref(), ctx);
+            Some((shell, desc_shell))
+        }
+        ParsedCmd::Help(msg) | ParsedCmd::Failure { msg, .. } => {
+            ctx.sink
+                .error(backtrace, ctx.lines.span_for_range(span), ctx.profile, msg);
+            None
+        }
+    }
 }
 
 pub(super) fn parse_config_cmd_str(

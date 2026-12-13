@@ -17,7 +17,7 @@ pub mod runtime;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +40,7 @@ use aero_platform::{
 };
 use smallvec::SmallVec;
 
+use crate::config_discovery::LoadedConfigSource;
 use crate::coordinator::PlanCoordinator;
 use crate::echo::{
     FocusEchoFsm, GeometryEchoFsm, GeometryObservationAction, GeometryOutcomeAction,
@@ -72,7 +73,12 @@ pub const HUNG_APP_BACKOFF_US: [u64; 3] = [1_000_000, 2_000_000, 5_000_000];
 pub struct BrainConfig {
     pub profile: TargetProfile,
     pub config: SynthesizedConfig,
+    /// Explicit `--config-path` CLI flag if supplied (`None` enables upstream auto-discovery on reload).
+    pub explicit_config_path: Option<PathBuf>,
+    /// Currently active resolved configuration file path (`None` when running embedded default).
     pub config_path: Option<PathBuf>,
+    /// BLAKE3 digest of the startup configuration text (if loaded from disk) for zero-race watcher setup.
+    pub initial_config_hash: Option<[u8; 32]>,
     pub monitors: Vec<MonitorInfo>,
     pub read_only: bool,
     pub server_version_and_hash: String,
@@ -80,6 +86,13 @@ pub struct BrainConfig {
     /// (deterministic L4 `SimClock` mode). When `false`, plans are pushed into `pending_async_plans`
     /// for the Tokio runtime to execute off-Brain via `PlanCoordinator::execute_plan_async`.
     pub sync_plan_execution: bool,
+}
+
+/// Off-Brain disk discovery and read request queued when `reload-config` suspends in async mode.
+#[derive(Debug, Clone)]
+pub struct PendingReloadRequest {
+    pub token: CommandToken,
+    pub explicit_path: Option<PathBuf>,
 }
 
 /// Completed IPC transaction reply paired with its caller-assigned request ID.
@@ -136,6 +149,10 @@ pub(super) enum PendingRpcKind {
     FetchTitlesThenResume {
         cmd: CmdArgs,
         requested_handles: Vec<PlatformWindowHandle>,
+    },
+    ReloadConfig {
+        dry_run: bool,
+        warnings_as_errors: bool,
     },
 }
 
@@ -277,7 +294,10 @@ pub struct DaemonBrain {
     pub(super) world: WorldState,
     pub(super) profile: TargetProfile,
     pub(super) config: SynthesizedConfig,
+    pub(super) explicit_config_path: Option<PathBuf>,
     pub(super) config_path: Option<PathBuf>,
+    pub(super) config_generation: u64,
+    pub(super) last_loaded_config_hash: Option<[u8; 32]>,
     pub(super) read_only_daemon: bool,
     pub(super) server_version_and_hash: String,
     pub(super) backend: Arc<dyn PlatformBackend>,
@@ -342,6 +362,7 @@ pub struct DaemonBrain {
 
     pub(super) completed_ipc: VecDeque<CompletedIpcReply>,
     pub(super) pending_async_plans: VecDeque<DispatchedPlanPacket>,
+    pub(super) pending_async_reloads: VecDeque<PendingReloadRequest>,
     pub(super) sync_plan_execution: bool,
     pub(super) now: SimInstant,
 }
@@ -388,7 +409,10 @@ impl DaemonBrain {
             world,
             profile: cfg.profile,
             config: cfg.config,
+            explicit_config_path: cfg.explicit_config_path,
             config_path: cfg.config_path,
+            config_generation: 1,
+            last_loaded_config_hash: cfg.initial_config_hash,
             read_only_daemon: cfg.read_only,
             server_version_and_hash: cfg.server_version_and_hash,
             backend,
@@ -436,6 +460,7 @@ impl DaemonBrain {
             bg_full_refresh_epoch: None,
             completed_ipc: VecDeque::new(),
             pending_async_plans: VecDeque::new(),
+            pending_async_reloads: VecDeque::new(),
             sync_plan_execution: cfg.sync_plan_execution,
             now,
         }
@@ -456,6 +481,36 @@ impl DaemonBrain {
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    #[must_use]
+    pub const fn config_generation(&self) -> u64 {
+        self.config_generation
+    }
+
+    #[must_use]
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
+    }
+
+    #[must_use]
+    pub fn explicit_config_path(&self) -> Option<&Path> {
+        self.explicit_config_path.as_deref()
+    }
+
+    #[must_use]
+    pub const fn last_loaded_config_hash(&self) -> Option<[u8; 32]> {
+        self.last_loaded_config_hash
+    }
+
+    #[must_use]
+    pub const fn is_read_only_daemon(&self) -> bool {
+        self.read_only_daemon
+    }
+
+    #[must_use]
+    pub const fn auto_reload_config_enabled(&self) -> bool {
+        self.config.auto_reload_config
     }
 
     #[must_use]
@@ -525,6 +580,10 @@ impl DaemonBrain {
 
     pub fn take_pending_async_plans(&mut self) -> Vec<DispatchedPlanPacket> {
         self.pending_async_plans.drain(..).collect()
+    }
+
+    pub fn take_pending_async_reloads(&mut self) -> Vec<PendingReloadRequest> {
+        self.pending_async_reloads.drain(..).collect()
     }
 
     /// Computes initial `subscribe` snapshot events (`TDD.md §5.2`):
@@ -789,11 +848,69 @@ impl DaemonBrain {
         }
     }
 
-    pub(super) fn apply_preloaded_config_reload(
+    /// Completes a suspended Lane-2 `reload-config` transaction once off-Brain disk discovery and
+    /// read finish (`TDD.md §6.2.2`).
+    pub fn resume_config_reload(
         &mut self,
-        raw: &str,
-        dry_run: bool,
-        warnings_as_errors: bool,
+        token: CommandToken,
+        result: Result<LoadedConfigSource, String>,
+        now: SimInstant,
+    ) {
+        self.advance_now(now);
+        let Some(mut tx) = self.active_tx.take() else {
+            return;
+        };
+        let Some(rpc) = tx.suspended.take() else {
+            self.active_tx = Some(tx);
+            return;
+        };
+        if rpc.token != token {
+            tx.suspended = Some(rpc);
+            self.active_tx = Some(tx);
+            return;
+        }
+        match rpc.kind {
+            PendingRpcKind::ReloadConfig {
+                dry_run,
+                warnings_as_errors,
+            } => match result {
+                Ok(loaded) => {
+                    match self.apply_reloaded_config_toml(loaded, dry_run, warnings_as_errors) {
+                        CmdStepOutcome::Finished {
+                            exit_code,
+                            stdout,
+                            stderr,
+                        } => {
+                            record_cmd_output(&mut tx, exit_code, &stdout, &stderr);
+                        }
+                        _ => record_cmd_output(&mut tx, 0, "", ""),
+                    }
+                }
+                Err(err_msg) => {
+                    // Upstream `parseConfig.swift:33-46` routes fatal discovery/read errors to stdout with exit 2.
+                    record_cmd_output(&mut tx, ExitCode::Error.as_i32(), &err_msg, "");
+                }
+            },
+            other => {
+                tx.suspended = Some(SuspendedRpc {
+                    token: rpc.token,
+                    kind: other,
+                    deadline: rpc.deadline,
+                    pid_hint: rpc.pid_hint,
+                });
+                self.active_tx = Some(tx);
+                return;
+            }
+        }
+        self.active_tx = Some(tx);
+        self.drain_all(self.now);
+    }
+
+    /// Applies an off-Brain `auto-reload-config` watcher reload when the daemon is enabled,
+    /// writable, live, and idle between Lane-2 transactions (`TDD.md §4.1, §6.2.2`).
+    pub(super) fn apply_background_config_reload(
+        &mut self,
+        loaded: LoadedConfigSource,
     ) -> ServerAnswer {
         if self.read_only_daemon {
             return ServerAnswer::fail(
@@ -801,7 +918,13 @@ impl DaemonBrain {
                 &self.server_version_and_hash,
             );
         }
-        match self.apply_reloaded_config_toml(raw, dry_run, warnings_as_errors) {
+        if !self.enabled || self.shutdown_requested {
+            return ServerAnswer::fail(
+                "AeroSpace is disabled (run 'aerospace enable on' to re-enable)",
+                &self.server_version_and_hash,
+            );
+        }
+        match self.apply_reloaded_config_toml(loaded, false, false) {
             CmdStepOutcome::Finished {
                 exit_code,
                 stdout,
@@ -2023,6 +2146,10 @@ impl DaemonBrain {
                 },
                 Ok(RpcPayload::WindowTitles(entries)),
             ) => self.apply_fetched_titles_and_resume(tx, cmd, &requested_handles, entries),
+            (PendingRpcKind::ReloadConfig { .. }, Err(err)) => {
+                let msg = format!("Config reload timed out or failed: {err}");
+                record_cmd_output(tx, ExitCode::Error.as_i32(), &msg, "");
+            }
             (_, Err(err)) => {
                 let msg = format!("Platform RPC failed: {err}");
                 record_cmd_output(tx, ExitCode::Error.as_i32(), "", &msg);

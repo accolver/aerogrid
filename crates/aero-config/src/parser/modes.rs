@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use aero_cli_args::{CmdArgs, Shell};
 
 use crate::keymap::{CompiledBinding, KeyMappingConfig, ModeConfig, format_canonical_key_id};
-use crate::parser::fields::{FieldParseCtx, parse_bool, parse_shell_of_commands, parse_string};
+use crate::parser::fields::{
+    FieldParseCtx, parse_bool, parse_shell_of_commands_with_description, parse_string,
+};
 use crate::parser::toml_util::{
     DiagnosticSink, TomlNode, expected_type_msg, join_index, join_path, unknown_key_msg,
 };
@@ -17,6 +19,7 @@ use crate::schema::{SourceSpan, TargetProfile};
 pub(super) struct RawBindingEntry {
     pub(super) raw_notation: String,
     pub(super) commands: Shell<CmdArgs>,
+    pub(super) commands_description: String,
     pub(super) span: Option<SourceSpan>,
     pub(super) backtrace: String,
 }
@@ -168,10 +171,13 @@ fn parse_mode_bindings(
     }
     for (raw_key, key_span, val) in table.entries() {
         let bt = join_path(backtrace, raw_key);
-        let commands = parse_shell_of_commands(val, &bt, ctx).unwrap_or(Shell::Empty);
+        let (commands, commands_description) =
+            parse_shell_of_commands_with_description(val, &bt, ctx)
+                .unwrap_or_else(|| (Shell::Empty, String::new()));
         out.bindings.push(RawBindingEntry {
             raw_notation: raw_key.to_owned(),
             commands,
+            commands_description,
             span: ctx.lines.span_for_range(key_span),
             backtrace: bt,
         });
@@ -502,6 +508,7 @@ pub(super) fn finalize_modes(
                         ansi_physical_key,
                         description_with_key_code: effective_id,
                         description_with_key_notation: entry.raw_notation.clone(),
+                        commands_description: entry.commands_description.clone(),
                         commands: entry.commands.clone(),
                     },
                 );

@@ -163,7 +163,12 @@ fn resolve_macos_default_socket_path() -> io::Result<PathBuf> {
     Ok(cache_dir.join("aero-rs").join("s.sock"))
 }
 
-#[cfg(target_os = "macos")]
+/// Resolves the current effective user's home directory directly from the OS passwd database via
+/// `getpwuid_r(3)` (safe under scrubbed `launchd`/`systemd` environments where `HOME` is unset).
+pub fn resolve_current_user_home_dir() -> io::Result<PathBuf> {
+    resolve_passwd_home_dir(current_euid())
+}
+
 fn resolve_passwd_home_dir(uid: u32) -> io::Result<PathBuf> {
     let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
     let mut buf_size = 4096usize;

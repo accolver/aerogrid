@@ -1011,21 +1011,104 @@ pub fn default_format_for(kind: AeroObjKind) -> Vec<InterToken<InterVar>> {
     }
 }
 
-/// Parses a single config/eval shell string into `Shell<CmdArgs>` (`parseCommand.swift`, TDD.md §4.2, §5.1).
-///
-/// When `allow_exec_and_forget` is `true` and `raw` starts with `"exec-and-forget"`, bypasses the
-/// embedded shell lexer verbatim (matching upstream `parseCommand.swift:8-10`).
-pub fn parse_shell_commands(
-    raw: &str,
-    allow_exec_and_forget: bool,
-    allow_eval: bool,
-) -> ParsedCmd<Shell<CmdArgs>> {
+/// Joins CLI arguments matching upstream `joinArgs.swift` (`ConfigCommand.swift`).
+#[must_use]
+pub fn join_shell_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            let has_ws = arg.chars().any(char::is_whitespace);
+            let has_single_quote = arg.contains('\'');
+            let has_double_quote = arg.contains('"');
+            if has_double_quote && !has_single_quote {
+                format!("'{arg}'")
+            } else if has_single_quote && !has_double_quote {
+                format!("\"{arg}\"")
+            } else if has_single_quote && has_double_quote {
+                let escaped = arg.replace('\'', "\\'").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else if has_ws {
+                format!("'{arg}'")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_canonical_argv(mut argv: Vec<String>, canonical_cmd: Option<CmdKind>) -> String {
+    if let (Some(first), Some(kind)) = (argv.first_mut(), canonical_cmd) {
+        kind.as_str().clone_into(first);
+    }
+    join_shell_args(&argv)
+}
+
+fn unzip_shell<A, B>(shell: Shell<(A, B)>) -> (Shell<A>, Shell<B>) {
+    match shell {
+        Shell::Empty => (Shell::Empty, Shell::Empty),
+        Shell::Cmd((a, b)) => (Shell::Cmd(a), Shell::Cmd(b)),
+        Shell::Pipe(items) => {
+            let (a, b) = items.into_iter().map(unzip_shell).unzip();
+            (Shell::Pipe(a), Shell::Pipe(b))
+        }
+        Shell::And(items) => {
+            let (a, b) = items.into_iter().map(unzip_shell).unzip();
+            (Shell::And(a), Shell::And(b))
+        }
+        Shell::Or(items) => {
+            let (a, b) = items.into_iter().map(unzip_shell).unzip();
+            (Shell::Or(a), Shell::Or(b))
+        }
+        Shell::Seq(items) => {
+            let (a, b) = items.into_iter().map(unzip_shell).unzip();
+            (Shell::Seq(a), Shell::Seq(b))
+        }
+    }
+}
+
+/// Renders a raw shell command string into upstream `Shell<Command>.shellOfCommandsDescription`
+/// canonical format (`Shell.swift:43-57`, `parseCmdArgs.swift:53-60`), canonicalizing command
+/// aliases (`move-through` -> `move`, etc.).
+#[must_use]
+pub fn describe_shell_command_str(raw: &str, allow_exec_and_forget: bool) -> String {
     if allow_exec_and_forget {
         if let Some(rest) = raw.strip_prefix("exec-and-forget") {
             if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                return ParsedCmd::Cmd(Shell::Cmd(CmdArgs::ExecAndForget {
-                    command_line: rest.to_owned(),
-                }));
+                return format!("exec-and-forget{rest}");
+            }
+        }
+    }
+    match lex_and_parse_shell(raw) {
+        Ok(ast) => ast.build_description(&|argv| {
+            let canonical = argv
+                .first()
+                .and_then(|name| CmdKind::parse_cli_subcommand(name));
+            format_canonical_argv(argv.clone(), canonical)
+        }),
+        Err(_) => raw.trim().to_owned(),
+    }
+}
+
+/// Single-pass parser returning BOTH the typed `Shell<CmdArgs>` AST and its parallel
+/// `Shell<String>` canonical description AST (`parseCommand.swift`, `parseCmdArgs.swift:53-60`).
+///
+/// Canonicalizes command aliases in descriptions (e.g. `move-through` -> `move`) and preserves
+/// `Shell::Empty` structure for compound TOML array descriptions (`['', 'focus left']`).
+pub fn parse_shell_commands_with_description(
+    raw: &str,
+    allow_exec_and_forget: bool,
+    allow_eval: bool,
+) -> ParsedCmd<(Shell<CmdArgs>, Shell<String>)> {
+    if allow_exec_and_forget {
+        if let Some(rest) = raw.strip_prefix("exec-and-forget") {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let desc = format!("exec-and-forget{rest}");
+                return ParsedCmd::Cmd((
+                    Shell::Cmd(CmdArgs::ExecAndForget {
+                        command_line: rest.to_owned(),
+                    }),
+                    Shell::Cmd(desc),
+                ));
             }
         }
     }
@@ -1047,7 +1130,10 @@ pub fn parse_shell_commands(
         ParsedCmd::Cmd(CmdArgs::InstallBridge { .. }) => {
             Err("install-bridge is a host CLI command and cannot run inside eval/config".to_owned())
         }
-        ParsedCmd::Cmd(cmd) => Ok(cmd),
+        ParsedCmd::Cmd(cmd) => {
+            let desc = format_canonical_argv(argv, Some(cmd.kind()));
+            Ok((cmd, desc))
+        }
         ParsedCmd::Help(help) => {
             help_out = Some(help);
             Err(String::new())
@@ -1055,7 +1141,7 @@ pub fn parse_shell_commands(
         ParsedCmd::Failure { msg, .. } => Err(msg),
     });
     match mapped {
-        Ok(ast) => ParsedCmd::Cmd(ast),
+        Ok(paired) => ParsedCmd::Cmd(unzip_shell(paired)),
         Err(err) => {
             if let Some(help) = help_out {
                 ParsedCmd::Help(help)
@@ -1063,5 +1149,21 @@ pub fn parse_shell_commands(
                 ParsedCmd::fail(err)
             }
         }
+    }
+}
+
+/// Parses a single config/eval shell string into `Shell<CmdArgs>` (`parseCommand.swift`, TDD.md §4.2, §5.1).
+///
+/// When `allow_exec_and_forget` is `true` and `raw` starts with `"exec-and-forget"`, bypasses the
+/// embedded shell lexer verbatim (matching upstream `parseCommand.swift:8-10`).
+pub fn parse_shell_commands(
+    raw: &str,
+    allow_exec_and_forget: bool,
+    allow_eval: bool,
+) -> ParsedCmd<Shell<CmdArgs>> {
+    match parse_shell_commands_with_description(raw, allow_exec_and_forget, allow_eval) {
+        ParsedCmd::Cmd((ast, _)) => ParsedCmd::Cmd(ast),
+        ParsedCmd::Help(help) => ParsedCmd::Help(help),
+        ParsedCmd::Failure { msg, exit_code } => ParsedCmd::Failure { msg, exit_code },
     }
 }

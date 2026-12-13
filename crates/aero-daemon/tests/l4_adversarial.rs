@@ -88,7 +88,9 @@ impl L4Harness {
             BrainConfig {
                 profile,
                 config,
+                explicit_config_path: None,
                 config_path: None,
+                initial_config_hash: None,
                 monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
                 read_only,
                 server_version_and_hash: "0.1.0-l4".to_owned(),
@@ -500,18 +502,19 @@ fn read_only_forbids_secrets_and_shutdown_restores_hidden_windows() {
 config-version = 2
 [exec.env-vars]
 API_SECRET = 'super-secret'
+[mode.main.binding]
+alt-1 = 'workspace 1'
 ";
     let mut h = L4Harness::new(toml, TargetProfile::LinuxX11, true);
     let _w1 = h.spawn_window(70, 500, "Terminal");
 
     // In `--read-only` mode: `list-exec-env-vars`, `trigger-binding`, `run-callback`, `eval`,
-    // `config --get exec`, and state mutations MUST fail with exit 2 (`AGENTS.md §4`)!
+    // `config --get exec`, `config --get exec.env-vars`, and state mutations MUST fail with exit 2 (`AGENTS.md §4`)!
     for forbidden in [
         &["list-exec-env-vars"][..],
         &["trigger-binding", "--mode", "main", "alt-1"][..],
         &["run-callback", "on-focus-changed"][..],
         &["eval", "workspace 2"][..],
-        &["config", "--get", "exec"][..],
         &["workspace", "2"][..],
     ] {
         let ans = h.run_ipc_sync(forbidden);
@@ -520,10 +523,24 @@ API_SECRET = 'super-secret'
             "expected --read-only rejection for {forbidden:?}, got {ans:?}"
         );
     }
-    // Safe read-only queries (`list-windows --json`, `config --get config-version`) succeed!
+    for secret_key in ["exec", "exec.env-vars"] {
+        let ans = h.run_ipc_sync(&["config", "--get", secret_key]);
+        assert_eq!(
+            ans.exit_code, 2,
+            "expected --read-only redaction for config key '{secret_key}', got {ans:?}"
+        );
+        assert!(
+            ans.stderr.contains("redacted"),
+            "expected explicit redaction message (not missing-key error) for '{secret_key}', got: {ans:?}"
+        );
+    }
+    // Safe read-only queries (`list-windows --json`, `config --get mode.main.binding --keys`) succeed!
     let ok_json = h.run_ipc_sync(&["list-windows", "--all", "--json"]);
     assert_eq!(ok_json.exit_code, 0);
     assert!(ok_json.stdout.contains("Terminal"));
+    let ok_cfg = h.run_ipc_sync(&["config", "--get", "mode.main.binding", "--keys"]);
+    assert_eq!(ok_cfg.exit_code, 0);
+    assert_eq!(ok_cfg.stdout, "alt-1");
 
     // Now test clean-shutdown restoration on a non-read-only daemon!
     let mut h2 = L4Harness::new("config-version = 2\n", TargetProfile::LinuxX11, false);
@@ -673,7 +690,9 @@ async fn live_daemon_handle_serves_real_uds_ipc_end_to_end() {
         BrainConfig {
             profile,
             config: parsed.active_config().clone(),
+            explicit_config_path: None,
             config_path: None,
+            initial_config_hash: None,
             monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
             read_only: false,
             server_version_and_hash: "0.1.0-live".to_owned(),
@@ -1114,7 +1133,9 @@ async fn reload_config_routes_parse_errors_to_stdout_and_warnings_to_stderr() {
         BrainConfig {
             profile,
             config: aero_config::SynthesizedConfig::default(),
+            explicit_config_path: Some(cfg_path.clone()),
             config_path: Some(cfg_path.clone()),
+            initial_config_hash: None,
             monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
             read_only: false,
             server_version_and_hash: "0.1.0-l4".to_owned(),
@@ -1274,4 +1295,575 @@ async fn config_watcher_drop_exits_cleanly() {
     };
     drop(handle);
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn config_command_matches_upstream_dotted_key_traversal_and_errors() {
+    let toml = r#"
+config-version = 2
+
+[mode.main.binding]
+alt-h = 'focus left'
+alt-shift-comma = 'layout accordion horizontal vertical'
+cmd-h = []
+alt-a = 'move-through left'
+alt-b = 'move-workspace-to-display next'
+alt-c = 'native-fullscreen on'
+alt-e = 'exec-and-forget echo "hi there"'
+alt-p = '(focus left || focus right) && layout tiles'
+alt-q = "echo -- 'hello world' \"it's ok\" | true"
+alt-x = ['', 'focus left']
+alt-z = 'workspace 9'
+
+[mode.service.binding]
+esc = ['reload-config', 'mode main']
+
+[os.macos.mode.main]
+unbind = ['alt-z']
+
+[os.macos.mode.main.binding]
+alt-h = 'focus right'
+"#;
+    let mut h = L4Harness::new(toml, TargetProfile::MacOs, false);
+
+    // 1. `--major-keys` matches upstream `ConfigCommandTest.testMajorKeys`.
+    let major = h.run_ipc_sync(&["config", "--major-keys"]);
+    assert_eq!(major.exit_code, 0);
+    assert_eq!(
+        major.stdout,
+        ".\nmode\nmode.main.binding\nmode.service.binding"
+    );
+
+    // 2. `--all-keys` recursively dumps all dotted paths starting from `.`, reflecting `[os.macos]` unbinds!
+    let all = h.run_ipc_sync(&["config", "--all-keys"]);
+    assert_eq!(all.exit_code, 0);
+    assert!(all.stdout.contains("mode.main.binding.alt-h"));
+    assert!(all.stdout.contains("mode.service.binding.esc"));
+    assert!(
+        !all.stdout.contains("alt-z"),
+        "[os.macos] unbind must remove key from config map: {}",
+        all.stdout
+    );
+
+    // 3. `--get .` (complex map without --json fails; --keys returns `mode`; --json returns JSON).
+    let root_plain = h.run_ipc_sync(&["config", "--get", "."]);
+    assert_eq!(root_plain.exit_code, 2);
+    assert!(
+        root_plain
+            .stderr
+            .contains("Complicated objects can be printed only with --json")
+    );
+
+    let root_keys = h.run_ipc_sync(&["config", "--get", ".", "--keys"]);
+    assert_eq!(root_keys.exit_code, 0);
+    assert_eq!(root_keys.stdout, "mode");
+
+    let root_keys_json = h.run_ipc_sync(&["config", "--get", ".", "--keys", "--json"]);
+    assert_eq!(root_keys_json.exit_code, 0);
+    assert_eq!(root_keys_json.stdout, r#"["mode"]"#);
+
+    let root_json = h.run_ipc_sync(&["config", "--get", ".", "--json"]);
+    assert_eq!(root_json.exit_code, 0);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&root_json.stdout).unwrap_or_else(|e| panic!("invalid json: {e}"));
+    // `[os.macos]` overlay override applied!
+    assert_eq!(parsed["mode"]["main"]["binding"]["alt-h"], "focus right");
+    assert_eq!(
+        parsed["mode"]["main"]["binding"]["alt-shift-comma"],
+        "layout accordion horizontal vertical"
+    );
+    assert_eq!(
+        parsed["mode"]["service"]["binding"]["esc"],
+        "reload-config; mode main"
+    );
+    assert_eq!(parsed["mode"]["main"]["binding"]["cmd-h"], "");
+    // Command aliases canonicalized to upstream names (`parseCmdArgs.swift:58`).
+    assert_eq!(parsed["mode"]["main"]["binding"]["alt-a"], "move left");
+    assert_eq!(
+        parsed["mode"]["main"]["binding"]["alt-b"],
+        "move-workspace-to-monitor next"
+    );
+    assert_eq!(
+        parsed["mode"]["main"]["binding"]["alt-c"],
+        "macos-native-fullscreen on"
+    );
+    // `exec-and-forget`, precedence parens, quoting, pipes, and empty array element preserved!
+    assert_eq!(
+        parsed["mode"]["main"]["binding"]["alt-e"],
+        "exec-and-forget echo \"hi there\""
+    );
+    assert_eq!(
+        parsed["mode"]["main"]["binding"]["alt-p"],
+        "(focus left || focus right) && layout tiles"
+    );
+    assert_eq!(
+        parsed["mode"]["main"]["binding"]["alt-q"],
+        "echo -- 'hello world' \"it's ok\" | true"
+    );
+    assert_eq!(parsed["mode"]["main"]["binding"]["alt-x"], "; focus left");
+
+    // 4. Dotted binding queries (`--keys`, scalar plain, scalar `--json`).
+    let mode_keys = h.run_ipc_sync(&["config", "--get", "mode", "--keys"]);
+    assert_eq!(mode_keys.exit_code, 0);
+    assert_eq!(mode_keys.stdout, "main\nservice");
+
+    let svc_keys = h.run_ipc_sync(&["config", "--get", "mode.service.binding", "--keys"]);
+    assert_eq!(svc_keys.exit_code, 0);
+    assert_eq!(svc_keys.stdout, "esc");
+
+    let scalar = h.run_ipc_sync(&["config", "--get", "mode.main.binding.alt-shift-comma"]);
+    assert_eq!(scalar.exit_code, 0);
+    assert_eq!(scalar.stdout, "layout accordion horizontal vertical");
+
+    let scalar_json = h.run_ipc_sync(&[
+        "config",
+        "--get",
+        "mode.main.binding.alt-shift-comma",
+        "--json",
+    ]);
+    assert_eq!(scalar_json.exit_code, 0);
+    assert_eq!(
+        scalar_json.stdout,
+        r#""layout accordion horizontal vertical""#
+    );
+
+    // 5. Upstream error diagnostics match `ConfigCommandTest.swift`.
+    let scalar_keys = h.run_ipc_sync(&["config", "--get", "mode.main.binding.alt-h", "--keys"]);
+    assert_eq!(scalar_keys.exit_code, 2);
+    assert_eq!(
+        scalar_keys.stderr,
+        r#"--keys flag cannot be applied to scalar object 'string("focus right")'"#
+    );
+
+    let deref = h.run_ipc_sync(&["config", "--get", "mode.main.binding.alt-h.foo"]);
+    assert_eq!(deref.exit_code, 2);
+    assert_eq!(deref.stderr, "Can't dereference scalar value 'focus right'");
+
+    let missing = h.run_ipc_sync(&["config", "--get", "nonExistent"]);
+    assert_eq!(missing.exit_code, 2);
+    assert_eq!(missing.stderr, "No value at key token 'nonExistent'");
+
+    let empty = h.run_ipc_sync(&["config", "--get", ""]);
+    assert_eq!(empty.exit_code, 2);
+    assert_eq!(empty.stderr, "Invalid empty key");
+
+    let double_dot = h.run_ipc_sync(&["config", "--get", "a..b"]);
+    assert_eq!(double_dot.exit_code, 2);
+    assert_eq!(double_dot.stderr, "Invalid key 'a..b'");
+
+    let trailing_dot = h.run_ipc_sync(&["config", "--get", "a."]);
+    assert_eq!(trailing_dot.exit_code, 2);
+    assert_eq!(trailing_dot.stderr, "Invalid key 'a.'");
+}
+
+#[cfg(unix)]
+async fn send_ipc_async(
+    sock_path: std::path::PathBuf,
+    args: Vec<String>,
+) -> aero_ipc::ServerAnswer {
+    use aero_ipc::client::{IpcClient, IpcClientConfig};
+    tokio::task::spawn_blocking(move || {
+        let client = IpcClient::new(IpcClientConfig::new(sock_path));
+        client
+            .send_request(&ClientRequest::new(args, String::new(), None, None))
+            .unwrap_or_else(|e| panic!("IPC request failed: {e}"))
+    })
+    .await
+    .unwrap_or_else(|e| panic!("IPC blocking task panicked: {e}"))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn runtime_reload_config_dynamically_starts_and_stops_auto_reload_watcher() {
+    use aero_daemon::{DaemonHandle, DiskWalWriter, HeadlessMockBackend};
+    use aero_ipc::server::{IpcServer, IpcServerConfig};
+    use std::time::{Duration, Instant};
+
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let sock_path = tmp.path().join("run").join("s.sock");
+    let wal_path = tmp.path().join("state").join("recovery.json");
+    let cfg_path = tmp.path().join("aerospace.toml");
+
+    // Start with `auto-reload-config = false`.
+    let initial_toml = "config-version = 2\nauto-reload-config = false\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.service.binding]\nesc = ['reload-config', 'mode main']\n";
+    assert!(std::fs::write(&cfg_path, initial_toml).is_ok());
+
+    let hub = SubscriberHub::new();
+    let Ok(server) = IpcServer::bind(
+        IpcServerConfig::new(sock_path.clone(), "0.1.0-test"),
+        Arc::clone(&hub),
+    ) else {
+        panic!("bind failed");
+    };
+    let profile = TargetProfile::LinuxX11;
+    let parsed = parse_config_str(
+        initial_toml,
+        &ParseOptions {
+            active_profile: profile,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    let backend = Arc::new(HeadlessMockBackend::new(profile.default_capabilities()));
+    let wal = Arc::new(DiskWalWriter::new(wal_path));
+    let coord = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let handle = DaemonHandle::spawn(
+        BrainConfig {
+            profile,
+            config: parsed.active_config().clone(),
+            explicit_config_path: Some(cfg_path.clone()),
+            config_path: Some(cfg_path.clone()),
+            initial_config_hash: Some(*blake3::hash(initial_toml.as_bytes()).as_bytes()),
+            monitors: vec![MonitorInfo {
+                id: "m1".to_owned(),
+                name: "Primary".to_owned(),
+                is_primary: true,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 0, 1920, 1080),
+                coord_space: CoordSpace::Logical,
+                scale_factor: 1.0,
+                tiling_height_inset: 0,
+            }],
+            read_only: false,
+            server_version_and_hash: "0.1.0-test".to_owned(),
+            sync_plan_execution: false,
+        },
+        backend.clone(),
+        coord,
+        hub,
+    );
+    backend.attach_handle(handle.clone());
+
+    let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+    let handle_ipc = Arc::new(handle.clone());
+    let srv_task = tokio::spawn(async move { server.serve(handle_ipc, shut_rx).await });
+
+    let send_ipc = |args: &[&str]| {
+        send_ipc_async(
+            sock_path.clone(),
+            args.iter().map(|s| (*s).to_owned()).collect(),
+        )
+    };
+    let atomic_write = |content: &str, suffix: &str| {
+        let tmp_file = tmp.path().join(format!(".aerospace.toml.{suffix}"));
+        assert!(std::fs::write(&tmp_file, content).is_ok());
+        assert!(std::fs::rename(&tmp_file, &cfg_path).is_ok());
+    };
+
+    // 0. `reload-config --dry-run` with `auto-reload-config = true` MUST NOT apply or start watcher!
+    atomic_write(
+        "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.dryonly.binding]\nesc = 'mode main'\n",
+        "dryrun",
+    );
+    let dry = send_ipc(&["reload-config", "--dry-run"]).await;
+    assert_eq!(dry.exit_code, 0, "dry-run failed: {dry:?}");
+    assert!(
+        !send_ipc(&["list-modes"]).await.stdout.contains("dryonly"),
+        "--dry-run must not apply config"
+    );
+    atomic_write(
+        "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.drywatch.binding]\nesc = 'mode main'\n",
+        "drywatch",
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !send_ipc(&["list-modes"]).await.stdout.contains("drywatch"),
+        "--dry-run must NOT start the live auto-reload watcher"
+    );
+
+    // 1. Toggle `auto-reload-config = true` via `eval "reload-config"` (off-Brain Lane-2 path)!
+    atomic_write(
+        "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.live.binding]\nesc = ['reload-config', 'mode main']\n",
+        "enable",
+    );
+    let reload = send_ipc(&["eval", "reload-config"]).await;
+    assert_eq!(reload.exit_code, 0, "eval reload failed: {reload:?}");
+    assert!(send_ipc(&["list-modes"]).await.stdout.contains("live"));
+
+    // 2. Atomic file update WITHOUT calling `reload-config` -> dynamically started watcher reloads!
+    atomic_write(
+        "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.watched.binding]\nesc = ['reload-config', 'mode main']\n",
+        "watched",
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_watched = false;
+    while Instant::now() < deadline {
+        if send_ipc(&["list-modes"]).await.stdout.contains("watched") {
+            saw_watched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        saw_watched,
+        "runtime reload toggling auto-reload-config=true MUST start the live watcher"
+    );
+
+    // 3. `enable off` blocks `reload-config`, preserves `active_mode = None`, and stops watcher!
+    assert_eq!(send_ipc(&["enable", "off"]).await.exit_code, 0);
+    assert_eq!(send_ipc(&["reload-config"]).await.exit_code, 2);
+    atomic_write(
+        "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.while_disabled.binding]\nesc = 'mode main'\n",
+        "disabled",
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    // Re-enable -> watcher restarts, and active mode was never corrupted while disabled!
+    assert_eq!(send_ipc(&["enable", "on"]).await.exit_code, 0);
+    assert_eq!(send_ipc(&["list-modes", "--current"]).await.stdout, "main");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !send_ipc(&["list-modes"])
+            .await
+            .stdout
+            .contains("while_disabled"),
+        "watcher must NOT apply reloads while daemon is disabled (`enable off`)"
+    );
+    // Verify watcher genuinely restarted on `enable on` by applying a new edit now!
+    atomic_write(
+        "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.re_enabled.binding]\nesc = ['reload-config', 'mode main']\n",
+        "re_enabled",
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_re_enabled = false;
+    while Instant::now() < deadline {
+        if send_ipc(&["list-modes"])
+            .await
+            .stdout
+            .contains("re_enabled")
+        {
+            saw_re_enabled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        saw_re_enabled,
+        "watcher must restart cleanly after `enable on`"
+    );
+
+    // 4. Chained `trigger-binding` (`esc = ['reload-config', 'mode main']`) runs off-Brain and switches mode!
+    assert_eq!(send_ipc(&["mode", "re_enabled"]).await.exit_code, 0);
+    atomic_write(
+        "config-version = 2\nauto-reload-config = false\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.stopped.binding]\nesc = 'mode main'\n",
+        "chained",
+    );
+    let trig = send_ipc(&["trigger-binding", "--mode", "re_enabled", "esc"]).await;
+    assert_eq!(trig.exit_code, 0, "chained esc reload failed: {trig:?}");
+    assert_eq!(send_ipc(&["list-modes", "--current"]).await.stdout, "main");
+    assert!(send_ipc(&["list-modes"]).await.stdout.contains("stopped"));
+
+    // 5. Subsequent edit while `auto-reload-config = false` MUST NOT auto-reload!
+    atomic_write(
+        "config-version = 2\nauto-reload-config = false\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.ignored.binding]\nesc = 'mode main'\n",
+        "ignored",
+    );
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(
+        !send_ipc(&["list-modes"]).await.stdout.contains("ignored"),
+        "toggling auto-reload-config=false MUST stop the live watcher"
+    );
+
+    let _ = shut_tx.send(true);
+    handle.request_shutdown();
+    let _ = srv_task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn read_only_daemon_never_starts_watcher_and_symlink_retarget_recreates_watcher() {
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, Instant};
+
+    use aero_daemon::{DaemonHandle, DiskWalWriter, HeadlessMockBackend};
+    use aero_ipc::server::{IpcServer, IpcServerConfig};
+
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let profile = TargetProfile::LinuxX11;
+
+    // Part A: `--read-only` daemon with `auto-reload-config = true` MUST NOT watch or reload!
+    let ro_cfg = tmp.path().join("ro.toml");
+    let ro_toml = "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n";
+    assert!(std::fs::write(&ro_cfg, ro_toml).is_ok());
+    let ro_sock = tmp.path().join("ro_run").join("s.sock");
+    let ro_wal = tmp.path().join("ro_wal").join("recovery.json");
+    let ro_hub = SubscriberHub::new();
+    let mut ro_ipc_cfg = IpcServerConfig::new(ro_sock.clone(), "0.1.0-ro");
+    ro_ipc_cfg.read_only = true;
+    let Ok(ro_server) = IpcServer::bind(ro_ipc_cfg, Arc::clone(&ro_hub)) else {
+        panic!("ro bind failed");
+    };
+    let ro_parsed = parse_config_str(
+        ro_toml,
+        &ParseOptions {
+            active_profile: profile,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    let ro_backend = Arc::new(HeadlessMockBackend::new(profile.default_capabilities()));
+    let ro_coord = Arc::new(PlanCoordinator::new(
+        ro_backend.clone(),
+        Arc::new(DiskWalWriter::new(ro_wal)),
+        PlanCoordinatorConfig::default(),
+    ));
+    let ro_handle = DaemonHandle::spawn(
+        BrainConfig {
+            profile,
+            config: ro_parsed.active_config().clone(),
+            explicit_config_path: Some(ro_cfg.clone()),
+            config_path: Some(ro_cfg.clone()),
+            initial_config_hash: Some(*blake3::hash(ro_toml.as_bytes()).as_bytes()),
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+            read_only: true,
+            server_version_and_hash: "0.1.0-ro".to_owned(),
+            sync_plan_execution: false,
+        },
+        ro_backend.clone(),
+        ro_coord,
+        ro_hub,
+    );
+    ro_backend.attach_handle(ro_handle.clone());
+    let (ro_shut_tx, ro_shut_rx) = tokio::sync::watch::channel(false);
+    let ro_ipc = Arc::new(ro_handle.clone());
+    let ro_srv = tokio::spawn(async move { ro_server.serve(ro_ipc, ro_shut_rx).await });
+
+    assert!(
+        std::fs::write(
+            &ro_cfg,
+            "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.leaked.binding]\nesc = 'mode main'\n",
+        )
+        .is_ok()
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let ro_modes = send_ipc_async(ro_sock.clone(), vec!["list-modes".to_owned()]).await;
+    assert!(
+        !ro_modes.stdout.contains("leaked"),
+        "--read-only daemon MUST NOT run auto-reload-config watcher"
+    );
+    let _ = ro_shut_tx.send(true);
+    ro_handle.request_shutdown();
+    let _ = ro_srv.await;
+
+    // Part B: Symlink target directory switch (Nix Home-Manager / GNU Stow) recreates watcher!
+    let dir_a = tmp.path().join("gen_a");
+    let dir_b = tmp.path().join("gen_b");
+    let home = tmp.path().join("home");
+    assert!(std::fs::create_dir_all(&dir_a).is_ok());
+    assert!(std::fs::create_dir_all(&dir_b).is_ok());
+    assert!(std::fs::create_dir_all(&home).is_ok());
+    let target_a = dir_a.join("aerospace.toml");
+    let target_b = dir_b.join("aerospace.toml");
+    let link = home.join(".aerospace.toml");
+    let toml_a = "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.gen_a.binding]\nesc = 'mode main'\n";
+    assert!(std::fs::write(&target_a, toml_a).is_ok());
+    assert!(symlink(&target_a, &link).is_ok());
+
+    let sock = tmp.path().join("sym_run").join("s.sock");
+    let wal = tmp.path().join("sym_wal").join("recovery.json");
+    let hub = SubscriberHub::new();
+    let Ok(server) = IpcServer::bind(
+        IpcServerConfig::new(sock.clone(), "0.1.0-sym"),
+        Arc::clone(&hub),
+    ) else {
+        panic!("sym bind failed");
+    };
+    let parsed_a = parse_config_str(
+        toml_a,
+        &ParseOptions {
+            active_profile: profile,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    let backend = Arc::new(HeadlessMockBackend::new(profile.default_capabilities()));
+    let coord = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        Arc::new(DiskWalWriter::new(wal)),
+        PlanCoordinatorConfig::default(),
+    ));
+    let handle = DaemonHandle::spawn(
+        BrainConfig {
+            profile,
+            config: parsed_a.active_config().clone(),
+            explicit_config_path: Some(link.clone()),
+            config_path: Some(link.clone()),
+            initial_config_hash: Some(*blake3::hash(toml_a.as_bytes()).as_bytes()),
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+            read_only: false,
+            server_version_and_hash: "0.1.0-sym".to_owned(),
+            sync_plan_execution: false,
+        },
+        backend.clone(),
+        coord,
+        hub,
+    );
+    backend.attach_handle(handle.clone());
+    let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+    let handle_ipc = Arc::new(handle.clone());
+    let srv = tokio::spawn(async move { server.serve(handle_ipc, shut_rx).await });
+
+    // Atomically retarget symlink `home/.aerospace.toml` -> `gen_b/aerospace.toml` and reload!
+    assert!(
+        std::fs::write(
+            &target_b,
+            "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.gen_b_v1.binding]\nesc = 'mode main'\n",
+        )
+        .is_ok()
+    );
+    let tmp_link = home.join(".aerospace.toml.new");
+    assert!(symlink(&target_b, &tmp_link).is_ok());
+    assert!(std::fs::rename(&tmp_link, &link).is_ok());
+    let reload = send_ipc_async(sock.clone(), vec!["reload-config".to_owned()]).await;
+    assert_eq!(reload.exit_code, 0, "symlink reload failed: {reload:?}");
+    assert!(
+        send_ipc_async(sock.clone(), vec!["list-modes".to_owned()])
+            .await
+            .stdout
+            .contains("gen_b_v1")
+    );
+
+    // Now edit `gen_b/aerospace.toml` directly (WITHOUT touching `home/.aerospace.toml`)!
+    // The recreated watcher MUST be watching `gen_b`!
+    let target_b_tmp = dir_b.join(".aerospace.toml.tmp");
+    assert!(
+        std::fs::write(
+            &target_b_tmp,
+            "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.gen_b_v2.binding]\nesc = 'mode main'\n",
+        )
+        .is_ok()
+    );
+    assert!(std::fs::rename(&target_b_tmp, &target_b).is_ok());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_v2 = false;
+    while Instant::now() < deadline {
+        if send_ipc_async(sock.clone(), vec!["list-modes".to_owned()])
+            .await
+            .stdout
+            .contains("gen_b_v2")
+        {
+            saw_v2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        saw_v2,
+        "watcher MUST recreate on reload so edits in new symlink target directory auto-reload"
+    );
+
+    let _ = shut_tx.send(true);
+    handle.request_shutdown();
+    let _ = srv.await;
 }

@@ -1,11 +1,13 @@
 //! Parent-directory `notify` configuration file watcher with `200 ms` debounce (`TDD.md §4.1`).
 //!
 //! Watches the config file's parent directory (not the file inode directly) so atomic editor saves
-//! via `write tmp + rename` (Vim, VS Code, Helix, Neovim) are reliably detected.
+//! via `write tmp + rename` (Vim, VS Code, Helix, Neovim) are reliably detected. Also follows
+//! symlinks cleanly (deduplicating watched directories and matching exact `(parent_dir, file_name)`
+//! pairs to prevent cross-directory false triggers).
 
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -43,17 +45,52 @@ impl Drop for ConfigWatcherHandle {
     }
 }
 
-/// Spawns a parent-directory watcher for `config_path` (and its canonical symlink target's parent,
-/// if `config_path` is a symlink), invoking `on_reload` after `debounce` quiet period whenever the
-/// file is modified, created, atomically renamed into place, or the watcher reports queue overflow.
-pub fn spawn_config_watcher<F>(
-    config_path: &Path,
-    debounce: Duration,
-    mut on_reload: F,
-) -> io::Result<ConfigWatcherHandle>
-where
-    F: FnMut() + Send + 'static,
-{
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WatchTarget {
+    parent_dir: PathBuf,
+    canonical_parent_dir: Option<PathBuf>,
+    file_name: OsString,
+}
+
+impl WatchTarget {
+    fn new(parent_dir: PathBuf, file_name: OsString) -> Self {
+        let canonical_parent_dir = std::fs::canonicalize(&parent_dir).ok();
+        Self {
+            parent_dir,
+            canonical_parent_dir,
+            file_name,
+        }
+    }
+
+    fn canonical_or_parent(&self) -> &Path {
+        self.canonical_parent_dir
+            .as_deref()
+            .unwrap_or(self.parent_dir.as_path())
+    }
+
+    fn matches_path(&self, path: &Path) -> bool {
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        if name != self.file_name {
+            return false;
+        }
+        let Some(ev_parent) = path.parent() else {
+            return false;
+        };
+        if ev_parent == self.parent_dir || self.canonical_parent_dir.as_deref() == Some(ev_parent) {
+            return true;
+        }
+        // Fallback for OS symlinked parent prefixes (e.g. macOS `/var` vs `/private/var`) only
+        // when the filename already matched.
+        std::fs::canonicalize(ev_parent)
+            .is_ok_and(|canon| self.canonical_or_parent() == canon.as_path())
+    }
+}
+
+/// Builds deduplicated `(parent_dir, file_name)` watch targets and unique directories to register
+/// with `notify`.
+fn collect_watch_plan(config_path: &Path) -> io::Result<(Vec<WatchTarget>, Vec<PathBuf>)> {
     let parent_dir = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -71,26 +108,72 @@ where
         )
     })?;
 
-    let mut watch_targets: Vec<(std::path::PathBuf, OsString)> = vec![(parent_dir, target_name)];
+    let mut targets: Vec<WatchTarget> = vec![WatchTarget::new(parent_dir, target_name)];
     if let Ok(canon) = std::fs::canonicalize(config_path) {
         if let (Some(canon_parent), Some(canon_name)) = (
             canon.parent().filter(|p| !p.as_os_str().is_empty()),
             canon.file_name(),
         ) {
-            let pair = (canon_parent.to_path_buf(), OsString::from(canon_name));
-            if !watch_targets.contains(&pair) {
-                watch_targets.push(pair);
+            let target = WatchTarget::new(canon_parent.to_path_buf(), OsString::from(canon_name));
+            let duplicate = targets.iter().any(|existing| {
+                existing.file_name == target.file_name
+                    && existing.canonical_or_parent() == target.canonical_or_parent()
+            });
+            if !duplicate {
+                targets.push(target);
             }
         }
     }
 
-    let match_names: Vec<OsString> = watch_targets.iter().map(|(_, n)| n.clone()).collect();
+    let mut unique_dirs: Vec<PathBuf> = Vec::with_capacity(targets.len());
+    let mut seen_canon_dirs: Vec<PathBuf> = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let key = target.canonical_or_parent().to_path_buf();
+        if !seen_canon_dirs.contains(&key) {
+            seen_canon_dirs.push(key);
+            unique_dirs.push(target.parent_dir.clone());
+        }
+    }
+
+    Ok((targets, unique_dirs))
+}
+
+/// Spawns a parent-directory watcher for `config_path` using the current Tokio runtime.
+pub fn spawn_config_watcher<F>(
+    config_path: &Path,
+    debounce: Duration,
+    on_reload: F,
+) -> io::Result<ConfigWatcherHandle>
+where
+    F: FnMut() + Send + 'static,
+{
+    spawn_config_watcher_on(
+        config_path,
+        debounce,
+        &tokio::runtime::Handle::current(),
+        on_reload,
+    )
+}
+
+/// Spawns a parent-directory watcher for `config_path` (and its canonical symlink target's parent,
+/// if `config_path` is a symlink), hosting its debounce task on `rt_handle` so watcher setup can
+/// safely run inside `tokio::task::spawn_blocking` off the Brain actor (`TDD.md §4.1`, `AGENTS.md §1.2`).
+pub fn spawn_config_watcher_on<F>(
+    config_path: &Path,
+    debounce: Duration,
+    rt_handle: &tokio::runtime::Handle,
+    mut on_reload: F,
+) -> io::Result<ConfigWatcherHandle>
+where
+    F: FnMut() + Send + 'static,
+{
+    let (watch_targets, unique_dirs) = collect_watch_plan(config_path)?;
     let bump = std::sync::Arc::new(Notify::new());
     let bump_cb = std::sync::Arc::clone(&bump);
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
         Ok(event) => {
-            if event_matches_any_target(&event, &match_names) {
+            if event_matches_any_target(&event, &watch_targets) {
                 bump_cb.notify_one();
             }
         }
@@ -98,14 +181,14 @@ where
     })
     .map_err(io::Error::other)?;
 
-    for (dir, _) in &watch_targets {
+    for dir in &unique_dirs {
         watcher
             .watch(dir, RecursiveMode::NonRecursive)
             .map_err(io::Error::other)?;
     }
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    tokio::spawn(async move {
+    rt_handle.spawn(async move {
         loop {
             tokio::select! {
                 () = bump.notified() => {
@@ -139,16 +222,16 @@ where
     })
 }
 
-fn event_matches_any_target(event: &Event, target_names: &[OsString]) -> bool {
+fn event_matches_any_target(event: &Event, targets: &[WatchTarget]) -> bool {
     let relevant_kind = matches!(
         event.kind,
         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) | EventKind::Any
     );
     relevant_kind
-        && event.paths.iter().any(|p| {
-            p.file_name()
-                .is_some_and(|name| target_names.iter().any(|want| want == name))
-        })
+        && event
+            .paths
+            .iter()
+            .any(|p| targets.iter().any(|target| target.matches_path(p)))
 }
 
 #[cfg(test)]
@@ -187,5 +270,68 @@ mod tests {
         }
         assert!(hits.load(Ordering::SeqCst) >= 1);
         handle.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_plan_dedups_same_dir_symlinks_and_rejects_cross_dir_filename_collision() {
+        use std::os::unix::fs::symlink;
+
+        use notify::event::{CreateKind, ModifyKind};
+
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir failed");
+        };
+        let home = tmp.path().join("home");
+        let dotfiles = tmp.path().join("dotfiles");
+        assert!(fs::create_dir_all(&home).is_ok());
+        assert!(fs::create_dir_all(&dotfiles).is_ok());
+
+        // Case A: Symlink across two directories (`home/.aerospace.toml -> dotfiles/config.toml`).
+        let target = dotfiles.join("config.toml");
+        assert!(fs::write(&target, "config-version = 2\n").is_ok());
+        let link = home.join(".aerospace.toml");
+        assert!(symlink(&target, &link).is_ok());
+
+        let Ok((targets, dirs)) = collect_watch_plan(&link) else {
+            panic!("collect_watch_plan failed");
+        };
+        assert_eq!(targets.len(), 2);
+        assert_eq!(dirs.len(), 2);
+
+        // Exact matches in each target's own directory MUST match.
+        let ok_link_ev = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(link.clone());
+        let ok_target_ev = Event::new(EventKind::Create(CreateKind::File)).add_path(target.clone());
+        assert!(event_matches_any_target(&ok_link_ev, &targets));
+        assert!(event_matches_any_target(&ok_target_ev, &targets));
+
+        // Swapped directories (`home/config.toml` or `dotfiles/.aerospace.toml`) MUST NOT match!
+        let wrong_dir_1 =
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(home.join("config.toml"));
+        let wrong_dir_2 = Event::new(EventKind::Modify(ModifyKind::Any))
+            .add_path(dotfiles.join(".aerospace.toml"));
+        assert!(
+            !event_matches_any_target(&wrong_dir_1, &targets),
+            "symlink target filename in link parent dir must not trigger reload"
+        );
+        assert!(
+            !event_matches_any_target(&wrong_dir_2, &targets),
+            "symlink filename in target parent dir must not trigger reload"
+        );
+
+        // Case B: Same-directory symlink (`home/link.toml -> home/real.toml`) must watch `home` ONLY ONCE!
+        let real_same = home.join("real.toml");
+        let link_same = home.join("link.toml");
+        assert!(fs::write(&real_same, "config-version = 2\n").is_ok());
+        assert!(symlink(&real_same, &link_same).is_ok());
+        let Ok((same_targets, same_dirs)) = collect_watch_plan(&link_same) else {
+            panic!("same-dir collect_watch_plan failed");
+        };
+        assert_eq!(same_targets.len(), 2);
+        assert_eq!(
+            same_dirs.len(),
+            1,
+            "same-directory symlink must deduplicate watched parent directories"
+        );
     }
 }

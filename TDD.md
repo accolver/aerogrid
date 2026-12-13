@@ -61,6 +61,7 @@ Every intentional behavioral divergence from upstream `nikitabobko/AeroSpace` (`
 | Subscriber fan-out | Sequential `await` on `@MainActor` per subscriber | Per-subscriber 256-slot `RingBuf + Notify` writer task (`v2` emits `lagged`; `v1` drops oldest silently) | **Reliability Fix** |
 | Config diagnostics | Dotted `ConfigBacktrace` | Preserves `ConfigBacktrace` + `file:line:col` spans + Levenshtein suggestions + config-time regex validation for `test ~=` in TOML | **UX Enhancement** |
 | `test` empty RHS literal | `test %{window-title} = ''` rejected (`singleOrNil()` returns `nil` on empty token list) | Allows empty RHS literal `""` (useful for matching untitled windows) while still rejecting RHS `%{...}` interpolations | **Allowlisted Upstream Bug Fix** |
+| `config` CLI formatting details | `exec-and-forget` description prepends an extra space (`"exec-and-forget  ..."`), `--config-path` points to app-bundle `default-config.toml`, `--json` pretty-prints | Single-space `exec-and-forget ...` description, `<built-in default>` sentinel when running embedded default with no file on disk, and compact deterministic JSON encoding | **Allowlisted Formatting Detail** |
 | macOS AX & UX engineering | Per-PID AX workers, 1s timeout, `AXEnhancedUserInterface`, `Size→Pos→Size`, 137 `axDumps`, Carbon hotkeys, Secure Input HUD, corner probe, proactive `closedWindowsCache`, `height - 1` | **Preserved faithfully** (batch-scoped `AXEnhancedUserInterface` with `needs_eui_restore` + `tiling_height_inset = 1`) | **Upstream Parity** |
 
 ---

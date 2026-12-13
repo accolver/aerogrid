@@ -614,7 +614,8 @@ pub fn run_list_modes(
     }
 }
 
-/// Executes `config` inspection command with strict `--read-only` secret redaction (`TDD.md §5.1`).
+/// Executes `config` inspection command matching upstream `ConfigCommand.swift` verbatim,
+/// with strict `--read-only` secret redaction (`TDD.md §5.1`).
 pub fn run_config_query(
     config: &SynthesizedConfig,
     config_path: Option<&Path>,
@@ -626,150 +627,226 @@ pub fn run_config_query(
             || "<built-in default>".to_owned(),
             |p| p.display().to_string(),
         )),
-        ConfigQueryMode::MajorKeys => Ok([
-            "accordion-padding",
-            "auto-reload-config",
-            "config-version",
-            "default-root-container-layout",
-            "default-root-container-orientation",
-            "enable-normalization-flatten-containers",
-            "enable-normalization-opposite-orientation-for-nested-containers",
-            "exec",
-            "gaps",
-            "ipc",
-            "key-mapping",
-            "mode",
-            "on-window-detected",
-            "persistent-workspaces",
-            "start-at-login",
-            "workspace-to-monitor-force-assignment",
-        ]
-        .join("\n")),
-        ConfigQueryMode::AllKeys => Ok([
-            "accordion-padding",
-            "after-startup-command",
-            "auto-reload-config",
-            "automatically-unhide-macos-hidden-apps",
-            "config-version",
-            "default-root-container-layout",
-            "default-root-container-orientation",
-            "enable-normalization-flatten-containers",
-            "enable-normalization-opposite-orientation-for-nested-containers",
-            "exec",
-            "exec-on-workspace-change",
-            "experimental-native-tabs",
-            "focus-follows-mouse",
-            "gaps",
-            "ipc",
-            "key-mapping",
-            "mode",
-            "on-focus-changed",
-            "on-focused-monitor-changed",
-            "on-mode-changed",
-            "on-window-detected",
-            "persistent-workspaces",
-            "start-at-login",
-            "workspace-to-monitor-force-assignment",
-        ]
-        .join("\n")),
+        ConfigQueryMode::MajorKeys => {
+            let mut lines = Vec::with_capacity(config.modes.len() + 2);
+            lines.push(".".to_owned());
+            lines.push("mode".to_owned());
+            for mode_name in config.modes.keys() {
+                lines.push(format!("mode.{mode_name}.binding"));
+            }
+            Ok(lines.join("\n"))
+        }
+        ConfigQueryMode::AllKeys => {
+            let config_map = build_config_map(config);
+            let mut all_keys = Vec::new();
+            config_map.dump_all_keys_recursive(".", &mut all_keys);
+            Ok(all_keys.join("\n"))
+        }
         ConfigQueryMode::GetKey { key, json, keys } => {
-            if read_only && (key == "exec" || key.starts_with("exec.env-vars")) {
+            if read_only && (key == "exec" || key.starts_with("exec.")) {
                 return Err(format!(
                     "config key '{key}' is redacted in --read-only mode"
                 ));
             }
-            let val = lookup_config_key(config, key, read_only)?;
+            let key_path = parse_config_key_path(key)?;
+            let root_map = build_config_map(config);
+            let mut val = root_map.find(&key_path)?.clone();
             if *keys {
-                if let Some(obj) = val.as_object() {
-                    let key_list: Vec<&str> = obj.keys().map(String::as_str).collect();
-                    return Ok(if *json {
-                        serde_json::to_string(&key_list).map_err(|e| e.to_string())?
-                    } else {
-                        key_list.join("\n")
-                    });
-                }
+                val = match val {
+                    ConfigMapValue::Scalar(scalar) => {
+                        return Err(format!(
+                            "--keys flag cannot be applied to scalar object '{}'",
+                            scalar.upstream_debug()
+                        ));
+                    }
+                    ConfigMapValue::Map(map) => ConfigMapValue::Array(
+                        map.into_keys()
+                            .map(|k| ConfigMapValue::Scalar(ConfigScalarValue::String(k)))
+                            .collect(),
+                    ),
+                    ConfigMapValue::Array(array) => ConfigMapValue::Array(
+                        (0..array.len())
+                            .map(|idx| {
+                                ConfigMapValue::Scalar(ConfigScalarValue::Int(
+                                    i64::try_from(idx).unwrap_or(i64::MAX),
+                                ))
+                            })
+                            .collect(),
+                    ),
+                };
             }
             if *json {
-                serde_json::to_string(&val).map_err(|e| e.to_string())
+                serde_json::to_string(&val.to_json_value()).map_err(|e| e.to_string())
             } else {
-                Ok(match val {
-                    serde_json::Value::String(s) => s,
-                    serde_json::Value::Bool(b) => b.to_string(),
-                    serde_json::Value::Number(n) => n.to_string(),
-                    other => serde_json::to_string(&other).map_err(|e| e.to_string())?,
-                })
+                match val {
+                    ConfigMapValue::Scalar(scalar) => Ok(scalar.describe()),
+                    ConfigMapValue::Map(_) => Err(
+                        "Complicated objects can be printed only with --json flag. Alternatively, you can try to inspect keys of the object with --keys flag"
+                            .to_owned(),
+                    ),
+                    ConfigMapValue::Array(array) => {
+                        let mut plain = Vec::with_capacity(array.len());
+                        for elem in array {
+                            match elem {
+                                ConfigMapValue::Scalar(scalar) => plain.push(scalar.describe()),
+                                ConfigMapValue::Map(_) | ConfigMapValue::Array(_) => {
+                                    return Err(
+                                        "Printing array of non-string objects is supported only with --json flag.Alternatively, you can try to inspect keys of the object with --keys flag"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                        }
+                        plain.sort();
+                        Ok(plain.join("\n"))
+                    }
+                }
             }
         }
     }
 }
 
-fn lookup_config_key(
-    config: &SynthesizedConfig,
-    key: &str,
-    read_only: bool,
-) -> Result<serde_json::Value, String> {
-    let mut cfg = config.clone();
-    if read_only {
-        cfg.exec.env_vars.clear();
-        cfg.exec.resolved_env.clear();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigScalarValue {
+    String(String),
+    Int(i64),
+}
+
+impl ConfigScalarValue {
+    fn describe(&self) -> String {
+        match self {
+            Self::String(s) => s.clone(),
+            Self::Int(n) => n.to_string(),
+        }
     }
-    let val = match key {
-        "config-version" => serde_json::json!(match cfg.version {
-            aero_config::ConfigVersion::V1 => 1,
-            aero_config::ConfigVersion::V2 => 2,
-        }),
-        "accordion-padding" => serde_json::json!(cfg.accordion_padding),
-        "after-startup-command" => {
-            serde_json::to_value(&cfg.after_startup_command).map_err(|e| e.to_string())?
+
+    fn upstream_debug(&self) -> String {
+        match self {
+            Self::String(s) => format!("string({s:?})"),
+            Self::Int(n) => format!("int({n})"),
         }
-        "auto-reload-config" => serde_json::json!(cfg.auto_reload_config),
-        "automatically-unhide-macos-hidden-apps" => {
-            serde_json::json!(cfg.automatically_unhide_macos_hidden_apps)
+    }
+
+    fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::String(s) => serde_json::Value::String(s.clone()),
+            Self::Int(n) => serde_json::Value::Number((*n).into()),
         }
-        "default-root-container-layout" => {
-            serde_json::to_value(cfg.default_root_container_layout).map_err(|e| e.to_string())?
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigMapValue {
+    Scalar(ConfigScalarValue),
+    Map(BTreeMap<String, Self>),
+    Array(Vec<Self>),
+}
+
+impl ConfigMapValue {
+    fn find(&self, key_path: &[&str]) -> Result<&Self, String> {
+        let Some((&head, tail)) = key_path.split_first() else {
+            return Ok(self);
+        };
+        match self {
+            Self::Scalar(scalar) => Err(format!(
+                "Can't dereference scalar value '{}'",
+                scalar.describe()
+            )),
+            Self::Map(map) => map
+                .get(head)
+                .ok_or_else(|| format!("No value at key token '{head}'"))?
+                .find(tail),
+            Self::Array(array) => {
+                let idx = head
+                    .parse::<isize>()
+                    .map_err(|_| format!("Can't convert key token '{head}' to Int"))?;
+                let child = usize::try_from(idx)
+                    .ok()
+                    .and_then(|u| array.get(u))
+                    .ok_or_else(|| {
+                        format!("Index out of bounds. Index: {idx}, Size: {}", array.len())
+                    })?;
+                child.find(tail)
+            }
         }
-        "default-root-container-orientation" => {
-            serde_json::to_value(cfg.default_root_container_orientation)
-                .map_err(|e| e.to_string())?
+    }
+
+    fn dump_all_keys_recursive(&self, path: &str, result: &mut Vec<String>) {
+        result.push(path.to_owned());
+        match self {
+            Self::Scalar(_) => {}
+            Self::Map(map) => {
+                for (key, value) in map {
+                    let next = if path == "." {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    value.dump_all_keys_recursive(&next, result);
+                }
+            }
+            Self::Array(array) => {
+                for (idx, value) in array.iter().enumerate() {
+                    let next = if path == "." {
+                        idx.to_string()
+                    } else {
+                        format!("{path}.{idx}")
+                    };
+                    value.dump_all_keys_recursive(&next, result);
+                }
+            }
         }
-        "start-at-login" => serde_json::json!(cfg.start_at_login),
-        "enable-normalization-flatten-containers" => {
-            serde_json::json!(cfg.enable_normalization_flatten_containers)
+    }
+
+    fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::Scalar(s) => s.to_json_value(),
+            Self::Map(map) => {
+                let obj: serde_json::Map<String, serde_json::Value> = map
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_json_value()))
+                    .collect();
+                serde_json::Value::Object(obj)
+            }
+            Self::Array(array) => {
+                serde_json::Value::Array(array.iter().map(Self::to_json_value).collect())
+            }
         }
-        "enable-normalization-opposite-orientation-for-nested-containers" => {
-            serde_json::json!(cfg.enable_normalization_opposite_orientation_for_nested_containers)
+    }
+}
+
+fn parse_config_key_path(key: &str) -> Result<Vec<&str>, String> {
+    if key == "." {
+        return Ok(Vec::new());
+    }
+    if key.is_empty() {
+        return Err("Invalid empty key".to_owned());
+    }
+    if key.contains("..") || key.ends_with('.') {
+        return Err(format!("Invalid key '{key}'"));
+    }
+    Ok(key.split('.').collect())
+}
+
+fn build_config_map(config: &SynthesizedConfig) -> ConfigMapValue {
+    let mut mode_entries = BTreeMap::new();
+    for (mode_name, mode_cfg) in &config.modes {
+        let mut binding_entries = BTreeMap::new();
+        for binding in mode_cfg.bindings.values() {
+            binding_entries.insert(
+                binding.description_with_key_notation.clone(),
+                ConfigMapValue::Scalar(ConfigScalarValue::String(
+                    binding.commands_description.clone(),
+                )),
+            );
         }
-        "exec-on-workspace-change" => serde_json::json!(cfg.exec_on_workspace_change),
-        "experimental-native-tabs" => serde_json::json!(cfg.experimental_native_tabs),
-        "focus-follows-mouse" => {
-            serde_json::to_value(&cfg.focus_follows_mouse).map_err(|e| e.to_string())?
-        }
-        "key-mapping" => serde_json::to_value(&cfg.key_mapping).map_err(|e| e.to_string())?,
-        "on-focus-changed" => {
-            serde_json::to_value(&cfg.on_focus_changed).map_err(|e| e.to_string())?
-        }
-        "on-focused-monitor-changed" => {
-            serde_json::to_value(&cfg.on_focused_monitor_changed).map_err(|e| e.to_string())?
-        }
-        "on-mode-changed" => {
-            serde_json::to_value(&cfg.on_mode_changed).map_err(|e| e.to_string())?
-        }
-        "on-window-detected" => {
-            serde_json::to_value(&cfg.on_window_detected).map_err(|e| e.to_string())?
-        }
-        "persistent-workspaces" => serde_json::json!(cfg.persistent_workspaces),
-        "workspace-to-monitor-force-assignment" => {
-            serde_json::to_value(&cfg.workspace_to_monitor_force_assignment)
-                .map_err(|e| e.to_string())?
-        }
-        "gaps" => serde_json::to_value(&cfg.gaps).map_err(|e| e.to_string())?,
-        "ipc" => serde_json::to_value(&cfg.ipc).map_err(|e| e.to_string())?,
-        "mode" => serde_json::to_value(&cfg.modes).map_err(|e| e.to_string())?,
-        "exec" => serde_json::to_value(&cfg.exec).map_err(|e| e.to_string())?,
-        _ => return Err(format!("Unknown config key '{key}'")),
-    };
-    Ok(val)
+        let mut single_mode = BTreeMap::new();
+        single_mode.insert("binding".to_owned(), ConfigMapValue::Map(binding_entries));
+        mode_entries.insert(mode_name.clone(), ConfigMapValue::Map(single_mode));
+    }
+    let mut root = BTreeMap::new();
+    root.insert("mode".to_owned(), ConfigMapValue::Map(mode_entries));
+    ConfigMapValue::Map(root)
 }
 
 /// Evaluates `echo` interpolation tokens against `target_window` / `target_workspace`.
@@ -976,4 +1053,78 @@ pub fn monitor_at_point(world: &WorldState, pt: Point) -> Option<MonitorKey> {
         .iter()
         .copied()
         .find(|&mk| world.monitors()[mk].info.rect.contains_point(pt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_map_value_array_traversal_keys_json_and_errors() {
+        let nested_map = ConfigMapValue::Map(BTreeMap::from([(
+            "name".to_owned(),
+            ConfigMapValue::Scalar(ConfigScalarValue::String("alpha".to_owned())),
+        )]));
+        let root = ConfigMapValue::Map(BTreeMap::from([(
+            "items".to_owned(),
+            ConfigMapValue::Array(vec![
+                ConfigMapValue::Scalar(ConfigScalarValue::String("first".to_owned())),
+                ConfigMapValue::Scalar(ConfigScalarValue::Int(42)),
+                nested_map,
+            ]),
+        )]));
+
+        // Valid index traversal (scalar, int, nested map field).
+        assert_eq!(
+            root.find(&["items", "0"]).ok(),
+            Some(&ConfigMapValue::Scalar(ConfigScalarValue::String(
+                "first".to_owned()
+            )))
+        );
+        assert_eq!(
+            root.find(&["items", "1"]).ok(),
+            Some(&ConfigMapValue::Scalar(ConfigScalarValue::Int(42)))
+        );
+        assert_eq!(
+            root.find(&["items", "2", "name"]).ok(),
+            Some(&ConfigMapValue::Scalar(ConfigScalarValue::String(
+                "alpha".to_owned()
+            )))
+        );
+
+        // Non-integer index and out-of-bounds / negative indices fail with upstream messages.
+        assert_eq!(
+            root.find(&["items", "notAnInt"]),
+            Err("Can't convert key token 'notAnInt' to Int".to_owned())
+        );
+        assert_eq!(
+            root.find(&["items", "3"]),
+            Err("Index out of bounds. Index: 3, Size: 3".to_owned())
+        );
+        assert_eq!(
+            root.find(&["items", "-1"]),
+            Err("Index out of bounds. Index: -1, Size: 3".to_owned())
+        );
+
+        // Recursive `--all-keys` dumps array indices in order.
+        let mut dumped = Vec::new();
+        root.dump_all_keys_recursive(".", &mut dumped);
+        assert_eq!(
+            dumped,
+            vec![
+                ".",
+                "items",
+                "items.0",
+                "items.1",
+                "items.2",
+                "items.2.name"
+            ]
+        );
+
+        // JSON encoding preserves string/int/object element types.
+        assert_eq!(
+            root.to_json_value(),
+            serde_json::json!({ "items": ["first", 42, { "name": "alpha" }] })
+        );
+    }
 }

@@ -4,13 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::io;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aero_cli_args::{CmdArgs, ParsedCmd, ServerEventType, parse_cmd_args};
+use aero_cli_args::ServerEventType;
 use aero_ipc::server::IpcServiceHandler;
 use aero_ipc::subscribe::SubscriberHub;
 use aero_ipc::{ClientRequest, ServerAnswer, ServerEvent};
@@ -21,8 +22,10 @@ use aero_platform::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::brain::{BrainConfig, DaemonBrain, DispatchedPlanPacket};
+use crate::brain::{BrainConfig, DaemonBrain, DispatchedPlanPacket, PendingReloadRequest};
+use crate::config_discovery::{LoadedConfigSource, load_config_source_blocking};
 use crate::coordinator::PlanCoordinator;
+use crate::watcher::{CONFIG_WATCH_DEBOUNCE, ConfigWatcherHandle, spawn_config_watcher_on};
 
 /// Bounded capacity for internal Brain actor command/event channel (`AGENTS.md §5.2`).
 const ACTOR_INBOX_CAPACITY: usize = 1024;
@@ -37,13 +40,23 @@ enum ActorMsg {
         read_only: bool,
         reply: oneshot::Sender<ServerAnswer>,
     },
-    PreloadedReloadConfig {
-        raw: String,
-        dry_run: bool,
-        warnings_as_errors: bool,
-        read_only: bool,
-        reply: Option<oneshot::Sender<ServerAnswer>>,
+    ConfigReloadLoaded {
+        token: CommandToken,
+        result: Result<LoadedConfigSource, String>,
     },
+    WatcherReady {
+        watcher_epoch: u64,
+        result: io::Result<ConfigWatcherHandle>,
+    },
+    WatcherReloadTrigger {
+        watcher_epoch: u64,
+    },
+    WatcherReloadLoaded {
+        watcher_epoch: u64,
+        from_watcher: bool,
+        result: Result<LoadedConfigSource, String>,
+    },
+    TriggerManualWatcherReload,
     InitialSubscribe {
         events: Vec<ServerEventType>,
         reply: oneshot::Sender<Vec<ServerEvent>>,
@@ -56,7 +69,6 @@ pub struct DaemonHandle {
     tx: mpsc::Sender<ActorMsg>,
     next_request_id: Arc<AtomicU64>,
     hub: Arc<SubscriberHub>,
-    config_path: Option<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -89,7 +101,6 @@ impl DaemonHandle {
         started_at: Instant,
     ) -> Self {
         cfg.sync_plan_execution = false;
-        let config_path = cfg.config_path.clone();
         let (tx, rx) = mpsc::channel(ACTOR_INBOX_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -114,7 +125,6 @@ impl DaemonHandle {
             tx,
             next_request_id: Arc::new(AtomicU64::new(1)),
             hub,
-            config_path,
             shutdown_tx,
         }
     }
@@ -150,28 +160,10 @@ impl DaemonHandle {
         }
     }
 
-    /// Triggers a debounced config reload, reading disk off-Brain via `spawn_blocking` (`TDD.md §6.2.2`).
+    /// Triggers an off-Brain configuration reload on the actor's runtime (safe to call from any
+    /// thread, including non-Tokio callbacks, `TDD.md §6.2.2`).
     pub fn try_trigger_config_reload(&self) {
-        let Some(path) = self.config_path.clone() else {
-            return;
-        };
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let Ok(Ok(raw)) =
-                tokio::task::spawn_blocking(move || std::fs::read_to_string(&path)).await
-            else {
-                return;
-            };
-            let _ = tx
-                .send(ActorMsg::PreloadedReloadConfig {
-                    raw,
-                    dry_run: false,
-                    warnings_as_errors: false,
-                    read_only: false,
-                    reply: None,
-                })
-                .await;
-        });
+        let _ = self.tx.try_send(ActorMsg::TriggerManualWatcherReload);
     }
 
     /// Requests graceful actor shutdown (invoking `ShutdownRequested` restore path).
@@ -197,68 +189,6 @@ impl IpcServiceHandler for DaemonHandle {
         read_only: bool,
     ) -> Pin<Box<dyn Future<Output = ServerAnswer> + Send + 'a>> {
         Box::pin(async move {
-            // Offload `reload-config` disk I/O off the Brain actor (`TDD.md §6.2.2`).
-            if let (
-                Some(path),
-                ParsedCmd::Cmd(CmdArgs::ReloadConfig {
-                    dry_run,
-                    warnings_as_errors,
-                    ..
-                }),
-            ) = (self.config_path.clone(), parse_cmd_args(&request.args))
-            {
-                if read_only {
-                    return ServerAnswer::fail(
-                        "Command 'reload-config' is forbidden in --read-only mode",
-                        env!("CARGO_PKG_VERSION"),
-                    );
-                }
-                let raw = match tokio::task::spawn_blocking({
-                    let p = path.clone();
-                    move || std::fs::read_to_string(&p)
-                })
-                .await
-                {
-                    Ok(Ok(content)) => content,
-                    Ok(Err(err)) => {
-                        return ServerAnswer::fail(
-                            format!("Failed to read config file '{}': {err}", path.display()),
-                            env!("CARGO_PKG_VERSION"),
-                        );
-                    }
-                    Err(err) => {
-                        return ServerAnswer::fail(
-                            format!("Config reader task failed: {err}"),
-                            env!("CARGO_PKG_VERSION"),
-                        );
-                    }
-                };
-                let (reply_tx, reply_rx) = oneshot::channel();
-                if self
-                    .tx
-                    .send(ActorMsg::PreloadedReloadConfig {
-                        raw,
-                        dry_run,
-                        warnings_as_errors,
-                        read_only,
-                        reply: Some(reply_tx),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return ServerAnswer::fail(
-                        "Daemon actor is unavailable",
-                        env!("CARGO_PKG_VERSION"),
-                    );
-                }
-                return reply_rx.await.unwrap_or_else(|_| {
-                    ServerAnswer::fail(
-                        "Daemon actor dropped reply channel",
-                        env!("CARGO_PKG_VERSION"),
-                    )
-                });
-            }
-
             let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
             let (reply_tx, reply_rx) = oneshot::channel();
             if self
@@ -310,6 +240,15 @@ impl IpcServiceHandler for DaemonHandle {
     }
 }
 
+#[derive(Default)]
+struct WatcherState {
+    last_synced_gen: Option<u64>,
+    current_epoch: u64,
+    active_handle: Option<ConfigWatcherHandle>,
+    deferred_reload: Option<(u64, bool, Result<LoadedConfigSource, String>)>,
+}
+
+#[allow(clippy::too_many_lines)]
 async fn run_actor_loop(
     mut brain: DaemonBrain,
     coordinator: Arc<PlanCoordinator>,
@@ -321,6 +260,8 @@ async fn run_actor_loop(
     let mut pending_replies: BTreeMap<u64, oneshot::Sender<ServerAnswer>> = BTreeMap::new();
     let mut sweep = tokio::time::interval(DEADLINE_SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut watcher = WatcherState::default();
+    reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
 
     loop {
         tokio::select! {
@@ -338,31 +279,96 @@ async fn run_actor_loop(
                         if is_shutdown {
                             break;
                         }
+                        reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
+                        maybe_apply_deferred_watcher_reload(
+                            &mut brain,
+                            &mut pending_replies,
+                            &coordinator,
+                            &plan_feedback_tx,
+                            started,
+                            &mut watcher,
+                        );
                     }
                     ActorMsg::IpcRequest { request_id, request, read_only, reply } => {
                         pending_replies.insert(request_id, reply);
                         brain.submit_ipc_request(request_id, request, read_only, now);
                         brain.drain_all(now);
                         flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, started);
+                        reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
+                        maybe_apply_deferred_watcher_reload(
+                            &mut brain,
+                            &mut pending_replies,
+                            &coordinator,
+                            &plan_feedback_tx,
+                            started,
+                            &mut watcher,
+                        );
                     }
-                    ActorMsg::PreloadedReloadConfig {
-                        raw,
-                        dry_run,
-                        warnings_as_errors,
-                        read_only,
-                        reply,
-                    } => {
-                        let answer = if read_only {
-                            ServerAnswer::fail(
-                                "Command 'reload-config' is forbidden in --read-only mode",
-                                env!("CARGO_PKG_VERSION"),
-                            )
-                        } else {
-                            brain.apply_preloaded_config_reload(&raw, dry_run, warnings_as_errors)
-                        };
+                    ActorMsg::ConfigReloadLoaded { token, result } => {
+                        brain.resume_config_reload(token, result, now);
                         flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, started);
-                        if let Some(tx_reply) = reply {
-                            let _ = tx_reply.send(answer);
+                        reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
+                        maybe_apply_deferred_watcher_reload(
+                            &mut brain,
+                            &mut pending_replies,
+                            &coordinator,
+                            &plan_feedback_tx,
+                            started,
+                            &mut watcher,
+                        );
+                    }
+                    ActorMsg::WatcherReady { watcher_epoch, result } => {
+                        if watcher_epoch == watcher.current_epoch && should_run_config_watcher(&brain) {
+                            match result {
+                                Ok(handle) => watcher.active_handle = Some(handle),
+                                Err(err) => {
+                                    eprintln!("WARN: failed to start auto-reload-config watcher: {err}");
+                                }
+                            }
+                        }
+                    }
+                    ActorMsg::WatcherReloadTrigger { watcher_epoch } => {
+                        if watcher_epoch == watcher.current_epoch && should_run_config_watcher(&brain) {
+                            spawn_watcher_config_load(
+                                brain.explicit_config_path().map(Path::to_path_buf),
+                                watcher_epoch,
+                                true,
+                                plan_feedback_tx.clone(),
+                            );
+                        }
+                    }
+                    ActorMsg::TriggerManualWatcherReload => {
+                        if brain.is_enabled()
+                            && !brain.is_read_only_daemon()
+                            && !brain.is_shutdown_requested()
+                        {
+                            spawn_watcher_config_load(
+                                brain.explicit_config_path().map(Path::to_path_buf),
+                                watcher.current_epoch,
+                                false,
+                                plan_feedback_tx.clone(),
+                            );
+                        }
+                    }
+                    ActorMsg::WatcherReloadLoaded {
+                        watcher_epoch,
+                        from_watcher,
+                        result,
+                    } => {
+                        if watcher_reload_is_still_valid(&brain, &watcher, watcher_epoch, from_watcher) {
+                            if brain.has_active_transaction() {
+                                watcher.deferred_reload = Some((watcher_epoch, from_watcher, result));
+                            } else {
+                                apply_watcher_reload_result(
+                                    &mut brain,
+                                    result,
+                                    &mut pending_replies,
+                                    &coordinator,
+                                    &plan_feedback_tx,
+                                    started,
+                                    &mut watcher,
+                                );
+                            }
                         }
                     }
                     ActorMsg::InitialSubscribe { events, reply } => {
@@ -376,6 +382,15 @@ async fn run_actor_loop(
                     let now = sim_now(started);
                     brain.expire_deadlines(now);
                     flush_outputs(&mut brain, &mut pending_replies, &coordinator, &plan_feedback_tx, started);
+                    reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
+                    maybe_apply_deferred_watcher_reload(
+                        &mut brain,
+                        &mut pending_replies,
+                        &coordinator,
+                        &plan_feedback_tx,
+                        started,
+                        &mut watcher,
+                    );
                 }
             }
             changed = shutdown_rx.changed() => {
@@ -387,6 +402,157 @@ async fn run_actor_loop(
                     break;
                 }
             }
+        }
+    }
+    drop(watcher.active_handle);
+}
+
+fn should_run_config_watcher(brain: &DaemonBrain) -> bool {
+    brain.is_enabled()
+        && brain.auto_reload_config_enabled()
+        && !brain.is_read_only_daemon()
+        && !brain.is_shutdown_requested()
+        && brain.config_path().is_some()
+}
+
+fn watcher_reload_is_still_valid(
+    brain: &DaemonBrain,
+    watcher: &WatcherState,
+    watcher_epoch: u64,
+    from_watcher: bool,
+) -> bool {
+    watcher_epoch == watcher.current_epoch
+        && brain.is_enabled()
+        && !brain.is_read_only_daemon()
+        && !brain.is_shutdown_requested()
+        && (!from_watcher || brain.auto_reload_config_enabled())
+}
+
+/// Synchronizes the `auto-reload-config` filesystem watcher strictly on `config_generation`
+/// changes (O(1) no-op otherwise), offloading `canonicalize` + `notify` setup to `spawn_blocking`
+/// so the Brain actor never performs blocking FS or thread-spawn syscalls (`C1`, `H1`, `AGENTS.md §1.2`).
+fn reconcile_config_watcher(
+    brain: &DaemonBrain,
+    tx: &mpsc::Sender<ActorMsg>,
+    watcher: &mut WatcherState,
+) {
+    let current_gen = brain.config_generation();
+    if watcher.last_synced_gen == Some(current_gen) {
+        return;
+    }
+    watcher.last_synced_gen = Some(current_gen);
+    watcher.current_epoch = watcher.current_epoch.saturating_add(1);
+    watcher.active_handle = None;
+    watcher.deferred_reload = None;
+
+    if !should_run_config_watcher(brain) {
+        return;
+    }
+    let Some(path) = brain.config_path().map(Path::to_path_buf) else {
+        return;
+    };
+    let epoch = watcher.current_epoch;
+    let expected_hash = brain.last_loaded_config_hash();
+    let rt_handle = tokio::runtime::Handle::current();
+    let tx_ready = tx.clone();
+    let tx_trigger = tx.clone();
+    let tx_race = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = spawn_config_watcher_on(&path, CONFIG_WATCH_DEBOUNCE, &rt_handle, move || {
+            let _ = tx_trigger.try_send(ActorMsg::WatcherReloadTrigger {
+                watcher_epoch: epoch,
+            });
+        });
+        if res.is_ok() {
+            if let Some(want_hash) = expected_hash {
+                let changed_during_arm = std::fs::read(&path)
+                    .is_ok_and(|bytes| *blake3::hash(&bytes).as_bytes() != want_hash);
+                if changed_during_arm {
+                    let _ = tx_race.try_send(ActorMsg::WatcherReloadTrigger {
+                        watcher_epoch: epoch,
+                    });
+                }
+            }
+        }
+        let _ = tx_ready.blocking_send(ActorMsg::WatcherReady {
+            watcher_epoch: epoch,
+            result: res,
+        });
+    });
+}
+
+fn spawn_watcher_config_load(
+    explicit_path: Option<std::path::PathBuf>,
+    watcher_epoch: u64,
+    from_watcher: bool,
+    feedback_tx: mpsc::Sender<ActorMsg>,
+) {
+    tokio::task::spawn_blocking(move || {
+        let result = load_config_source_blocking(explicit_path.as_deref());
+        let _ = feedback_tx.blocking_send(ActorMsg::WatcherReloadLoaded {
+            watcher_epoch,
+            from_watcher,
+            result,
+        });
+    });
+}
+
+fn maybe_apply_deferred_watcher_reload(
+    brain: &mut DaemonBrain,
+    pending_replies: &mut BTreeMap<u64, oneshot::Sender<ServerAnswer>>,
+    coordinator: &Arc<PlanCoordinator>,
+    plan_feedback_tx: &mpsc::Sender<ActorMsg>,
+    started: Instant,
+    watcher: &mut WatcherState,
+) {
+    if brain.has_active_transaction() {
+        return;
+    }
+    let Some((watcher_epoch, from_watcher, result)) = watcher.deferred_reload.take() else {
+        return;
+    };
+    if watcher_reload_is_still_valid(brain, watcher, watcher_epoch, from_watcher) {
+        apply_watcher_reload_result(
+            brain,
+            result,
+            pending_replies,
+            coordinator,
+            plan_feedback_tx,
+            started,
+            watcher,
+        );
+    }
+}
+
+fn apply_watcher_reload_result(
+    brain: &mut DaemonBrain,
+    result: Result<LoadedConfigSource, String>,
+    pending_replies: &mut BTreeMap<u64, oneshot::Sender<ServerAnswer>>,
+    coordinator: &Arc<PlanCoordinator>,
+    plan_feedback_tx: &mpsc::Sender<ActorMsg>,
+    started: Instant,
+    watcher: &mut WatcherState,
+) {
+    match result {
+        Ok(loaded) => {
+            let answer = brain.apply_background_config_reload(loaded);
+            if answer.exit_code != 0 && !answer.stdout.is_empty() {
+                eprintln!("WARN: auto-reload-config failed:\n{}", answer.stdout);
+            }
+            if !answer.stderr.is_empty() {
+                eprintln!("WARN: auto-reload-config warnings:\n{}", answer.stderr);
+            }
+            flush_outputs(
+                brain,
+                pending_replies,
+                coordinator,
+                plan_feedback_tx,
+                started,
+            );
+            reconcile_config_watcher(brain, plan_feedback_tx, watcher);
+        }
+        Err(err) => {
+            eprintln!("WARN: auto-reload-config failed: {err}");
         }
     }
 }
@@ -411,6 +577,19 @@ fn flush_outputs(
             started,
         );
     }
+    for req in brain.take_pending_async_reloads() {
+        spawn_config_reload_load(req, plan_feedback_tx.clone());
+    }
+}
+
+fn spawn_config_reload_load(req: PendingReloadRequest, feedback_tx: mpsc::Sender<ActorMsg>) {
+    tokio::task::spawn_blocking(move || {
+        let result = load_config_source_blocking(req.explicit_path.as_deref());
+        let _ = feedback_tx.blocking_send(ActorMsg::ConfigReloadLoaded {
+            token: req.token,
+            result,
+        });
+    });
 }
 
 fn spawn_plan_execution(

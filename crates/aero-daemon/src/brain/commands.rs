@@ -1163,6 +1163,7 @@ impl DaemonBrain {
             return ok_outcome(String::new());
         }
         self.enabled = want;
+        self.config_generation = self.config_generation.saturating_add(1);
         if want {
             self.last_dispatched_rects.clear();
             let restore_mode = if self.config.modes.contains_key("main") {
@@ -1176,6 +1177,9 @@ impl DaemonBrain {
             ok_outcome(String::new())
         } else {
             // Non-blocking disable (`TDD.md §5.1`, `AGENTS.md §1.2`):
+            // Clear the reload-race hash so re-enabling later watches future edits without
+            // retroactively auto-reloading edits written while disabled.
+            self.last_loaded_config_hash = None;
             // 1. Drop queued non-`enable` transactions;
             self.lane2_tx_queue.clear();
             // 2. Emit non-blocking Stage A unhide plan so `PlanCoordinator` unhides off-Brain
@@ -1199,22 +1203,66 @@ impl DaemonBrain {
     }
 
     fn exec_reload_config(&mut self, dry_run: bool, warnings_as_errors: bool) -> CmdStepOutcome {
-        let Some(path) = self.config_path.clone() else {
-            return ok_outcome(String::new());
+        if self.read_only_daemon {
+            return fail_outcome("Command 'reload-config' is forbidden in --read-only mode");
+        }
+        if !self.enabled {
+            return fail_outcome("AeroSpace is disabled (run 'aerospace enable on' to re-enable)");
+        }
+        if !self.sync_plan_execution {
+            let token = self.alloc_cmd_token();
+            self.pending_async_reloads
+                .push_back(super::PendingReloadRequest {
+                    token,
+                    explicit_path: self.explicit_config_path.clone(),
+                });
+            return CmdStepOutcome::Suspend {
+                token,
+                kind: PendingRpcKind::ReloadConfig {
+                    dry_run,
+                    warnings_as_errors,
+                },
+                pid_hint: None,
+            };
+        }
+
+        // Deterministic sync L4 test path: read configured file if set, otherwise reload embedded
+        // default without probing host user `$HOME` so tests never leak developer dotfiles.
+        let loaded = if let Some(path) = self
+            .explicit_config_path
+            .as_deref()
+            .or(self.config_path.as_deref())
+        {
+            match crate::config_discovery::load_config_source_blocking(Some(path)) {
+                Ok(src) => src,
+                Err(err) => {
+                    return CmdStepOutcome::Finished {
+                        exit_code: ExitCode::Error.as_i32(),
+                        stdout: err,
+                        stderr: String::new(),
+                    };
+                }
+            }
+        } else {
+            let raw_toml = aero_config::DEFAULT_CONFIG_TOML.to_owned();
+            let content_hash = *blake3::hash(raw_toml.as_bytes()).as_bytes();
+            crate::config_discovery::LoadedConfigSource {
+                raw_toml,
+                active_path: None,
+                content_hash,
+            }
         };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return fail_outcome(format!("Failed to read config file '{}'", path.display()));
-        };
-        self.apply_reloaded_config_toml(&raw, dry_run, warnings_as_errors)
+        self.apply_reloaded_config_toml(loaded, dry_run, warnings_as_errors)
     }
 
     /// Parses and applies a reloaded TOML document (`TDD.md §4.4`):
     /// - Parse errors -> `stdout`, warnings -> `stderr` (or `stdout` if `--warnings-as-errors`)
-    /// - Re-binds active mode keymap (falling back to `"main"` if active mode was removed)
+    /// - Re-binds active mode keymap ONLY when `self.enabled` (falling back to `"main"` if removed)
+    /// - Updates `config_path`, `last_loaded_config_hash`, and bumps `config_generation` on apply
     /// - Passes real host `std::env::vars()` as `inherited_env`.
     pub(super) fn apply_reloaded_config_toml(
         &mut self,
-        raw: &str,
+        loaded: crate::config_discovery::LoadedConfigSource,
         dry_run: bool,
         warnings_as_errors: bool,
     ) -> CmdStepOutcome {
@@ -1223,7 +1271,7 @@ impl DaemonBrain {
             inherited_env: std::env::vars().collect(),
             running_experimental_native_tabs: Some(self.config.experimental_native_tabs),
         };
-        let parsed = parse_config_str(raw, &opts);
+        let parsed = parse_config_str(&loaded.raw_toml, &opts);
         let mut error_lines: Vec<String> = parsed
             .errors
             .iter()
@@ -1249,25 +1297,28 @@ impl DaemonBrain {
                 .collect();
             self.world.settings = build_core_settings(&new_cfg, &monitors);
             self.config = new_cfg;
+            self.config_path = loaded.active_path;
+            self.last_loaded_config_hash = Some(loaded.content_hash);
+            self.config_generation = self.config_generation.saturating_add(1);
             self.clear_all_clamped_windows();
             self.world.gc_and_sync_workspaces();
             self.world.refresh_model();
 
-            // Repair active_mode if removed by new config and re-bind OS hotkeys!
-            let target_mode = self
-                .active_mode
-                .as_ref()
-                .filter(|m| self.config.modes.contains_key(*m))
-                .cloned()
-                .or_else(|| {
-                    self.config
-                        .modes
-                        .contains_key("main")
-                        .then(|| "main".to_owned())
-                })
-                .or_else(|| self.config.modes.keys().next().cloned());
-            self.active_mode.clone_from(&target_mode);
+            // Repair active_mode and re-bind OS hotkeys ONLY when enabled (`H2`).
             if self.enabled {
+                let target_mode = self
+                    .active_mode
+                    .as_ref()
+                    .filter(|m| self.config.modes.contains_key(*m))
+                    .cloned()
+                    .or_else(|| {
+                        self.config
+                            .modes
+                            .contains_key("main")
+                            .then(|| "main".to_owned())
+                    })
+                    .or_else(|| self.config.modes.keys().next().cloned());
+                self.active_mode.clone_from(&target_mode);
                 if let Some(ref mode_name) = target_mode {
                     let keymap = self
                         .config
