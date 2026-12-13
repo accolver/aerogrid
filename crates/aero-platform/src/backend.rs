@@ -37,6 +37,10 @@ pub struct WindowShowMoveOp {
     pub topology_epoch: u64,
     pub unhide: bool,
     pub target_rect: Rect,
+    /// Current floating vs. tiling placement so OS backends enforce or honor client
+    /// `ConfigureRequest`s dynamically across `layout floating` / `layout tiling` transitions.
+    #[serde(default)]
+    pub is_floating: bool,
     /// Set when the window crosses monitors with differing scale factors (raises settle window).
     pub cross_dpi_move: bool,
 }

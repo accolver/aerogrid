@@ -193,6 +193,56 @@ pub fn read_and_verify_wal(path: &Path) -> Result<Option<WalDocument>, WalError>
     Ok(Some(doc))
 }
 
+/// Safely removes `recovery.json` after clean shutdown or verified recovery (refuses symlinks,
+/// ignores `NotFound`, `TDD.md §10.2`).
+pub fn remove_wal_if_present(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to remove non-regular or symlink WAL file",
+        ));
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Checks whether a Linux PID is currently alive (neither vanished nor a zombie `'Z'`/`'X'`)
+/// using pure-safe `/proc/<pid>/stat` inspection (`TDD.md §10.1–§10.2`).
+#[must_use]
+pub fn is_linux_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = format!("/proc/{pid}/stat");
+        match fs::read_to_string(&stat_path) {
+            Ok(raw) => {
+                let Some(rparen) = raw.rfind(')') else {
+                    return true;
+                };
+                let state = raw[rparen + 1..].trim_start().chars().next();
+                !matches!(state, Some('Z' | 'X' | 'x'))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => Path::new(&format!("/proc/{pid}")).exists(),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// Abstraction over the 2-phase WAL writer so L4 tests can inject deterministic write/timeout faults
 /// without mocking internal daemon logic (`TDD.md §10.2`, `AGENTS.md §2.4`).
 pub trait WalWriter: Send + Sync {

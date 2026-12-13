@@ -572,6 +572,7 @@ mod tests {
                 topology_epoch: 1,
                 unhide: true,
                 target_rect: r1,
+                is_floating: false,
                 cross_dpi_move: false,
             }],
         );

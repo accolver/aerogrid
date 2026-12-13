@@ -1,0 +1,46 @@
+{
+  "snapshot": {
+    "override_redirect": false,
+    "input_only": false,
+    "window_types": [
+      "normal"
+    ],
+    "wm_state": {
+      "modal": false,
+      "fullscreen": false,
+      "hidden": false,
+      "skip_taskbar": false,
+      "skip_pager": false,
+      "above": false,
+      "below": false,
+      "sticky": false,
+      "demands_attention": false
+    },
+    "transient_for": null,
+    "size_hints": {
+      "min_width": 700,
+      "min_height": 440,
+      "max_width": 700,
+      "max_height": 440,
+      "width_inc": null,
+      "height_inc": null,
+      "base_width": null,
+      "base_height": null
+    },
+    "wm_class_instance": "steamwebhelper",
+    "wm_class_name": "steam",
+    "title": "<redacted>",
+    "icccm_input_hint": true,
+    "supports_wm_take_focus": false,
+    "supports_wm_delete_window": true,
+    "gtk_frame_extents": {
+      "left": 0,
+      "right": 0,
+      "top": 0,
+      "bottom": 0
+    }
+  },
+  "expected_base_decision": "Float",
+  "expected_effective_decision": "Float",
+  "expected_focus_model": "passive"
+}

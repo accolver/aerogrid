@@ -1,0 +1,46 @@
+{
+  "snapshot": {
+    "override_redirect": false,
+    "input_only": false,
+    "window_types": [
+      "normal"
+    ],
+    "wm_state": {
+      "modal": false,
+      "fullscreen": false,
+      "hidden": false,
+      "skip_taskbar": false,
+      "skip_pager": false,
+      "above": false,
+      "below": false,
+      "sticky": false,
+      "demands_attention": false
+    },
+    "transient_for": null,
+    "size_hints": {
+      "min_width": 16,
+      "min_height": 32,
+      "max_width": null,
+      "max_height": null,
+      "width_inc": 8,
+      "height_inc": 16,
+      "base_width": 4,
+      "base_height": 4
+    },
+    "wm_class_instance": "Alacritty",
+    "wm_class_name": "Alacritty",
+    "title": "<redacted>",
+    "icccm_input_hint": true,
+    "supports_wm_take_focus": false,
+    "supports_wm_delete_window": true,
+    "gtk_frame_extents": {
+      "left": 0,
+      "right": 0,
+      "top": 0,
+      "bottom": 0
+    }
+  },
+  "expected_base_decision": "Tile",
+  "expected_effective_decision": "Tile",
+  "expected_focus_model": "passive"
+}

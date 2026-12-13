@@ -1,12 +1,23 @@
 #![forbid(unsafe_code)]
 
-//! `aerospaced` daemon binary entrypoint (`TDD.md §5.2, §6.2, §10.2`).
+//! `aerospaced` daemon binary entrypoint (`TDD.md §5.2, §6.2, §8.1, §10.2`).
 
 use std::path::PathBuf;
 use std::process::ExitCode as StdExitCode;
 
-use aero_daemon::{read_and_verify_wal, resolve_default_wal_path};
+use aero_daemon::{
+    current_os_boot_id, is_linux_pid_alive, read_and_verify_wal, remove_wal_if_present,
+    resolve_default_wal_path,
+};
 use aero_ipc::PROTOCOL_VERSION_V2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RequestedBackend {
+    #[default]
+    Auto,
+    Mock,
+    X11,
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -16,14 +27,38 @@ struct DaemonCliFlags {
     config_path: Option<PathBuf>,
     socket_path: Option<PathBuf>,
     wal_path: Option<PathBuf>,
+    display: Option<String>,
+    parent_pid: Option<u32>,
+    backend: RequestedBackend,
     read_only: bool,
-    mock_backend: bool,
+    replace: bool,
+    force: bool,
     recover_only: bool,
+    watchdog: bool,
+    no_watchdog: bool,
     compat_tmp_socket: bool,
 }
 
+fn parse_backend_value(val: &str) -> Result<RequestedBackend, String> {
+    match val {
+        "auto" => Ok(RequestedBackend::Auto),
+        "mock" => Ok(RequestedBackend::Mock),
+        "x11" => Ok(RequestedBackend::X11),
+        other => Err(format!(
+            "unsupported --backend '{other}' (supported: auto, x11, mock)"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliFlags, String> {
     let mut flags = DaemonCliFlags::default();
+    if let Ok(env_backend) = std::env::var("AEROSPACE_BACKEND") {
+        if !env_backend.is_empty() {
+            flags.backend = parse_backend_value(&env_backend)?;
+        }
+    }
+
     let mut idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
@@ -60,9 +95,37 @@ fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliFlags, String> {
                     .ok_or_else(|| "--wal-path requires a path".to_owned())?;
                 flags.wal_path = Some(PathBuf::from(val));
             }
+            "--display" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--display requires an X11 display string".to_owned())?;
+                flags.display = Some(val.clone());
+            }
+            "--parent-pid" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--parent-pid requires a numeric PID".to_owned())?;
+                let pid = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --parent-pid '{val}'"))?;
+                flags.parent_pid = Some(pid);
+            }
+            "--backend" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| "--backend requires one of: auto, x11, mock".to_owned())?;
+                flags.backend = parse_backend_value(val)?;
+            }
             "--read-only" => flags.read_only = true,
-            "--mock-backend" => flags.mock_backend = true,
+            "--mock-backend" => flags.backend = RequestedBackend::Mock,
+            "--replace" => flags.replace = true,
+            "--force" => flags.force = true,
             "--recover-only" => flags.recover_only = true,
+            "--watchdog" => flags.watchdog = true,
+            "--no-watchdog" => flags.no_watchdog = true,
             "--compat-tmp-socket" => flags.compat_tmp_socket = true,
             other => {
                 return Err(format!(
@@ -86,8 +149,9 @@ fn run_args(args: &[String]) -> u8 {
     if flags.help {
         println!(
             "aerospaced {} (IPC v{PROTOCOL_VERSION_V2})\n\
-             USAGE: aerospaced [--config-path <path>] [--socket <path>] [--wal-path <path>] \
-             [--read-only] [--mock-backend] [--recover-only] [--compat-tmp-socket]",
+             USAGE: aerospaced [--backend auto|x11|mock] [--config-path <path>] [--socket <path>] \
+             [--wal-path <path>] [--display <d>] [--replace] [--force] [--read-only] \
+             [--mock-backend] [--recover-only] [--watchdog] [--no-watchdog] [--compat-tmp-socket]",
             env!("CARGO_PKG_VERSION")
         );
         return 0;
@@ -96,59 +160,221 @@ fn run_args(args: &[String]) -> u8 {
         println!("aerospaced {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
+    if flags.watchdog {
+        return run_watchdog(&flags);
+    }
     if flags.recover_only {
-        return run_recover_only(flags.wal_path);
+        return run_recover_only(&flags, false);
     }
-    if !flags.mock_backend {
-        eprintln!(
-            "ERROR: native OS backend not yet enabled in v0.1.0 (use --mock-backend for headless IPC mode)"
-        );
-        return 2;
-    }
+    dispatch_runtime(flags)
+}
 
-    #[cfg(unix)]
-    {
-        run_mock_daemon_unix(flags)
+#[cfg_attr(not(unix), allow(clippy::needless_pass_by_value))]
+fn dispatch_runtime(flags: DaemonCliFlags) -> u8 {
+    match flags.backend {
+        RequestedBackend::Mock => {
+            #[cfg(unix)]
+            {
+                run_tokio_daemon(flags, false)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = flags;
+                eprintln!("ERROR: Windows Named Pipe daemon runtime lands in v0.6.0");
+                2
+            }
+        }
+        RequestedBackend::X11 => run_x11_entry(flags),
+        RequestedBackend::Auto => run_auto_entry(flags),
     }
-    #[cfg(not(unix))]
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(clippy::needless_pass_by_value))]
+fn run_x11_entry(flags: DaemonCliFlags) -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        run_tokio_daemon(flags, true)
+    }
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = flags;
-        eprintln!("ERROR: non-Unix IPC transport lands in v0.6.0 (Windows Named Pipe backend)");
+        eprintln!("ERROR: Linux X11 backend is only available on Linux hosts");
         2
     }
 }
 
-fn run_recover_only(wal_override: Option<PathBuf>) -> u8 {
-    let wal_path = match wal_override.map_or_else(resolve_default_wal_path, Ok) {
-        Ok(p) => p,
+#[cfg_attr(not(target_os = "linux"), allow(clippy::needless_pass_by_value))]
+fn run_auto_entry(flags: DaemonCliFlags) -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        // Explicit `--display` always selects X11; otherwise probe `WAYLAND_DISPLAY` strictly
+        // BEFORE `DISPLAY` so XWayland sessions never launch the X11 WM (`TDD.md §8.1`, `H2`).
+        if flags.display.is_some() {
+            return run_tokio_daemon(flags, true);
+        }
+        if std::env::var("WAYLAND_DISPLAY").is_ok_and(|d| !d.is_empty()) {
+            eprintln!(
+                "ERROR: Wayland session detected (WAYLAND_DISPLAY is set); GNOME/KDE Wayland \
+                 bridges land in v0.5.0 (pass --backend x11 --display :<n> for pure X11 or \
+                 --mock-backend for headless testing)"
+            );
+            return 2;
+        }
+        if std::env::var("DISPLAY").is_ok_and(|d| !d.is_empty()) {
+            return run_tokio_daemon(flags, true);
+        }
+        eprintln!("ERROR: DISPLAY is not set (pass --display :<n> or --mock-backend)");
+        2
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = flags;
+        eprintln!(
+            "ERROR: native OS backend for this host lands in a later milestone; pass \
+             --mock-backend for headless IPC/Brain operation"
+        );
+        2
+    }
+}
+
+/// Validates WAL boot-ID / live-daemon guards and replays eligible X11 recovery entries (`C2`).
+fn run_recover_only(flags: &DaemonCliFlags, holds_lock_exclusively: bool) -> u8 {
+    let wal_path = match &flags.wal_path {
+        Some(p) => p.clone(),
+        None => match resolve_default_wal_path() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("ERROR: cannot resolve WAL path: {err}");
+                return 2;
+            }
+        },
+    };
+    let doc = match read_and_verify_wal(&wal_path) {
+        Ok(None) => {
+            println!("recover-only: no WAL found at {}", wal_path.display());
+            return 0;
+        }
+        Ok(Some(doc)) => doc,
         Err(err) => {
-            eprintln!("ERROR: cannot resolve WAL path: {err}");
+            eprintln!("ERROR: WAL verification failed: {err}");
             return 2;
         }
     };
-    match read_and_verify_wal(&wal_path) {
-        Ok(None) => {
-            println!("No recovery journal found at {}", wal_path.display());
-            0
+
+    // Guard 1: never replay a stale journal from an earlier OS boot against recycled XIDs (`C2`).
+    let live_boot_id = current_os_boot_id();
+    if !flags.force
+        && doc.payload.os_boot_id != live_boot_id
+        && doc.payload.os_boot_id != "os-boot-unknown"
+    {
+        let _ = remove_wal_if_present(&wal_path);
+        println!(
+            "recover-only: discarded stale WAL from prior boot (wal_boot={}, live_boot={})",
+            doc.payload.os_boot_id, live_boot_id
+        );
+        return 0;
+    }
+
+    // Guard 2: when invoked manually without holding `s.lock`, refuse to disrupt a live daemon!
+    if !holds_lock_exclusively
+        && !flags.force
+        && doc.payload.daemon_pid != std::process::id()
+        && is_linux_pid_alive(doc.payload.daemon_pid)
+    {
+        eprintln!(
+            "ERROR: refusing recover-only while aerospaced PID {} appears alive (pass --force to override)",
+            doc.payload.daemon_pid
+        );
+        return 2;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let summary = aero_backend_linux_x11::recover_x11_windows_from_wal(
+            flags.display.as_deref(),
+            &doc.payload.entries,
+        );
+        if summary.all_restored() {
+            let _ = remove_wal_if_present(&wal_path);
         }
-        Ok(Some(doc)) => {
-            println!(
-                "Verified WAL seq={} with {} tracked entries at {}",
-                doc.payload.wal_seq,
-                doc.payload.entries.len(),
-                wal_path.display()
-            );
-            0
+        println!(
+            "recover-only: verified WAL seq={} (restored={}, failed={})",
+            doc.payload.wal_seq, summary.restored, summary.failed
+        );
+        if summary.all_restored() { 0 } else { 2 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        println!(
+            "recover-only: verified WAL seq={} with {} tracked entries (native OS restore lands in platform milestones)",
+            doc.payload.wal_seq,
+            doc.payload.entries.len()
+        );
+        0
+    }
+}
+
+fn run_watchdog(flags: &DaemonCliFlags) -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{ErrorKind, Read};
+        use std::time::{Duration, Instant};
+
+        use aero_ipc::unix_sec::{SocketLockAttempt, try_acquire_socket_lock};
+
+        // Block on inherited stdin pipe until parent writes clean-exit byte `b'C'` OR dies (EOF).
+        // Retry on `EINTR` so suspend/resume signals never kill the watchdog mid-session (`C5`).
+        let mut buf = [0u8; 1];
+        loop {
+            match std::io::stdin().read(&mut buf) {
+                Ok(1) if buf[0] == b'C' => return 0,
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Ok(_) | Err(_) => break,
+            }
         }
-        Err(err) => {
-            eprintln!("ERROR: WAL verification failed: {err}");
-            2
-        }
+
+        // Parent died without clean-exit sentinel (`SIGKILL`/abort). Acquire non-blocking `s.lock`
+        // with bounded retry to ride out Linux kernel FD-close ordering between pipe EOF and
+        // `locks_remove_file(s.lock)` on SMP (`C5`, `L4`).
+        let socket_path = match &flags.socket_path {
+            Some(p) => p.clone(),
+            None => match aero_ipc::unix_sec::resolve_default_socket_path() {
+                Ok(p) => p,
+                Err(_) => return 2,
+            },
+        };
+        let (_retry_tx, retry_rx) = std::sync::mpsc::channel::<()>();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let min_grace_until = Instant::now() + Duration::from_millis(80);
+        let _lock_guard = loop {
+            match try_acquire_socket_lock(&socket_path) {
+                Ok(SocketLockAttempt::Acquired(guard)) => break Some(guard),
+                Ok(SocketLockAttempt::DirectoryMissing) => break None,
+                Ok(SocketLockAttempt::HeldByAnotherProcess) => {
+                    let parent_still_exiting = flags.parent_pid.is_some_and(is_linux_pid_alive);
+                    let now = Instant::now();
+                    if now >= deadline || (!parent_still_exiting && now >= min_grace_until) {
+                        // A live replacement daemon holds `s.lock` -> stand down cleanly.
+                        return 0;
+                    }
+                    let _ = retry_rx.recv_timeout(Duration::from_millis(10));
+                }
+                Err(_) => return 2,
+            }
+        };
+
+        run_recover_only(flags, true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = flags;
+        eprintln!("ERROR: --watchdog on this OS lands in its platform milestone");
+        2
     }
 }
 
 #[cfg(unix)]
-fn run_mock_daemon_unix(flags: DaemonCliFlags) -> u8 {
+fn run_tokio_daemon(flags: DaemonCliFlags, use_x11: bool) -> u8 {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -159,6 +385,11 @@ fn run_mock_daemon_unix(flags: DaemonCliFlags) -> u8 {
             return 2;
         }
     };
+    #[cfg(target_os = "linux")]
+    if use_x11 {
+        return rt.block_on(async move { run_x11_daemon_async(flags).await });
+    }
+    let _ = use_x11;
     rt.block_on(async move { run_mock_daemon_async(flags).await })
 }
 
@@ -195,16 +426,466 @@ fn load_startup_config(
 }
 
 #[cfg(unix)]
+fn resolve_socket_and_wal(flags: &DaemonCliFlags) -> Result<(PathBuf, PathBuf), u8> {
+    use aero_ipc::unix_sec::resolve_default_socket_path;
+
+    let socket_path = match &flags.socket_path {
+        Some(p) => p.clone(),
+        None => match resolve_default_socket_path() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("ERROR: cannot resolve IPC socket path: {err}");
+                return Err(2);
+            }
+        },
+    };
+    let wal_path = match &flags.wal_path {
+        Some(p) => p.clone(),
+        None => match resolve_default_wal_path() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("ERROR: cannot resolve WAL path: {err}");
+                return Err(2);
+            }
+        },
+    };
+    Ok((socket_path, wal_path))
+}
+
+#[cfg(unix)]
+async fn wait_for_termination_signal(mut daemon_shutdown: tokio::sync::watch::Receiver<bool>) {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+    let mut sigint = signal(SignalKind::interrupt()).ok();
+
+    tokio::select! {
+        () = async {
+            if let Some(ref mut s) = sigterm {
+                let _ = s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+        () = async {
+            if let Some(ref mut s) = sigint {
+                let _ = s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+        () = async {
+            while !*daemon_shutdown.borrow() {
+                if daemon_shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct WatchdogChild {
+    stdin: Option<std::process::ChildStdin>,
+    child: std::process::Child,
+}
+
+#[cfg(target_os = "linux")]
+impl WatchdogChild {
+    fn spawn(
+        socket_path: &std::path::Path,
+        wal_path: &std::path::Path,
+        display: Option<&str>,
+    ) -> Option<Self> {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("WARN: Layer-2 watchdog disabled (cannot resolve current_exe: {err})");
+                return None;
+            }
+        };
+        let mut cmd = Command::new(exe);
+        cmd.arg("--watchdog")
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string())
+            .arg("--socket")
+            .arg(socket_path)
+            .arg("--wal-path")
+            .arg(wal_path);
+        if let Some(d) = display {
+            cmd.arg("--display").arg(d);
+        }
+        // Separate process group (`setpgid(0, 0)`) makes watchdog immune to `killall aerospaced`!
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("WARN: Layer-2 watchdog failed to spawn: {err}");
+                return None;
+            }
+        };
+        let stdin = child.stdin.take();
+        Some(Self { stdin, child })
+    }
+
+    fn signal_clean_exit(mut self) {
+        use std::io::Write;
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"C");
+            let _ = stdin.flush();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum SinkState {
+    Buffering(Vec<aero_platform::PlatformEvent>),
+    Attached(aero_daemon::DaemonHandle),
+}
+
+/// Race-free FIFO startup event sink bridging `aero-x11-worker` and `DaemonHandle` (`H5`).
+///
+/// Guards both buffering state and handle under a single `Mutex` so no startup event is ever
+/// dropped or reordered during `attach`, and forwards post-attach causal events via
+/// `send_platform_event_from_os_thread` (`blocking_send` for causal events).
+#[cfg(target_os = "linux")]
+struct DeferredX11EventSink {
+    state: std::sync::Mutex<SinkState>,
+}
+
+#[cfg(target_os = "linux")]
+impl DeferredX11EventSink {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(SinkState::Buffering(Vec::new())),
+        })
+    }
+
+    fn push(&self, ev: aero_platform::PlatformEvent) {
+        let attached_handle = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            match &mut *guard {
+                SinkState::Buffering(buf) => {
+                    buf.push(ev);
+                    return;
+                }
+                SinkState::Attached(handle) => handle.clone(),
+            }
+        };
+        let is_shutdown = matches!(ev, aero_platform::PlatformEvent::ShutdownRequested);
+        attached_handle.send_platform_event_from_os_thread(ev);
+        if is_shutdown {
+            attached_handle.request_shutdown();
+        }
+    }
+
+    async fn attach(&self, handle: aero_daemon::DaemonHandle) {
+        loop {
+            let batch = {
+                let Ok(mut guard) = self.state.lock() else {
+                    return;
+                };
+                match &mut *guard {
+                    SinkState::Buffering(buf) if buf.is_empty() => {
+                        *guard = SinkState::Attached(handle);
+                        return;
+                    }
+                    SinkState::Buffering(buf) => std::mem::take(buf),
+                    SinkState::Attached(_) => return,
+                }
+            };
+            for ev in batch {
+                let is_shutdown = matches!(ev, aero_platform::PlatformEvent::ShutdownRequested);
+                handle.send_platform_event(ev).await;
+                if is_shutdown {
+                    handle.request_shutdown();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_x11_startup_config(
+    flags: &DaemonCliFlags,
+    synthesized: &aero_config::SynthesizedConfig,
+    clock_origin: std::time::Instant,
+) -> aero_backend_linux_x11::X11Config {
+    let initial_keymap = synthesized
+        .keymaps
+        .iter()
+        .find(|k| k.mode == "main")
+        .cloned()
+        .unwrap_or_else(|| aero_platform::CompiledKeymap {
+            mode: "main".to_owned(),
+            bindings: Vec::new(),
+        });
+    aero_backend_linux_x11::X11Config {
+        display: flags.display.clone(),
+        replace: flags.replace,
+        force_replace_de: flags.force,
+        use_physical_preset: synthesized.linux.use_physical_preset,
+        initial_keymap,
+        clock_origin: Some(clock_origin),
+    }
+}
+
+/// Binds `IpcServer` with a bounded 3-second retry when `s.lock` is held temporarily by our own
+/// Layer-2 `--watchdog` finishing crash recovery (distinguished by `s.sock` being unreachable,
+/// `TDD.md §10.2` Layer 2, `C5`).
+#[cfg(target_os = "linux")]
+async fn bind_ipc_server_with_watchdog_retry(
+    ipc_cfg: aero_ipc::server::IpcServerConfig,
+    hub: std::sync::Arc<aero_ipc::subscribe::SubscriberHub>,
+) -> std::io::Result<aero_ipc::server::IpcServer> {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    use aero_ipc::server::IpcServer;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match IpcServer::bind(ipc_cfg.clone(), std::sync::Arc::clone(&hub)) {
+            Ok(server) => return Ok(server),
+            Err(err) if err.kind() == ErrorKind::AddrInUse => {
+                // If `s.sock` accepts connections, another live daemon owns the session -> fail fast!
+                let live_daemon = UnixStream::connect(&ipc_cfg.socket_path).is_ok();
+                if live_daemon || Instant::now() >= deadline {
+                    return Err(err);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Installs the `TDD.md §10.2` Layer-3 aborting panic hook so a panic on `aero-x11-worker` or the
+/// Brain actor immediately exits and closes the watchdog pipe instead of freezing the X11 desktop (`C5`).
+#[cfg(target_os = "linux")]
+fn install_aborting_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        std::process::abort();
+    }));
+}
+
+/// Layer-4 startup WAL sweep (strictly AFTER acquiring `s.lock`!): verify boot ID before restoring
+/// any stranded windows from an unrecovered prior crash, then remove the consumed WAL (`C2`).
+#[cfg(target_os = "linux")]
+fn run_startup_wal_sweep(wal_path: &std::path::Path, display: Option<&str>) {
+    if let Ok(Some(stale_wal)) = read_and_verify_wal(wal_path) {
+        let live_boot = current_os_boot_id();
+        if stale_wal.payload.os_boot_id == live_boot
+            || stale_wal.payload.os_boot_id == "os-boot-unknown"
+        {
+            let summary = aero_backend_linux_x11::recover_x11_windows_from_wal(
+                display,
+                &stale_wal.payload.entries,
+            );
+            if summary.all_restored() {
+                let _ = remove_wal_if_present(wal_path);
+            }
+        } else {
+            let _ = remove_wal_if_present(wal_path);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
+async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use aero_backend_linux_x11::X11Backend;
+    use aero_config::TargetProfile;
+    use aero_daemon::{
+        BrainConfig, DaemonHandle, DiskWalWriter, PlanCoordinator, PlanCoordinatorConfig,
+    };
+    use aero_ipc::server::IpcServerConfig;
+    use aero_ipc::subscribe::SubscriberHub;
+    use aero_platform::{PlatformEvent, SimInstant};
+
+    let profile = TargetProfile::LinuxX11;
+    let synthesized = match load_startup_config(flags.config_path.as_deref(), profile) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
+    let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let hub = SubscriberHub::new();
+    let mut ipc_cfg = IpcServerConfig::new(socket_path.clone(), env!("CARGO_PKG_VERSION"));
+    ipc_cfg.require_session_token = synthesized.ipc.require_session_token;
+    ipc_cfg.compat_tmp_socket = flags.compat_tmp_socket;
+    ipc_cfg.read_only = flags.read_only;
+
+    // Acquire exclusive `flock(s.lock)` FIRST so a duplicate daemon NEVER runs startup WAL recovery
+    // against a live daemon's hidden windows (`C2`, `C5`)!
+    let server = match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub)).await {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("ERROR: failed to bind IPC server: {err}");
+            return 2;
+        }
+    };
+    run_startup_wal_sweep(&wal_path, flags.display.as_deref());
+
+    let watchdog = if flags.no_watchdog {
+        None
+    } else {
+        WatchdogChild::spawn(&socket_path, &wal_path, flags.display.as_deref())
+    };
+    install_aborting_panic_hook();
+
+    let clock_origin = Instant::now();
+    let x11_cfg = build_x11_startup_config(&flags, &synthesized, clock_origin);
+    let deferred_sink = DeferredX11EventSink::new();
+    let sink_for_worker = Arc::clone(&deferred_sink);
+    let x11_start = match X11Backend::connect_and_start(
+        x11_cfg,
+        Arc::new(move |ev| sink_for_worker.push(ev)),
+    ) {
+        Ok(started) => started,
+        Err(err) => {
+            eprintln!("ERROR: failed to start Linux X11 backend: {err}");
+            if let Some(wd) = watchdog {
+                wd.signal_clean_exit();
+            }
+            return 2;
+        }
+    };
+
+    let backend = x11_start.backend;
+    let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let auto_reload = synthesized.auto_reload_config;
+    let watch_config_path = flags.config_path.clone();
+    let handle = DaemonHandle::spawn_with_clock_origin(
+        BrainConfig {
+            profile,
+            config: synthesized,
+            config_path: flags.config_path,
+            monitors: x11_start.monitors,
+            read_only: flags.read_only,
+            server_version_and_hash: env!("CARGO_PKG_VERSION").to_owned(),
+            sync_plan_execution: false,
+        },
+        backend.clone(),
+        Arc::clone(&coordinator),
+        hub,
+        clock_origin,
+    );
+
+    if let Some(point) = x11_start.initial_pointer {
+        handle
+            .send_platform_event(PlatformEvent::PointerMoved {
+                point,
+                at: SimInstant(0),
+            })
+            .await;
+    }
+    for adopted in x11_start.adopted_windows {
+        handle
+            .send_platform_event(PlatformEvent::WindowCreated {
+                info: adopted,
+                at: SimInstant(0),
+            })
+            .await;
+    }
+    deferred_sink.attach(handle.clone()).await;
+
+    let _watcher_guard =
+        maybe_spawn_watcher(auto_reload, flags.read_only, watch_config_path, &handle);
+    serve_x11_until_shutdown(server, handle, coordinator, backend, watchdog, &wal_path).await;
+    0
+}
+
+#[cfg(unix)]
+fn maybe_spawn_watcher(
+    auto_reload: bool,
+    read_only: bool,
+    watch_config_path: Option<PathBuf>,
+    handle: &aero_daemon::DaemonHandle,
+) -> Option<aero_daemon::ConfigWatcherHandle> {
+    if !auto_reload || read_only {
+        return None;
+    }
+    let path = watch_config_path?;
+    let reload_handle = handle.clone();
+    aero_daemon::spawn_config_watcher(&path, aero_daemon::CONFIG_WATCH_DEBOUNCE, move || {
+        reload_handle.try_trigger_config_reload();
+    })
+    .ok()
+}
+
+#[cfg(target_os = "linux")]
+async fn serve_x11_until_shutdown(
+    server: aero_ipc::server::IpcServer,
+    handle: aero_daemon::DaemonHandle,
+    coordinator: std::sync::Arc<aero_daemon::PlanCoordinator>,
+    backend: std::sync::Arc<aero_backend_linux_x11::X11Backend>,
+    watchdog: Option<WatchdogChild>,
+    wal_path: &std::path::Path,
+) {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
+    let daemon_shutdown_rx = handle.subscribe_shutdown();
+    let handle_for_ipc = Arc::new(handle.clone());
+    let ipc_task = tokio::spawn(async move {
+        server
+            .serve_returning_guard(handle_for_ipc, server_shutdown_rx)
+            .await
+    });
+
+    wait_for_termination_signal(daemon_shutdown_rx).await;
+    let _ = server_shutdown_tx.send(true);
+    // Keep `_socket_guard` (`s.lock`) alive through window restoration & WM teardown (`C5`)!
+    let _socket_guard = ipc_task.await.ok().and_then(Result::ok);
+
+    // Layer 3 clean shutdown: synchronously restore all hidden windows ONCE before stopping actor
+    // and signaling the watchdog (`TDD.md §10.2` Layer 3).
+    let summary = coordinator.restore_all_windows_blocking(Duration::from_millis(1500));
+    let _ = backend.shutdown_and_join(Duration::from_millis(500));
+    handle.request_shutdown();
+    if summary.all_restored() {
+        let _ = remove_wal_if_present(wal_path);
+        if let Some(wd) = watchdog {
+            wd.signal_clean_exit();
+        }
+    }
+}
+
+#[cfg(unix)]
 async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
     use std::sync::Arc;
 
     use aero_daemon::{
-        BrainConfig, CONFIG_WATCH_DEBOUNCE, DaemonHandle, DiskWalWriter, HeadlessMockBackend,
-        PlanCoordinator, PlanCoordinatorConfig, spawn_config_watcher,
+        BrainConfig, DaemonHandle, DiskWalWriter, HeadlessMockBackend, PlanCoordinator,
+        PlanCoordinatorConfig,
     };
     use aero_ipc::server::{IpcServer, IpcServerConfig};
     use aero_ipc::subscribe::SubscriberHub;
-    use aero_ipc::unix_sec::resolve_default_socket_path;
     use aero_platform::{CoordSpace, MonitorInfo, Rect};
 
     let profile = default_host_profile();
@@ -212,26 +893,9 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
-
-    let socket_path = match flags.socket_path {
-        Some(p) => p,
-        None => match resolve_default_socket_path() {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("ERROR: cannot resolve IPC socket path: {err}");
-                return 2;
-            }
-        },
-    };
-    let wal_path = match flags.wal_path {
-        Some(p) => p,
-        None => match resolve_default_wal_path() {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("ERROR: cannot resolve WAL path: {err}");
-                return 2;
-            }
-        },
+    let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
 
     let hub = SubscriberHub::new();
@@ -281,24 +945,16 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
     let handle = DaemonHandle::spawn(brain_cfg, backend.clone(), coordinator, hub);
     backend.attach_handle(handle.clone());
 
-    let _watcher_guard = if auto_reload && !flags.read_only {
-        watch_config_path.and_then(|path| {
-            let reload_handle = handle.clone();
-            spawn_config_watcher(&path, CONFIG_WATCH_DEBOUNCE, move || {
-                reload_handle.try_trigger_config_reload();
-            })
-            .ok()
-        })
-    } else {
-        None
-    };
+    let _watcher_guard =
+        maybe_spawn_watcher(auto_reload, flags.read_only, watch_config_path, &handle);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let _shutdown_keepalive = shutdown_tx;
-    if let Err(err) = server.serve(Arc::new(handle), shutdown_rx).await {
-        eprintln!("ERROR: IPC server terminated with error: {err}");
-        return 2;
-    }
+    let daemon_shutdown_rx = handle.subscribe_shutdown();
+    let ipc_task = tokio::spawn(async move { server.serve(Arc::new(handle), shutdown_rx).await });
+
+    wait_for_termination_signal(daemon_shutdown_rx).await;
+    let _ = shutdown_tx.send(true);
+    let _ = ipc_task.await;
     0
 }
 
@@ -331,5 +987,6 @@ mod tests {
         assert_eq!(run_args(&["--version".to_owned()]), 0);
         assert_eq!(run_args(&["--bogus".to_owned()]), 2);
         assert_eq!(run_args(&["--help".to_owned(), "--bogus".to_owned()]), 2);
+        assert_eq!(run_args(&["--backend".to_owned(), "invalid".to_owned()]), 2);
     }
 }

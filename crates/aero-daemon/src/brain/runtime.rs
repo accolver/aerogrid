@@ -70,10 +70,23 @@ impl DaemonHandle {
     /// Spawns the Brain actor loop on the current Tokio runtime and returns a cloneable handle.
     #[must_use]
     pub fn spawn(
+        cfg: BrainConfig,
+        backend: Arc<dyn PlatformBackend>,
+        coordinator: Arc<PlanCoordinator>,
+        hub: Arc<SubscriberHub>,
+    ) -> Self {
+        Self::spawn_with_clock_origin(cfg, backend, coordinator, hub, Instant::now())
+    }
+
+    /// Spawns the Brain actor loop sharing a caller-provided monotonic `Instant` clock origin
+    /// with the OS worker thread so `SimInstant` timestamps stay strictly synchronized (`L6`).
+    #[must_use]
+    pub fn spawn_with_clock_origin(
         mut cfg: BrainConfig,
         backend: Arc<dyn PlatformBackend>,
         coordinator: Arc<PlanCoordinator>,
         hub: Arc<SubscriberHub>,
+        started_at: Instant,
     ) -> Self {
         cfg.sync_plan_execution = false;
         let config_path = cfg.config_path.clone();
@@ -94,6 +107,7 @@ impl DaemonHandle {
             rx,
             tx_for_plans,
             shutdown_rx,
+            started_at,
         ));
 
         Self {
@@ -118,6 +132,22 @@ impl DaemonHandle {
     /// Best-effort non-blocking try-send for synchronous backend callbacks.
     pub fn try_send_platform_event(&self, event: PlatformEvent) {
         let _ = self.tx.try_send(ActorMsg::PlatformEvent(event));
+    }
+
+    /// Sends a [`PlatformEvent`] from a dedicated non-Tokio OS worker thread (e.g. `aero-x11-worker`).
+    ///
+    /// Uses `blocking_send` for causal events so lifecycle/focus/apply/shutdown events are NEVER
+    /// silently dropped under burst load, while high-rate coalescable pointer/geometry noise uses
+    /// non-blocking `try_send` (`H5`).
+    pub fn send_platform_event_from_os_thread(&self, event: PlatformEvent) {
+        match event {
+            PlatformEvent::PointerMoved { .. } | PlatformEvent::WindowGeometryObserved { .. } => {
+                let _ = self.tx.try_send(ActorMsg::PlatformEvent(event));
+            }
+            causal => {
+                let _ = self.tx.blocking_send(ActorMsg::PlatformEvent(causal));
+            }
+        }
     }
 
     /// Triggers a debounced config reload, reading disk off-Brain via `spawn_blocking` (`TDD.md §6.2.2`).
@@ -150,6 +180,12 @@ impl DaemonHandle {
             .tx
             .try_send(ActorMsg::PlatformEvent(PlatformEvent::ShutdownRequested));
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Subscribes to daemon shutdown notifications (e.g., `SIGTERM`, `SelectionClear`).
+    #[must_use]
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 }
 
@@ -280,8 +316,8 @@ async fn run_actor_loop(
     mut rx: mpsc::Receiver<ActorMsg>,
     plan_feedback_tx: mpsc::Sender<ActorMsg>,
     mut shutdown_rx: watch::Receiver<bool>,
+    started: Instant,
 ) {
-    let started = Instant::now();
     let mut pending_replies: BTreeMap<u64, oneshot::Sender<ServerAnswer>> = BTreeMap::new();
     let mut sweep = tokio::time::interval(DEADLINE_SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

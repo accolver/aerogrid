@@ -376,6 +376,7 @@ fn allowed_workspace_normal_deps(crate_name: &str) -> Option<&'static [&'static 
             "aero-ipc",
             "aero-platform",
             "aero-classify",
+            "aero-backend-linux-x11",
         ]),
         name if name.starts_with("aero-backend-") => Some(&["aero-platform", "aero-classify"]),
         _ => None,
@@ -445,6 +446,23 @@ fn verify_workspace_metadata(metadata: &CargoMetadata) -> Vec<String> {
             &edges,
             &mut violations,
         );
+
+        if crate_name == "aero-backend-linux-x11" || crate_name == "aero-daemon" {
+            const FORBIDDEN_X11_C_DEPS: &[&str] = &[
+                "xcb",
+                "xkbcommon",
+                "libloading",
+                "dlopen2",
+                "as-raw-xcb-connection",
+            ];
+            for dep_name in collect_transitive(member_id, &pkg_names, &edges, false) {
+                if FORBIDDEN_X11_C_DEPS.contains(&dep_name) {
+                    violations.push(format!(
+                        "Linux X11 crate `{crate_name}` transitively depends on forbidden C-X11/dlopen crate `{dep_name}`"
+                    ));
+                }
+            }
+        }
 
         if PURE_CRATES.contains(&crate_name) {
             for dep_name in collect_transitive(member_id, &pkg_names, &edges, false) {

@@ -94,7 +94,7 @@ pub trait IpcServiceHandler: Send + Sync + 'static {
 #[cfg(unix)]
 pub struct IpcServer {
     listener: UnixListener,
-    _socket_guard: HardenedSocketDir,
+    socket_guard: HardenedSocketDir,
     socket_path: PathBuf,
     session_token: Option<String>,
     config: IpcServerConfig,
@@ -138,7 +138,7 @@ impl IpcServer {
 
         Ok(Self {
             listener,
-            _socket_guard: socket_guard,
+            socket_guard,
             socket_path: config.socket_path.clone(),
             session_token,
             config,
@@ -155,12 +155,24 @@ impl IpcServer {
         self.session_token.as_deref()
     }
 
-    /// Runs the accept loop until `shutdown_rx` changes to `true`.
+    /// Runs the accept loop until `shutdown_rx` changes to `true`, dropping `s.lock` on exit.
     pub async fn serve(
         self,
         handler: Arc<dyn IpcServiceHandler>,
-        mut shutdown_rx: watch::Receiver<bool>,
+        shutdown_rx: watch::Receiver<bool>,
     ) -> io::Result<()> {
+        let _guard = self.serve_returning_guard(handler, shutdown_rx).await?;
+        Ok(())
+    }
+
+    /// Runs the accept loop until `shutdown_rx` changes to `true`, returning the live
+    /// [`HardenedSocketDir`] (`s.lock`) so daemon shutdown can keep the lock held across
+    /// clean window restoration and WM teardown (`TDD.md §10.2` Layer 3).
+    pub async fn serve_returning_guard(
+        self,
+        handler: Arc<dyn IpcServiceHandler>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> io::Result<HardenedSocketDir> {
         let shared = Arc::new(ServerShared {
             config: self.config,
             session_token: self.session_token,
@@ -203,7 +215,7 @@ impl IpcServer {
             }
         }
         shared.hub.close_all();
-        Ok(())
+        Ok(self.socket_guard)
     }
 }
 

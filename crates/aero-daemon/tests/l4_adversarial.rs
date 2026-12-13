@@ -1195,6 +1195,7 @@ fn make_switch_plan(
             topology_epoch: 1,
             unhide: true,
             target_rect: rect,
+            is_floating: false,
             cross_dpi_move: false,
         }],
         hides: vec![WindowHideOp {

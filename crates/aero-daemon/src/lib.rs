@@ -17,6 +17,7 @@ pub use echo::{
 };
 pub use wal::{
     DiskWalWriter, FaultWalWriter, WAL_SCHEMA_VERSION, WalDocument, WalError, WalMonitorEntry,
-    WalPayload, WalWriter, read_and_verify_wal, resolve_default_wal_path,
+    WalPayload, WalWriter, current_os_boot_id, is_linux_pid_alive, read_and_verify_wal,
+    remove_wal_if_present, resolve_default_wal_path,
 };
 pub use watcher::{CONFIG_WATCH_DEBOUNCE, ConfigWatcherHandle, spawn_config_watcher};

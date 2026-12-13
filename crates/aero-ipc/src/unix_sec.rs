@@ -409,7 +409,77 @@ impl HardenedSocketDir {
             token_created: false,
         })
     }
+}
 
+/// Outcome of a non-blocking exclusive `flock(s.lock)` probe (`TDD.md §10.2` Layer 2 watchdog).
+#[derive(Debug)]
+pub enum SocketLockAttempt {
+    /// Lock acquired; no live daemon holds `s.lock`.
+    Acquired(OwnedFd),
+    /// Another process currently holds `s.lock`.
+    HeldByAnotherProcess,
+    /// Runtime directory does not exist (no live daemon owns a socket dir here).
+    DirectoryMissing,
+}
+
+/// Attempts a non-blocking exclusive `flock` on the `s.lock` sibling of `socket_path`
+/// (`TDD.md §10.2` Layer 2 watchdog).
+pub fn try_acquire_socket_lock(socket_path: &Path) -> io::Result<SocketLockAttempt> {
+    let dir_path = socket_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IPC socket path has no parent directory",
+        )
+    })?;
+    let dir_cstr = path_to_cstring(dir_path)?;
+    // SAFETY: `open` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` verifies a real
+    // directory without following leaf symlinks or leaking FDs across exec.
+    let raw_dir_fd = unsafe {
+        libc::open(
+            dir_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_dir_fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(SocketLockAttempt::DirectoryMissing);
+        }
+        return Err(err);
+    }
+    // SAFETY: `raw_dir_fd >= 0` is owned by this frame until dropped.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir_fd) };
+    verify_dir_fd_owner_and_mode(dir_fd.as_raw_fd(), current_euid())?;
+
+    let lock_name =
+        CString::new("s.lock").map_err(|_| io::Error::other("invalid static lock filename"))?;
+    // SAFETY: `openat` operates on our verified `dir_fd` with `O_NOFOLLOW | O_CLOEXEC`.
+    let raw_lock_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            lock_name.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_lock_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_lock_fd >= 0` is transferred immediately to `OwnedFd`.
+    let lock_fd = unsafe { OwnedFd::from_raw_fd(raw_lock_fd) };
+    // SAFETY: `flock` on our owned descriptor is non-blocking (`LOCK_EX | LOCK_NB`).
+    let rc = unsafe { libc::flock(lock_fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Ok(SocketLockAttempt::HeldByAnotherProcess);
+        }
+        return Err(err);
+    }
+    Ok(SocketLockAttempt::Acquired(lock_fd))
+}
+
+impl HardenedSocketDir {
     /// Sets `0600` permissions on the bound socket via `fchmodat(..., AT_SYMLINK_NOFOLLOW)`
     /// (works reliably on both Linux and macOS where `fchmod` on a socket returns `EINVAL`).
     pub fn chmod_socket_0600(&self) -> io::Result<()> {

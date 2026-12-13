@@ -29,9 +29,16 @@ smallvec.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+aero-backend-linux-x11.workspace = true
+
 [dev-dependencies]
 aero-platform = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.14", default-features = false, features = ["randr", "xkb", "xtest"] }
+xkeysym.workspace = true
 
 [lints]
 workspace = true

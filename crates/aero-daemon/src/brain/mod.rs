@@ -301,6 +301,7 @@ pub struct DaemonBrain {
 
     pub(super) hidden_handles: BTreeSet<PlatformWindowHandle>,
     pub(super) last_dispatched_rects: BTreeMap<PlatformWindowHandle, Rect>,
+    pub(super) last_dispatched_floating: BTreeMap<PlatformWindowHandle, bool>,
     pub(super) last_dispatched_focus: Option<PlatformWindowHandle>,
     pub(super) last_observed_native_focus: Option<PlatformWindowHandle>,
     pub(super) prev_focused_window: Option<WindowKey>,
@@ -408,6 +409,7 @@ impl DaemonBrain {
             next_cmd_token: 1,
             hidden_handles: BTreeSet::new(),
             last_dispatched_rects: BTreeMap::new(),
+            last_dispatched_floating: BTreeMap::new(),
             last_dispatched_focus: None,
             last_observed_native_focus: None,
             prev_focused_window: None,
@@ -1118,6 +1120,7 @@ impl DaemonBrain {
     fn handle_window_destroyed(&mut self, handle: PlatformWindowHandle) {
         self.hidden_handles.remove(&handle);
         self.last_dispatched_rects.remove(&handle);
+        self.last_dispatched_floating.remove(&handle);
         self.unmanageable_handles.remove(&handle);
         self.geometry_fsm.remove_handle(handle);
         self.coordinator.forget_handle(handle);
@@ -1143,6 +1146,9 @@ impl DaemonBrain {
         }
         if let Some(rect) = self.last_dispatched_rects.remove(&old_handle) {
             self.last_dispatched_rects.insert(new_handle, rect);
+        }
+        if let Some(floating) = self.last_dispatched_floating.remove(&old_handle) {
+            self.last_dispatched_floating.insert(new_handle, floating);
         }
         if self.last_dispatched_focus == Some(old_handle) {
             self.last_dispatched_focus = Some(new_handle);
@@ -1252,6 +1258,9 @@ impl DaemonBrain {
                     restore_to: restore_kind_for(self.world.windows()[wk].placement()),
                 }
             } else {
+                // Force re-dispatch of tiled/floating geometry on fullscreen exit (`M2`).
+                self.last_dispatched_rects.remove(&handle);
+                self.last_dispatched_floating.remove(&handle);
                 restored_placement_for(&self.world, wk, cur_ws)
             };
             let _ = self
@@ -1333,6 +1342,7 @@ impl DaemonBrain {
                     .insert(handle, UnmanageableReason::AccessDenied);
                 self.hidden_handles.remove(&handle);
                 self.last_dispatched_rects.remove(&handle);
+                self.last_dispatched_floating.remove(&handle);
                 self.geometry_fsm.remove_handle(handle);
                 self.coordinator.forget_handle(handle);
                 if let Some(wk) = self.world.window_by_handle(handle) {
@@ -1438,6 +1448,14 @@ impl DaemonBrain {
                     if let Some(wk) = self.world.window_by_handle(handle) {
                         self.world
                             .set_window_manageability(wk, Manageability::Managed);
+                        if matches!(
+                            self.world.windows()[wk].placement(),
+                            WindowPlacement::Floating { .. }
+                        ) {
+                            self.world.set_window_floating_rect(wk, rect);
+                            self.last_dispatched_rects.insert(handle, rect);
+                            continue;
+                        }
                     }
                     let _ = self.last_dispatched_rects.remove(&handle);
                     self.emit_layout_plan();
@@ -2136,7 +2154,14 @@ impl DaemonBrain {
         };
 
         let warp_pointer = self.pending_warp_pointer.take();
-        if !diff.show_and_move.is_empty() || !diff.hides.is_empty() || focus_op.is_some() {
+        if let Some(p) = warp_pointer {
+            self.last_pointer_pos = Some(p);
+        }
+        if !diff.show_and_move.is_empty()
+            || !diff.hides.is_empty()
+            || focus_op.is_some()
+            || warp_pointer.is_some()
+        {
             self.focus_fsm
                 .arm_layout_ffm_cooldown(self.now, self.last_pointer_pos);
         }
@@ -2166,6 +2191,7 @@ impl DaemonBrain {
         self.dispatch_built_plan(plan);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn collect_layout_diff(&mut self, tx_gen: u64) -> LayoutDiffBatch {
         let hide_method = hide_method_for_profile(self.profile);
         let mut diff = LayoutDiffBatch::default();
@@ -2192,18 +2218,22 @@ impl DaemonBrain {
             let tol = geometry_tolerance_px(mon_info.coord_space, mon_info.scale_factor, 0);
 
             if visible {
-                let target_rect = match win.placement() {
-                    WindowPlacement::Tiling { .. } => {
-                        win.last_physical_rect.unwrap_or(win.last_restore_rect)
-                    }
+                let (target_rect, is_floating) = match win.placement() {
+                    WindowPlacement::Tiling { .. } => (
+                        win.last_physical_rect.unwrap_or(win.last_restore_rect),
+                        false,
+                    ),
                     WindowPlacement::Floating { .. } => {
-                        win.floating_rect.unwrap_or(win.last_restore_rect)
+                        (win.floating_rect.unwrap_or(win.last_restore_rect), true)
                     }
                     _ => continue,
                 };
                 let was_hidden = self.hidden_handles.contains(&handle);
                 let prev_rect = self.last_dispatched_rects.get(&handle).copied();
-                if (was_hidden || prev_rect != Some(target_rect))
+                let prev_floating = self.last_dispatched_floating.get(&handle).copied();
+                if (was_hidden
+                    || prev_rect != Some(target_rect)
+                    || prev_floating != Some(is_floating))
                     && self.geometry_fsm.prepare_set_frame(SetFrameRequest {
                         handle,
                         tx_gen,
@@ -2218,12 +2248,14 @@ impl DaemonBrain {
                         self.hidden_handles.remove(&handle);
                     }
                     self.last_dispatched_rects.insert(handle, target_rect);
+                    self.last_dispatched_floating.insert(handle, is_floating);
                     diff.show_and_move.push(WindowShowMoveOp {
                         handle,
                         tx_gen,
                         topology_epoch: self.topology_epoch,
                         unhide: was_hidden,
                         target_rect,
+                        is_floating,
                         cross_dpi_move: false,
                     });
                 }
@@ -2280,15 +2312,23 @@ impl DaemonBrain {
                 .map_or(Rect::new(0, 0, 800, 600), |wk| {
                     self.world.windows()[wk].last_restore_rect
                 });
+            let is_floating = self.world.window_by_handle(handle).is_some_and(|wk| {
+                matches!(
+                    self.world.windows()[wk].placement(),
+                    WindowPlacement::Floating { .. }
+                )
+            });
             self.hidden_handles.remove(&handle);
             self.geometry_fsm.remove_handle(handle);
             self.last_dispatched_rects.remove(&handle);
+            self.last_dispatched_floating.remove(&handle);
             show_and_move.push(WindowShowMoveOp {
                 handle,
                 tx_gen,
                 topology_epoch: self.topology_epoch,
                 unhide: true,
                 target_rect: restore_rect,
+                is_floating,
                 cross_dpi_move: false,
             });
         }

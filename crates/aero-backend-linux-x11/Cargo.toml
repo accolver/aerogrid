@@ -1,0 +1,21 @@
+[package]
+name = "aero-backend-linux-x11"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aero-classify.workspace = true
+aero-platform.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+x11rb.workspace = true
+xkeysym.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.0", default-features = false, features = ["std", "event"] }
+
+[lints]
+workspace = true
