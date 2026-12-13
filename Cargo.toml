@@ -33,11 +33,19 @@ aero-ipc = { path = "crates/aero-ipc" }
 aero-platform = { path = "crates/aero-platform" }
 
 bitflags = { version = "2.9", features = ["serde"] }
-blake3 = "1.5"
+blake3 = { version = "1.5", features = ["pure"] }
+block2 = { version = "0.6", default-features = false, features = ["std"] }
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "block2", "libc"] }
 getrandom = "0.4"
 insta = { version = "1.42", features = ["json"] }
 libc = "0.2"
 notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "libc", "objc2-core-foundation", "NSApplication", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSResponder", "NSRunningApplication", "NSScreen", "NSWorkspace"] }
+objc2-application-services = { version = "0.3", default-features = false, features = ["std", "HIServices", "AXActionConstants", "AXAttributeConstants", "AXError", "AXNotificationConstants", "AXRoleConstants", "AXUIElement", "AXValue", "AXValueConstants", "libc"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFArray", "CFCGTypes", "CFDate", "CFDictionary", "CFNumber", "CFRunLoop", "CFString"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGGeometry", "CGRemoteOperation", "CGWindow", "CGWindowLevel", "libc"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSDate", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry", "NSNotification", "NSObjCRuntime", "NSObject", "NSOperation", "NSProcessInfo", "NSString", "NSValue", "objc2-core-foundation"] }
 proptest = "1.6"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }

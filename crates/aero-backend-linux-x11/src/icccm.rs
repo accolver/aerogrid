@@ -254,7 +254,8 @@ pub fn poll_event_with_seq_before_deadline(
     conn: &RustConnection,
     deadline: Instant,
 ) -> Result<Option<(Event, u64)>, X11Error> {
-    loop {
+    #[cfg(not(unix))]
+    {
         if let Some(pair) = conn.poll_for_event_with_sequence()? {
             return Ok(Some(pair));
         }
@@ -264,9 +265,23 @@ pub fn poll_event_with_seq_before_deadline(
         if remaining.is_zero() {
             return Ok(None);
         }
-        #[cfg(unix)]
-        {
-            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        Ok(Some(conn.wait_for_event_with_sequence()?))
+    }
+
+    #[cfg(unix)]
+    {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        loop {
+            if let Some(pair) = conn.poll_for_event_with_sequence()? {
+                return Ok(Some(pair));
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            if remaining.is_zero() {
+                return Ok(None);
+            }
 
             let ts = Timespec::try_from(remaining).unwrap_or(Timespec {
                 tv_sec: 1,
@@ -282,11 +297,6 @@ pub fn poll_event_with_seq_before_deadline(
                     ));
                 }
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = remaining;
-            return Ok(Some(conn.wait_for_event_with_sequence()?));
         }
     }
 }

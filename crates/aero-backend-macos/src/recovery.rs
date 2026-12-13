@@ -21,6 +21,30 @@ pub const PARKED_CORNER_PROXIMITY_PT: i32 = 24;
 /// windows, `H8`).
 pub const MIN_VISIBLE_EDGE_PT: i32 = 40;
 
+/// Full 4-counter macOS recovery outcome matching `aero_ipc::RecoveryStatusReport` (`M4`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MacOsRecoveryOutcome {
+    pub restored: usize,
+    pub skipped_visible: usize,
+    pub skipped_stale_pid: usize,
+    pub failed: usize,
+}
+
+impl MacOsRecoveryOutcome {
+    #[must_use]
+    pub const fn all_restored(self) -> bool {
+        self.failed == 0
+    }
+
+    #[must_use]
+    pub const fn to_restore_summary(self) -> aero_platform::RestoreSummary {
+        aero_platform::RestoreSummary {
+            restored: self.restored,
+            failed: self.failed,
+        }
+    }
+}
+
 /// Display rectangle available during macOS recovery (`TDD.md §10.2`, `H8`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacOsRecoveryMonitor {

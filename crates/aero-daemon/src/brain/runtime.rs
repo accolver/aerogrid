@@ -2,7 +2,7 @@
 //! [`IpcServer`] (`IpcServiceHandler`), plus [`HeadlessMockBackend`] for `--mock-backend`
 //! live UDS daemon smoke and E2E testing (`TDD.md §6.2`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -57,6 +57,9 @@ enum ActorMsg {
         result: Result<LoadedConfigSource, String>,
     },
     TriggerManualWatcherReload,
+    StopWithoutRestore {
+        done: oneshot::Sender<()>,
+    },
     InitialSubscribe {
         events: Vec<ServerEventType>,
         reply: oneshot::Sender<Vec<ServerEvent>>,
@@ -94,23 +97,38 @@ impl DaemonHandle {
     /// with the OS worker thread so `SimInstant` timestamps stay strictly synchronized (`L6`).
     #[must_use]
     pub fn spawn_with_clock_origin(
-        mut cfg: BrainConfig,
+        cfg: BrainConfig,
         backend: Arc<dyn PlatformBackend>,
         coordinator: Arc<PlanCoordinator>,
         hub: Arc<SubscriberHub>,
         started_at: Instant,
     ) -> Self {
+        Self::spawn_with_clock_origin_and_options(cfg, backend, coordinator, hub, started_at, false)
+    }
+
+    /// Spawns the Brain actor loop with synchronized clock origin and optional external shutdown
+    /// restore delegation (`defer_shutdown_restore = true` on macOS `C4`, `H9`).
+    #[must_use]
+    pub fn spawn_with_clock_origin_and_options(
+        mut cfg: BrainConfig,
+        backend: Arc<dyn PlatformBackend>,
+        coordinator: Arc<PlanCoordinator>,
+        hub: Arc<SubscriberHub>,
+        started_at: Instant,
+        defer_shutdown_restore: bool,
+    ) -> Self {
         cfg.sync_plan_execution = false;
         let (tx, rx) = mpsc::channel(ACTOR_INBOX_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let brain = DaemonBrain::new(
+        let mut brain = DaemonBrain::new(
             cfg,
             backend,
             Arc::clone(&coordinator),
             Arc::clone(&hub),
             SimInstant(0),
         );
+        brain.set_defer_shutdown_restore(defer_shutdown_restore);
         let tx_for_plans = tx.clone();
         tokio::spawn(run_actor_loop(
             brain,
@@ -157,6 +175,40 @@ impl DaemonHandle {
             causal => {
                 let _ = self.tx.blocking_send(ActorMsg::PlatformEvent(causal));
             }
+        }
+    }
+
+    /// Non-blocking platform event push safe from ANY thread (including Tokio workers and the
+    /// macOS Main Thread where `blocking_send` would panic or stall `AppKit`, `C2`).
+    ///
+    /// Returns `Err(event)` ONLY when the bounded inbox is currently full so the caller can hand
+    /// off delivery asynchronously onto `rt_handle.spawn(...)`. Returns `Ok(())` if delivered or if
+    /// the Brain actor has already shut down.
+    pub fn try_send_platform_event_or_return(
+        &self,
+        event: PlatformEvent,
+    ) -> Result<(), PlatformEvent> {
+        match self.tx.try_send(ActorMsg::PlatformEvent(event)) {
+            Err(mpsc::error::TrySendError::Full(ActorMsg::PlatformEvent(ev))) => Err(ev),
+            Ok(())
+            | Err(mpsc::error::TrySendError::Closed(_) | mpsc::error::TrySendError::Full(_)) => {
+                Ok(())
+            }
+        }
+    }
+
+    /// Stops the Brain actor cleanly WITHOUT triggering `restore_all_windows_blocking` inside the
+    /// actor loop so the caller can drain `PlanCoordinator` + stop Per-PID workers and then run a
+    /// single authoritative restore pass (`C4`).
+    pub async fn stop_actor_without_restore(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(ActorMsg::StopWithoutRestore { done: tx })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
         }
     }
 
@@ -370,6 +422,10 @@ async fn run_actor_loop(
                                 );
                             }
                         }
+                    }
+                    ActorMsg::StopWithoutRestore { done } => {
+                        let _ = done.send(());
+                        break;
                     }
                     ActorMsg::InitialSubscribe { events, reply } => {
                         let initial = brain.initial_subscribe_events(&events);
@@ -834,5 +890,228 @@ impl PlatformBackend for HeadlessMockBackend {
             restored: entries.len(),
             failed: 0,
         }
+    }
+}
+
+/// Bounded overflow capacity for [`FifoPlatformEventSink`] (`AGENTS.md §5.2`, `H2`).
+const MAX_FIFO_OVERFLOW_EVENTS: usize = 2048;
+
+enum FifoSinkState {
+    Buffering(VecDeque<PlatformEvent>),
+    Attached {
+        handle: DaemonHandle,
+        rt_handle: tokio::runtime::Handle,
+        on_shutdown: Arc<dyn Fn() + Send + Sync>,
+        overflow: VecDeque<PlatformEvent>,
+        drainer_active: bool,
+    },
+}
+
+/// Strict causal FIFO non-blocking event sink safe from OS Main Threads and Tokio workers (`C2`, `H2`).
+///
+/// Guarantees:
+/// - Never calls `blocking_send` (never panics inside Tokio or stalls macOS `AppKit`).
+/// - Whenever the Brain inbox is momentarily full, buffers causal events into a single bounded
+///   `VecDeque` drained by at most ONE Tokio task, preventing later events (e.g. `WindowDestroyed`)
+///   from overtaking earlier events (e.g. `WindowCreated`) and preventing unbounded task spawning.
+/// - Drops high-rate coalescable `PointerMoved`/`WindowGeometryObserved` under backpressure.
+pub struct FifoPlatformEventSink {
+    state: Mutex<FifoSinkState>,
+}
+
+impl std::fmt::Debug for FifoPlatformEventSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FifoPlatformEventSink")
+            .finish_non_exhaustive()
+    }
+}
+
+impl FifoPlatformEventSink {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(FifoSinkState::Buffering(VecDeque::new())),
+        })
+    }
+
+    fn is_coalescable_noise(ev: &PlatformEvent) -> bool {
+        matches!(
+            ev,
+            PlatformEvent::PointerMoved { .. } | PlatformEvent::WindowGeometryObserved { .. }
+        )
+    }
+
+    /// Pushes a [`PlatformEvent`] without blocking while preserving strict causal FIFO ordering (`H2`).
+    pub fn push(self: &Arc<Self>, ev: PlatformEvent) {
+        let is_shutdown = matches!(ev, PlatformEvent::ShutdownRequested);
+        let mut spawn_drainer: Option<(DaemonHandle, tokio::runtime::Handle)> = None;
+        let mut shutdown_cb: Option<Arc<dyn Fn() + Send + Sync>> = None;
+
+        {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            match &mut *guard {
+                FifoSinkState::Buffering(buf) => {
+                    if buf.len() < MAX_FIFO_OVERFLOW_EVENTS || !Self::is_coalescable_noise(&ev) {
+                        if buf.len() >= MAX_FIFO_OVERFLOW_EVENTS {
+                            let _ = buf.pop_front();
+                        }
+                        buf.push_back(ev);
+                    }
+                    return;
+                }
+                FifoSinkState::Attached {
+                    handle,
+                    rt_handle,
+                    on_shutdown,
+                    overflow,
+                    drainer_active,
+                } => {
+                    if is_shutdown {
+                        shutdown_cb = Some(Arc::clone(on_shutdown));
+                    }
+                    // If any overflow events are already queued, NEVER bypass via `try_send` (`H2`)!
+                    if !overflow.is_empty() || *drainer_active {
+                        if !Self::is_coalescable_noise(&ev) {
+                            if overflow.len() >= MAX_FIFO_OVERFLOW_EVENTS {
+                                let _ = overflow.pop_front();
+                            }
+                            overflow.push_back(ev);
+                        }
+                        if !*drainer_active {
+                            *drainer_active = true;
+                            spawn_drainer = Some((handle.clone(), rt_handle.clone()));
+                        }
+                    } else if let Err(unsent) = handle.try_send_platform_event_or_return(ev) {
+                        if !Self::is_coalescable_noise(&unsent) {
+                            overflow.push_back(unsent);
+                            *drainer_active = true;
+                            spawn_drainer = Some((handle.clone(), rt_handle.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((handle, rt_handle)) = spawn_drainer {
+            let sink = Arc::clone(self);
+            rt_handle.spawn(async move {
+                sink.run_single_drainer(handle).await;
+            });
+        }
+        if let Some(cb) = shutdown_cb {
+            cb();
+        }
+    }
+
+    async fn run_single_drainer(self: Arc<Self>, handle: DaemonHandle) {
+        loop {
+            let next_ev = {
+                let Ok(mut guard) = self.state.lock() else {
+                    return;
+                };
+                match &mut *guard {
+                    FifoSinkState::Attached {
+                        overflow,
+                        drainer_active,
+                        ..
+                    } => {
+                        if let Some(ev) = overflow.pop_front() {
+                            Some(ev)
+                        } else {
+                            *drainer_active = false;
+                            None
+                        }
+                    }
+                    FifoSinkState::Buffering(_) => return,
+                }
+            };
+            let Some(ev) = next_ev else {
+                return;
+            };
+            handle.send_platform_event(ev).await;
+        }
+    }
+
+    /// Drains all startup-buffered events in strict FIFO order and switches to attached delivery.
+    pub async fn attach(
+        &self,
+        handle: DaemonHandle,
+        rt_handle: tokio::runtime::Handle,
+        on_shutdown: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        loop {
+            let batch = {
+                let Ok(mut guard) = self.state.lock() else {
+                    return;
+                };
+                match &mut *guard {
+                    FifoSinkState::Buffering(buf) if buf.is_empty() => {
+                        *guard = FifoSinkState::Attached {
+                            handle,
+                            rt_handle,
+                            on_shutdown,
+                            overflow: VecDeque::new(),
+                            drainer_active: false,
+                        };
+                        return;
+                    }
+                    FifoSinkState::Buffering(buf) => std::mem::take(buf),
+                    FifoSinkState::Attached { .. } => return,
+                }
+            };
+            for ev in batch {
+                let is_shutdown = matches!(ev, PlatformEvent::ShutdownRequested);
+                handle.send_platform_event(ev).await;
+                if is_shutdown {
+                    on_shutdown();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fifo_sink_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fifo_sink_preserves_strict_causal_order_when_inbox_is_full() {
+        // Construct a tiny 1-slot inbox so backpressure triggers deterministically (`H2`, `M8`).
+        let (tx, mut rx) = mpsc::channel::<ActorMsg>(1);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let handle = DaemonHandle {
+            tx,
+            next_request_id: Arc::new(AtomicU64::new(1)),
+            hub: SubscriberHub::new(),
+            shutdown_tx,
+        };
+        let sink = FifoPlatformEventSink::new();
+        sink.attach(handle, tokio::runtime::Handle::current(), Arc::new(|| {}))
+            .await;
+
+        // Fill slot 1 synchronously via `try_send`, then push 10 more causal events + noise.
+        for seq in 1u64..=10 {
+            sink.push(PlatformEvent::WindowDestroyed {
+                handle: PlatformWindowHandle(seq),
+                at: SimInstant(seq),
+            });
+            sink.push(PlatformEvent::PointerMoved {
+                point: Point::new(i32::try_from(seq).unwrap_or(0), 0),
+                at: SimInstant(seq),
+            });
+        }
+
+        let mut received_handles = Vec::new();
+        while received_handles.len() < 10 {
+            let Some(msg) = rx.recv().await else {
+                break;
+            };
+            if let ActorMsg::PlatformEvent(PlatformEvent::WindowDestroyed { handle, .. }) = msg {
+                received_handles.push(handle.0);
+            }
+        }
+        assert_eq!(received_handles, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 }

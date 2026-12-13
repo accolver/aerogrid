@@ -10,7 +10,7 @@ pub mod echo;
 pub mod wal;
 pub mod watcher;
 
-pub use brain::runtime::{DaemonHandle, HeadlessMockBackend};
+pub use brain::runtime::{DaemonHandle, FifoPlatformEventSink, HeadlessMockBackend};
 pub use brain::{
     BrainConfig, CompletedIpcReply, DaemonBrain, DispatchedPlanPacket, PendingReloadRequest,
 };

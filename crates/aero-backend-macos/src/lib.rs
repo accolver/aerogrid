@@ -1,11 +1,11 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
-//! macOS Accessibility / Carbon / `AppKit` backend engine (`TDD.md §7, §10.2`).
+//! macOS Accessibility / Carbon / `AppKit` backend (`TDD.md §7, §10.2`).
 //!
-//! Slice 2A implements the complete pure-Rust macOS engine (`corner`, `keymap`, `mailbox`, `eui`,
-//! `layer_cache`, `tabs`, `recovery`, and [`MacOsEngine`] implementing `PlatformBackend`) behind
-//! the thin [`MacOsSystemDriver`] boundary so 100% of macOS state machines and algorithms compile
-//! and execute deterministic L2/L4 tests across macOS, Linux, and Windows.
+//! All core macOS state machines (`corner`, `keymap`, `mailbox`, `eui`, `layer_cache`, `tabs`,
+//! `recovery`, and [`MacOsEngine`]) remain 100% safe pure Rust compiling and passing L2/L4 tests
+//! across macOS, Linux, and Windows. On `target_os = "macos"`, the thin audited [`native`] module
+//! plugs `madsmtm/objc2` / Carbon / `AXUIElement` / GCD directly behind [`MacOsSystemDriver`].
 
 pub mod corner;
 pub mod engine;
@@ -13,6 +13,8 @@ pub mod eui;
 pub mod keymap;
 pub mod layer_cache;
 pub mod mailbox;
+#[cfg(target_os = "macos")]
+pub mod native;
 pub mod recovery;
 pub mod tabs;
 
@@ -22,7 +24,8 @@ pub use corner::{
     normalize_macos_monitors, plan_macos_corner_park_position,
 };
 pub use engine::{
-    DiscoveredMacOsWindow, MacOsEngine, MacOsEngineConfig, MacOsEventSink, MacOsSystemDriver,
+    DiscoveredMacOsWindow, HotkeyReplaceDoneCb, MacOsDiscoveryOutcome, MacOsEngine,
+    MacOsEngineConfig, MacOsEventSink, MacOsSystemDriver, PidDrainSchedule, VolumeAdjustDoneCb,
 };
 pub use eui::{
     AxCallResult, AxErrorCode, AxErrorDisposition, AxFrameOps, AxGeometryExecOutcome,
@@ -38,7 +41,7 @@ pub use layer_cache::{LAYER_CACHE_TTL_US, WindowLayerCache};
 pub use mailbox::{DrainedWorkerBatch, MAX_CONTROL_OPS, WorkerControlOp, WorkerMailbox};
 pub use recovery::{
     FALLBACK_MENUBAR_NOTCH_INSET, MIN_VISIBLE_EDGE_PT, MacOsRecoveryDecision, MacOsRecoveryMonitor,
-    PARKED_CORNER_PROXIMITY_PT, clamp_restore_rect_to_monitors, decide_macos_recovery_action,
-    is_comfortably_visible_on_monitors,
+    MacOsRecoveryOutcome, PARKED_CORNER_PROXIMITY_PT, clamp_restore_rect_to_monitors,
+    decide_macos_recovery_action, is_comfortably_visible_on_monitors,
 };
 pub use tabs::{NativeTabRemapOutcome, NativeTabTracker, ObservedTabWindow};

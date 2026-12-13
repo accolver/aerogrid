@@ -5,7 +5,9 @@
 //! Strictly depends ONLY on `aero-cli-args` and `aero-ipc` (zero Tokio, zero OS-windowing,
 //! zero D-Bus crates — enforced mechanically by `cargo xtask verify-deps`).
 
-use std::io::{self, BufRead, IsTerminal, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{self, BufRead, IsTerminal};
 use std::process::{Command, ExitCode as StdExitCode};
 
 use aero_cli_args::{CmdArgs, ExitCode, ParsedCmd, parse_cmd_args};

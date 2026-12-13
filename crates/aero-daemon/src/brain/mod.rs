@@ -310,6 +310,9 @@ pub struct DaemonBrain {
     pub(super) enabled: bool,
     pub(super) during_startup: bool,
     pub(super) shutdown_requested: bool,
+    /// When `true` (e.g. macOS `C4`), external clean-shutdown orchestration runs the single
+    /// authoritative restore pass after `PlanCoordinator` quiesces and OS workers stop (`H9`).
+    pub(super) defer_shutdown_restore: bool,
     pub(super) last_restore_summary: Option<RestoreSummary>,
 
     pub(super) tx_gen: u64,
@@ -424,6 +427,7 @@ impl DaemonBrain {
             enabled: true,
             during_startup: false,
             shutdown_requested: false,
+            defer_shutdown_restore: false,
             last_restore_summary: None,
             tx_gen: 0,
             focus_gen: 0,
@@ -511,6 +515,12 @@ impl DaemonBrain {
     #[must_use]
     pub const fn auto_reload_config_enabled(&self) -> bool {
         self.config.auto_reload_config
+    }
+
+    /// Configures whether `handle_shutdown_requested` skips inline blocking window restoration
+    /// because an external shutdown coordinator (macOS `C4`) owns single-pass restoration (`H9`).
+    pub const fn set_defer_shutdown_restore(&mut self, defer: bool) {
+        self.defer_shutdown_restore = defer;
     }
 
     #[must_use]
@@ -1147,6 +1157,9 @@ impl DaemonBrain {
     fn handle_shutdown_requested(&mut self) {
         self.shutdown_requested = true;
         self.cancel_active_transaction("daemon shutting down");
+        if self.defer_shutdown_restore {
+            return;
+        }
         let summary = self
             .coordinator
             .restore_all_windows_blocking(CLEAN_SHUTDOWN_RESTORE_TIMEOUT);

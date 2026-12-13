@@ -19,11 +19,13 @@ const REQUIRED_SEMGREP_RULE_IDS: &[&str] = &[
     "aerospace.rust.unsafe-transmute",
     "aerospace.rust.tmpdir-daemon-state",
     "aerospace.rust.macos-unsafe-open",
+    "aerospace.rust.macos-codesign-deep",
     "aerospace.rust.tokio-mpsc-subscriber",
     "aerospace.rust.libc-fchmod-socket",
     "aerospace.js.bridge-eval-and-banned-gnome-apis",
     "aerospace.json.gnome-unlock-dialog",
     "aerospace.actions.untrusted-expression-in-run",
+    "aerospace.actions.macos-codesign-deep",
 ];
 
 const BANNED_RUST_IDENTIFIERS: &[(&str, &str)] = &[
@@ -410,19 +412,27 @@ fn verify_semgrep_ruleset_present(workspace_root: &Path) -> Vec<SastFinding> {
 
 fn scan_workspace_rust_security(workspace_root: &Path) -> Vec<SastFinding> {
     let crates_dir = workspace_root.join("crates");
+    let xtask_src_dir = workspace_root.join("xtask").join("src");
     let mut files = Vec::new();
     collect_rs_files(&crates_dir, &mut files);
+    if xtask_src_dir.is_dir() {
+        collect_rs_files(&xtask_src_dir, &mut files);
+    }
     files.sort();
 
     let mut findings = Vec::new();
     for file in files {
-        let Ok(source) = fs::read_to_string(&file) else {
-            continue;
-        };
         let rel = file
             .strip_prefix(workspace_root)
             .unwrap_or(&file)
             .to_path_buf();
+        let rel_norm = rel.to_string_lossy().replace('\\', "/");
+        if rel_norm == "xtask/src/sast.rs" {
+            continue;
+        }
+        let Ok(source) = fs::read_to_string(&file) else {
+            continue;
+        };
         findings.extend(scan_rust_source(&rel, &source));
     }
     findings
@@ -636,7 +646,91 @@ fn check_rust_security_patterns(
         check_macos_open_command(ctx, idx + 4, tok.line, findings);
     }
 
+    if in_prod_code {
+        check_macos_codesign_deep_rust(ctx, idx, tok, findings);
+    }
+
     check_extern_fn_catch_unwind(ctx, idx, tok, findings);
+}
+
+fn check_macos_codesign_deep_rust(
+    ctx: &RustScanCtx<'_>,
+    idx: usize,
+    tok: &Token,
+    findings: &mut Vec<SastFinding>,
+) {
+    if tok.kind != TokenKind::StringLit
+        || !matches!(tok.text.as_str(), "codesign" | "/usr/bin/codesign")
+    {
+        return;
+    }
+    // Scan the enclosing statement (chained `.arg(...)` / `run_cmd("/usr/bin/codesign", &[...])`)
+    // plus any two-statement `let mut c = Command::new("codesign"); c.arg("--deep");` usage.
+    let mut cur = idx + 1;
+    while let Some(t) = ctx.tokens.get(cur) {
+        if t.text == ";" || t.text == "}" {
+            cur += 1;
+            break;
+        }
+        if t.kind == TokenKind::StringLit && t.text == "--deep" {
+            findings.push(SastFinding {
+                rule_id: "sast.rust.macos-codesign-deep",
+                path: ctx.rel_path.to_path_buf(),
+                line: t.line,
+                message: "never invoke `codesign --deep` (sign nested binaries strictly inside-out; AGENTS.md §4, TDD.md §11)".to_owned(),
+            });
+            return;
+        }
+        cur += 1;
+    }
+
+    if idx >= 4
+        && ctx.tokens[idx - 1].text == "("
+        && ctx.tokens[idx - 2].text == "new"
+        && ctx.tokens[idx - 3].text == "::"
+        && ctx.command_aliases.contains(&ctx.tokens[idx - 4].text)
+    {
+        if let Some(var_name) = find_assigned_command_var(ctx, idx - 4) {
+            let mut brace_depth: i32 = 0;
+            while let Some(t) = ctx.tokens.get(cur) {
+                if t.kind == TokenKind::Punct {
+                    if t.text == "{" {
+                        brace_depth += 1;
+                    } else if t.text == "}" {
+                        brace_depth -= 1;
+                        if brace_depth < 0 {
+                            break;
+                        }
+                    }
+                }
+                if t.kind == TokenKind::Ident
+                    && t.text == var_name
+                    && ctx.tokens.get(cur + 1).is_some_and(|p| p.text == ".")
+                    && ctx.tokens.get(cur + 2).is_some_and(|m| {
+                        m.kind == TokenKind::Ident && matches!(m.text.as_str(), "arg" | "args")
+                    })
+                {
+                    let mut stmt = cur + 3;
+                    while let Some(st) = ctx.tokens.get(stmt) {
+                        if st.text == ";" || st.text == "}" {
+                            break;
+                        }
+                        if st.kind == TokenKind::StringLit && st.text == "--deep" {
+                            findings.push(SastFinding {
+                                rule_id: "sast.rust.macos-codesign-deep",
+                                path: ctx.rel_path.to_path_buf(),
+                                line: st.line,
+                                message: "never invoke `codesign --deep` (sign nested binaries strictly inside-out; AGENTS.md §4, TDD.md §11)".to_owned(),
+                            });
+                            return;
+                        }
+                        stmt += 1;
+                    }
+                }
+                cur += 1;
+            }
+        }
+    }
 }
 
 fn is_forbidden_macos_open_flag(flag: &str) -> bool {
@@ -1634,6 +1728,31 @@ fn check_run_script_line(
             message: "avoid piping or executing remote `curl`/`wget` output directly in a shell in CI workflows".to_owned(),
         });
     }
+    if contains_codesign_deep(script) {
+        findings.push(SastFinding {
+            rule_id: "sast.gha.macos-codesign-deep",
+            path: rel_path.to_path_buf(),
+            line: line_no,
+            message: "never invoke `codesign --deep` in CI workflows (sign macOS bundles strictly inside-out; AGENTS.md §4)".to_owned(),
+        });
+    }
+}
+
+fn contains_codesign_deep(script: &str) -> bool {
+    // Strip inline shell comments (`# ...`) and surrounding single/double quotes per word so
+    // `"/usr/bin/codesign" "--deep"` and multi-line `run: |` blocks cannot evade detection (`H5`).
+    let uncommented = strip_yaml_comment(script);
+    let words: Vec<&str> = uncommented
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '(' | ')')))
+        .collect();
+    let Some(pos) = words
+        .iter()
+        .position(|w| *w == "codesign" || w.ends_with("/codesign"))
+    else {
+        return false;
+    };
+    words[pos + 1..].contains(&"--deep")
 }
 
 fn accumulate_shell_line(
@@ -1671,6 +1790,14 @@ fn flush_shell_line(
             path: rel_path.to_path_buf(),
             line: line_no,
             message: "avoid piping or executing remote `curl`/`wget` output directly in a shell in CI workflows".to_owned(),
+        });
+    }
+    if contains_codesign_deep(buf) {
+        findings.push(SastFinding {
+            rule_id: "sast.gha.macos-codesign-deep",
+            path: rel_path.to_path_buf(),
+            line: line_no,
+            message: "never invoke `codesign --deep` in CI workflows (sign macOS bundles strictly inside-out; AGENTS.md §4)".to_owned(),
         });
     }
     buf.clear();
@@ -2258,6 +2385,61 @@ pub fn bad_state() -> std::path::PathBuf {
                 .map(|f| f.rule_id)
                 .collect::<Vec<_>>(),
             vec!["sast.rust.tmpdir-state"]
+        );
+    }
+
+    #[test]
+    fn sast_flags_codesign_deep_in_rust_and_workflows_and_allows_inside_out() {
+        let bad_rust = r#"
+use std::process::Command;
+pub fn bad_sign() {
+    let _ = Command::new("/usr/bin/codesign").args(["--force", "--deep", "--sign", "-", "AeroSpaceRS.app"]);
+    let mut c = Command::new("codesign");
+    c.arg("--deep").arg("AeroSpaceRS.app");
+    // Good inside-out signing must NOT trigger:
+    let _ = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "AeroSpaceRS.app"]);
+}
+"#;
+        let rust_ids: Vec<&str> =
+            scan_rust_source(Path::new("xtask/src/bundle_macos.rs"), bad_rust)
+                .into_iter()
+                .map(|f| f.rule_id)
+                .collect();
+        assert_eq!(
+            rust_ids,
+            vec![
+                "sast.rust.macos-codesign-deep",
+                "sast.rust.macos-codesign-deep",
+            ]
+        );
+
+        let bad_wf = r#"
+name: BadSign
+permissions:
+  contents: read
+jobs:
+  sign:
+    runs-on: macos-15
+    steps:
+      - run: /usr/bin/codesign --force --deep --sign - AeroSpaceRS.app
+      - run: |
+          "/usr/bin/codesign" --force "--deep" --sign - AeroSpaceRS.app
+          codesign --force \
+            --deep \
+            --sign - AeroSpaceRS.app
+          /usr/bin/codesign --force --sign - AeroSpaceRS.app
+"#;
+        let wf_ids: Vec<&str> = scan_workflow_source(Path::new(".github/workflows/ci.yml"), bad_wf)
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect();
+        assert_eq!(
+            wf_ids,
+            vec![
+                "sast.gha.macos-codesign-deep",
+                "sast.gha.macos-codesign-deep",
+                "sast.gha.macos-codesign-deep",
+            ]
         );
     }
 }

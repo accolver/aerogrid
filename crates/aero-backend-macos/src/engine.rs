@@ -7,7 +7,7 @@
 //! directly behind [`MacOsSystemDriver`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ use aero_platform::{
 use crate::corner::{RawMacOsDisplay, normalize_macos_monitors, plan_macos_corner_park_position};
 use crate::eui::{
     AxCallResult, AxErrorCode, AxErrorDisposition, AxFrameOps, AxGeometryExecOutcome,
-    EuiSessionState, classify_ax_error,
+    EUI_IDLE_RESTORE_US, EuiSessionState, EuiState, classify_ax_error,
 };
 use crate::keymap::{CarbonHotkeySpec, compile_carbon_keymap, format_register_hotkey_error};
 use crate::layer_cache::{LayerCacheProbe, WindowLayerCache};
@@ -36,6 +36,35 @@ use crate::tabs::{NativeTabTracker, ObservedTabWindow};
 
 /// Callback invoked by [`MacOsEngine`] to deliver [`PlatformEvent`]s into Lane 1 of the Brain actor.
 pub type MacOsEventSink = Arc<dyn Fn(PlatformEvent) + Send + Sync>;
+
+/// Outcome of scheduling a Per-PID mailbox drain on [`MacOsSystemDriver`] (`H7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PidDrainSchedule {
+    /// Signaled asynchronously onto the owning Per-PID `CFRunLoop` worker thread.
+    AsyncScheduled,
+    /// Synchronous simulator mode: caller drains inline on the current thread.
+    RunInline,
+    /// Live worker pool is unavailable or shutting down: drop without executing AX off-worker (`H7`).
+    DroppedUnavailable,
+}
+
+/// Detailed outcome of [`MacOsEngine::on_window_discovered_detailed`] (`C5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacOsDiscoveryOutcome {
+    /// Window passed classification and was registered in `WorldState`.
+    Registered,
+    /// Stage 0: left mouse button is down; parked in `deferred_stage0` until mouse-up (`#1001`).
+    DeferredStage0,
+    /// Filtered out (self-PID, lock screen, zero `cg_window_id`, popup, ignored, or timed out).
+    Ignored,
+}
+
+/// Callback invoked when asynchronous Main-Queue Carbon hotkey replacement completes.
+pub type HotkeyReplaceDoneCb = Box<dyn FnOnce(Vec<(CarbonHotkeySpec, i32)>) + Send>;
+
+/// Callback invoked when asynchronous volume adjustment completes.
+pub type VolumeAdjustDoneCb =
+    Box<dyn FnOnce(Result<(Option<u8>, Option<bool>), PlatformError>) + Send>;
 
 /// Startup configuration for [`MacOsEngine`].
 #[derive(Debug, Clone)]
@@ -118,6 +147,83 @@ pub trait MacOsSystemDriver: Send + Sync {
 
     /// Reads anti-PID-recycling process start timestamp in microseconds (`PROC_PIDTBSDINFO`).
     fn process_start_time_us(&self, pid: u32) -> Option<u64>;
+
+    // --- Asynchronous / Multi-Threaded Hooks for Live macOS Driver (`C1`, `C3`, `H1`, `M3`) ---
+
+    /// Signals the owning Per-PID `CFRunLoop` worker thread to call [`MacOsEngine::drain_pid_worker`].
+    ///
+    /// Live macOS drivers MUST return [`PidDrainSchedule::AsyncScheduled`] or
+    /// [`PidDrainSchedule::DroppedUnavailable`] (NEVER [`PidDrainSchedule::RunInline`], `H7`).
+    fn schedule_pid_drain(&self, _pid: u32) -> PidDrainSchedule {
+        PidDrainSchedule::RunInline
+    }
+
+    /// Arms a 100 ms per-PID `CFRunLoopTimer` calling [`MacOsEngine::sweep_pid_eui_restore`].
+    fn arm_pid_eui_restore_timer(&self, _pid: u32) {}
+
+    /// Offloads Stage-0 deferred window registrations from the Main Thread (`NSEvent` mouse-up)
+    /// onto each owning PID's worker thread so Main Thread never blocks on AX/CG IPC (`C1`).
+    fn schedule_stage0_flush(&self, _windows: Vec<DiscoveredMacOsWindow>) -> bool {
+        false
+    }
+
+    /// Callback-driven Main-Queue Carbon hotkey replacement (zero `exec_sync`, `C3`).
+    fn replace_carbon_hotkeys_async(
+        &self,
+        specs: Vec<CarbonHotkeySpec>,
+        on_done: HotkeyReplaceDoneCb,
+    ) {
+        on_done(self.replace_carbon_hotkeys(&specs));
+    }
+
+    /// Callback-driven Main-Queue app activation (zero `exec_sync`, exact 3-point `H7` check, `C3`).
+    fn activate_app_on_main_thread_async(
+        &self,
+        pid: u32,
+        focus_gen: u64,
+        still_current: Box<dyn FnOnce() -> bool + Send>,
+        on_done: Box<dyn FnOnce(bool) + Send>,
+    ) {
+        on_done(self.activate_app_on_main_thread(pid, focus_gen, still_current));
+    }
+
+    /// Off-Brain pointer position query (`C3`).
+    fn query_pointer_position_async(
+        &self,
+        on_done: Box<dyn FnOnce(Result<Point, PlatformError>) + Send>,
+    ) {
+        on_done(self.query_pointer_position());
+    }
+
+    /// Off-Brain volume adjustment (`C3`).
+    fn adjust_volume_async(&self, op: VolumeOp, on_done: VolumeAdjustDoneCb) {
+        on_done(self.adjust_volume(op));
+    }
+
+    /// Off-Brain login-item toggle (`C3`).
+    fn set_login_item_async(
+        &self,
+        enabled: bool,
+        on_done: Box<dyn FnOnce(Result<bool, PlatformError>) + Send>,
+    ) {
+        on_done(self.set_login_item(enabled));
+    }
+
+    /// Triggers off-Brain live monitor + window re-enumeration on `request_full_refresh` (`M3`).
+    fn request_full_refresh_async(&self, _epoch: u64) -> bool {
+        false
+    }
+
+    /// Optional parallel per-PID recovery override for live macOS (`C1`): uses fresh per-PID
+    /// `AXUIElementCreateApplication` + `std::thread::scope` rather than cross-thread `thread_local!` caches.
+    fn restore_windows_blocking_override(
+        &self,
+        _entries: &[RecoveryEntry],
+        _monitors: &[MacOsRecoveryMonitor],
+        _timeout: Duration,
+    ) -> Option<RestoreSummary> {
+        None
+    }
 }
 
 /// Discovered window metadata supplied to [`MacOsEngine::on_window_discovered`].
@@ -196,6 +302,14 @@ struct MacOsEngineState {
     last_known_native_focused: Option<PlatformWindowHandle>,
 }
 
+struct TitleGatherState {
+    ordered_handles: Vec<PlatformWindowHandle>,
+    collected: BTreeMap<PlatformWindowHandle, Option<String>>,
+    pending_pids: BTreeSet<u32>,
+}
+
+type CompletedTitleGather = (CommandToken, Vec<(PlatformWindowHandle, Option<String>)>);
+
 /// Pure-Rust macOS `PlatformBackend` engine (`TDD.md §7`).
 pub struct MacOsEngine<D: MacOsSystemDriver> {
     driver: Arc<D>,
@@ -206,7 +320,9 @@ pub struct MacOsEngine<D: MacOsSystemDriver> {
     current_keymap_gen: AtomicU64,
     current_topology_epoch: AtomicU64,
     max_seen_plan_epoch: AtomicU64,
+    all_stopped: AtomicBool,
     layer_cache: Mutex<WindowLayerCache>,
+    pending_title_gathers: Mutex<BTreeMap<CommandToken, TitleGatherState>>,
     state: Mutex<MacOsEngineState>,
 }
 
@@ -240,7 +356,9 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             current_keymap_gen: AtomicU64::new(0),
             current_topology_epoch: AtomicU64::new(1),
             max_seen_plan_epoch: AtomicU64::new(1),
+            all_stopped: AtomicBool::new(false),
             layer_cache: Mutex::new(WindowLayerCache::new()),
+            pending_title_gathers: Mutex::new(BTreeMap::new()),
             state: Mutex::new(MacOsEngineState {
                 monitors: initial_monitors,
                 workers: BTreeMap::new(),
@@ -277,16 +395,22 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         self.state.lock().ok()?.workers.get(&pid).cloned()
     }
 
-    /// Registers a newly discovered macOS window through the full 5-stage pipeline (`TDD.md §7.3.1`):
-    /// - Stage 0: defers registration while left mouse button is down (tab drag-out race `#1001`).
-    /// - Stage 1: filters `self_pid`, `com.apple.loginwindow`, and `cg_window_id == 0`.
-    /// - Stage 2: looks up `CGWindowLayer` via the 2 s TTL [`WindowLayerCache`] without holding locks
-    ///   across `cg_window_layer_snapshot` (`H2`, `H3`).
-    /// - Stages 3–5: classifies via [`classify_macos_window_full`] and emits `WindowCreated`.
-    pub fn on_window_discovered(&self, mut win: DiscoveredMacOsWindow) -> bool {
+    /// Registers a newly discovered macOS window through the full 5-stage pipeline (`TDD.md §7.3.1`),
+    /// returning `true` iff the window was registered immediately.
+    pub fn on_window_discovered(&self, win: DiscoveredMacOsWindow) -> bool {
+        self.on_window_discovered_detailed(win) == MacOsDiscoveryOutcome::Registered
+    }
+
+    /// Registers a newly discovered macOS window through the full 5-stage pipeline (`TDD.md §7.3.1`),
+    /// distinguishing Stage-0 deferral (`#1001`) from permanent ignore so live Per-PID workers can
+    /// subscribe `AXUIElementDestroyed` on deferred windows and evict ignored handles (`C5`).
+    pub fn on_window_discovered_detailed(
+        &self,
+        mut win: DiscoveredMacOsWindow,
+    ) -> MacOsDiscoveryOutcome {
         let cg_wid = win.snapshot.cg_window_id;
         if win.pid == self.cfg.self_pid || win.app_id == LOCK_SCREEN_BUNDLE_ID || cg_wid == 0 {
-            return false;
+            return MacOsDiscoveryOutcome::Ignored;
         }
 
         if self.driver.is_left_mouse_button_down() {
@@ -298,13 +422,82 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 }
                 st.deferred_stage0.insert(cg_wid, win);
             }
-            return false;
+            return MacOsDiscoveryOutcome::DeferredStage0;
         }
 
-        self.register_window_now(&mut win)
+        if self.register_window_now(&mut win) {
+            MacOsDiscoveryOutcome::Registered
+        } else {
+            MacOsDiscoveryOutcome::Ignored
+        }
+    }
+
+    /// Returns `true` iff `handle` is currently tracked as a managed window (`C4`).
+    #[must_use]
+    pub fn is_window_tracked(&self, handle: PlatformWindowHandle) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|st| st.handle_to_pid.contains_key(&handle))
+    }
+
+    /// Marks the entire engine and all Per-PID mailboxes stopped during clean shutdown (`C4`, `H1`)
+    /// so no late worker can execute `exec_pid_hide` or `exec_pid_focus` concurrently with restore.
+    pub fn mark_all_stopped(&self) {
+        self.all_stopped.store(true, Ordering::SeqCst);
+        let workers: Vec<Arc<PidWorker>> = self
+            .state
+            .lock()
+            .map(|st| st.workers.values().cloned().collect())
+            .unwrap_or_default();
+        for w in workers {
+            if let Ok(mb) = w.mailbox.lock() {
+                mb.mark_stopped();
+            }
+        }
+    }
+
+    /// Installs the initial startup mode's Carbon hotkeys asynchronously on the Main Queue,
+    /// advancing `current_keymap_gen` and invoking `on_warnings` with any formatted OS diagnostics.
+    pub fn install_initial_keymap(
+        &self,
+        keymap: &CompiledKeymap,
+        on_warnings: impl FnOnce(Vec<String>) + Send + 'static,
+    ) {
+        let keymap_gen = self.current_keymap_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let specs = compile_carbon_keymap(keymap, keymap_gen);
+        let macos_ver = self.driver.macos_version();
+        self.driver.replace_carbon_hotkeys_async(
+            specs,
+            Box::new(move |failed| {
+                let warnings: Vec<String> = failed
+                    .into_iter()
+                    .map(|(spec, status)| {
+                        format_register_hotkey_error(
+                            &spec.raw_notation,
+                            spec.modifiers,
+                            status,
+                            macos_ver,
+                        )
+                    })
+                    .collect();
+                on_warnings(warnings);
+            }),
+        );
+    }
+
+    /// Returns a snapshot of the engine's current normalized displays.
+    #[must_use]
+    pub fn current_monitors(&self) -> Vec<MonitorInfo> {
+        self.state
+            .lock()
+            .map(|st| st.monitors.clone())
+            .unwrap_or_default()
     }
 
     /// Flushes any Stage-0 windows deferred while the left mouse button was held (`#1001`).
+    ///
+    /// On live macOS (`C1`), offloads classification & `AXObserver` subscription onto each owning
+    /// PID's worker thread so the Main Thread never blocks on AX or `CGWindowList` IPC.
     pub fn on_left_mouse_up(&self) -> usize {
         let pending: Vec<DiscoveredMacOsWindow> = {
             let Ok(mut st) = self.state.lock() else {
@@ -314,6 +507,13 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 .into_values()
                 .collect()
         };
+        if pending.is_empty() {
+            return 0;
+        }
+        let count = pending.len();
+        if self.driver.schedule_stage0_flush(pending.clone()) {
+            return count;
+        }
         let mut registered = 0usize;
         for mut win in pending {
             if self.register_window_now(&mut win) {
@@ -321,6 +521,142 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             }
         }
         registered
+    }
+
+    /// Registers a Stage-0 deferred window directly on its owning Per-PID worker thread (`C1`).
+    pub fn register_deferred_window_on_worker(&self, mut win: DiscoveredMacOsWindow) -> bool {
+        self.register_window_now(&mut win)
+    }
+
+    /// Handles `NSWorkspaceDidTerminateApplicationNotification`: marks worker stopped, cleans up
+    /// state & `layer_cache`, and emits `WindowDestroyed` for every surviving handle (`H1`).
+    pub fn on_app_terminated(&self, pid: u32) {
+        let now = self.clock.now();
+        let (worker, handles) = {
+            let Ok(mut st) = self.state.lock() else {
+                return;
+            };
+            st.deferred_stage0.retain(|_, win| win.pid != pid);
+            let w = st.workers.remove(&pid);
+            let mut owned: Vec<PlatformWindowHandle> = Vec::new();
+            st.handle_to_pid.retain(|&h, &mut p| {
+                if p == pid {
+                    owned.push(h);
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(focused) = st.last_known_native_focused {
+                if owned.contains(&focused) {
+                    st.last_known_native_focused = None;
+                }
+            }
+            (w, owned)
+        };
+        if let Some(worker) = worker {
+            if let Ok(mb) = worker.mailbox.lock() {
+                mb.mark_stopped();
+            }
+        }
+        if let Ok(mut cache) = self.layer_cache.lock() {
+            for &h in &handles {
+                if let Ok(wid) = u32::try_from(h.0) {
+                    cache.on_window_destroyed(wid);
+                }
+            }
+        }
+        for handle in handles {
+            (self.event_sink)(PlatformEvent::WindowDestroyed { handle, at: now });
+        }
+        // Complete any multi-PID `fetch_window_titles_async` gathers waiting on `pid` (`M2`).
+        let completed_gathers = self.fail_title_gathers_for_pid(pid);
+        for (token, ordered) in completed_gathers {
+            (self.event_sink)(PlatformEvent::RpcResult {
+                token,
+                result: Ok(RpcPayload::WindowTitles(ordered)),
+                at: now,
+            });
+        }
+    }
+
+    /// Emits `WindowStateChanged { is_app_hidden: Some(hidden) }` for every tracked window of
+    /// `pid` when macOS hides or unhides an application (`Cmd+H`, `M5`).
+    pub fn on_app_hidden_state_changed(&self, pid: u32, is_app_hidden: bool) {
+        let now = self.clock.now();
+        let handles: Vec<PlatformWindowHandle> = self
+            .state
+            .lock()
+            .map(|st| {
+                st.handle_to_pid
+                    .iter()
+                    .filter_map(|(&h, &p)| (p == pid).then_some(h))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for handle in handles {
+            (self.event_sink)(PlatformEvent::WindowStateChanged {
+                handle,
+                is_native_fullscreen: None,
+                is_minimized: None,
+                is_app_hidden: Some(is_app_hidden),
+                at: now,
+            });
+        }
+    }
+
+    /// Forwards macOS screen-lock / display-sleep notification into Brain Lane 1 (`H1`).
+    pub fn on_session_locked(&self) {
+        (self.event_sink)(PlatformEvent::SessionLocked {
+            at: self.clock.now(),
+        });
+    }
+
+    /// Forwards macOS screen-unlock / display-wake notification into Brain Lane 1 (`H1`).
+    pub fn on_session_unlocked(&self) {
+        (self.event_sink)(PlatformEvent::SessionUnlocked {
+            at: self.clock.now(),
+        });
+    }
+
+    /// Forwards an observed live window frame (`kAXWindowMovedNotification` / `Resized`) (`H1`).
+    pub fn on_window_geometry_observed(
+        &self,
+        handle: PlatformWindowHandle,
+        rect: Rect,
+        left_mouse_down: bool,
+    ) {
+        (self.event_sink)(PlatformEvent::WindowGeometryObserved {
+            handle,
+            rect,
+            left_mouse_down,
+            at: self.clock.now(),
+        });
+    }
+
+    /// Forwards a live window title update (`kAXTitleChangedNotification`) (`H1`).
+    pub fn on_window_title_changed(&self, handle: PlatformWindowHandle, title: String) {
+        (self.event_sink)(PlatformEvent::WindowTitleChanged {
+            handle,
+            title,
+            at: self.clock.now(),
+        });
+    }
+
+    /// Forwards native fullscreen / minimized / hidden-app state transitions (`H1`).
+    pub fn on_window_state_changed(
+        &self,
+        handle: PlatformWindowHandle,
+        is_native_fullscreen: Option<bool>,
+        is_minimized: Option<bool>,
+    ) {
+        (self.event_sink)(PlatformEvent::WindowStateChanged {
+            handle,
+            is_native_fullscreen,
+            is_minimized,
+            is_app_hidden: None,
+            at: self.clock.now(),
+        });
     }
 
     fn lookup_window_layer_unlocked(&self, cg_wid: u32, now: SimInstant) -> Option<i32> {
@@ -585,6 +921,34 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         new_epoch
     }
 
+    /// Restores `AXEnhancedUserInterface` for a single PID (invoked on that PID's own `CFRunLoop`
+    /// worker thread by the 100 ms idle timer or clean shutdown teardown, `H1`, `H3`).
+    ///
+    /// Returns `Some(next_delay)` when EUI still requires restoration (either remaining time in the
+    /// 100 ms idle window or `1 s` backoff on `PendingRestore`) so the worker re-arms its timer (`H3`).
+    pub fn sweep_pid_eui_restore(&self, pid: u32, force: bool) -> Option<Duration> {
+        let now = self.clock.now();
+        let worker = self.get_worker(pid)?;
+        let mut eui = worker.eui.lock().ok()?;
+        if !eui.needs_restore() {
+            return None;
+        }
+        let mut ax_ops = DriverPidAxOps {
+            driver: self.driver.as_ref(),
+            pid,
+        };
+        let _ = eui.maybe_restore(&mut ax_ops, now, force);
+        match eui.state() {
+            EuiState::Idle => None,
+            EuiState::DisabledForBatch { last_op_at } => {
+                let elapsed = now.saturating_duration_since_us(last_op_at);
+                let rem_us = EUI_IDLE_RESTORE_US.saturating_sub(elapsed).max(1_000);
+                Some(Duration::from_micros(rem_us))
+            }
+            EuiState::PendingRestore => Some(Duration::from_secs(1)),
+        }
+    }
+
     /// Runs periodic idle EUI restoration across all tracked Per-PID workers (`TDD.md §7.3.3`, `H6`).
     pub fn sweep_idle_eui_restores(&self, force: bool) {
         let now = self.clock.now();
@@ -619,7 +983,21 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             .unwrap_or(false)
     }
 
-    fn drain_pid_worker(&self, pid: u32) {
+    fn wake_pid_worker(&self, pid: u32) {
+        if self.all_stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        match self.driver.schedule_pid_drain(pid) {
+            PidDrainSchedule::RunInline => self.drain_pid_worker(pid),
+            PidDrainSchedule::AsyncScheduled | PidDrainSchedule::DroppedUnavailable => {}
+        }
+    }
+
+    /// Drains all queued mailbox batches for `pid` on the owning Per-PID worker thread (`H1`).
+    pub fn drain_pid_worker(&self, pid: u32) {
+        if self.all_stopped.load(Ordering::SeqCst) {
+            return;
+        }
         let Some(worker) = self.get_worker(pid) else {
             return;
         };
@@ -683,12 +1061,18 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         }
 
         // 3. Coalesced Focus strictly AFTER same-PID Bucket 1 unhide/move and BEFORE Bucket 2 hides (`H4`, `H7`).
-        if let Some(focus) = batch.focus {
-            self.exec_pid_focus(pid, focus);
+        if !self.all_stopped.load(Ordering::SeqCst) {
+            if let Some(focus) = batch.focus {
+                self.exec_pid_focus(pid, focus);
+            }
         }
 
         // 4. Bucket 2 (Hide) — position-only corner park under the same per-PID batch EUI guard (`H6`).
+        // Re-check `all_stopped` before every hide so shutdown restore is NEVER raced (`H1`).
         for hide in batch.hides {
+            if self.all_stopped.load(Ordering::SeqCst) {
+                break;
+            }
             let current_epoch = self.current_topology_epoch.load(Ordering::SeqCst);
             if hide.topology_epoch < current_epoch {
                 (self.event_sink)(PlatformEvent::ApplyOutcome {
@@ -717,6 +1101,11 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         // 5. Non-geometry queries (`FetchTitles`, `DumpDebug`).
         for query in batch.queries {
             self.exec_pid_query(pid, query);
+        }
+
+        // 6. Arm per-PID 100 ms idle EUI restoration timer whenever EUI is disabled (`H1`).
+        if worker.eui.lock().is_ok_and(|eui| eui.needs_restore()) {
+            self.driver.arm_pid_eui_restore_timer(pid);
         }
     }
 
@@ -810,21 +1199,26 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         }
         let latest_ref = Arc::clone(&self.latest_focus_gen);
         let focus_gen = focus.focus_gen;
-        // Check 3: driver invokes `still_current()` on Main Thread right before `activateWithOptions` (`H7`).
-        let activated = self.driver.activate_app_on_main_thread(
+        let sink = Arc::clone(&self.event_sink);
+        let clock = Arc::clone(&self.clock);
+        // Check 3: driver evaluates `still_current()` on Main Queue right before `activateWithOptions`
+        // and delivers completion asynchronously via `on_done` (zero `exec_sync`, `C3`, `H7`).
+        self.driver.activate_app_on_main_thread_async(
             pid,
             focus_gen,
             Box::new(move || latest_ref.load(Ordering::SeqCst) == focus_gen),
+            Box::new(move |activated| {
+                if activated {
+                    sink(PlatformEvent::ApplyOutcome {
+                        outcome: ApplyOutcome::FocusApplied {
+                            focus_gen,
+                            target: Some(handle),
+                        },
+                        at: clock.now(),
+                    });
+                }
+            }),
         );
-        if activated {
-            (self.event_sink)(PlatformEvent::ApplyOutcome {
-                outcome: ApplyOutcome::FocusApplied {
-                    focus_gen,
-                    target: Some(handle),
-                },
-                at: self.clock.now(),
-            });
-        }
     }
 
     fn exec_pid_query(&self, pid: u32, query: WorkerControlOp) {
@@ -840,11 +1234,14 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                         .flatten();
                     entries.push((h, title));
                 }
-                (self.event_sink)(PlatformEvent::RpcResult {
-                    token,
-                    result: Ok(RpcPayload::WindowTitles(entries)),
-                    at: self.clock.now(),
-                });
+                let final_results = self.complete_title_gather_slice(token, pid, entries);
+                if let Some(ordered) = final_results {
+                    (self.event_sink)(PlatformEvent::RpcResult {
+                        token,
+                        result: Ok(RpcPayload::WindowTitles(ordered)),
+                        at: self.clock.now(),
+                    });
+                }
             }
             WorkerControlOp::DumpDebug { token, handle } => {
                 let res = self.driver.ax_dump_window_debug_info(pid, handle);
@@ -860,6 +1257,64 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             }
             WorkerControlOp::Close { .. } | WorkerControlOp::RestoreBatch { .. } => {}
         }
+    }
+
+    fn complete_title_gather_slice(
+        &self,
+        token: CommandToken,
+        pid: u32,
+        slice: Vec<(PlatformWindowHandle, Option<String>)>,
+    ) -> Option<Vec<(PlatformWindowHandle, Option<String>)>> {
+        let Ok(mut gathers) = self.pending_title_gathers.lock() else {
+            return Some(slice);
+        };
+        let Some(state) = gathers.get_mut(&token) else {
+            return Some(slice);
+        };
+        for (h, title) in slice {
+            state.collected.insert(h, title);
+        }
+        state.pending_pids.remove(&pid);
+        if !state.pending_pids.is_empty() {
+            return None;
+        }
+        let finished = gathers.remove(&token)?;
+        let ordered = finished
+            .ordered_handles
+            .into_iter()
+            .map(|h| {
+                let t = finished.collected.get(&h).cloned().flatten();
+                (h, t)
+            })
+            .collect();
+        Some(ordered)
+    }
+
+    fn fail_title_gathers_for_pid(&self, pid: u32) -> Vec<CompletedTitleGather> {
+        let Ok(mut gathers) = self.pending_title_gathers.lock() else {
+            return Vec::new();
+        };
+        let mut ready_tokens = Vec::new();
+        for (&token, state) in gathers.iter_mut() {
+            if state.pending_pids.remove(&pid) && state.pending_pids.is_empty() {
+                ready_tokens.push(token);
+            }
+        }
+        let mut completed = Vec::with_capacity(ready_tokens.len());
+        for token in ready_tokens {
+            if let Some(finished) = gathers.remove(&token) {
+                let ordered = finished
+                    .ordered_handles
+                    .into_iter()
+                    .map(|h| {
+                        let t = finished.collected.get(&h).cloned().flatten();
+                        (h, t)
+                    })
+                    .collect();
+                completed.push((token, ordered));
+            }
+        }
+        completed
     }
 
     fn pid_for_handle(&self, handle: PlatformWindowHandle) -> Option<u32> {
@@ -927,7 +1382,7 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
             }
         }
         for pid in touched_pids {
-            self.drain_pid_worker(pid);
+            self.wake_pid_worker(pid);
         }
     }
 
@@ -1008,7 +1463,7 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
         }
 
         for pid in touched_pids {
-            self.drain_pid_worker(pid);
+            self.wake_pid_worker(pid);
         }
     }
 
@@ -1025,27 +1480,40 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
         let keymap_gen = self.current_keymap_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let specs = compile_carbon_keymap(&keymap, keymap_gen);
         let macos_ver = self.driver.macos_version();
-        let failed = self.driver.replace_carbon_hotkeys(&specs);
-        let warnings: Vec<String> = failed
-            .into_iter()
-            .map(|(spec, status)| {
-                format_register_hotkey_error(&spec.raw_notation, spec.modifiers, status, macos_ver)
-            })
-            .collect();
-        (self.event_sink)(PlatformEvent::RpcResult {
-            token,
-            result: Ok(RpcPayload::BindingsApplied {
-                mode: mode.to_owned(),
-                warnings,
+        let mode_owned = mode.to_owned();
+        let sink = Arc::clone(&self.event_sink);
+        let clock = Arc::clone(&self.clock);
+        self.driver.replace_carbon_hotkeys_async(
+            specs,
+            Box::new(move |failed| {
+                let warnings: Vec<String> = failed
+                    .into_iter()
+                    .map(|(spec, status)| {
+                        format_register_hotkey_error(
+                            &spec.raw_notation,
+                            spec.modifiers,
+                            status,
+                            macos_ver,
+                        )
+                    })
+                    .collect();
+                sink(PlatformEvent::RpcResult {
+                    token,
+                    result: Ok(RpcPayload::BindingsApplied {
+                        mode: mode_owned,
+                        warnings,
+                    }),
+                    at: clock.now(),
+                });
             }),
-            at: self.clock.now(),
-        });
+        );
     }
 
     fn request_full_refresh(&self, epoch: u64) {
         if let Ok(mut cache) = self.layer_cache.lock() {
             cache.invalidate_all();
         }
+        let _ = self.driver.request_full_refresh_async(epoch);
         (self.event_sink)(PlatformEvent::FullRefreshRequested { epoch });
     }
 
@@ -1082,22 +1550,44 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
             });
             return;
         }
-        self.drain_pid_worker(pid);
+        self.wake_pid_worker(pid);
     }
 
     fn fetch_window_titles_async(&self, token: CommandToken, handles: Vec<PlatformWindowHandle>) {
-        // Route single-PID title requests directly through the owning PID's control mailbox (`H3`).
-        let mut unique_pids: BTreeSet<u32> = BTreeSet::new();
-        let mut all_known = !handles.is_empty();
+        if handles.is_empty() {
+            (self.event_sink)(PlatformEvent::RpcResult {
+                token,
+                result: Ok(RpcPayload::WindowTitles(Vec::new())),
+                at: self.clock.now(),
+            });
+            return;
+        }
+
+        // Fan out title reads strictly to each owning PID's worker mailbox (zero Brain-thread AX, `C1`).
+        let mut by_pid: BTreeMap<u32, Vec<PlatformWindowHandle>> = BTreeMap::new();
         for &h in &handles {
             if let Some(pid) = self.pid_for_handle(h) {
-                unique_pids.insert(pid);
-            } else {
-                all_known = false;
+                by_pid.entry(pid).or_default().push(h);
             }
         }
-        if all_known && unique_pids.len() == 1 {
-            if let Some(&pid) = unique_pids.iter().next() {
+        if by_pid.is_empty() {
+            let empty = handles.into_iter().map(|h| (h, None)).collect();
+            (self.event_sink)(PlatformEvent::RpcResult {
+                token,
+                result: Ok(RpcPayload::WindowTitles(empty)),
+                at: self.clock.now(),
+            });
+            return;
+        }
+
+        // Fast path: 1 PID and all handles known -> direct mailbox reply without gather table.
+        if by_pid.len() == 1
+            && by_pid
+                .values()
+                .next()
+                .is_some_and(|v| v.len() == handles.len())
+        {
+            if let Some((&pid, _)) = by_pid.iter().next() {
                 if let Some(worker) = self.get_or_create_worker(pid) {
                     let overflowed = worker.mailbox.lock().is_ok_and(|mut mb| {
                         mb.push_control(WorkerControlOp::FetchTitles { token, handles })
@@ -1111,29 +1601,45 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
                         });
                         return;
                     }
-                    self.drain_pid_worker(pid);
+                    self.wake_pid_worker(pid);
                     return;
                 }
             }
         }
 
-        // Multi-PID or partially unknown handles: fetch per owning PID without holding global locks.
-        let mut results = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let title = self.pid_for_handle(handle).and_then(|pid| {
-                self.driver
-                    .ax_fetch_window_title(pid, handle)
-                    .value
-                    .ok()
-                    .flatten()
-            });
-            results.push((handle, title));
+        // Multi-PID (or partially unknown) fan-out/gather strictly across Per-PID workers (`C1`, `M2`).
+        let pid_list: Vec<(u32, Vec<PlatformWindowHandle>)> = by_pid.into_iter().collect();
+        let pending_pids: BTreeSet<u32> = pid_list.iter().map(|(pid, _)| *pid).collect();
+        if let Ok(mut gathers) = self.pending_title_gathers.lock() {
+            gathers.insert(
+                token,
+                TitleGatherState {
+                    ordered_handles: handles,
+                    collected: BTreeMap::new(),
+                    pending_pids,
+                },
+            );
         }
-        (self.event_sink)(PlatformEvent::RpcResult {
-            token,
-            result: Ok(RpcPayload::WindowTitles(results)),
-            at: self.clock.now(),
-        });
+        for (pid, pid_handles) in pid_list {
+            let pushed = self.get_or_create_worker(pid).is_some_and(|worker| {
+                worker.mailbox.lock().is_ok_and(|mut mb| {
+                    mb.push_control(WorkerControlOp::FetchTitles {
+                        token,
+                        handles: pid_handles,
+                    })
+                    .is_ok()
+                })
+            });
+            if pushed {
+                self.wake_pid_worker(pid);
+            } else if let Some(ordered) = self.complete_title_gather_slice(token, pid, Vec::new()) {
+                (self.event_sink)(PlatformEvent::RpcResult {
+                    token,
+                    result: Ok(RpcPayload::WindowTitles(ordered)),
+                    at: self.clock.now(),
+                });
+            }
+        }
     }
 
     fn dump_window_debug_info_async(&self, token: CommandToken, handle: PlatformWindowHandle) {
@@ -1160,43 +1666,51 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
             });
             return;
         }
-        self.drain_pid_worker(pid);
+        self.wake_pid_worker(pid);
     }
 
     fn query_pointer_position_async(&self, token: CommandToken) {
-        let res = self
-            .driver
-            .query_pointer_position()
-            .map(RpcPayload::PointerPosition);
-        (self.event_sink)(PlatformEvent::RpcResult {
-            token,
-            result: res,
-            at: self.clock.now(),
-        });
+        let sink = Arc::clone(&self.event_sink);
+        let clock = Arc::clone(&self.clock);
+        self.driver
+            .query_pointer_position_async(Box::new(move |res| {
+                sink(PlatformEvent::RpcResult {
+                    token,
+                    result: res.map(RpcPayload::PointerPosition),
+                    at: clock.now(),
+                });
+            }));
     }
 
     fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp) {
-        let res = self
-            .driver
-            .adjust_volume(op)
-            .map(|(percent, muted)| RpcPayload::VolumeAdjusted { percent, muted });
-        (self.event_sink)(PlatformEvent::RpcResult {
-            token,
-            result: res,
-            at: self.clock.now(),
-        });
+        let sink = Arc::clone(&self.event_sink);
+        let clock = Arc::clone(&self.clock);
+        self.driver.adjust_volume_async(
+            op,
+            Box::new(move |res| {
+                sink(PlatformEvent::RpcResult {
+                    token,
+                    result: res
+                        .map(|(percent, muted)| RpcPayload::VolumeAdjusted { percent, muted }),
+                    at: clock.now(),
+                });
+            }),
+        );
     }
 
     fn set_login_item_async(&self, token: CommandToken, enabled: bool) {
-        let res = self
-            .driver
-            .set_login_item(enabled)
-            .map(|enabled| RpcPayload::LoginItemUpdated { enabled });
-        (self.event_sink)(PlatformEvent::RpcResult {
-            token,
-            result: res,
-            at: self.clock.now(),
-        });
+        let sink = Arc::clone(&self.event_sink);
+        let clock = Arc::clone(&self.clock);
+        self.driver.set_login_item_async(
+            enabled,
+            Box::new(move |res| {
+                sink(PlatformEvent::RpcResult {
+                    token,
+                    result: res.map(|enabled| RpcPayload::LoginItemUpdated { enabled }),
+                    at: clock.now(),
+                });
+            }),
+        );
     }
 
     fn restore_all_windows_blocking(
@@ -1219,6 +1733,13 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
                     .collect()
             })
             .unwrap_or_default();
+
+        if let Some(summary) = self
+            .driver
+            .restore_windows_blocking_override(entries, &monitors, timeout)
+        {
+            return summary;
+        }
 
         // Group entries by PID so EUI toggles ONCE per PID and `PendingRestore` stays persisted
         // inside the owning `PidWorker`'s `EuiSessionState` (`M1`).
@@ -1345,6 +1866,12 @@ mod tests {
         hotkey_failures: Mutex<Vec<(u32, i32)>>,
         start_times: Mutex<BTreeMap<u32, u64>>,
         fail_eui_restore_once: AtomicBool,
+        drain_mode: Mutex<PidDrainSchedule>,
+        scheduled_drains: Mutex<Vec<u32>>,
+        armed_eui_timers: Mutex<Vec<u32>>,
+        capture_stage0_flush: AtomicBool,
+        captured_stage0_windows: Mutex<Vec<DiscoveredMacOsWindow>>,
+        restore_override: Mutex<Option<RestoreSummary>>,
     }
 
     impl SimMacOsDriver {
@@ -1358,6 +1885,12 @@ mod tests {
                 hotkey_failures: Mutex::new(Vec::new()),
                 start_times: Mutex::new(BTreeMap::new()),
                 fail_eui_restore_once: AtomicBool::new(false),
+                drain_mode: Mutex::new(PidDrainSchedule::RunInline),
+                scheduled_drains: Mutex::new(Vec::new()),
+                armed_eui_timers: Mutex::new(Vec::new()),
+                capture_stage0_flush: AtomicBool::new(false),
+                captured_stage0_windows: Mutex::new(Vec::new()),
+                restore_override: Mutex::new(None),
             }
         }
     }
@@ -1534,6 +2067,44 @@ mod tests {
                 .ok()
                 .and_then(|g| g.get(&pid).copied())
         }
+
+        fn schedule_pid_drain(&self, pid: u32) -> PidDrainSchedule {
+            let mode = self
+                .drain_mode
+                .lock()
+                .map_or(PidDrainSchedule::RunInline, |g| *g);
+            if mode == PidDrainSchedule::AsyncScheduled {
+                if let Ok(mut g) = self.scheduled_drains.lock() {
+                    g.push(pid);
+                }
+            }
+            mode
+        }
+
+        fn arm_pid_eui_restore_timer(&self, pid: u32) {
+            if let Ok(mut g) = self.armed_eui_timers.lock() {
+                g.push(pid);
+            }
+        }
+
+        fn schedule_stage0_flush(&self, windows: Vec<DiscoveredMacOsWindow>) -> bool {
+            if !self.capture_stage0_flush.load(Ordering::SeqCst) {
+                return false;
+            }
+            if let Ok(mut g) = self.captured_stage0_windows.lock() {
+                g.extend(windows);
+            }
+            true
+        }
+
+        fn restore_windows_blocking_override(
+            &self,
+            _entries: &[RecoveryEntry],
+            _monitors: &[MacOsRecoveryMonitor],
+            _timeout: Duration,
+        ) -> Option<RestoreSummary> {
+            self.restore_override.lock().ok().and_then(|g| *g)
+        }
     }
 
     fn standard_snapshot(cg_wid: u32, bundle_id: &str) -> MacosAxSnapshot {
@@ -1565,6 +2136,7 @@ mod tests {
 
     struct TestEngineHarness {
         driver: Arc<SimMacOsDriver>,
+        clock: Arc<SimClock>,
         events: Arc<Mutex<Vec<PlatformEvent>>>,
         initial_monitors: Vec<MonitorInfo>,
         engine: MacOsEngine<SimMacOsDriver>,
@@ -1585,7 +2157,7 @@ mod tests {
         }]);
         let engine = MacOsEngine::new(
             Arc::clone(&driver),
-            clock,
+            Arc::clone(&clock) as Arc<dyn Clock>,
             Arc::new(move |ev| {
                 if let Ok(mut g) = ev_sink_ref.lock() {
                     g.push(ev);
@@ -1600,6 +2172,7 @@ mod tests {
         );
         TestEngineHarness {
             driver,
+            clock,
             events,
             initial_monitors,
             engine,
@@ -1613,6 +2186,7 @@ mod tests {
             events,
             initial_monitors,
             engine,
+            ..
         } = setup_test_engine();
 
         // 1. Stage 0 mouse-down drag deferral (`#1001`) + Stage 2 CGWindowLayer cache refresh (`H2`).
@@ -1868,5 +2442,393 @@ mod tests {
         // Destroying `501` clears `last_known_native_focused`, so a later `Some(501)` is NOT dropped!
         engine.on_window_destroyed(600, PlatformWindowHandle(501));
         assert!(engine.on_native_focus_changed(Some(PlatformWindowHandle(501)), false));
+    }
+
+    #[test]
+    fn engine_fans_out_multi_pid_titles_in_order_and_cleans_up_on_app_terminated() {
+        let TestEngineHarness { events, engine, .. } = setup_test_engine();
+
+        assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+            pid: 701,
+            app_id: "com.apple.Safari".to_owned(),
+            app_name: "Safari".to_owned(),
+            title: "One".to_owned(),
+            frame: Rect::new(0, 25, 800, 600),
+            app_is_hidden: false,
+            snapshot: standard_snapshot(7010, "com.apple.Safari"),
+            tab_fingerprint: None,
+        }));
+        assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+            pid: 702,
+            app_id: "com.apple.Terminal".to_owned(),
+            app_name: "Terminal".to_owned(),
+            title: "Two".to_owned(),
+            frame: Rect::new(800, 25, 800, 600),
+            app_is_hidden: false,
+            snapshot: standard_snapshot(7020, "com.apple.Terminal"),
+            tab_fingerprint: None,
+        }));
+        if let Ok(mut g) = events.lock() {
+            g.clear();
+        }
+
+        // Multi-PID + unknown handle gather MUST return one combined ordered `WindowTitles` (`C1`).
+        let h1 = PlatformWindowHandle(7010);
+        let h_missing = PlatformWindowHandle(9999);
+        let h2 = PlatformWindowHandle(7020);
+        engine.fetch_window_titles_async(CommandToken(42), vec![h2, h_missing, h1]);
+        let title_replies: Vec<_> = events
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter_map(|ev| match ev {
+                        PlatformEvent::RpcResult {
+                            token: CommandToken(42),
+                            result: Ok(RpcPayload::WindowTitles(v)),
+                            ..
+                        } => Some(v.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(title_replies.len(), 1);
+        assert_eq!(
+            title_replies[0],
+            vec![
+                (h2, Some("Title-7020".to_owned())),
+                (h_missing, None),
+                (h1, Some("Title-7010".to_owned())),
+            ]
+        );
+
+        // `on_app_terminated(701)` MUST emit `WindowDestroyed(7010)` without disturbing PID 702 (`H1`).
+        if let Ok(mut g) = events.lock() {
+            g.clear();
+        }
+        engine.on_app_terminated(701);
+        let destroyed: Vec<_> = events
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter_map(|ev| match ev {
+                        PlatformEvent::WindowDestroyed { handle, .. } => Some(*handle),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(destroyed, vec![h1]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn engine_async_pid_drain_eui_timer_rearm_and_mark_all_stopped_blocks_late_hides() {
+        let TestEngineHarness {
+            driver,
+            clock,
+            engine,
+            ..
+        } = setup_test_engine();
+        let pid = 810u32;
+        let h = PlatformWindowHandle(8100);
+        if let Ok(mut g) = driver.layers.lock() {
+            g.push((8100, 0));
+        }
+        if let Ok(mut g) = driver.eui.lock() {
+            g.insert(pid, true);
+        }
+        if let Ok(mut g) = driver.frames.lock() {
+            g.insert(h, Rect::new(0, 25, 800, 600));
+        }
+        assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+            pid,
+            app_id: "com.google.Chrome".to_owned(),
+            app_name: "Chrome".to_owned(),
+            title: "Tab".to_owned(),
+            frame: Rect::new(0, 25, 800, 600),
+            app_is_hidden: false,
+            snapshot: standard_snapshot(8100, "com.google.Chrome"),
+            tab_fingerprint: None,
+        }));
+
+        // Switch to `DroppedUnavailable`: NEVER runs inline (`H7`).
+        if let Ok(mut m) = driver.drain_mode.lock() {
+            *m = PidDrainSchedule::DroppedUnavailable;
+        }
+        engine.dispatch_show_and_move(
+            1,
+            vec![WindowShowMoveOp {
+                handle: h,
+                tx_gen: 1,
+                topology_epoch: 1,
+                unhide: false,
+                target_rect: Rect::new(10, 35, 900, 700),
+                is_floating: false,
+                cross_dpi_move: false,
+            }],
+        );
+        assert_eq!(
+            driver.frames.lock().ok().and_then(|g| g.get(&h).copied()),
+            Some(Rect::new(0, 25, 800, 600)),
+            "DroppedUnavailable MUST NOT fall back to inline AX execution (`H7`)"
+        );
+
+        // Switch to `AsyncScheduled`: records wake, does not run until worker drains.
+        if let Ok(mut m) = driver.drain_mode.lock() {
+            *m = PidDrainSchedule::AsyncScheduled;
+        }
+        engine.dispatch_show_and_move(
+            2,
+            vec![WindowShowMoveOp {
+                handle: h,
+                tx_gen: 2,
+                topology_epoch: 1,
+                unhide: false,
+                target_rect: Rect::new(20, 40, 920, 720),
+                is_floating: false,
+                cross_dpi_move: false,
+            }],
+        );
+        assert_eq!(
+            driver
+                .scheduled_drains
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
+            vec![pid]
+        );
+        engine.drain_pid_worker(pid);
+        assert_eq!(
+            driver.frames.lock().ok().and_then(|g| g.get(&h).copied()),
+            Some(Rect::new(20, 40, 920, 720))
+        );
+        assert_eq!(
+            driver
+                .armed_eui_timers
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
+            vec![pid]
+        );
+
+        // Early timer fire (at 99.999 ms) MUST return a re-arm delay instead of `None` (`H3`).
+        let _ = clock.advance_us(99_999);
+        let early_retry = engine.sweep_pid_eui_restore(pid, false);
+        assert_eq!(early_retry, Some(Duration::from_millis(1)));
+
+        // Hung `PendingRestore` after 100 ms MUST return 1 s backoff (`H3`).
+        driver.fail_eui_restore_once.store(true, Ordering::SeqCst);
+        let _ = clock.advance_us(10);
+        let pending_retry = engine.sweep_pid_eui_restore(pid, false);
+        assert_eq!(pending_retry, Some(Duration::from_secs(1)));
+
+        // Forced teardown restore clears EUI cleanly (`H1`).
+        assert_eq!(engine.sweep_pid_eui_restore(pid, true), None);
+        assert_eq!(
+            driver.eui.lock().ok().and_then(|g| g.get(&pid).copied()),
+            Some(true)
+        );
+
+        // `mark_all_stopped()` prevents any late `drain_pid_worker` from executing hides (`H1`).
+        engine.dispatch_hide_and_focus(
+            3,
+            vec![WindowHideOp {
+                handle: h,
+                tx_gen: 3,
+                topology_epoch: 1,
+                method: aero_platform::HideMethod::CornerPark,
+                park_position: Some(Point::new(1919, 1079)),
+                restore_rect: Rect::new(20, 40, 920, 720),
+            }],
+            None,
+        );
+        engine.mark_all_stopped();
+        engine.drain_pid_worker(pid);
+        assert_eq!(
+            driver.frames.lock().ok().and_then(|g| g.get(&h).copied()),
+            Some(Rect::new(20, 40, 920, 720)),
+            "mark_all_stopped MUST block late hides from racing clean-shutdown restore (`H1`)"
+        );
+    }
+
+    #[test]
+    fn engine_app_terminated_mid_multi_pid_title_gather_completes_without_hanging() {
+        let TestEngineHarness {
+            driver,
+            events,
+            engine,
+            ..
+        } = setup_test_engine();
+        if let Ok(mut m) = driver.drain_mode.lock() {
+            *m = PidDrainSchedule::AsyncScheduled;
+        }
+        assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+            pid: 801,
+            app_id: "com.apple.Safari".to_owned(),
+            app_name: "Safari".to_owned(),
+            title: "One".to_owned(),
+            frame: Rect::new(0, 25, 800, 600),
+            app_is_hidden: false,
+            snapshot: standard_snapshot(8010, "com.apple.Safari"),
+            tab_fingerprint: None,
+        }));
+        assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+            pid: 802,
+            app_id: "com.apple.Terminal".to_owned(),
+            app_name: "Terminal".to_owned(),
+            title: "Two".to_owned(),
+            frame: Rect::new(800, 25, 800, 600),
+            app_is_hidden: false,
+            snapshot: standard_snapshot(8020, "com.apple.Terminal"),
+            tab_fingerprint: None,
+        }));
+        if let Ok(mut g) = events.lock() {
+            g.clear();
+        }
+
+        let h1 = PlatformWindowHandle(8010);
+        let h2 = PlatformWindowHandle(8020);
+        engine.fetch_window_titles_async(CommandToken(99), vec![h2, h1]);
+        // Only PID 801 drains; PID 802 terminates mid-gather before draining (`M2`)!
+        engine.drain_pid_worker(801);
+        engine.on_app_terminated(802);
+
+        let replies: Vec<_> = events
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter_map(|ev| match ev {
+                        PlatformEvent::RpcResult {
+                            token: CommandToken(99),
+                            result: Ok(RpcPayload::WindowTitles(v)),
+                            ..
+                        } => Some(v.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0],
+            vec![(h2, None), (h1, Some("Title-8010".to_owned()))]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn engine_stage0_detailed_outcome_initial_keymap_app_hidden_and_restore_override() {
+        let TestEngineHarness {
+            driver,
+            events,
+            engine,
+            ..
+        } = setup_test_engine();
+
+        // Stage-1 lock screen -> Ignored (`C5`).
+        assert_eq!(
+            engine.on_window_discovered_detailed(DiscoveredMacOsWindow {
+                pid: 900,
+                app_id: LOCK_SCREEN_BUNDLE_ID.to_owned(),
+                app_name: "loginwindow".to_owned(),
+                title: String::new(),
+                frame: Rect::new(0, 0, 1920, 1080),
+                app_is_hidden: false,
+                snapshot: standard_snapshot(9000, LOCK_SCREEN_BUNDLE_ID),
+                tab_fingerprint: None,
+            }),
+            MacOsDiscoveryOutcome::Ignored
+        );
+
+        // Stage-0 mouse-down -> DeferredStage0 + offloaded `schedule_stage0_flush` (`C5`).
+        driver.left_mouse_down.store(true, Ordering::SeqCst);
+        driver.capture_stage0_flush.store(true, Ordering::SeqCst);
+        let deferred_win = DiscoveredMacOsWindow {
+            pid: 901,
+            app_id: "com.apple.Safari".to_owned(),
+            app_name: "Safari".to_owned(),
+            title: "Dragged".to_owned(),
+            frame: Rect::new(0, 25, 800, 600),
+            app_is_hidden: false,
+            snapshot: standard_snapshot(9010, "com.apple.Safari"),
+            tab_fingerprint: None,
+        };
+        assert_eq!(
+            engine.on_window_discovered_detailed(deferred_win),
+            MacOsDiscoveryOutcome::DeferredStage0
+        );
+        driver.left_mouse_down.store(false, Ordering::SeqCst);
+        assert_eq!(engine.on_left_mouse_up(), 1);
+        let offloaded = driver
+            .captured_stage0_windows
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        assert_eq!(offloaded.len(), 1);
+        assert!(engine.register_deferred_window_on_worker(offloaded[0].clone()));
+        assert!(engine.is_window_tracked(PlatformWindowHandle(9010)));
+
+        // App hidden state change emits `WindowStateChanged { is_app_hidden: Some(true) }` (`M5`).
+        if let Ok(mut g) = events.lock() {
+            g.clear();
+        }
+        engine.on_app_hidden_state_changed(901, true);
+        let hidden_events: usize = events.lock().map_or(0, |g| {
+            g.iter()
+                .filter(|ev| {
+                    matches!(
+                        ev,
+                        PlatformEvent::WindowStateChanged {
+                            handle: PlatformWindowHandle(9010),
+                            is_app_hidden: Some(true),
+                            ..
+                        }
+                    )
+                })
+                .count()
+        });
+        assert_eq!(hidden_events, 1);
+
+        // `install_initial_keymap` formats Sequoia `-9868` conflict warnings (`M8`).
+        if let Ok(mut f) = driver.hotkey_failures.lock() {
+            f.push((7, crate::keymap::OSSTATUS_EVENT_HOTKEY_EXISTS_ERR));
+        }
+        let keymap = CompiledKeymap {
+            mode: "main".to_owned(),
+            bindings: vec![aero_platform::CompiledBinding {
+                id: 7,
+                raw_notation: "alt-h".to_owned(),
+                modifiers: aero_platform::KeyModifiers::ALT,
+                logical_key: aero_platform::LogicalKey("h".to_owned()),
+                ansi_physical_key: aero_platform::PhysicalKey::H,
+                repeatable: false,
+            }],
+        };
+        let warnings_out = Arc::new(Mutex::new(Vec::new()));
+        let warnings_ref = Arc::clone(&warnings_out);
+        engine.install_initial_keymap(&keymap, move |w| {
+            if let Ok(mut g) = warnings_ref.lock() {
+                *g = w;
+            }
+        });
+        let warnings = warnings_out.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("alt-h"));
+
+        // `restore_windows_blocking_override` takes precedence (`M8`).
+        if let Ok(mut ov) = driver.restore_override.lock() {
+            *ov = Some(RestoreSummary {
+                restored: 3,
+                failed: 1,
+            });
+        }
+        assert_eq!(
+            engine.restore_all_windows_blocking(&[], Duration::from_secs(1)),
+            RestoreSummary {
+                restored: 3,
+                failed: 1
+            }
+        );
     }
 }

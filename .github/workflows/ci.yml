@@ -53,6 +53,35 @@ jobs:
         run: cargo test --locked --workspace --all-targets --all-features
       - name: Doc tests
         run: cargo test --locked --workspace --doc --all-features
+      - name: Linux binary dynamic-link audit (zero libxcb / libxkbcommon)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --bin aerospaced
+          DYN="$(readelf -d target/debug/aerospaced)"
+          if printf '%s\n' "$DYN" | grep -E 'libxcb|libxkbcommon'; then
+            echo "ERROR: aerospaced must not dynamically link libxcb or libxkbcommon"
+            exit 1
+          fi
+      - name: macOS bundle staging, inside-out codesign & otool -L linking audit
+        if: runner.os == 'macOS'
+        run: |
+          cargo xtask bundle-macos
+          APP="target/debug/AeroSpaceRS.app/Contents/MacOS"
+          DAEMON_LINKS="$(otool -L "$APP/AeroSpaceRS" | tail -n +2)"
+          if printf '%s\n' "$DAEMON_LINKS" | grep -E 'ScreenCaptureKit|HIToolbox'; then
+            echo "ERROR: AeroSpaceRS must never link ScreenCaptureKit or HIToolbox directly"
+            exit 1
+          fi
+          WATCHDOG_LINKS="$(otool -L "$APP/aerospaced-watchdog" | tail -n +2)"
+          if printf '%s\n' "$WATCHDOG_LINKS" | grep -E 'AppKit|ApplicationServices|Carbon|CoreGraphics|ScreenCaptureKit|HIToolbox'; then
+            echo "ERROR: aerospaced-watchdog must link zero GUI/AX/Carbon frameworks"
+            exit 1
+          fi
+          CLI_LINKS="$(otool -L "$APP/aerospace" | tail -n +2)"
+          if printf '%s\n' "$CLI_LINKS" | grep -E 'AppKit|ApplicationServices|Carbon|CoreGraphics|ScreenCaptureKit|HIToolbox'; then
+            echo "ERROR: aerospace CLI must link zero GUI/AX/Carbon frameworks"
+            exit 1
+          fi
 
   msrv:
     name: MSRV (1.85.0)

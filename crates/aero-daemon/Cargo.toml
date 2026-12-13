@@ -32,6 +32,9 @@ tokio.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 aero-backend-linux-x11.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+aero-backend-macos.workspace = true
+
 [dev-dependencies]
 aero-backend-macos.workspace = true
 aero-platform = { workspace = true, features = ["test-support"] }

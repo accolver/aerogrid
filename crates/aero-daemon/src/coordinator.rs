@@ -65,6 +65,9 @@ pub struct PlanCoordinator {
     hidden_entries: Mutex<BTreeMap<PlatformWindowHandle, RecoveryEntry>>,
     /// Highest `plan_id` accepted by the Brain; supersedes older queued plans.
     latest_plan_id: AtomicU64,
+    /// Set once clean shutdown begins so queued/in-flight `execute_plan_async` tasks abort cleanly
+    /// instead of racing Step-5 recovery or WAL deletion (`H1`).
+    shutting_down: AtomicBool,
     /// Serializes off-Brain async plan staging so Stage B/C never reorder across plans.
     stage_lock: tokio::sync::Mutex<()>,
 }
@@ -90,6 +93,7 @@ impl PlanCoordinator {
             config,
             hidden_entries: Mutex::new(BTreeMap::new()),
             latest_plan_id: AtomicU64::new(0),
+            shutting_down: AtomicBool::new(false),
             stage_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -156,6 +160,13 @@ impl PlanCoordinator {
         if had_any {
             self.write_pruned_snapshot(Vec::new(), wal_seq, monitors, now_ms);
         }
+    }
+
+    /// Marks the coordinator shutting down and awaits completion of any currently staged async
+    /// plan (`stage_lock`) so clean shutdown cannot race an in-flight or queued Stage B hide (`C4`, `H1`).
+    pub async fn wait_in_flight_idle(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _guard = self.stage_lock.lock().await;
     }
 
     /// Clean-shutdown synchronous restore (`TDD.md §10.2` Layer 3).
@@ -247,7 +258,9 @@ impl PlanCoordinator {
     ) -> Vec<ApplyOutcome> {
         self.mark_latest_plan_id(plan.plan_id);
         let _stage_guard = self.stage_lock.lock().await;
-        if self.latest_plan_id.load(Ordering::Acquire) > plan.plan_id {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.latest_plan_id.load(Ordering::Acquire) > plan.plan_id
+        {
             return Vec::new();
         }
 
@@ -294,7 +307,8 @@ impl PlanCoordinator {
             tokio::time::sleep(self.config.arrival_barrier).await;
         }
 
-        let superseded = self.latest_plan_id.load(Ordering::Acquire) > plan.plan_id;
+        let superseded = self.shutting_down.load(Ordering::SeqCst)
+            || self.latest_plan_id.load(Ordering::Acquire) > plan.plan_id;
         let hides_allowed = self
             .await_wal_stage_async(
                 wal_future,
@@ -306,7 +320,10 @@ impl PlanCoordinator {
             )
             .await;
 
-        if !superseded && self.latest_plan_id.load(Ordering::Acquire) == plan.plan_id {
+        if !superseded
+            && !self.shutting_down.load(Ordering::SeqCst)
+            && self.latest_plan_id.load(Ordering::Acquire) == plan.plan_id
+        {
             if hides_allowed {
                 if has_hides || plan.focus.is_some() {
                     self.backend
@@ -322,7 +339,7 @@ impl PlanCoordinator {
             }
         }
 
-        if !unhidden_handles.is_empty() {
+        if !unhidden_handles.is_empty() && !self.shutting_down.load(Ordering::SeqCst) {
             let this = Arc::clone(&self);
             let wal_seq = plan.wal_seq;
             let _ = tokio::task::spawn_blocking(move || {

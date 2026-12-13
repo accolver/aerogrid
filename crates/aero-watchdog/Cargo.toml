@@ -10,10 +10,10 @@ publish = false
 name = "aerospaced-watchdog"
 path = "src/main.rs"
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
 aero-ipc.workspace = true
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 tempfile.workspace = true
 
 [lints]

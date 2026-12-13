@@ -18,6 +18,7 @@ enum RequestedBackend {
     Auto,
     Mock,
     X11,
+    MacOs,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -39,6 +40,7 @@ struct DaemonCliFlags {
     watchdog_holds_lock: bool,
     watchdog: bool,
     no_watchdog: bool,
+    no_ax_prompt: bool,
     compat_tmp_socket: bool,
 }
 
@@ -47,8 +49,9 @@ fn parse_backend_value(val: &str) -> Result<RequestedBackend, String> {
         "auto" => Ok(RequestedBackend::Auto),
         "mock" => Ok(RequestedBackend::Mock),
         "x11" => Ok(RequestedBackend::X11),
+        "macos" => Ok(RequestedBackend::MacOs),
         other => Err(format!(
-            "unsupported --backend '{other}' (supported: auto, x11, mock)"
+            "unsupported --backend '{other}' (supported: auto, macos, x11, mock)"
         )),
     }
 }
@@ -124,9 +127,9 @@ fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliFlags, String> {
             }
             "--backend" => {
                 idx += 1;
-                let val = args
-                    .get(idx)
-                    .ok_or_else(|| "--backend requires one of: auto, x11, mock".to_owned())?;
+                let val = args.get(idx).ok_or_else(|| {
+                    "--backend requires one of: auto, macos, x11, mock".to_owned()
+                })?;
                 flags.backend = parse_backend_value(val)?;
             }
             "--read-only" => flags.read_only = true,
@@ -137,7 +140,10 @@ fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliFlags, String> {
             "--watchdog-holds-lock" => flags.watchdog_holds_lock = true,
             "--watchdog" => flags.watchdog = true,
             "--no-watchdog" => flags.no_watchdog = true,
+            "--no-ax-prompt" => flags.no_ax_prompt = true,
             "--compat-tmp-socket" => flags.compat_tmp_socket = true,
+            // macOS LaunchServices passes legacy `-psn_0_<id>` when opening `.app` bundles (`H5`).
+            other if other.starts_with("-psn_") => {}
             other => {
                 return Err(format!(
                     "unknown or invalid daemon arguments starting at '{other}'"
@@ -160,9 +166,9 @@ fn run_args(args: &[String]) -> u8 {
     if flags.help {
         println!(
             "aerospaced {} (IPC v{PROTOCOL_VERSION_V2})\n\
-             USAGE: aerospaced [--backend auto|x11|mock] [--config-path <path>] [--socket <path>] \
+             USAGE: aerospaced [--backend auto|macos|x11|mock] [--config-path <path>] [--socket <path>] \
              [--wal-path <path>] [--status-file <path>] [--display <d>] [--replace] [--force] [--read-only] \
-             [--mock-backend] [--recover-only] [--watchdog] [--no-watchdog] [--compat-tmp-socket]",
+             [--mock-backend] [--recover-only] [--watchdog] [--no-watchdog] [--no-ax-prompt] [--compat-tmp-socket]",
             env!("CARGO_PKG_VERSION")
         );
         return 0;
@@ -196,7 +202,22 @@ fn dispatch_runtime(flags: DaemonCliFlags) -> u8 {
             }
         }
         RequestedBackend::X11 => run_x11_entry(flags),
+        RequestedBackend::MacOs => run_macos_entry(flags),
         RequestedBackend::Auto => run_auto_entry(flags),
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(clippy::needless_pass_by_value))]
+fn run_macos_entry(flags: DaemonCliFlags) -> u8 {
+    #[cfg(target_os = "macos")]
+    {
+        run_macos_daemon(flags)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = flags;
+        eprintln!("ERROR: macOS backend is only available on macOS hosts");
+        2
     }
 }
 
@@ -214,7 +235,10 @@ fn run_x11_entry(flags: DaemonCliFlags) -> u8 {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(clippy::needless_pass_by_value))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    allow(clippy::needless_pass_by_value)
+)]
 fn run_auto_entry(flags: DaemonCliFlags) -> u8 {
     #[cfg(target_os = "linux")]
     {
@@ -237,7 +261,11 @@ fn run_auto_entry(flags: DaemonCliFlags) -> u8 {
         eprintln!("ERROR: DISPLAY is not set (pass --display :<n> or --mock-backend)");
         2
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        run_macos_daemon(flags)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = flags;
         eprintln!(
@@ -428,6 +456,68 @@ fn run_recover_only(flags: &DaemonCliFlags, holds_lock_exclusively: bool) -> u8 
     finish_recover_only(flags, &rep)
 }
 
+#[cfg(target_os = "macos")]
+fn execute_macos_wal_recovery(
+    wal_path: &Path,
+    payload: &aero_daemon::wal::WalPayload,
+) -> RecoveryStatusReport {
+    use std::time::Duration;
+
+    use aero_backend_macos::MacOsRecoveryMonitor;
+    use aero_backend_macos::native::recover_macos_windows_from_wal;
+
+    let wal_monitors: Vec<MacOsRecoveryMonitor> = payload
+        .monitors
+        .iter()
+        .map(|m| MacOsRecoveryMonitor {
+            display_id: m.display_id.clone(),
+            rect: m.visible_rect,
+            is_visible_work_area: true,
+        })
+        .collect();
+    match recover_macos_windows_from_wal(
+        &payload.entries,
+        &wal_monitors,
+        Duration::from_millis(1500),
+    ) {
+        Ok(outcome) => {
+            if outcome.all_restored() {
+                let _ = remove_wal_if_present(wal_path);
+            }
+            let msg = format!(
+                "recover-only: verified WAL seq={} (restored={}, skipped_visible={}, skipped_stale_pid={}, failed={})",
+                payload.wal_seq,
+                outcome.restored,
+                outcome.skipped_visible,
+                outcome.skipped_stale_pid,
+                outcome.failed
+            );
+            if outcome.all_restored() {
+                RecoveryStatusReport::ok(
+                    Some(payload.wal_seq),
+                    outcome.restored,
+                    outcome.skipped_visible,
+                    outcome.skipped_stale_pid,
+                    msg,
+                )
+            } else {
+                RecoveryStatusReport::error(
+                    Some(payload.wal_seq),
+                    outcome.restored,
+                    outcome.skipped_visible,
+                    outcome.skipped_stale_pid,
+                    outcome.failed,
+                    msg,
+                )
+            }
+        }
+        Err(err) => {
+            // Preserve WAL untouched when Accessibility permission is denied (`H4`).
+            RecoveryStatusReport::error(Some(payload.wal_seq), 0, 0, 0, payload.entries.len(), err)
+        }
+    }
+}
+
 fn execute_verified_wal_recovery(
     flags: &DaemonCliFlags,
     wal_path: &Path,
@@ -459,7 +549,12 @@ fn execute_verified_wal_recovery(
             )
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = flags;
+        execute_macos_wal_recovery(wal_path, payload)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (flags, wal_path);
         RecoveryStatusReport::ok(
@@ -867,9 +962,9 @@ async fn bind_ipc_server_with_watchdog_retry(
     }
 }
 
-/// Installs the `TDD.md §10.2` Layer-3 aborting panic hook so a panic on `aero-x11-worker` or the
-/// Brain actor immediately exits and closes the watchdog pipe instead of freezing the X11 desktop (`C5`).
-#[cfg(target_os = "linux")]
+/// Installs the `TDD.md §10.2` Layer-3 aborting panic hook so a panic on an OS worker or the
+/// Brain actor immediately exits and closes the watchdog pipe instead of freezing the desktop (`C5`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn install_aborting_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -1139,6 +1234,337 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
     0
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct MonotonicClock(std::time::Instant);
+
+#[cfg(target_os = "macos")]
+impl aero_platform::Clock for MonotonicClock {
+    fn now(&self) -> aero_platform::SimInstant {
+        let us = u64::try_from(self.0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        aero_platform::SimInstant(us)
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MacOsWatchdogChild {
+    stdin: Option<std::process::ChildStdin>,
+    child: std::process::Child,
+}
+
+#[cfg(target_os = "macos")]
+impl MacOsWatchdogChild {
+    fn spawn(socket_path: &Path, wal_path: &Path) -> Option<Self> {
+        let raw_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("WARN: Layer-2 watchdog disabled (cannot resolve current_exe: {err})");
+                return None;
+            }
+        };
+        // Canonicalize symlinked installs (e.g. Homebrew `/opt/homebrew/bin/aerospaced`, `L2`).
+        let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+        let parent_dir = exe.parent()?;
+        let watchdog_bin = parent_dir.join("aerospaced-watchdog");
+        if !watchdog_bin.is_file() {
+            eprintln!(
+                "WARN: Layer-2 watchdog disabled (sibling binary '{}' not found)",
+                watchdog_bin.display()
+            );
+            return None;
+        }
+        let mut child = match aero_backend_macos::native::spawn_macos_watchdog_child(
+            &watchdog_bin,
+            socket_path,
+            wal_path,
+            std::process::id(),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("WARN: Layer-2 watchdog failed to spawn: {err}");
+                return None;
+            }
+        };
+        let stdin = child.stdin.take();
+        Some(Self { stdin, child })
+    }
+
+    fn signal_clean_exit(mut self) {
+        use std::io::Write;
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"C");
+            let _ = stdin.flush();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_startup_wal_sweep(wal_path: &Path) {
+    use std::time::Duration;
+
+    use aero_backend_macos::MacOsRecoveryMonitor;
+    use aero_backend_macos::native::recover_macos_windows_from_wal;
+
+    if let Ok(Some(stale_wal)) = read_and_verify_wal(wal_path) {
+        let live_boot = current_os_boot_id();
+        if stale_wal.payload.os_boot_id == live_boot
+            || stale_wal.payload.os_boot_id == "os-boot-unknown"
+        {
+            let wal_monitors: Vec<MacOsRecoveryMonitor> = stale_wal
+                .payload
+                .monitors
+                .iter()
+                .map(|m| MacOsRecoveryMonitor {
+                    display_id: m.display_id.clone(),
+                    rect: m.visible_rect,
+                    is_visible_work_area: true,
+                })
+                .collect();
+            match recover_macos_windows_from_wal(
+                &stale_wal.payload.entries,
+                &wal_monitors,
+                Duration::from_millis(1500),
+            ) {
+                Ok(outcome) if outcome.all_restored() => {
+                    let _ = remove_wal_if_present(wal_path);
+                }
+                Ok(outcome) => {
+                    eprintln!(
+                        "WARN: startup WAL sweep left {} failed window(s); preserving {}",
+                        outcome.failed,
+                        wal_path.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!("WARN: startup WAL sweep skipped: {err}");
+                }
+            }
+        } else {
+            let _ = remove_wal_if_present(wal_path);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_lines)]
+fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use aero_backend_macos::native::{
+        MacOsRuntimeStart, MacOsShutdownHooks, is_accessibility_trusted, run_macos_main_loop,
+    };
+    use aero_classify::macos::MacosHiddenAppPolicy;
+    use aero_config::TargetProfile;
+    use aero_daemon::{
+        BrainConfig, DaemonHandle, DiskWalWriter, FifoPlatformEventSink, PlanCoordinator,
+        PlanCoordinatorConfig,
+    };
+    use aero_ipc::server::IpcServerConfig;
+    use aero_ipc::subscribe::SubscriberHub;
+
+    let profile = TargetProfile::MacOs;
+    let LoadedStartupConfig {
+        synthesized,
+        resolved_path: resolved_config_path,
+        content_hash: initial_config_hash,
+    } = match load_startup_config(flags.config_path.as_deref(), profile) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    if !is_accessibility_trusted(!flags.no_ax_prompt) {
+        eprintln!(
+            "ERROR: macOS Accessibility permission (kTCCServiceAccessibility) is required. \
+             Grant Accessibility access to AeroSpaceRS.app in System Settings -> Privacy & Security -> Accessibility \
+             (or pass --mock-backend for headless testing)."
+        );
+        return 2;
+    }
+
+    let clock_origin = Instant::now();
+    let clock: Arc<dyn aero_platform::Clock> = Arc::new(MonotonicClock(clock_origin));
+    let deferred_sink = FifoPlatformEventSink::new();
+    let sink_for_engine = Arc::clone(&deferred_sink);
+
+    let start = MacOsRuntimeStart {
+        self_pid: std::process::id(),
+        experimental_native_tabs: synthesized.experimental_native_tabs,
+        hidden_app_policy: MacosHiddenAppPolicy::from_config_flag(
+            synthesized.automatically_unhide_macos_hidden_apps,
+        ),
+        clock,
+        event_sink: Arc::new(move |ev| sink_for_engine.push(ev)),
+    };
+
+    let res = run_macos_main_loop(start, move |live| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("failed to initialize Tokio runtime: {err}"))?;
+
+        let hub = SubscriberHub::new();
+        let mut ipc_cfg = IpcServerConfig::new(socket_path.clone(), env!("CARGO_PKG_VERSION"));
+        ipc_cfg.require_session_token = synthesized.ipc.require_session_token;
+        ipc_cfg.compat_tmp_socket = flags.compat_tmp_socket;
+        ipc_cfg.read_only = flags.read_only;
+
+        // Acquire exclusive `flock(s.lock)` FIRST before startup WAL sweep (`C2`, `C5`).
+        let server = rt
+            .block_on(bind_ipc_server_with_watchdog_retry(
+                ipc_cfg,
+                Arc::clone(&hub),
+            ))
+            .map_err(|err| format!("failed to bind IPC server: {err}"))?;
+        run_macos_startup_wal_sweep(&wal_path);
+
+        let watchdog = if flags.no_watchdog {
+            None
+        } else {
+            MacOsWatchdogChild::spawn(&socket_path, &wal_path)
+        };
+        install_aborting_panic_hook();
+
+        let initial_keymap = synthesized
+            .keymaps
+            .iter()
+            .find(|k| k.mode == "main")
+            .cloned()
+            .unwrap_or_else(|| aero_platform::CompiledKeymap {
+                mode: "main".to_owned(),
+                bindings: Vec::new(),
+            });
+
+        let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
+        let coordinator = Arc::new(PlanCoordinator::new(
+            live.engine.clone(),
+            wal,
+            PlanCoordinatorConfig::default(),
+        ));
+        let rt_handle = rt.handle().clone();
+        // Delegate clean-shutdown restoration strictly to `C4` Steps 4–5 (zero double-restore, `H9`).
+        let handle = {
+            let _enter = rt.enter();
+            DaemonHandle::spawn_with_clock_origin_and_options(
+                BrainConfig {
+                    profile,
+                    config: synthesized,
+                    explicit_config_path: flags.config_path,
+                    config_path: resolved_config_path,
+                    initial_config_hash,
+                    monitors: live.initial_monitors,
+                    read_only: flags.read_only,
+                    server_version_and_hash: env!("CARGO_PKG_VERSION").to_owned(),
+                    sync_plan_execution: false,
+                },
+                live.engine.clone(),
+                Arc::clone(&coordinator),
+                hub,
+                clock_origin,
+                true,
+            )
+        };
+
+        rt.block_on(deferred_sink.attach(
+            handle.clone(),
+            rt_handle.clone(),
+            Arc::clone(&live.request_shutdown),
+        ));
+
+        // Register initial `main`-mode Carbon hotkeys asynchronously on Main Queue (`TDD.md §7.3.4`).
+        live.engine
+            .install_initial_keymap(&initial_keymap, |warnings| {
+                for w in warnings {
+                    eprintln!("WARN: {w}");
+                }
+            });
+
+        let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut daemon_shutdown_rx = handle.subscribe_shutdown();
+        let handle_for_ipc = Arc::new(handle.clone());
+        let ipc_task_slot: Arc<Mutex<Option<tokio::task::JoinHandle<_>>>> =
+            Arc::new(Mutex::new(None));
+        let ipc_task_slot_for_start = Arc::clone(&ipc_task_slot);
+        let rt_handle_for_start = rt_handle.clone();
+        let req_shutdown = Arc::clone(&live.request_shutdown);
+
+        // Started strictly AFTER `hooks_slot` is populated & GCD signals are armed (`H1`).
+        let start_serving = Box::new(move || {
+            let task = rt_handle_for_start.spawn(async move {
+                server
+                    .serve_returning_guard(handle_for_ipc, server_shutdown_rx)
+                    .await
+            });
+            if let Ok(mut slot) = ipc_task_slot_for_start.lock() {
+                *slot = Some(task);
+            }
+            let _shutdown_bridge = rt_handle_for_start.spawn(async move {
+                while !*daemon_shutdown_rx.borrow() {
+                    if daemon_shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                req_shutdown();
+            });
+        });
+
+        let held_socket_guard = Arc::new(Mutex::new(None));
+        let held_socket_guard_for_quiesce = Arc::clone(&held_socket_guard);
+        let rt_handle_for_quiesce = rt_handle;
+
+        let quiesce_daemon = Box::new(move || {
+            let _ = server_shutdown_tx.send(true);
+            let maybe_task = ipc_task_slot.lock().ok().and_then(|mut s| s.take());
+            let sock_guard = maybe_task
+                .and_then(|t| rt_handle_for_quiesce.block_on(t).ok())
+                .and_then(Result::ok);
+            if let Ok(mut slot) = held_socket_guard_for_quiesce.lock() {
+                *slot = sock_guard;
+            }
+            // C4 Step 2–3: stop Brain without restore, mark coordinator shutting down & await idle (`H1`).
+            rt_handle_for_quiesce.block_on(handle.stop_actor_without_restore());
+            rt_handle_for_quiesce.block_on(coordinator.wait_in_flight_idle());
+            coordinator.current_recovery_entries()
+        });
+
+        let finalize_after_restore =
+            Box::new(move |outcome: aero_backend_macos::MacOsRecoveryOutcome| {
+                if outcome.all_restored() {
+                    let _ = remove_wal_if_present(&wal_path);
+                    if let Some(wd) = watchdog {
+                        wd.signal_clean_exit();
+                    }
+                } else {
+                    // Drop watchdog pipe WITHOUT `b'C'` sentinel so watchdog preserves/retakes recovery (`C4`).
+                    drop(watchdog);
+                }
+                if let Ok(mut slot) = held_socket_guard.lock() {
+                    *slot = None;
+                }
+                rt.shutdown_timeout(Duration::from_millis(500));
+            });
+
+        Ok(MacOsShutdownHooks {
+            start_serving,
+            quiesce_daemon,
+            finalize_after_restore,
+        })
+    });
+
+    match res {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("ERROR: {err}");
+            2
+        }
+    }
+}
+
 #[cfg(unix)]
 const fn default_host_profile() -> aero_config::TargetProfile {
     #[cfg(target_os = "macos")]
@@ -1158,7 +1584,7 @@ fn main() -> StdExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::run_args;
+    use super::{RequestedBackend, parse_daemon_flags, run_args};
 
     #[test]
     fn daemon_version_and_help_exit_zero_and_invalid_flags_exit_two() {
@@ -1169,5 +1595,20 @@ mod tests {
         assert_eq!(run_args(&["--bogus".to_owned()]), 2);
         assert_eq!(run_args(&["--help".to_owned(), "--bogus".to_owned()]), 2);
         assert_eq!(run_args(&["--backend".to_owned(), "invalid".to_owned()]), 2);
+    }
+
+    #[test]
+    fn daemon_parses_macos_backend_no_ax_prompt_and_launchservices_psn_flag() {
+        let flags = parse_daemon_flags(&[
+            "--backend".to_owned(),
+            "macos".to_owned(),
+            "--no-ax-prompt".to_owned(),
+            "-psn_0_123456".to_owned(),
+        ]);
+        let Ok(flags) = flags else {
+            panic!("expected valid macOS daemon flags");
+        };
+        assert_eq!(flags.backend, RequestedBackend::MacOs);
+        assert!(flags.no_ax_prompt);
     }
 }

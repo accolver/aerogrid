@@ -10,6 +10,7 @@ use std::process::{Command, ExitCode};
 
 use serde::Deserialize;
 
+mod bundle_macos;
 mod sast;
 
 const PURE_CRATES: &[&str] = &[
@@ -172,6 +173,8 @@ const FORBIDDEN_CLI_PREFIXES: &[&str] = &[
 #[derive(Debug, Deserialize)]
 struct CargoMetadata {
     workspace_root: PathBuf,
+    #[serde(default)]
+    target_directory: PathBuf,
     workspace_members: Vec<String>,
     packages: Vec<PackageMeta>,
     resolve: ResolveGraph,
@@ -221,6 +224,7 @@ fn main() -> ExitCode {
         Some("verify-deps") if args.len() == 1 => run_verify_deps(),
         Some("security") if args.len() == 1 => run_security(false),
         Some("security") if args.len() == 2 && args[1] == "--strict-tools" => run_security(true),
+        Some("bundle-macos") => bundle_macos::run_bundle_macos(&args[1..]),
         Some("check") if args.len() == 1 => run_check(),
         Some("-h" | "--help" | "help") if args.len() == 1 => {
             print_usage();
@@ -245,9 +249,10 @@ fn print_usage() {
     println!(
         "Usage: cargo xtask <command>\n\n\
          Commands:\n  \
-           verify-deps                Verify crate DAG, pure-crate isolation, forbid attrs, clippy bans, and // SAFETY: comments\n  \
-           security [--strict-tools]  Run built-in SAST (Rust, bridges, workflows, secrets), cargo-deny, and installed SAST scanners\n  \
-           check                      Run fmt, clippy (default + all features), verify-deps, built-in SAST, workspace tests, and doc tests"
+           verify-deps                          Verify crate DAG, pure-crate isolation, forbid attrs, clippy bans, and // SAFETY: comments\n  \
+           security [--strict-tools]            Run built-in SAST (Rust, bridges, workflows, secrets), cargo-deny, and installed SAST scanners\n  \
+           bundle-macos [--release] [--out-dir] Stage AeroSpaceRS.app and sign strictly inside-out via /usr/bin/codesign\n  \
+           check                                Run fmt, clippy (default + all features), verify-deps, built-in SAST, workspace tests, and doc tests"
     );
 }
 
@@ -415,6 +420,7 @@ fn allowed_workspace_normal_deps(crate_name: &str) -> Option<&'static [&'static 
             "aero-platform",
             "aero-classify",
             "aero-backend-linux-x11",
+            "aero-backend-macos",
         ]),
         name if name.starts_with("aero-backend-") => Some(&["aero-platform", "aero-classify"]),
         _ => None,
@@ -1464,6 +1470,7 @@ mod tests {
             .collect();
         CargoMetadata {
             workspace_root: PathBuf::from("/workspace"),
+            target_directory: PathBuf::from("/workspace/target"),
             workspace_members: members,
             packages,
             resolve: ResolveGraph { nodes },

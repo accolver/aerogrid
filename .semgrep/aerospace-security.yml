@@ -275,6 +275,82 @@ rules:
         - "bridges/gnome-shell/metadata.json"
     pattern: '"unlock-dialog"'
 
+  - id: aerospace.rust.macos-codesign-deep
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Never sign macOS `.app` bundles with `codesign --deep` (breaks nested helper Designated
+      Requirements and notarization). Sign binaries strictly inside-out via `/usr/bin/codesign`
+      (AGENTS.md §4, TDD.md §11).
+    metadata:
+      category: security
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**"
+        - "xtask/**"
+      exclude:
+        - "xtask/src/sast.rs"
+    patterns:
+      - pattern-not-inside: |
+          #[cfg(test)]
+          mod $MOD {
+            ...
+          }
+      - pattern-either:
+          - pattern: Command::new("codesign").arg("--deep")
+          - pattern: Command::new("/usr/bin/codesign").arg("--deep")
+          - pattern: std::process::Command::new("codesign").arg("--deep")
+          - pattern: std::process::Command::new("/usr/bin/codesign").arg("--deep")
+          - pattern: Command::new("codesign").$M(...).arg("--deep")
+          - pattern: Command::new("/usr/bin/codesign").$M(...).arg("--deep")
+          - pattern: Command::new("codesign").args([..., "--deep", ...])
+          - pattern: Command::new("/usr/bin/codesign").args([..., "--deep", ...])
+          - pattern: Command::new("codesign").args(&[..., "--deep", ...])
+          - pattern: Command::new("/usr/bin/codesign").args(&[..., "--deep", ...])
+          - pattern: std::process::Command::new("codesign").args([..., "--deep", ...])
+          - pattern: std::process::Command::new("/usr/bin/codesign").args([..., "--deep", ...])
+          - pattern: run_cmd("codesign", &[..., "--deep", ...])
+          - pattern: run_cmd("/usr/bin/codesign", &[..., "--deep", ...])
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      let mut $CMD = Command::new("codesign");
+                      ...
+                  - pattern-inside: |
+                      let mut $CMD = Command::new("/usr/bin/codesign");
+                      ...
+                  - pattern-inside: |
+                      let mut $CMD = std::process::Command::new("codesign");
+                      ...
+                  - pattern-inside: |
+                      let mut $CMD = std::process::Command::new("/usr/bin/codesign");
+                      ...
+              - pattern-either:
+                  - pattern: $CMD.arg("--deep")
+                  - pattern: $CMD.args([..., "--deep", ...])
+                  - pattern: $CMD.args(&[..., "--deep", ...])
+
+  - id: aerospace.actions.macos-codesign-deep
+    languages: [yaml]
+    severity: ERROR
+    message: >-
+      Never invoke `codesign --deep` in GitHub Actions workflows. Sign macOS bundles strictly
+      inside-out via `cargo xtask bundle-macos` (AGENTS.md §4, TDD.md §11).
+    metadata:
+      category: security
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+      confidence: HIGH
+    paths:
+      include:
+        - ".github/workflows/**"
+    patterns:
+      - pattern: "run: $SCRIPT"
+      - metavariable-regex:
+          metavariable: $SCRIPT
+          regex: '(?is)\bcodesign\b(?:[^\n]|\\\r?\n)*--deep\b'
+
   - id: aerospace.actions.untrusted-expression-in-run
     languages: [yaml]
     severity: ERROR

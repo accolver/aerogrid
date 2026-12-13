@@ -6,19 +6,21 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use aero_config::{ParseOptions, TargetProfile, parse_config_str};
 use aero_core::{Manageability, UnmanageableReason, WindowId};
 use aero_daemon::{
-    BrainConfig, DaemonBrain, FaultWalWriter, GeometryState, PlanCoordinator, PlanCoordinatorConfig,
+    BrainConfig, DaemonBrain, DaemonHandle, FaultWalWriter, GeometryState, PlanCoordinator,
+    PlanCoordinatorConfig,
 };
 use aero_ipc::ClientRequest;
 use aero_ipc::subscribe::SubscriberHub;
 use aero_platform::mock::{MockDispatch, MockPlatformBackend};
 use aero_platform::{
-    ApplyOutcome, BackendCapabilities, Clock, CommandToken, CoordSpace, MonitorInfo, PlatformError,
-    PlatformEvent, PlatformWindowHandle, Point, Rect, RpcPayload, SimClock, SimInstant, Size,
-    WindowCreationInfo,
+    ApplyOutcome, BackendCapabilities, Clock, CommandToken, CoordSpace, HideMethod, MonitorInfo,
+    PlatformError, PlatformEvent, PlatformWindowHandle, Point, RecoveryEntry, Rect, RpcPayload,
+    SimClock, SimInstant, Size, WindowCreationInfo,
 };
 
 fn test_monitor(id: &str, x: i32, w: i32, h: i32, scale: f64) -> MonitorInfo {
@@ -2282,5 +2284,144 @@ fn brain_with_macos_engine_aligns_zoom_wal_corner_park_handle_remap_and_desktop_
             .map(|wk| brain.world().windows()[wk].title.as_str()),
         Some("Zoom Tab 2"),
         "native tab remap MUST also propagate WindowTitleChanged to WorldState (`H5`)"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_restore_and_late_hides()
+{
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let hub = SubscriberHub::new();
+    let cfg = parse_config_str(
+        "config-version = 2\npersistent-workspaces = ['1', '2']\n[mode.main.binding]\n",
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            ..ParseOptions::default()
+        },
+    );
+    let handle = DaemonHandle::spawn_with_clock_origin_and_options(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: cfg.active_config().clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![MonitorInfo {
+                id: "m1".to_owned(),
+                name: "Primary".to_owned(),
+                is_primary: true,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 25, 1920, 1055),
+                coord_space: CoordSpace::Logical,
+                scale_factor: 2.0,
+                tiling_height_inset: 1,
+            }],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: false,
+        },
+        backend.clone(),
+        Arc::clone(&coordinator),
+        hub,
+        std::time::Instant::now(),
+        true,
+    );
+
+    let h1 = PlatformWindowHandle(501);
+    handle
+        .send_platform_event(PlatformEvent::WindowCreated {
+            info: WindowCreationInfo {
+                handle: h1,
+                pid: 42,
+                process_start_time: 10_000,
+                app_id: "com.apple.Safari".to_owned(),
+                app_name: "Safari".to_owned(),
+                title: "Doc".to_owned(),
+                frame: Rect::new(0, 25, 1920, 1054),
+                is_floating_default: false,
+                is_native_fullscreen: false,
+                is_minimized: false,
+            },
+            at: SimInstant(1),
+        })
+        .await;
+    let ans = aero_ipc::server::IpcServiceHandler::handle_rpc(
+        &handle,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "2".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        2,
+        false,
+    )
+    .await;
+    assert_eq!(ans.exit_code, 0);
+
+    // Wait briefly for the async Stage A/B plan to commit the hide into `coordinator`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while coordinator.current_recovery_entries().is_empty() && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(coordinator.current_recovery_entries().len(), 1);
+    assert!(backend.is_hidden(h1));
+
+    // C4 Step 2–3: stop actor without restore & mark coordinator shutting down (`H1`, `H9`).
+    handle.stop_actor_without_restore().await;
+    coordinator.wait_in_flight_idle().await;
+    assert!(
+        backend.is_hidden(h1),
+        "stop_actor_without_restore MUST NOT trigger inline restore before workers stop (`H9`)"
+    );
+
+    // Late post-quiesce `execute_plan_async` MUST abort cleanly without hiding `h2` (`H1`).
+    let h2 = PlatformWindowHandle(502);
+    let late_outcomes = Arc::clone(&coordinator)
+        .execute_plan_async(
+            aero_platform::DesiredLayoutPlan {
+                plan_id: 999,
+                wal_seq: 999,
+                topology_epoch: 1,
+                show_and_move: Vec::new(),
+                hides: vec![aero_platform::WindowHideOp {
+                    handle: h2,
+                    tx_gen: 999,
+                    topology_epoch: 1,
+                    method: HideMethod::CornerPark,
+                    park_position: Some(Point::new(1919, 1079)),
+                    restore_rect: Rect::new(0, 25, 800, 600),
+                }],
+                recovery_entries: vec![RecoveryEntry {
+                    handle: h2,
+                    pid: 42,
+                    process_start_time: 10_000,
+                    restore_rect: Rect::new(0, 25, 800, 600),
+                    parked_corner_pos: Some(Point::new(1919, 1079)),
+                    hide_method: HideMethod::CornerPark,
+                    taskbar_removed: false,
+                }],
+                focus: None,
+                suppress_focus_from_hiding: smallvec::SmallVec::new(),
+                warp_pointer: None,
+            },
+            Vec::new(),
+            100,
+        )
+        .await;
+    assert_eq!(late_outcomes, Vec::new());
+    assert!(
+        !backend.is_hidden(h2),
+        "late plan queued after wait_in_flight_idle MUST NOT hide windows (`H1`)"
     );
 }
