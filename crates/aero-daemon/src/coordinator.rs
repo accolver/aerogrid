@@ -10,7 +10,7 @@
 //! - **Stage C:** Dispatches `dispatch_warp_pointer` after target frames land, and runs a
 //!   non-blocking Phase-2 WAL prune removing newly visible windows from `recovery.json`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -63,6 +63,9 @@ pub struct PlanCoordinator {
     config: PlanCoordinatorConfig,
     /// Authoritative set of currently hidden windows persisted to `recovery.json`.
     hidden_entries: Mutex<BTreeMap<PlatformWindowHandle, RecoveryEntry>>,
+    /// Bounded ring of recent native-tab handle remaps `(watermark_plan_id, old, new)` applied
+    /// strictly to queued plans where `plan.plan_id <= watermark_plan_id` (`C5`, Review #2 `H2`).
+    recent_remaps: Mutex<VecDeque<(u64, PlatformWindowHandle, PlatformWindowHandle)>>,
     /// Highest `plan_id` accepted by the Brain; supersedes older queued plans.
     latest_plan_id: AtomicU64,
     /// Set once clean shutdown begins so queued/in-flight `execute_plan_async` tasks abort cleanly
@@ -92,6 +95,7 @@ impl PlanCoordinator {
             wal,
             config,
             hidden_entries: Mutex::new(BTreeMap::new()),
+            recent_remaps: Mutex::new(VecDeque::new()),
             latest_plan_id: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             stage_lock: tokio::sync::Mutex::new(()),
@@ -120,34 +124,126 @@ impl PlanCoordinator {
         }
     }
 
-    /// Remaps an active recovery entry handle (e.g., native tab `CGWindowID` remap) and persists
-    /// the updated WAL if that handle was hidden.
-    pub fn remap_handle(
+    /// Synchronous remap for deterministic L4 `SimClock` (`sync_plan_execution = true`) tests only.
+    pub fn remap_handle_sync(
         &self,
+        watermark_plan_id: u64,
         old_handle: PlatformWindowHandle,
         new_handle: PlatformWindowHandle,
         wal_seq: u64,
         monitors: Vec<WalMonitorEntry>,
         now_ms: u64,
     ) {
-        let updated = {
-            let Ok(mut guard) = self.hidden_entries.lock() else {
-                return;
-            };
-            if let Some(mut entry) = guard.remove(&old_handle) {
-                entry.handle = new_handle;
-                guard.insert(new_handle, entry);
-                Some(guard.values().cloned().collect::<Vec<_>>())
-            } else {
-                None
-            }
-        };
-        if let Some(entries) = updated {
+        self.record_recent_remap(watermark_plan_id, old_handle, new_handle);
+        if let Some(entries) = self.apply_remap_in_hidden_entries(old_handle, new_handle) {
             self.write_pruned_snapshot(entries, wal_seq, monitors, now_ms);
         }
     }
 
-    /// Prunes all tracked hidden entries and writes an empty WAL (used by `enable off`).
+    /// Off-Brain async handle remap serialized strictly under `stage_lock` (`C5`, `AGENTS.md §1.2`).
+    ///
+    /// Never performs filesystem I/O on the Brain actor thread and guarantees monotonic WAL
+    /// ordering against concurrent `execute_plan_async` Stage A/B writes.
+    pub async fn remap_handle_async(
+        self: Arc<Self>,
+        watermark_plan_id: u64,
+        old_handle: PlatformWindowHandle,
+        new_handle: PlatformWindowHandle,
+        wal_seq: u64,
+        monitors: Vec<WalMonitorEntry>,
+        now_ms: u64,
+    ) {
+        let _stage_guard = self.stage_lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        self.record_recent_remap(watermark_plan_id, old_handle, new_handle);
+        if let Some(entries) = self.apply_remap_in_hidden_entries(old_handle, new_handle) {
+            let payload = WalPayload {
+                schema_version: WAL_SCHEMA_VERSION,
+                daemon_pid: self.config.daemon_pid,
+                os_boot_id: self.config.os_boot_id.clone(),
+                wal_seq,
+                updated_at_ms: now_ms,
+                monitors,
+                entries,
+            };
+            if let Ok(doc) = WalDocument::seal(payload) {
+                let wal = Arc::clone(&self.wal);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = wal.prune_wal(&doc);
+                })
+                .await;
+            }
+        }
+    }
+
+    fn record_recent_remap(
+        &self,
+        watermark_plan_id: u64,
+        old_handle: PlatformWindowHandle,
+        new_handle: PlatformWindowHandle,
+    ) {
+        if let Ok(mut guard) = self.recent_remaps.lock() {
+            if guard.len() >= 64 {
+                let _ = guard.pop_front();
+            }
+            guard.push_back((watermark_plan_id, old_handle, new_handle));
+        }
+    }
+
+    fn apply_remap_in_hidden_entries(
+        &self,
+        old_handle: PlatformWindowHandle,
+        new_handle: PlatformWindowHandle,
+    ) -> Option<Vec<RecoveryEntry>> {
+        let mut guard = self.hidden_entries.lock().ok()?;
+        let mut entry = guard.remove(&old_handle)?;
+        entry.handle = new_handle;
+        guard.insert(new_handle, entry);
+        Some(guard.values().cloned().collect())
+    }
+
+    fn rewrite_plan_for_recent_remaps(&self, plan: &mut DesiredLayoutPlan) {
+        let remaps: Vec<(u64, PlatformWindowHandle, PlatformWindowHandle)> = self
+            .recent_remaps
+            .lock()
+            .map(|g| g.iter().copied().collect())
+            .unwrap_or_default();
+        if remaps.is_empty() {
+            return;
+        }
+        let plan_id = plan.plan_id;
+        // Only apply remaps recorded AFTER or AT `plan_id` (i.e. `plan_id <= watermark_plan_id`)
+        // so brand-new plans referencing a detached/reused native tab `CGWindowID` are NEVER hijacked (`H2`)!
+        let resolve = |mut h: PlatformWindowHandle| {
+            for &(watermark_plan_id, old, new) in &remaps {
+                if plan_id <= watermark_plan_id && h == old {
+                    h = new;
+                }
+            }
+            h
+        };
+        for op in &mut plan.show_and_move {
+            op.handle = resolve(op.handle);
+        }
+        for hide in &mut plan.hides {
+            hide.handle = resolve(hide.handle);
+        }
+        for entry in &mut plan.recovery_entries {
+            entry.handle = resolve(entry.handle);
+        }
+        if let Some(focus) = plan.focus.as_mut() {
+            if let Some(t) = focus.target {
+                focus.target = Some(resolve(t));
+            }
+        }
+        for h in &mut plan.suppress_focus_from_hiding {
+            *h = resolve(*h);
+        }
+    }
+
+    /// Prunes all tracked hidden entries and writes an empty WAL synchronously (sync test mode).
     pub fn prune_all_hidden(&self, wal_seq: u64, monitors: Vec<WalMonitorEntry>, now_ms: u64) {
         let had_any = {
             let Ok(mut guard) = self.hidden_entries.lock() else {
@@ -159,6 +255,45 @@ impl PlanCoordinator {
         };
         if had_any {
             self.write_pruned_snapshot(Vec::new(), wal_seq, monitors, now_ms);
+        }
+    }
+
+    /// Off-Brain async `prune_all_hidden` serialized under `stage_lock` (zero Brain disk I/O, `M1`).
+    pub async fn prune_all_hidden_async(
+        self: Arc<Self>,
+        wal_seq: u64,
+        monitors: Vec<WalMonitorEntry>,
+        now_ms: u64,
+    ) {
+        let _stage_guard = self.stage_lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let had_any = {
+            let Ok(mut guard) = self.hidden_entries.lock() else {
+                return;
+            };
+            let was_non_empty = !guard.is_empty();
+            guard.clear();
+            was_non_empty
+        };
+        if had_any {
+            let payload = WalPayload {
+                schema_version: WAL_SCHEMA_VERSION,
+                daemon_pid: self.config.daemon_pid,
+                os_boot_id: self.config.os_boot_id.clone(),
+                wal_seq,
+                updated_at_ms: now_ms,
+                monitors,
+                entries: Vec::new(),
+            };
+            if let Ok(doc) = WalDocument::seal(payload) {
+                let wal = Arc::clone(&self.wal);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = wal.prune_wal(&doc);
+                })
+                .await;
+            }
         }
     }
 
@@ -268,7 +403,7 @@ impl PlanCoordinator {
     /// can NEVER overtake each other, hide newly visible windows, or write stale WAL sequences.
     pub async fn execute_plan_async(
         self: Arc<Self>,
-        plan: DesiredLayoutPlan,
+        mut plan: DesiredLayoutPlan,
         monitors: Vec<WalMonitorEntry>,
         now_ms: u64,
     ) -> Vec<ApplyOutcome> {
@@ -279,6 +414,7 @@ impl PlanCoordinator {
         {
             return Vec::new();
         }
+        self.rewrite_plan_for_recent_remaps(&mut plan);
 
         let mut outcomes = Vec::new();
         let has_shows = !plan.show_and_move.is_empty();

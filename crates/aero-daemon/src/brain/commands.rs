@@ -1,20 +1,22 @@
 //! Full command execution table for [`DaemonBrain`] covering all 45 upstream + 2 operational
 //! commands (`TDD.md §5.1`, `§6.2`).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use aero_cli_args::{
     CallbackKind, CardinalOrDfsArg, CmdArgs, DirectionArg, ExitCode, FocusBoundariesActionArg,
     FocusBoundariesArg, FocusTargetArg, LayoutDescription, LogicalWorkspaceName, MonitorTargetArg,
-    MouseTarget, NextPrev, ParsedCmd, ResizeDimensionArg, ResizeUnitsArg, Shell, SplitArg,
-    ToggleArg, VolumeAction, WorkspaceTarget, parse_shell_commands,
+    MouseTarget, MoveBoundariesActionArg, NextPrev, ParsedCmd, ResizeDimensionArg, ResizeUnitsArg,
+    Shell, SplitArg, ToggleArg, VolumeAction, WorkspaceTarget, parse_shell_commands,
 };
 use aero_config::{ParseOptions, parse_config_str, resolve_monitor_description};
 use aero_core::{
     CardinalDirection, FocusBoundaries, FocusBoundariesAction, FocusOptions, FocusTarget,
-    LayoutToggleTarget, Manageability, MonitorTarget, Orientation, ResizeDimension, ResizeMode,
-    SplitOrientation, ToggleMode, WindowId, WindowKey, WindowPlacement, WorkspaceKey,
+    LayoutToggleTarget, Manageability, MonitorTarget, MoveBoundaries, MoveBoundariesAction,
+    MoveOptions, Orientation, ResizeDimension, ResizeMode, SplitOrientation, SwapOptions,
+    SwapTarget, ToggleMode, WindowId, WindowKey, WindowPlacement, WorkspaceKey,
 };
 use aero_platform::{BackendCapabilities, Point, VolumeOp};
 
@@ -25,6 +27,12 @@ use super::format_eval::{
 use super::{
     ActiveTransaction, CmdStepOutcome, DaemonBrain, PENDING_TRANSITION_TIMEOUT_US, PendingRpcKind,
 };
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedLiveFocus {
+    workspace: WorkspaceKey,
+    window: Option<WindowKey>,
+}
 
 impl DaemonBrain {
     /// Executes one leaf [`CmdArgs`] inside an active Lane-2 `ShellTransaction`.
@@ -43,7 +51,10 @@ impl DaemonBrain {
                 ),
             };
         }
-        if !self.enabled && !cmd.kind().is_allowed_when_disabled() {
+        if !self.enabled
+            && !cmd.kind().is_allowed_when_disabled()
+            && !matches!(cmd, CmdArgs::ListModes { .. })
+        {
             return CmdStepOutcome::Finished {
                 exit_code: ExitCode::Error.as_i32(),
                 stdout: String::new(),
@@ -221,69 +232,67 @@ impl DaemonBrain {
                 }
                 self.exec_focus_cmd(*target, *ignore_floating, *boundaries, *boundaries_action)
             }
-            CmdArgs::FocusBackAndForth => {
-                let Some(prev) = self.prev_focused_window else {
-                    return fail_outcome("No previously focused window");
-                };
-                if self.world.focus_window(prev, false) {
-                    ok_outcome(String::new())
-                } else {
-                    fail_outcome("Previously focused window is no longer focusable")
-                }
-            }
+            CmdArgs::FocusBackAndForth => self.exec_focus_back_and_forth(),
             CmdArgs::Move {
                 direction,
                 window_id,
-                ..
-            } => {
-                if let Err(err) = self.focus_explicit_window_if_set(*window_id, tx) {
-                    return fail_outcome(err);
-                }
-                result_bool_outcome(self.world.cmd_move(map_dir(*direction)))
-            }
+                boundaries,
+                boundaries_action,
+                fail_if_fullscreen,
+                fail_if_macos_native_fullscreen,
+            } => self.exec_move_cmd(
+                *direction,
+                *window_id,
+                *boundaries,
+                *boundaries_action,
+                *fail_if_fullscreen,
+                *fail_if_macos_native_fullscreen,
+                tx,
+            ),
             CmdArgs::JoinWith {
                 direction,
                 window_id,
             } => {
-                if let Err(err) = self.focus_explicit_window_if_set(*window_id, tx) {
-                    return fail_outcome(err);
-                }
-                result_bool_outcome(self.world.cmd_join_with(map_dir(*direction)))
+                let wk = match self.resolve_required_window(*window_id, tx) {
+                    Ok(wk) => wk,
+                    Err(err) => return fail_outcome(err),
+                };
+                result_bool_outcome(self.world.cmd_join_with_on(wk, map_dir(*direction)))
             }
             CmdArgs::Split { arg, window_id } => {
-                if let Err(err) = self.focus_explicit_window_if_set(*window_id, tx) {
-                    return fail_outcome(err);
-                }
+                let wk = match self.resolve_required_window(*window_id, tx) {
+                    Ok(wk) => wk,
+                    Err(err) => return fail_outcome(err),
+                };
                 let s = match arg {
                     SplitArg::Horizontal => SplitOrientation::Horizontal,
                     SplitArg::Vertical => SplitOrientation::Vertical,
                     SplitArg::Opposite => SplitOrientation::Opposite,
                 };
-                result_bool_outcome(self.world.cmd_split(s))
+                result_bool_outcome(self.world.cmd_split_on(wk, s))
             }
             CmdArgs::Swap {
-                target, window_id, ..
-            } => {
-                if let Err(err) = self.focus_explicit_window_if_set(*window_id, tx) {
-                    return fail_outcome(err);
-                }
-                let dir = match target {
-                    CardinalOrDfsArg::Direction(d) => map_dir(*d),
-                    CardinalOrDfsArg::Dfs(aero_cli_args::DfsNextPrev::DfsNext) => {
-                        CardinalDirection::Right
-                    }
-                    CardinalOrDfsArg::Dfs(aero_cli_args::DfsNextPrev::DfsPrev) => {
-                        CardinalDirection::Left
-                    }
-                };
-                result_bool_outcome(self.world.cmd_swap(dir))
-            }
+                target,
+                swap_focus,
+                wrap_around,
+                window_id,
+            } => self.exec_swap_cmd(*target, *swap_focus, *wrap_around, *window_id, tx),
             CmdArgs::Layout {
                 toggle_between,
                 window_id,
+                workspace,
+                root,
+                fail_if_noop,
                 for_next_detected_window,
-                ..
-            } => self.exec_layout_cmd(toggle_between, *window_id, *for_next_detected_window, tx),
+            } => self.exec_layout_cmd(
+                toggle_between,
+                *window_id,
+                workspace.as_ref(),
+                *root,
+                *fail_if_noop,
+                *for_next_detected_window,
+                tx,
+            ),
             CmdArgs::Resize {
                 dimension,
                 units,
@@ -305,20 +314,129 @@ impl DaemonBrain {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn exec_move_cmd(
+        &mut self,
+        direction: DirectionArg,
+        window_id: Option<u64>,
+        boundaries: FocusBoundariesArg,
+        boundaries_action: MoveBoundariesActionArg,
+        fail_if_fullscreen: bool,
+        fail_if_macos_native_fullscreen: bool,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        let wk = match self.resolve_required_window(window_id, tx) {
+            Ok(wk) => wk,
+            Err(err) => return fail_outcome(err),
+        };
+        if let Some(err) = self.check_window_fullscreen_guards(
+            wk,
+            fail_if_fullscreen,
+            fail_if_macos_native_fullscreen,
+        ) {
+            return fail_outcome(err);
+        }
+        let opts = MoveOptions {
+            boundaries: match boundaries {
+                FocusBoundariesArg::Workspace => MoveBoundaries::Workspace,
+                FocusBoundariesArg::AllMonitorsOuterFrame => MoveBoundaries::AllMonitorsOuterFrame,
+            },
+            boundaries_action: match boundaries_action {
+                MoveBoundariesActionArg::Stop => MoveBoundariesAction::Stop,
+                MoveBoundariesActionArg::Fail => MoveBoundariesAction::Fail,
+                MoveBoundariesActionArg::CreateImplicitContainer => {
+                    MoveBoundariesAction::CreateImplicitContainer
+                }
+            },
+        };
+        result_bool_outcome(self.world.cmd_move_on(wk, map_dir(direction), opts))
+    }
+
+    fn exec_swap_cmd(
+        &mut self,
+        target: CardinalOrDfsArg,
+        swap_focus: bool,
+        wrap_around: bool,
+        window_id: Option<u64>,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        let wk = match self.resolve_required_window(window_id, tx) {
+            Ok(wk) => wk,
+            Err(err) => return fail_outcome(err),
+        };
+        let st = match target {
+            CardinalOrDfsArg::Direction(d) => SwapTarget::Direction(map_dir(d)),
+            CardinalOrDfsArg::Dfs(aero_cli_args::DfsNextPrev::DfsNext) => SwapTarget::DfsNext,
+            CardinalOrDfsArg::Dfs(aero_cli_args::DfsNextPrev::DfsPrev) => SwapTarget::DfsPrev,
+        };
+        let opts = SwapOptions {
+            wrap_around,
+            swap_focus,
+        };
+        result_bool_outcome(self.world.cmd_swap_on(wk, st, opts))
+    }
+
+    fn exec_focus_back_and_forth(&mut self) -> CmdStepOutcome {
+        let Some((prev_ws_name, prev_wid)) = self.prev_live_focus.clone() else {
+            return fail_outcome("Prev window has been closed");
+        };
+        let cur_gf = self.world.global_focus();
+        let cur_ws_name = self.world.workspaces()[cur_gf.workspace].name.clone();
+        let cur_wid = cur_gf.window.map(|wk| self.world.windows()[wk].id);
+
+        // Resolve frozen focus identically to upstream `FrozenFocus.live` (`focus.swift:39-49`).
+        let existing_ws = self.world.workspace_by_name().get(&prev_ws_name).copied();
+        let resolved_win = prev_wid.and_then(|wid| {
+            let wk = self.world.window_by_id(wid)?;
+            let win_ws = self.world.window_workspace(wk)?;
+            (Some(win_ws) == existing_ws && self.world.windows()[wk].is_focusable_inhabited())
+                .then_some(wk)
+        });
+
+        if let Some(wk) = resolved_win {
+            if cur_gf.window == Some(wk) {
+                return fail_outcome("Prev window has been closed");
+            }
+            if self.world.focus_window(wk, false) {
+                return ok_outcome(String::new());
+            }
+            return fail_outcome("Previously focused window is no longer focusable");
+        }
+
+        // Fall back to focusing the previous workspace (including empty workspaces).
+        let fallback_wid = existing_ws
+            .and_then(|ws| self.world.most_recent_focusable_window(ws))
+            .map(|wk| self.world.windows()[wk].id);
+        if prev_ws_name == cur_ws_name && fallback_wid == cur_wid {
+            return fail_outcome("Prev window has been closed");
+        }
+        let _ = self.world.cmd_workspace(&prev_ws_name);
+        ok_outcome(String::new())
+    }
+
     fn check_focus_fullscreen_guards(
         &self,
         fail_if_fullscreen: bool,
         fail_if_macos_native_fullscreen: bool,
     ) -> Option<&'static str> {
         let wk = self.world.global_focus().window?;
-        let win = &self.world.windows()[wk];
+        self.check_window_fullscreen_guards(wk, fail_if_fullscreen, fail_if_macos_native_fullscreen)
+    }
+
+    fn check_window_fullscreen_guards(
+        &self,
+        wk: WindowKey,
+        fail_if_fullscreen: bool,
+        fail_if_macos_native_fullscreen: bool,
+    ) -> Option<&'static str> {
+        let win = self.world.windows().get(wk)?;
         if fail_if_fullscreen && win.is_fullscreen {
-            return Some("Focused window is fullscreen");
+            return Some("Target window is fullscreen");
         }
         if fail_if_macos_native_fullscreen
             && matches!(win.placement(), WindowPlacement::NativeFullscreen { .. })
         {
-            return Some("Focused window is in native fullscreen");
+            return Some("Target window is in native fullscreen");
         }
         None
     }
@@ -361,10 +479,14 @@ impl DaemonBrain {
         result_bool_outcome(self.world.cmd_focus(ft, opts))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_layout_cmd(
         &mut self,
         toggle_between: &[LayoutDescription],
         window_id: Option<u64>,
+        workspace: Option<&LogicalWorkspaceName>,
+        root: bool,
+        fail_if_noop: bool,
         for_next_detected_window: bool,
         tx: &ActiveTransaction,
     ) -> CmdStepOutcome {
@@ -372,23 +494,35 @@ impl DaemonBrain {
             self.next_window_layout_override = toggle_between.first().copied();
             return ok_outcome(String::new());
         }
-        if let Err(err) = self.focus_explicit_window_if_set(window_id, tx) {
-            return fail_outcome(err);
-        }
+        let resolved = match self.resolve_live_focus(window_id, workspace, tx) {
+            Ok(r) => r,
+            Err(err) => return fail_outcome(err),
+        };
+        let target_ws = resolved.workspace;
+        let target_win = if root { None } else { resolved.window };
+
         self.clear_all_clamped_windows();
         let mapped = map_layout_targets(toggle_between);
-        let res = self.world.cmd_layout(&mapped);
-        if let Some(wk) = self.world.global_focus().window {
-            if matches!(
-                self.world.windows()[wk].placement(),
-                WindowPlacement::Floating { .. }
-            ) {
+        let res = self
+            .world
+            .cmd_layout_on(target_ws, target_win, root, &mapped);
+        if let Some(wk) = target_win {
+            if self.world.windows().contains_key(wk)
+                && matches!(
+                    self.world.windows()[wk].placement(),
+                    WindowPlacement::Floating { .. }
+                )
+            {
                 if let Some(h) = self.world.windows()[wk].platform_handle() {
                     self.geometry_fsm.on_transition_to_floating(h);
                 }
             }
         }
-        result_bool_outcome(res)
+        match res {
+            Ok(false) if fail_if_noop => fail_outcome("Already in the requested layout mode"),
+            Ok(true | false) => ok_outcome(String::new()),
+            Err(err) => fail_outcome(err.to_string()),
+        }
     }
 
     fn exec_resize_cmd(
@@ -398,9 +532,10 @@ impl DaemonBrain {
         window_id: Option<u64>,
         tx: &ActiveTransaction,
     ) -> CmdStepOutcome {
-        if let Err(err) = self.focus_explicit_window_if_set(window_id, tx) {
-            return fail_outcome(err);
-        }
+        let wk = match self.resolve_required_window(window_id, tx) {
+            Ok(wk) => wk,
+            Err(err) => return fail_outcome(err),
+        };
         let dim = match dimension {
             ResizeDimensionArg::Width => ResizeDimension::Width,
             ResizeDimensionArg::Height => ResizeDimension::Height,
@@ -412,7 +547,7 @@ impl DaemonBrain {
             ResizeUnitsArg::Add(n) => ResizeMode::Add(i32::try_from(n).unwrap_or(i32::MAX)),
             ResizeUnitsArg::Subtract(n) => ResizeMode::Sub(i32::try_from(n).unwrap_or(i32::MAX)),
         };
-        result_bool_outcome(self.world.cmd_resize(dim, mode))
+        result_bool_outcome(self.world.cmd_resize_on(wk, dim, mode))
     }
 
     fn exec_workspace_monitor_cmd(
@@ -497,24 +632,17 @@ impl DaemonBrain {
                 wrap_around,
                 workspace,
             } => {
-                let prev_focus = self.world.global_focus();
-                if let Some(ws_name) = workspace {
-                    let _ = self.world.cmd_workspace(ws_name);
-                }
-                let out = match self.resolve_monitor_target(target, *wrap_around) {
-                    Ok(mt) => match self.world.cmd_move_workspace_to_monitor(mt) {
+                let target_ws = match self.resolve_live_focus(None, workspace.as_ref(), tx) {
+                    Ok(r) => r.workspace,
+                    Err(err) => return fail_outcome(err),
+                };
+                match self.resolve_monitor_target(target, *wrap_around) {
+                    Ok(mt) => match self.world.cmd_move_workspace_to_monitor_on(target_ws, mt) {
                         Ok(_) => ok_outcome(String::new()),
                         Err(err) => fail_outcome(err.to_string()),
                     },
                     Err(err) => fail_outcome(err),
-                };
-                if workspace.is_some() {
-                    let _ = self.world.focus_workspace(prev_focus.workspace);
-                    if let Some(pw) = prev_focus.window {
-                        let _ = self.world.focus_window(pw, false);
-                    }
                 }
-                out
             }
             _ => fail_outcome("Unreachable workspace/monitor command"),
         }
@@ -530,13 +658,18 @@ impl DaemonBrain {
         tx: &ActiveTransaction,
     ) -> CmdStepOutcome {
         let cur_ws = self.world.global_focus().workspace;
-        let Some(name) =
-            self.resolve_workspace_target(target, wrap_around, explicit_stdin, &tx.pipe_input)
-        else {
-            return fail_outcome("No target workspace available");
+        let name = match self.resolve_workspace_target(
+            cur_ws,
+            target,
+            wrap_around,
+            explicit_stdin,
+            &tx.pipe_input,
+        ) {
+            Ok(name) => name,
+            Err(err) => return fail_outcome(err),
         };
         if self.world.workspaces()[cur_ws].name == name {
-            if auto_back_and_forth {
+            if auto_back_and_forth && matches!(target, WorkspaceTarget::Direct(_)) {
                 return match self.world.cmd_workspace_back_and_forth() {
                     Ok(_) => ok_outcome(String::new()),
                     Err(err) => fail_outcome(err.to_string()),
@@ -562,39 +695,35 @@ impl DaemonBrain {
         explicit_stdin: Option<bool>,
         tx: &ActiveTransaction,
     ) -> CmdStepOutcome {
-        let prev_focus = self.world.global_focus();
-        let restore_prev_focus =
-            !focus_follows_window && (window_id.is_some() || tx.anchor_window.is_some());
-        if let Err(err) = self.focus_explicit_window_if_set(window_id, tx) {
-            return fail_outcome(err);
-        }
-        let Some(name) =
-            self.resolve_workspace_target(target, wrap_around, explicit_stdin, &tx.pipe_input)
-        else {
-            if restore_prev_focus {
-                self.restore_saved_focus(prev_focus);
-            }
-            return fail_outcome("No target workspace available");
+        let wk = match self.resolve_required_window(window_id, tx) {
+            Ok(wk) => wk,
+            Err(err) => return fail_outcome(err),
         };
-        let before_ws = self
-            .world
-            .global_focus()
-            .window
-            .and_then(|wk| self.world.window_workspace(wk));
-        let out = match self
-            .world
-            .cmd_move_node_to_workspace(&name, focus_follows_window)
-        {
-            Ok(after_ws) if before_ws == Some(after_ws) && fail_if_noop => {
-                fail_outcome("Window is already on target workspace")
+        let subject_ws = match self.world.window_workspace(wk) {
+            Some(ws) => ws,
+            None if target.is_relative() => {
+                return fail_outcome("Target window doesn't belong to any workspace");
             }
+            None => self.world.global_focus().workspace,
+        };
+        let name = match self.resolve_workspace_target(
+            subject_ws,
+            target,
+            wrap_around,
+            explicit_stdin,
+            &tx.pipe_input,
+        ) {
+            Ok(name) => name,
+            Err(err) => return fail_outcome(err),
+        };
+        match self
+            .world
+            .cmd_move_node_to_workspace_on(wk, &name, focus_follows_window, None)
+        {
+            Ok((_, false)) if fail_if_noop => fail_outcome("Window is already on target workspace"),
             Ok(_) => ok_outcome(String::new()),
             Err(err) => fail_outcome(err.to_string()),
-        };
-        if restore_prev_focus {
-            self.restore_saved_focus(prev_focus);
         }
-        out
     }
 
     fn exec_move_node_to_monitor(
@@ -606,60 +735,42 @@ impl DaemonBrain {
         fail_if_noop: bool,
         tx: &ActiveTransaction,
     ) -> CmdStepOutcome {
-        let prev_focus = self.world.global_focus();
-        let restore_prev_focus =
-            !focus_follows_window && (window_id.is_some() || tx.anchor_window.is_some());
-        if let Err(err) = self.focus_explicit_window_if_set(window_id, tx) {
-            return fail_outcome(err);
-        }
+        let wk = match self.resolve_required_window(window_id, tx) {
+            Ok(wk) => wk,
+            Err(err) => return fail_outcome(err),
+        };
+        let Some(cur_ws) = self.world.window_workspace(wk) else {
+            return fail_outcome("Target window is not part of tree");
+        };
+        let cur_mk = self.world.workspaces()[cur_ws].monitor();
         let mt = match self.resolve_monitor_target(target, wrap_around) {
             Ok(mt) => mt,
-            Err(err) => {
-                if restore_prev_focus {
-                    self.restore_saved_focus(prev_focus);
-                }
-                return fail_outcome(err);
-            }
+            Err(err) => return fail_outcome(err),
         };
-        let Some(target_mk) = self.resolve_monitor_key(mt) else {
-            if restore_prev_focus {
-                self.restore_saved_focus(prev_focus);
-            }
+        let Some(target_mk) = self.resolve_monitor_key_from(cur_mk, mt) else {
             return fail_outcome("Target monitor not found");
         };
-        let target_ws_name = self.world.workspaces()
-            [self.world.monitors()[target_mk].visible_workspace()]
-        .name
-        .clone();
-        let before_ws = self
-            .world
-            .global_focus()
-            .window
-            .and_then(|wk| self.world.window_workspace(wk));
-        let out = match self
-            .world
-            .cmd_move_node_to_workspace(&target_ws_name, focus_follows_window)
-        {
-            Ok(after_ws) if before_ws == Some(after_ws) && fail_if_noop => {
-                fail_outcome("Window is already on target monitor")
+        let target_ws = self.world.monitors()[target_mk].visible_workspace();
+        let target_ws_name = self.world.workspaces()[target_ws].name.clone();
+        let target_root = self.world.workspaces()[target_ws].root_tiling();
+        let insert_index = match target {
+            MonitorTargetArg::Direction(d) => {
+                let dir = map_dir(*d);
+                (dir.is_positive()
+                    && self.world.containers()[target_root].orientation == dir.orientation())
+                .then_some(0)
             }
+            _ => None,
+        };
+        match self.world.cmd_move_node_to_workspace_on(
+            wk,
+            &target_ws_name,
+            focus_follows_window,
+            insert_index,
+        ) {
+            Ok((_, false)) if fail_if_noop => fail_outcome("Window is already on target monitor"),
             Ok(_) => ok_outcome(String::new()),
             Err(err) => fail_outcome(err.to_string()),
-        };
-        if restore_prev_focus {
-            self.restore_saved_focus(prev_focus);
-        }
-        out
-    }
-
-    fn restore_saved_focus(&mut self, saved: aero_core::GlobalFocus) {
-        if self.world.workspaces().contains_key(saved.workspace) {
-            let _ = self.world.focus_workspace(saved.workspace);
-        }
-        if let Some(wk) = saved.window {
-            if self.world.windows().contains_key(wk) {
-                let _ = self.world.focus_window(wk, false);
-            }
         }
     }
 
@@ -671,15 +782,16 @@ impl DaemonBrain {
                 fail_if_noop,
                 window_id,
             } => {
-                if let Err(err) = self.focus_explicit_window_if_set(*window_id, tx) {
-                    return fail_outcome(err);
-                }
+                let wk = match self.resolve_required_window(*window_id, tx) {
+                    Ok(wk) => wk,
+                    Err(err) => return fail_outcome(err),
+                };
                 let mode = match toggle {
                     ToggleArg::On => ToggleMode::On,
                     ToggleArg::Off => ToggleMode::Off,
                     ToggleArg::Toggle => ToggleMode::Toggle,
                 };
-                match self.world.cmd_fullscreen(mode, *no_outer_gaps) {
+                match self.world.cmd_fullscreen_on(wk, mode, *no_outer_gaps) {
                     Ok(false) if *fail_if_noop => fail_outcome("Fullscreen state unchanged"),
                     Ok(true | false) => ok_outcome(String::new()),
                     Err(err) => fail_outcome(err.to_string()),
@@ -691,7 +803,7 @@ impl DaemonBrain {
             } => self.exec_close_cmd(*quit_if_last_window, *window_id, tx),
             CmdArgs::CloseAllWindowsButCurrent {
                 quit_if_last_window,
-            } => self.exec_close_all_but_current(*quit_if_last_window),
+            } => self.exec_close_all_but_current(*quit_if_last_window, tx),
             CmdArgs::MoveMouse {
                 target,
                 fail_if_noop,
@@ -723,8 +835,9 @@ impl DaemonBrain {
         {
             return fail_outcome("Platform backend does not support NATIVE_FULLSCREEN");
         }
-        let Some(wk) = self.resolve_target_window(window_id, tx) else {
-            return fail_outcome("No target window for native-fullscreen");
+        let wk = match self.resolve_required_window(window_id, tx) {
+            Ok(wk) => wk,
+            Err(err) => return fail_outcome(err),
         };
         let win = &self.world.windows()[wk];
         if win.is_pending_close() {
@@ -774,8 +887,9 @@ impl DaemonBrain {
         {
             return fail_outcome("Platform backend does not support NATIVE_MINIMIZE");
         }
-        let Some(wk) = self.resolve_target_window(window_id, tx) else {
-            return fail_outcome("No target window for native-minimize");
+        let wk = match self.resolve_required_window(window_id, tx) {
+            Ok(wk) => wk,
+            Err(err) => return fail_outcome(err),
         };
         let win = &self.world.windows()[wk];
         if win.is_pending_close() {
@@ -813,8 +927,9 @@ impl DaemonBrain {
         window_id: Option<u64>,
         tx: &ActiveTransaction,
     ) -> CmdStepOutcome {
-        let Some(wk) = self.resolve_target_window(window_id, tx) else {
-            return fail_outcome("No target window to close");
+        let wk = match self.resolve_required_window(window_id, tx) {
+            Ok(wk) => wk,
+            Err(err) => return fail_outcome(err),
         };
         let win = &self.world.windows()[wk];
         let pid = win.pid;
@@ -835,30 +950,53 @@ impl DaemonBrain {
         }
     }
 
-    fn exec_close_all_but_current(&mut self, quit_if_last_window: bool) -> CmdStepOutcome {
-        let ws = self.world.global_focus().workspace;
-        let keep = self.world.global_focus().window;
+    fn exec_close_all_but_current(
+        &mut self,
+        quit_if_last_window: bool,
+        tx: &ActiveTransaction,
+    ) -> CmdStepOutcome {
+        let resolved = match self.resolve_live_focus(None, None, tx) {
+            Ok(r) => r,
+            Err(err) => return fail_outcome(err),
+        };
+        let Some(keep) = resolved.window else {
+            return fail_outcome("Empty workspace");
+        };
+        let ws = resolved.workspace;
         let targets: Vec<(WindowKey, aero_platform::PlatformWindowHandle)> = self
             .world
             .windows()
             .iter()
             .filter(|&(wk, w)| {
-                Some(wk) != keep
+                wk != keep
                     && w.is_focusable_inhabited()
                     && self.world.window_workspace(wk) == Some(ws)
             })
             .filter_map(|(wk, w)| w.platform_handle().map(|h| (wk, h)))
             .collect();
+        if targets.is_empty() {
+            return ok_outcome(String::new());
+        }
+        let sentinel = self.alloc_cmd_token();
+        let mut remaining = BTreeMap::new();
         for (wk, handle) in targets {
             self.world.mark_pending_close(
                 wk,
                 self.now.saturating_add_us(PENDING_TRANSITION_TIMEOUT_US),
             );
             let tok = self.alloc_cmd_token();
+            remaining.insert(tok, wk);
             self.backend
                 .close_window_async(tok, handle, quit_if_last_window);
         }
-        ok_outcome(String::new())
+        CmdStepOutcome::Suspend {
+            token: sentinel,
+            kind: PendingRpcKind::CloseBatch {
+                remaining,
+                any_failed: false,
+            },
+            pid_hint: None,
+        }
     }
 
     fn exec_move_mouse_cmd(&mut self, target: MouseTarget, fail_if_noop: bool) -> CmdStepOutcome {
@@ -911,11 +1049,11 @@ impl DaemonBrain {
         }
         let op = match action {
             VolumeAction::Up => VolumeOp::Up {
-                step: 5,
+                step_bps: VolumeOp::STANDARD_STEP_BPS,
                 show_gui: gui,
             },
             VolumeAction::Down => VolumeOp::Down {
-                step: 5,
+                step_bps: VolumeOp::STANDARD_STEP_BPS,
                 show_gui: gui,
             },
             VolumeAction::Set(percent) => VolumeOp::Set {
@@ -949,13 +1087,20 @@ impl DaemonBrain {
                 ok_outcome(lines.join("\n"))
             }
             CmdArgs::DebugWindows { window_id } => {
-                let Some(wk) = self.resolve_target_window(*window_id, tx) else {
-                    let mut out = String::new();
-                    if !self.unmanageable_handles.is_empty() {
-                        let _ =
-                            write!(out, "unmanageable_handles: {:?}", self.unmanageable_handles);
+                let wk = match self.resolve_optional_window(*window_id, tx) {
+                    Ok(Some(wk)) => wk,
+                    Ok(None) => {
+                        let mut out = String::new();
+                        if !self.unmanageable_handles.is_empty() {
+                            let _ = write!(
+                                out,
+                                "unmanageable_handles: {:?}",
+                                self.unmanageable_handles
+                            );
+                        }
+                        return ok_outcome(out);
                     }
-                    return ok_outcome(out);
+                    Err(err) => return fail_outcome(err),
                 };
                 let win = &self.world.windows()[wk];
                 let pid = win.pid;
@@ -1028,42 +1173,42 @@ impl DaemonBrain {
             CmdArgs::Eval {
                 use_stdin,
                 shell_expr,
-            } => {
-                let expr = if *use_stdin {
-                    tx.pipe_input.as_str()
-                } else {
-                    shell_expr.as_str()
-                };
-                match parse_shell_commands(expr, false, false) {
-                    ParsedCmd::Cmd(sub_shell) => CmdStepOutcome::PushShell {
-                        shell: sub_shell,
-                        anchor_window: None,
-                        anchor_workspace: None,
-                        increment_depth: true,
-                    },
-                    ParsedCmd::Help(help) => ok_outcome(help),
-                    ParsedCmd::Failure { msg, .. } => fail_outcome(msg),
-                }
-            }
+            } => match parse_shell_commands(shell_expr, false, false) {
+                ParsedCmd::Cmd(sub_shell) => CmdStepOutcome::PushShell {
+                    shell: sub_shell,
+                    anchor_window: None,
+                    anchor_workspace: None,
+                    preserve_stdin: *use_stdin,
+                    increment_depth: true,
+                },
+                ParsedCmd::Help(_) => fail_outcome("--help is not supported inside eval command"),
+                ParsedCmd::Failure { msg, .. } => fail_outcome(msg),
+            },
             CmdArgs::TriggerBinding { mode, binding } => {
                 let Some(mode_cfg) = self.config.modes.get(mode) else {
                     return fail_outcome(format!("Unknown mode '{mode}'"));
                 };
-                let Some(binding) = mode_cfg.bindings.get(binding) else {
+                let Some(found) = mode_cfg
+                    .bindings
+                    .values()
+                    .find(|b| b.description_with_key_notation == *binding)
+                    .or_else(|| mode_cfg.bindings.get(binding))
+                else {
                     return fail_outcome(format!("Unknown binding '{binding}' in mode '{mode}'"));
                 };
                 CmdStepOutcome::PushShell {
-                    shell: binding.commands.clone(),
+                    shell: found.commands.clone(),
                     anchor_window: None,
                     anchor_workspace: None,
+                    preserve_stdin: true,
                     increment_depth: true,
                 }
             }
             CmdArgs::RunCallback {
                 callback,
+                for_every_window,
                 window_id,
-                ..
-            } => self.exec_run_callback_cmd(*callback, *window_id, tx),
+            } => self.exec_run_callback_cmd(*callback, *for_every_window, *window_id, tx),
             CmdArgs::Subscribe { .. } | CmdArgs::RecoverWindows | CmdArgs::InstallBridge { .. } => {
                 fail_outcome(format!(
                     "'{}' is handled at the transport/CLI layer",
@@ -1081,13 +1226,17 @@ impl DaemonBrain {
         args: &[Vec<aero_cli_args::InterToken<aero_cli_args::InterVar>>],
         tx: &ActiveTransaction,
     ) -> CmdStepOutcome {
+        let resolved = match self.resolve_live_focus(window_id, None, tx) {
+            Ok(r) => r,
+            Err(err) => return fail_outcome(err),
+        };
+        let wk = resolved.window;
+        let ws = resolved.workspace;
         let ctx = FormatContext {
             world: &self.world,
             profile: self.profile,
             during_startup: self.during_startup,
         };
-        let wk = self.resolve_target_window(window_id, tx);
-        let ws = self.resolve_workspace(None, tx);
         match format_echo_args(&ctx, wk, ws, args) {
             Ok(rendered) => CmdStepOutcome::Finished {
                 exit_code: 0,
@@ -1105,6 +1254,7 @@ impl DaemonBrain {
     fn exec_run_callback_cmd(
         &mut self,
         callback: CallbackKind,
+        for_every_window: bool,
         window_id: Option<u64>,
         tx: &ActiveTransaction,
     ) -> CmdStepOutcome {
@@ -1113,19 +1263,60 @@ impl DaemonBrain {
                 shell: self.config.on_focus_changed.clone(),
                 anchor_window: window_id.map(WindowId),
                 anchor_workspace: None,
+                preserve_stdin: true,
                 increment_depth: true,
             },
             CallbackKind::OnFocusedMonitorChanged => CmdStepOutcome::PushShell {
                 shell: self.config.on_focused_monitor_changed.clone(),
                 anchor_window: None,
                 anchor_workspace: None,
+                preserve_stdin: true,
                 increment_depth: true,
             },
+            CallbackKind::OnWindowDetected if for_every_window => {
+                let mut windows: Vec<(WindowId, WindowKey)> = self
+                    .world
+                    .windows()
+                    .iter()
+                    .filter(|(_, w)| w.is_focusable_inhabited())
+                    .map(|(wk, w)| (w.id, wk))
+                    .collect();
+                windows.sort_by_key(|&(wid, _)| wid);
+                let ctx = FormatContext {
+                    world: &self.world,
+                    profile: self.profile,
+                    during_startup: self.during_startup,
+                };
+                let mut items = Vec::new();
+                for (wid, wk) in windows {
+                    let mut runs = Vec::new();
+                    for cb in &self.config.on_window_detected {
+                        if super::format_eval::callback_matches_window(&ctx, cb, wk) {
+                            runs.push(cb.run.clone());
+                            if !cb.check_further_callbacks {
+                                break;
+                            }
+                        }
+                    }
+                    if !runs.is_empty() {
+                        items.push((wid, Shell::Seq(runs)));
+                    }
+                }
+                if items.is_empty() {
+                    ok_outcome(String::new())
+                } else {
+                    CmdStepOutcome::PushAnchoredShells {
+                        items,
+                        increment_depth: true,
+                    }
+                }
+            }
             CallbackKind::OnWindowDetected => {
                 // Execute matching `[[on-window-detected]]` rules inline on `tx.frames` (enforcing
                 // `MAX_TX_RECURSION_DEPTH = 16`) without filtering by `fired_window_callbacks`!
-                let Some(wk) = self.resolve_target_window(window_id, tx) else {
-                    return ok_outcome(String::new());
+                let wk = match self.resolve_required_window(window_id, tx) {
+                    Ok(wk) => wk,
+                    Err(err) => return fail_outcome(err),
                 };
                 let wid = self.world.windows()[wk].id;
                 let ctx = FormatContext {
@@ -1149,6 +1340,7 @@ impl DaemonBrain {
                         shell: Shell::Seq(runs),
                         anchor_window: Some(wid),
                         anchor_workspace: None,
+                        preserve_stdin: true,
                         increment_depth: true,
                     }
                 }
@@ -1165,7 +1357,11 @@ impl DaemonBrain {
         negate: bool,
         tx: &ActiveTransaction,
     ) -> CmdStepOutcome {
-        let wk = self.resolve_target_window(None, tx);
+        let resolved = match self.resolve_live_focus(None, None, tx) {
+            Ok(r) => r,
+            Err(err) => return fail_outcome(err),
+        };
+        let wk = resolved.window;
         if matches!(
             lhs,
             aero_cli_args::FormatVar::Window(aero_cli_args::WindowFormatVar::WindowTitle)
@@ -1196,7 +1392,7 @@ impl DaemonBrain {
             profile: self.profile,
             during_startup: self.during_startup,
         };
-        let ws = self.resolve_workspace(None, tx);
+        let ws = resolved.workspace;
         match eval_test_predicate(&ctx, wk, ws, lhs, op, rhs, negate) {
             Ok(true) => ok_outcome(String::new()),
             Ok(false) => CmdStepOutcome::Finished {
@@ -1256,11 +1452,13 @@ impl DaemonBrain {
             } else {
                 self.config.modes.keys().next().cloned()
             };
+            self.sync_tray_state();
             if let Some(mode_name) = restore_mode {
                 return self.exec_mode_cmd(&mode_name);
             }
             ok_outcome(String::new())
         } else {
+            self.abort_active_user_drag();
             // Non-blocking disable (`TDD.md §5.1`, `AGENTS.md §1.2`):
             // Clear the reload-race hash so re-enabling later watches future edits without
             // retroactively auto-reloading edits written while disabled.
@@ -1273,6 +1471,7 @@ impl DaemonBrain {
             // 3. Ungrab OS hotkeys & emit `ModeChanged { mode: None }`!
             self.active_mode = None;
             let tok = self.alloc_cmd_token();
+            self.pending_bg_rpc_tokens.insert(tok);
             self.backend.set_active_bindings_async(
                 tok,
                 "",
@@ -1283,6 +1482,7 @@ impl DaemonBrain {
             );
             self.hub
                 .publish(&aero_ipc::ServerEvent::ModeChanged { mode: None });
+            self.sync_tray_state();
             ok_outcome(String::new())
         }
     }
@@ -1386,12 +1586,14 @@ impl DaemonBrain {
             self.last_loaded_config_hash = Some(loaded.content_hash);
             self.config_generation = self.config_generation.saturating_add(1);
             self.sync_runtime_backend_config();
+            self.sync_start_at_login(false);
             self.clear_all_clamped_windows();
             self.world.gc_and_sync_workspaces();
             self.world.refresh_model();
 
-            // Repair active_mode and re-bind OS hotkeys ONLY when enabled (`H2`).
+            // Repair active_mode and re-bind OS hotkeys ONLY when enabled (`H2`, `M1 #8`).
             if self.enabled {
+                let prev_mode = self.active_mode.clone();
                 let target_mode = self
                     .active_mode
                     .as_ref()
@@ -1405,6 +1607,11 @@ impl DaemonBrain {
                     })
                     .or_else(|| self.config.modes.keys().next().cloned());
                 self.active_mode.clone_from(&target_mode);
+                if prev_mode != target_mode {
+                    self.hub.publish(&aero_ipc::ServerEvent::ModeChanged {
+                        mode: target_mode.clone(),
+                    });
+                }
                 if let Some(ref mode_name) = target_mode {
                     let keymap = self
                         .config
@@ -1417,10 +1624,12 @@ impl DaemonBrain {
                             bindings: Vec::new(),
                         });
                     let tok = self.alloc_cmd_token();
+                    self.pending_bg_rpc_tokens.insert(tok);
                     self.backend
                         .set_active_bindings_async(tok, mode_name, Arc::new(keymap));
                 }
             }
+            self.sync_tray_state();
         }
 
         CmdStepOutcome::Finished {
@@ -1444,7 +1653,7 @@ impl DaemonBrain {
         let rect = match target {
             MouseTarget::MonitorLazyCenter | MouseTarget::MonitorForceCenter => {
                 let mk = self.world.workspaces()[gf.workspace].monitor();
-                self.world.monitors()[mk].info.work_area
+                self.world.monitors()[mk].info.rect
             }
             MouseTarget::WindowLazyCenter | MouseTarget::WindowForceCenter => {
                 let Some(wk) = gf.window else {
@@ -1476,40 +1685,93 @@ impl DaemonBrain {
         (0, String::new())
     }
 
-    fn resolve_target_window(
+    /// Unified strict target resolver matching upstream `cmdResolveTargetOrReportError.swift:10-37`
+    /// (`--window-id` -> `--workspace` -> `AEROSPACE_WINDOW_ID` -> `AEROSPACE_WORKSPACE` -> `global_focus`).
+    /// Never silently falls back to `global_focus` when an explicit/env window or workspace ID is stale (`H3`, `H4`).
+    fn resolve_live_focus(
+        &self,
+        explicit_window_id: Option<u64>,
+        explicit_workspace: Option<&LogicalWorkspaceName>,
+        tx: &ActiveTransaction,
+    ) -> Result<ResolvedLiveFocus, String> {
+        if let Some(id) = explicit_window_id {
+            let wk = self
+                .world
+                .window_by_id(WindowId(id))
+                .ok_or_else(|| format!("Window {id} not found"))?;
+            if self.world.windows()[wk].is_pending_close() {
+                return Err(format!("Window {id} is pending close"));
+            }
+            let ws = self
+                .world
+                .window_workspace(wk)
+                .ok_or_else(|| format!("Window {id} doesn't belong to any workspace"))?;
+            return Ok(ResolvedLiveFocus {
+                workspace: ws,
+                window: Some(wk),
+            });
+        }
+        if let Some(ws_name) = explicit_workspace {
+            let &ws = self
+                .world
+                .workspace_by_name()
+                .get(ws_name)
+                .ok_or_else(|| format!("Workspace '{ws_name}' not found"))?;
+            return Ok(ResolvedLiveFocus {
+                workspace: ws,
+                window: self.world.most_recent_focusable_window(ws),
+            });
+        }
+        if let Some(id) = tx.anchor_window {
+            let wk = self.world.window_by_id(id).ok_or_else(|| {
+                format!(
+                    "Invalid window-id {} specified in AEROSPACE_WINDOW_ID",
+                    id.0
+                )
+            })?;
+            if self.world.windows()[wk].is_pending_close() {
+                return Err(format!("Window {} is pending close", id.0));
+            }
+            let ws = self
+                .world
+                .window_workspace(wk)
+                .ok_or_else(|| format!("Window {} doesn't belong to any workspace", id.0))?;
+            return Ok(ResolvedLiveFocus {
+                workspace: ws,
+                window: Some(wk),
+            });
+        }
+        if let Some(ref ws_name) = tx.anchor_workspace {
+            let &ws = self.world.workspace_by_name().get(ws_name).ok_or_else(|| {
+                format!("Invalid workspace '{ws_name}' specified in AEROSPACE_WORKSPACE")
+            })?;
+            return Ok(ResolvedLiveFocus {
+                workspace: ws,
+                window: self.world.most_recent_focusable_window(ws),
+            });
+        }
+        let gf = self.world.global_focus();
+        Ok(ResolvedLiveFocus {
+            workspace: gf.workspace,
+            window: gf.window,
+        })
+    }
+
+    fn resolve_optional_window(
         &self,
         explicit_id: Option<u64>,
         tx: &ActiveTransaction,
-    ) -> Option<WindowKey> {
-        if let Some(id) = explicit_id {
-            return self.world.window_by_id(WindowId(id));
-        }
-        if let Some(id) = tx.anchor_window {
-            if let Some(wk) = self.world.window_by_id(id) {
-                if !self.world.windows()[wk].is_pending_close() {
-                    return Some(wk);
-                }
-            }
-        }
-        self.world.global_focus().window
+    ) -> Result<Option<WindowKey>, String> {
+        Ok(self.resolve_live_focus(explicit_id, None, tx)?.window)
     }
 
-    fn focus_explicit_window_if_set(
-        &mut self,
+    fn resolve_required_window(
+        &self,
         explicit_id: Option<u64>,
         tx: &ActiveTransaction,
-    ) -> Result<(), String> {
-        let want_id = explicit_id.map(WindowId).or(tx.anchor_window);
-        if let Some(id) = want_id {
-            let wk = self
-                .world
-                .window_by_id(id)
-                .ok_or_else(|| format!("Window {} not found", id.0))?;
-            if !self.world.focus_window(wk, false) {
-                return Err(format!("Window {} is not focusable", id.0));
-            }
-        }
-        Ok(())
+    ) -> Result<WindowKey, String> {
+        self.resolve_optional_window(explicit_id, tx)?
+            .ok_or_else(|| "No window is focused".to_owned())
     }
 
     fn resolve_workspace(
@@ -1527,62 +1789,68 @@ impl DaemonBrain {
 
     fn resolve_workspace_target(
         &self,
+        current_ws: WorkspaceKey,
         target: &WorkspaceTarget,
         wrap_around: bool,
         explicit_stdin: Option<bool>,
         stdin: &str,
-    ) -> Option<LogicalWorkspaceName> {
+    ) -> Result<LogicalWorkspaceName, String> {
         match target {
-            WorkspaceTarget::Direct(name) => Some(name.clone()),
+            WorkspaceTarget::Direct(name) => Ok(name.clone()),
             WorkspaceTarget::Relative(rel) => {
-                let candidates: Vec<LogicalWorkspaceName> = match explicit_stdin {
-                    Some(true) => stdin
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .filter_map(|l| LogicalWorkspaceName::parse(l).ok())
-                        .collect(),
-                    Some(false) => self.world.workspace_by_name().keys().cloned().collect(),
-                    None => {
-                        let from_pipe: Vec<_> = stdin
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .filter_map(|l| LogicalWorkspaceName::parse(l).ok())
-                            .collect();
-                        if from_pipe.is_empty() {
-                            self.world.workspace_by_name().keys().cloned().collect()
-                        } else {
-                            from_pipe
-                        }
+                // Match upstream `WorkspaceCmdArgs.swift:42`: `explicitStdinFlag ?? false` (`M5`).
+                let use_stdin = explicit_stdin.unwrap_or(false);
+                let candidates: Vec<LogicalWorkspaceName> = if use_stdin {
+                    let mut parsed = Vec::new();
+                    for tok in stdin.split_whitespace() {
+                        parsed.push(
+                            LogicalWorkspaceName::parse(tok)
+                                .map_err(|err| format!("Invalid workspace '{tok}': {err}"))?,
+                        );
                     }
+                    parsed
+                } else {
+                    let cur_mon = self.world.workspaces()[current_ws].monitor();
+                    let mut on_mon: Vec<LogicalWorkspaceName> = self
+                        .world
+                        .workspace_by_name()
+                        .iter()
+                        .filter(|&(_, &ws)| {
+                            ws == current_ws || self.world.workspaces()[ws].monitor() == cur_mon
+                        })
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    on_mon.sort();
+                    on_mon.dedup();
+                    on_mon
                 };
                 if candidates.is_empty() {
-                    return None;
+                    return Err("The list of workspaces is empty".to_owned());
                 }
-                let cur_name = &self.world.workspaces()[self.world.global_focus().workspace].name;
-                let idx = candidates.iter().position(|n| n == cur_name).unwrap_or(0);
-                let next_idx = match rel {
-                    NextPrev::Next => {
-                        if idx + 1 < candidates.len() {
-                            idx + 1
-                        } else if wrap_around {
-                            0
-                        } else {
-                            idx
-                        }
-                    }
-                    NextPrev::Prev => {
-                        if idx > 0 {
-                            idx - 1
-                        } else if wrap_around {
-                            candidates.len() - 1
-                        } else {
-                            0
-                        }
-                    }
+                let cur_name = &self.world.workspaces()[current_ws].name;
+                let step = match rel {
+                    NextPrev::Next => 1isize,
+                    NextPrev::Prev => -1isize,
                 };
-                candidates.get(next_idx).cloned()
+                let next_idx: isize = candidates
+                    .iter()
+                    .position(|n| n == cur_name)
+                    .map_or(0, |idx| {
+                        isize::try_from(idx).unwrap_or(0).saturating_add(step)
+                    });
+                let len = isize::try_from(candidates.len()).unwrap_or(isize::MAX);
+                if (0..len).contains(&next_idx) {
+                    let u = usize::try_from(next_idx).unwrap_or(0);
+                    Ok(candidates[u].clone())
+                } else if wrap_around {
+                    let wrapped = next_idx.rem_euclid(len);
+                    let u = usize::try_from(wrapped).unwrap_or(0);
+                    Ok(candidates[u].clone())
+                } else if next_idx >= len {
+                    Err("Reached the end of the supplied workspaces list".to_owned())
+                } else {
+                    Err("Reached the beginning of the supplied workspaces list".to_owned())
+                }
             }
         }
     }
@@ -1622,10 +1890,13 @@ impl DaemonBrain {
         }
     }
 
-    fn resolve_monitor_key(&self, target: MonitorTarget) -> Option<aero_core::MonitorKey> {
-        let cur_mk = self.world.workspaces()[self.world.global_focus().workspace].monitor();
+    fn resolve_monitor_key_from(
+        &self,
+        origin: aero_core::MonitorKey,
+        target: MonitorTarget,
+    ) -> Option<aero_core::MonitorKey> {
         let order = self.world.monitor_order();
-        let cur_idx = order.iter().position(|&k| k == cur_mk)?;
+        let cur_idx = order.iter().position(|&k| k == origin)?;
         match target {
             MonitorTarget::Index(i) => order.get(i).copied(),
             MonitorTarget::Next { wrap } => {
@@ -1647,7 +1918,7 @@ impl DaemonBrain {
                 }
             }
             MonitorTarget::Direction { dir, wrap } => {
-                aero_core::focus::find_monitor_in_direction(&self.world, cur_mk, dir, wrap)
+                aero_core::focus::find_monitor_in_direction(&self.world, origin, dir, wrap)
             }
         }
     }
@@ -1674,34 +1945,21 @@ const fn map_dir(dir: DirectionArg) -> CardinalDirection {
 }
 
 fn map_layout_targets(descs: &[LayoutDescription]) -> Vec<LayoutToggleTarget> {
-    let mut out = Vec::with_capacity(descs.len());
-    for &d in descs {
-        match d {
-            LayoutDescription::Tiles => out.push(LayoutToggleTarget::Tiles),
-            LayoutDescription::Accordion => out.push(LayoutToggleTarget::Accordion),
-            LayoutDescription::Horizontal => out.push(LayoutToggleTarget::Horizontal),
-            LayoutDescription::Vertical => out.push(LayoutToggleTarget::Vertical),
-            LayoutDescription::HTiles => {
-                out.push(LayoutToggleTarget::Horizontal);
-                out.push(LayoutToggleTarget::Tiles);
-            }
-            LayoutDescription::VTiles => {
-                out.push(LayoutToggleTarget::Vertical);
-                out.push(LayoutToggleTarget::Tiles);
-            }
-            LayoutDescription::HAccordion => {
-                out.push(LayoutToggleTarget::Horizontal);
-                out.push(LayoutToggleTarget::Accordion);
-            }
-            LayoutDescription::VAccordion => {
-                out.push(LayoutToggleTarget::Vertical);
-                out.push(LayoutToggleTarget::Accordion);
-            }
-            LayoutDescription::Tiling => out.push(LayoutToggleTarget::Tiling),
-            LayoutDescription::Floating => out.push(LayoutToggleTarget::Floating),
-        }
-    }
-    out
+    descs
+        .iter()
+        .map(|&d| match d {
+            LayoutDescription::Tiles => LayoutToggleTarget::Tiles,
+            LayoutDescription::Accordion => LayoutToggleTarget::Accordion,
+            LayoutDescription::Horizontal => LayoutToggleTarget::Horizontal,
+            LayoutDescription::Vertical => LayoutToggleTarget::Vertical,
+            LayoutDescription::HTiles => LayoutToggleTarget::HTiles,
+            LayoutDescription::VTiles => LayoutToggleTarget::VTiles,
+            LayoutDescription::HAccordion => LayoutToggleTarget::HAccordion,
+            LayoutDescription::VAccordion => LayoutToggleTarget::VAccordion,
+            LayoutDescription::Tiling => LayoutToggleTarget::Tiling,
+            LayoutDescription::Floating => LayoutToggleTarget::Floating,
+        })
+        .collect()
 }
 
 fn result_bool_outcome<E: std::fmt::Display>(res: Result<bool, E>) -> CmdStepOutcome {

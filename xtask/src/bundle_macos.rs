@@ -1,48 +1,109 @@
-//! macOS `.app` bundle staging and strictly inside-out `codesign` helper (`cargo xtask bundle-macos`).
+//! macOS `.app` bundle staging, universal `lipo`, `otool -L` linkage audit, strictly inside-out
+//! `codesign`, `.app`-first Apple notarization & stapling, `.dmg` packaging, and Homebrew Cask
+//! generation (`cargo xtask bundle-macos`).
 //!
-//! Produces `AeroSpaceRS.app` matching `TDD.md §10.2, §11` and `AGENTS.md §4`:
-//! - `Contents/Info.plist` (`CFBundleExecutable = AeroSpaceRS`, `LSUIElement = true`)
-//! - `Contents/MacOS/AeroSpaceRS` (copied from `aerospaced`)
-//! - `Contents/MacOS/aerospaced-watchdog` (zero-AX/zero-AppKit Layer-2 pipe monitor)
-//! - `Contents/MacOS/aerospace` (thin IPC CLI)
-//! - Signed strictly **inside-out** (`aerospaced-watchdog` -> `aerospace` -> `AeroSpaceRS.app`)
-//!   using `/usr/bin/codesign` (NEVER `--deep`, `AGENTS.md §4`) and verified via
-//!   `/usr/bin/codesign --verify --strict --verbose=2`.
+//! Pipeline order (`TDD.md §10.2, §11`, `AGENTS.md §4`, Review #1 `C7`):
+//! 1. Optional universal binary merge via `/usr/bin/lipo -create` + `-info` (STRICTLY BEFORE signing)
+//! 2. Stage `AeroSpaceRS.app` (`Contents/Info.plist`, `AeroSpaceRS`, `aerospaced-watchdog`, `aerospace`)
+//! 3. Audit Mach-O linkage via `/usr/bin/otool -L` (zero `ScreenCaptureKit`/`HIToolbox` on daemon;
+//!    zero of 10 GUI/AX/Audio/IOKit/SM frameworks on `aerospaced-watchdog` & `aerospace`)
+//! 4. Sign strictly **inside-out** (`aerospaced-watchdog` -> `aerospace` -> `AeroSpaceRS.app`) via
+//!    `/usr/bin/codesign` (NEVER `--deep`, zero `app-sandbox=false` entitlement, explicit helper
+//!    `--identifier`, `--options runtime --timestamp` for Developer ID) + `--verify --strict`
+//! 5. Optional `.app`-first notarization (`ditto` zip in RAII tempdir -> `xcrun notarytool submit
+//!    --keychain-profile <profile> --wait` -> `xcrun stapler staple` + `validate` on `.app` FIRST)
+//! 6. Optional `.dmg` creation from the already-stapled `.app` + `/Applications` symlink, followed
+//!    by `.dmg` signing, notarization, and stapling
+//! 7. Optional validated Homebrew Cask output (`packaging/homebrew/aerogrid.rb` schema)
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{load_cargo_metadata, run_cmd};
+use crate::sha256::sha256_file_hex;
+use crate::{load_cargo_metadata, run_cmd, run_cmd_capture};
 
-/// Bundle staging options parsed from `cargo xtask bundle-macos [...]`.
+/// macOS binary role audited by [`audit_otool_linkage`].
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacOsBinaryRole {
+    MainDaemon,
+    Watchdog,
+    Cli,
+}
+
+/// Frameworks strictly banned from `AeroSpaceRS` main daemon linkage (`AGENTS.md §4`).
+#[cfg(any(target_os = "macos", test))]
+pub const BANNED_DAEMON_FRAMEWORKS: &[&str] =
+    &["ScreenCaptureKit.framework", "HIToolbox.framework"];
+
+/// 10 Apple frameworks strictly banned from `aerospaced-watchdog` and `aerospace` CLI (`TDD.md §11`).
+#[cfg(any(target_os = "macos", test))]
+pub const BANNED_HELPER_FRAMEWORKS: &[&str] = &[
+    "AppKit.framework",
+    "ApplicationServices.framework",
+    "HIToolbox.framework",
+    "ScreenCaptureKit.framework",
+    "Carbon.framework",
+    "CoreGraphics.framework",
+    "CoreAudio.framework",
+    "AudioToolbox.framework",
+    "ServiceManagement.framework",
+    "IOKit.framework",
+];
+
+/// Execution mode for `cargo xtask bundle-macos`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleExecutionMode {
+    BuildAndStage,
+    SkipBuild,
+    DryRun,
+}
+
+/// Bundle staging & release packaging options parsed from `cargo xtask bundle-macos [...]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleMacOsOptions {
     pub release: bool,
-    pub skip_build: bool,
+    pub mode: BundleExecutionMode,
     pub out_dir: Option<PathBuf>,
     pub identity: String,
+    pub version: Option<String>,
+    pub universal: Option<(PathBuf, PathBuf)>,
+    pub notarize_profile: Option<String>,
+    pub dmg: bool,
+    pub cask_out: Option<PathBuf>,
 }
 
 impl Default for BundleMacOsOptions {
     fn default() -> Self {
         Self {
             release: false,
-            skip_build: false,
+            mode: BundleExecutionMode::BuildAndStage,
             out_dir: None,
             identity: env::var("AEROSPACE_CODESIGN_IDENTITY").unwrap_or_else(|_| "-".to_owned()),
+            version: None,
+            universal: None,
+            notarize_profile: None,
+            dmg: false,
+            cask_out: None,
         }
     }
 }
 
-/// Parses CLI flags after `bundle-macos`.
+/// Parses and validates CLI flags after `bundle-macos`.
 pub fn parse_bundle_macos_args(args: &[String]) -> Result<BundleMacOsOptions, String> {
     let mut opts = BundleMacOsOptions::default();
     let mut idx = 0usize;
     while idx < args.len() {
         match args[idx].as_str() {
             "--release" => opts.release = true,
-            "--skip-build" => opts.skip_build = true,
+            "--skip-build" => {
+                if opts.mode != BundleExecutionMode::DryRun {
+                    opts.mode = BundleExecutionMode::SkipBuild;
+                }
+            }
+            "--dry-run" => opts.mode = BundleExecutionMode::DryRun,
+            "--dmg" => opts.dmg = true,
             "--out-dir" => {
                 idx += 1;
                 let dir = args
@@ -55,7 +116,48 @@ pub fn parse_bundle_macos_args(args: &[String]) -> Result<BundleMacOsOptions, St
                 let id = args.get(idx).ok_or_else(|| {
                     "--identity requires a codesign identity (e.g. '-')".to_owned()
                 })?;
+                if id.is_empty() {
+                    return Err("--identity must not be empty".to_owned());
+                }
                 opts.identity.clone_from(id);
+            }
+            "--version" => {
+                idx += 1;
+                let ver = args.get(idx).ok_or_else(|| {
+                    "--version requires a semver string (e.g. '0.3.0')".to_owned()
+                })?;
+                validate_semver_version(ver)?;
+                opts.version = Some(ver.clone());
+            }
+            "--universal" => {
+                let arm_dir = args.get(idx + 1).ok_or_else(|| {
+                    "--universal requires two directories: <arm64-dir> <x64-dir>".to_owned()
+                })?;
+                let x64_dir = args.get(idx + 2).ok_or_else(|| {
+                    "--universal requires two directories: <arm64-dir> <x64-dir>".to_owned()
+                })?;
+                opts.universal = Some((PathBuf::from(arm_dir), PathBuf::from(x64_dir)));
+                if opts.mode != BundleExecutionMode::DryRun {
+                    opts.mode = BundleExecutionMode::SkipBuild;
+                }
+                idx += 2;
+            }
+            "--notarize" => {
+                idx += 1;
+                let profile = args.get(idx).ok_or_else(|| {
+                    "--notarize requires a notarytool --keychain-profile name".to_owned()
+                })?;
+                if profile.is_empty() || profile.starts_with('-') {
+                    return Err(format!("invalid --notarize keychain profile '{profile}'"));
+                }
+                opts.notarize_profile = Some(profile.clone());
+            }
+            "--cask-out" => {
+                idx += 1;
+                let path = args
+                    .get(idx)
+                    .ok_or_else(|| "--cask-out requires an output file path".to_owned())?;
+                opts.cask_out = Some(PathBuf::from(path));
             }
             other => {
                 return Err(format!("unknown bundle-macos argument '{other}'"));
@@ -63,16 +165,83 @@ pub fn parse_bundle_macos_args(args: &[String]) -> Result<BundleMacOsOptions, St
         }
         idx += 1;
     }
+
+    if opts.notarize_profile.is_some() && opts.identity == "-" {
+        return Err(
+            "--notarize requires a Developer ID --identity (cannot notarize ad-hoc '-' signatures)"
+                .to_owned(),
+        );
+    }
+    if opts.release
+        && opts.cask_out.is_some()
+        && !opts.dmg
+        && opts.mode != BundleExecutionMode::DryRun
+    {
+        return Err(
+            "--release --cask-out requires --dmg so a real SHA-256 digest is embedded (never ':no_check' in releases)"
+                .to_owned(),
+        );
+    }
     Ok(opts)
 }
 
-/// Entrypoint for `cargo xtask bundle-macos`.
-pub fn run_bundle_macos(args: &[String]) -> Result<(), String> {
-    let opts = parse_bundle_macos_args(args)?;
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let metadata = load_cargo_metadata(&cargo)?;
+fn validate_semver_version(version: &str) -> Result<(), String> {
+    if version.is_empty()
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return Err(format!(
+            "invalid --version '{version}': only ASCII alphanumeric, '.', '-', '+' allowed"
+        ));
+    }
+    Ok(())
+}
 
-    if !opts.skip_build {
+/// Deterministic command step emitted for execution or `--dry-run` inspection (`C7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedStep {
+    pub label: &'static str,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+struct ResolvedBinDir {
+    dir: PathBuf,
+    _guard: Option<tempfile::TempDir>,
+}
+
+fn resolve_bundle_bin_dir(
+    opts: &BundleMacOsOptions,
+    cargo: &str,
+    default_bin_dir: PathBuf,
+) -> Result<ResolvedBinDir, String> {
+    if let Some((ref arm_dir, ref x64_dir)) = opts.universal {
+        #[cfg(target_os = "macos")]
+        {
+            let tmp = tempfile::tempdir()
+                .map_err(|err| format!("failed to create lipo staging tempdir: {err}"))?;
+            let merged_dir = tmp.path().to_path_buf();
+            for step in universal_lipo_steps(arm_dir, x64_dir, &merged_dir) {
+                let refs: Vec<&str> = step.args.iter().map(String::as_str).collect();
+                run_cmd(&step.program, &refs)?;
+            }
+            return Ok(ResolvedBinDir {
+                dir: merged_dir,
+                _guard: Some(tmp),
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (arm_dir, x64_dir);
+            return Err(
+                "--universal requires a macOS host with /usr/bin/lipo (use --dry-run on non-macOS hosts)"
+                    .to_owned(),
+            );
+        }
+    }
+
+    if opts.mode == BundleExecutionMode::BuildAndStage {
         let mut build_args = vec![
             "build",
             "--locked",
@@ -86,49 +255,525 @@ pub fn run_bundle_macos(args: &[String]) -> Result<(), String> {
         if opts.release {
             build_args.push("--release");
         }
-        run_cmd(&cargo, &build_args)?;
+        run_cmd(cargo, &build_args)?;
     }
+    Ok(ResolvedBinDir {
+        dir: default_bin_dir,
+        _guard: None,
+    })
+}
 
+fn write_validated_cask(
+    cask_path: &Path,
+    version: &str,
+    sha_token: &str,
+    universal: bool,
+) -> Result<(), String> {
+    let cask = render_homebrew_cask(version, sha_token, universal);
+    validate_homebrew_cask(&cask)?;
+    if let Some(parent) = cask_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create parent dir '{}': {err}", parent.display()))?;
+    }
+    fs::write(cask_path, cask)
+        .map_err(|err| format!("failed to write cask '{}': {err}", cask_path.display()))
+}
+
+/// Entrypoint for `cargo xtask bundle-macos`.
+pub fn run_bundle_macos(args: &[String]) -> Result<(), String> {
+    let opts = parse_bundle_macos_args(args)?;
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let metadata = load_cargo_metadata(&cargo)?;
     let profile_dir = if opts.release { "release" } else { "debug" };
     let target_root = if metadata.target_directory.as_os_str().is_empty() {
         metadata.workspace_root.join("target")
     } else {
         metadata.target_directory
     };
-    let bin_dir = target_root.join(profile_dir);
-    let out_dir = opts.out_dir.unwrap_or_else(|| bin_dir.clone());
-    let version = env!("CARGO_PKG_VERSION");
+    let default_bin_dir = target_root.join(profile_dir);
+    let out_dir = opts
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| default_bin_dir.clone());
+    let version = opts.version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"));
+    let bundle_path = out_dir.join("AeroSpaceRS.app");
+    let dmg_path = out_dir.join(dmg_filename(version, opts.universal.is_some()));
 
-    let bundle_path = stage_macos_app_bundle(&bin_dir, &out_dir, version, opts.release)?;
+    if opts.mode == BundleExecutionMode::DryRun {
+        let plan = build_release_pipeline_plan(&opts, &out_dir, &bundle_path, &dmg_path);
+        println!(
+            "bundle-macos (--dry-run): {} planned step(s) for AeroSpaceRS.app v{version}",
+            plan.len()
+        );
+        for (i, step) in plan.iter().enumerate() {
+            println!(
+                "  {}. [{}] {} {}",
+                i + 1,
+                step.label,
+                step.program,
+                step.args.join(" ")
+            );
+        }
+        if let Some(ref cask_path) = opts.cask_out {
+            let cask = render_homebrew_cask(version, ":no_check", opts.universal.is_some());
+            validate_homebrew_cask(&cask)?;
+            println!(
+                "  cask preview validated ({} bytes; would write to {})",
+                cask.len(),
+                cask_path.display()
+            );
+        }
+        return Ok(());
+    }
+
+    let resolved = resolve_bundle_bin_dir(&opts, &cargo, default_bin_dir)?;
+    let staged_bundle = stage_macos_app_bundle(&resolved.dir, &out_dir, version, opts.release)?;
 
     #[cfg(target_os = "macos")]
     {
-        for sign_args in inside_out_codesign_invocations(&bundle_path, &opts.identity) {
+        audit_staged_bundle_otool(&staged_bundle)?;
+        for sign_args in inside_out_codesign_invocations(&staged_bundle, &opts.identity) {
             let refs: Vec<&str> = sign_args.iter().map(String::as_str).collect();
             run_cmd("/usr/bin/codesign", &refs)?;
         }
-        // Verify nested helper binaries AND the outer `.app` bundle seal individually (`M7`).
-        for verify_args in inside_out_codesign_verify_invocations(&bundle_path) {
+        for verify_args in inside_out_codesign_verify_invocations(&staged_bundle) {
             let refs: Vec<&str> = verify_args.iter().map(String::as_str).collect();
             run_cmd("/usr/bin/codesign", &refs)?;
         }
+        if let Some(ref profile) = opts.notarize_profile {
+            notarize_and_staple_app_bundle(&staged_bundle, profile)?;
+        }
+        let mut dmg_sha: Option<String> = None;
+        if opts.dmg {
+            build_and_finalize_dmg(
+                &staged_bundle,
+                &dmg_path,
+                &opts.identity,
+                opts.notarize_profile.as_deref(),
+            )?;
+            dmg_sha = Some(sha256_file_hex(&dmg_path)?);
+        }
+        if let Some(ref cask_path) = opts.cask_out {
+            let sha_token = dmg_sha
+                .as_deref()
+                .map_or_else(|| ":no_check".to_owned(), |hex| format!("\"{hex}\""));
+            write_validated_cask(cask_path, version, &sha_token, opts.universal.is_some())?;
+        }
         println!(
-            "bundle-macos: OK (staged, inside-out signed, and verified {})",
-            bundle_path.display()
+            "bundle-macos: OK (staged, otool-audited, inside-out signed, and verified {})",
+            staged_bundle.display()
         );
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let planned_sign = inside_out_codesign_invocations(&bundle_path, &opts.identity);
-        let planned_verify = inside_out_codesign_verify_invocations(&bundle_path);
+        let _ = (
+            &dmg_path,
+            sha256_file_hex as fn(&Path) -> Result<String, String>,
+        );
+        let planned_sign = inside_out_codesign_invocations(&staged_bundle, &opts.identity);
+        let planned_verify = inside_out_codesign_verify_invocations(&staged_bundle);
+        if let Some(ref cask_path) = opts.cask_out {
+            write_validated_cask(cask_path, version, ":no_check", opts.universal.is_some())?;
+        }
         println!(
             "bundle-macos: staged {} ({} inside-out sign + {} verify /usr/bin/codesign step(s) run on macOS hosts)",
-            bundle_path.display(),
+            staged_bundle.display(),
             planned_sign.len(),
             planned_verify.len()
         );
     }
 
+    Ok(())
+}
+
+/// Returns the `.dmg` archive filename for `version`.
+#[must_use]
+pub fn dmg_filename(version: &str, universal: bool) -> String {
+    if universal {
+        format!("AeroGrid-{version}-universal.dmg")
+    } else {
+        format!("AeroGrid-{version}.dmg")
+    }
+}
+
+/// Builds the strictly ordered release command pipeline for dry-run inspection & unit tests (`C7`).
+///
+/// Order invariants enforced:
+/// - `lipo` runs strictly BEFORE `codesign` (never `lipo` after signing).
+/// - `otool -L` runs BEFORE `codesign`.
+/// - Inside-out `codesign` signs `aerospaced-watchdog` -> `aerospace` -> `AeroSpaceRS.app`.
+/// - `.app` notarization & stapling completes strictly BEFORE `.dmg` creation & `.dmg` notarization.
+#[must_use]
+pub fn build_release_pipeline_plan(
+    opts: &BundleMacOsOptions,
+    out_dir: &Path,
+    bundle_path: &Path,
+    dmg_path: &Path,
+) -> Vec<PlannedStep> {
+    let mut steps = Vec::new();
+    if let Some((ref arm_dir, ref x64_dir)) = opts.universal {
+        steps.extend(universal_lipo_steps(
+            arm_dir,
+            x64_dir,
+            &out_dir.join(".lipo-stage"),
+        ));
+    }
+    let macos_dir = bundle_path.join("Contents").join("MacOS");
+    for bin in ["AeroSpaceRS", "aerospaced-watchdog", "aerospace"] {
+        steps.push(PlannedStep {
+            label: "otool-audit",
+            program: "/usr/bin/otool".to_owned(),
+            args: vec![
+                "-arch".to_owned(),
+                "all".to_owned(),
+                "-L".to_owned(),
+                macos_dir.join(bin).to_string_lossy().into_owned(),
+            ],
+        });
+    }
+    for args in inside_out_codesign_invocations(bundle_path, &opts.identity) {
+        steps.push(PlannedStep {
+            label: "codesign",
+            program: "/usr/bin/codesign".to_owned(),
+            args,
+        });
+    }
+    for args in inside_out_codesign_verify_invocations(bundle_path) {
+        steps.push(PlannedStep {
+            label: "codesign-verify",
+            program: "/usr/bin/codesign".to_owned(),
+            args,
+        });
+    }
+    if let Some(ref profile) = opts.notarize_profile {
+        let zip_placeholder = out_dir.join(".notary-stage").join("AeroSpaceRS.app.zip");
+        steps.extend(app_notarize_and_staple_steps(
+            bundle_path,
+            &zip_placeholder,
+            profile,
+        ));
+    }
+    if opts.dmg {
+        let dmg_stage = out_dir.join(".dmg-stage");
+        steps.extend(dmg_create_sign_notarize_steps(
+            &dmg_stage,
+            dmg_path,
+            &opts.identity,
+            opts.notarize_profile.as_deref(),
+        ));
+    }
+    steps
+}
+
+/// Builds `/usr/bin/lipo -create` + `-info` steps for all three Mach-O binaries (`C7`).
+#[must_use]
+pub fn universal_lipo_steps(arm_dir: &Path, x64_dir: &Path, out_dir: &Path) -> Vec<PlannedStep> {
+    let mut steps = Vec::with_capacity(6);
+    for bin in ["aerospaced", "aerospaced-watchdog", "aerospace"] {
+        let arm_bin = arm_dir.join(bin).to_string_lossy().into_owned();
+        let x64_bin = x64_dir.join(bin).to_string_lossy().into_owned();
+        let out_bin = out_dir.join(bin).to_string_lossy().into_owned();
+        steps.push(PlannedStep {
+            label: "lipo-create",
+            program: "/usr/bin/lipo".to_owned(),
+            args: vec![
+                "-create".to_owned(),
+                arm_bin,
+                x64_bin,
+                "-output".to_owned(),
+                out_bin.clone(),
+            ],
+        });
+        steps.push(PlannedStep {
+            label: "lipo-info",
+            program: "/usr/bin/lipo".to_owned(),
+            args: vec!["-info".to_owned(), out_bin],
+        });
+    }
+    steps
+}
+
+/// Builds `.app`-first `ditto` + `xcrun notarytool submit --keychain-profile` + `stapler` steps (`C7`).
+#[must_use]
+pub fn app_notarize_and_staple_steps(
+    bundle_path: &Path,
+    zip_path: &Path,
+    keychain_profile: &str,
+) -> Vec<PlannedStep> {
+    let bundle_str = bundle_path.to_string_lossy().into_owned();
+    let zip_str = zip_path.to_string_lossy().into_owned();
+    vec![
+        PlannedStep {
+            label: "ditto-zip-app",
+            program: "/usr/bin/ditto".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "-k".to_owned(),
+                "--keepParent".to_owned(),
+                bundle_str.clone(),
+                zip_str.clone(),
+            ],
+        },
+        PlannedStep {
+            label: "notarize-app",
+            program: "/usr/bin/xcrun".to_owned(),
+            args: vec![
+                "notarytool".to_owned(),
+                "submit".to_owned(),
+                zip_str,
+                "--keychain-profile".to_owned(),
+                keychain_profile.to_owned(),
+                "--wait".to_owned(),
+            ],
+        },
+        PlannedStep {
+            label: "staple-app",
+            program: "/usr/bin/xcrun".to_owned(),
+            args: vec![
+                "stapler".to_owned(),
+                "staple".to_owned(),
+                bundle_str.clone(),
+            ],
+        },
+        PlannedStep {
+            label: "staple-validate-app",
+            program: "/usr/bin/xcrun".to_owned(),
+            args: vec!["stapler".to_owned(), "validate".to_owned(), bundle_str],
+        },
+    ]
+}
+
+/// Builds `.dmg` creation (`hdiutil`), Developer ID signing, and optional notarization/stapling steps (`C7`).
+#[must_use]
+pub fn dmg_create_sign_notarize_steps(
+    stage_dir: &Path,
+    dmg_path: &Path,
+    identity: &str,
+    notarize_profile: Option<&str>,
+) -> Vec<PlannedStep> {
+    let dmg_str = dmg_path.to_string_lossy().into_owned();
+    let mut steps = vec![PlannedStep {
+        label: "hdiutil-create-dmg",
+        program: "/usr/bin/hdiutil".to_owned(),
+        args: vec![
+            "create".to_owned(),
+            "-volname".to_owned(),
+            "AeroGrid".to_owned(),
+            "-srcfolder".to_owned(),
+            stage_dir.to_string_lossy().into_owned(),
+            "-ov".to_owned(),
+            "-format".to_owned(),
+            "UDZO".to_owned(),
+            dmg_str.clone(),
+        ],
+    }];
+    if identity != "-" {
+        steps.push(PlannedStep {
+            label: "codesign-dmg",
+            program: "/usr/bin/codesign".to_owned(),
+            args: vec![
+                "--force".to_owned(),
+                "--sign".to_owned(),
+                identity.to_owned(),
+                "--timestamp".to_owned(),
+                "--".to_owned(),
+                dmg_str.clone(),
+            ],
+        });
+    }
+    if let Some(profile) = notarize_profile {
+        steps.push(PlannedStep {
+            label: "notarize-dmg",
+            program: "/usr/bin/xcrun".to_owned(),
+            args: vec![
+                "notarytool".to_owned(),
+                "submit".to_owned(),
+                dmg_str.clone(),
+                "--keychain-profile".to_owned(),
+                profile.to_owned(),
+                "--wait".to_owned(),
+            ],
+        });
+        steps.push(PlannedStep {
+            label: "staple-dmg",
+            program: "/usr/bin/xcrun".to_owned(),
+            args: vec!["stapler".to_owned(), "staple".to_owned(), dmg_str.clone()],
+        });
+        steps.push(PlannedStep {
+            label: "staple-validate-dmg",
+            program: "/usr/bin/xcrun".to_owned(),
+            args: vec!["stapler".to_owned(), "validate".to_owned(), dmg_str],
+        });
+    }
+    steps
+}
+
+/// Pure cross-platform parser auditing `/usr/bin/otool -arch all -L` output against `TDD.md §11`
+/// linkage bans across every architecture slice of single-arch and universal fat Mach-O binaries (`#7`).
+#[cfg(any(target_os = "macos", test))]
+pub fn audit_otool_linkage(role: MacOsBinaryRole, otool_output: &str) -> Result<(), Vec<String>> {
+    let banned = match role {
+        MacOsBinaryRole::MainDaemon => BANNED_DAEMON_FRAMEWORKS,
+        MacOsBinaryRole::Watchdog | MacOsBinaryRole::Cli => BANNED_HELPER_FRAMEWORKS,
+    };
+    let mut violations = Vec::new();
+    // Skip any binary/slice header line ending with `:` (e.g. `AeroSpaceRS:` or
+    // `AeroSpaceRS (architecture x86_64):`) and inspect all linked dylib/framework load commands.
+    for line in otool_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.ends_with(':') {
+            continue;
+        }
+        for &fw in banned {
+            if trimmed.contains(fw) {
+                violations.push(format!(
+                    "{role:?} links forbidden framework '{fw}': {trimmed}"
+                ));
+            }
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn audit_staged_bundle_otool(bundle_path: &Path) -> Result<(), String> {
+    let macos_dir = bundle_path.join("Contents").join("MacOS");
+    let checks = [
+        (MacOsBinaryRole::MainDaemon, macos_dir.join("AeroSpaceRS")),
+        (
+            MacOsBinaryRole::Watchdog,
+            macos_dir.join("aerospaced-watchdog"),
+        ),
+        (MacOsBinaryRole::Cli, macos_dir.join("aerospace")),
+    ];
+    let mut all_violations = Vec::new();
+    for (role, path) in checks {
+        let path_str = path.to_string_lossy().into_owned();
+        let out = run_cmd_capture("/usr/bin/otool", &["-arch", "all", "-L", &path_str])?;
+        if let Err(v) = audit_otool_linkage(role, &out) {
+            all_violations.extend(v);
+        }
+    }
+    if all_violations.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "otool -L linkage audit failed:\n  - {}",
+            all_violations.join("\n  - ")
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn notarize_and_staple_app_bundle(bundle_path: &Path, profile: &str) -> Result<(), String> {
+    let tmp = tempfile::tempdir()
+        .map_err(|err| format!("failed to create notarization tempdir: {err}"))?;
+    let zip_path = tmp.path().join("AeroSpaceRS.app.zip");
+    for step in app_notarize_and_staple_steps(bundle_path, &zip_path, profile) {
+        let refs: Vec<&str> = step.args.iter().map(String::as_str).collect();
+        run_cmd(&step.program, &refs)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn build_and_finalize_dmg(
+    stapled_bundle: &Path,
+    dmg_path: &Path,
+    identity: &str,
+    notarize_profile: Option<&str>,
+) -> Result<(), String> {
+    let tmp = tempfile::tempdir()
+        .map_err(|err| format!("failed to create dmg staging tempdir: {err}"))?;
+    let stage_app = tmp.path().join("AeroSpaceRS.app");
+    let src_str = stapled_bundle.to_string_lossy().into_owned();
+    let dst_str = stage_app.to_string_lossy().into_owned();
+    // Use `/usr/bin/ditto` so code signature extended attributes & stapled ticket survive intact!
+    run_cmd("/usr/bin/ditto", &[&src_str, &dst_str])?;
+    std::os::unix::fs::symlink("/Applications", tmp.path().join("Applications")).map_err(
+        |err| format!("failed to create /Applications symlink in dmg staging dir: {err}"),
+    )?;
+    for step in dmg_create_sign_notarize_steps(tmp.path(), dmg_path, identity, notarize_profile) {
+        let refs: Vec<&str> = step.args.iter().map(String::as_str).collect();
+        run_cmd(&step.program, &refs)?;
+    }
+    Ok(())
+}
+
+/// Renders a validated Homebrew Cask (`packaging/homebrew/aerogrid.rb`) matching `TDD.md §11` (`C7`, `H5`).
+#[must_use]
+pub fn render_homebrew_cask(version: &str, sha256_token: &str, universal: bool) -> String {
+    let suffix = if universal { "-universal" } else { "" };
+    format!(
+        r##"cask "aerogrid" do
+  version "{version}"
+  sha256 {sha256_token}
+
+  url "https://github.com/accolver/aerogrid/releases/download/v#{{version}}/AeroGrid-#{{version}}{suffix}.dmg"
+  name "AeroGrid"
+  desc "Cross-platform AeroSpace-compatible tiling window manager"
+  homepage "https://github.com/accolver/aerogrid"
+
+  depends_on macos: ">= :ventura"
+
+  app "AeroSpaceRS.app"
+  binary "#{{appdir}}/AeroSpaceRS.app/Contents/MacOS/aerospace"
+
+  uninstall quit: "io.aerospace-rs.daemon"
+
+  # Strictly state/cache paths only; never delete ~/.aerospace.toml or ~/.config/aerospace/.
+  zap trash: [
+    "~/Library/Application Support/io.aerospace-rs",
+    "~/Library/Caches/io.aerospace-rs.daemon",
+    "~/.local/state/aerospace-rs",
+  ]
+end
+"##
+    )
+}
+
+/// Validates Homebrew Cask invariants (`TDD.md §11`, Review #1 `H5`):
+/// - Requires `depends_on macos: ">= :ventura"`, `app "AeroSpaceRS.app"`, `uninstall quit:`.
+/// - Forbids quarantine bypass hacks (`xattr`, `com.apple.quarantine`).
+/// - Forbids deleting user config files (`~/.aerospace.toml`, `~/.config/aerospace`) in `zap trash:`.
+pub fn validate_homebrew_cask(cask: &str) -> Result<(), String> {
+    for required in [
+        "depends_on macos: \">= :ventura\"",
+        "app \"AeroSpaceRS.app\"",
+        "binary \"#{appdir}/AeroSpaceRS.app/Contents/MacOS/aerospace\"",
+        "uninstall quit: \"io.aerospace-rs.daemon\"",
+    ] {
+        if !cask.contains(required) {
+            return Err(format!(
+                "Homebrew Cask missing required stanza `{required}`"
+            ));
+        }
+    }
+    for forbidden in ["xattr", "com.apple.quarantine", "no_quarantine"] {
+        if cask.contains(forbidden) {
+            return Err(format!(
+                "Homebrew Cask must never include quarantine bypass `{forbidden}`"
+            ));
+        }
+    }
+    // Check non-comment lines inside `zap trash:` never delete user config files.
+    if let Some((_, after_zap)) = cask.split_once("zap trash:") {
+        for line in after_zap.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.contains(".aerospace.toml") || trimmed.contains(".config/aerospace") {
+                return Err(format!(
+                    "Homebrew Cask `zap trash:` must NEVER delete user config files: {trimmed}"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -178,25 +823,32 @@ pub fn render_info_plist(version: &str, release: bool) -> String {
 /// Returns the strictly inside-out `/usr/bin/codesign` argument sequences (`AGENTS.md §4`, `TDD.md §11`).
 ///
 /// Order:
-/// 1. `Contents/MacOS/aerospaced-watchdog` (innermost helper)
-/// 2. `Contents/MacOS/aerospace` (bundled thin CLI)
-/// 3. `AeroSpaceRS.app` (enclosing bundle & `CFBundleExecutable` seal)
+/// 1. `Contents/MacOS/aerospaced-watchdog` (`--identifier io.aerospace-rs.watchdog`)
+/// 2. `Contents/MacOS/aerospace` (`--identifier io.aerospace-rs.cli`)
+/// 3. `AeroSpaceRS.app` (enclosing bundle & `CFBundleExecutable` seal — no `app-sandbox=false` entitlement)
 #[must_use]
 pub fn inside_out_codesign_invocations(bundle_path: &Path, identity: &str) -> Vec<Vec<String>> {
     let macos_dir = bundle_path.join("Contents").join("MacOS");
-    let targets = [
-        macos_dir.join("aerospaced-watchdog"),
-        macos_dir.join("aerospace"),
-        bundle_path.to_path_buf(),
+    let targets: [(PathBuf, Option<&str>); 3] = [
+        (
+            macos_dir.join("aerospaced-watchdog"),
+            Some("io.aerospace-rs.watchdog"),
+        ),
+        (macos_dir.join("aerospace"), Some("io.aerospace-rs.cli")),
+        (bundle_path.to_path_buf(), None),
     ];
     targets
         .into_iter()
-        .map(|target| {
+        .map(|(target, explicit_id)| {
             let mut args = vec![
                 "--force".to_owned(),
                 "--sign".to_owned(),
                 identity.to_owned(),
             ];
+            if let Some(id) = explicit_id {
+                args.push("--identifier".to_owned());
+                args.push(id.to_owned());
+            }
             if identity != "-" {
                 args.push("--options".to_owned());
                 args.push("runtime".to_owned());
@@ -308,12 +960,16 @@ fn set_executable_mode(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Keep `run_cmd_capture` used on non-macOS hosts as well without warnings.
+#[cfg(not(target_os = "macos"))]
+const _: fn(&str, &[&str]) -> Result<String, String> = run_cmd_capture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn inside_out_codesign_never_uses_deep_and_signs_helpers_before_bundle() {
+    fn inside_out_codesign_never_uses_deep_sets_helper_ids_and_signs_before_bundle() {
         let bundle = Path::new("/tmp/AeroSpaceRS.app");
         let invocations = inside_out_codesign_invocations(bundle, "-");
         assert_eq!(invocations.len(), 3);
@@ -322,17 +978,24 @@ mod tests {
                 !args.iter().any(|a| a.contains("deep")),
                 "codesign must NEVER use recursive deep signing: {args:?}"
             );
+            assert!(
+                !args.iter().any(|a| a.contains("entitlements")),
+                "must NOT attach app-sandbox=false entitlements: {args:?}"
+            );
         }
+        assert!(invocations[0].contains(&"io.aerospace-rs.watchdog".to_owned()));
         assert!(
             invocations[0]
                 .last()
                 .is_some_and(|p| p.ends_with("Contents/MacOS/aerospaced-watchdog"))
         );
+        assert!(invocations[1].contains(&"io.aerospace-rs.cli".to_owned()));
         assert!(
             invocations[1]
                 .last()
                 .is_some_and(|p| p.ends_with("Contents/MacOS/aerospace"))
         );
+        assert!(!invocations[2].contains(&"--identifier".to_owned()));
         assert!(
             invocations[2]
                 .last()
@@ -352,6 +1015,153 @@ mod tests {
     }
 
     #[test]
+    fn release_pipeline_enforces_lipo_before_codesign_and_app_notarize_before_dmg() {
+        let opts = parse_bundle_macos_args(&[
+            "--release".to_owned(),
+            "--universal".to_owned(),
+            "/stage/arm64".to_owned(),
+            "/stage/x64".to_owned(),
+            "--identity".to_owned(),
+            "Developer ID Application: AeroGrid (TEAMID)".to_owned(),
+            "--notarize".to_owned(),
+            "aerogrid-notary".to_owned(),
+            "--dmg".to_owned(),
+            "--version".to_owned(),
+            "0.3.0".to_owned(),
+            "--dry-run".to_owned(),
+        ]);
+        assert!(opts.is_ok(), "valid release flags rejected: {opts:?}");
+        let Ok(opts) = opts else { return };
+
+        let plan = build_release_pipeline_plan(
+            &opts,
+            Path::new("/stage/out"),
+            Path::new("/stage/out/AeroSpaceRS.app"),
+            Path::new("/stage/out/AeroGrid-0.3.0-universal.dmg"),
+        );
+        let labels: Vec<&str> = plan.iter().map(|s| s.label).collect();
+        let last_lipo = labels.iter().rposition(|l| l.starts_with("lipo-"));
+        let first_otool = labels.iter().position(|l| *l == "otool-audit");
+        let first_codesign = labels.iter().position(|l| *l == "codesign");
+        let staple_app = labels.iter().position(|l| *l == "staple-app");
+        let create_dmg = labels.iter().position(|l| *l == "hdiutil-create-dmg");
+        let staple_dmg = labels.iter().position(|l| *l == "staple-dmg");
+
+        assert!(
+            last_lipo < first_otool,
+            "lipo must precede otool audit: {labels:?}"
+        );
+        assert!(
+            first_otool < first_codesign,
+            "otool audit must precede codesign: {labels:?}"
+        );
+        assert!(
+            first_codesign < staple_app,
+            "codesign must precede .app notarization/stapling: {labels:?}"
+        );
+        assert!(
+            staple_app < create_dmg,
+            ".app MUST be stapled BEFORE creating .dmg (`C7`): {labels:?}"
+        );
+        assert!(
+            create_dmg < staple_dmg,
+            ".dmg creation must precede .dmg stapling: {labels:?}"
+        );
+
+        // Verify notarytool strictly uses `--keychain-profile` and never `--password` / `--apple-id`.
+        for step in &plan {
+            if step.args.iter().any(|a| a == "notarytool") {
+                assert!(step.args.contains(&"--keychain-profile".to_owned()));
+                assert!(!step.args.contains(&"--password".to_owned()));
+                assert!(!step.args.contains(&"--apple-id".to_owned()));
+            }
+        }
+    }
+
+    #[test]
+    fn otool_linkage_audit_enforces_all_10_helper_bans_and_daemon_bans() {
+        let clean_daemon = "\
+AeroSpaceRS:
+\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0)
+\t/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0)
+\t/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio (compatibility version 1.0.0)
+\t/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox (compatibility version 1.0.0)
+\t/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit (compatibility version 1.0.0)
+\t/System/Library/Frameworks/ServiceManagement.framework/Versions/A/ServiceManagement (compatibility version 1.0.0)
+\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
+";
+        assert!(audit_otool_linkage(MacOsBinaryRole::MainDaemon, clean_daemon).is_ok());
+
+        let bad_daemon = "\
+AeroSpaceRS:
+\t/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit
+\t/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox
+";
+        let Err(err) = audit_otool_linkage(MacOsBinaryRole::MainDaemon, bad_daemon) else {
+            panic!("expected otool audit failure for bad_daemon");
+        };
+        assert_eq!(err.len(), 2, "got {err:?}");
+
+        let clean_helper = "\
+aerospaced-watchdog:
+\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0)
+\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
+";
+        assert!(audit_otool_linkage(MacOsBinaryRole::Watchdog, clean_helper).is_ok());
+        assert!(audit_otool_linkage(MacOsBinaryRole::Cli, clean_helper).is_ok());
+
+        // Every single one of the 10 banned frameworks must fail both Watchdog and Cli audits.
+        for &fw in BANNED_HELPER_FRAMEWORKS {
+            let bad = format!("helper:\n\t/System/Library/Frameworks/{fw}/Versions/A/Bin\n");
+            assert!(
+                audit_otool_linkage(MacOsBinaryRole::Watchdog, &bad).is_err(),
+                "watchdog should reject {fw}"
+            );
+            assert!(
+                audit_otool_linkage(MacOsBinaryRole::Cli, &bad).is_err(),
+                "cli should reject {fw}"
+            );
+        }
+
+        // Universal fat Mach-O (`otool -arch all -L`): clean arm64 slice + poisoned x86_64 slice MUST FAIL (`#7`)!
+        let fat_poisoned = "\
+AeroSpaceRS (architecture arm64):
+\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0)
+\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
+AeroSpaceRS (architecture x86_64):
+\t/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit (compatibility version 1.0.0)
+\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
+";
+        let Err(fat_err) = audit_otool_linkage(MacOsBinaryRole::MainDaemon, fat_poisoned) else {
+            panic!("expected universal fat Mach-O x86_64 poison to fail audit");
+        };
+        assert_eq!(fat_err.len(), 1);
+        assert!(fat_err[0].contains("ScreenCaptureKit.framework"));
+    }
+
+    #[test]
+    fn homebrew_cask_template_and_validator_preserve_user_config_and_reject_quarantine_hacks() {
+        let generated = render_homebrew_cask("0.3.0", "\"deadbeef\"", true);
+        assert!(
+            validate_homebrew_cask(&generated).is_ok(),
+            "generated cask invalid"
+        );
+
+        let committed = include_str!("../../packaging/homebrew/aerogrid.rb");
+        assert!(
+            validate_homebrew_cask(committed).is_ok(),
+            "committed packaging/homebrew/aerogrid.rb failed validation"
+        );
+
+        let bad_zap = format!("{generated}\n  zap trash: [\n    \"~/.aerospace.toml\",\n  ]\n");
+        assert!(validate_homebrew_cask(&bad_zap).is_err());
+
+        let bad_quarantine =
+            format!("{generated}\n  postflight do\n    system_command \"xattr\"\n  end\n");
+        assert!(validate_homebrew_cask(&bad_quarantine).is_err());
+    }
+
+    #[test]
     fn stage_macos_app_bundle_creates_expected_layout_and_info_plist() {
         let tmp = tempfile::tempdir();
         assert!(tmp.is_ok());
@@ -365,7 +1175,7 @@ mod tests {
             assert!(fs::write(bin_dir.join(bin), b"fake-macho").is_ok());
         }
 
-        let staged = stage_macos_app_bundle(&bin_dir, &out_dir, "0.2.0", false);
+        let staged = stage_macos_app_bundle(&bin_dir, &out_dir, "0.3.0", false);
         assert!(staged.is_ok(), "staging failed: {staged:?}");
         let Ok(bundle) = staged else {
             return;
@@ -381,29 +1191,41 @@ mod tests {
         assert!(plist.contains("<string>io.aerospace-rs.daemon.debug</string>"));
         assert!(plist.contains("<key>LSUIElement</key>\n    <true/>"));
 
-        let rel_plist = render_info_plist("0.2.0", true);
+        let rel_plist = render_info_plist("0.3.0", true);
         assert!(rel_plist.contains("<string>io.aerospace-rs.daemon</string>"));
     }
 
     #[test]
-    fn parse_bundle_macos_args_accepts_release_out_dir_identity_and_rejects_unknown() {
-        let parsed = parse_bundle_macos_args(&[
-            "--release".to_owned(),
-            "--skip-build".to_owned(),
-            "--out-dir".to_owned(),
-            "/opt/stage".to_owned(),
-            "--identity".to_owned(),
-            "-".to_owned(),
-        ]);
-        assert!(parsed.is_ok());
-        let Ok(opts) = parsed else {
-            return;
-        };
-        assert!(opts.release);
-        assert!(opts.skip_build);
-        assert_eq!(opts.out_dir, Some(PathBuf::from("/opt/stage")));
-        assert_eq!(opts.identity, "-");
-
+    fn parse_bundle_macos_args_rejects_notarize_with_adhoc_identity_and_bad_versions() {
+        assert!(
+            parse_bundle_macos_args(&[
+                "--notarize".to_owned(),
+                "my-profile".to_owned(),
+                "--identity".to_owned(),
+                "-".to_owned(),
+            ])
+            .is_err()
+        );
+        // `--release --cask-out` without `--dmg` must fail so releases never emit `sha256 :no_check` (`#13`).
+        assert!(
+            parse_bundle_macos_args(&[
+                "--release".to_owned(),
+                "--cask-out".to_owned(),
+                "/tmp/aerogrid.rb".to_owned(),
+            ])
+            .is_err()
+        );
+        // Same combination with `--dry-run` is allowed for pipeline preview.
+        assert!(
+            parse_bundle_macos_args(&[
+                "--release".to_owned(),
+                "--cask-out".to_owned(),
+                "/tmp/aerogrid.rb".to_owned(),
+                "--dry-run".to_owned(),
+            ])
+            .is_ok()
+        );
+        assert!(parse_bundle_macos_args(&["--version".to_owned(), "../evil".to_owned()]).is_err());
         assert!(parse_bundle_macos_args(&["--bogus".to_owned()]).is_err());
     }
 }

@@ -15,8 +15,9 @@ pub mod backend;
 pub use backend::mock;
 pub use backend::{
     ApplyOutcome, CommandToken, DesiredLayoutPlan, FocusOp, HideMethod, NativeWindowStateOp,
-    PlatformBackend, PlatformEvent, RecoveryEntry, RestoreSummary, RpcPayload,
-    RuntimeBackendConfig, VolumeOp, WindowCreationInfo, WindowHideOp, WindowShowMoveOp,
+    PlatformBackend, PlatformEvent, PointerHit, RecoveryEntry, RestoreSummary, RpcPayload,
+    RuntimeBackendConfig, TrayAction, TrayMenuState, VolumeOp, WindowCreationInfo, WindowHideOp,
+    WindowShowMoveOp,
 };
 
 /// Monotonic simulated or injected timestamp in microseconds (TDD.md §3.1).
@@ -290,6 +291,8 @@ bitflags! {
         const NATIVE_MINIMIZE         = 1 << 8;
         const WORKSPACE_CLEAN_UNMAP   = 1 << 9;
         const VOLUME_CONTROL          = 1 << 10;
+        const LOGIN_ITEM              = 1 << 11;
+        const TRAY_ICON               = 1 << 12;
     }
 }
 

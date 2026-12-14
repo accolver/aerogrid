@@ -13,7 +13,8 @@ pub mod watcher;
 
 pub use brain::runtime::{DaemonHandle, FifoPlatformEventSink, HeadlessMockBackend};
 pub use brain::{
-    BrainConfig, CompletedIpcReply, DaemonBrain, DispatchedPlanPacket, PendingReloadRequest,
+    BrainConfig, CompletedIpcReply, DaemonBrain, DispatchedPlanPacket, PendingCoordinatorOp,
+    PendingReloadRequest, PendingWalRemap,
 };
 pub use config_discovery::{
     ConfigDiscovery, LoadedConfigSource, discover_config_file, discover_config_file_from_env,

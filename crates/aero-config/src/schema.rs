@@ -121,7 +121,9 @@ impl TargetProfile {
                 .union(BackendCapabilities::FOCUS_FOLLOWS_MOUSE)
                 .union(BackendCapabilities::NATIVE_FULLSCREEN)
                 .union(BackendCapabilities::NATIVE_MINIMIZE)
-                .union(BackendCapabilities::VOLUME_CONTROL),
+                .union(BackendCapabilities::VOLUME_CONTROL)
+                .union(BackendCapabilities::LOGIN_ITEM)
+                .union(BackendCapabilities::TRAY_ICON),
             Self::LinuxX11 => BackendCapabilities::MODAL_SINGLE_KEYS
                 .union(BackendCapabilities::DYNAMIC_HOTKEY_RELOAD)
                 .union(BackendCapabilities::POINTER_WARP)
@@ -140,13 +142,17 @@ impl TargetProfile {
                 .union(BackendCapabilities::NATIVE_FULLSCREEN)
                 .union(BackendCapabilities::NATIVE_MINIMIZE)
                 .union(BackendCapabilities::WORKSPACE_CLEAN_UNMAP)
-                .union(BackendCapabilities::VOLUME_CONTROL),
+                .union(BackendCapabilities::VOLUME_CONTROL)
+                .union(BackendCapabilities::LOGIN_ITEM)
+                .union(BackendCapabilities::TRAY_ICON),
             Self::LinuxKde => BackendCapabilities::DYNAMIC_HOTKEY_RELOAD
                 .union(BackendCapabilities::ASYNC_CONFIGURE)
                 .union(BackendCapabilities::NATIVE_FULLSCREEN)
                 .union(BackendCapabilities::NATIVE_MINIMIZE)
                 .union(BackendCapabilities::WORKSPACE_CLEAN_UNMAP)
-                .union(BackendCapabilities::VOLUME_CONTROL),
+                .union(BackendCapabilities::VOLUME_CONTROL)
+                .union(BackendCapabilities::LOGIN_ITEM)
+                .union(BackendCapabilities::TRAY_ICON),
             Self::Windows => BackendCapabilities::MODAL_SINGLE_KEYS
                 .union(BackendCapabilities::DYNAMIC_HOTKEY_RELOAD)
                 .union(BackendCapabilities::POINTER_WARP)
@@ -155,7 +161,9 @@ impl TargetProfile {
                 .union(BackendCapabilities::ASYNC_CONFIGURE)
                 .union(BackendCapabilities::NATIVE_MINIMIZE)
                 .union(BackendCapabilities::WORKSPACE_CLEAN_UNMAP)
-                .union(BackendCapabilities::VOLUME_CONTROL),
+                .union(BackendCapabilities::VOLUME_CONTROL)
+                .union(BackendCapabilities::LOGIN_ITEM)
+                .union(BackendCapabilities::TRAY_ICON),
         }
     }
 }

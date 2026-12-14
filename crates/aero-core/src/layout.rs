@@ -5,8 +5,8 @@ use smallvec::SmallVec;
 
 use crate::world::{
     ContainerKey, ContainerLifeStatus, ContainerParent, DEFAULT_MIN_TILE_LOGICAL_PX, GapConfig,
-    LayoutKind, MIN_WEIGHT, Orientation, TilingChild, WindowKey, WindowPlacement, WorkspaceKey,
-    WorldState, sanitize_weight, usize_to_f64,
+    LayoutKind, MIN_WEIGHT, Orientation, TilingChild, WindowKey, WindowNode, WindowPlacement,
+    WorkspaceKey, WorldState, sanitize_weight, usize_to_f64,
 };
 use aero_platform::{Point, Rect};
 
@@ -667,36 +667,161 @@ impl WorldState {
         side: DragSide,
         px_delta: f64,
     ) -> bool {
+        self.apply_drag_resize_snapshot_delta(snapshot, side, px_delta)
+            .is_some()
+    }
+
+    /// Multi-level one-sided mouse drag-resize (`TDD.md §3.3 #4`, Review #2 `C2`):
+    ///
+    /// Finds the innermost `.tiles` ancestor in `snapshots` with a non-empty `side` range,
+    /// clamps `px_delta` across BOTH that ancestor AND every intermediate container's `eff_min`,
+    /// applies the single-sided resize at `snapshots[target_idx]`, and updates each intermediate
+    /// container's dragged-branch weight via `w_i' = w_i + (applied_delta / S_c) * W_c` so every
+    /// untouched inner sibling retains its exact pre-drag pixel span while satisfying `I6`/`I10`.
+    pub fn apply_multi_level_drag_resize(
+        &mut self,
+        snapshots: &[DragResizeSnapshot],
+        side: DragSide,
+        px_delta: f64,
+    ) -> bool {
+        if snapshots.is_empty() || !px_delta.is_finite() {
+            return false;
+        }
+        let target_idx = snapshots.iter().position(|snap| {
+            let k = snap.child_weights.len();
+            if k <= 1 || snap.dragged_index >= k {
+                return false;
+            }
+            let side_range = match side {
+                DragSide::Before => 0..snap.dragged_index,
+                DragSide::After => (snap.dragged_index + 1)..k,
+            };
+            !side_range.is_empty()
+        });
+        let Some(target_idx) = target_idx else {
+            return false;
+        };
+
+        // Validate freshness across all containers in `0..=target_idx`.
+        for snap in &snapshots[..=target_idx] {
+            if !self.is_drag_snapshot_fresh(snap) {
+                return false;
+            }
+        }
+        let Some(ws) = self.container_workspace(snapshots[target_idx].container) else {
+            return false;
+        };
+        let unit_scale = self
+            .workspaces
+            .get(ws)
+            .and_then(|w| self.monitors.get(w.monitor))
+            .map_or(1.0, |m| m.info.unit_scale());
+        let min_tile_px = (DEFAULT_MIN_TILE_LOGICAL_PX * unit_scale).round().max(1.0);
+
+        // Constrain shrink delta against every intermediate container so no intermediate dragged
+        // branch can drop below `eff_min` or `<= 0.0` weight (`I6`/`I10`).
+        let mut min_allowed_delta = f64::NEG_INFINITY;
+        for snap in &snapshots[..target_idx] {
+            let k = snap.child_weights.len();
+            let total_w: f64 = snap
+                .child_weights
+                .iter()
+                .map(|&(_, w)| sanitize_weight(w))
+                .sum();
+            if total_w <= 0.0 || !total_w.is_finite() {
+                return false;
+            }
+            let w_i = sanitize_weight(snap.child_weights[snap.dragged_index].1);
+            let s_i = snap.virtual_span * (w_i / total_w);
+            let eff_min_px = min_tile_px
+                .min(snap.virtual_span / usize_to_f64(k))
+                .max(1.0);
+            let bound = (eff_min_px - s_i).min(0.0);
+            if bound > min_allowed_delta {
+                min_allowed_delta = bound;
+            }
+        }
+        let constrained_delta = px_delta.max(min_allowed_delta);
+
+        let Some(applied_delta) =
+            self.apply_drag_resize_snapshot_delta(&snapshots[target_idx], side, constrained_delta)
+        else {
+            return false;
+        };
+
+        // Update intermediate containers via exact proportional identity `w_i' = w_i + (Δ/S_c) * W_c`.
+        for snap in &snapshots[..target_idx] {
+            let total_w: f64 = snap
+                .child_weights
+                .iter()
+                .map(|&(_, w)| sanitize_weight(w))
+                .sum();
+            for (idx, &(child, orig_w)) in snap.child_weights.iter().enumerate() {
+                let base_w = sanitize_weight(orig_w);
+                let new_w = if idx == snap.dragged_index {
+                    sanitize_weight(base_w + (applied_delta / snap.virtual_span) * total_w)
+                } else {
+                    base_w
+                };
+                self.set_tiling_child_weight(child, new_w);
+            }
+        }
+        self.reset_closed_windows_cache();
+        if let Some(w) = self.workspaces.get_mut(ws) {
+            w.layout_dirty = true;
+        }
+        true
+    }
+
+    fn is_drag_snapshot_fresh(&self, snapshot: &DragResizeSnapshot) -> bool {
         let k = snapshot.child_weights.len();
         if k <= 1
             || snapshot.dragged_index >= k
-            || !px_delta.is_finite()
             || !snapshot.virtual_span.is_finite()
             || snapshot.virtual_span <= 0.0
         {
             return false;
         }
-        // Validate snapshot freshness: container and all snapshotted direct children must still match.
         let Some(c_node) = self.containers.get(snapshot.container) else {
             return false;
         };
-        if !snapshot
-            .child_weights
-            .iter()
-            .all(|&(ch, _)| c_node.children.contains(&ch))
+        if c_node.layout != LayoutKind::Tiles
+            || c_node.orientation != snapshot.orientation
+            || c_node.life_status != ContainerLifeStatus::Alive
         {
             return false;
         }
-        let Some(ws) = self.container_workspace(snapshot.container) else {
-            return false;
-        };
+        let current_inhabited: SmallVec<[TilingChild; 8]> = c_node
+            .children
+            .iter()
+            .copied()
+            .filter(|&ch| self.is_child_inhabited(ch))
+            .collect();
+        current_inhabited.len() == k
+            && current_inhabited
+                .iter()
+                .zip(snapshot.child_weights.iter())
+                .all(|(&cur, &(snap_ch, _))| cur == snap_ch)
+    }
+
+    fn apply_drag_resize_snapshot_delta(
+        &mut self,
+        snapshot: &DragResizeSnapshot,
+        side: DragSide,
+        px_delta: f64,
+    ) -> Option<f64> {
+        let k = snapshot.child_weights.len();
+        if !px_delta.is_finite() || !self.is_drag_snapshot_fresh(snapshot) {
+            return None;
+        }
+        let ws = self.container_workspace(snapshot.container)?;
 
         let side_range = match side {
             DragSide::Before => 0..snapshot.dragged_index,
             DragSide::After => (snapshot.dragged_index + 1)..k,
         };
         if side_range.is_empty() {
-            return false;
+            return None;
         }
 
         let unit_scale = self
@@ -713,7 +838,7 @@ impl WorldState {
             .collect();
         let total_w: f64 = weights.iter().sum();
         if total_w <= 0.0 || !total_w.is_finite() {
-            return false;
+            return None;
         }
         let eff_min = ((min_tile_px / snapshot.virtual_span) * total_w)
             .min(total_w / usize_to_f64(k))
@@ -746,7 +871,7 @@ impl WorldState {
         if let Some(w) = self.workspaces.get_mut(ws) {
             w.layout_dirty = true;
         }
-        true
+        Some((clamped_w / total_w) * snapshot.virtual_span)
     }
 
     /// Resolves the `(child, parent_container, orientation)` to resize through `Alive` `.tiles`
@@ -808,13 +933,83 @@ impl WorldState {
         None
     }
 
+    /// Finds the topmost visible window containing `point` on `ws` (`TDD.md §6.3`, Review #2 `H3`):
+    ///
+    /// - Returns `None` when `ws` has an active `NativeFullscreen` window covering the Space;
+    /// - Checks floating windows in MRU (front-to-back) order first;
+    /// - When `fullscreen_covers_all == true` and the tiling tree's MRU window has `is_fullscreen`,
+    ///   returns that fullscreen window without falling through to obscured siblings;
+    /// - Recurses tiling containers with explicit `allow_nearest_fallback` (`false` for FFM and
+    ///   drag-to-swap so menu bar, Dock, and outer gaps never steal focus!).
+    pub fn find_visible_window_at_point(
+        &self,
+        ws: WorkspaceKey,
+        point: Point,
+        fullscreen_covers_all: bool,
+        allow_nearest_fallback: bool,
+    ) -> Option<WindowKey> {
+        let ws_node = self.workspaces.get(ws)?;
+        // Never focus underlying tiled/floating windows behind a native macOS fullscreen Space.
+        if ws_node.native_fullscreen_windows.iter().any(|&wk| {
+            self.windows
+                .get(wk)
+                .is_some_and(WindowNode::is_focusable_inhabited)
+        }) {
+            return None;
+        }
+
+        // Floating windows in MRU (topmost-first) z-order win over tiling windows.
+        for &wk in &ws_node.mru_windows {
+            let Some(win) = self.windows.get(wk) else {
+                continue;
+            };
+            if matches!(win.placement, WindowPlacement::Floating { .. })
+                && win.is_focusable_inhabited()
+                && win.floating_rect.is_some_and(|r| r.contains_point(point))
+            {
+                return Some(wk);
+            }
+        }
+
+        // Check WM `is_fullscreen` tiling window so moving the cursor never exits fullscreen (`H3`).
+        let root = ws_node.root_tiling;
+        if fullscreen_covers_all {
+            if let Some(fs_wk) = self.most_recent_inhabited_tiling_window(root) {
+                if let Some(win) = self.windows.get(fs_wk) {
+                    if win.is_fullscreen {
+                        let fs_rect = win.last_physical_rect.or_else(|| {
+                            self.monitors.get(ws_node.monitor).map(|m| m.info.work_area)
+                        });
+                        if fs_rect.is_some_and(|r| r.contains_point(point)) {
+                            return Some(fs_wk);
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+
+        self.find_tiling_window_at_point_ex(root, point, false, allow_nearest_fallback)
+    }
+
     /// Finds the tiling leaf window containing `point` using cached virtual or physical rects
-    /// (used by `FloatingFocusProjection` and pointer hit-testing, TDD.md §3.4).
+    /// (used by `FloatingFocusProjection` with nearest-neighbor clamping, TDD.md §3.4).
     pub fn find_tiling_window_at_point(
         &self,
         container: ContainerKey,
         point: Point,
         use_virtual: bool,
+    ) -> Option<WindowKey> {
+        self.find_tiling_window_at_point_ex(container, point, use_virtual, true)
+    }
+
+    /// Strict or fallback tiling hit-test helper (`allow_nearest_fallback = false` for FFM/drag).
+    pub fn find_tiling_window_at_point_ex(
+        &self,
+        container: ContainerKey,
+        point: Point,
+        use_virtual: bool,
+        allow_nearest_fallback: bool,
     ) -> Option<WindowKey> {
         let c_node = self.containers.get(container)?;
         let inhabited: SmallVec<[TilingChild; 8]> = c_node
@@ -836,11 +1031,21 @@ impl WorldState {
                 .copied()
                 .find(|ch| inhabited.contains(ch))
                 .unwrap_or(inhabited[0]);
+            if !allow_nearest_fallback
+                && !self
+                    .tiling_child_cached_rect(mru_child, use_virtual)
+                    .is_some_and(|r| r.contains_point(point))
+            {
+                return None;
+            }
             return match mru_child {
                 TilingChild::Window(wk) => Some(wk),
-                TilingChild::Container(sub) => {
-                    self.find_tiling_window_at_point(sub, point, use_virtual)
-                }
+                TilingChild::Container(sub) => self.find_tiling_window_at_point_ex(
+                    sub,
+                    point,
+                    use_virtual,
+                    allow_nearest_fallback,
+                ),
             };
         }
 
@@ -852,14 +1057,21 @@ impl WorldState {
                 match ch {
                     TilingChild::Window(wk) => return Some(wk),
                     TilingChild::Container(sub) => {
-                        if let Some(found) =
-                            self.find_tiling_window_at_point(sub, point, use_virtual)
-                        {
+                        if let Some(found) = self.find_tiling_window_at_point_ex(
+                            sub,
+                            point,
+                            use_virtual,
+                            allow_nearest_fallback,
+                        ) {
                             return Some(found);
                         }
                     }
                 }
             }
+        }
+
+        if !allow_nearest_fallback {
+            return None;
         }
 
         // Fallback: closest inhabited child by center distance (handles exact bottom/right edge clamping).
@@ -874,7 +1086,7 @@ impl WorldState {
         match nearest {
             TilingChild::Window(wk) => Some(wk),
             TilingChild::Container(sub) => {
-                self.find_tiling_window_at_point(sub, point, use_virtual)
+                self.find_tiling_window_at_point_ex(sub, point, use_virtual, allow_nearest_fallback)
             }
         }
     }

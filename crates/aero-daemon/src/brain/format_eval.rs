@@ -296,13 +296,38 @@ pub fn eval_test_predicate(
             expand_monitor_var(ctx, mk, mvar).map_err(|e| e.to_string())?
         }
     };
-    let lhs_str = prim.to_display_string();
-    let matched = match op {
-        InfixOperator::Equals => lhs_str == rhs,
-        InfixOperator::MatchesRegex => {
+    let matched = match (prim, op) {
+        (Primitive::Bool(b), InfixOperator::Equals) => {
+            let parsed = match rhs {
+                "true" => true,
+                "false" => false,
+                _ => return Err(format!("Can't convert String '{rhs}' to Bool")),
+            };
+            b == parsed
+        }
+        (Primitive::Bool(_), InfixOperator::MatchesRegex) => {
+            return Err(format!(
+                "Interpolation variable: '{}' has a type of Bool. The Bool type is not compatible with '~=' operator.",
+                lhs.as_str()
+            ));
+        }
+        (Primitive::Int(n), InfixOperator::Equals) => {
+            let parsed = rhs
+                .parse::<i64>()
+                .map_err(|_| format!("Can't convert String '{rhs}' to Int"))?;
+            n == parsed
+        }
+        (Primitive::Int(_), InfixOperator::MatchesRegex) => {
+            return Err(format!(
+                "Interpolation variable: '{}' has a type of Int. The Int type is not compatible with '~=' operator.",
+                lhs.as_str()
+            ));
+        }
+        (Primitive::String(s), InfixOperator::Equals) => s == rhs,
+        (Primitive::String(s), InfixOperator::MatchesRegex) => {
             let re = compile_case_insensitive_regex(rhs)
                 .map_err(|err| format!("Invalid regex '{rhs}': {err}"))?;
-            re.is_match(&lhs_str)
+            re.is_match(&s)
         }
     };
     Ok(if negate { !matched } else { matched })
@@ -324,10 +349,12 @@ pub fn run_list_windows(
 ) -> Result<String, String> {
     let mut rows: Vec<WindowKey> = Vec::new();
     if focused_only {
-        if let Some(wk) = ctx.world.global_focus().window {
-            rows.push(wk);
-        }
+        let Some(wk) = ctx.world.global_focus().window else {
+            return Err("No window is focused".to_owned());
+        };
+        rows.push(wk);
     } else {
+        validate_monitor_filters(ctx.world, monitors)?;
         for (wk, win) in ctx.world.windows() {
             if !win.is_focusable_inhabited() {
                 continue;
@@ -345,7 +372,11 @@ pub fn run_list_windows(
             }
             rows.push(wk);
         }
-        rows.sort_by_key(|&wk| ctx.world.windows()[wk].id);
+        rows.sort_by(|&a, &b| {
+            let wa = &ctx.world.windows()[a];
+            let wb = &ctx.world.windows()[b];
+            (&wa.app_name, &wa.title, wa.id).cmp(&(&wb.app_name, &wb.title, wb.id))
+        });
     }
 
     if output_only_count {
@@ -427,6 +458,7 @@ pub fn run_list_workspaces(
     json: bool,
     pointer: Option<Point>,
 ) -> Result<String, String> {
+    validate_monitor_filters(ctx.world, on_monitors)?;
     let mut rows: Vec<WorkspaceKey> = Vec::new();
     for &ws in ctx.world.workspace_by_name().values() {
         let mk = ctx.world.workspaces()[ws].monitor();
@@ -592,7 +624,7 @@ pub fn run_list_modes(
     json: bool,
 ) -> Result<String, String> {
     let modes: Vec<String> = if current_only {
-        active_mode.map(|m| vec![m.to_owned()]).unwrap_or_default()
+        vec![active_mode.unwrap_or("main").to_owned()]
     } else {
         config.modes.keys().cloned().collect()
     };
@@ -888,7 +920,7 @@ pub fn format_echo_args(
         }
         rendered.push(word);
     }
-    Ok(rendered.join(" "))
+    Ok(rendered.join("\n"))
 }
 
 /// Returns `true` if `callback` references `window-title` (eligible for the 500ms title-hydration gate).
@@ -1016,6 +1048,22 @@ fn workspace_matches_filter(
         WorkspaceFilter::Visible => world.is_workspace_visible(ws),
         WorkspaceFilter::Name(name) => &world.workspaces()[ws].name == name,
     }
+}
+
+fn validate_monitor_filters(world: &WorldState, filters: &[MonitorIdFilter]) -> Result<(), String> {
+    let count = world.monitor_order().len();
+    for &f in filters {
+        if let MonitorIdFilter::Index(one_based) = f {
+            let valid = one_based
+                .checked_sub(1)
+                .and_then(|v| usize::try_from(v).ok())
+                .is_some_and(|idx| idx < count);
+            if !valid {
+                return Err(format!("Invalid monitor ID: {one_based}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn monitor_matches_filter(

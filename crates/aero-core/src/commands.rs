@@ -54,8 +54,46 @@ pub enum LayoutToggleTarget {
     Accordion,
     Horizontal,
     Vertical,
+    HTiles,
+    VTiles,
+    HAccordion,
+    VAccordion,
     Tiling,
     Floating,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapTarget {
+    Direction(CardinalDirection),
+    DfsNext,
+    DfsPrev,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SwapOptions {
+    pub wrap_around: bool,
+    pub swap_focus: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MoveBoundaries {
+    #[default]
+    Workspace,
+    AllMonitorsOuterFrame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MoveBoundariesAction {
+    Stop,
+    Fail,
+    #[default]
+    CreateImplicitContainer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MoveOptions {
+    pub boundaries: MoveBoundaries,
+    pub boundaries_action: MoveBoundariesAction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,8 +118,59 @@ pub enum MonitorTarget {
     Index(usize),
 }
 
+#[derive(Clone, Copy)]
+enum LayoutSubject {
+    Floating {
+        win: WindowKey,
+        ws: WorkspaceKey,
+    },
+    TilingContainer {
+        container: ContainerKey,
+        win: Option<WindowKey>,
+        ws: WorkspaceKey,
+    },
+}
+
+const fn matches_layout_target(
+    container_state: Option<(ContainerKey, LayoutKind, Orientation)>,
+    t: LayoutToggleTarget,
+) -> bool {
+    match t {
+        LayoutToggleTarget::Floating => container_state.is_none(),
+        LayoutToggleTarget::Tiling => container_state.is_some(),
+        LayoutToggleTarget::Tiles => {
+            matches!(container_state, Some((_, LayoutKind::Tiles, _)))
+        }
+        LayoutToggleTarget::Accordion => {
+            matches!(container_state, Some((_, LayoutKind::Accordion, _)))
+        }
+        LayoutToggleTarget::Horizontal => {
+            matches!(container_state, Some((_, _, Orientation::Horizontal)))
+        }
+        LayoutToggleTarget::Vertical => {
+            matches!(container_state, Some((_, _, Orientation::Vertical)))
+        }
+        LayoutToggleTarget::HTiles => matches!(
+            container_state,
+            Some((_, LayoutKind::Tiles, Orientation::Horizontal))
+        ),
+        LayoutToggleTarget::VTiles => matches!(
+            container_state,
+            Some((_, LayoutKind::Tiles, Orientation::Vertical))
+        ),
+        LayoutToggleTarget::HAccordion => matches!(
+            container_state,
+            Some((_, LayoutKind::Accordion, Orientation::Horizontal))
+        ),
+        LayoutToggleTarget::VAccordion => matches!(
+            container_state,
+            Some((_, LayoutKind::Accordion, Orientation::Vertical))
+        ),
+    }
+}
+
 impl WorldState {
-    fn finalize_command(&mut self) {
+    pub(crate) fn finalize_command(&mut self) {
         self.normalize_all_workspaces();
         self.layout_all_visible_workspaces();
         self.repair_focus_if_invalid();
@@ -175,7 +264,7 @@ impl WorldState {
                     if let Some(next) = proj.and_then(|p| p.wrap_around_workspace(dir)) {
                         return Ok(self.focus_window(next, false));
                     }
-                    return Ok(false);
+                    return Err(CommandError::NoFocusedWindow);
                 }
                 FocusBoundariesAction::WrapAroundAllMonitors => {
                     let wrapped_mon =
@@ -201,9 +290,8 @@ impl WorldState {
 
         match options.boundaries_action {
             FocusBoundariesAction::Fail => Err(CommandError::HitBoundary),
-            FocusBoundariesAction::Stop
-            | FocusBoundariesAction::WrapAroundTheWorkspace
-            | FocusBoundariesAction::WrapAroundAllMonitors => Ok(false),
+            FocusBoundariesAction::WrapAroundTheWorkspace => Err(CommandError::NoFocusedWindow),
+            FocusBoundariesAction::Stop | FocusBoundariesAction::WrapAroundAllMonitors => Ok(false),
         }
     }
 
@@ -281,22 +369,18 @@ impl WorldState {
         let ws = self.global_focus.workspace;
         self.ensure_virtual_rects_fresh(ws);
         let Some(proj) = FloatingFocusProjection::build(self, ws, options.ignore_floating) else {
-            return Ok(false);
+            return Err(CommandError::NoFocusedWindow);
         };
         let leaves = proj.dfs_leaves();
-        if leaves.is_empty() {
-            return Ok(false);
-        }
         let cur_idx = self
             .global_focus
             .window
-            .and_then(|w| leaves.iter().position(|&leaf| leaf == w));
+            .and_then(|w| leaves.iter().position(|&leaf| leaf == w))
+            .ok_or(CommandError::NoFocusedWindow)?;
 
-        let next_idx = match (cur_idx, forward) {
-            (None, true) => Some(0),
-            (None, false) => Some(leaves.len() - 1),
-            (Some(i), true) if i + 1 < leaves.len() => Some(i + 1),
-            (Some(i), false) if i > 0 => Some(i - 1),
+        let next_idx = match forward {
+            true if cur_idx + 1 < leaves.len() => Some(cur_idx + 1),
+            false if cur_idx > 0 => Some(cur_idx - 1),
             _ => match options.boundaries_action {
                 FocusBoundariesAction::WrapAroundTheWorkspace
                 | FocusBoundariesAction::WrapAroundAllMonitors => {
@@ -336,23 +420,35 @@ impl WorldState {
         }
     }
 
-    /// Moves the focused tiling window in `dir` (reordering within parent, recursive `deep_move_in`
-    /// into adjacent container, or `move_out` to nearest matching-orientation ancestor / implicit
-    /// `.tiles` root wrapper, matching upstream `MoveCommand.swift`).
+    /// Moves the focused tiling window in `dir` with default workspace/implicit-container options.
     pub fn cmd_move(&mut self, dir: CardinalDirection) -> Result<bool, CommandError> {
         let win = self
             .global_focus
             .window
             .ok_or(CommandError::NoFocusedWindow)?;
+        self.cmd_move_on(win, dir, MoveOptions::default())
+    }
+
+    /// Moves explicit window `win` in `dir` without mutating `global_focus` if `win` is not
+    /// currently focused (`MoveCommand.swift`, `C6.4`, `H6`).
+    pub fn cmd_move_on(
+        &mut self,
+        win: WindowKey,
+        dir: CardinalDirection,
+        options: MoveOptions,
+    ) -> Result<bool, CommandError> {
+        if !self.windows.contains_key(win) {
+            return Err(CommandError::NoFocusedWindow);
+        }
         if !matches!(self.windows[win].placement, WindowPlacement::Tiling { .. }) {
-            return Ok(false);
+            return Err(CommandError::UnsupportedForPlacement);
         }
 
         self.reset_closed_windows_cache();
         self.clear_last_closed_origin();
 
         let Some((parent, idx)) = self.nearest_alive_tiling_parent(TilingChild::Window(win)) else {
-            return Ok(false);
+            return Err(CommandError::UnsupportedForPlacement);
         };
         let parent_orient = self.containers[parent].orientation;
 
@@ -360,7 +456,9 @@ impl WorldState {
             if let Some(sib_idx) = self.inhabited_sibling_index(parent, idx, dir) {
                 let raw_sibling = self.containers[parent].children[sib_idx];
                 match self.resolved_through_must_be_flattened(raw_sibling) {
-                    Some(TilingChild::Container(target_c)) => self.deep_move_in(win, target_c, dir),
+                    Some(TilingChild::Container(target_c)) => {
+                        Ok(self.deep_move_in(win, target_c, dir))
+                    }
                     Some(TilingChild::Window(_)) => {
                         let old_weight = self.windows[win].weight;
                         let _ = self.detach_tiling_child(TilingChild::Window(win));
@@ -377,21 +475,24 @@ impl WorldState {
                                 Some(insert_at),
                                 MruPolicy::PromoteToFront,
                             );
-                            true
+                            Ok(true)
                         } else {
-                            false
+                            Ok(false)
                         }
                     }
-                    None => self.move_out(win, dir),
+                    None => self.move_out(win, dir, options),
                 }
             } else {
-                self.move_out(win, dir)
+                self.move_out(win, dir, options)
             }
         } else {
-            self.move_out(win, dir)
+            self.move_out(win, dir, options)
         };
 
-        self.promote_window_mru(win);
+        let moved = moved?;
+        if self.global_focus.window == Some(win) {
+            self.promote_window_mru(win);
+        }
         self.finalize_command();
         Ok(moved)
     }
@@ -488,26 +589,31 @@ impl WorldState {
     }
 
     /// Upstream `moveOut` (`MoveCommand.swift:100-151`): climbs until finding an `Alive` (or root)
-    /// ancestor whose orientation matches `dir.orientation()`, or wraps the root in a new implicit
-    /// `.tiles` container.
-    fn move_out(&mut self, win: WindowKey, dir: CardinalDirection) -> bool {
+    /// ancestor whose orientation matches `dir.orientation()`, or handles workspace/monitor
+    /// boundaries per [`MoveOptions`].
+    fn move_out(
+        &mut self,
+        win: WindowKey,
+        dir: CardinalDirection,
+        options: MoveOptions,
+    ) -> Result<bool, CommandError> {
         let Some(WindowPlacement::Tiling {
             parent: mut proposed,
         }) = self.windows.get(win).map(|w| w.placement)
         else {
-            return false;
+            return Err(CommandError::UnsupportedForPlacement);
         };
 
         let mut guard = 0usize;
         while guard <= self.containers.len() {
             guard += 1;
             let Some(p_parent) = self.containers.get(proposed).map(|c| c.parent) else {
-                return false;
+                return Ok(false);
             };
             match p_parent {
                 ContainerParent::Container(gp) => {
                     let Some(gp_node) = self.containers.get(gp) else {
-                        return false;
+                        return Ok(false);
                     };
                     let gp_is_root = matches!(gp_node.parent, ContainerParent::Workspace(_));
                     let gp_alive = gp_is_root || gp_node.life_status == ContainerLifeStatus::Alive;
@@ -517,7 +623,7 @@ impl WorldState {
                             .iter()
                             .position(|&c| c == TilingChild::Container(proposed))
                         else {
-                            return false;
+                            return Ok(false);
                         };
                         let _ = self.detach_tiling_child(TilingChild::Window(win));
                         let w = self.compute_auto_weight(gp);
@@ -528,29 +634,64 @@ impl WorldState {
                             Some(own_idx + usize::from(dir.is_positive())),
                             MruPolicy::PromoteToFront,
                         );
-                        return true;
+                        return Ok(true);
                     }
                     proposed = gp;
                 }
-                ContainerParent::Workspace(_) => {
-                    // Hit workspace root: create implicit `.tiles` wrapper if root has > 1 inhabited child
-                    // and orientation differs (matching `createImplicitContainerAndMoveWindow`).
-                    let inhabited_count = self.containers[proposed]
-                        .children
-                        .iter()
-                        .filter(|&&ch| self.is_child_inhabited(ch))
-                        .count();
-                    if inhabited_count > 1
-                        && self.containers[proposed].orientation != dir.orientation()
-                    {
-                        self.wrap_root_children_and_place_window(proposed, win, dir);
-                        return true;
+                ContainerParent::Workspace(ws) => {
+                    if options.boundaries == MoveBoundaries::AllMonitorsOuterFrame {
+                        let cur_mon = self.workspaces[ws].monitor;
+                        if let Some(dst_mon) = find_monitor_in_direction(self, cur_mon, dir, false)
+                        {
+                            let dst_ws = self.monitors[dst_mon].visible_workspace;
+                            let dst_root = self.workspaces[dst_ws].root_tiling;
+                            let insert_idx = (dir.is_positive()
+                                && self.containers[dst_root].orientation == dir.orientation())
+                            .then_some(0);
+                            let follow = self.global_focus.window == Some(win);
+                            let _ = self.set_window_placement(
+                                win,
+                                WindowPlacement::Tiling { parent: dst_root },
+                                insert_idx,
+                                MruPolicy::PromoteToFront,
+                            );
+                            if follow {
+                                let _ = self.focus_window(win, false);
+                            }
+                            self.gc_and_sync_workspaces();
+                            return Ok(true);
+                        }
                     }
-                    return false;
+
+                    match options.boundaries_action {
+                        MoveBoundariesAction::Stop => return Ok(false),
+                        MoveBoundariesAction::Fail => return Err(CommandError::HitBoundary),
+                        MoveBoundariesAction::CreateImplicitContainer => {
+                            let inhabited_count = self.containers[proposed]
+                                .children
+                                .iter()
+                                .filter(|&&ch| self.is_child_inhabited(ch))
+                                .count();
+                            let same_orient =
+                                self.containers[proposed].orientation == dir.orientation();
+                            let is_accordion =
+                                self.containers[proposed].layout == LayoutKind::Accordion;
+                            if inhabited_count > 1 && (!same_orient || is_accordion) {
+                                self.wrap_root_children_and_place_window(proposed, win, dir);
+                                return Ok(true);
+                            }
+                            if inhabited_count == 1 && !same_orient {
+                                self.containers[proposed].layout = LayoutKind::Tiles;
+                                self.change_container_orientation(proposed, dir.orientation());
+                                return Ok(true);
+                            }
+                            return Ok(false);
+                        }
+                    }
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     fn wrap_root_children_and_place_window(
@@ -595,39 +736,109 @@ impl WorldState {
         );
     }
 
-    /// Swaps the focused tiling window with its directional neighbor in place (preserving parents,
-    /// indices, weights, and MRU positions).
+    /// Swaps the focused tiling window with its directional neighbor in place.
     pub fn cmd_swap(&mut self, dir: CardinalDirection) -> Result<bool, CommandError> {
         let win_a = self
             .global_focus
             .window
             .ok_or(CommandError::NoFocusedWindow)?;
-        let ws = self.global_focus.workspace;
+        self.cmd_swap_on(win_a, SwapTarget::Direction(dir), SwapOptions::default())
+    }
+
+    /// Swaps explicit tiling window `win_a` with cardinal or DFS neighbor (`SwapCommand.swift`,
+    /// `C6.2`, `H6`) without mutating `global_focus` unless `options.swap_focus` is `true`.
+    pub fn cmd_swap_on(
+        &mut self,
+        win_a: WindowKey,
+        target: SwapTarget,
+        options: SwapOptions,
+    ) -> Result<bool, CommandError> {
+        if !self.windows.contains_key(win_a) {
+            return Err(CommandError::NoFocusedWindow);
+        }
         if !matches!(
             self.windows[win_a].placement,
             WindowPlacement::Tiling { .. }
         ) {
-            return Ok(false);
+            return Err(CommandError::UnsupportedForPlacement);
         }
-        self.ensure_virtual_rects_fresh(ws);
-        let Some(proj) = FloatingFocusProjection::build(self, ws, true) else {
-            return Ok(false);
-        };
-        let Some(win_b) = proj.find_directional_neighbor(win_a, dir, false) else {
-            return Ok(false);
-        };
-        if win_a == win_b {
-            return Ok(false);
-        }
-        let (WindowPlacement::Tiling { parent: p_a }, WindowPlacement::Tiling { parent: p_b }) =
-            (self.windows[win_a].placement, self.windows[win_b].placement)
-        else {
-            return Ok(false);
-        };
+        let ws = self
+            .window_workspace(win_a)
+            .ok_or(CommandError::UnsupportedForPlacement)?;
+        let win_b = self.resolve_swap_partner(win_a, ws, target, options.wrap_around)?;
 
         self.reset_closed_windows_cache();
         self.clear_last_closed_origin();
+        if win_a != win_b {
+            self.swap_tiling_slots(win_a, win_b)?;
+            self.promote_window_mru(win_a);
+        }
+        if options.swap_focus {
+            let _ = self.focus_window(win_b, false);
+        }
+        self.finalize_command();
+        Ok(true)
+    }
 
+    fn resolve_swap_partner(
+        &self,
+        win_a: WindowKey,
+        ws: WorkspaceKey,
+        target: SwapTarget,
+        wrap_around: bool,
+    ) -> Result<WindowKey, CommandError> {
+        let root = self.workspaces[ws].root_tiling;
+        match target {
+            SwapTarget::Direction(dir) => {
+                if let Some((parent, _, neighbor_idx)) = self
+                    .closest_parent_with_inhabited_in_direction(
+                        TilingChild::Window(win_a),
+                        dir,
+                        None,
+                    )
+                {
+                    let neighbor = self.containers[parent].children[neighbor_idx];
+                    self.find_inhabited_leaf_snapped_to(neighbor, dir.opposite())
+                        .ok_or(CommandError::HitBoundary)
+                } else if wrap_around {
+                    self.find_inhabited_leaf_snapped_to(
+                        TilingChild::Container(root),
+                        dir.opposite(),
+                    )
+                    .ok_or(CommandError::HitBoundary)
+                } else {
+                    Err(CommandError::HitBoundary)
+                }
+            }
+            SwapTarget::DfsNext | SwapTarget::DfsPrev => {
+                let mut leaves = Vec::new();
+                self.collect_inhabited_tiling_leaves_dfs(root, &mut leaves);
+                let cur_idx = leaves
+                    .iter()
+                    .position(|&w| w == win_a)
+                    .ok_or(CommandError::UnsupportedForPlacement)?;
+                let target_idx = match target {
+                    SwapTarget::DfsNext if cur_idx + 1 < leaves.len() => cur_idx + 1,
+                    SwapTarget::DfsPrev if cur_idx > 0 => cur_idx - 1,
+                    SwapTarget::DfsNext if wrap_around => 0,
+                    SwapTarget::DfsPrev if wrap_around => leaves.len() - 1,
+                    _ => return Err(CommandError::HitBoundary),
+                };
+                Ok(leaves[target_idx])
+            }
+        }
+    }
+
+    fn swap_tiling_slots(
+        &mut self,
+        win_a: WindowKey,
+        win_b: WindowKey,
+    ) -> Result<(), CommandError> {
+        let (WindowPlacement::Tiling { parent: p_a }, WindowPlacement::Tiling { parent: p_b }) =
+            (self.windows[win_a].placement, self.windows[win_b].placement)
+        else {
+            return Err(CommandError::UnsupportedForPlacement);
+        };
         let idx_a = self.containers[p_a]
             .children
             .iter()
@@ -637,7 +848,7 @@ impl WorldState {
             .iter()
             .position(|&c| c == TilingChild::Window(win_b));
         let (Some(ia), Some(ib)) = (idx_a, idx_b) else {
-            return Ok(false);
+            return Err(CommandError::UnsupportedForPlacement);
         };
 
         let w_a = self.windows[win_a].weight;
@@ -667,110 +878,214 @@ impl WorldState {
             self.windows[win_a].placement = WindowPlacement::Tiling { parent: p_b };
             self.windows[win_b].placement = WindowPlacement::Tiling { parent: p_a };
         }
-
-        self.promote_window_mru(win_a);
-        self.finalize_command();
-        Ok(true)
+        Ok(())
     }
 
-    /// Executes `layout <targets...>` matching upstream `LayoutCommand.swift`:
-    /// rejects unconventional placements (`NativeFullscreen`, `NativeMinimized`, `NativeHiddenApp`,
-    /// `Popup`), rejects tiling-only specs (`tiles`/`accordion`/`horizontal`/`vertical`) on floating
-    /// windows, and toggles to the first target differing from the current state.
+    fn find_inhabited_leaf_snapped_to(
+        &self,
+        mut child: TilingChild,
+        snapped_to: CardinalDirection,
+    ) -> Option<WindowKey> {
+        let mut guard = 0usize;
+        while guard <= self.containers.len() {
+            guard += 1;
+            match child {
+                TilingChild::Window(wk) => {
+                    return self
+                        .windows
+                        .get(wk)
+                        .is_some_and(crate::world::WindowNode::is_focusable_inhabited)
+                        .then_some(wk);
+                }
+                TilingChild::Container(ck) => {
+                    let c = self.containers.get(ck)?;
+                    let next = if c.orientation == snapped_to.orientation() {
+                        if snapped_to.is_positive() {
+                            c.children
+                                .iter()
+                                .rev()
+                                .copied()
+                                .find(|&ch| self.is_child_inhabited(ch))
+                        } else {
+                            c.children
+                                .iter()
+                                .copied()
+                                .find(|&ch| self.is_child_inhabited(ch))
+                        }
+                    } else {
+                        c.mru_order
+                            .iter()
+                            .copied()
+                            .find(|&ch| self.is_child_inhabited(ch))
+                            .or_else(|| {
+                                c.children
+                                    .iter()
+                                    .copied()
+                                    .find(|&ch| self.is_child_inhabited(ch))
+                            })
+                    }?;
+                    child = next;
+                }
+            }
+        }
+        None
+    }
+
+    fn collect_inhabited_tiling_leaves_dfs(
+        &self,
+        container: ContainerKey,
+        out: &mut Vec<WindowKey>,
+    ) {
+        if let Some(c) = self.containers.get(container) {
+            for &ch in &c.children {
+                match ch {
+                    TilingChild::Window(wk) => {
+                        if self
+                            .windows
+                            .get(wk)
+                            .is_some_and(crate::world::WindowNode::is_focusable_inhabited)
+                        {
+                            out.push(wk);
+                        }
+                    }
+                    TilingChild::Container(sub) => {
+                        self.collect_inhabited_tiling_leaves_dfs(sub, out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Executes `layout <targets...>` on the focused window (`LayoutCommand.swift`).
     pub fn cmd_layout(&mut self, targets: &[LayoutToggleTarget]) -> Result<bool, CommandError> {
-        let win = self
-            .global_focus
-            .window
-            .ok_or(CommandError::NoFocusedWindow)?;
         let ws = self.global_focus.workspace;
-        if targets.is_empty() {
+        let win = self.global_focus.window;
+        if win.is_none() {
+            return Err(CommandError::NoFocusedWindow);
+        }
+        self.cmd_layout_on(ws, win, false, targets)
+    }
+
+    /// Executes `layout [--root] [--workspace <ws> | --window-id <id>] <targets...>` matching
+    /// upstream `LayoutCommand.swift:19-128` without mutating `global_focus` (`C6.3`, `H6`).
+    pub fn cmd_layout_on(
+        &mut self,
+        target_ws: WorkspaceKey,
+        target_win: Option<WindowKey>,
+        root_only: bool,
+        targets: &[LayoutToggleTarget],
+    ) -> Result<bool, CommandError> {
+        if targets.is_empty() || !self.workspaces.contains_key(target_ws) {
             return Ok(false);
         }
-
-        let placement = self.windows[win].placement;
-        let is_floating = match placement {
-            WindowPlacement::Floating { .. } => true,
-            WindowPlacement::Tiling { .. } => false,
-            WindowPlacement::NativeFullscreen { .. }
-            | WindowPlacement::NativeHiddenApp { .. }
-            | WindowPlacement::NativeMinimized { .. }
-            | WindowPlacement::Popup => return Err(CommandError::UnsupportedForPlacement),
-        };
-
-        let current_parent_info = self
-            .nearest_alive_tiling_parent(TilingChild::Window(win))
-            .map(|(p, _)| (p, self.containers[p].layout, self.containers[p].orientation));
-
-        let matches_target = |t: LayoutToggleTarget| match t {
-            LayoutToggleTarget::Floating => is_floating,
-            LayoutToggleTarget::Tiling => !is_floating,
-            LayoutToggleTarget::Tiles => {
-                !is_floating && current_parent_info.is_some_and(|(_, l, _)| l == LayoutKind::Tiles)
-            }
-            LayoutToggleTarget::Accordion => {
-                !is_floating
-                    && current_parent_info.is_some_and(|(_, l, _)| l == LayoutKind::Accordion)
-            }
-            LayoutToggleTarget::Horizontal => {
-                !is_floating
-                    && current_parent_info.is_some_and(|(_, _, o)| o == Orientation::Horizontal)
-            }
-            LayoutToggleTarget::Vertical => {
-                !is_floating
-                    && current_parent_info.is_some_and(|(_, _, o)| o == Orientation::Vertical)
+        let subject = self.resolve_layout_subject(target_ws, target_win, root_only)?;
+        let container_state = match subject {
+            LayoutSubject::Floating { .. } => None,
+            LayoutSubject::TilingContainer { container, .. } => {
+                let c = &self.containers[container];
+                Some((container, c.layout, c.orientation))
             }
         };
 
         let target = targets
             .iter()
             .copied()
-            .find(|&t| !matches_target(t))
+            .find(|&t| !matches_layout_target(container_state, t))
             .unwrap_or(targets[0]);
-        if matches_target(target) {
+        if matches_layout_target(container_state, target) {
             self.finalize_command();
             return Ok(false);
         }
 
-        // Upstream `LayoutCommand.swift:102-104`: tiling layout/orientation changes reject floating windows.
-        if is_floating
-            && matches!(
+        if container_state.is_none()
+            && !matches!(
                 target,
-                LayoutToggleTarget::Tiles
-                    | LayoutToggleTarget::Accordion
-                    | LayoutToggleTarget::Horizontal
-                    | LayoutToggleTarget::Vertical
+                LayoutToggleTarget::Tiling | LayoutToggleTarget::Floating
             )
         {
             return Err(CommandError::UnsupportedForPlacement);
         }
 
-        self.reset_closed_windows_cache();
-        self.clear_last_closed_origin();
-
-        let tiling_parent = current_parent_info.map(|(p, _, _)| p);
-        self.apply_layout_target(win, ws, tiling_parent, target);
-        self.promote_window_mru(win);
+        self.apply_resolved_layout_target(subject, container_state, target)?;
         self.finalize_command();
         Ok(true)
     }
 
-    fn apply_layout_target(
+    fn resolve_layout_subject(
+        &self,
+        target_ws: WorkspaceKey,
+        target_win: Option<WindowKey>,
+        root_only: bool,
+    ) -> Result<LayoutSubject, CommandError> {
+        if root_only {
+            return Ok(LayoutSubject::TilingContainer {
+                container: self.workspaces[target_ws].root_tiling,
+                win: None,
+                ws: target_ws,
+            });
+        }
+        let Some(win) = target_win else {
+            return Ok(LayoutSubject::TilingContainer {
+                container: self.workspaces[target_ws].root_tiling,
+                win: None,
+                ws: target_ws,
+            });
+        };
+        let win_node = self.windows.get(win).ok_or(CommandError::NoFocusedWindow)?;
+        match win_node.placement {
+            WindowPlacement::Floating { workspace } => {
+                Ok(LayoutSubject::Floating { win, ws: workspace })
+            }
+            WindowPlacement::Tiling { .. } => {
+                let (parent, _) = self
+                    .nearest_alive_tiling_parent(TilingChild::Window(win))
+                    .ok_or(CommandError::UnsupportedForPlacement)?;
+                let ws = self.window_workspace(win).unwrap_or(target_ws);
+                Ok(LayoutSubject::TilingContainer {
+                    container: parent,
+                    win: Some(win),
+                    ws,
+                })
+            }
+            WindowPlacement::NativeFullscreen { .. }
+            | WindowPlacement::NativeHiddenApp { .. }
+            | WindowPlacement::NativeMinimized { .. }
+            | WindowPlacement::Popup => Err(CommandError::UnsupportedForPlacement),
+        }
+    }
+
+    fn apply_resolved_layout_target(
         &mut self,
-        win: WindowKey,
-        ws: WorkspaceKey,
-        tiling_parent: Option<ContainerKey>,
+        subject: LayoutSubject,
+        container_state: Option<(ContainerKey, LayoutKind, Orientation)>,
         target: LayoutToggleTarget,
-    ) {
+    ) -> Result<(), CommandError> {
         match target {
             LayoutToggleTarget::Floating => {
+                let LayoutSubject::TilingContainer {
+                    win: Some(win), ws, ..
+                } = subject
+                else {
+                    return Err(CommandError::NoFocusedWindow);
+                };
+                self.reset_closed_windows_cache();
+                self.clear_last_closed_origin();
                 let _ = self.set_window_placement(
                     win,
                     WindowPlacement::Floating { workspace: ws },
                     None,
                     MruPolicy::PromoteToFront,
                 );
+                if self.global_focus.window == Some(win) {
+                    self.promote_window_mru(win);
+                }
             }
             LayoutToggleTarget::Tiling => {
+                let LayoutSubject::Floating { win, ws } = subject else {
+                    return Err(CommandError::NoFocusedWindow);
+                };
+                self.reset_closed_windows_cache();
+                self.clear_last_closed_origin();
                 let root = self.workspaces[ws].root_tiling;
                 let _ = self.set_window_placement(
                     win,
@@ -778,44 +1093,85 @@ impl WorldState {
                     None,
                     MruPolicy::PromoteToFront,
                 );
-            }
-            LayoutToggleTarget::Tiles => {
-                if let Some(parent) = tiling_parent {
-                    self.containers[parent].layout = LayoutKind::Tiles;
+                if self.global_focus.window == Some(win) {
+                    self.promote_window_mru(win);
                 }
+            }
+            _ => {
+                let Some((parent, _, _)) = container_state else {
+                    return Err(CommandError::UnsupportedForPlacement);
+                };
+                self.reset_closed_windows_cache();
+                self.clear_last_closed_origin();
+                self.apply_container_layout_target(parent, target);
+                if let LayoutSubject::TilingContainer { win: Some(win), .. } = subject {
+                    if self.global_focus.window == Some(win) {
+                        self.promote_window_mru(win);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_container_layout_target(&mut self, parent: ContainerKey, target: LayoutToggleTarget) {
+        match target {
+            LayoutToggleTarget::Tiles => {
+                self.containers[parent].layout = LayoutKind::Tiles;
             }
             LayoutToggleTarget::Accordion => {
-                if let Some(parent) = tiling_parent {
-                    self.containers[parent].layout = LayoutKind::Accordion;
-                }
+                self.containers[parent].layout = LayoutKind::Accordion;
             }
             LayoutToggleTarget::Horizontal => {
-                if let Some(parent) = tiling_parent {
-                    self.change_container_orientation(parent, Orientation::Horizontal);
-                }
+                self.change_container_orientation(parent, Orientation::Horizontal);
             }
             LayoutToggleTarget::Vertical => {
-                if let Some(parent) = tiling_parent {
-                    self.change_container_orientation(parent, Orientation::Vertical);
-                }
+                self.change_container_orientation(parent, Orientation::Vertical);
             }
+            LayoutToggleTarget::HTiles => {
+                self.containers[parent].layout = LayoutKind::Tiles;
+                self.change_container_orientation(parent, Orientation::Horizontal);
+            }
+            LayoutToggleTarget::VTiles => {
+                self.containers[parent].layout = LayoutKind::Tiles;
+                self.change_container_orientation(parent, Orientation::Vertical);
+            }
+            LayoutToggleTarget::HAccordion => {
+                self.containers[parent].layout = LayoutKind::Accordion;
+                self.change_container_orientation(parent, Orientation::Horizontal);
+            }
+            LayoutToggleTarget::VAccordion => {
+                self.containers[parent].layout = LayoutKind::Accordion;
+                self.change_container_orientation(parent, Orientation::Vertical);
+            }
+            LayoutToggleTarget::Tiling | LayoutToggleTarget::Floating => {}
         }
     }
 
-    /// Executes `split <horizontal|vertical|opposite>` (rejected when `flatten_containers = true`
-    /// matching upstream `SplitCommand.swift`). When the parent container has `<= 1` inhabited
-    /// child, changes the parent's orientation in-place instead of creating a redundant nested
-    /// wrapper (`SplitCommand.swift:27-29`).
+    /// Executes `split <horizontal|vertical|opposite>` on the focused window.
     pub fn cmd_split(&mut self, split: SplitOrientation) -> Result<bool, CommandError> {
-        if self.settings.flatten_containers {
-            return Err(CommandError::SplitForbiddenWhenFlattenEnabled);
-        }
         let win = self
             .global_focus
             .window
             .ok_or(CommandError::NoFocusedWindow)?;
+        self.cmd_split_on(win, split)
+    }
+
+    /// Executes `split <horizontal|vertical|opposite>` on explicit window `win` without mutating
+    /// `global_focus` (`SplitCommand.swift`, `M1`, `H6`).
+    pub fn cmd_split_on(
+        &mut self,
+        win: WindowKey,
+        split: SplitOrientation,
+    ) -> Result<bool, CommandError> {
+        if self.settings.flatten_containers {
+            return Err(CommandError::SplitForbiddenWhenFlattenEnabled);
+        }
+        if !self.windows.contains_key(win) {
+            return Err(CommandError::NoFocusedWindow);
+        }
         let Some((parent, idx)) = self.nearest_alive_tiling_parent(TilingChild::Window(win)) else {
-            return Ok(false);
+            return Err(CommandError::UnsupportedForPlacement);
         };
 
         self.reset_closed_windows_cache();
@@ -855,29 +1211,41 @@ impl WorldState {
             );
         }
 
-        self.promote_window_mru(win);
+        if self.global_focus.window == Some(win) {
+            self.promote_window_mru(win);
+        }
         self.finalize_command();
         Ok(true)
     }
 
-    /// Executes `join-with <left|down|up|right>` matching upstream `JoinWithCommand.swift`:
-    /// climbs via `closest_parent_with_inhabited_in_direction`, resolves target through
-    /// `MustBeFlattened`, calls `deep_move_in` when target is a container, or wraps target +
-    /// focused window into a new opposite-orientation `.tiles` container.
+    /// Executes `join-with <left|down|up|right>` on the focused window.
     pub fn cmd_join_with(&mut self, dir: CardinalDirection) -> Result<bool, CommandError> {
         let win = self
             .global_focus
             .window
             .ok_or(CommandError::NoFocusedWindow)?;
+        self.cmd_join_with_on(win, dir)
+    }
+
+    /// Executes `join-with <left|down|up|right>` on explicit window `win` without mutating
+    /// `global_focus` (`JoinWithCommand.swift`, `M1`, `H6`).
+    pub fn cmd_join_with_on(
+        &mut self,
+        win: WindowKey,
+        dir: CardinalDirection,
+    ) -> Result<bool, CommandError> {
+        if !self.windows.contains_key(win) {
+            return Err(CommandError::NoFocusedWindow);
+        }
         let Some((parent, _, neighbor_idx)) =
             self.closest_parent_with_inhabited_in_direction(TilingChild::Window(win), dir, None)
         else {
-            return Ok(false);
+            return Err(CommandError::HitBoundary);
         };
 
         let join_with_target = self.containers[parent].children[neighbor_idx];
         let Some(resolved) = self.resolved_through_must_be_flattened(join_with_target) else {
-            return Ok(false);
+            return Err(CommandError::HitBoundary);
         };
 
         self.reset_closed_windows_cache();
@@ -888,7 +1256,7 @@ impl WorldState {
             TilingChild::Window(_) => {
                 let prev_weight = self.tiling_child_weight(join_with_target);
                 let Some((_, insert_idx)) = self.detach_tiling_child(join_with_target) else {
-                    return Ok(false);
+                    return Err(CommandError::HitBoundary);
                 };
                 let sub_orient = self.containers[parent].orientation.opposite();
                 let new_parent = self.create_nested_container(
@@ -920,7 +1288,9 @@ impl WorldState {
             }
         };
 
-        self.promote_window_mru(win);
+        if self.global_focus.window == Some(win) {
+            self.promote_window_mru(win);
+        }
         self.finalize_command();
         Ok(moved)
     }
@@ -1021,14 +1391,32 @@ impl WorldState {
             .global_focus
             .window
             .ok_or(CommandError::NoFocusedWindow)?;
+        self.cmd_resize_on(win, dimension, mode)
+    }
+
+    /// Executes `resize` on explicit window `win` without mutating `global_focus`
+    /// (`ResizeCommand.swift`, `M1`, `H6`).
+    pub fn cmd_resize_on(
+        &mut self,
+        win: WindowKey,
+        dimension: ResizeDimension,
+        mode: ResizeMode,
+    ) -> Result<bool, CommandError> {
+        if !self.windows.contains_key(win) {
+            return Err(CommandError::NoFocusedWindow);
+        }
         self.reset_closed_windows_cache();
         self.clear_last_closed_origin();
         let changed = self.resize_window(win, dimension, mode);
         self.finalize_command();
-        Ok(changed)
+        if !changed {
+            return Err(CommandError::UnsupportedForPlacement);
+        }
+        Ok(true)
     }
 
-    /// Executes WM `fullscreen` (`on | off | toggle`, `--no-outer-gaps`) enforcing `I9`.
+    /// Executes WM `fullscreen` (`on | off | toggle`, `--no-outer-gaps`) on the focused window,
+    /// returning `Ok(changed)` (`C6.1`).
     pub fn cmd_fullscreen(
         &mut self,
         mode: ToggleMode,
@@ -1038,18 +1426,36 @@ impl WorldState {
             .global_focus
             .window
             .ok_or(CommandError::NoFocusedWindow)?;
+        self.cmd_fullscreen_on(win, mode, no_outer_gaps)
+    }
+
+    /// Executes WM `fullscreen` on explicit window `win` without mutating `global_focus`,
+    /// returning `Ok(next_state != prev_state)` (`FullscreenCommand.swift`, `C6.1`, `H6`).
+    pub fn cmd_fullscreen_on(
+        &mut self,
+        win: WindowKey,
+        mode: ToggleMode,
+        no_outer_gaps: bool,
+    ) -> Result<bool, CommandError> {
+        if !self.windows.contains_key(win) {
+            return Err(CommandError::NoFocusedWindow);
+        }
         self.clear_last_closed_origin();
 
+        let prev_state = self.windows[win].is_fullscreen;
         let next_state = match mode {
             ToggleMode::On => true,
             ToggleMode::Off => false,
-            ToggleMode::Toggle => !self.windows[win].is_fullscreen,
+            ToggleMode::Toggle => !prev_state,
         };
-        self.windows[win].is_fullscreen = next_state;
-        self.windows[win].no_outer_gaps_in_fullscreen = next_state && no_outer_gaps;
-        self.promote_window_mru(win);
-        self.finalize_command();
-        Ok(next_state)
+        let changed = next_state != prev_state;
+        if changed {
+            self.windows[win].is_fullscreen = next_state;
+            self.windows[win].no_outer_gaps_in_fullscreen = next_state && no_outer_gaps;
+            self.promote_window_mru(win);
+            self.finalize_command();
+        }
+        Ok(changed)
     }
 
     /// Executes `workspace <name>` (instantiating if missing, switching focus, running GC).
@@ -1099,7 +1505,7 @@ impl WorldState {
         Ok(ws)
     }
 
-    /// Executes `move-node-to-workspace <name> [--focus-follows-window]`.
+    /// Executes `move-node-to-workspace <name> [--focus-follows-window]` on the focused window.
     pub fn cmd_move_node_to_workspace(
         &mut self,
         name: &LogicalWorkspaceName,
@@ -1109,11 +1515,28 @@ impl WorldState {
             .global_focus
             .window
             .ok_or(CommandError::NoFocusedWindow)?;
-        let src_ws = self.global_focus.workspace;
+        self.cmd_move_node_to_workspace_on(win, name, focus_follows_window, None)
+            .map(|(ws, _)| ws)
+    }
+
+    /// Executes `move-node-to-workspace` on explicit window `win` without mutating `global_focus`
+    /// unless `focus_follows_window` is `true` (`MoveNodeToWorkspaceCommand.swift`, `M1`, `H6`).
+    /// Returns `(dst_ws, moved)` where `moved` is `false` when `win` was already on `dst_ws`.
+    pub fn cmd_move_node_to_workspace_on(
+        &mut self,
+        win: WindowKey,
+        name: &LogicalWorkspaceName,
+        focus_follows_window: bool,
+        insert_index: Option<usize>,
+    ) -> Result<(WorkspaceKey, bool), CommandError> {
+        if !self.windows.contains_key(win) {
+            return Err(CommandError::NoFocusedWindow);
+        }
+        let src_ws = self.window_workspace(win);
         let default_mon = self.resolve_assigned_monitor_for_name(name);
         let dst_ws = self.ensure_workspace_on_monitor(name, default_mon);
-        if src_ws == dst_ws {
-            return Ok(dst_ws);
+        if src_ws == Some(dst_ws) {
+            return Ok((dst_ws, false));
         }
 
         self.reset_closed_windows_cache();
@@ -1139,23 +1562,36 @@ impl WorldState {
             | WindowPlacement::Popup => WindowPlacement::Tiling { parent: dst_root },
         };
 
-        let _ = self.set_window_placement(win, new_placement, None, MruPolicy::PromoteToFront);
+        let _ =
+            self.set_window_placement(win, new_placement, insert_index, MruPolicy::PromoteToFront);
         if focus_follows_window {
             let _ = self.focus_window(win, false);
         }
 
         self.gc_and_sync_workspaces();
         self.finalize_command();
-        Ok(dst_ws)
+        Ok((dst_ws, true))
     }
 
-    /// Executes `move-workspace-to-monitor <target>` (rejecting force-assigned workspaces pinned
-    /// to another monitor, `MoveWorkspaceToMonitorCommand.swift:26-28`).
+    /// Executes `move-workspace-to-monitor <target>` on the focused workspace.
     pub fn cmd_move_workspace_to_monitor(
         &mut self,
         target: MonitorTarget,
     ) -> Result<MonitorKey, CommandError> {
         let ws = self.global_focus.workspace;
+        self.cmd_move_workspace_to_monitor_on(ws, target)
+    }
+
+    /// Executes `move-workspace-to-monitor <target>` on explicit workspace `ws` without corrupting
+    /// `global_focus` or `prev_focused_workspace` when `ws` is not focused (`MoveWorkspaceToMonitorCommand.swift`, `H6`).
+    pub fn cmd_move_workspace_to_monitor_on(
+        &mut self,
+        ws: WorkspaceKey,
+        target: MonitorTarget,
+    ) -> Result<MonitorKey, CommandError> {
+        if !self.workspaces.contains_key(ws) {
+            return Err(CommandError::MonitorNotFound);
+        }
         let src_mon = self.workspaces[ws].monitor;
         let dst_mon = self
             .resolve_monitor_target(src_mon, target)
@@ -1170,8 +1606,19 @@ impl WorldState {
         self.reset_closed_windows_cache();
         self.clear_last_closed_origin();
         if dst_mon != src_mon {
+            let was_focused_ws = self.global_focus.workspace == ws;
+            let focused_mon = self.workspaces[self.global_focus.workspace].monitor;
             self.reparent_workspace(ws, dst_mon);
-            let _ = self.focus_workspace(ws);
+            if was_focused_ws || dst_mon == focused_mon {
+                let _ = self.focus_workspace(ws);
+            } else if let Some(m) = self.monitors.get_mut(dst_mon) {
+                if m.visible_workspace != ws {
+                    m.prev_visible_workspace = Some(m.visible_workspace);
+                    m.visible_workspace = ws;
+                    m.workspace_mru.retain(|&w| w != ws);
+                    m.workspace_mru.insert(0, ws);
+                }
+            }
             self.gc_and_sync_workspaces();
         }
         self.finalize_command();

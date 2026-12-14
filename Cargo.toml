@@ -41,11 +41,15 @@ insta = { version = "1.42", features = ["json"] }
 libc = "0.2"
 notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "libc", "objc2-core-foundation", "NSApplication", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSResponder", "NSRunningApplication", "NSScreen", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "libc", "objc2-core-foundation", "NSAlert", "NSApplication", "NSBitmapImageRep", "NSButton", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSPanel", "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSText", "NSTextField", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace"] }
 objc2-application-services = { version = "0.3", default-features = false, features = ["std", "HIServices", "AXActionConstants", "AXAttributeConstants", "AXError", "AXNotificationConstants", "AXRoleConstants", "AXUIElement", "AXValue", "AXValueConstants", "libc"] }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "objc2-core-audio"] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware", "libc"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFArray", "CFCGTypes", "CFDate", "CFDictionary", "CFNumber", "CFRunLoop", "CFString"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGGeometry", "CGRemoteOperation", "CGWindow", "CGWindowLevel", "libc"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSDate", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry", "NSNotification", "NSObjCRuntime", "NSObject", "NSOperation", "NSProcessInfo", "NSString", "NSValue", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSBundle", "NSDate", "NSDictionary", "NSDistributedNotificationCenter", "NSError", "NSGeometry", "NSNotification", "NSObjCRuntime", "NSObject", "NSOperation", "NSProcessInfo", "NSString", "NSURL", "NSValue", "objc2-core-foundation"] }
+objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "libc"] }
+objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
 proptest = "1.6"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }

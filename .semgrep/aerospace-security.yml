@@ -357,6 +357,201 @@ rules:
           metavariable: $SCRIPT
           regex: '(?is)\bcodesign\b(?:[^\n]|\\\r?\n)*--deep\b'
 
+  - id: aerospace.rust.macos-unsafe-tccutil
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Never invoke bare `Command::new("tccutil")` (PATH-hijackable), never reset `"All"` or
+      non-`"Accessibility"` TCC services, and always pass an explicit allowlisted bundle ID as the
+      3rd argument to `/usr/bin/tccutil reset Accessibility <bundle_id>` (TDD.md §7.3.5, C2).
+    metadata:
+      category: security
+      cwe: "CWE-426: Untrusted Search Path"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**"
+        - "xtask/**"
+      exclude:
+        - "xtask/src/sast.rs"
+    patterns:
+      - pattern-not-inside: |
+          #[cfg(test)]
+          mod $MOD {
+            ...
+          }
+      - pattern-either:
+          - pattern: Command::new("tccutil")
+          - pattern: std::process::Command::new("tccutil")
+          - pattern: Command::new(Path::new("tccutil"))
+          - pattern: run_cmd("tccutil", ...)
+          - pattern: Command::new("/usr/bin/tccutil").args(["reset", "Accessibility"])
+          - pattern: Command::new("/usr/bin/tccutil").args(&["reset", "Accessibility"])
+          - pattern: std::process::Command::new("/usr/bin/tccutil").args(["reset", "Accessibility"])
+          - pattern: std::process::Command::new("/usr/bin/tccutil").args(&["reset", "Accessibility"])
+          - pattern: run_cmd("/usr/bin/tccutil", &["reset", "Accessibility"])
+          - patterns:
+              - pattern-either:
+                  - pattern: Command::new("/usr/bin/tccutil").args(["reset", $SVC, ...])
+                  - pattern: Command::new("/usr/bin/tccutil").args(&["reset", $SVC, ...])
+                  - pattern: std::process::Command::new("/usr/bin/tccutil").args(["reset", $SVC, ...])
+                  - pattern: std::process::Command::new("/usr/bin/tccutil").args(&["reset", $SVC, ...])
+                  - pattern: run_cmd("/usr/bin/tccutil", &["reset", $SVC, ...])
+                  - pattern: Command::new("/usr/bin/tccutil").arg("reset").arg($SVC)
+                  - pattern: std::process::Command::new("/usr/bin/tccutil").arg("reset").arg($SVC)
+              - pattern-not: Command::new("/usr/bin/tccutil").args(["reset", "Accessibility", $ID])
+              - pattern-not: Command::new("/usr/bin/tccutil").args(&["reset", "Accessibility", $ID])
+              - pattern-not: std::process::Command::new("/usr/bin/tccutil").args(["reset", "Accessibility", $ID])
+              - pattern-not: std::process::Command::new("/usr/bin/tccutil").args(&["reset", "Accessibility", $ID])
+              - pattern-not: run_cmd("/usr/bin/tccutil", &["reset", "Accessibility", $ID])
+              - pattern-not-inside: Command::new("/usr/bin/tccutil").arg("reset").arg("Accessibility").arg($ID)
+              - pattern-not-inside: std::process::Command::new("/usr/bin/tccutil").arg("reset").arg("Accessibility").arg($ID)
+          - patterns:
+              - pattern: |
+                  let mut $CMD = Command::new("/usr/bin/tccutil");
+                  ...
+                  $CMD.arg("All")
+          - patterns:
+              - pattern: |
+                  let mut $CMD = std::process::Command::new("/usr/bin/tccutil");
+                  ...
+                  $CMD.arg("All")
+
+  - id: aerospace.rust.macos-notary-password-cli
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Never pass `--password`, `--apple-id`, or `-p` on the command line to `notarytool` (leaks
+      credentials via argv/process table). Always use `--keychain-profile <profile>` (TDD.md §11).
+    metadata:
+      category: security
+      cwe: "CWE-214: Invocation of Process Using Visible Sensitive Information"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**"
+        - "xtask/**"
+      exclude:
+        - "xtask/src/sast.rs"
+    patterns:
+      - pattern-not-inside: |
+          #[cfg(test)]
+          mod $MOD {
+            ...
+          }
+      - pattern-either:
+          - patterns:
+              - pattern-either:
+                  - pattern: Command::new($BIN).args([..., "notarytool", ..., $FLAG, ...])
+                  - pattern: Command::new($BIN).args(&[..., "notarytool", ..., $FLAG, ...])
+                  - pattern: std::process::Command::new($BIN).args([..., "notarytool", ..., $FLAG, ...])
+                  - pattern: std::process::Command::new($BIN).args(&[..., "notarytool", ..., $FLAG, ...])
+                  - pattern: run_cmd($BIN, &[..., "notarytool", ..., $FLAG, ...])
+                  - pattern: vec![..., "notarytool", ..., $FLAG, ...]
+                  - pattern: vec![..., "notarytool".to_owned(), ..., $FLAG, ...]
+              - metavariable-regex:
+                  metavariable: $FLAG
+                  regex: '^"(--password(=.*)?|--apple-id(=.*)?|-p)"'
+          - patterns:
+              - pattern: |
+                  let mut $CMD = Command::new($BIN);
+                  ...
+                  $CMD.arg("notarytool");
+                  ...
+                  $CMD.arg($FLAG)
+              - metavariable-regex:
+                  metavariable: $FLAG
+                  regex: '^"(--password(=.*)?|--apple-id(=.*)?|-p)"'
+          - patterns:
+              - pattern: |
+                  let mut $CMD = std::process::Command::new($BIN);
+                  ...
+                  $CMD.arg("notarytool");
+                  ...
+                  $CMD.arg($FLAG)
+              - metavariable-regex:
+                  metavariable: $FLAG
+                  regex: '^"(--password(=.*)?|--apple-id(=.*)?|-p)"'
+
+  - id: aerospace.actions.macos-notary-password-cli
+    languages: [yaml]
+    severity: ERROR
+    message: >-
+      Never pass `--password`, `--apple-id`, or `-p` to `notarytool` in CI workflows. Always store
+      credentials in a temporary keychain profile and pass `--keychain-profile` (TDD.md §11).
+    metadata:
+      category: security
+      cwe: "CWE-214: Invocation of Process Using Visible Sensitive Information"
+      confidence: HIGH
+    paths:
+      include:
+        - ".github/workflows/**"
+    patterns:
+      - pattern: "run: $SCRIPT"
+      - metavariable-regex:
+          metavariable: $SCRIPT
+          regex: '(?is)\bnotarytool\b(?:[^\n]|\\\r?\n)*(?:--password(?:=|\b)|--apple-id(?:=|\b)|\s-p\b)'
+
+  - id: aerospace.rust.macos-global-key-monitor
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Never install global keyboard/wildcard `NSEvent` monitors or `CGEventTap` hooks — triggers
+      macOS Input Monitoring TCC nags and keylogger posture. Use Carbon `RegisterEventHotKey`
+      strictly for configured hotkeys (TDD.md §7.3.1, AGENTS.md §4).
+    metadata:
+      category: security
+      cwe: "CWE-276: Incorrect Default Permissions"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**"
+    patterns:
+      - pattern-not-inside: |
+          #[cfg(test)]
+          mod $MOD {
+            ...
+          }
+      - pattern-either:
+          - pattern: NSEventMask::KeyDown
+          - pattern: NSEventMask::KeyUp
+          - pattern: NSEventMask::FlagsChanged
+          - pattern: NSEventMask::Any
+          - pattern: NSEventMask::all()
+          - pattern: NSEventMask::from_bits(...)
+          - pattern: NSEventMask::from_bits_retain(...)
+          - pattern: NSEventMask::from_bits_truncate(...)
+          - pattern: NSEventMask(...)
+          - pattern: NSAnyEventMask
+          - pattern: NSKeyDownMask
+          - pattern: NSKeyUpMask
+          - pattern: NSFlagsChangedMask
+          - pattern: CGEventTapCreate(...)
+          - pattern: CGEvent::tap_create(...)
+
+  - id: aerospace.rust.objc-method-missing-catch-unwind
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Every Objective-C `#[unsafe(method(...))]` / `#[unsafe(method_id(...))]` callback inside
+      `define_class!` must immediately guard its body with `std::panic::catch_unwind(...)` so Rust
+      never unwinds across ObjC FFI (AGENTS.md §5.1).
+    metadata:
+      category: security
+      cwe: "CWE-755: Improper Handling of Exceptional Conditions"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/**"
+    patterns:
+      - pattern-not-inside: |
+          #[cfg(test)]
+          mod $MOD {
+            ...
+          }
+      - pattern-regex: '#\[unsafe\(method(?:_id)?\([^)]+\)\)\]\s*(?:(?:#\[[^\]]*\]|//[^\n]*)\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*[^{]*\{[^}]*\}'
+      - pattern-not-regex: '(?m)^(?:[^/\n]|/(?![/*]))*\bcatch_unwind\s*(?:::<[^>]+>)?\s*\('
+
   - id: aerospace.actions.untrusted-expression-in-run
     languages: [yaml]
     severity: ERROR

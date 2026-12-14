@@ -7,6 +7,7 @@
 //! across macOS, Linux, and Windows. On `target_os = "macos"`, the thin audited [`native`] module
 //! plugs `madsmtm/objc2` / Carbon / `AXUIElement` / GCD directly behind [`MacOsSystemDriver`].
 
+pub mod audio_math;
 pub mod corner;
 pub mod engine;
 pub mod eui;
@@ -18,6 +19,10 @@ pub mod native;
 pub mod recovery;
 pub mod tabs;
 
+pub use audio_math::{
+    ALLOWED_TCC_RESET_BUNDLE_IDS, VolumeTransition, avrcp_step_up_nudge, compute_volume_transition,
+    format_tray_button_title, scalar_to_percent, validate_tcc_reset_bundle,
+};
 pub use corner::{
     AppKitRect, OptimalHideCorner, OptimalHideCornerResult, RawMacOsDisplay, ZOOM_BUNDLE_ID,
     appkit_rect_to_top_left, compute_optimal_hide_corner, compute_park_position,

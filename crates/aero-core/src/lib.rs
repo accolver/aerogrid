@@ -16,7 +16,8 @@ use aero_config::{SynthesizedConfig, TargetProfile};
 use aero_platform::{BackendCapabilities, SimInstant};
 
 pub use commands::{
-    CommandError, FocusTarget, LayoutToggleTarget, MonitorTarget, SplitOrientation, ToggleMode,
+    CommandError, FocusTarget, LayoutToggleTarget, MonitorTarget, MoveBoundaries,
+    MoveBoundariesAction, MoveOptions, SplitOrientation, SwapOptions, SwapTarget, ToggleMode,
 };
 pub use focus::{
     CardinalDirection, FloatingFocusProjection, FocusBoundaries, FocusBoundariesAction,
@@ -62,7 +63,7 @@ impl CoreContext {
 
 #[cfg(test)]
 mod tests {
-    use aero_platform::{CoordSpace, MonitorInfo, PlatformWindowHandle, Rect};
+    use aero_platform::{CoordSpace, MonitorInfo, PlatformWindowHandle, Point, Rect};
 
     use super::*;
 
@@ -784,10 +785,15 @@ mod tests {
         );
         assert_eq!(world.global_focus().workspace, m1_ws);
 
-        // M1: Horizontal dual-monitor setup with `Up` + `wrap=true` returns None (no orthogonal wrap!).
+        // M1: Horizontal dual-monitor setup with `Up`: never wraps orthogonally to `m2`;
+        // `wrap=false` returns `None`, `wrap=true` wraps modulo 1 onto `m1` (`FocusMonitorCommand.swift:24`).
+        assert_eq!(
+            focus::find_monitor_in_direction(&world, m1_key, CardinalDirection::Up, false),
+            None
+        );
         assert_eq!(
             focus::find_monitor_in_direction(&world, m1_key, CardinalDirection::Up, true),
-            None
+            Some(m1_key)
         );
         assert_eq!(
             focus::find_monitor_in_direction(&world, m1_key, CardinalDirection::Right, false),
@@ -873,6 +879,262 @@ mod tests {
             };
             assert!(mon_wa.contains_rect(r), "{r:?} escaped {mon_wa:?}");
         }
+        world.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn multi_level_drag_resize_preserves_inner_siblings_and_enforces_i6_i10() {
+        // Build `outer_H([ inner_H([A(400), B(400)]), C(800) ])` on a 1600px wide monitor.
+        let mut settings = CoreSettings {
+            opposite_orientation: false,
+            flatten_containers: false,
+            ..CoreSettings::default()
+        };
+        settings.gaps = GapConfig::default();
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                0,
+                1600,
+                900,
+                CoordSpace::Logical,
+                1.0,
+                0,
+            )],
+            settings,
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+        let wa = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 400, 900),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let wb = must_insert(
+            &mut world,
+            2,
+            Rect::new(400, 0, 400, 900),
+            WindowPlacement::Tiling { parent: root },
+            false,
+        );
+        let wc = must_insert(
+            &mut world,
+            3,
+            Rect::new(800, 0, 800, 900),
+            WindowPlacement::Tiling { parent: root },
+            false,
+        );
+        // Group A and B inside an inner horizontal container so outer_H has [inner_H([A, B]), C].
+        assert!(world.focus_window(wa, false));
+        assert_eq!(world.cmd_join_with(CardinalDirection::Right), Ok(true));
+        let inner = match world.windows()[wa].placement() {
+            WindowPlacement::Tiling { parent } => parent,
+            other => panic!("expected tiling parent, got {other:?}"),
+        };
+        assert_ne!(inner, root);
+        // Explicitly set inner horizontal & weights so A=400, B=400, C=800.
+        assert!(world.cmd_layout(&[LayoutToggleTarget::Horizontal]).is_ok());
+        let _ = world.layout_workspace(ws);
+        assert_eq!(
+            world.windows()[wa].last_physical_rect.map(|r| r.width),
+            Some(400)
+        );
+        assert_eq!(
+            world.windows()[wb].last_physical_rect.map(|r| r.width),
+            Some(400)
+        );
+        assert_eq!(
+            world.windows()[wc].last_physical_rect.map(|r| r.width),
+            Some(800)
+        );
+
+        // Drag B's right edge +200px (`DragSide::After`): inner_H has empty `After` range, so
+        // resize propagates to outer_H AND exact proportional identity keeps A at EXACT 400px (`C2`)!
+        let snaps = world.snapshot_drag_resize(wb, Orientation::Horizontal);
+        assert_eq!(snaps.len(), 2);
+        assert!(world.apply_multi_level_drag_resize(&snaps, DragSide::After, 200.0));
+        let _ = world.layout_workspace(ws);
+        assert_eq!(
+            world.windows()[wa].last_physical_rect.map(|r| r.width),
+            Some(400),
+            "untouched inner sibling A MUST remain exact 400px (`C2`)"
+        );
+        assert_eq!(
+            world.windows()[wb].last_physical_rect.map(|r| r.width),
+            Some(600),
+            "dragged B MUST grow to 600px"
+        );
+        assert_eq!(
+            world.windows()[wc].last_physical_rect.map(|r| r.width),
+            Some(600),
+            "outer right sibling C MUST shrink to 600px"
+        );
+        world.assert_invariants(false, true);
+
+        // Extreme shrink (-500px) against inner_H MUST clamp safely without driving weight <= 0 (`I6`/`I10`).
+        assert!(world.apply_multi_level_drag_resize(&snaps, DragSide::After, -500.0));
+        let _ = world.layout_workspace(ws);
+        assert!(world.windows()[wb].weight >= MIN_WEIGHT);
+        assert!(
+            world.windows()[wb]
+                .last_physical_rect
+                .is_some_and(|r| r.width >= 32)
+        );
+        world.assert_invariants(false, true);
+    }
+
+    #[test]
+    fn tiling_mouse_drop_swaps_same_ws_moves_cross_monitor_and_floating_reparents_without_scaling()
+    {
+        let mut world = WorldState::new(
+            vec![
+                test_monitor("m1", 0, 1000, 800, CoordSpace::Physical, 2.0, 0),
+                test_monitor("m2", 1000, 1000, 800, CoordSpace::Physical, 1.0, 0),
+            ],
+            CoreSettings::default(),
+        );
+        let m1 = world.monitor_order()[0];
+        let m2 = world.monitor_order()[1];
+        let ws1 = world.monitors()[m1].visible_workspace();
+        let ws2 = world.monitors()[m2].visible_workspace();
+        let root1 = world.workspaces()[ws1].root_tiling();
+
+        let w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 500, 800),
+            WindowPlacement::Tiling { parent: root1 },
+            true,
+        );
+        let w2 = must_insert(
+            &mut world,
+            2,
+            Rect::new(500, 0, 500, 800),
+            WindowPlacement::Tiling { parent: root1 },
+            false,
+        );
+        let _ = world.layout_workspace(ws1);
+
+        // 1. Same-workspace drag-to-swap (`C3`): drop w1 onto w2's center.
+        assert!(world.commit_tiling_mouse_drop(w1, ws1, Point::new(750, 400)));
+        assert_eq!(
+            world.windows()[w1].last_physical_rect.map(|r| r.x),
+            Some(500)
+        );
+        assert_eq!(world.windows()[w2].last_physical_rect.map(|r| r.x), Some(0));
+        world.assert_invariants(true, true);
+
+        // 2. Cross-monitor drag-to-move (`C3`): drop w1 onto empty ws2 on Monitor 2.
+        assert!(world.commit_tiling_mouse_drop(w1, ws2, Point::new(1500, 400)));
+        assert_eq!(world.window_workspace(w1), Some(ws2));
+        assert_eq!(world.window_workspace(w2), Some(ws1));
+        assert_eq!(world.global_focus().workspace, ws2);
+        assert_eq!(world.global_focus().window, Some(w1));
+        world.assert_invariants(true, true);
+
+        // 3. Floating window dragged from Monitor 1 (2.0x) to Monitor 2 (1.0x) preserves exact
+        //    OS-positioned rect without double-scaling (`H2`).
+        let wf = must_insert(
+            &mut world,
+            3,
+            Rect::new(100, 100, 400, 300),
+            WindowPlacement::Floating { workspace: ws1 },
+            true,
+        );
+        let os_final = Rect::new(1200, 150, 400, 300);
+        assert!(world.reparent_floating_window_from_user_drag(wf, ws2, os_final));
+        assert_eq!(world.window_workspace(wf), Some(ws2));
+        assert_eq!(world.windows()[wf].floating_rect, Some(os_final));
+        world.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn visible_window_at_point_respects_mru_floating_wm_fullscreen_native_fs_and_no_nearest_fallback()
+     {
+        let mut mon = test_monitor("m1", 0, 1000, 800, CoordSpace::Logical, 1.0, 0);
+        mon.work_area = Rect::new(0, 25, 1000, 775);
+        let mut world = WorldState::new(vec![mon], CoreSettings::default());
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+        let w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 25, 500, 775),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w2 = must_insert(
+            &mut world,
+            2,
+            Rect::new(500, 25, 500, 775),
+            WindowPlacement::Tiling { parent: root },
+            false,
+        );
+        let _ = world.layout_workspace(ws);
+
+        // Menu bar (`y = 10` outside `work_area`) MUST return `None` when `allow_nearest_fallback = false` (`H3`).
+        assert_eq!(
+            world.find_visible_window_at_point(ws, Point::new(250, 10), true, false),
+            None
+        );
+        assert_eq!(
+            world.find_visible_window_at_point(ws, Point::new(250, 200), true, false),
+            Some(w1)
+        );
+
+        // WM `fullscreen` on w2 covers w1: pointer over w1's old rect MUST return `Some(w2)` (`H3`).
+        assert!(world.focus_window(w2, false));
+        assert!(world.cmd_fullscreen(ToggleMode::On, false).is_ok());
+        let _ = world.layout_workspace(ws);
+        assert_eq!(
+            world.find_visible_window_at_point(ws, Point::new(250, 200), true, false),
+            Some(w2)
+        );
+        assert!(world.cmd_fullscreen(ToggleMode::Off, false).is_ok());
+        let _ = world.layout_workspace(ws);
+
+        // MRU topmost floating window wins over older overlapping floating window and tiled windows (`H3`).
+        let f1 = must_insert(
+            &mut world,
+            3,
+            Rect::new(100, 100, 300, 300),
+            WindowPlacement::Floating { workspace: ws },
+            true,
+        );
+        let f2 = must_insert(
+            &mut world,
+            4,
+            Rect::new(150, 150, 300, 300),
+            WindowPlacement::Floating { workspace: ws },
+            true,
+        );
+        assert_eq!(
+            world.find_visible_window_at_point(ws, Point::new(200, 200), true, false),
+            Some(f2)
+        );
+        assert!(world.focus_window(f1, false));
+        assert_eq!(
+            world.find_visible_window_at_point(ws, Point::new(200, 200), true, false),
+            Some(f1)
+        );
+
+        // Active `NativeFullscreen` window suppresses FFM hits on obscured windows (`H3`).
+        let _ = must_insert(
+            &mut world,
+            5,
+            Rect::new(0, 0, 1000, 800),
+            WindowPlacement::NativeFullscreen {
+                workspace: ws,
+                restore_to: RestorePlacement::Tiling,
+            },
+            true,
+        );
+        assert_eq!(
+            world.find_visible_window_at_point(ws, Point::new(200, 200), true, false),
+            None
+        );
         world.assert_invariants(true, true);
     }
 }

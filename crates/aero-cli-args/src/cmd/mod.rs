@@ -968,6 +968,38 @@ impl CmdArgs {
             Self::WorkspaceBackAndForth => CmdKind::WorkspaceBackAndForth,
         }
     }
+
+    /// Returns whether the CLI should read stdin for this command (`TDD.md §5.1`).
+    ///
+    /// Matches upstream `WorkspaceCmdArgs` / `MoveNodeToWorkspaceCmdArgs` / `EvalCmdArgs`:
+    /// - Relative `workspace`/`move-node-to-workspace` (`next`/`prev`) require explicit `--stdin`
+    ///   or `--no-stdin` when stdin is piped.
+    /// - `eval --stdin <expr>` forwards stdin into the evaluated shell expression.
+    pub fn expects_stdin(&self, stdin_is_piped: bool) -> Result<bool, String> {
+        match self {
+            Self::Workspace {
+                target,
+                explicit_stdin,
+                ..
+            }
+            | Self::MoveNodeToWorkspace {
+                target,
+                explicit_stdin,
+                ..
+            } if target.is_relative() => match (stdin_is_piped, explicit_stdin) {
+                (true, None) => Err(
+                    "When stdin is piped into relative workspace/move-node-to-workspace, explicitly pass --stdin or --no-stdin"
+                        .to_owned(),
+                ),
+                (_, Some(true)) => Ok(true),
+                _ => Ok(false),
+            },
+            Self::Eval {
+                use_stdin: true, ..
+            } => Ok(true),
+            _ => Ok(false),
+        }
+    }
 }
 
 /// Default `--format` templates matching upstream `List*CmdArgs.swift`.

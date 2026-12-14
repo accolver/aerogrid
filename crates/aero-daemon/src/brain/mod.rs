@@ -27,16 +27,18 @@ use aero_cli_args::{
 };
 use aero_config::{SynthesizedConfig, TargetProfile};
 use aero_core::{
-    Manageability, MruPolicy, NewWindowSpec, RestorePlacement, TitleHydrationState,
-    UnmanageableReason, WindowId, WindowKey, WindowPlacement, WorkspaceKey, WorldState,
+    DragResizeSnapshot, DragSide, Manageability, MruPolicy, NewWindowSpec, Orientation,
+    RestorePlacement, TitleHydrationState, UnmanageableReason, WindowId, WindowKey,
+    WindowPlacement, WorkspaceKey, WorldState,
 };
 use aero_ipc::subscribe::SubscriberHub;
 use aero_ipc::{ClientRequest, ServerAnswer, ServerEvent};
 use aero_platform::{
     ApplyOutcome, BackendCapabilities, CommandToken, DesiredLayoutPlan, FocusOp, HideMethod,
     MonitorInfo, NativeWindowStateOp, PlatformBackend, PlatformError, PlatformEvent,
-    PlatformWindowHandle, Point, RecoveryEntry, Rect, RestoreSummary, RpcPayload,
-    RuntimeBackendConfig, SimInstant, WindowCreationInfo, WindowHideOp, WindowShowMoveOp,
+    PlatformWindowHandle, Point, PointerHit, RecoveryEntry, Rect, RestoreSummary, RpcPayload,
+    RuntimeBackendConfig, SimInstant, TrayAction, TrayMenuState, WindowCreationInfo, WindowHideOp,
+    WindowShowMoveOp,
 };
 use smallvec::SmallVec;
 
@@ -68,6 +70,49 @@ pub const TITLE_HYDRATION_WINDOW_US: u64 = 500_000;
 pub const CLEAN_SHUTDOWN_RESTORE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Per-PID hung-app backoff ladder (`1 s -> 2 s -> 5 s`, `TDD.md §6.4`).
 pub const HUNG_APP_BACKOFF_US: [u64; 3] = [1_000_000, 2_000_000, 5_000_000];
+
+/// Click-intent grace window after `LeftMouseDown` so fast trackpad taps (`< 250 ms`) are not
+/// wrongly absorbed by `FocusEchoFsm` while keeping `suppress_from_hiding` intact (`H4`).
+pub const CLICK_INTENT_GRACE_US: u64 = 250_000;
+
+/// Off-Brain async WAL handle-remap request serialized under `PlanCoordinator::stage_lock` (`C5`).
+#[derive(Debug, Clone)]
+pub struct PendingWalRemap {
+    pub watermark_plan_id: u64,
+    pub old_handle: PlatformWindowHandle,
+    pub new_handle: PlatformWindowHandle,
+    pub wal_seq: u64,
+    pub monitors: Vec<WalMonitorEntry>,
+    pub now_ms: u64,
+}
+
+/// Strictly FIFO coordinator operation emitted by the Brain in async mode (`H2`, `M1`).
+#[derive(Debug, Clone)]
+pub enum PendingCoordinatorOp {
+    ExecutePlan(Box<DispatchedPlanPacket>),
+    RemapHandle(PendingWalRemap),
+    SetNativeWindowState {
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+    },
+    PruneAllHidden {
+        wal_seq: u64,
+        monitors: Vec<WalMonitorEntry>,
+        now_ms: u64,
+    },
+}
+
+/// Pre-drag state captured on `EnterUserDrag` / `UserDragStarted` (`C1`, `C2`, `H1`).
+#[derive(Debug, Clone)]
+pub(super) struct ActiveUserDrag {
+    pub handle: PlatformWindowHandle,
+    pub start_rect: Rect,
+    pub last_observed_rect: Rect,
+    pub h_snaps: Vec<DragResizeSnapshot>,
+    pub v_snaps: Vec<DragResizeSnapshot>,
+    pub skip_resize: bool,
+}
 
 /// Startup configuration for [`DaemonBrain`].
 #[derive(Debug, Clone)]
@@ -142,6 +187,10 @@ pub(super) enum PendingRpcKind {
     CloseWindow {
         window_key: WindowKey,
     },
+    CloseBatch {
+        remaining: BTreeMap<CommandToken, WindowKey>,
+        any_failed: bool,
+    },
     DebugWindow {
         handle: PlatformWindowHandle,
     },
@@ -204,6 +253,10 @@ pub(super) enum ShellFrame {
         prev_window: Option<WindowId>,
         prev_workspace: Option<LogicalWorkspaceName>,
     },
+    SetAnchorWindow(Option<WindowId>),
+    RestorePipeInput {
+        prev_pipe_input: String,
+    },
     RestoreHookResult {
         saved_exit_code: i32,
         saved_last_stdout: String,
@@ -223,6 +276,11 @@ pub(super) enum CmdStepOutcome {
         shell: Shell<CmdArgs>,
         anchor_window: Option<WindowId>,
         anchor_workspace: Option<LogicalWorkspaceName>,
+        preserve_stdin: bool,
+        increment_depth: bool,
+    },
+    PushAnchoredShells {
+        items: Vec<(WindowId, Shell<CmdArgs>)>,
         increment_depth: bool,
     },
     Suspend {
@@ -337,8 +395,8 @@ pub struct DaemonBrain {
     pub(super) last_dispatched_floating: BTreeMap<PlatformWindowHandle, bool>,
     pub(super) last_dispatched_focus: Option<PlatformWindowHandle>,
     pub(super) last_observed_native_focus: Option<PlatformWindowHandle>,
-    pub(super) prev_focused_window: Option<WindowKey>,
-    pub(super) last_known_focused_window: Option<WindowKey>,
+    pub(super) prev_live_focus: Option<(LogicalWorkspaceName, Option<WindowId>)>,
+    pub(super) last_known_live_focus: (LogicalWorkspaceName, Option<WindowId>),
     pub(super) last_pointer_pos: Option<Point>,
     pub(super) pending_warp_pointer: Option<Point>,
     pub(super) next_window_layout_override: Option<aero_cli_args::LayoutDescription>,
@@ -349,6 +407,22 @@ pub struct DaemonBrain {
     pub(super) hung_app_backoff: BTreeMap<u32, (u32, SimInstant)>,
     /// Active WAL failure warning raised when Stage B hides were aborted fail-safe.
     pub(super) wal_warning_active: Option<String>,
+    /// Active `start-at-login` (`SMAppService`) warning surfaced in tray / CLI (`H4`).
+    pub(super) login_item_warning: Option<String>,
+    /// Last synced `start-at-login` setting (prevents redundant `SMAppService` calls on reload).
+    pub(super) start_at_login_synced: Option<bool>,
+    /// Fire-and-forget background RPC tokens (`start-at-login`, urgent mode escape) that never suspend Lane 2 (`H8`).
+    pub(super) pending_bg_rpc_tokens: BTreeSet<CommandToken>,
+    /// Pre-drag snapshot held while a window is in `GeometryState::UserManipulating` (`C1`, `H1`).
+    pub(super) active_user_drag: Option<ActiveUserDrag>,
+    /// Live left mouse button state tracked via `LeftMouseDown`/`LeftMouseUp` (`H4`).
+    pub(super) left_mouse_down: bool,
+    /// Monotonic timestamp of most recent `LeftMouseDown` for fast-click grace (`H4`).
+    pub(super) last_left_mouse_down_at: Option<SimInstant>,
+    /// Monotonic timestamp of most recent `LeftMouseUp` to mask late `bg_geometry` samples (`H1`).
+    pub(super) last_left_mouse_up_at: Option<SimInstant>,
+    /// Last tray menu snapshot pushed to backend (dirty-diff avoids redundant main-thread updates, `M3`).
+    pub(super) last_tray_state: Option<TrayMenuState>,
     /// Windows hidden by a specific plan so `ApplyOutcome::WalFailed` rolls back `hidden_handles`.
     pub(super) plan_hidden_handles: BTreeMap<u64, Vec<PlatformWindowHandle>>,
     /// Latest `plan_id` that touched each handle (gates `WalFailed` rollback against supersession).
@@ -370,13 +444,12 @@ pub struct DaemonBrain {
     pub(super) lane2_tx_queue: VecDeque<QueuedTransaction>,
     pub(super) active_tx: Option<ActiveTransaction>,
     pub(super) bg_geometry: BTreeMap<PlatformWindowHandle, (Rect, bool, SimInstant)>,
+    pub(super) bg_pointer_moved: Option<(Point, PointerHit, SimInstant)>,
     pub(super) bg_titles: BTreeMap<PlatformWindowHandle, (String, SimInstant)>,
     pub(super) bg_full_refresh_epoch: Option<u64>,
 
     pub(super) completed_ipc: VecDeque<CompletedIpcReply>,
-    pub(super) pending_async_plans: VecDeque<DispatchedPlanPacket>,
-    pub(super) pending_async_native_states:
-        VecDeque<(CommandToken, PlatformWindowHandle, NativeWindowStateOp)>,
+    pub(super) pending_coordinator_ops: VecDeque<PendingCoordinatorOp>,
     pub(super) pending_async_reloads: VecDeque<PendingReloadRequest>,
     pub(super) pending_exec_jobs: VecDeque<PendingExecJob>,
     pub(super) after_startup_dispatched: bool,
@@ -454,14 +527,22 @@ impl DaemonBrain {
             last_dispatched_floating: BTreeMap::new(),
             last_dispatched_focus: None,
             last_observed_native_focus: None,
-            prev_focused_window: None,
-            last_known_focused_window: None,
+            prev_live_focus: None,
+            last_known_live_focus: (initial_ws.clone(), None),
             last_pointer_pos: None,
             pending_warp_pointer: None,
             next_window_layout_override: None,
             unmanageable_handles: BTreeMap::new(),
             hung_app_backoff: BTreeMap::new(),
             wal_warning_active: None,
+            login_item_warning: None,
+            start_at_login_synced: None,
+            pending_bg_rpc_tokens: BTreeSet::new(),
+            active_user_drag: None,
+            left_mouse_down: false,
+            last_left_mouse_down_at: None,
+            last_left_mouse_up_at: None,
+            last_tray_state: None,
             plan_hidden_handles: BTreeMap::new(),
             handle_last_plan_id: BTreeMap::new(),
             fired_window_callbacks: BTreeMap::new(),
@@ -474,18 +555,20 @@ impl DaemonBrain {
             lane2_tx_queue: VecDeque::new(),
             active_tx: None,
             bg_geometry: BTreeMap::new(),
+            bg_pointer_moved: None,
             bg_titles: BTreeMap::new(),
             bg_full_refresh_epoch: None,
             completed_ipc: VecDeque::new(),
-            pending_async_plans: VecDeque::new(),
-            pending_async_native_states: VecDeque::new(),
+            pending_coordinator_ops: VecDeque::new(),
             pending_async_reloads: VecDeque::new(),
             pending_exec_jobs: VecDeque::new(),
             after_startup_dispatched: false,
             sync_plan_execution: cfg.sync_plan_execution,
             now,
         };
+        let mut brain = brain;
         brain.sync_runtime_backend_config();
+        brain.sync_tray_state();
         brain
     }
 
@@ -607,14 +690,51 @@ impl DaemonBrain {
         self.completed_ipc.drain(..).collect()
     }
 
+    pub fn take_pending_coordinator_ops(&mut self) -> Vec<PendingCoordinatorOp> {
+        self.pending_coordinator_ops.drain(..).collect()
+    }
+
     pub fn take_pending_async_plans(&mut self) -> Vec<DispatchedPlanPacket> {
-        self.pending_async_plans.drain(..).collect()
+        let mut plans = Vec::new();
+        let mut remaining = VecDeque::new();
+        while let Some(op) = self.pending_coordinator_ops.pop_front() {
+            match op {
+                PendingCoordinatorOp::ExecutePlan(pkt) => plans.push(*pkt),
+                other => remaining.push_back(other),
+            }
+        }
+        self.pending_coordinator_ops = remaining;
+        plans
+    }
+
+    pub fn take_pending_async_remaps(&mut self) -> Vec<PendingWalRemap> {
+        let mut remaps = Vec::new();
+        let mut remaining = VecDeque::new();
+        while let Some(op) = self.pending_coordinator_ops.pop_front() {
+            match op {
+                PendingCoordinatorOp::RemapHandle(r) => remaps.push(r),
+                other => remaining.push_back(other),
+            }
+        }
+        self.pending_coordinator_ops = remaining;
+        remaps
     }
 
     pub fn take_pending_async_native_states(
         &mut self,
     ) -> Vec<(CommandToken, PlatformWindowHandle, NativeWindowStateOp)> {
-        self.pending_async_native_states.drain(..).collect()
+        let mut states = Vec::new();
+        let mut remaining = VecDeque::new();
+        while let Some(op) = self.pending_coordinator_ops.pop_front() {
+            match op {
+                PendingCoordinatorOp::SetNativeWindowState { token, handle, op } => {
+                    states.push((token, handle, op));
+                }
+                other => remaining.push_back(other),
+            }
+        }
+        self.pending_coordinator_ops = remaining;
+        states
     }
 
     pub fn take_pending_async_reloads(&mut self) -> Vec<PendingReloadRequest> {
@@ -625,19 +745,97 @@ impl DaemonBrain {
         self.pending_exec_jobs.drain(..).collect()
     }
 
-    /// Synchronizes effective dynamic runtime config toggles (`C4`) to the platform backend.
+    /// Synchronizes effective dynamic runtime config toggles (`C4`, `C6`) to the platform backend.
     pub(super) fn sync_runtime_backend_config(&self) {
         self.backend
             .on_runtime_config_changed(RuntimeBackendConfig {
                 automatically_unhide_macos_hidden_apps: self.enabled
                     && !self.read_only_daemon
                     && self.config.automatically_unhide_macos_hidden_apps,
+                focus_follows_mouse: self.enabled
+                    && !self.read_only_daemon
+                    && self.config.focus_follows_mouse.enabled,
             });
     }
 
+    /// Fire-and-forget `start-at-login` synchronization (`H4`, `H8`).
+    ///
+    /// Never runs in `--read-only` or `--dry-run`, never suspends a `ShellTransaction`, and is
+    /// status-diff idempotent across reloads (only fires when `desired` changed since last sync or
+    /// on initial startup when `desired == true`).
+    pub(super) fn sync_start_at_login(&mut self, is_startup: bool) {
+        if self.read_only_daemon
+            || !self.enabled
+            || !self
+                .backend
+                .capabilities()
+                .contains(BackendCapabilities::LOGIN_ITEM)
+        {
+            return;
+        }
+        let desired = self.config.start_at_login;
+        if is_startup && !desired {
+            self.start_at_login_synced = Some(false);
+            return;
+        }
+        if self.start_at_login_synced == Some(desired) {
+            return;
+        }
+        self.start_at_login_synced = Some(desired);
+        let token = self.alloc_cmd_token();
+        self.pending_bg_rpc_tokens.insert(token);
+        self.backend.set_login_item_async(token, desired);
+    }
+
+    /// Pushes a coalesced, dirty-diffed [`TrayMenuState`] off-Brain (`TDD.md §6.1, §7.3.4`).
+    pub(super) fn sync_tray_state(&mut self) {
+        if !self
+            .backend
+            .capabilities()
+            .contains(BackendCapabilities::TRAY_ICON)
+        {
+            return;
+        }
+        let gf = self.world.global_focus();
+        let active_workspace = self.world.workspaces()[gf.workspace]
+            .name
+            .as_str()
+            .to_owned();
+        let focused_monitor_id = self
+            .world
+            .monitors()
+            .get(self.world.workspaces()[gf.workspace].monitor())
+            .map(|m| m.info.id.clone());
+        let mut workspaces: Vec<String> = self
+            .world
+            .workspaces()
+            .values()
+            .map(|w| w.name.as_str().to_owned())
+            .collect();
+        workspaces.sort();
+        let next = TrayMenuState {
+            active_workspace,
+            active_mode: self.active_mode.clone(),
+            enabled: self.enabled,
+            read_only: self.read_only_daemon,
+            workspaces,
+            focused_monitor_id,
+            wal_warning: self.wal_warning_active.clone(),
+            login_item_warning: self.login_item_warning.clone(),
+        };
+        if self.last_tray_state.as_ref() != Some(&next) {
+            self.last_tray_state = Some(next.clone());
+            self.backend.update_tray_state(next);
+        }
+    }
+
     /// Enqueues `after-startup-command` at most once strictly after IPC bind/serve, initial keymap
-    /// installation, and initial window adoption kick-off (`H1`).
+    /// installation, and initial window adoption kick-off (`H1`), and triggers one-shot startup
+    /// `start-at-login` synchronization (`H4`, `H8`).
     pub fn enqueue_after_startup_command(&mut self) -> bool {
+        if !self.after_startup_dispatched {
+            self.sync_start_at_login(true);
+        }
         if self.after_startup_dispatched
             || self.read_only_daemon
             || !self.enabled
@@ -722,6 +920,9 @@ impl DaemonBrain {
                 at,
             } => {
                 self.bg_geometry.insert(handle, (rect, left_mouse_down, at));
+            }
+            PlatformEvent::PointerMoved { point, hit, at } => {
+                self.bg_pointer_moved = Some((point, hit, at));
             }
             PlatformEvent::WindowTitleChanged { handle, title, at } => {
                 self.bg_titles.insert(handle, (title, at));
@@ -1146,16 +1347,26 @@ impl DaemonBrain {
                     is_app_hidden,
                 );
             }
-            PlatformEvent::PointerMoved { point, at } => {
+            PlatformEvent::PointerMoved { point, hit, at } => {
                 self.advance_now(at);
-                self.handle_pointer_moved(point, at);
+                self.handle_pointer_moved(point, hit, at);
+            }
+            PlatformEvent::LeftMouseDown { point, at } => {
+                self.advance_now(at);
+                self.handle_left_mouse_down(point, at);
+            }
+            PlatformEvent::LeftMouseUp { point, at } => {
+                self.advance_now(at);
+                self.handle_left_mouse_up(point, at);
+            }
+            PlatformEvent::TrayAction { action, at } => {
+                self.advance_now(at);
+                self.handle_tray_action(action);
             }
             PlatformEvent::UserDragStarted { handle, at } => {
                 self.advance_now(at);
                 self.geometry_fsm.on_user_drag_started(handle);
-                if let Some(wk) = self.world.window_by_handle(handle) {
-                    self.world.set_window_user_manipulating(wk, true);
-                }
+                self.begin_user_drag_tracking(handle, None);
             }
             PlatformEvent::UserDragEnded {
                 handle,
@@ -1164,7 +1375,7 @@ impl DaemonBrain {
             } => {
                 self.advance_now(at);
                 if self.geometry_fsm.on_user_drag_ended(handle, final_rect) {
-                    self.commit_user_drag(handle, final_rect);
+                    self.commit_user_drag(handle, final_rect, None);
                 }
             }
             PlatformEvent::ApplyOutcome { outcome, at } => {
@@ -1184,6 +1395,8 @@ impl DaemonBrain {
 
     fn handle_session_locked(&mut self, at: SimInstant) {
         self.advance_now(at);
+        self.abort_active_user_drag();
+        self.left_mouse_down = false;
         self.lock_frozen_handles = self
             .world
             .windows()
@@ -1204,6 +1417,7 @@ impl DaemonBrain {
 
     fn handle_monitor_topology_changed(&mut self, epoch: u64, monitors: Vec<MonitorInfo>) {
         self.topology_epoch = self.topology_epoch.max(epoch).saturating_add(1);
+        self.abort_active_user_drag();
         let prev_scales: Vec<(String, u64)> = self
             .world
             .monitors()
@@ -1261,12 +1475,26 @@ impl DaemonBrain {
         let target_ws = self.world.global_focus().workspace;
         let root = self.world.workspaces()[target_ws].root_tiling();
         let next_override = self.next_window_layout_override.take();
-        let decision = if info.is_floating_default
-            || next_override == Some(aero_cli_args::LayoutDescription::Floating)
-        {
-            WindowDecision::Float
-        } else {
-            WindowDecision::Tile
+        let decision = match next_override {
+            Some(aero_cli_args::LayoutDescription::Floating) => WindowDecision::Float,
+            Some(
+                aero_cli_args::LayoutDescription::Tiling
+                | aero_cli_args::LayoutDescription::Tiles
+                | aero_cli_args::LayoutDescription::Accordion
+                | aero_cli_args::LayoutDescription::Horizontal
+                | aero_cli_args::LayoutDescription::Vertical
+                | aero_cli_args::LayoutDescription::HTiles
+                | aero_cli_args::LayoutDescription::VTiles
+                | aero_cli_args::LayoutDescription::HAccordion
+                | aero_cli_args::LayoutDescription::VAccordion,
+            ) => WindowDecision::Tile,
+            None => {
+                if info.is_floating_default {
+                    WindowDecision::Float
+                } else {
+                    WindowDecision::Tile
+                }
+            }
         };
         let placement = if info.is_native_fullscreen {
             WindowPlacement::NativeFullscreen {
@@ -1331,6 +1559,15 @@ impl DaemonBrain {
     }
 
     fn handle_window_destroyed(&mut self, handle: PlatformWindowHandle) {
+        if self
+            .active_user_drag
+            .as_ref()
+            .is_some_and(|d| d.handle == handle)
+        {
+            self.active_user_drag = None;
+        }
+        self.bg_geometry.remove(&handle);
+        self.bg_titles.remove(&handle);
         self.hidden_handles.remove(&handle);
         self.last_dispatched_rects.remove(&handle);
         self.last_dispatched_floating.remove(&handle);
@@ -1353,8 +1590,15 @@ impl DaemonBrain {
         old_handle: PlatformWindowHandle,
         new_handle: PlatformWindowHandle,
     ) {
-        let _ = self.world.remap_window_handle(old_handle, new_handle);
-        if self.hidden_handles.remove(&old_handle) {
+        if self
+            .world
+            .remap_window_handle(old_handle, new_handle)
+            .is_none()
+        {
+            return;
+        }
+        let was_hidden = self.hidden_handles.remove(&old_handle);
+        if was_hidden {
             self.hidden_handles.insert(new_handle);
         }
         if let Some(rect) = self.last_dispatched_rects.remove(&old_handle) {
@@ -1366,18 +1610,86 @@ impl DaemonBrain {
         if self.last_dispatched_focus == Some(old_handle) {
             self.last_dispatched_focus = Some(new_handle);
         }
+        if self.last_observed_native_focus == Some(old_handle) {
+            self.last_observed_native_focus = Some(new_handle);
+        }
         self.geometry_fsm.remap_handle(old_handle, new_handle);
+        self.focus_fsm.remap_handle(old_handle, new_handle);
         if let Some(pid) = self.handle_last_plan_id.remove(&old_handle) {
             self.handle_last_plan_id.insert(new_handle, pid);
         }
+        for handles in self.plan_hidden_handles.values_mut() {
+            for h in handles {
+                if *h == old_handle {
+                    *h = new_handle;
+                }
+            }
+        }
+        if let Some(g) = self.bg_geometry.remove(&old_handle) {
+            self.bg_geometry.insert(new_handle, g);
+        }
+        if let Some(t) = self.bg_titles.remove(&old_handle) {
+            self.bg_titles.insert(new_handle, t);
+        }
+        if let Some(reason) = self.unmanageable_handles.remove(&old_handle) {
+            self.unmanageable_handles.insert(new_handle, reason);
+        }
+        if self.lock_frozen_handles.remove(&old_handle) {
+            self.lock_frozen_handles.insert(new_handle);
+        }
+        if let Some(drag) = self.active_user_drag.as_mut() {
+            if drag.handle == old_handle {
+                drag.handle = new_handle;
+            }
+        }
+        if let Some(rpc) = self.active_tx.as_mut().and_then(|tx| tx.suspended.as_mut()) {
+            match &mut rpc.kind {
+                PendingRpcKind::DebugWindow { handle }
+                | PendingRpcKind::SetNativeWindowState { handle, .. }
+                    if *handle == old_handle =>
+                {
+                    *handle = new_handle;
+                }
+                PendingRpcKind::FetchTitlesThenResume {
+                    requested_handles, ..
+                } => {
+                    for h in requested_handles {
+                        if *h == old_handle {
+                            *h = new_handle;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Off-Brain serialized WAL update (`C5`): zero synchronous disk I/O on Brain thread!
         let monitors = self.wal_monitor_entries();
-        self.coordinator.remap_handle(
-            old_handle,
-            new_handle,
-            self.wal_seq,
-            monitors,
-            self.now.0 / 1_000,
-        );
+        let now_ms = self.now.0 / 1_000;
+        if was_hidden {
+            self.wal_seq = self.wal_seq.saturating_add(1);
+        }
+        let wal_seq = self.wal_seq;
+        let watermark_plan_id = self.plan_id;
+        if self.sync_plan_execution {
+            self.coordinator.remap_handle_sync(
+                watermark_plan_id,
+                old_handle,
+                new_handle,
+                wal_seq,
+                monitors,
+                now_ms,
+            );
+        } else {
+            self.pending_coordinator_ops
+                .push_back(PendingCoordinatorOp::RemapHandle(PendingWalRemap {
+                    watermark_plan_id,
+                    old_handle,
+                    new_handle,
+                    wal_seq,
+                    monitors,
+                    now_ms,
+                }));
+        }
     }
 
     fn handle_window_focused(
@@ -1387,7 +1699,15 @@ impl DaemonBrain {
         at: SimInstant,
     ) {
         self.last_observed_native_focus = handle;
-        if explicit_user_click {
+        // 250ms click-intent grace handles fast trackpad taps where MouseUp arrived before
+        // AXFocusedWindowChanged, while preserving `suppress_from_hiding` for hidden apps (`H4`).
+        let recent_click_for_visible = handle.is_some_and(|h| !self.hidden_handles.contains(&h))
+            && (self.left_mouse_down
+                || self
+                    .last_left_mouse_down_at
+                    .is_some_and(|t| at.0.saturating_sub(t.0) <= CLICK_INTENT_GRACE_US));
+        let effective_click = explicit_user_click || recent_click_for_visible;
+        if effective_click {
             self.auto_unlock_on_live_activity();
         }
         // `tx_focus_guard`: absorb unsolicited OS focus events while a Lane-2 transaction is
@@ -1396,17 +1716,28 @@ impl DaemonBrain {
             .active_tx
             .as_ref()
             .is_some_and(|tx| tx.suspended.is_some());
-        if tx_suspended && !explicit_user_click {
+        if tx_suspended && !effective_click {
             return;
         }
         if self
             .focus_fsm
-            .should_absorb_os_focus(handle, explicit_user_click, at)
+            .should_absorb_os_focus(handle, effective_click, at)
         {
             return;
         }
         let released = self.geometry_fsm.release_user_manipulating_except(handle);
+        if !released.is_empty() {
+            // Clear stale `left_mouse_down` if a prior `LeftMouseUp` was dropped (`H1`).
+            self.left_mouse_down = false;
+        }
         for rel_h in released {
+            if self
+                .active_user_drag
+                .as_ref()
+                .is_some_and(|d| d.handle == rel_h)
+            {
+                self.active_user_drag = None;
+            }
             if let Some(rel_wk) = self.world.window_by_handle(rel_h) {
                 self.world.set_window_user_manipulating(rel_wk, false);
             }
@@ -1456,14 +1787,12 @@ impl DaemonBrain {
         handle: PlatformWindowHandle,
         op: NativeWindowStateOp,
     ) {
-        if let Some(last_pkt) = self.pending_async_plans.back_mut() {
-            last_pkt.after_plan_native_states.push((token, handle, op));
-        } else if self.sync_plan_execution {
+        if self.sync_plan_execution {
             self.backend
                 .set_native_window_state_async(token, handle, op);
         } else {
-            self.pending_async_native_states
-                .push_back((token, handle, op));
+            self.pending_coordinator_ops
+                .push_back(PendingCoordinatorOp::SetNativeWindowState { token, handle, op });
         }
     }
 
@@ -1584,9 +1913,15 @@ impl DaemonBrain {
         self.publish_state_diff_events();
     }
 
-    fn handle_pointer_moved(&mut self, point: Point, at: SimInstant) {
+    fn handle_pointer_moved(&mut self, point: Point, hit: PointerHit, at: SimInstant) {
         self.last_pointer_pos = Some(point);
-        if !self.enabled || !self.config.focus_follows_mouse.enabled {
+        if !self.enabled
+            || self.read_only_daemon
+            || !self.config.focus_follows_mouse.enabled
+            || self.left_mouse_down
+            || self.geometry_fsm.has_any_user_manipulating()
+            || self.active_tx.is_some()
+        {
             return;
         }
         if !self
@@ -1603,13 +1938,259 @@ impl DaemonBrain {
             return;
         };
         let ws = self.world.monitors()[mk].visible_workspace();
-        let root = self.world.workspaces()[ws].root_tiling();
-        let target = self.world.find_tiling_window_at_point(root, point, false);
-        if let Some(wk) = target {
-            if self.world.global_focus().window != Some(wk) && self.world.focus_window(wk, false) {
-                self.emit_layout_plan();
-                self.publish_state_diff_events();
+        let target = match hit {
+            PointerHit::NonWindowUi => None,
+            PointerHit::OsWindow(hit_handle) => {
+                // Suppress FFM if OS hit-test landed on an unmanaged overlay (Raycast/Spotlight/menu/dialog, `C4`).
+                // Check `is_workspace_visible` so overhanging floating windows straddling two monitors work (`L2`).
+                self.world.window_by_handle(hit_handle).filter(|&wk| {
+                    self.world
+                        .window_workspace(wk)
+                        .is_some_and(|w_ws| self.world.is_workspace_visible(w_ws))
+                        && self.world.windows()[wk].is_focusable_inhabited()
+                        && !matches!(
+                            self.world.windows()[wk].placement(),
+                            WindowPlacement::NativeFullscreen { .. }
+                        )
+                })
             }
+            PointerHit::Unknown => self
+                .world
+                .find_visible_window_at_point(ws, point, true, false),
+        };
+        let Some(wk) = target else {
+            return;
+        };
+        let prev_focus = self.world.global_focus().window;
+        let prev_mon = self.world.workspaces()[self.world.global_focus().workspace].monitor();
+        if prev_focus != Some(wk) && self.world.focus_window(wk, false) {
+            let new_focus = self.world.global_focus().window;
+            let new_mon = self.world.workspaces()[self.world.global_focus().workspace].monitor();
+            if prev_mon != new_mon
+                && !matches!(self.config.on_focused_monitor_changed, Shell::Empty)
+            {
+                self.lane2_tx_queue.push_back(QueuedTransaction {
+                    origin: TransactionOrigin::Internal,
+                    shell: self.config.on_focused_monitor_changed.clone(),
+                    anchor_window: None,
+                    anchor_workspace: None,
+                });
+            }
+            if prev_focus != new_focus && !matches!(self.config.on_focus_changed, Shell::Empty) {
+                self.lane2_tx_queue.push_back(QueuedTransaction {
+                    origin: TransactionOrigin::Internal,
+                    shell: self.config.on_focus_changed.clone(),
+                    anchor_window: None,
+                    anchor_workspace: None,
+                });
+            }
+            self.emit_layout_plan();
+            self.publish_state_diff_events();
+        }
+    }
+
+    fn handle_left_mouse_down(&mut self, point: Point, at: SimInstant) {
+        self.last_pointer_pos = Some(point);
+        self.left_mouse_down = true;
+        self.last_left_mouse_down_at = Some(at);
+    }
+
+    fn handle_left_mouse_up(&mut self, point: Point, at: SimInstant) {
+        self.last_pointer_pos = Some(point);
+        self.left_mouse_down = false;
+        self.last_left_mouse_up_at = Some(at);
+
+        // If a drag sample is still queued in `bg_geometry` (same-batch or suspended-tx delivery
+        // before `drain_background`, `H1`), promote it into `active_user_drag` immediately so
+        // `LeftMouseUp` commits it cleanly instead of letting `drain_background` wedge `UserManipulating`!
+        if self.active_user_drag.is_none() {
+            let focused_handle = self
+                .world
+                .global_focus()
+                .window
+                .and_then(|wk| self.world.windows()[wk].platform_handle());
+            if let Some(fh) = focused_handle {
+                if self.bg_geometry.get(&fh).is_some_and(|&(_, down, _)| down) {
+                    if let Some((rect, _down, obs_at)) = self.bg_geometry.remove(&fh) {
+                        self.advance_now(obs_at);
+                        let tol = self.tolerance_for_handle(Some(fh));
+                        if matches!(
+                            self.geometry_fsm
+                                .on_geometry_observed(fh, rect, true, true, tol, obs_at),
+                            GeometryObservationAction::EnterUserDrag
+                        ) {
+                            self.begin_user_drag_tracking(fh, Some(rect));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Flush any queued `bg_geometry` for the actively dragged window first (`C1`).
+        if let Some(drag_handle) = self.active_user_drag.as_ref().map(|d| d.handle) {
+            if let Some((rect, _down, obs_at)) = self.bg_geometry.remove(&drag_handle) {
+                self.advance_now(obs_at);
+                if let Some(drag) = self.active_user_drag.as_mut() {
+                    drag.last_observed_rect = rect;
+                }
+            }
+            let final_rect = self
+                .active_user_drag
+                .as_ref()
+                .map_or_else(Rect::default, |d| d.last_observed_rect);
+            let _ = self
+                .geometry_fsm
+                .finish_user_manipulating(drag_handle, final_rect);
+            self.commit_user_drag(drag_handle, final_rect, Some(point));
+            return;
+        }
+
+        // Empty-monitor desktop click (`GlobalObserver.swift:65-70`, Review #2 `H4`): clicking
+        // inside an inactive monitor's `work_area` where no managed window lies activates that
+        // monitor's `visible_workspace`.
+        if !self.enabled || self.read_only_daemon || self.active_tx.is_some() {
+            return;
+        }
+        let Some(clicked_mk) = monitor_at_point(&self.world, point) else {
+            return;
+        };
+        let mon = &self.world.monitors()[clicked_mk];
+        if !mon.info.work_area.contains_point(point) {
+            return;
+        }
+        let clicked_ws = mon.visible_workspace();
+        if clicked_ws == self.world.global_focus().workspace {
+            return;
+        }
+        if self
+            .world
+            .find_visible_window_at_point(clicked_ws, point, true, false)
+            .is_none()
+        {
+            let ws_name = self.world.workspaces()[clicked_ws].name.clone();
+            let _ = self.world.cmd_workspace(&ws_name);
+            self.emit_layout_plan();
+            self.publish_state_diff_events();
+        }
+    }
+
+    fn handle_tray_action(&mut self, action: TrayAction) {
+        match action {
+            TrayAction::Quit | TrayAction::ResetAccessibilityTcc => {
+                self.handle_shutdown_requested();
+            }
+            TrayAction::ExitModeToMain => self.urgent_exit_mode_to_main(),
+            TrayAction::ToggleEnable => self.handle_tray_toggle_enable(),
+            TrayAction::ReloadConfig => {
+                if self.enabled && !self.read_only_daemon {
+                    self.enqueue_internal_cmd(CmdArgs::ReloadConfig {
+                        dry_run: false,
+                        no_gui: true,
+                        warnings_as_errors: false,
+                    });
+                }
+            }
+            TrayAction::SwitchWorkspace(name) => {
+                if self.enabled && !self.read_only_daemon {
+                    if let Ok(ws_name) = LogicalWorkspaceName::parse(&name) {
+                        self.enqueue_internal_cmd(CmdArgs::Workspace {
+                            target: aero_cli_args::WorkspaceTarget::Direct(ws_name),
+                            auto_back_and_forth: false,
+                            fail_if_noop: false,
+                            wrap_around: false,
+                            explicit_stdin: None,
+                        });
+                    }
+                }
+            }
+            TrayAction::RecoverWindows => {
+                if !self.read_only_daemon {
+                    // Live non-blocking recovery: unhide Brain-tracked hidden windows & refresh (`C3`).
+                    self.emit_enable_off_unhide_plan();
+                    self.backend.request_full_refresh(self.topology_epoch);
+                    if self.enabled {
+                        self.last_dispatched_rects.clear();
+                        self.emit_layout_plan();
+                    }
+                    self.sync_tray_state();
+                }
+            }
+        }
+    }
+
+    fn enqueue_internal_cmd(&mut self, cmd: CmdArgs) {
+        self.lane2_tx_queue.push_back(QueuedTransaction {
+            origin: TransactionOrigin::Internal,
+            shell: Shell::Cmd(cmd),
+            anchor_window: None,
+            anchor_workspace: None,
+        });
+    }
+
+    fn urgent_exit_mode_to_main(&mut self) {
+        if !self.enabled
+            || self.read_only_daemon
+            || self.active_mode.as_deref() == Some("main")
+            || !self.config.modes.contains_key("main")
+        {
+            return;
+        }
+        // Urgent escape hatch: bypasses any suspended Lane-2 RPC (`H8`, `TDD.md §7.3.4`).
+        let keymap = self
+            .config
+            .keymaps
+            .iter()
+            .find(|km| km.mode == "main")
+            .cloned()
+            .unwrap_or_else(|| aero_platform::CompiledKeymap {
+                mode: "main".to_owned(),
+                bindings: Vec::new(),
+            });
+        let token = self.alloc_cmd_token();
+        self.pending_bg_rpc_tokens.insert(token);
+        self.backend
+            .set_active_bindings_async(token, "main", Arc::new(keymap));
+        self.active_mode = Some("main".to_owned());
+        self.hub.publish(&ServerEvent::ModeChanged {
+            mode: Some("main".to_owned()),
+        });
+        if !matches!(self.config.on_mode_changed, Shell::Empty) {
+            self.lane2_tx_queue.push_back(QueuedTransaction {
+                origin: TransactionOrigin::Internal,
+                shell: self.config.on_mode_changed.clone(),
+                anchor_window: None,
+                anchor_workspace: None,
+            });
+        }
+        self.sync_tray_state();
+    }
+
+    fn handle_tray_toggle_enable(&mut self) {
+        if self.read_only_daemon {
+            return;
+        }
+        if self.enabled {
+            // Turning Off is urgent: cancel any hung suspended tx & disable immediately (`H8`).
+            self.cancel_active_transaction("disabled via tray");
+            self.abort_active_user_drag();
+            self.enabled = false;
+            self.active_mode = None;
+            let tok = self.alloc_cmd_token();
+            self.pending_bg_rpc_tokens.insert(tok);
+            self.backend.set_active_bindings_async(
+                tok,
+                "",
+                Arc::new(aero_platform::CompiledKeymap::default()),
+            );
+            self.hub.publish(&ServerEvent::ModeChanged { mode: None });
+            self.sync_runtime_backend_config();
+            self.emit_enable_off_unhide_plan();
+            self.sync_tray_state();
+        } else {
+            self.enqueue_internal_cmd(CmdArgs::Enable {
+                target_state: aero_cli_args::ToggleArg::On,
+                fail_if_noop: false,
+            });
         }
     }
 
@@ -1664,13 +2245,15 @@ impl DaemonBrain {
                         }
                     }
                 }
+                self.sync_tray_state();
             }
             ApplyOutcome::HandleRemapped {
                 old_handle,
                 new_handle,
             } => {
                 self.handle_window_remapped(old_handle, new_handle);
-                // Transition interrupted `Applying` geometry FSM cleanly to `Idle` (`H5`).
+                // Transition interrupted `Applying` geometry FSM cleanly to `Idle` (`TDD.md §6.3 B`, `H5`)
+                // and invalidate `last_dispatched_rects` so the next layout pass re-applies `new_handle`.
                 let tol = self.tolerance_for_handle(Some(new_handle));
                 let _ = self.geometry_fsm.on_apply_outcome(
                     &ApplyOutcome::HandleRemapped {
@@ -1680,6 +2263,7 @@ impl DaemonBrain {
                     tol,
                     self.now,
                 );
+                let _ = self.last_dispatched_rects.remove(&new_handle);
             }
             other => {
                 let tol = self.tolerance_for_handle(outcome_handle(&other));
@@ -1720,6 +2304,20 @@ impl DaemonBrain {
         for (handle, (rect, left_mouse_down, at)) in geom_items {
             did_work = true;
             self.advance_now(at);
+            if !left_mouse_down {
+                // Recover from a dropped OS `LeftMouseUp` (`H1`).
+                self.left_mouse_down = false;
+            }
+            // Mask stale `left_mouse_down: true` AX samples delivered after `LeftMouseUp` (`H1`)!
+            let effective_down = if left_mouse_down
+                && !self.left_mouse_down
+                && self.last_left_mouse_up_at.is_some_and(|up| {
+                    at <= up || self.last_left_mouse_down_at.is_none_or(|down| up >= down)
+                }) {
+                false
+            } else {
+                left_mouse_down
+            };
             let is_focused = self
                 .world
                 .global_focus()
@@ -1730,19 +2328,23 @@ impl DaemonBrain {
             match self.geometry_fsm.on_geometry_observed(
                 handle,
                 rect,
-                left_mouse_down,
+                effective_down,
                 is_focused,
                 tol,
                 at,
             ) {
-                GeometryObservationAction::Absorb => {}
-                GeometryObservationAction::EnterUserDrag => {
-                    if let Some(wk) = self.world.window_by_handle(handle) {
-                        self.world.set_window_user_manipulating(wk, true);
+                GeometryObservationAction::Absorb => {
+                    if let Some(drag) = self.active_user_drag.as_mut() {
+                        if drag.handle == handle {
+                            drag.last_observed_rect = rect;
+                        }
                     }
                 }
+                GeometryObservationAction::EnterUserDrag => {
+                    self.begin_user_drag_tracking(handle, Some(rect));
+                }
                 GeometryObservationAction::CommitUserDrag { final_rect } => {
-                    self.commit_user_drag(handle, final_rect);
+                    self.commit_user_drag(handle, final_rect, None);
                 }
                 GeometryObservationAction::TriggerRelayout => {
                     if let Some(wk) = self.world.window_by_handle(handle) {
@@ -1763,6 +2365,12 @@ impl DaemonBrain {
             }
         }
 
+        if let Some((point, hit, at)) = self.bg_pointer_moved.take() {
+            did_work = true;
+            self.advance_now(at);
+            self.handle_pointer_moved(point, hit, at);
+        }
+
         let title_items: Vec<_> = std::mem::take(&mut self.bg_titles).into_iter().collect();
         for (handle, (title, at)) in title_items {
             did_work = true;
@@ -1773,6 +2381,7 @@ impl DaemonBrain {
         if let Some(_epoch) = self.bg_full_refresh_epoch.take() {
             did_work = true;
             self.world.refresh_model();
+            self.update_prev_live_focus();
             self.emit_layout_plan();
         }
         did_work
@@ -1847,21 +2456,171 @@ impl DaemonBrain {
         }
     }
 
-    fn commit_user_drag(&mut self, handle: PlatformWindowHandle, final_rect: Rect) {
+    pub(super) fn abort_active_user_drag(&mut self) {
+        self.left_mouse_down = false;
+        if let Some(drag) = self.active_user_drag.take() {
+            if let Some(wk) = self.world.window_by_handle(drag.handle) {
+                self.world.set_window_user_manipulating(wk, false);
+            }
+            let _ = self
+                .geometry_fsm
+                .finish_user_manipulating(drag.handle, drag.last_observed_rect);
+        }
+    }
+
+    fn begin_user_drag_tracking(
+        &mut self,
+        handle: PlatformWindowHandle,
+        observed_rect: Option<Rect>,
+    ) {
+        let Some(wk) = self.world.window_by_handle(handle) else {
+            return;
+        };
+        self.world.set_window_user_manipulating(wk, true);
+        if self
+            .active_user_drag
+            .as_ref()
+            .is_some_and(|d| d.handle == handle)
+        {
+            if let (Some(drag), Some(rect)) = (self.active_user_drag.as_mut(), observed_rect) {
+                drag.last_observed_rect = rect;
+            }
+            return;
+        }
+        let win = &self.world.windows()[wk];
+        let clamped_rect = self.geometry_fsm.clamped_observed_rect(handle);
+        let start_rect = match win.placement() {
+            WindowPlacement::Tiling { .. } => clamped_rect
+                .or(win.last_physical_rect)
+                .or(win.last_virtual_rect)
+                .unwrap_or(win.last_restore_rect),
+            WindowPlacement::Floating { .. } => win.floating_rect.unwrap_or(win.last_restore_rect),
+            _ => return,
+        };
+        let skip_resize =
+            win.is_fullscreen || !matches!(win.placement(), WindowPlacement::Tiling { .. });
+        let (h_snaps, v_snaps) = if skip_resize {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                self.world.snapshot_drag_resize(wk, Orientation::Horizontal),
+                self.world.snapshot_drag_resize(wk, Orientation::Vertical),
+            )
+        };
+        self.active_user_drag = Some(ActiveUserDrag {
+            handle,
+            start_rect,
+            last_observed_rect: observed_rect.unwrap_or(start_rect),
+            h_snaps,
+            v_snaps,
+            skip_resize,
+        });
+    }
+
+    fn commit_user_drag(
+        &mut self,
+        handle: PlatformWindowHandle,
+        final_rect: Rect,
+        drop_point: Option<Point>,
+    ) {
+        let drag = self.active_user_drag.take_if(|d| d.handle == handle);
         let Some(wk) = self.world.window_by_handle(handle) else {
             return;
         };
         self.world.set_window_user_manipulating(wk, false);
         match self.world.windows()[wk].placement() {
-            WindowPlacement::Floating { .. } => {
-                self.world.set_window_floating_rect(wk, final_rect);
+            WindowPlacement::Floating { workspace: cur_ws } => {
+                // Reparent floating window by `final_rect.center()` without double-scaling (`H2`).
+                let target_ws = monitor_at_point(&self.world, final_rect.center())
+                    .map_or(cur_ws, |mk| self.world.monitors()[mk].visible_workspace());
+                let _ = self
+                    .world
+                    .reparent_floating_window_from_user_drag(wk, target_ws, final_rect);
+                self.last_dispatched_rects.insert(handle, final_rect);
+                self.publish_state_diff_events();
             }
             WindowPlacement::Tiling { .. } => {
-                // Re-snap tiling window back to its managed tile rect (or updated weights).
+                if let Some(drag) = drag {
+                    self.apply_tiling_user_drag(wk, &drag, final_rect, drop_point);
+                }
                 let _ = self.last_dispatched_rects.remove(&handle);
                 self.emit_layout_plan();
+                self.publish_state_diff_events();
             }
             _ => {}
+        }
+    }
+
+    fn apply_tiling_user_drag(
+        &mut self,
+        wk: WindowKey,
+        drag: &ActiveUserDrag,
+        final_rect: Rect,
+        drop_point: Option<Point>,
+    ) {
+        let unit_scale = self
+            .world
+            .window_workspace(wk)
+            .and_then(|ws| {
+                self.world
+                    .monitors()
+                    .get(self.world.workspaces()[ws].monitor())
+            })
+            .map_or(1.0, |m| m.info.unit_scale());
+        #[allow(clippy::cast_possible_truncation)]
+        let thresh = (5.0 * unit_scale).round().max(1.0) as i32;
+
+        let dw = final_rect.width.saturating_sub(drag.start_rect.width);
+        let dh = final_rect.height.saturating_sub(drag.start_rect.height);
+        let resized = dw.abs() > thresh || dh.abs() > thresh;
+
+        if resized && !drag.skip_resize {
+            // Independent 4-edge multi-level drag-resize (`C2`, `H1`, `resizeWithMouse.swift:67`).
+            let left_delta = drag.start_rect.x.saturating_sub(final_rect.x);
+            let right_delta = final_rect.right().saturating_sub(drag.start_rect.right());
+            let top_delta = drag.start_rect.y.saturating_sub(final_rect.y);
+            let bottom_delta = final_rect.bottom().saturating_sub(drag.start_rect.bottom());
+
+            // Fallback to `After` when `Before` is a no-op (e.g. leftmost/topmost boundary tile
+            // with Option+drag or app origin snapping, `M3`).
+            let h_applied = left_delta.abs() > thresh
+                && self.world.apply_multi_level_drag_resize(
+                    &drag.h_snaps,
+                    DragSide::Before,
+                    f64::from(left_delta),
+                );
+            if !h_applied && right_delta.abs() > thresh {
+                let _ = self.world.apply_multi_level_drag_resize(
+                    &drag.h_snaps,
+                    DragSide::After,
+                    f64::from(right_delta),
+                );
+            }
+            let v_applied = top_delta.abs() > thresh
+                && self.world.apply_multi_level_drag_resize(
+                    &drag.v_snaps,
+                    DragSide::Before,
+                    f64::from(top_delta),
+                );
+            if !v_applied && bottom_delta.abs() > thresh {
+                let _ = self.world.apply_multi_level_drag_resize(
+                    &drag.v_snaps,
+                    DragSide::After,
+                    f64::from(bottom_delta),
+                );
+            }
+            return;
+        }
+
+        // Move / drag-to-swap (same workspace) or cross-monitor drag-to-move (`C3`).
+        let dx = final_rect.x.saturating_sub(drag.start_rect.x).abs();
+        let dy = final_rect.y.saturating_sub(drag.start_rect.y).abs();
+        if dx >= thresh || dy >= thresh {
+            let pt = drop_point.unwrap_or_else(|| final_rect.center());
+            if let Some(mk) = monitor_at_point(&self.world, pt) {
+                let target_ws = self.world.monitors()[mk].visible_workspace();
+                let _ = self.world.commit_tiling_mouse_drop(wk, target_ws, pt);
+            }
         }
     }
 
@@ -1934,6 +2693,14 @@ impl DaemonBrain {
             } => {
                 tx.anchor_window = prev_window;
                 tx.anchor_workspace = prev_workspace;
+                FrameStepControl::Continue
+            }
+            ShellFrame::SetAnchorWindow(wid) => {
+                tx.anchor_window = wid;
+                FrameStepControl::Continue
+            }
+            ShellFrame::RestorePipeInput { prev_pipe_input } => {
+                tx.pipe_input = prev_pipe_input;
                 FrameStepControl::Continue
             }
             ShellFrame::RestoreHookResult {
@@ -2148,9 +2915,15 @@ impl DaemonBrain {
                 shell: sub_shell,
                 anchor_window,
                 anchor_workspace,
+                preserve_stdin,
                 increment_depth,
             } => {
                 let next_depth = if increment_depth { depth + 1 } else { depth };
+                if !preserve_stdin {
+                    let prev_pipe_input = std::mem::take(&mut tx.pipe_input);
+                    tx.frames
+                        .push(ShellFrame::RestorePipeInput { prev_pipe_input });
+                }
                 if anchor_window.is_some() || anchor_workspace.is_some() {
                     tx.frames.push(ShellFrame::RestoreAnchor {
                         prev_window: tx.anchor_window,
@@ -2167,6 +2940,26 @@ impl DaemonBrain {
                     shell: sub_shell,
                     depth: next_depth,
                 });
+                FrameStepControl::Continue
+            }
+            CmdStepOutcome::PushAnchoredShells {
+                items,
+                increment_depth,
+            } => {
+                let next_depth = if increment_depth { depth + 1 } else { depth };
+                if !items.is_empty() {
+                    tx.frames.push(ShellFrame::RestoreAnchor {
+                        prev_window: tx.anchor_window,
+                        prev_workspace: tx.anchor_workspace.clone(),
+                    });
+                    for (wid, sub_shell) in items.into_iter().rev() {
+                        tx.frames.push(ShellFrame::ExecShell {
+                            shell: sub_shell,
+                            depth: next_depth,
+                        });
+                        tx.frames.push(ShellFrame::SetAnchorWindow(Some(wid)));
+                    }
+                }
                 FrameStepControl::Continue
             }
             CmdStepOutcome::Suspend {
@@ -2199,6 +2992,7 @@ impl DaemonBrain {
             self.world.reset_closed_windows_cache();
         }
         self.world.refresh_model();
+        self.update_prev_live_focus();
 
         // Enqueue `on-focus-changed` / `on-focused-monitor-changed` wrapped in `RestoreHookResult`
         // so hook exit codes/stdout NEVER corrupt the caller's `&&`/`||`/`|` control flow (`TDD.md §6.2.2`).
@@ -2236,6 +3030,10 @@ impl DaemonBrain {
         token: CommandToken,
         result: Result<RpcPayload, PlatformError>,
     ) {
+        if self.pending_bg_rpc_tokens.remove(&token) {
+            self.handle_background_rpc_result(result);
+            return;
+        }
         let Some(mut tx) = self.active_tx.take() else {
             log_unmatched_rpc_result(&result);
             return;
@@ -2245,7 +3043,9 @@ impl DaemonBrain {
             self.active_tx = Some(tx);
             return;
         };
-        if rpc.token != token {
+        let matches_token = rpc.token == token
+            || matches!(&rpc.kind, PendingRpcKind::CloseBatch { remaining, .. } if remaining.contains_key(&token));
+        if !matches_token {
             log_unmatched_rpc_result(&result);
             tx.suspended = Some(rpc);
             self.active_tx = Some(tx);
@@ -2257,6 +3057,50 @@ impl DaemonBrain {
             }
         } else if let Some(pid) = rpc.pid_hint {
             self.hung_app_backoff.remove(&pid);
+        }
+
+        if let PendingRpcKind::CloseBatch {
+            mut remaining,
+            mut any_failed,
+        } = rpc.kind
+        {
+            if let Some(wk) = remaining.remove(&token) {
+                if !matches!(result, Ok(RpcPayload::CloseDispatched { closed: true })) {
+                    self.world.clear_pending_transition(wk);
+                    any_failed = true;
+                }
+                if !remaining.is_empty() {
+                    tx.suspended = Some(SuspendedRpc {
+                        token: rpc.token,
+                        kind: PendingRpcKind::CloseBatch {
+                            remaining,
+                            any_failed,
+                        },
+                        deadline: rpc.deadline,
+                        pid_hint: rpc.pid_hint,
+                    });
+                    self.active_tx = Some(tx);
+                    return;
+                }
+            } else {
+                // Deadline timeout on the batch sentinel token: clear every remaining window.
+                for wk in remaining.into_values() {
+                    self.world.clear_pending_transition(wk);
+                }
+                any_failed = true;
+            }
+            if any_failed {
+                record_cmd_output(
+                    &mut tx,
+                    ExitCode::Error.as_i32(),
+                    "",
+                    "Failed to close one or more windows",
+                );
+            } else {
+                record_cmd_output(&mut tx, 0, "", "");
+            }
+            self.active_tx = Some(tx);
+            return;
         }
 
         self.apply_rpc_payload(&mut tx, rpc.kind, result);
@@ -2372,6 +3216,7 @@ impl DaemonBrain {
         self.hub.publish(&ServerEvent::ModeChanged {
             mode: Some(target_mode),
         });
+        self.sync_tray_state();
         let stderr = warnings.join("\n");
         record_cmd_output(tx, 0, "", &stderr);
         if !matches!(self.config.on_mode_changed, Shell::Empty) && !self.read_only_daemon {
@@ -2424,6 +3269,11 @@ impl DaemonBrain {
                     PendingRpcKind::CloseWindow { window_key }
                     | PendingRpcKind::SetNativeWindowState { window_key, .. } => {
                         self.world.clear_pending_transition(window_key);
+                    }
+                    PendingRpcKind::CloseBatch { remaining, .. } => {
+                        for wk in remaining.into_values() {
+                            self.world.clear_pending_transition(wk);
+                        }
                     }
                     _ => {}
                 }
@@ -2578,6 +3428,7 @@ impl DaemonBrain {
             return;
         }
         self.world.refresh_model();
+        self.update_prev_live_focus();
         self.tx_gen = self.tx_gen.saturating_add(1);
         let tx_gen = self.tx_gen;
         let diff = self.collect_layout_diff(tx_gen);
@@ -2821,8 +3672,19 @@ impl DaemonBrain {
         if show_and_move.is_empty() {
             self.wal_seq = self.wal_seq.saturating_add(1);
             let monitors = self.wal_monitor_entries();
-            self.coordinator
-                .prune_all_hidden(self.wal_seq, monitors, self.now.0 / 1_000);
+            let now_ms = self.now.0 / 1_000;
+            if self.sync_plan_execution {
+                self.coordinator
+                    .prune_all_hidden(self.wal_seq, monitors, now_ms);
+            } else {
+                // Off-Brain serialized WAL prune (zero disk I/O on Brain actor thread, `M1`).
+                self.pending_coordinator_ops
+                    .push_back(PendingCoordinatorOp::PruneAllHidden {
+                        wal_seq: self.wal_seq,
+                        monitors,
+                        now_ms,
+                    });
+            }
         } else {
             let plan_id = self.plan_id.saturating_add(1);
             self.wal_seq = self.wal_seq.saturating_add(1);
@@ -2870,12 +3732,15 @@ impl DaemonBrain {
                 });
             }
         } else {
-            self.pending_async_plans.push_back(DispatchedPlanPacket {
-                plan,
-                monitors,
-                now_ms,
-                after_plan_native_states: Vec::new(),
-            });
+            self.pending_coordinator_ops
+                .push_back(PendingCoordinatorOp::ExecutePlan(Box::new(
+                    DispatchedPlanPacket {
+                        plan,
+                        monitors,
+                        now_ms,
+                        after_plan_native_states: Vec::new(),
+                    },
+                )));
         }
     }
 
@@ -2893,20 +3758,26 @@ impl DaemonBrain {
             .collect()
     }
 
+    pub(super) fn update_prev_live_focus(&mut self) {
+        let gf = self.world.global_focus();
+        let cur = (
+            self.world.workspaces()[gf.workspace].name.clone(),
+            gf.window.map(|wk| self.world.windows()[wk].id),
+        );
+        if cur != self.last_known_live_focus {
+            let prev = std::mem::replace(&mut self.last_known_live_focus, cur);
+            self.prev_live_focus = Some(prev);
+        }
+    }
+
     pub(super) fn publish_state_diff_events(&mut self) {
+        self.update_prev_live_focus();
         let gf = self.world.global_focus();
         let cur_ws = self.world.workspaces()[gf.workspace].name.clone();
         let cur_wid = gf.window.map(|wk| self.world.windows()[wk].id);
         let cur_mk = self.world.workspaces()[gf.workspace].monitor();
         let cur_mon_id = self.world.monitors()[cur_mk].info.id.clone();
         let cur_mon_name = self.world.monitors()[cur_mk].info.name.clone();
-
-        if gf.window != self.last_known_focused_window {
-            if self.last_known_focused_window.is_some() {
-                self.prev_focused_window = self.last_known_focused_window;
-            }
-            self.last_known_focused_window = gf.window;
-        }
         if cur_ws != self.last_pub_workspace {
             let prev = std::mem::replace(&mut self.last_pub_workspace, cur_ws.clone());
             self.hub.publish(&ServerEvent::FocusedWorkspaceChanged {
@@ -2947,6 +3818,24 @@ impl DaemonBrain {
                 window_id: cur_wid.map(|w| w.0),
                 workspace: cur_ws.as_str().to_owned(),
             });
+        }
+        self.sync_tray_state();
+    }
+
+    fn handle_background_rpc_result(&mut self, result: Result<RpcPayload, PlatformError>) {
+        match result {
+            Ok(RpcPayload::LoginItemUpdated { .. }) => {
+                if self.login_item_warning.take().is_some() {
+                    self.sync_tray_state();
+                }
+            }
+            Err(err) => {
+                let msg = format!("start-at-login warning: {err}");
+                eprintln!("WARN: {msg}");
+                self.login_item_warning = Some(msg);
+                self.sync_tray_state();
+            }
+            other => log_unmatched_rpc_result(&other),
         }
     }
 

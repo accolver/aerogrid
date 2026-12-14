@@ -1436,6 +1436,9 @@ impl X11Worker {
                 {
                     self.emit(PlatformEvent::PointerMoved {
                         point: Point::new(i32::from(ev.root_x), i32::from(ev.root_y)),
+                        hit: aero_platform::PointerHit::OsWindow(PlatformWindowHandle(u64::from(
+                            ev.event,
+                        ))),
                         at: self.now_sim(),
                     });
                 }

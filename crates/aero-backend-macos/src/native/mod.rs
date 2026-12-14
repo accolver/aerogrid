@@ -2,10 +2,15 @@
 //! (`TDD.md §7, §10.2`, `AGENTS.md §4–§5`).
 
 pub mod app;
+pub mod audio;
 pub mod ax;
 pub mod carbon;
 pub mod driver;
 pub mod ffi;
+pub mod hud;
+pub mod login_item;
+pub mod secure_input;
+pub mod tray;
 pub mod worker;
 
 pub use app::{

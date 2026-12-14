@@ -19,8 +19,9 @@ use aero_classify::macos::{
 use aero_platform::{
     ApplyOutcome, BackendCapabilities, Clock, CommandToken, CompiledKeymap, FocusOp, MonitorInfo,
     NativeWindowStateOp, PlatformBackend, PlatformError, PlatformEvent, PlatformWindowHandle,
-    Point, RecoveryEntry, Rect, RestoreSummary, RpcPayload, RuntimeBackendConfig, SimInstant, Size,
-    VolumeOp, WindowCreationInfo, WindowHideOp, WindowShowMoveOp,
+    Point, PointerHit, RecoveryEntry, Rect, RestoreSummary, RpcPayload, RuntimeBackendConfig,
+    SimInstant, Size, TrayAction, TrayMenuState, VolumeOp, WindowCreationInfo, WindowHideOp,
+    WindowShowMoveOp,
 };
 
 use crate::corner::{RawMacOsDisplay, normalize_macos_monitors, plan_macos_corner_park_position};
@@ -224,6 +225,15 @@ pub trait MacOsSystemDriver: Send + Sync {
     fn request_full_refresh_async(&self, _epoch: u64) -> bool {
         false
     }
+
+    /// Propagates dynamic `focus-follows-mouse` global monitor toggle onto the macOS Main Thread (`C6`).
+    fn on_focus_follows_mouse_changed(&self, _enabled: bool) {}
+
+    /// Pushes a coalesced tray/menubar UI snapshot onto the macOS Main Thread (`C3`, `M3`).
+    fn update_tray_state(&self, _state: TrayMenuState) {}
+
+    /// Notifies the macOS Main Thread to schedule a debounced Secure Event Input probe (`C4`).
+    fn on_ax_focused_window_changed(&self) {}
 
     /// Optional parallel per-PID recovery override for live macOS (`C1`): uses fresh per-PID
     /// `AXUIElementCreateApplication` + `std::thread::scope` rather than cross-thread `thread_local!` caches.
@@ -458,6 +468,8 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             .union(BackendCapabilities::NATIVE_FULLSCREEN)
             .union(BackendCapabilities::NATIVE_MINIMIZE)
             .union(BackendCapabilities::VOLUME_CONTROL)
+            .union(BackendCapabilities::LOGIN_ITEM)
+            .union(BackendCapabilities::TRAY_ICON)
     }
 
     fn get_or_create_worker(&self, pid: u32) -> Option<Arc<PidWorker>> {
@@ -572,11 +584,26 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             .unwrap_or_default()
     }
 
-    /// Flushes any Stage-0 windows deferred while the left mouse button was held (`#1001`).
+    /// Forwards a global `LeftMouseDown` click coordinate into Brain (`H4`, `TDD.md §7.2`).
+    pub fn on_left_mouse_down(&self, point: Point) {
+        (self.event_sink)(PlatformEvent::LeftMouseDown {
+            point,
+            at: self.clock.now(),
+        });
+    }
+
+    /// Flushes any Stage-0 windows deferred while the left mouse button was held (`#1001`) and
+    /// optionally emits [`PlatformEvent::LeftMouseUp`] with the live drop coordinate (`C1`, `H3`).
     ///
     /// On live macOS (`C1`), offloads classification & `AXObserver` subscription onto each owning
     /// PID's worker thread so the Main Thread never blocks on AX or `CGWindowList` IPC.
-    pub fn on_left_mouse_up(&self) -> usize {
+    pub fn on_left_mouse_up_at(&self, point: Option<Point>) -> usize {
+        if let Some(pt) = point {
+            (self.event_sink)(PlatformEvent::LeftMouseUp {
+                point: pt,
+                at: self.clock.now(),
+            });
+        }
         let pending: Vec<DiscoveredMacOsWindow> = {
             let Ok(mut st) = self.state.lock() else {
                 return 0;
@@ -599,6 +626,28 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             }
         }
         registered
+    }
+
+    /// Convenience wrapper flushing Stage-0 deferred windows without a pointer coordinate.
+    pub fn on_left_mouse_up(&self) -> usize {
+        self.on_left_mouse_up_at(None)
+    }
+
+    /// Forwards an off-main hit-tested FFM pointer move into Brain (`C4`, `TDD.md §7.2`).
+    pub fn on_pointer_moved(&self, point: Point, hit: PointerHit) {
+        (self.event_sink)(PlatformEvent::PointerMoved {
+            point,
+            hit,
+            at: self.clock.now(),
+        });
+    }
+
+    /// Forwards a non-blocking menu-bar tray user action into Brain (`C3`, `H8`).
+    pub fn on_tray_action(&self, action: TrayAction) {
+        (self.event_sink)(PlatformEvent::TrayAction {
+            action,
+            at: self.clock.now(),
+        });
     }
 
     /// Registers a Stage-0 deferred window directly on its owning Per-PID worker thread (`C1`).
@@ -782,6 +831,15 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         rect: Rect,
         left_mouse_down: bool,
     ) {
+        if let Ok(wid) = u32::try_from(handle.0) {
+            if let Some(pid) = self.pid_for_handle(handle) {
+                if let Some(worker) = self.get_worker(pid) {
+                    if let Ok(mut tabs) = worker.tabs.lock() {
+                        tabs.update_frame(wid, rect);
+                    }
+                }
+            }
+        }
         (self.event_sink)(PlatformEvent::WindowGeometryObserved {
             handle,
             rect,
@@ -887,6 +945,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                     cg_window_id: cg_wid,
                     fingerprint: fp,
                     title: win.title.clone(),
+                    frame: Some(win.frame),
                 });
             }
         }
@@ -997,6 +1056,16 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
     /// Performs pure diff & mailbox remap under short-lived per-PID locks, then runs AX
     /// unsubscribe/subscribe and `event_sink` strictly outside all locks (`H3`, `M2`).
     pub fn on_main_window_changed(&self, pid: u32, curr_windows: &[ObservedTabWindow]) -> bool {
+        self.on_main_window_changed_with_active(pid, curr_windows, None)
+    }
+
+    /// Corroborated `kAXMainWindowChangedNotification` handler (`M2`, `H5`).
+    pub fn on_main_window_changed_with_active(
+        &self,
+        pid: u32,
+        curr_windows: &[ObservedTabWindow],
+        active_main_wid: Option<u32>,
+    ) -> bool {
         let now = self.clock.now();
         let Some(worker) = self.get_worker(pid) else {
             return false;
@@ -1008,7 +1077,13 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             let Ok(mut mb) = worker.mailbox.lock() else {
                 return false;
             };
-            tabs.reconcile_main_window_changed(curr_windows, &mut mb, |_| {}, |_| {})
+            tabs.reconcile_main_window_changed_corroborated(
+                curr_windows,
+                active_main_wid,
+                &mut mb,
+                |_| {},
+                |_| {},
+            )
         };
         let Some(remap) = outcome else {
             return false;
@@ -1074,6 +1149,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         handle: Option<PlatformWindowHandle>,
         explicit_user_click: bool,
     ) -> bool {
+        self.driver.on_ax_focused_window_changed();
         if let Ok(mut st) = self.state.lock() {
             if !explicit_user_click && st.last_known_native_focused == handle {
                 return false;
@@ -1353,6 +1429,13 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         if let Some(wid) = wid_u32 {
             if let Ok(mut tabs) = worker.tabs.lock() {
                 tabs.set_in_flight_set_frame(wid, false);
+                if let AxGeometryExecOutcome::Apply(
+                    ApplyOutcome::Applied { observed_rect, .. }
+                    | ApplyOutcome::Clamped { observed_rect, .. },
+                ) = &res
+                {
+                    tabs.update_frame(wid, *observed_rect);
+                }
             }
         }
         res
@@ -2075,6 +2158,8 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
     }
 
     fn on_runtime_config_changed(&self, cfg: RuntimeBackendConfig) {
+        self.driver
+            .on_focus_follows_mouse_changed(cfg.focus_follows_mouse);
         let prev = self
             .automatically_unhide
             .swap(cfg.automatically_unhide_macos_hidden_apps, Ordering::AcqRel);
@@ -2089,6 +2174,10 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
                 let _ = self.maybe_unhide_pid(pid, now);
             }
         }
+    }
+
+    fn update_tray_state(&self, state: TrayMenuState) {
+        self.driver.update_tray_state(state);
     }
 
     fn restore_all_windows_blocking(
@@ -2854,6 +2943,7 @@ mod tests {
                 cg_window_id: 502,
                 fingerprint: fp,
                 title: "Tab B".to_owned(),
+                frame: Some(Rect::new(0, 25, 800, 600)),
             }]
         ));
         // Now `last_known_native_focused` is `Some(502)`, so re-focusing `Some(501)` is NOT dropped!
@@ -3391,6 +3481,7 @@ mod tests {
         }
         engine.on_runtime_config_changed(RuntimeBackendConfig {
             automatically_unhide_macos_hidden_apps: true,
+            focus_follows_mouse: false,
         });
         assert_eq!(
             driver
@@ -3455,6 +3546,7 @@ mod tests {
         assert_eq!(count_hidden_events(), 1);
         engine.on_runtime_config_changed(RuntimeBackendConfig {
             automatically_unhide_macos_hidden_apps: false,
+            focus_follows_mouse: false,
         });
         let _ = clock.advance_ms(1_000);
         engine.on_app_hidden_state_changed(pid, true);
@@ -3592,6 +3684,85 @@ mod tests {
         assert!(
             saw_gone,
             "on_app_terminated MUST fail queued control tokens immediately with WindowGone"
+        );
+    }
+
+    #[test]
+    fn engine_native_tab_remap_tracks_updated_tiled_frame_and_corroborates_active_wid() {
+        let TestEngineHarness {
+            driver,
+            events,
+            engine,
+            ..
+        } = setup_test_engine();
+        let pid = 777u32;
+        let launch_frame = Rect::new(50, 50, 600, 400);
+        let tiled_frame = Rect::new(0, 25, 960, 1054);
+        let h1 = PlatformWindowHandle(501);
+        let h2 = PlatformWindowHandle(502);
+        let fp = aero_classify::macos::AxNativeTabGroupFingerprint {
+            ax_subrole: "AXStandardWindow".to_owned(),
+            has_close_button: true,
+            has_fullscreen_button: true,
+            has_minimize_button: true,
+        };
+        if let Ok(mut g) = driver.frames.lock() {
+            g.insert(h1, launch_frame);
+        }
+        assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+            pid,
+            app_id: "com.apple.Safari".to_owned(),
+            app_name: "Safari".to_owned(),
+            title: "Tab 1".to_owned(),
+            frame: launch_frame,
+            app_is_hidden: false,
+            snapshot: standard_snapshot(501, "com.apple.Safari"),
+            tab_fingerprint: Some(fp.clone()),
+        }));
+
+        // Tile window 501 to a completely different frame (> 8px delta from launch_frame!).
+        engine.dispatch_show_and_move(
+            1,
+            vec![WindowShowMoveOp {
+                handle: h1,
+                tx_gen: 1,
+                topology_epoch: 1,
+                unhide: false,
+                target_rect: tiled_frame,
+                is_floating: false,
+                cross_dpi_move: false,
+            }],
+        );
+        if let Ok(mut g) = events.lock() {
+            g.clear();
+        }
+
+        // Switch native tab at `tiled_frame`: MUST reject mismatched `active_main_wid = Some(999)`
+        // and succeed with corroborated `active_main_wid = Some(502)` (`Review #1 #2`)!
+        let obs = vec![ObservedTabWindow {
+            cg_window_id: 502,
+            fingerprint: fp,
+            title: "Tab 2".to_owned(),
+            frame: Some(tiled_frame),
+        }];
+        assert!(!engine.on_main_window_changed_with_active(pid, &obs, Some(999)));
+        assert!(engine.on_main_window_changed_with_active(pid, &obs, Some(502)));
+
+        let remapped = events.lock().is_ok_and(|g| {
+            g.iter().any(|ev| {
+                matches!(
+                    ev,
+                    PlatformEvent::WindowHandleRemapped {
+                        old_handle,
+                        new_handle,
+                        ..
+                    } if *old_handle == h1 && *new_handle == h2
+                )
+            })
+        });
+        assert!(
+            remapped,
+            "expected WindowHandleRemapped after tiling + native tab switch"
         );
     }
 }

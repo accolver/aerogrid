@@ -20,8 +20,8 @@ use aero_classify::macos::{
     AxAttr, AxButtonState, AxNativeTabGroupFingerprint, MacosActivationPolicy, MacosAxSnapshot,
 };
 use aero_platform::{
-    ApplyOutcome, NativeWindowStateOp, PlatformError, PlatformWindowHandle, Point, RecoveryEntry,
-    Rect, SimInstant, Size,
+    ApplyOutcome, NativeWindowStateOp, PlatformError, PlatformWindowHandle, Point, PointerHit,
+    RecoveryEntry, Rect, SimInstant, Size,
 };
 use objc2_application_services::{
     AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
@@ -119,6 +119,42 @@ pub(crate) const fn map_ax_error(err: AXError) -> AxErrorCode {
 
 fn elapsed_us_since(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Off-Main OS hit-test at top-left screen coordinates `(x, y)` via
+/// `AXUIElementCopyElementAtPosition(systemWide, x, y)` + `_AXUIElementGetWindow` (`C4`, `C6`).
+///
+/// Classifies `MenuBar` / Dock / `ControlCenter` / Spotlight / Notification Center / Desktop /
+/// popovers without a real window ID as [`PointerHit::NonWindowUi`] so `focus-follows-mouse`
+/// NEVER steals focus through system chrome or popovers!
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn ax_element_hit_test_at_point(point: Point) -> PointerHit {
+    // SAFETY: `AXUIElementCreateSystemWide` is a thread-safe ApplicationServices call.
+    let sys = unsafe { AXUIElement::new_system_wide() };
+    let mut raw_elem: *const AXUIElement = std::ptr::null();
+    // SAFETY: `sys` is a valid system-wide `AXUIElement` with `1.0 s` messaging timeout configured;
+    // `raw_elem` receives a +1 retained `AXUIElement` on `AXError::Success`.
+    let err = unsafe {
+        sys.copy_element_at_position(point.x as f32, point.y as f32, NonNull::from(&mut raw_elem))
+    };
+    if err != AXError::Success {
+        return PointerHit::NonWindowUi;
+    }
+    let Some(nn) = NonNull::new(raw_elem.cast_mut()) else {
+        return PointerHit::NonWindowUi;
+    };
+    // SAFETY: `AXUIElementCopyElementAtPosition` follows the CoreFoundation Create/Copy Rule (+1 ref).
+    let elem = unsafe { CFRetained::from_raw(nn) };
+    if let Some(wid) = ax_window_id(&elem) {
+        return PointerHit::OsWindow(PlatformWindowHandle(u64::from(wid)));
+    }
+    if let Ok(win_elem) = ax_copy_element_attr(&elem, "AXWindow").value {
+        if let Some(wid) = ax_window_id(&win_elem) {
+            return PointerHit::OsWindow(PlatformWindowHandle(u64::from(wid)));
+        }
+    }
+    PointerHit::NonWindowUi
 }
 
 /// Queries `_AXUIElementGetWindow`, returning `None` on error or phantom `kCGNullWindowID (0)`.

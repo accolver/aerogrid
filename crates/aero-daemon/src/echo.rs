@@ -230,6 +230,23 @@ impl FocusEchoFsm {
         true
     }
 
+    pub fn remap_handle(
+        &mut self,
+        old_handle: PlatformWindowHandle,
+        new_handle: PlatformWindowHandle,
+    ) {
+        if let Some(exp) = self.expectation.as_mut() {
+            if exp.target == Some(old_handle) {
+                exp.target = Some(new_handle);
+            }
+            for h in &mut exp.suppress_from_hiding {
+                if *h == old_handle {
+                    *h = new_handle;
+                }
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.expectation = None;
         self.pending_reconcile_check = false;
@@ -690,6 +707,43 @@ impl GeometryEchoFsm {
             last_expected_rect: Some(final_rect),
         };
         was_dragging
+    }
+
+    /// Returns `true` if any tracked window is currently in `GeometryState::UserManipulating`.
+    #[must_use]
+    pub fn has_any_user_manipulating(&self) -> bool {
+        self.windows
+            .values()
+            .any(|e| matches!(e.state, GeometryState::UserManipulating))
+    }
+
+    /// Returns the observed clamped rect if `handle` is currently `GeometryState::Clamped` (`H1`).
+    #[must_use]
+    pub fn clamped_observed_rect(&self, handle: PlatformWindowHandle) -> Option<Rect> {
+        match self.windows.get(&handle).map(|e| &e.state) {
+            Some(GeometryState::Clamped { observed_rect, .. }) => Some(*observed_rect),
+            _ => None,
+        }
+    }
+
+    /// Finalizes `UserManipulating -> Idle` on `LeftMouseUp` without waiting for another OS
+    /// `AXWindowMoved`/`AXWindowResized` event (`C1`). Returns `true` if `handle` was dragging.
+    pub fn finish_user_manipulating(
+        &mut self,
+        handle: PlatformWindowHandle,
+        final_rect: Rect,
+    ) -> bool {
+        let Some(entry) = self.windows.get_mut(&handle) else {
+            return false;
+        };
+        if matches!(entry.state, GeometryState::UserManipulating) {
+            entry.state = GeometryState::Idle {
+                last_expected_rect: Some(final_rect),
+            };
+            true
+        } else {
+            false
+        }
     }
 
     /// Escape hatch: if focus moves away from a window stuck in `UserManipulating`, release it

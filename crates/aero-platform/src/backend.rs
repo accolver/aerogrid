@@ -66,15 +66,35 @@ pub struct FocusOp {
     pub raise: bool,
 }
 
-/// Volume control request (`volume up/down/set/mute/unmute/mute-toggle`, TDD.md §6.1).
+/// Volume control request (`volume up/down/set/mute/unmute/mute-toggle`, TDD.md §6.1, §7.3.4).
+///
+/// `Up` and `Down` carry `step_bps` (basis points of `0..=10_000`, default `625` = `6.25%` =
+/// macOS 1/16th notch, preventing Bluetooth AVRCP quantization stalls).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VolumeOp {
-    Up { step: u8, show_gui: bool },
-    Down { step: u8, show_gui: bool },
+    Up { step_bps: u16, show_gui: bool },
+    Down { step_bps: u16, show_gui: bool },
     Set { percent: u8, show_gui: bool },
     Mute { show_gui: bool },
     Unmute { show_gui: bool },
     MuteToggle { show_gui: bool },
+}
+
+impl VolumeOp {
+    /// Standard macOS 1/16th notch (`6.25%` = `625` basis points), matching upstream `VolumeCommand.swift`.
+    pub const STANDARD_STEP_BPS: u16 = 625;
+
+    #[must_use]
+    pub const fn show_gui(self) -> bool {
+        match self {
+            Self::Up { show_gui, .. }
+            | Self::Down { show_gui, .. }
+            | Self::Set { show_gui, .. }
+            | Self::Mute { show_gui }
+            | Self::Unmute { show_gui }
+            | Self::MuteToggle { show_gui } => show_gui,
+        }
+    }
 }
 
 /// Native OS window-state mutation request (`macos-native-fullscreen` / `macos-native-minimize`,
@@ -93,6 +113,52 @@ pub enum NativeWindowStateOp {
 pub struct RuntimeBackendConfig {
     /// Effective macOS auto-unhide toggle (`enabled && !read_only && config.automatically_unhide_macos_hidden_apps`).
     pub automatically_unhide_macos_hidden_apps: bool,
+    /// Effective global `MouseMoved` / FFM monitor toggle (`enabled && !read_only && config.focus_follows_mouse.enabled`).
+    pub focus_follows_mouse: bool,
+}
+
+/// OS hit-test attribution accompanying [`PlatformEvent::PointerMoved`] (`TDD.md §6.3, §7.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PointerHit {
+    /// OS hit-test resolved a top-level window handle under the cursor (may be managed or unmanaged).
+    OsWindow(PlatformWindowHandle),
+    /// OS hit-test explicitly landed on non-window UI (menu bar dropdown, Dock, Control Center, desktop).
+    NonWindowUi,
+    /// Backend did not perform OS hit-testing; Brain falls back to `WorldState` geometry hit-testing.
+    #[default]
+    Unknown,
+}
+
+/// Coalesced tray/menubar UI snapshot pushed off-Brain from `DaemonBrain` (`TDD.md §6.1, §7.3.4`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TrayMenuState {
+    pub active_workspace: String,
+    pub active_mode: Option<String>,
+    pub enabled: bool,
+    pub read_only: bool,
+    pub workspaces: Vec<String>,
+    pub focused_monitor_id: Option<String>,
+    pub wal_warning: Option<String>,
+    pub login_item_warning: Option<String>,
+}
+
+/// Non-blocking user actions emitted by the OS tray/menubar into `DaemonBrain` (`TDD.md §6.2, §7.3.4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrayAction {
+    /// Emergency mode escape hatch (`"Exit '<mode>' -> main"`).
+    ExitModeToMain,
+    /// Toggle `enable on` / `enable off`.
+    ToggleEnable,
+    /// Trigger asynchronous `reload-config`.
+    ReloadConfig,
+    /// Switch to the selected workspace name.
+    SwitchWorkspace(String),
+    /// Trigger Brain-owned non-blocking recovery/unhide (`enable off` / refresh).
+    RecoverWindows,
+    /// Request clean shutdown followed by user-confirmed allowlisted `/usr/bin/tccutil reset Accessibility`.
+    ResetAccessibilityTcc,
+    /// Request graceful daemon shutdown.
+    Quit,
 }
 
 /// Crash-recovery entry persisted in the 2-phase atomic WAL (TDD.md §10.2).
@@ -285,6 +351,20 @@ pub enum PlatformEvent {
     },
     PointerMoved {
         point: Point,
+        #[serde(default)]
+        hit: PointerHit,
+        at: SimInstant,
+    },
+    LeftMouseDown {
+        point: Point,
+        at: SimInstant,
+    },
+    LeftMouseUp {
+        point: Point,
+        at: SimInstant,
+    },
+    TrayAction {
+        action: TrayAction,
         at: SimInstant,
     },
     UserDragStarted {
@@ -371,8 +451,11 @@ pub trait PlatformBackend: Send + Sync {
     );
 
     /// Propagates live runtime configuration toggles (e.g. `automatically-unhide-macos-hidden-apps`,
-    /// `enable on|off`, `reload-config`) without blocking Brain (`TDD.md §6.1`).
+    /// `focus-follows-mouse`, `enable on|off`, `reload-config`) without blocking Brain (`TDD.md §6.1`).
     fn on_runtime_config_changed(&self, _cfg: RuntimeBackendConfig) {}
+
+    /// Pushes a coalesced tray/menubar UI snapshot off-Brain (`TDD.md §6.1, §7.3.4`).
+    fn update_tray_state(&self, _state: TrayMenuState) {}
 
     /// Bounded synchronous unhide/restore for clean shutdown ONLY (never in POSIX signal handlers).
     fn restore_all_windows_blocking(
@@ -390,7 +473,7 @@ pub mod mock {
 
     use crate::backend::{
         CommandToken, FocusOp, NativeWindowStateOp, PlatformBackend, RecoveryEntry, RestoreSummary,
-        RuntimeBackendConfig, VolumeOp, WindowHideOp, WindowShowMoveOp,
+        RuntimeBackendConfig, TrayMenuState, VolumeOp, WindowHideOp, WindowShowMoveOp,
     };
     use crate::{BackendCapabilities, CompiledKeymap, PlatformWindowHandle, Point, Rect};
 
@@ -448,6 +531,7 @@ pub mod mock {
             op: NativeWindowStateOp,
         },
         RuntimeConfigChanged(RuntimeBackendConfig),
+        TrayStateUpdated(TrayMenuState),
         RestoreBlocking {
             entry_count: usize,
             timeout_ms: u64,
@@ -463,6 +547,7 @@ pub mod mock {
         pointer: Point,
         fail_restore_count: usize,
         last_runtime_config: Option<RuntimeBackendConfig>,
+        last_tray_state: Option<TrayMenuState>,
     }
 
     /// Deterministic in-memory `PlatformBackend` for L1/L4 vertical and fault-injection tests.
@@ -521,6 +606,13 @@ pub mod mock {
 
         pub fn last_runtime_config(&self) -> Option<RuntimeBackendConfig> {
             self.state.lock().ok().and_then(|g| g.last_runtime_config)
+        }
+
+        pub fn last_tray_state(&self) -> Option<TrayMenuState> {
+            self.state
+                .lock()
+                .ok()
+                .and_then(|g| g.last_tray_state.clone())
         }
     }
 
@@ -672,6 +764,13 @@ pub mod mock {
                 guard
                     .dispatches
                     .push(MockDispatch::RuntimeConfigChanged(cfg));
+            }
+        }
+
+        fn update_tray_state(&self, state: TrayMenuState) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.last_tray_state = Some(state.clone());
+                guard.dispatches.push(MockDispatch::TrayStateUpdated(state));
             }
         }
 

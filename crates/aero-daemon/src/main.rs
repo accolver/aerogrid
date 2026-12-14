@@ -1095,6 +1095,7 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
         handle
             .send_platform_event(PlatformEvent::PointerMoved {
                 point,
+                hit: aero_platform::PointerHit::Unknown,
                 at: SimInstant(0),
             })
             .await;

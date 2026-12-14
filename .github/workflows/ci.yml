@@ -47,6 +47,8 @@ jobs:
         run: cargo xtask verify-deps
       - name: Built-in SAST security guardrails
         run: cargo xtask security
+      - name: L3 differential oracle (offline Rust corpus + patch SHA-256)
+        run: cargo xtask diff-oracle --rust-only
       - name: Workspace tests (default features)
         run: cargo test --locked --workspace --all-targets
       - name: Workspace tests (all features)
@@ -67,21 +69,66 @@ jobs:
         run: |
           cargo xtask bundle-macos
           APP="target/debug/AeroSpaceRS.app/Contents/MacOS"
-          DAEMON_LINKS="$(otool -L "$APP/AeroSpaceRS" | tail -n +2)"
+          DAEMON_LINKS="$(otool -arch all -L "$APP/AeroSpaceRS" | grep -v ':$')"
           if printf '%s\n' "$DAEMON_LINKS" | grep -E 'ScreenCaptureKit|HIToolbox'; then
             echo "ERROR: AeroSpaceRS must never link ScreenCaptureKit or HIToolbox directly"
             exit 1
           fi
-          WATCHDOG_LINKS="$(otool -L "$APP/aerospaced-watchdog" | tail -n +2)"
-          if printf '%s\n' "$WATCHDOG_LINKS" | grep -E 'AppKit|ApplicationServices|Carbon|CoreGraphics|ScreenCaptureKit|HIToolbox'; then
-            echo "ERROR: aerospaced-watchdog must link zero GUI/AX/Carbon frameworks"
+          WATCHDOG_LINKS="$(otool -arch all -L "$APP/aerospaced-watchdog" | grep -v ':$')"
+          if printf '%s\n' "$WATCHDOG_LINKS" | grep -E 'AppKit|ApplicationServices|HIToolbox|ScreenCaptureKit|Carbon|CoreGraphics|CoreAudio|AudioToolbox|ServiceManagement|IOKit'; then
+            echo "ERROR: aerospaced-watchdog must link zero GUI/AX/Audio/IOKit/SM frameworks"
             exit 1
           fi
-          CLI_LINKS="$(otool -L "$APP/aerospace" | tail -n +2)"
-          if printf '%s\n' "$CLI_LINKS" | grep -E 'AppKit|ApplicationServices|Carbon|CoreGraphics|ScreenCaptureKit|HIToolbox'; then
-            echo "ERROR: aerospace CLI must link zero GUI/AX/Carbon frameworks"
+          CLI_LINKS="$(otool -arch all -L "$APP/aerospace" | grep -v ':$')"
+          if printf '%s\n' "$CLI_LINKS" | grep -E 'AppKit|ApplicationServices|HIToolbox|ScreenCaptureKit|Carbon|CoreGraphics|CoreAudio|AudioToolbox|ServiceManagement|IOKit'; then
+            echo "ERROR: aerospace CLI must link zero GUI/AX/Audio/IOKit/SM frameworks"
             exit 1
           fi
+
+  l3-differential-oracle:
+    name: L3 Upstream Differential Oracle (macOS Swift 6.2 vs AeroGrid)
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Checkout upstream AeroSpace pinned at a35cf19
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: nikitabobko/AeroSpace
+          ref: a35cf1960637f0416ecd5375b28ba726a432bc2f
+          path: .upstream-aerospace
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Select Swift 6.2+ Xcode toolchain
+        run: |
+          SWIFT_RE='Swift version (6\.([2-9]|[1-9][0-9])|[7-9]\.|[1-9][0-9]+\.)'
+          if ! swift --version | grep -Eq "$SWIFT_RE"; then
+            FOUND=""
+            for xcode in $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -Vr); do
+              DEV="${xcode}/Contents/Developer"
+              if DEVELOPER_DIR="$DEV" xcrun swift --version 2>/dev/null | grep -Eq "$SWIFT_RE"; then
+                FOUND="$DEV"
+                break
+              fi
+            done
+            if [[ -n "$FOUND" ]]; then
+              echo "Selecting Xcode developer dir with Swift 6.2+: $FOUND"
+              sudo xcode-select -s "$FOUND"
+            fi
+          fi
+          swift --version
+          if ! swift --version | grep -Eq "$SWIFT_RE"; then
+            echo "ERROR: Swift 6.2+ is required to compile upstream AeroSpace a35cf19 for L3 oracle" >&2
+            exit 1
+          fi
+      - name: Run L3 differential oracle (bidirectional allowlist enforcement)
+        run: cargo xtask diff-oracle --upstream-dir .upstream-aerospace
 
   msrv:
     name: MSRV (1.85.0)

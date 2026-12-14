@@ -1,0 +1,28 @@
+{
+  "upstream_commit": "a35cf19",
+  "patch_file": "tests/differential/upstream-a35cf19.patch",
+  "patch_sha256_file": "tests/differential/upstream-a35cf19.patch.sha256",
+  "entries": [
+    {
+      "scenario_id": "allowlisted_run_callback_zero_match_exit_zero",
+      "tdd_ref": "TDD.md §1.3 (run-callback no-match exit code)",
+      "classification": "Allowlisted Upstream Bug Fix",
+      "rationale": "Upstream ExitCode.swift:17 returns exit code 2 when 0 on-window-detected callbacks match; AeroGrid returns exit code 0.",
+      "diverging_fields": ["exit_codes"]
+    },
+    {
+      "scenario_id": "allowlisted_test_empty_rhs_literal",
+      "tdd_ref": "TDD.md §1.3 (test empty RHS literal)",
+      "classification": "Allowlisted Upstream Bug Fix",
+      "rationale": "Upstream rejects `test %{window-title} = ''` via singleOrNil() on empty token list; AeroGrid accepts empty RHS string literals.",
+      "diverging_fields": ["exit_codes"]
+    },
+    {
+      "scenario_id": "allowlisted_proportional_weights_narrow_monitor",
+      "tdd_ref": "TDD.md §1.3 (Weight sizing on monitor switch)",
+      "classification": "Allowlisted Upgrade",
+      "rationale": "AeroGrid uses strictly positive proportional weights with water-filling clamping so windows moved to narrower monitors never receive negative widths.",
+      "diverging_fields": ["window_rects"]
+    }
+  ]
+}

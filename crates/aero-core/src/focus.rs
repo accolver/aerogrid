@@ -473,8 +473,11 @@ pub fn find_monitor_in_direction(
         })
         .collect();
 
-    if candidates.len() <= 1 {
+    if candidates.is_empty() {
         return None;
+    }
+    if candidates.len() == 1 {
+        return wrap.then_some(candidates[0].0);
     }
 
     candidates.sort_by_key(|&(_, r)| match dir.orientation() {

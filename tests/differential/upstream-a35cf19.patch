@@ -1,0 +1,410 @@
+diff --git a/Package.swift b/Package.swift
+index b3610ba..e778a5a 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -39,6 +39,7 @@ let package = Package(
+         .executable(name: "AeroSpaceApp", targets: ["AeroSpaceApp"]),
+         // We only need to expose this as a product for xcode
+         .library(name: "AppBundle", targets: ["AppBundle"]),
++        .executable(name: "DifferentialOracle", targets: ["DifferentialOracle"]),
+     ],
+     dependencies: [
+         .package(url: "https://github.com/InerziaSoft/ISSoundAdditions.git", exact: "2.0.1"),
+@@ -98,6 +99,14 @@ let package = Package(
+             ],
+             swiftSettings: swiftSettings,
+         ),
++        .executableTarget(
++            name: "DifferentialOracle",
++            dependencies: [
++                .target(name: "AppBundle"),
++                .target(name: "Common"),
++            ],
++            swiftSettings: swiftSettings,
++        ),
+         .testTarget(
+             name: "AppBundleTests",
+             dependencies: [
+diff --git a/Sources/AppBundle/DifferentialOracleEntry.swift b/Sources/AppBundle/DifferentialOracleEntry.swift
+new file mode 100644
+index 0000000..dbb592c
+--- /dev/null
++++ b/Sources/AppBundle/DifferentialOracleEntry.swift
+@@ -0,0 +1,251 @@
++import AppKit
++import Common
++import Foundation
++
++private struct OracleInputRect: Decodable {
++    let x: Double
++    let y: Double
++    let width: Double
++    let height: Double
++}
++
++private struct OracleInputMonitor: Decodable {
++    let id: Int
++    let name: String
++    let rect: OracleInputRect
++    let visible_rect: OracleInputRect?
++    let is_primary: Bool
++}
++
++private struct OracleInputWindow: Decodable {
++    let id: UInt64
++    let workspace: String
++    let title: String?
++    let floating: Bool?
++    let rect: OracleInputRect?
++}
++
++private struct OracleScenarioInput: Decodable {
++    let id: String
++    let toml: String?
++    let monitors: [OracleInputMonitor]?
++    let windows: [OracleInputWindow]?
++    let initial_focus: UInt64?
++    let commands: [String]
++}
++
++private struct OracleOutputRect: Encodable {
++    let x: Int
++    let y: Int
++    let width: Int
++    let height: Int
++}
++
++private struct OracleScenarioOutput: Encodable {
++    let id: String
++    let config_errors: Int
++    let config_warnings: Int
++    let exit_codes: [Int32]
++    let stdouts: [String]
++    let stderrs: [String]
++    let focused_workspace: String
++    let focused_window: UInt64?
++    let window_rects: [String: OracleOutputRect]
++}
++
++private final class OracleApp: AbstractApp {
++    let pid: Int32 = 100
++    let rawAppBundleId: String? = "io.aerospace-rs.oracle"
++    let name: String? = "OracleApp"
++    let execPath: String? = nil
++    let bundlePath: String? = nil
++    var windows: [Window] = []
++    var focusedWindow: Window? = nil
++
++    @MainActor func getFocusedWindow(_ cm: CancellationMode) async throws -> Window? { focusedWindow }
++}
++
++private final class OracleWindow: Window {
++    private let oracleApp: OracleApp
++    private let _title: String
++    nonisolated(unsafe) private var _recordedRect: Rect?
++
++    var recordedRect: Rect? { unsafe _recordedRect }
++
++    @MainActor
++    init(id: UInt64, app: OracleApp, title: String, parent: NonLeafTreeNodeObject, rect: Rect?) {
++        self.oracleApp = app
++        self._title = title
++        unsafe self._recordedRect = rect
++        super.init(
++            id: OpaqueWindowId(id),
++            app,
++            lastFloatingSize: rect.map { CGSize(width: $0.width, height: $0.height) },
++            parent: parent,
++            adaptiveWeight: WEIGHT_AUTO,
++            index: INDEX_BIND_LAST,
++        )
++        app.windows.append(self)
++    }
++
++    override var isHiddenInCorner: Bool { false }
++
++    @MainActor override func nativeFocus() {
++        appForTests = oracleApp
++        oracleApp.focusedWindow = self
++    }
++
++    @MainActor override func closeAxWindow() {
++        unbindFromParent()
++        oracleApp.windows.removeAll { $0 === self }
++        if oracleApp.focusedWindow === self {
++            oracleApp.focusedWindow = oracleApp.windows.first
++        }
++    }
++
++    override func getTitle(_ cm: CancellationMode) async throws -> String { _title }
++
++    @MainActor override func getAxRect(_ cm: CancellationMode) async throws -> Rect? { unsafe _recordedRect }
++
++    @MainActor override func getAxSize(_ cm: CancellationMode) async throws -> CGSize? {
++        unsafe _recordedRect.map { CGSize(width: $0.width, height: $0.height) }
++    }
++
++    override func setAxFrame(_ topLeft: Point?, _ size: CGSize?) {
++        let cur = unsafe _recordedRect ?? Rect(topLeftX: 0, topLeftY: 0, width: 800, height: 600)
++        let x = topLeft?.x ?? cur.topLeftX
++        let y = topLeft?.y ?? cur.topLeftY
++        let w = size?.width ?? cur.width
++        let h = size?.height ?? cur.height
++        unsafe _recordedRect = Rect(topLeftX: x, topLeftY: y, width: w, height: h)
++    }
++}
++
++public enum DifferentialOracleRunner {
++    @MainActor
++    public static func runScenarioFile(path: String) async throws -> Data {
++        let data = try Data(contentsOf: URL(fileURLWithPath: path))
++        let scenarios = try JSONDecoder().decode([OracleScenarioInput].self, from: data)
++        var outputs: [OracleScenarioOutput] = []
++        for scenario in scenarios {
++            outputs.append(await runSingleScenario(scenario))
++        }
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
++        return try encoder.encode(outputs)
++    }
++
++    @MainActor
++    private static func runSingleScenario(_ scenario: OracleScenarioInput) async -> OracleScenarioOutput {
++        // 1. Configure deterministic unit-test mode & synthetic monitors.
++        unsafe _isUnitTest = true
++        if let mons = scenario.monitors, !mons.isEmpty {
++            unsafe _oracleMonitorInfosOverride = mons.map { m in
++                let r = Rect(topLeftX: m.rect.x, topLeftY: m.rect.y, width: m.rect.width, height: m.rect.height)
++                let vr = m.visible_rect.map {
++                    Rect(topLeftX: $0.x, topLeftY: $0.y, width: $0.width, height: $0.height)
++                } ?? r
++                return OracleMonitorInfoImpl(
++                    monitorAppKitNsScreenScreensId: m.id,
++                    name: m.name,
++                    rect: r,
++                    visibleRect: vr,
++                    isMain: m.is_primary,
++                )
++            }
++        } else {
++            unsafe _oracleMonitorInfosOverride = nil
++        }
++
++        // 2. Parse raw TOML config or empty config and reset all global state.
++        let parsedCfg = parseConfig(scenario.toml ?? "")
++        config = parsedCfg.config
++        configUrl = defaultConfigUrl
++        activeMode = mainModeId
++        TrayMenuModel.shared.isEnabled = true
++        global_layoutForNextDetectedWindow = nil
++        resetClosedWindowsCache()
++
++        // 3. Reset monitors, workspaces, and focus cleanly between scenarios.
++        Workspace.resetAllForOracle()
++        resetMonitorsForOracle()
++        let app = OracleApp()
++        appForTests = app
++        Workspace.forceAssignWorkspaces()
++        Workspace.garbageCollectUnusedWorkspaces()
++        for monitorInfo in globalSortedMonitorInfos {
++            _ = monitorInfo.visibleWorkspace
++        }
++        resetFocusForOracle(initialWorkspace: Workspace.get(byName: "1"))
++
++        var created: [UInt64: OracleWindow] = [:]
++        for w in scenario.windows ?? [] {
++            let ws = Workspace.get(byName: w.workspace)
++            _ = ws.focusWorkspace()
++            let parent: NonLeafTreeNodeObject = (w.floating == true) ? ws.floatingWindowsContainer : ws.rootTilingContainer
++            let initRect = w.rect.map { Rect(topLeftX: $0.x, topLeftY: $0.y, width: $0.width, height: $0.height) }
++            let win = OracleWindow(id: w.id, app: app, title: w.title ?? "W\(w.id)", parent: parent, rect: initRect)
++            created[w.id] = win
++        }
++        if let fId = scenario.initial_focus, let win = created[fId] {
++            _ = win.focusWindow()
++        } else if let first = (scenario.windows ?? []).first, let win = created[first.id] {
++            _ = win.focusWindow()
++        }
++        await refreshModel_nonCancellable()
++        resetFocusHistoryForOracle()
++        for ws in Workspace.all where ws.isVisible {
++            try? await ws.layoutWorkspace()
++        }
++
++        // 4. Execute each command string via upstream parseCommand + Shell.run.
++        var exitCodes: [Int32] = []
++        var stdouts: [String] = []
++        var stderrs: [String] = []
++        for rawCmd in scenario.commands {
++            switch parseCommand(rawCmd, allowExecAndForget: true, allowEval: true) {
++                case .cmd(let shell):
++                    let res = await shell.run(.defaultEnv, .emptyStdin)
++                    exitCodes.append(res.exitCode.rawValue)
++                    stdouts.append(res.stdout.joined(separator: "\n"))
++                    stderrs.append(res.stderr.joined(separator: "\n"))
++                case .help(let h):
++                    exitCodes.append(0)
++                    stdouts.append(h)
++                    stderrs.append("")
++                case .failure(let f):
++                    exitCodes.append(f.exitCode)
++                    stdouts.append("")
++                    stderrs.append(f.msg)
++            }
++            for ws in Workspace.all where ws.isVisible {
++                try? await ws.layoutWorkspace()
++            }
++        }
++
++        // 5. Snapshot final applied rects for visible windows only (matching Rust runner).
++        var rects: [String: OracleOutputRect] = [:]
++        for (id, win) in created {
++            guard win.nodeWorkspace?.isVisible == true else { continue }
++            if let r = win.recordedRect {
++                rects["\(id)"] = OracleOutputRect(
++                    x: Int(r.topLeftX.rounded()),
++                    y: Int(r.topLeftY.rounded()),
++                    width: Int(r.width.rounded()),
++                    height: Int(r.height.rounded()),
++                )
++            }
++        }
++        return OracleScenarioOutput(
++            id: scenario.id,
++            config_errors: parsedCfg.errors.count,
++            config_warnings: parsedCfg.warnings.count,
++            exit_codes: exitCodes,
++            stdouts: stdouts,
++            stderrs: stderrs,
++            focused_workspace: globalFocus.workspace.name,
++            focused_window: globalFocus.windowOrNil?.windowId.rawId,
++            window_rects: rects,
++        )
++    }
++}
+diff --git a/Sources/AppBundle/focus.swift b/Sources/AppBundle/focus.swift
+index 111191d..83fbd50 100644
+--- a/Sources/AppBundle/focus.swift
++++ b/Sources/AppBundle/focus.swift
+@@ -192,3 +192,19 @@ extension Workspace {
+         _ = Result { try process.run() }
+     }
+ }
++
++@MainActor func resetFocusForOracle(initialWorkspace: Workspace) {
++    _focus = initialWorkspace.toLiveFocus().frozen
++    _lastKnownFocus = _focus
++    _prevFocus = nil
++    _prevFocusedWorkspaceName = nil
++    prevFocusedWorkspaceDate = .distantPast
++    _ = initialWorkspace.workspaceMonitorInfo.setVisibleWorkspace(initialWorkspace)
++}
++
++@MainActor func resetFocusHistoryForOracle() {
++    _lastKnownFocus = globalFocus.frozen
++    _prevFocus = nil
++    _prevFocusedWorkspaceName = nil
++    prevFocusedWorkspaceDate = .distantPast
++}
+diff --git a/Sources/AppBundle/model/MonitorInfo.swift b/Sources/AppBundle/model/MonitorInfo.swift
+index 1c1dd23..58fd63f 100644
+--- a/Sources/AppBundle/model/MonitorInfo.swift
++++ b/Sources/AppBundle/model/MonitorInfo.swift
+@@ -94,8 +94,25 @@ private let testMonitorInfo = MonitorInfoImpl(
+     isMain: true,
+ )
+ 
++nonisolated(unsafe) var _oracleMonitorInfosOverride: [MonitorInfo]? = nil
++
++struct OracleMonitorInfoImpl: MonitorInfo {
++    let monitorAppKitNsScreenScreensId: Int
++    let name: String
++    let rect: Rect
++    let visibleRect: Rect
++    let isMain: Bool
++    var height: CGFloat { rect.height }
++    var width: CGFloat { rect.width }
++}
++
+ var mainMonitorInfo: MonitorInfo {
+-    if isUnitTest { return testMonitorInfo }
++    if isUnitTest {
++        if let override = unsafe _oracleMonitorInfosOverride {
++            return override.first(where: \.isMain) ?? override.first ?? testMonitorInfo
++        }
++        return testMonitorInfo
++    }
+     let screens = NSScreen.screens
+     // Fallback: If main screen can't be found (e.g., during display reconfiguration),
+     // return screens.first or testMonitor to avoid crash
+@@ -106,7 +123,7 @@ var mainMonitorInfo: MonitorInfo {
+ 
+ var globalUnsortedMonitorInfos: [MonitorInfo] {
+     isUnitTest
+-        ? [testMonitorInfo]
++        ? (unsafe _oracleMonitorInfosOverride ?? [testMonitorInfo])
+         : NSScreen.screens.enumerated().map { $0.element.toMonitorInfo(monitorAppKitNsScreenScreensId: $0.offset + 1) }
+ }
+ 
+diff --git a/Sources/AppBundle/tree/Monitor.swift b/Sources/AppBundle/tree/Monitor.swift
+index 321dba3..803023a 100644
+--- a/Sources/AppBundle/tree/Monitor.swift
++++ b/Sources/AppBundle/tree/Monitor.swift
+@@ -117,3 +117,8 @@ extension MonitorInfo {
+         rearrangeMonitors()
+     }
+ }
++
++@MainActor func resetMonitorsForOracle() {
++    pointToMonitor = [:]
++    rearrangeMonitors()
++}
+diff --git a/Sources/AppBundle/tree/Workspace.swift b/Sources/AppBundle/tree/Workspace.swift
+index d419288..50d20db 100644
+--- a/Sources/AppBundle/tree/Workspace.swift
++++ b/Sources/AppBundle/tree/Workspace.swift
+@@ -81,5 +81,15 @@ final class Workspace: TreeNode, NonLeafTreeNodeObject, Hashable, Comparable {
+         return lhs === rhs
+     }
+ 
++    @MainActor static func resetAllForOracle() {
++        for workspace in workspaceNameToWorkspace.values {
++            for child in workspace.children {
++                child.unbindFromParent()
++            }
++            workspace.unbindFromParent()
++        }
++        workspaceNameToWorkspace = [:]
++    }
++
+     nonisolated func hash(into hasher: inout Hasher) { hasher.combine(name) }
+ }
+diff --git a/Sources/DifferentialOracle/_main.swift b/Sources/DifferentialOracle/_main.swift
+new file mode 100644
+index 0000000..e2fb0ed
+--- /dev/null
++++ b/Sources/DifferentialOracle/_main.swift
+@@ -0,0 +1,23 @@
++import AppBundle
++import Common
++import Darwin
++import Foundation
++
++@main
++struct DifferentialOracleMain {
++    @MainActor
++    static func main() async {
++        guard CommandLine.arguments.count == 2 else {
++            FileHandle.standardError.write(Data("Usage: DifferentialOracle <scenarios.json>\n".utf8))
++            exit(EXIT_CODE_TWO)
++        }
++        do {
++            let output = try await DifferentialOracleRunner.runScenarioFile(path: CommandLine.arguments[1])
++            FileHandle.standardOutput.write(output)
++            FileHandle.standardOutput.write(Data("\n".utf8))
++        } catch {
++            FileHandle.standardError.write(Data("DifferentialOracle error: \(error)\n".utf8))
++            exit(EXIT_CODE_TWO)
++        }
++    }
++}

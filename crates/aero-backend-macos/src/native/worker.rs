@@ -78,7 +78,12 @@ pub(crate) trait PidWorkerEngineCallbacks: Send + Sync {
     fn register_deferred_window_on_worker(&self, win: DiscoveredMacOsWindow) -> bool;
     fn is_window_tracked(&self, handle: PlatformWindowHandle) -> bool;
     fn on_window_destroyed(&self, pid: u32, handle: PlatformWindowHandle);
-    fn on_main_window_changed(&self, pid: u32, curr_windows: &[ObservedTabWindow]) -> bool;
+    fn on_main_window_changed(
+        &self,
+        pid: u32,
+        curr_windows: &[ObservedTabWindow],
+        active_main_wid: Option<u32>,
+    ) -> bool;
     fn on_native_focus_changed(
         &self,
         handle: Option<PlatformWindowHandle>,
@@ -413,7 +418,12 @@ impl PidWorkerEngineCallbacks for DummyEngine {
         false
     }
     fn on_window_destroyed(&self, _pid: u32, _handle: PlatformWindowHandle) {}
-    fn on_main_window_changed(&self, _pid: u32, _curr_windows: &[ObservedTabWindow]) -> bool {
+    fn on_main_window_changed(
+        &self,
+        _pid: u32,
+        _curr_windows: &[ObservedTabWindow],
+        _active_main_wid: Option<u32>,
+    ) -> bool {
         false
     }
     fn on_native_focus_changed(
@@ -1638,7 +1648,11 @@ fn handle_ax_main_window_changed(
         for (w, elem) in fresh {
             let (snap, tab_fp) = ax_read_window_snapshot(&st.app, &elem, w, meta_id, policy);
             let title = title_from_snapshot(&snap);
-            if st.subscribed_windows.contains(&w) {
+            let frame = ax_get_frame(&elem).value.ok();
+            // Only cache elements for already-subscribed windows or the candidate `active` window
+            // (unsubscribed candidate is pruned immediately if no remap occurred, preventing
+            // unbounded unmanaged `AXUIElement` retention and keeping `.accessory` reaping live).
+            if st.subscribed_windows.contains(&w) || active == Some(w) {
                 st.windows.insert(w, elem);
             }
             if let Some(fp) = tab_fp {
@@ -1646,6 +1660,7 @@ fn handle_ax_main_window_changed(
                     cg_window_id: w,
                     fingerprint: fp,
                     title,
+                    frame,
                 });
             }
         }
@@ -1654,7 +1669,16 @@ fn handle_ax_main_window_changed(
     .unwrap_or((None, None));
     let remapped = observed
         .as_deref()
-        .is_some_and(|obs| eng.on_main_window_changed(shared.pid, obs));
+        .is_some_and(|obs| eng.on_main_window_changed(shared.pid, obs, active_wid));
+    if !remapped {
+        if let Some(cand_wid) = active_wid {
+            let _ = with_tls_state(shared.pid, |st| {
+                if !st.subscribed_windows.contains(&cand_wid) {
+                    st.windows.remove(&cand_wid);
+                }
+            });
+        }
+    }
     if !remapped && shared.frontmost_pid.load(Ordering::Acquire) == shared.pid {
         if let Some(wid) = active_wid {
             let _ = eng.on_native_focus_changed(

@@ -18,13 +18,14 @@ use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aero_classify::macos::{LOCK_SCREEN_BUNDLE_ID, MacosActivationPolicy, MacosHiddenAppPolicy};
-use aero_platform::{Clock, MonitorInfo, RecoveryEntry};
+use aero_platform::{Clock, MonitorInfo, Point, RecoveryEntry, TrayAction, TrayMenuState};
 use block2::RcBlock;
 use dispatch2::{
-    _dispatch_source_type_signal, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
+    _dispatch_source_type_signal, _dispatch_source_type_timer, DispatchObject, DispatchQoS,
+    DispatchQueue, DispatchRetained, DispatchSource, DispatchTime, GlobalQueueIdentifier,
 };
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -47,13 +48,20 @@ use objc2_foundation::{
 use crate::corner::{AppKitRect, RawMacOsDisplay, normalize_macos_monitors};
 use crate::engine::{HotkeyReplaceDoneCb, MacOsEngine, MacOsEngineConfig, MacOsEventSink};
 use crate::keymap::{CarbonHotkeySpec, OSSTATUS_EVENT_INTERNAL_ERR};
+use crate::native::audio::CoreAudioVolumeController;
 use crate::native::ax::{
-    cg_fallback_recovery_monitors, configure_system_wide_ax_timeout, is_accessibility_trusted,
-    recover_macos_entries_parallel,
+    ax_element_hit_test_at_point, cg_fallback_recovery_monitors, configure_system_wide_ax_timeout,
+    is_accessibility_trusted, is_left_mouse_button_down, recover_macos_entries_parallel,
 };
 use crate::native::carbon::CarbonHotkeyManager;
 use crate::native::driver::LiveMacOsDriver;
 use crate::native::ffi::ignore_termination_signals_for_gcd;
+use crate::native::hud::MacOsHudManager;
+use crate::native::login_item::LoginItemManager;
+use crate::native::secure_input::{
+    SECURE_INPUT_ACTIVE_POLL, SecureInputTracker, SecureInputUpdate,
+};
+use crate::native::tray::{MacOsTrayManager, run_post_restore_tcc_reset};
 use crate::native::worker::{AppMetadata, PidWorkerEngineCallbacks, PidWorkerPool};
 use crate::recovery::{MacOsRecoveryMonitor, MacOsRecoveryOutcome};
 
@@ -118,15 +126,22 @@ impl std::fmt::Debug for MacOsShutdownHooks {
     }
 }
 
-/// Main-Thread-confined state (Carbon hotkeys + observer tokens) cleaned up during shutdown (`H2`, `H3`).
+/// Main-Thread-confined state (Carbon hotkeys, observer tokens, mouse monitors, timers)
+/// cleaned up during shutdown (`H2`, `H3`, `C6`).
+///
+/// Kept in a sibling `thread_local!` separate from `HUD_MANAGER`, `TRAY_MANAGER`, and
+/// `SECURE_INPUT_STATE` so no `RefCell` borrow is EVER held across an `AppKit` callout (`C3`).
 struct MainThreadState {
     carbon: Option<CarbonHotkeyManager>,
     workspace_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     distributed_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     default_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    mouse_down_monitor: Option<Retained<AnyObject>>,
     mouse_up_monitor: Option<Retained<AnyObject>>,
+    mouse_moved_monitor: Option<Retained<AnyObject>>,
     sigterm_source: Option<DispatchRetained<DispatchSource>>,
     sigint_source: Option<DispatchRetained<DispatchSource>>,
+    secure_input_timer: Option<DispatchRetained<DispatchSource>>,
 }
 
 impl MainThreadState {
@@ -137,10 +152,20 @@ impl MainThreadState {
         if let Some(src) = self.sigint_source.take() {
             src.cancel();
         }
+        if let Some(timer) = self.secure_input_timer.take() {
+            timer.cancel();
+        }
         if let Some(mut carbon) = self.carbon.take() {
             carbon.shutdown();
         }
-        if let Some(mon) = self.mouse_up_monitor.take() {
+        for mon in [
+            self.mouse_down_monitor.take(),
+            self.mouse_up_monitor.take(),
+            self.mouse_moved_monitor.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             // SAFETY: `mon` was returned by `NSEvent::addGlobalMonitorForEventsMatchingMask_handler`
             // and is removed on the macOS Main Thread (`H2`).
             unsafe {
@@ -173,6 +198,315 @@ impl MainThreadState {
 
 thread_local! {
     static MAIN_THREAD_STATE: RefCell<Option<MainThreadState>> = const { RefCell::new(None) };
+    static HUD_MANAGER: RefCell<MacOsHudManager> = const { RefCell::new(MacOsHudManager::new()) };
+    static TRAY_MANAGER: RefCell<Option<MacOsTrayManager>> = const { RefCell::new(None) };
+    static SECURE_INPUT_STATE: RefCell<SecureInputTracker> = RefCell::new(SecureInputTracker::default());
+}
+
+fn teardown_all_main_thread_resources() {
+    MAIN_THREAD_STATE.with(|cell| {
+        if let Some(mut st) = cell.borrow_mut().take() {
+            st.teardown_all();
+        }
+    });
+    TRAY_MANAGER.with(|cell| {
+        if let Some(tray) = cell.borrow_mut().take() {
+            tray.teardown();
+        }
+    });
+    HUD_MANAGER.with(|cell| {
+        cell.borrow_mut().teardown();
+    });
+}
+
+#[must_use]
+fn primary_screen_height_from_raw(raw: &[RawMacOsDisplay]) -> f64 {
+    raw.iter()
+        .find(|d| d.appkit_frame.x.abs() < 0.5 && d.appkit_frame.y.abs() < 0.5)
+        .or_else(|| raw.first())
+        .map_or(0.0, |d| d.appkit_frame.height)
+}
+
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+fn current_mouse_point_top_left(primary_screen_height: &Arc<Mutex<f64>>) -> Point {
+    let loc = NSEvent::mouseLocation();
+    let h = primary_screen_height.lock().map_or(0.0, |g| *g);
+    let x = if loc.x.is_finite() {
+        loc.x
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    } else {
+        0
+    };
+    let flipped_y = h - loc.y;
+    let y = if flipped_y.is_finite() {
+        flipped_y
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    } else {
+        0
+    };
+    Point::new(x, y)
+}
+
+#[derive(Default)]
+struct FfmProbeState {
+    latest_point: Option<Point>,
+    scheduled: bool,
+    last_dispatched_at: Option<Instant>,
+    trailing_timer_armed: bool,
+}
+
+#[derive(Default)]
+struct FfmProbeMailbox {
+    state: Mutex<FfmProbeState>,
+}
+
+const FFM_THROTTLE_WINDOW: Duration = Duration::from_millis(16);
+
+fn spawn_ffm_probe_worker(
+    mailbox: &Arc<FfmProbeMailbox>,
+    engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
+) {
+    let mb = Arc::clone(mailbox);
+    let eng = Arc::clone(engine);
+    let q = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+        DispatchQoS::UserInteractive,
+    ));
+    q.exec_async(move || {
+        loop {
+            let next_pt = {
+                let Ok(mut st) = mb.state.lock() else {
+                    return;
+                };
+                if let Some(pt) = st.latest_point.take() {
+                    st.last_dispatched_at = Some(Instant::now());
+                    Some(pt)
+                } else {
+                    st.scheduled = false;
+                    None
+                }
+            };
+            let Some(p) = next_pt else {
+                break;
+            };
+            let hit = ax_element_hit_test_at_point(p);
+            eng.on_pointer_moved(p, hit);
+        }
+    });
+}
+
+fn schedule_ffm_probe(
+    mailbox: &Arc<FfmProbeMailbox>,
+    engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
+    pt: Point,
+) {
+    let now = Instant::now();
+    let (dispatch_now, arm_trailing) = {
+        let Ok(mut st) = mailbox.state.lock() else {
+            return;
+        };
+        st.latest_point = Some(pt);
+        if st.scheduled {
+            (false, None)
+        } else if let Some(prev) = st.last_dispatched_at {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed < FFM_THROTTLE_WINDOW {
+                if st.trailing_timer_armed {
+                    (false, None)
+                } else {
+                    st.trailing_timer_armed = true;
+                    (false, Some(FFM_THROTTLE_WINDOW.saturating_sub(elapsed)))
+                }
+            } else {
+                st.scheduled = true;
+                (true, None)
+            }
+        } else {
+            st.scheduled = true;
+            (true, None)
+        }
+    };
+    if dispatch_now {
+        spawn_ffm_probe_worker(mailbox, engine);
+    } else if let Some(delay) = arm_trailing {
+        let mb = Arc::clone(mailbox);
+        let eng = Arc::clone(engine);
+        let when = DispatchTime::NOW.time(i64::try_from(delay.as_nanos()).unwrap_or(16_000_000));
+        let _ = DispatchQueue::main().after(when, move || {
+            let should_spawn = {
+                let Ok(mut st) = mb.state.lock() else {
+                    return;
+                };
+                st.trailing_timer_armed = false;
+                if !st.scheduled && st.latest_point.is_some() {
+                    st.scheduled = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_spawn {
+                spawn_ffm_probe_worker(&mb, &eng);
+            }
+        });
+    }
+}
+
+fn reconcile_ffm_monitor_on_main(
+    desired: &Arc<AtomicBool>,
+    engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
+    primary_screen_height: &Arc<Mutex<f64>>,
+    tray_menu_open: &Arc<AtomicBool>,
+    ffm_mailbox: &Arc<FfmProbeMailbox>,
+) {
+    let want = desired.load(Ordering::Acquire);
+    let removed = MAIN_THREAD_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let st = guard.as_mut()?;
+        if !want {
+            return st.mouse_moved_monitor.take();
+        }
+        if st.mouse_moved_monitor.is_none() {
+            let eng_ref = Arc::clone(engine);
+            let height_ref = Arc::clone(primary_screen_height);
+            let menu_open = Arc::clone(tray_menu_open);
+            let mb = Arc::clone(ffm_mailbox);
+            let block = RcBlock::new(move |_ev: NonNull<NSEvent>| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if is_left_mouse_button_down() || menu_open.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let pt = current_mouse_point_top_left(&height_ref);
+                    schedule_ffm_probe(&mb, &eng_ref, pt);
+                }));
+            });
+            st.mouse_moved_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+                NSEventMask::MouseMoved,
+                &block,
+            );
+        }
+        None
+    });
+    if let Some(mon) = removed {
+        // SAFETY: `mon` was returned by `NSEvent::addGlobalMonitorForEventsMatchingMask_handler`
+        // and is removed on the macOS Main Thread outside `MAIN_THREAD_STATE` borrow (`C6`).
+        unsafe {
+            NSEvent::removeMonitor(&mon);
+        }
+    }
+}
+
+fn apply_secure_input_update_on_main(
+    mtm: MainThreadMarker,
+    update: SecureInputUpdate,
+    focused_monitor_id: &Arc<Mutex<Option<String>>>,
+) {
+    match update {
+        SecureInputUpdate::Unchanged => {}
+        SecureInputUpdate::Activated(culprit) => {
+            let mon_id = focused_monitor_id.lock().ok().and_then(|g| g.clone());
+            HUD_MANAGER.with(|cell| {
+                cell.borrow_mut()
+                    .show_secure_input(mtm, &culprit, mon_id.as_deref());
+            });
+            TRAY_MANAGER.with(|cell| {
+                if let Some(ref tray) = *cell.borrow() {
+                    tray.update_secure_input(mtm, Some(culprit.display_name.clone()));
+                }
+            });
+            arm_secure_input_active_timer_on_main(Arc::clone(focused_monitor_id));
+        }
+        SecureInputUpdate::Deactivated => {
+            HUD_MANAGER.with(|cell| {
+                cell.borrow().hide_secure_input();
+            });
+            TRAY_MANAGER.with(|cell| {
+                if let Some(ref tray) = *cell.borrow() {
+                    tray.update_secure_input(mtm, None);
+                }
+            });
+            cancel_secure_input_active_timer_on_main();
+        }
+    }
+}
+
+fn probe_secure_input_on_main(force: bool, focused_monitor_id: &Arc<Mutex<Option<String>>>) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let update = SECURE_INPUT_STATE.with(|cell| cell.borrow_mut().probe(force));
+    apply_secure_input_update_on_main(mtm, update, focused_monitor_id);
+}
+
+fn set_secure_input_screen_locked_on_main(
+    locked: bool,
+    focused_monitor_id: &Arc<Mutex<Option<String>>>,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let update = SECURE_INPUT_STATE.with(|cell| cell.borrow_mut().set_screen_locked(locked));
+    apply_secure_input_update_on_main(mtm, update, focused_monitor_id);
+}
+
+fn set_secure_input_display_asleep_on_main(
+    asleep: bool,
+    focused_monitor_id: &Arc<Mutex<Option<String>>>,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let update = SECURE_INPUT_STATE.with(|cell| cell.borrow_mut().set_display_asleep(asleep));
+    apply_secure_input_update_on_main(mtm, update, focused_monitor_id);
+}
+
+fn arm_secure_input_active_timer_on_main(focused_monitor_id: Arc<Mutex<Option<String>>>) {
+    MAIN_THREAD_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if st.secure_input_timer.is_some() {
+            return;
+        }
+        // SAFETY: `_dispatch_source_type_timer` is a static libdispatch source descriptor on Main Queue.
+        let timer = unsafe {
+            DispatchSource::new(
+                (&raw const _dispatch_source_type_timer).cast_mut(),
+                0,
+                0,
+                Some(DispatchQueue::main()),
+            )
+        };
+        let interval_ns =
+            u64::try_from(SECURE_INPUT_ACTIVE_POLL.as_nanos()).unwrap_or(1_500_000_000);
+        let start = DispatchTime::NOW.time(i64::try_from(interval_ns).unwrap_or(1_500_000_000));
+        timer.set_timer(start, interval_ns, 250_000_000);
+        let block = RcBlock::new(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                probe_secure_input_on_main(true, &focused_monitor_id);
+            }));
+        });
+        // SAFETY: `set_event_handler_with_block` copies `block`; panics are caught inside `block`.
+        unsafe {
+            timer.set_event_handler_with_block(RcBlock::as_ptr(&block));
+        }
+        timer.resume();
+        st.secure_input_timer = Some(timer);
+    });
+}
+
+fn cancel_secure_input_active_timer_on_main() {
+    let timer = MAIN_THREAD_STATE.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .and_then(|st| st.secure_input_timer.take())
+    });
+    if let Some(t) = timer {
+        t.cancel();
+    }
 }
 
 /// Queries `(major, minor)` macOS version once via `NSProcessInfo` (`TDD.md §7.3.4`).
@@ -307,6 +641,8 @@ fn enumerate_all_regular_apps_on_main(self_pid: u32, pool: &PidWorkerPool) {
 /// `NSApplication::run()` exits promptly instead of blocking until the next OS event (`H2`).
 fn stop_nsapp_on_main_thread(mtm: MainThreadMarker) {
     let app = NSApplication::sharedApplication(mtm);
+    // Abort any active `NSAlert::runModal()` session first so `stop:` actually unwinds `app.run()` (`#8`).
+    app.abortModal();
     app.stop(None);
     if let Some(ev) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
         NSEventType::ApplicationDefined,
@@ -374,18 +710,62 @@ struct BuiltLiveEngine {
     refresh_slot: SharedEngineSlot,
 }
 
-fn build_live_engine(
-    start: MacOsRuntimeStart,
-    macos_version: Option<(u32, u32)>,
-    initial_monitors: Vec<MonitorInfo>,
-    frontmost_pid: Arc<AtomicU32>,
-) -> BuiltLiveEngine {
-    let pool = Arc::new(PidWorkerPool::new(
-        start.experimental_native_tabs,
-        frontmost_pid,
-    ));
+struct LiveRuntimeShared {
+    primary_screen_height: Arc<Mutex<f64>>,
+    focused_monitor_id: Arc<Mutex<Option<String>>>,
+    desired_ffm_monitor: Arc<AtomicBool>,
+    tray_menu_open: Arc<AtomicBool>,
+    ffm_mailbox: Arc<FfmProbeMailbox>,
+}
 
-    let replace_hotkeys_async = Arc::new(
+fn build_volume_controller(
+    focused_monitor_id: &Arc<Mutex<Option<String>>>,
+) -> CoreAudioVolumeController {
+    let mon_for_hud = Arc::clone(focused_monitor_id);
+    CoreAudioVolumeController::new(Arc::new(move |percent, muted| {
+        let mon_ref = Arc::clone(&mon_for_hud);
+        DispatchQueue::main().exec_async(move || {
+            let Some(mtm_inner) = MainThreadMarker::new() else {
+                return;
+            };
+            let mon_id = mon_ref.lock().ok().and_then(|g| g.clone());
+            let hud_gen = HUD_MANAGER.with(|cell| {
+                cell.borrow_mut()
+                    .show_volume(mtm_inner, percent, muted, mon_id.as_deref())
+            });
+            MacOsHudManager::schedule_volume_dismiss(hud_gen, |expected_gen| {
+                HUD_MANAGER.with(|cell| cell.borrow().dismiss_volume_if_gen(expected_gen));
+            });
+        });
+    }))
+}
+
+fn build_tray_updater(
+    focused_monitor_id: &Arc<Mutex<Option<String>>>,
+) -> Arc<dyn Fn(TrayMenuState) + Send + Sync> {
+    let mon_for_tray_update = Arc::clone(focused_monitor_id);
+    Arc::new(move |state: TrayMenuState| {
+        if let Some(ref mon_id) = state.focused_monitor_id {
+            if let Ok(mut slot) = mon_for_tray_update.lock() {
+                *slot = Some(mon_id.clone());
+            }
+        }
+        DispatchQueue::main().exec_async(move || {
+            let Some(mtm_inner) = MainThreadMarker::new() else {
+                return;
+            };
+            TRAY_MANAGER.with(|cell| {
+                if let Some(ref tray) = *cell.borrow() {
+                    tray.update_state(mtm_inner, state);
+                }
+            });
+        });
+    })
+}
+
+fn build_hotkey_replacer() -> Arc<dyn Fn(Vec<CarbonHotkeySpec>, HotkeyReplaceDoneCb) + Send + Sync>
+{
+    Arc::new(
         move |specs: Vec<CarbonHotkeySpec>, on_done: HotkeyReplaceDoneCb| {
             DispatchQueue::main().exec_async(move || {
                 let failed = MAIN_THREAD_STATE.with(|cell| {
@@ -407,19 +787,38 @@ fn build_live_engine(
                 on_done(failed);
             });
         },
-    );
+    )
+}
+
+fn build_live_engine(
+    start: MacOsRuntimeStart,
+    macos_version: Option<(u32, u32)>,
+    initial_monitors: Vec<MonitorInfo>,
+    frontmost_pid: Arc<AtomicU32>,
+    shared: &LiveRuntimeShared,
+) -> BuiltLiveEngine {
+    let pool = Arc::new(PidWorkerPool::new(
+        start.experimental_native_tabs,
+        frontmost_pid,
+    ));
+
+    let replace_hotkeys_async = build_hotkey_replacer();
 
     let pool_for_refresh = Arc::clone(&pool);
-    let engine_slot_for_refresh: Arc<Mutex<Option<Arc<MacOsEngine<LiveMacOsDriver>>>>> =
-        Arc::new(Mutex::new(None));
+    let engine_slot_for_refresh: SharedEngineSlot = Arc::new(Mutex::new(None));
     let engine_slot_clone = Arc::clone(&engine_slot_for_refresh);
     let self_pid = start.self_pid;
+    let height_for_refresh = Arc::clone(&shared.primary_screen_height);
     let full_refresh_async = Arc::new(move |_epoch: u64| {
         let pool_ref = Arc::clone(&pool_for_refresh);
         let eng_slot = Arc::clone(&engine_slot_clone);
+        let height_ref = Arc::clone(&height_for_refresh);
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm_inner) = MainThreadMarker::new() {
                 let raw = enumerate_nsscreens(mtm_inner);
+                if let Ok(mut h) = height_ref.lock() {
+                    *h = primary_screen_height_from_raw(&raw);
+                }
                 if let Some(eng) = eng_slot.lock().ok().and_then(|g| g.clone()) {
                     let _ = eng.on_display_reconfigured(&raw);
                 }
@@ -428,11 +827,48 @@ fn build_live_engine(
         });
     });
 
+    let volume = build_volume_controller(&shared.focused_monitor_id);
+    let login_item = LoginItemManager::new();
+
+    let ffm_flag = Arc::clone(&shared.desired_ffm_monitor);
+    let eng_slot_for_ffm = Arc::clone(&engine_slot_for_refresh);
+    let height_for_ffm = Arc::clone(&shared.primary_screen_height);
+    let menu_for_ffm = Arc::clone(&shared.tray_menu_open);
+    let mb_for_ffm = Arc::clone(&shared.ffm_mailbox);
+    let toggle_ffm_monitor = Arc::new(move |enabled: bool| {
+        ffm_flag.store(enabled, Ordering::Release);
+        let flag = Arc::clone(&ffm_flag);
+        let eng_slot = Arc::clone(&eng_slot_for_ffm);
+        let height = Arc::clone(&height_for_ffm);
+        let menu_open = Arc::clone(&menu_for_ffm);
+        let mb = Arc::clone(&mb_for_ffm);
+        DispatchQueue::main().exec_async(move || {
+            if let Some(eng) = eng_slot.lock().ok().and_then(|g| g.clone()) {
+                reconcile_ffm_monitor_on_main(&flag, &eng, &height, &menu_open, &mb);
+            }
+        });
+    });
+
+    let update_tray = build_tray_updater(&shared.focused_monitor_id);
+
+    let mon_for_secure = Arc::clone(&shared.focused_monitor_id);
+    let probe_secure_input = Arc::new(move || {
+        let mon_ref = Arc::clone(&mon_for_secure);
+        DispatchQueue::main().exec_async(move || {
+            probe_secure_input_on_main(false, &mon_ref);
+        });
+    });
+
     let driver = Arc::new(LiveMacOsDriver::new(
         Arc::clone(&pool),
         macos_version,
         replace_hotkeys_async,
         full_refresh_async,
+        volume,
+        login_item,
+        toggle_ffm_monitor,
+        update_tray,
+        probe_secure_input,
     ));
     let engine = Arc::new(MacOsEngine::new(
         driver,
@@ -463,6 +899,7 @@ fn build_live_engine(
 ///
 /// # Errors
 /// Returns `Err` if called off the OS Main Thread or if `on_ready` fails during startup.
+#[allow(clippy::too_many_lines)]
 pub fn run_macos_main_loop<F>(start: MacOsRuntimeStart, on_ready: F) -> Result<(), String>
 where
     F: FnOnce(MacOsLiveHandle) -> Result<MacOsShutdownHooks, String>,
@@ -478,12 +915,35 @@ where
 
     let self_pid = start.self_pid;
     let macos_version = read_macos_version();
-    let initial_monitors = normalize_macos_monitors(&enumerate_nsscreens(mtm));
+    let initial_raw_screens = enumerate_nsscreens(mtm);
+    let primary_screen_height = Arc::new(Mutex::new(primary_screen_height_from_raw(
+        &initial_raw_screens,
+    )));
+    let initial_monitors = normalize_macos_monitors(&initial_raw_screens);
+    let focused_monitor_id = Arc::new(Mutex::new(
+        initial_monitors
+            .iter()
+            .find(|m| m.is_primary)
+            .or_else(|| initial_monitors.first())
+            .map(|m| m.id.clone()),
+    ));
     let initial_frontmost = NSWorkspace::sharedWorkspace()
         .frontmostApplication()
         .and_then(|a| u32::try_from(a.processIdentifier()).ok())
         .unwrap_or(0);
     let frontmost_pid = Arc::new(AtomicU32::new(initial_frontmost));
+    let desired_ffm_monitor = Arc::new(AtomicBool::new(false));
+    let tray_menu_open = Arc::new(AtomicBool::new(false));
+    let ffm_mailbox = Arc::new(FfmProbeMailbox::default());
+    let pending_tcc_reset_bundle: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let shared = LiveRuntimeShared {
+        primary_screen_height: Arc::clone(&primary_screen_height),
+        focused_monitor_id: Arc::clone(&focused_monitor_id),
+        desired_ffm_monitor: Arc::clone(&desired_ffm_monitor),
+        tray_menu_open: Arc::clone(&tray_menu_open),
+        ffm_mailbox: Arc::clone(&ffm_mailbox),
+    };
 
     // 2. Construct Per-PID worker pool + async Main-Queue driver + pure `MacOsEngine`.
     let BuiltLiveEngine {
@@ -495,6 +955,7 @@ where
         macos_version,
         initial_monitors.clone(),
         Arc::clone(&frontmost_pid),
+        &shared,
     );
 
     // 3. Install Main-Thread Carbon hotkey handler (`H3`, `M3`).
@@ -517,19 +978,49 @@ where
             workspace_tokens: Vec::new(),
             distributed_tokens: Vec::new(),
             default_tokens: Vec::new(),
+            mouse_down_monitor: None,
             mouse_up_monitor: None,
+            mouse_moved_monitor: None,
             sigterm_source: None,
             sigint_source: None,
+            secure_input_timer: None,
         });
     });
 
-    // 4. Register shutdown orchestration closure (`C4` 6-step shutdown).
+    // 4. Register shutdown orchestration closure (`C4` 6-step shutdown + safe post-restore TCC reset, `C2`).
     let hooks_slot: Arc<Mutex<Option<ActiveShutdownHooks>>> = Arc::new(Mutex::new(None));
     let trigger_shutdown = build_shutdown_trigger(
         Arc::clone(&hooks_slot),
         Arc::clone(&pool),
         Arc::clone(&engine),
+        Arc::clone(&pending_tcc_reset_bundle),
     );
+
+    // 4b. Install 2× Retina `NSStatusBar` tray in sibling `TRAY_MANAGER` (`C3`).
+    let eng_for_tray = Arc::clone(&engine);
+    let quit_from_tray = Arc::clone(&trigger_shutdown);
+    let tcc_bundle_slot = Arc::clone(&pending_tcc_reset_bundle);
+    let tcc_shutdown = Arc::clone(&trigger_shutdown);
+    let tray = MacOsTrayManager::install(
+        mtm,
+        Arc::clone(&tray_menu_open),
+        Arc::new(move |action| {
+            if action == TrayAction::Quit {
+                quit_from_tray();
+            } else {
+                eng_for_tray.on_tray_action(action);
+            }
+        }),
+        Arc::new(move |bundle_id| {
+            if let Ok(mut slot) = tcc_bundle_slot.lock() {
+                *slot = Some(bundle_id);
+            }
+            tcc_shutdown();
+        }),
+    );
+    TRAY_MANAGER.with(|cell| {
+        *cell.borrow_mut() = Some(tray);
+    });
 
     // 5. Hand live handle to `aero-daemon` BEFORE `ignore_termination_signals_for_gcd()` so the
     //    sibling `aerospaced-watchdog` spawns via Apple's `posix_spawn` fast path with `SIG_DFL` (`M6`).
@@ -541,11 +1032,7 @@ where
     let hooks = match on_ready(live_handle) {
         Ok(h) => h,
         Err(err) => {
-            MAIN_THREAD_STATE.with(|cell| {
-                if let Some(mut st) = cell.borrow_mut().take() {
-                    st.teardown_all();
-                }
-            });
+            teardown_all_main_thread_resources();
             engine.mark_all_stopped();
             pool.shutdown_all(Duration::from_millis(500));
             return Err(err);
@@ -565,8 +1052,24 @@ where
         });
     }
 
-    // 7. Install GCD `SIGTERM`/`SIGINT` signal sources & Main-Thread NS observers (`C4`, `M6`).
-    install_signals_and_observers(self_pid, &engine, &pool, frontmost_pid, &trigger_shutdown);
+    // 7. Install GCD `SIGTERM`/`SIGINT` signal sources & Main-Thread NS observers (`C4`, `M6`, `C6`).
+    install_signals_and_observers(
+        self_pid,
+        &engine,
+        &pool,
+        frontmost_pid,
+        &primary_screen_height,
+        &focused_monitor_id,
+        &trigger_shutdown,
+    );
+    // Reconcile FFM monitor once after `MAIN_THREAD_STATE` init in case startup config enabled FFM (`C6`).
+    reconcile_ffm_monitor_on_main(
+        &desired_ffm_monitor,
+        &engine,
+        &primary_screen_height,
+        &tray_menu_open,
+        &ffm_mailbox,
+    );
 
     // 8. Queue initial regular apps onto Per-PID workers BEFORE starting IPC / `after-startup-command` (`H1`).
     enumerate_all_regular_apps_on_main(self_pid, &pool);
@@ -575,11 +1078,7 @@ where
     start_serving();
     app.run();
 
-    MAIN_THREAD_STATE.with(|cell| {
-        if let Some(mut st) = cell.borrow_mut().take() {
-            st.teardown_all();
-        }
-    });
+    teardown_all_main_thread_resources();
     if let Ok(mut g) = engine_slot_for_refresh.lock() {
         *g = None;
     }
@@ -591,17 +1090,27 @@ fn install_signals_and_observers(
     engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
     pool: &Arc<PidWorkerPool>,
     frontmost_pid: Arc<AtomicU32>,
+    primary_screen_height: &Arc<Mutex<f64>>,
+    focused_monitor_id: &Arc<Mutex<Option<String>>>,
     trigger_shutdown: &Arc<dyn Fn() + Send + Sync>,
 ) {
     ignore_termination_signals_for_gcd();
     let sigterm_source = install_gcd_signal_source(libc::SIGTERM, Arc::clone(trigger_shutdown));
     let sigint_source = install_gcd_signal_source(libc::SIGINT, Arc::clone(trigger_shutdown));
-    let observers = register_main_thread_observers(self_pid, engine, pool, frontmost_pid);
+    let observers = register_main_thread_observers(
+        self_pid,
+        engine,
+        pool,
+        frontmost_pid,
+        primary_screen_height,
+        focused_monitor_id,
+    );
     MAIN_THREAD_STATE.with(|cell| {
         if let Some(ref mut st) = *cell.borrow_mut() {
             st.workspace_tokens = observers.workspace_tokens;
             st.distributed_tokens = observers.distributed_tokens;
             st.default_tokens = observers.default_tokens;
+            st.mouse_down_monitor = observers.mouse_down_monitor;
             st.mouse_up_monitor = observers.mouse_up_monitor;
             st.sigterm_source = Some(sigterm_source);
             st.sigint_source = Some(sigint_source);
@@ -613,6 +1122,7 @@ fn build_shutdown_trigger(
     hooks_slot: Arc<Mutex<Option<ActiveShutdownHooks>>>,
     pool: Arc<PidWorkerPool>,
     engine: Arc<MacOsEngine<LiveMacOsDriver>>,
+    pending_tcc_reset_bundle: Arc<Mutex<Option<String>>>,
 ) -> Arc<dyn Fn() + Send + Sync> {
     let shutdown_started = Arc::new(AtomicBool::new(false));
     Arc::new(move || {
@@ -622,6 +1132,7 @@ fn build_shutdown_trigger(
         let hooks = hooks_slot.lock().ok().and_then(|mut slot| slot.take());
         let pool_ref = Arc::clone(&pool);
         let eng_ref = Arc::clone(&engine);
+        let tcc_slot = Arc::clone(&pending_tcc_reset_bundle);
         let _ = std::thread::Builder::new()
             .name("macos-shutdown".to_owned())
             .spawn(move || {
@@ -631,15 +1142,11 @@ fn build_shutdown_trigger(
                     None => (Vec::new(), None),
                 };
 
-                // C4 Step 4a: tear down Main-Thread observers & Carbon hotkeys, and snapshot fresh
-                // `NSScreen` work areas strictly on Main Queue.
+                // C4 Step 4a: tear down Main-Thread observers, tray, HUDs & Carbon hotkeys, and
+                // snapshot fresh `NSScreen` work areas strictly on Main Queue.
                 let (mon_tx, mon_rx) = mpsc::sync_channel::<Vec<MacOsRecoveryMonitor>>(1);
                 DispatchQueue::main().exec_async(move || {
-                    MAIN_THREAD_STATE.with(|cell| {
-                        if let Some(mut st) = cell.borrow_mut().take() {
-                            st.teardown_all();
-                        }
-                    });
+                    teardown_all_main_thread_resources();
                     let mons = MainThreadMarker::new()
                         .map(recovery_monitors_from_nsscreens)
                         .unwrap_or_default();
@@ -674,11 +1181,24 @@ fn build_shutdown_trigger(
                     &monitors,
                     Duration::from_millis(1500),
                 );
+                let all_restored = outcome.all_restored();
 
                 // C4 Step 6: conditionally delete WAL & write `b'C'` watchdog sentinel, drop
                 // socket lock, and join Tokio runtime.
                 if let Some(finalize) = finalize_cb {
                     finalize(outcome);
+                }
+
+                // C2: ONLY reset TCC Accessibility if user explicitly requested it AND 100% of
+                // parked windows were confirmed restored (`all_restored == true`)!
+                if let Some(bundle_id) = tcc_slot.lock().ok().and_then(|mut g| g.take()) {
+                    if all_restored {
+                        run_post_restore_tcc_reset(&bundle_id);
+                    } else {
+                        eprintln!(
+                            "ERROR: aborting Accessibility permission reset for '{bundle_id}' because some windows were not restored; recovery.json preserved"
+                        );
+                    }
                 }
 
                 // C4 Step 7: stop `NSApplication::run()` cleanly with synthetic wake event (`H2`).
@@ -723,6 +1243,7 @@ struct RegisteredObservers {
     workspace_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     distributed_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     default_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    mouse_down_monitor: Option<Retained<AnyObject>>,
     mouse_up_monitor: Option<Retained<AnyObject>>,
 }
 
@@ -731,17 +1252,43 @@ fn register_main_thread_observers(
     engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
     pool: &Arc<PidWorkerPool>,
     frontmost_pid: Arc<AtomicU32>,
+    primary_screen_height: &Arc<Mutex<f64>>,
+    focused_monitor_id: &Arc<Mutex<Option<String>>>,
 ) -> RegisteredObservers {
-    let mut workspace_tokens =
-        register_workspace_app_observers(self_pid, engine, pool, frontmost_pid);
-    workspace_tokens.extend(register_workspace_session_observers(engine));
-    let distributed_tokens = register_distributed_screen_lock_observers(engine);
-    let default_tokens = register_display_param_observer(engine);
-    let mouse_up_monitor = {
+    let mut workspace_tokens = register_workspace_app_observers(
+        self_pid,
+        engine,
+        pool,
+        frontmost_pid,
+        Arc::clone(focused_monitor_id),
+    );
+    workspace_tokens.extend(register_workspace_session_observers(
+        engine,
+        focused_monitor_id,
+    ));
+    let distributed_tokens = register_distributed_screen_lock_observers(engine, focused_monitor_id);
+    let default_tokens = register_display_param_observer(engine, Arc::clone(primary_screen_height));
+
+    let mouse_down_monitor = {
         let eng_ref = Arc::clone(engine);
+        let height_ref = Arc::clone(primary_screen_height);
         let block = RcBlock::new(move |_ev: NonNull<NSEvent>| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = eng_ref.on_left_mouse_up();
+                let pt = current_mouse_point_top_left(&height_ref);
+                eng_ref.on_left_mouse_down(pt);
+            }));
+        });
+        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &block)
+    };
+    let mouse_up_monitor = {
+        let eng_ref = Arc::clone(engine);
+        let height_ref = Arc::clone(primary_screen_height);
+        let mon_ref = Arc::clone(focused_monitor_id);
+        let block = RcBlock::new(move |_ev: NonNull<NSEvent>| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let pt = current_mouse_point_top_left(&height_ref);
+                let _ = eng_ref.on_left_mouse_up_at(Some(pt));
+                probe_secure_input_on_main(false, &mon_ref);
             }));
         });
         NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseUp, &block)
@@ -750,6 +1297,7 @@ fn register_main_thread_observers(
         workspace_tokens,
         distributed_tokens,
         default_tokens,
+        mouse_down_monitor,
         mouse_up_monitor,
     }
 }
@@ -777,6 +1325,7 @@ fn register_workspace_app_observers(
     engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
     pool: &Arc<PidWorkerPool>,
     frontmost_pid: Arc<AtomicU32>,
+    focused_monitor_id: Arc<Mutex<Option<String>>>,
 ) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
     // SAFETY: Static AppKit workspace notification constants.
@@ -815,16 +1364,10 @@ fn register_workspace_app_observers(
     }));
 
     let p3 = Arc::clone(pool);
-    let secure_input_seen = Arc::new(AtomicBool::new(false));
     ws_tokens.push(add_workspace_app_observer(&ws_nc, act_n, move |app| {
         if let Some(meta) = extract_running_app_meta(&app) {
             frontmost_pid.store(meta.pid, Ordering::Release);
-            let secure = CarbonHotkeyManager::is_secure_input_enabled();
-            if secure != secure_input_seen.swap(secure, Ordering::AcqRel) && secure {
-                eprintln!(
-                    "WARN: macOS Secure Event Input is active (e.g. password field); Carbon hotkeys may be temporarily paused"
-                );
-            }
+            probe_secure_input_on_main(false, &focused_monitor_id);
             if meta.pid != self_pid && meta.app_id != LOCK_SCREEN_BUNDLE_ID {
                 p3.on_app_activated(meta);
             }
@@ -854,20 +1397,29 @@ fn register_workspace_app_observers(
 
 fn register_workspace_session_observers(
     engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
+    focused_monitor_id: &Arc<Mutex<Option<String>>>,
 ) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let mut tokens = Vec::new();
     let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
     // SAFETY: Static AppKit workspace notification constants.
-    let lock_names = unsafe {
-        [
+    let (sleep_n, resign_n, wake_n, become_n) = unsafe {
+        (
             NSWorkspaceScreensDidSleepNotification,
             NSWorkspaceSessionDidResignActiveNotification,
-        ]
+            NSWorkspaceScreensDidWakeNotification,
+            NSWorkspaceSessionDidBecomeActiveNotification,
+        )
     };
-    for name in lock_names {
+    for (name, is_sleep) in [(sleep_n, true), (resign_n, false)] {
         let eng_ref = Arc::clone(engine);
+        let mon_ref = Arc::clone(focused_monitor_id);
         let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if is_sleep {
+                    set_secure_input_display_asleep_on_main(true, &mon_ref);
+                } else {
+                    set_secure_input_screen_locked_on_main(true, &mon_ref);
+                }
                 eng_ref.on_session_locked();
             }));
         });
@@ -878,17 +1430,16 @@ fn register_workspace_session_observers(
         tokens.push(tok);
     }
 
-    // SAFETY: Static AppKit workspace notification constants.
-    let unlock_names = unsafe {
-        [
-            NSWorkspaceScreensDidWakeNotification,
-            NSWorkspaceSessionDidBecomeActiveNotification,
-        ]
-    };
-    for name in unlock_names {
+    for (name, is_wake) in [(wake_n, true), (become_n, false)] {
         let eng_ref = Arc::clone(engine);
+        let mon_ref = Arc::clone(focused_monitor_id);
         let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if is_wake {
+                    set_secure_input_display_asleep_on_main(false, &mon_ref);
+                } else {
+                    set_secure_input_screen_locked_on_main(false, &mon_ref);
+                }
                 eng_ref.on_session_unlocked();
             }));
         });
@@ -903,13 +1454,16 @@ fn register_workspace_session_observers(
 
 fn register_distributed_screen_lock_observers(
     engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
+    focused_monitor_id: &Arc<Mutex<Option<String>>>,
 ) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let dist_nc = NSDistributedNotificationCenter::defaultCenter();
     let mut tokens = Vec::with_capacity(2);
     {
         let eng_ref = Arc::clone(engine);
+        let mon_ref = Arc::clone(focused_monitor_id);
         let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                set_secure_input_screen_locked_on_main(true, &mon_ref);
                 eng_ref.on_session_locked();
             }));
         });
@@ -922,8 +1476,10 @@ fn register_distributed_screen_lock_observers(
     }
     {
         let eng_ref = Arc::clone(engine);
+        let mon_ref = Arc::clone(focused_monitor_id);
         let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                set_secure_input_screen_locked_on_main(false, &mon_ref);
                 eng_ref.on_session_unlocked();
             }));
         });
@@ -939,6 +1495,7 @@ fn register_distributed_screen_lock_observers(
 
 fn register_display_param_observer(
     engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
+    primary_screen_height: Arc<Mutex<f64>>,
 ) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let def_nc = NSNotificationCenter::defaultCenter();
     let eng_ref = Arc::clone(engine);
@@ -946,6 +1503,9 @@ fn register_display_param_observer(
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let Some(mtm_inner) = MainThreadMarker::new() {
                 let raw = enumerate_nsscreens(mtm_inner);
+                if let Ok(mut h) = primary_screen_height.lock() {
+                    *h = primary_screen_height_from_raw(&raw);
+                }
                 let _ = eng_ref.on_display_reconfigured(&raw);
             }
         }));

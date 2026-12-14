@@ -63,36 +63,40 @@ mod tests {
             Cap::NATIVE_MINIMIZE,
             Cap::WORKSPACE_CLEAN_UNMAP,
             Cap::VOLUME_CONTROL,
+            Cap::LOGIN_ITEM,
+            Cap::TRAY_ICON,
         ];
-        let expected: [(TargetProfile, [bool; 11]); 5] = [
+        let expected: [(TargetProfile, [bool; 13]); 5] = [
             (
                 TargetProfile::MacOs,
                 [
-                    true, false, true, true, true, true, false, true, true, false, true,
+                    true, false, true, true, true, true, false, true, true, false, true, true, true,
                 ],
             ),
             (
                 TargetProfile::LinuxX11,
                 [
-                    true, false, true, true, true, true, false, true, true, true, true,
+                    true, false, true, true, true, true, false, true, true, true, true, false,
+                    false,
                 ],
             ),
             (
                 TargetProfile::LinuxGnome,
                 [
-                    true, true, true, true, true, false, true, true, true, true, true,
+                    true, true, true, true, true, false, true, true, true, true, true, true, true,
                 ],
             ),
             (
                 TargetProfile::LinuxKde,
                 [
-                    false, false, true, false, false, false, true, true, true, true, true,
+                    false, false, true, false, false, false, true, true, true, true, true, true,
+                    true,
                 ],
             ),
             (
                 TargetProfile::Windows,
                 [
-                    true, false, true, true, true, true, true, false, true, true, true,
+                    true, false, true, true, true, true, true, false, true, true, true, true, true,
                 ],
             ),
         ];

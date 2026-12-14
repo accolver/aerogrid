@@ -583,6 +583,7 @@ enabled = true
     let t1 = h.clock.advance_ms(20);
     h.brain.push_platform_event(PlatformEvent::PointerMoved {
         point: Point::new(200, 200),
+        hit: aero_platform::PointerHit::Unknown,
         at: t1,
     });
     h.brain.drain_all(t1);
@@ -595,6 +596,7 @@ enabled = true
     let t2 = h.clock.advance_ms(120);
     h.brain.push_platform_event(PlatformEvent::PointerMoved {
         point: Point::new(201, 200),
+        hit: aero_platform::PointerHit::Unknown,
         at: t2,
     });
     h.brain.drain_all(t2);
@@ -606,6 +608,7 @@ enabled = true
     let t3 = h.clock.advance_ms(5);
     h.brain.push_platform_event(PlatformEvent::PointerMoved {
         point: Point::new(203, 200),
+        hit: aero_platform::PointerHit::Unknown,
         at: t3,
     });
     h.brain.drain_all(t3);
@@ -2262,6 +2265,7 @@ fn brain_with_macos_engine_aligns_zoom_wal_corner_park_handle_remap_and_desktop_
             cg_window_id: 102,
             title: "Zoom Tab 2".to_owned(),
             fingerprint: tab_fp,
+            frame: None,
         }],
     ));
     let t5 = clock.advance_ms(1);
@@ -3650,6 +3654,1821 @@ fn pending_close_not_cleared_by_window_state_changed_and_expiry_reemits_plan() {
     assert!(
         backend.is_hidden(h2),
         "timed-out SetNativeWindowState RPC MUST clear pending transition and allow workspace 2 hide (`M3`)"
+    );
+    brain.world().assert_invariants(true, true);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn v030_mouse_drag_resize_swap_ffm_occlusion_click_grace_tray_escape_and_async_wal_remap() {
+    let clock = SimClock::new(1_000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal.clone(),
+        PlanCoordinatorConfig::default(),
+    ));
+    let cfg = parse_config_str(
+        r"
+config-version = 2
+persistent-workspaces = ['1', '2']
+start-at-login = true
+
+[focus-follows-mouse]
+enabled = true
+
+[mode.main.binding]
+alt-s = 'mode service'
+
+[mode.service.binding]
+esc = 'mode main'
+",
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            ..ParseOptions::default()
+        },
+    );
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: cfg.active_config().clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![
+                test_monitor("m1", 0, 1000, 800, 1.0),
+                test_monitor("m2", 1000, 1000, 800, 1.0),
+            ],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        Arc::clone(&coordinator),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    // 1. RuntimeBackendConfig MUST propagate `focus_follows_mouse = true` (`C6`) and startup sync
+    //    `start-at-login = true` fire-and-forget via `enqueue_after_startup_command` (`H4`, `H8`).
+    assert_eq!(
+        backend.last_runtime_config(),
+        Some(aero_platform::RuntimeBackendConfig {
+            automatically_unhide_macos_hidden_apps: false,
+            focus_follows_mouse: true,
+        })
+    );
+    let _ = brain.enqueue_after_startup_command();
+    assert!(
+        backend
+            .dispatches()
+            .iter()
+            .any(|d| matches!(d, MockDispatch::SetLoginItem { enabled: true, .. })),
+        "startup MUST sync start-at-login=true fire-and-forget (`H4`, `H8`)"
+    );
+
+    let h1 = PlatformWindowHandle(101);
+    let h2 = PlatformWindowHandle(102);
+    for (h, title) in [(h1, "Left"), (h2, "Right")] {
+        let t = clock.advance_ms(1);
+        brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: WindowCreationInfo {
+                handle: h,
+                pid: 55,
+                process_start_time: 100,
+                app_id: "com.apple.Safari".to_owned(),
+                app_name: "Safari".to_owned(),
+                title: title.to_owned(),
+                frame: Rect::new(0, 0, 500, 800),
+                is_floating_default: false,
+                is_native_fullscreen: false,
+                is_minimized: false,
+            },
+            at: t,
+        });
+    }
+    brain.drain_all(clock.now());
+    let wk1 = brain
+        .world()
+        .window_by_handle(h1)
+        .unwrap_or_else(|| panic!("missing h1"));
+    let wk2 = brain
+        .world()
+        .window_by_handle(h2)
+        .unwrap_or_else(|| panic!("missing h2"));
+
+    // 2. OS occlusion FFM check (`C4`): `NonWindowUi` and unmanaged `OsWindow(9999)` MUST suppress FFM!
+    let t = clock.advance_ms(150);
+    brain.push_platform_event(PlatformEvent::PointerMoved {
+        point: Point::new(200, 200),
+        hit: aero_platform::PointerHit::NonWindowUi,
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(brain.world().global_focus().window, Some(wk2));
+
+    let t = clock.advance_ms(10);
+    brain.push_platform_event(PlatformEvent::PointerMoved {
+        point: Point::new(210, 200),
+        hit: aero_platform::PointerHit::OsWindow(PlatformWindowHandle(9999)),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(
+        brain.world().global_focus().window,
+        Some(wk2),
+        "unmanaged overlay window (Spotlight/Raycast) MUST suppress FFM (`C4`)"
+    );
+
+    // Managed `OsWindow(h1)` DOES focus `wk1`!
+    let t = clock.advance_ms(10);
+    brain.push_platform_event(PlatformEvent::PointerMoved {
+        point: Point::new(220, 200),
+        hit: aero_platform::PointerHit::OsWindow(h1),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(brain.world().global_focus().window, Some(wk1));
+
+    // 3. Mouse drag-resize via `WindowGeometryObserved` + `LeftMouseUp` (`C1`, `C2`, `H1`):
+    //    `h1` starts at width 500; user drags right edge +150px (`width = 650`) and releases mouse.
+    let t = clock.advance_ms(20);
+    brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        point: Point::new(499, 400),
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::WindowGeometryObserved {
+        handle: h1,
+        rect: Rect::new(0, 0, 560, 800),
+        left_mouse_down: true,
+        at: t,
+    });
+    brain.drain_all(t);
+    let t = clock.advance_ms(20);
+    // Final geometry sits in `bg_geometry` when `LeftMouseUp` arrives on Lane 1 (`C1`)!
+    brain.push_platform_event(PlatformEvent::WindowGeometryObserved {
+        handle: h1,
+        rect: Rect::new(0, 0, 650, 800),
+        left_mouse_down: true,
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::LeftMouseUp {
+        point: Point::new(650, 400),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(
+        brain.world().windows()[wk1]
+            .last_physical_rect
+            .map(|r| r.width),
+        Some(650),
+        "LeftMouseUp MUST flush bg_geometry and commit single-sided drag-resize (`C1`, `C2`)"
+    );
+    assert_eq!(
+        brain.world().windows()[wk2]
+            .last_physical_rect
+            .map(|r| r.width),
+        Some(350)
+    );
+
+    // 4. Same-workspace drag-to-swap (`C3`): drag `h1` titlebar onto `h2`'s tile center (`x=800`).
+    let t = clock.advance_ms(20);
+    brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        point: Point::new(200, 10),
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::WindowGeometryObserved {
+        handle: h1,
+        rect: Rect::new(250, 50, 650, 800),
+        left_mouse_down: true,
+        at: t,
+    });
+    brain.drain_all(t);
+    let t = clock.advance_ms(20);
+    brain.push_platform_event(PlatformEvent::LeftMouseUp {
+        point: Point::new(800, 400),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(
+        brain.world().windows()[wk2].last_physical_rect.map(|r| r.x),
+        Some(0),
+        "drag-to-swap MUST move h2 into h1's former left slot (`C3`)"
+    );
+    assert_eq!(
+        brain.world().windows()[wk1].last_physical_rect.map(|r| r.x),
+        Some(650),
+        "drag-to-swap MUST preserve slot weights and move h1 into right slot (`C3`)"
+    );
+
+    // 5. Empty-monitor desktop click on Monitor 2 activates Monitor 2's visible workspace (`H4`)!
+    let m2_ws = brain.world().monitors()[brain.world().monitor_order()[1]].visible_workspace();
+    let t = clock.advance_ms(20);
+    brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        point: Point::new(1500, 400),
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::LeftMouseUp {
+        point: Point::new(1500, 400),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(
+        brain.world().global_focus().workspace,
+        m2_ws,
+        "clicking empty secondary monitor desktop MUST activate its visible workspace (`H4`)"
+    );
+
+    // 6. Urgent `TrayAction::ExitModeToMain` escapes `service` mode EVEN while Lane 2 is suspended (`H8`)!
+    let t = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        10,
+        ClientRequest::new(
+            vec!["mode".to_owned(), "service".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    let mode_tok = backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::SetActiveBindings { token, mode, .. } if mode == "service" => Some(token),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected service mode bindings dispatch"));
+    brain.push_platform_event(PlatformEvent::RpcResult {
+        token: mode_tok,
+        result: Ok(RpcPayload::BindingsApplied {
+            mode: "service".to_owned(),
+            warnings: Vec::new(),
+        }),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(brain.active_mode(), Some("service"));
+
+    // Suspend Lane 2 on a hung `volume up` RPC, then click Tray `"Exit 'service' -> main"`!
+    brain.submit_ipc_request(
+        11,
+        ClientRequest::new(
+            vec!["volume".to_owned(), "up".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    brain.push_platform_event(PlatformEvent::TrayAction {
+        action: aero_platform::TrayAction::ExitModeToMain,
+        at: clock.advance_ms(5),
+    });
+    brain.drain_all(clock.now());
+    assert_eq!(
+        brain.active_mode(),
+        Some("main"),
+        "TrayAction::ExitModeToMain MUST escape service mode immediately despite suspended Lane 2 (`H8`)"
+    );
+
+    // 7. Off-Brain `PlanCoordinator::remap_handle_async` serialized under `stage_lock` (`C5`)!
+    let wal2 = Arc::new(FaultWalWriter::new());
+    let coord2 = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal2.clone(),
+        PlanCoordinatorConfig::default(),
+    ));
+    let hide_plan = aero_platform::DesiredLayoutPlan {
+        plan_id: 1,
+        wal_seq: 1,
+        topology_epoch: 1,
+        show_and_move: Vec::new(),
+        hides: vec![aero_platform::WindowHideOp {
+            handle: h1,
+            tx_gen: 1,
+            topology_epoch: 1,
+            method: HideMethod::CornerPark,
+            park_position: Some(Point::new(999, 799)),
+            restore_rect: Rect::new(0, 0, 500, 800),
+        }],
+        recovery_entries: vec![RecoveryEntry {
+            handle: h1,
+            pid: 55,
+            process_start_time: 100,
+            restore_rect: Rect::new(0, 0, 500, 800),
+            parked_corner_pos: Some(Point::new(999, 799)),
+            hide_method: HideMethod::CornerPark,
+            taskbar_removed: false,
+        }],
+        focus: None,
+        warp_pointer: None,
+        suppress_focus_from_hiding: smallvec::SmallVec::new(),
+    };
+    let _ = Arc::clone(&coord2)
+        .execute_plan_async(hide_plan, Vec::new(), 10)
+        .await;
+    let h1_remapped = PlatformWindowHandle(199);
+    Arc::clone(&coord2)
+        .remap_handle_async(1, h1, h1_remapped, 2, Vec::new(), 20)
+        .await;
+    let entries = coord2.current_recovery_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].handle, h1_remapped);
+    assert!(
+        wal2.latest().is_some_and(|doc| {
+            doc.payload.wal_seq == 2
+                && doc.payload.entries.len() == 1
+                && doc.payload.entries[0].handle == h1_remapped
+        }),
+        "remap_handle_async MUST persist monotonic wal_seq=2 with remapped handle (`C5`)"
+    );
+    brain.world().assert_invariants(true, true);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v030_command_parity_and_focus_isolation_suite() {
+    let toml = r"
+config-version = 2
+persistent-workspaces = ['1', '2', '3', '4']
+
+[workspace-to-monitor-force-assignment]
+1 = 1
+2 = 1
+3 = 2
+
+[mode.main.binding]
+alt-1 = 'workspace 1'
+alt-2 = 'workspace 2'
+
+[[on-window-detected]]
+if.app-id = 'com.test.alpha'
+run = 'move-node-to-workspace 2'
+";
+    let clock = SimClock::new(10_000);
+    let parsed = parse_config_str(
+        toml,
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: parsed.active_config().clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![
+                test_monitor("m1", 0, 1000, 800, 1.0),
+                test_monitor("m2", 1000, 1000, 800, 1.0),
+            ],
+            read_only: false,
+            server_version_and_hash: "0.3.0-l4".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        coordinator,
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    let run = |id: u64, args: &[&str], stdin: &str, b: &mut DaemonBrain, c: &SimClock| {
+        let t = c.advance_ms(1);
+        b.submit_ipc_request(
+            id,
+            ClientRequest::new(
+                args.iter().map(|s| (*s).to_owned()).collect(),
+                stdin.to_owned(),
+                None,
+                None,
+            ),
+            false,
+            t,
+        );
+        b.drain_all(t);
+        b.take_completed_ipc()
+            .into_iter()
+            .find(|r| r.request_id == id)
+            .unwrap_or_else(|| panic!("missing reply for {id}"))
+            .answer
+    };
+
+    // 1. Empty workspace checks: `list-windows --focused`, `focus dfs-next`, `focus --wrap-around`,
+    // `close-all-windows-but-current`, `run-callback on-window-detected`, `list-windows --monitor 9` -> exit 2!
+    assert_eq!(
+        run(1, &["list-windows", "--focused"], "", &mut brain, &clock).exit_code,
+        2
+    );
+    assert_eq!(
+        run(2, &["focus", "dfs-next"], "", &mut brain, &clock).exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            3,
+            &[
+                "focus",
+                "--boundaries-action",
+                "wrap-around-the-workspace",
+                "left"
+            ],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            4,
+            &["close-all-windows-but-current"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            5,
+            &["run-callback", "on-window-detected"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            6,
+            &["list-windows", "--monitor", "9"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            7,
+            &["list-workspaces", "--monitor", "9"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+
+    // `layout --root --workspace 1 v_accordion` works on an EMPTY workspace (`C6.3`)!
+    assert_eq!(
+        run(
+            8,
+            &["layout", "--root", "--workspace", "1", "v_accordion"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+    assert_eq!(
+        run(
+            9,
+            &[
+                "layout",
+                "--root",
+                "--workspace",
+                "1",
+                "--fail-if-noop",
+                "v_accordion"
+            ],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            10,
+            &["layout", "--root", "--workspace", "1", "h_tiles"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+
+    // Create 3 windows on workspace 1: w1 (Beta), w2 (Alpha), w3 (Gamma).
+    let h1 = PlatformWindowHandle(501);
+    let h2 = PlatformWindowHandle(502);
+    let h3 = PlatformWindowHandle(503);
+    for (h, pid, app_id, app_name, title) in [
+        (h1, 10, "com.test.beta", "Beta", "Zeta"),
+        (h2, 11, "com.test.alpha", "Alpha", "Doc"),
+        (h3, 12, "com.test.gamma", "Gamma", "Notes"),
+    ] {
+        let mut info = test_window(h.0, pid, title);
+        info.app_id = app_id.to_owned();
+        info.app_name = app_name.to_owned();
+        let t = clock.advance_ms(2);
+        brain.push_platform_event(PlatformEvent::WindowCreated { info, at: t });
+        brain.drain_all(t);
+    }
+    // `on-window-detected` moved `h2` (`com.test.alpha`) to workspace 2!
+    let wk1 = brain
+        .world()
+        .window_by_handle(h1)
+        .unwrap_or_else(|| panic!("missing wk1"));
+    let wk2 = brain
+        .world()
+        .window_by_handle(h2)
+        .unwrap_or_else(|| panic!("missing wk2"));
+    let wk3 = brain
+        .world()
+        .window_by_handle(h3)
+        .unwrap_or_else(|| panic!("missing wk3"));
+    let wid1 = brain.world().windows()[wk1].id.0;
+    let wid2 = brain.world().windows()[wk2].id.0;
+    let wid3 = brain.world().windows()[wk3].id.0;
+    let lookup_ws = |b: &DaemonBrain, name: &str| {
+        let parsed_name = aero_cli_args::LogicalWorkspaceName::parse(name)
+            .unwrap_or_else(|e| panic!("invalid ws {name}: {e}"));
+        b.world().workspace_by_name()[&parsed_name]
+    };
+    let ws1_key = lookup_ws(&brain, "1");
+    let ws2_key = lookup_ws(&brain, "2");
+    assert_eq!(brain.world().window_workspace(wk2), Some(ws2_key));
+    // Focus w3 on workspace 1.
+    assert_eq!(
+        run(
+            11,
+            &["focus", "--window-id", &wid3.to_string()],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+    assert_eq!(brain.world().global_focus().window, Some(wk3));
+
+    // 2. `C6.1`: `fullscreen off --fail-if-noop` when NOT fullscreen -> exit 2;
+    // `fullscreen on --fail-if-noop` -> exit 0, then again -> exit 2, then `off --fail-if-noop` -> exit 0!
+    assert_eq!(
+        run(
+            12,
+            &["fullscreen", "--fail-if-noop", "off"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            13,
+            &["fullscreen", "--fail-if-noop", "on"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+    assert_eq!(
+        run(
+            14,
+            &["fullscreen", "--fail-if-noop", "on"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    // `C6.4`: `move --fail-if-fullscreen` rejects while fullscreen!
+    assert_eq!(
+        run(
+            15,
+            &["move", "--fail-if-fullscreen", "left"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            16,
+            &["fullscreen", "--fail-if-noop", "off"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+
+    // 3. `H6` focus isolation: mutating `wid1` via `--window-id` NEVER steals focus from `wk3`!
+    assert_eq!(
+        run(
+            17,
+            &["fullscreen", "--window-id", &wid1.to_string(), "on"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+    assert_eq!(brain.world().global_focus().window, Some(wk3));
+    assert!(brain.world().windows()[wk1].is_fullscreen);
+    assert_eq!(
+        run(
+            18,
+            &["fullscreen", "--window-id", &wid1.to_string(), "off"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+    assert_eq!(brain.world().global_focus().window, Some(wk3));
+
+    // 4. `C6.2`: `swap` with `dfs-next`, `--wrap-around`, `--swap-focus`, and boundary failure!
+    assert_eq!(
+        run(19, &["swap", "right"], "", &mut brain, &clock).exit_code,
+        2
+    );
+    assert_eq!(
+        run(20, &["swap", "dfs-next"], "", &mut brain, &clock).exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            21,
+            &["swap", "--wrap-around", "--swap-focus", "dfs-next"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+    assert_eq!(
+        brain.world().global_focus().window,
+        Some(wk1),
+        "`--swap-focus` MUST move focus to swapped partner `wk1` (`C6.2`)"
+    );
+
+    // 5. `C6.3`: compound `layout h_tiles v_accordion` toggles cleanly in ONE step!
+    assert_eq!(
+        run(
+            22,
+            &["layout", "h_tiles", "v_accordion"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+    let root1 = brain.world().workspaces()[ws1_key].root_tiling();
+    assert_eq!(
+        brain.world().containers()[root1].layout,
+        aero_core::LayoutKind::Accordion
+    );
+    assert_eq!(
+        brain.world().containers()[root1].orientation,
+        aero_core::Orientation::Vertical
+    );
+    assert_eq!(
+        run(
+            23,
+            &["layout", "h_tiles", "v_accordion"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+    assert_eq!(
+        brain.world().containers()[root1].layout,
+        aero_core::LayoutKind::Tiles
+    );
+    assert_eq!(
+        brain.world().containers()[root1].orientation,
+        aero_core::Orientation::Horizontal
+    );
+
+    // 6. `C6.4`: `move --boundaries-action fail` & cross-monitor `--boundaries all-monitors-outer-frame`!
+    // Focus rightmost window (`wk1` after swap) and test boundary fail vs cross-monitor move!
+    assert_eq!(
+        run(
+            24,
+            &["move", "--boundaries-action", "fail", "right"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            25,
+            &["move", "--boundaries", "all-monitors-outer-frame", "right"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+    let ws3_key = lookup_ws(&brain, "3");
+    assert_eq!(
+        brain.world().window_workspace(wk1),
+        Some(ws3_key),
+        "`move --boundaries all-monitors-outer-frame right` MUST move window to monitor 2's visible workspace (`C6.4`)"
+    );
+    // Bring wk1 back to ws1 for remaining checks.
+    assert_eq!(
+        run(
+            26,
+            &[
+                "move-node-to-workspace",
+                "--window-id",
+                &wid1.to_string(),
+                "--focus-follows-window",
+                "1"
+            ],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+
+    // 7. `C6.5` & `L2`: `eval --stdin` parses `<shell-expr>` AND passes piped stdin to inner command;
+    // `eval 'focus --help'` returns exit 2!
+    let eval_ans = run(
+        27,
+        &["eval", "--stdin", "workspace --stdin next"],
+        "1\n2\n",
+        &mut brain,
+        &clock,
+    );
+    assert_eq!(
+        eval_ans.exit_code, 0,
+        "eval --stdin stderr: {}",
+        eval_ans.stderr
+    );
+    assert_eq!(brain.world().global_focus().workspace, ws2_key);
+    assert_eq!(
+        run(28, &["eval", "focus --help"], "", &mut brain, &clock).exit_code,
+        2
+    );
+    // Without `--stdin`, piped stdin MUST NOT leak into inner `workspace --stdin next`!
+    let no_stdin_ans = run(
+        29,
+        &["eval", "workspace --stdin next"],
+        "1\n2\n",
+        &mut brain,
+        &clock,
+    );
+    assert_eq!(no_stdin_ans.exit_code, 2);
+
+    // 8. `H7`: strict `test` type checks, `echo` newline join + bad `--window-id`, `list-windows` sort,
+    // `workspace next` boundary exit 2, invalid stdin token exit 2, `focus-back-and-forth` empty ws!
+    assert_eq!(
+        run(
+            30,
+            &["test", "%{window-is-fullscreen}", "=", "notabool"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            31,
+            &["test", "%{window-is-fullscreen}", "~=", "true"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            32,
+            &["test", "%{window-id}", "=", "abc"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            33,
+            &["test", "%{window-id}", "~=", "1"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            34,
+            &["test", "%{window-is-fullscreen}", "=", "false"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+
+    let echo_ans = run(
+        35,
+        &["echo", "--", "line1", "line2"],
+        "",
+        &mut brain,
+        &clock,
+    );
+    assert_eq!(echo_ans.exit_code, 0);
+    assert_eq!(echo_ans.stdout, "line1\nline2");
+    assert_eq!(
+        run(
+            36,
+            &["echo", "--window-id", "999999", "--", "hi"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+
+    let lw_ans = run(
+        37,
+        &["list-windows", "--all", "--format", "%{app-name}"],
+        "",
+        &mut brain,
+        &clock,
+    );
+    assert_eq!(lw_ans.exit_code, 0);
+    assert_eq!(
+        lw_ans.stdout, "Alpha\nBeta\nGamma",
+        "list-windows MUST sort by (app-name, title, id) (`H7`)"
+    );
+
+    // Relative workspace on monitor 1 (`['1', '2', '4']`, skipping monitor 2's `'3'`):
+    // from `'2'`, `workspace next` advances to `'4'`, and a second `workspace next` fails at boundary!
+    let ws4_key = lookup_ws(&brain, "4");
+    assert_eq!(
+        run(38, &["workspace", "next"], "", &mut brain, &clock).exit_code,
+        0
+    );
+    assert_eq!(brain.world().global_focus().workspace, ws4_key);
+    assert_eq!(
+        run(380, &["workspace", "next"], "", &mut brain, &clock).exit_code,
+        2
+    );
+    assert_eq!(
+        run(
+            39,
+            &["workspace", "--stdin", "next"],
+            "1 bad\tname",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+    assert_eq!(
+        run(
+            40,
+            &["workspace", "--stdin", "next"],
+            "1 -invalid",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        2
+    );
+
+    // `focus-back-and-forth` across an empty workspace (`4` is empty -> switch back to `1`)!
+    assert_eq!(
+        run(41, &["workspace", "1"], "", &mut brain, &clock).exit_code,
+        0
+    );
+    assert_eq!(
+        run(42, &["workspace", "4"], "", &mut brain, &clock).exit_code,
+        0
+    );
+    assert_eq!(brain.world().global_focus().window, None);
+    assert_eq!(
+        run(43, &["focus-back-and-forth"], "", &mut brain, &clock).exit_code,
+        0
+    );
+    assert_eq!(brain.world().global_focus().workspace, ws1_key);
+
+    // `H7`: `move-mouse monitor-force-center` uses `mon.info.rect` (full rect) and
+    // `run-callback --for-every-window on-window-detected` runs across all windows!
+    assert_eq!(
+        run(
+            44,
+            &["move-mouse", "monitor-force-center"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+    assert_eq!(
+        run(
+            45,
+            &["run-callback", "--for-every-window", "on-window-detected"],
+            "",
+            &mut brain,
+            &clock
+        )
+        .exit_code,
+        0
+    );
+
+    // `H7`: `close-all-windows-but-current` suspends on CloseBatch and settles cleanly!
+    assert_eq!(
+        run(46, &["workspace", "1"], "", &mut brain, &clock).exit_code,
+        0
+    );
+    let t = clock.advance_ms(2);
+    brain.submit_ipc_request(
+        47,
+        ClientRequest::new(
+            vec!["close-all-windows-but-current".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    let close_tokens: Vec<_> = backend
+        .dispatches()
+        .into_iter()
+        .filter_map(|d| match d {
+            MockDispatch::CloseWindow { token, .. } => Some(token),
+            _ => None,
+        })
+        .collect();
+    assert_ne!(close_tokens.len(), 0);
+    for tok in close_tokens {
+        let t = clock.advance_ms(1);
+        brain.push_platform_event(PlatformEvent::RpcResult {
+            token: tok,
+            result: Ok(RpcPayload::CloseDispatched { closed: true }),
+            at: t,
+        });
+        brain.drain_all(t);
+    }
+    let batch_reply = brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == 47)
+        .unwrap_or_else(|| panic!("missing CloseBatch reply"));
+    assert_eq!(batch_reply.answer.exit_code, 0);
+
+    // `L1`: `list-modes --current` when `active_mode == None` (inside `eval "enable off; list-modes --current"`)
+    // returns `"main"` (upstream `ListModesCommand.swift:9`), while a subsequent separate IPC
+    // `list-modes --current` while disabled is rejected with exit 2 (upstream `server.swift:72`).
+    let eval_off_mode = run(
+        48,
+        &["eval", "enable off; list-modes --current"],
+        "",
+        &mut brain,
+        &clock,
+    );
+    assert_eq!(
+        eval_off_mode.exit_code, 0,
+        "stderr: {}",
+        eval_off_mode.stderr
+    );
+    assert_eq!(eval_off_mode.stdout.trim(), "main");
+    assert_eq!(brain.active_mode(), None);
+    let mode_when_disabled = run(49, &["list-modes", "--current"], "", &mut brain, &clock);
+    assert_eq!(mode_when_disabled.exit_code, 2);
+    let _ = wid2;
+    brain.world().assert_invariants(true, true);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v030_review_h1_m2_m3_drag_lifecycle_and_ffm_regressions() {
+    let toml = r"
+config-version = 2
+persistent-workspaces = ['1', '2']
+focus-follows-mouse.enabled = true
+
+[mode.main.binding]
+alt-1 = 'workspace 1'
+";
+    let parsed = parse_config_str(
+        toml,
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let synth = parsed.active_config().clone();
+    let clock = SimClock::new(1000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let hub = SubscriberHub::new();
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: synth,
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![test_monitor("main", 0, 1000, 800, 1.0)],
+            read_only: false,
+            server_version_and_hash: "0.3.0-test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        coordinator,
+        hub,
+        clock.now(),
+    );
+
+    let h1 = PlatformWindowHandle(1001);
+    let h2 = PlatformWindowHandle(1002);
+    for (h, pid) in [(h1, 101), (h2, 102)] {
+        let t = clock.advance_ms(5);
+        brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: test_window(h.0, pid, "Win"),
+            at: t,
+        });
+        brain.drain_all(t);
+    }
+    let _ = backend.dispatches();
+    let w1k = brain
+        .world()
+        .window_by_handle(h1)
+        .unwrap_or_else(|| panic!("w1"));
+    let w2k = brain
+        .world()
+        .window_by_handle(h2)
+        .unwrap_or_else(|| panic!("w2"));
+    // Focus `h1` before dragging `h1` (only the focused window initiates drag per `TDD.md §6.3`).
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowFocused {
+        handle: Some(h1),
+        explicit_user_click: true,
+        at: t,
+    });
+    brain.drain_all(t);
+    let _ = backend.dispatches();
+
+    // `H1` part 1: `WindowGeometryObserved { left_mouse_down: true }` followed in the SAME batch
+    // by `LeftMouseUp` must commit immediately and NOT leave `UserManipulating` wedged!
+    let t = clock.advance_ms(20);
+    brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        point: Point::new(500, 400),
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::WindowGeometryObserved {
+        handle: h1,
+        rect: Rect::new(0, 0, 620, 800),
+        left_mouse_down: true,
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::LeftMouseUp {
+        point: Point::new(620, 400),
+        at: SimInstant(t.0 + 1_000),
+    });
+    brain.drain_all(SimInstant(t.0 + 1_000));
+    let w1_rect = brain.world().windows()[w1k]
+        .last_virtual_rect
+        .unwrap_or_else(|| panic!("w1 rect"));
+    assert!(
+        w1_rect.width > 550,
+        "same-batch drag + LeftMouseUp MUST commit resized width (got {})",
+        w1_rect.width
+    );
+
+    // `H1` part 2: Late-arriving AX `WindowGeometryObserved { left_mouse_down: true }` whose
+    // timestamp is <= `last_left_mouse_up_at` must NOT re-enter `UserManipulating` or freeze FFM!
+    let stale_at = t;
+    let now_after_up = clock.advance_ms(10);
+    brain.push_platform_event(PlatformEvent::WindowGeometryObserved {
+        handle: h1,
+        rect: Rect::new(0, 0, 625, 800),
+        left_mouse_down: true,
+        at: stale_at,
+    });
+    brain.drain_all(now_after_up);
+    let _ = backend.dispatches();
+    // FFM hover onto W2 must succeed after the normal 100ms post-layout cooldown (not suppressed
+    // by a wedged UserManipulating state from the late pre-MouseUp AX observation)!
+    let t = clock.advance_ms(120);
+    brain.push_platform_event(PlatformEvent::PointerMoved {
+        point: Point::new(850, 400),
+        hit: aero_platform::PointerHit::OsWindow(h2),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(
+        brain.world().global_focus().window,
+        Some(w2k),
+        "FFM MUST remain active after late pre-MouseUp AX geometry observation (`H1`)"
+    );
+
+    // `H1` part 3: Dropped `LeftMouseUp` (e.g. Secure Input swallowed mouse-up) MUST recover on
+    // subsequent `WindowGeometryObserved { left_mouse_down: false }`!
+    // Focus `h1` first so `h1` enters `UserManipulating`.
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowFocused {
+        handle: Some(h1),
+        explicit_user_click: true,
+        at: t,
+    });
+    brain.drain_all(t);
+    let t = clock.advance_ms(20);
+    brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        point: Point::new(620, 400),
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::WindowGeometryObserved {
+        handle: h1,
+        rect: Rect::new(0, 0, 500, 800),
+        left_mouse_down: true,
+        at: t,
+    });
+    brain.drain_all(t);
+    // Simulate dropped LeftMouseUp: next observation reports `left_mouse_down: false`.
+    let t = clock.advance_ms(20);
+    brain.push_platform_event(PlatformEvent::WindowGeometryObserved {
+        handle: h1,
+        rect: Rect::new(0, 0, 500, 800),
+        left_mouse_down: false,
+        at: t,
+    });
+    brain.drain_all(t);
+    // FFM hover onto `h2` must now succeed after the normal 100ms post-layout cooldown
+    // (recovering cleanly from dropped LeftMouseUp)!
+    let t = clock.advance_ms(120);
+    brain.push_platform_event(PlatformEvent::PointerMoved {
+        point: Point::new(860, 410),
+        hit: aero_platform::PointerHit::OsWindow(h2),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(
+        brain.world().global_focus().window,
+        Some(w2k),
+        "FFM MUST recover after dropped LeftMouseUp once left_mouse_down=false is observed (`H1`)"
+    );
+    // Focus `h1` back for the `M3` / `M2` drag tests.
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowFocused {
+        handle: Some(h1),
+        explicit_user_click: true,
+        at: t,
+    });
+    brain.drain_all(t);
+
+    // `M3`: Leftmost tile Option+drag where both left and right edges shift (`Before` has no
+    // sibling) MUST fall back to `After` and apply the resize!
+    // Reset to balanced 500/500 split first.
+    let t = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        76,
+        ClientRequest::new(vec!["balance-sizes".to_owned()], String::new(), None, None),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    let t = clock.advance_ms(20);
+    brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        point: Point::new(250, 400),
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::WindowGeometryObserved {
+        handle: h1,
+        rect: Rect::new(0, 0, 500, 800),
+        left_mouse_down: true,
+        at: t,
+    });
+    brain.drain_all(t);
+    let t = clock.advance_ms(20);
+    // Shift left edge by +20 and right edge by +100 (`left_delta = +20 > 1`, `right_delta = +100 > 1`)
+    // on leftmost tile `h1` (`idx == 0`).
+    brain.push_platform_event(PlatformEvent::WindowGeometryObserved {
+        handle: h1,
+        rect: Rect::new(20, 0, 580, 800),
+        left_mouse_down: true,
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::LeftMouseUp {
+        point: Point::new(600, 400),
+        at: SimInstant(t.0 + 1_000),
+    });
+    brain.drain_all(SimInstant(t.0 + 1_000));
+    let w1_m3 = brain.world().windows()[w1k]
+        .last_virtual_rect
+        .unwrap_or_else(|| panic!("w1 m3 rect"));
+    assert!(
+        w1_m3.width > 550,
+        "leftmost tile Before->After fallback MUST resize cleanly (got {}) (`M3`)",
+        w1_m3.width
+    );
+
+    // `M2`: Mid-drag layout/structure mutation MUST invalidate the captured drag snapshot so
+    // `LeftMouseUp` does NOT corrupt weights of the mutated layout!
+    let t = clock.advance_ms(20);
+    brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        point: Point::new(300, 400),
+        at: t,
+    });
+    // Pass a genuine >2px drag delta (distinct from historical ledger rects) BEFORE `layout v_tiles`
+    // so `EnterUserDrag` captures `h_snaps`!
+    brain.push_platform_event(PlatformEvent::WindowGeometryObserved {
+        handle: h1,
+        rect: Rect::new(0, 0, w1_m3.width + 45, w1_m3.height),
+        left_mouse_down: true,
+        at: t,
+    });
+    brain.drain_all(t);
+    assert!(
+        brain.world().windows()[w1k].is_user_manipulating,
+        "pre-mutation drag delta must enter UserManipulating"
+    );
+    // Toggle workspace root layout to `v_tiles` mid-drag via IPC!
+    let t = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        77,
+        ClientRequest::new(
+            vec!["layout".to_owned(), "v_tiles".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    let h_before = brain.world().windows()[w1k]
+        .last_virtual_rect
+        .unwrap_or_else(|| panic!("w1 v rect"))
+        .height;
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowGeometryObserved {
+        handle: h1,
+        rect: Rect::new(0, 0, 750, 400),
+        left_mouse_down: true,
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::LeftMouseUp {
+        point: Point::new(750, 400),
+        at: SimInstant(t.0 + 1_000),
+    });
+    brain.drain_all(SimInstant(t.0 + 1_000));
+    let h_after = brain.world().windows()[w1k]
+        .last_virtual_rect
+        .unwrap_or_else(|| panic!("w1 v rect after"))
+        .height;
+    assert_eq!(
+        h_before, h_after,
+        "stale horizontal drag snapshot MUST NOT mutate weights after mid-drag switch to v_tiles (`M2`)"
+    );
+    brain.world().assert_invariants(true, true);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn v030_review_h2_m1_async_coordinator_fifo_and_watermark() {
+    let toml = r"
+config-version = 2
+persistent-workspaces = ['1', '2']
+";
+    let parsed = parse_config_str(
+        toml,
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let synth = parsed.active_config().clone();
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+
+    // `H2` part 1: Watermarked `recent_remaps`: a remap at `watermark_plan_id = 1` rewrites
+    // `plan_id = 1` (stale plan) but MUST NOT hijack `plan_id = 2` referencing detached/reused `h1`!
+    let h1 = PlatformWindowHandle(501);
+    let h2 = PlatformWindowHandle(502);
+    let hide_plan_1 = aero_platform::DesiredLayoutPlan {
+        plan_id: 1,
+        wal_seq: 1,
+        topology_epoch: 1,
+        show_and_move: Vec::new(),
+        hides: vec![aero_platform::WindowHideOp {
+            handle: h1,
+            tx_gen: 1,
+            topology_epoch: 1,
+            method: HideMethod::CornerPark,
+            park_position: Some(Point::new(999, 799)),
+            restore_rect: Rect::new(0, 0, 500, 800),
+        }],
+        recovery_entries: vec![RecoveryEntry {
+            handle: h1,
+            pid: 55,
+            process_start_time: 100,
+            restore_rect: Rect::new(0, 0, 500, 800),
+            parked_corner_pos: Some(Point::new(999, 799)),
+            hide_method: HideMethod::CornerPark,
+            taskbar_removed: false,
+        }],
+        focus: None,
+        warp_pointer: None,
+        suppress_focus_from_hiding: smallvec::SmallVec::new(),
+    };
+    let _ = Arc::clone(&coordinator)
+        .execute_plan_async(hide_plan_1, Vec::new(), 10)
+        .await;
+    Arc::clone(&coordinator)
+        .remap_handle_async(1, h1, h2, 2, Vec::new(), 20)
+        .await;
+    let _ = backend.dispatches();
+
+    // Now a brand-new `plan_id = 2` (created AFTER the remap watermark `1`) shows detached tab `h1`!
+    let detached_tab_plan = aero_platform::DesiredLayoutPlan {
+        plan_id: 2,
+        wal_seq: 3,
+        topology_epoch: 1,
+        show_and_move: vec![aero_platform::WindowShowMoveOp {
+            handle: h1,
+            tx_gen: 2,
+            topology_epoch: 1,
+            unhide: false,
+            target_rect: Rect::new(0, 0, 500, 800),
+            is_floating: false,
+            cross_dpi_move: false,
+        }],
+        hides: Vec::new(),
+        recovery_entries: Vec::new(),
+        focus: None,
+        warp_pointer: None,
+        suppress_focus_from_hiding: smallvec::SmallVec::new(),
+    };
+    let _ = Arc::clone(&coordinator)
+        .execute_plan_async(detached_tab_plan, Vec::new(), 30)
+        .await;
+    let dispatches = backend.dispatches();
+    assert!(
+        dispatches.iter().any(|d| matches!(
+            d,
+            MockDispatch::ShowAndMove { ops, .. } if ops.iter().any(|o| o.handle == h1)
+        )),
+        "newer plan_id=2 (> watermark_plan_id=1) MUST NOT have detached handle h1 rewritten to h2 (`H2`)"
+    );
+    // And `h2` must STILL remain hidden in WAL because `plan_id=2` showed `h1`, not `h2`!
+    assert_eq!(coordinator.current_recovery_entries().len(), 1);
+    assert_eq!(coordinator.current_recovery_entries()[0].handle, h2);
+
+    // `H2` part 2 + `M1`: Full async `DaemonBrain` (`sync_plan_execution = false`) emits unified
+    // FIFO `PendingCoordinatorOp` for Hide -> Remap -> Unhide -> `enable off` (`PruneAllHidden`)
+    // with ZERO synchronous Brain WAL writes!
+    let backend2 = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal2 = Arc::new(FaultWalWriter::new());
+    let coord2 = Arc::new(PlanCoordinator::new(
+        backend2.clone(),
+        wal2.clone(),
+        PlanCoordinatorConfig::default(),
+    ));
+    let hub = SubscriberHub::new();
+    let clock = SimClock::new(1000);
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: synth,
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![test_monitor("main", 0, 1000, 800, 1.0)],
+            read_only: false,
+            server_version_and_hash: "0.3.0-test".to_owned(),
+            sync_plan_execution: false,
+        },
+        backend2,
+        coord2.clone(),
+        hub,
+        clock.now(),
+    );
+
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(h1.0, 70, "Tab1"),
+        at: t,
+    });
+    brain.drain_all(t);
+    let _ = brain.take_pending_coordinator_ops();
+
+    // Switch to workspace 2 (hides h1), then remap h1->h2, then switch back to workspace 1 (unhides h2).
+    let t = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        1,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "2".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowHandleRemapped {
+        old_handle: h1,
+        new_handle: h2,
+    });
+    brain.drain_all(t);
+    let t = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        2,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "1".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+
+    let ops = brain.take_pending_coordinator_ops();
+    assert!(
+        ops.len() >= 3,
+        "expected Hide plan + RemapHandle + Unhide plan in unified FIFO queue"
+    );
+    assert!(matches!(
+        ops[0],
+        aero_daemon::PendingCoordinatorOp::ExecutePlan(_)
+    ));
+    assert!(matches!(
+        ops[1],
+        aero_daemon::PendingCoordinatorOp::RemapHandle(_)
+    ));
+    assert!(matches!(
+        ops[2],
+        aero_daemon::PendingCoordinatorOp::ExecutePlan(_)
+    ));
+    // Zero Brain-thread WAL writes occurred before the async worker ran!
+    assert!(
+        wal2.latest().is_none(),
+        "Brain MUST NOT touch WAL synchronously (`M1`)"
+    );
+
+    // Execute FIFO in exact order (mirroring `run_coordinator_worker`).
+    for op in ops {
+        match op {
+            aero_daemon::PendingCoordinatorOp::ExecutePlan(pkt) => {
+                let _ = Arc::clone(&coord2)
+                    .execute_plan_async(pkt.plan, pkt.monitors, pkt.now_ms)
+                    .await;
+            }
+            aero_daemon::PendingCoordinatorOp::RemapHandle(remap) => {
+                Arc::clone(&coord2)
+                    .remap_handle_async(
+                        remap.watermark_plan_id,
+                        remap.old_handle,
+                        remap.new_handle,
+                        remap.wal_seq,
+                        remap.monitors,
+                        remap.now_ms,
+                    )
+                    .await;
+            }
+            aero_daemon::PendingCoordinatorOp::SetNativeWindowState { token, handle, op } => {
+                coord2
+                    .dispatch_native_window_state_serialized(token, handle, op)
+                    .await;
+            }
+            aero_daemon::PendingCoordinatorOp::PruneAllHidden {
+                wal_seq,
+                monitors,
+                now_ms,
+            } => {
+                Arc::clone(&coord2)
+                    .prune_all_hidden_async(wal_seq, monitors, now_ms)
+                    .await;
+            }
+        }
+    }
+    assert!(
+        coord2.current_recovery_entries().is_empty(),
+        "FIFO Hide -> Remap -> Unhide MUST cleanly prune h2 from hidden_entries (`H2`)"
+    );
+
+    // `M1`: `enable off` when `sync_plan_execution = false` MUST queue `PruneAllHidden` off-Brain!
+    let t = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        3,
+        ClientRequest::new(
+            vec!["enable".to_owned(), "off".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    let enable_off_ops = brain.take_pending_coordinator_ops();
+    assert!(
+        enable_off_ops
+            .iter()
+            .any(|op| matches!(op, aero_daemon::PendingCoordinatorOp::PruneAllHidden { .. })),
+        "enable off in async mode MUST emit PendingCoordinatorOp::PruneAllHidden instead of sync WAL I/O (`M1`)"
+    );
+    brain.world().assert_invariants(true, true);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v030_review_h3_h4_m5_strict_focus_and_workspace_stdin_regressions() {
+    let toml = r"
+config-version = 2
+persistent-workspaces = ['1', '2', '3']
+";
+    let parsed = parse_config_str(
+        toml,
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let synth = parsed.active_config().clone();
+    let clock = SimClock::new(1000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let hub = SubscriberHub::new();
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: synth,
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![test_monitor("main", 0, 1000, 800, 1.0)],
+            read_only: false,
+            server_version_and_hash: "0.3.0-test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        coordinator,
+        hub,
+        clock.now(),
+    );
+
+    let run = |id: u64,
+               args: &[&str],
+               win_env: Option<u64>,
+               ws_env: Option<&str>,
+               b: &mut DaemonBrain,
+               c: &SimClock| {
+        let t = c.advance_ms(2);
+        b.submit_ipc_request(
+            id,
+            ClientRequest::new(
+                args.iter().map(|s| (*s).to_owned()).collect(),
+                String::new(),
+                win_env,
+                ws_env.map(str::to_owned),
+            ),
+            false,
+            t,
+        );
+        b.drain_all(t);
+        b.take_completed_ipc()
+            .into_iter()
+            .find(|r| r.request_id == id)
+            .unwrap_or_else(|| panic!("missing reply for {id}"))
+            .answer
+    };
+
+    // Create W1 on workspace 1 and W2 on workspace 2; focus stays on workspace 1 (W1).
+    let h1 = PlatformWindowHandle(2001);
+    let h2 = PlatformWindowHandle(2002);
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(h1.0, 201, "One"),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(
+        run(1, &["workspace", "2"], None, None, &mut brain, &clock).exit_code,
+        0
+    );
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(h2.0, 202, "Two"),
+        at: t,
+    });
+    brain.drain_all(t);
+    let w2k = brain
+        .world()
+        .window_by_handle(h2)
+        .unwrap_or_else(|| panic!("w2"));
+    let wid2 = brain.world().windows()[w2k].id.0;
+    assert_eq!(
+        run(2, &["workspace", "1"], None, None, &mut brain, &clock).exit_code,
+        0
+    );
+    let _ = backend.dispatches();
+
+    // `H3`: Stale `AEROSPACE_WINDOW_ID` on `close` MUST fail (exit 2) and MUST NOT close W1!
+    let stale_close = run(3, &["close"], Some(999_999), None, &mut brain, &clock);
+    assert_eq!(
+        stale_close.exit_code, 2,
+        "stale AEROSPACE_WINDOW_ID must fail cleanly"
+    );
+    assert!(
+        backend
+            .dispatches()
+            .into_iter()
+            .all(|d| !matches!(d, MockDispatch::CloseWindow { .. })),
+        "stale AEROSPACE_WINDOW_ID MUST NOT dispatch CloseWindow on global_focus (`H3`)"
+    );
+
+    // `H4`: `layout --workspace 2 v_tiles` MUST mutate workspace 2 and leave workspace 1 untouched!
+    let ws1_name = aero_cli_args::LogicalWorkspaceName::parse("1")
+        .unwrap_or_else(|e| panic!("ws1 parse: {e}"));
+    let ws2_name = aero_cli_args::LogicalWorkspaceName::parse("2")
+        .unwrap_or_else(|e| panic!("ws2 parse: {e}"));
+    let ws1_key = brain
+        .world()
+        .workspace_by_name()
+        .get(&ws1_name)
+        .copied()
+        .unwrap_or_else(|| panic!("ws1 key"));
+    let ws2_key = brain
+        .world()
+        .workspace_by_name()
+        .get(&ws2_name)
+        .copied()
+        .unwrap_or_else(|| panic!("ws2 key"));
+    let ws1_root_before =
+        brain.world().containers()[brain.world().workspaces()[ws1_key].root_tiling()].orientation;
+    let layout_ws2 = run(
+        4,
+        &["layout", "--workspace", "2", "--root", "v_tiles"],
+        None,
+        None,
+        &mut brain,
+        &clock,
+    );
+    assert_eq!(layout_ws2.exit_code, 0, "stderr: {}", layout_ws2.stderr);
+    assert_eq!(
+        brain.world().containers()[brain.world().workspaces()[ws1_key].root_tiling()].orientation,
+        ws1_root_before,
+        "workspace 1 orientation must remain unchanged (`H4`)"
+    );
+    assert_eq!(
+        brain.world().containers()[brain.world().workspaces()[ws2_key].root_tiling()].orientation,
+        aero_core::Orientation::Vertical,
+        "workspace 2 orientation must update to Vertical (`H4`)"
+    );
+
+    // `H4`: `test %{workspace} = 2` and `echo -- %{workspace}` under anchored `AEROSPACE_WINDOW_ID=wid2`
+    // and under `AEROSPACE_WORKSPACE=2` MUST resolve Workspace 2, not global_focus Workspace 1!
+    let test_by_win = run(
+        5,
+        &["test", "%{workspace}", "=", "2"],
+        Some(wid2),
+        None,
+        &mut brain,
+        &clock,
+    );
+    assert_eq!(
+        test_by_win.exit_code, 0,
+        "test with AEROSPACE_WINDOW_ID=wid2 must see workspace 2"
+    );
+    let echo_by_ws = run(
+        6,
+        &["echo", "--", "%{workspace}"],
+        None,
+        Some("2"),
+        &mut brain,
+        &clock,
+    );
+    assert_eq!(echo_by_ws.exit_code, 0);
+    assert_eq!(
+        echo_by_ws.stdout.trim(),
+        "2",
+        "echo with AEROSPACE_WORKSPACE=2 must print 2 (`H4`)"
+    );
+
+    // `M5`: `eval "echo -- 9 8 | workspace next"` without `--stdin` MUST ignore stdin and advance
+    // from workspace 1 to workspace 2 (the monitor's workspaces), NOT jump to `"9"`!
+    let pipe_no_stdin = run(
+        7,
+        &["eval", "echo -- 9 8 | workspace next"],
+        None,
+        None,
+        &mut brain,
+        &clock,
+    );
+    assert_eq!(
+        pipe_no_stdin.exit_code, 0,
+        "stderr: {}",
+        pipe_no_stdin.stderr
+    );
+    let cur_ws = brain.world().workspaces()[brain.world().global_focus().workspace]
+        .name
+        .as_str()
+        .to_owned();
+    assert_eq!(
+        cur_ws, "2",
+        "`workspace next` without `--stdin` MUST ignore piped stdin (`M5`)"
     );
     brain.world().assert_invariants(true, true);
 }

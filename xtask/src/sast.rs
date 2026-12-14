@@ -20,12 +20,17 @@ const REQUIRED_SEMGREP_RULE_IDS: &[&str] = &[
     "aerospace.rust.tmpdir-daemon-state",
     "aerospace.rust.macos-unsafe-open",
     "aerospace.rust.macos-codesign-deep",
+    "aerospace.rust.macos-unsafe-tccutil",
+    "aerospace.rust.macos-notary-password-cli",
+    "aerospace.rust.macos-global-key-monitor",
+    "aerospace.rust.objc-method-missing-catch-unwind",
     "aerospace.rust.tokio-mpsc-subscriber",
     "aerospace.rust.libc-fchmod-socket",
     "aerospace.js.bridge-eval-and-banned-gnome-apis",
     "aerospace.json.gnome-unlock-dialog",
     "aerospace.actions.untrusted-expression-in-run",
     "aerospace.actions.macos-codesign-deep",
+    "aerospace.actions.macos-notary-password-cli",
 ];
 
 const BANNED_RUST_IDENTIFIERS: &[(&str, &str)] = &[
@@ -457,6 +462,7 @@ pub fn scan_rust_source(rel_path: &Path, source: &str) -> Vec<SastFinding> {
         is_ipc_src: rel_str.starts_with("crates/aero-ipc/src/"),
         test_ranges: collect_cfg_test_token_ranges(&tokens),
         command_aliases: collect_command_aliases(&tokens),
+        event_mask_aliases: collect_type_aliases(&tokens, "NSEventMask"),
     };
 
     for (idx, tok) in tokens.iter().enumerate() {
@@ -476,6 +482,7 @@ struct RustScanCtx<'a> {
     is_ipc_src: bool,
     test_ranges: Vec<(usize, usize)>,
     command_aliases: BTreeSet<String>,
+    event_mask_aliases: BTreeSet<String>,
 }
 
 impl RustScanCtx<'_> {
@@ -648,9 +655,491 @@ fn check_rust_security_patterns(
 
     if in_prod_code {
         check_macos_codesign_deep_rust(ctx, idx, tok, findings);
+        check_macos_tccutil_rust(ctx, idx, tok, findings);
+        check_macos_notary_password_rust(ctx, idx, tok, findings);
+        check_macos_global_key_monitor_rust(ctx, idx, tok, findings);
+        check_objc_method_catch_unwind(ctx, idx, tok, findings);
     }
 
     check_extern_fn_catch_unwind(ctx, idx, tok, findings);
+}
+
+fn check_macos_global_key_monitor_rust(
+    ctx: &RustScanCtx<'_>,
+    idx: usize,
+    tok: &Token,
+    findings: &mut Vec<SastFinding>,
+) {
+    if tok.kind != TokenKind::Ident
+        || has_sast_allow(ctx.lines, tok.line, "macos-global-key-monitor")
+    {
+        return;
+    }
+
+    // 1. Deprecated AppKit key-mask constants & CoreGraphics event tap C entry point.
+    if matches!(
+        tok.text.as_str(),
+        "NSAnyEventMask"
+            | "NSKeyDownMask"
+            | "NSKeyUpMask"
+            | "NSFlagsChangedMask"
+            | "CGEventTapCreate"
+    ) {
+        findings.push(SastFinding {
+            rule_id: "sast.rust.macos-global-key-monitor",
+            path: ctx.rel_path.to_path_buf(),
+            line: tok.line,
+            message: format!(
+                "never install global keyboard monitors or event taps (`{}`); use Carbon `RegisterEventHotKey` (TDD.md §7.3.1)",
+                tok.text
+            ),
+        });
+        return;
+    }
+
+    // 2. `CGEvent::tap_create(...)`.
+    if tok.text == "CGEvent"
+        && ctx.tokens.get(idx + 1).is_some_and(|t| t.text == "::")
+        && ctx
+            .tokens
+            .get(idx + 2)
+            .is_some_and(|t| t.kind == TokenKind::Ident && t.text == "tap_create")
+    {
+        findings.push(SastFinding {
+            rule_id: "sast.rust.macos-global-key-monitor",
+            path: ctx.rel_path.to_path_buf(),
+            line: tok.line,
+            message: "never install `CGEvent::tap_create` global event taps (triggers Input Monitoring TCC; TDD.md §7.3.1)".to_owned(),
+        });
+        return;
+    }
+
+    // 3. `NSEventMask` (or `use ...::NSEventMask as Alias`) key/wildcard/raw-bit constructors.
+    if ctx.event_mask_aliases.contains(&tok.text) {
+        let is_banned_assoc = ctx.tokens.get(idx + 1).is_some_and(|t| t.text == "::")
+            && ctx.tokens.get(idx + 2).is_some_and(|t| {
+                t.kind == TokenKind::Ident
+                    && matches!(
+                        t.text.as_str(),
+                        "KeyDown"
+                            | "KeyUp"
+                            | "FlagsChanged"
+                            | "Any"
+                            | "all"
+                            | "from_bits"
+                            | "from_bits_retain"
+                            | "from_bits_truncate"
+                    )
+            });
+        let is_raw_tuple_ctor = ctx.tokens.get(idx + 1).is_some_and(|t| t.text == "(");
+        if is_banned_assoc || is_raw_tuple_ctor {
+            findings.push(SastFinding {
+                rule_id: "sast.rust.macos-global-key-monitor",
+                path: ctx.rel_path.to_path_buf(),
+                line: tok.line,
+                message: "never install global keyboard/wildcard/raw-bit `NSEventMask` monitors; use Carbon `RegisterEventHotKey` (TDD.md §7.3.1)".to_owned(),
+            });
+        }
+    }
+}
+
+fn check_macos_tccutil_rust(
+    ctx: &RustScanCtx<'_>,
+    idx: usize,
+    tok: &Token,
+    findings: &mut Vec<SastFinding>,
+) {
+    if tok.kind != TokenKind::StringLit
+        || !matches!(tok.text.as_str(), "tccutil" | "/usr/bin/tccutil")
+        || has_sast_allow(ctx.lines, tok.line, "macos-tccutil")
+    {
+        return;
+    }
+    if tok.text == "tccutil" {
+        findings.push(SastFinding {
+            rule_id: "sast.rust.macos-unsafe-tccutil",
+            path: ctx.rel_path.to_path_buf(),
+            line: tok.line,
+            message: "never invoke bare `tccutil` (PATH-hijackable; use `/usr/bin/tccutil reset Accessibility <allowlisted_bundle_id>`)".to_owned(),
+        });
+        return;
+    }
+
+    let (in_arg_call, arg_count, string_args) = collect_command_args_for_literal(ctx, idx);
+    if !in_arg_call {
+        return;
+    }
+    if let Some(&(line, _)) = string_args
+        .iter()
+        .find(|(_, val)| val.eq_ignore_ascii_case("All"))
+    {
+        findings.push(SastFinding {
+            rule_id: "sast.rust.macos-unsafe-tccutil",
+            path: ctx.rel_path.to_path_buf(),
+            line,
+            message: "never invoke `/usr/bin/tccutil reset All` (wipes every app's TCC permissions; TDD.md §7.3.5)".to_owned(),
+        });
+        return;
+    }
+    let has_reset = string_args.first().is_some_and(|(_, v)| *v == "reset");
+    let has_accessibility = string_args
+        .get(1)
+        .is_some_and(|(_, v)| *v == "Accessibility");
+    if !has_reset || !has_accessibility || arg_count < 3 {
+        findings.push(SastFinding {
+            rule_id: "sast.rust.macos-unsafe-tccutil",
+            path: ctx.rel_path.to_path_buf(),
+            line: tok.line,
+            message: "`/usr/bin/tccutil` must strictly pass `[\"reset\", \"Accessibility\", <allowlisted_bundle_id>]` (3 args; TDD.md §7.3.5)".to_owned(),
+        });
+    }
+}
+
+fn find_enclosing_command_new_ident(ctx: &RustScanCtx<'_>, lit_idx: usize) -> Option<usize> {
+    // Walk back at most 12 tokens within the same expression to handle both
+    // `Command::new("/usr/bin/tccutil")` and `Command::new(Path::new("/usr/bin/tccutil"))`.
+    let start = lit_idx.saturating_sub(12);
+    for pos in (start..lit_idx).rev() {
+        if ctx.tokens[pos].text == ";" || ctx.tokens[pos].text == "{" || ctx.tokens[pos].text == "}"
+        {
+            break;
+        }
+        if ctx.tokens[pos].kind == TokenKind::Ident
+            && ctx.command_aliases.contains(&ctx.tokens[pos].text)
+            && ctx.tokens.get(pos + 1).is_some_and(|t| t.text == "::")
+            && ctx
+                .tokens
+                .get(pos + 2)
+                .is_some_and(|t| t.kind == TokenKind::Ident && t.text == "new")
+            && ctx.tokens.get(pos + 3).is_some_and(|t| t.text == "(")
+        {
+            if let Some(close) = find_matching_delim(ctx.tokens, pos + 4, "(", ")") {
+                if lit_idx < close {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_command_args_for_literal<'a>(
+    ctx: &'a RustScanCtx<'_>,
+    idx: usize,
+) -> (bool, usize, Vec<(usize, &'a str)>) {
+    let mut arg_count = 0usize;
+    let mut string_args: Vec<(usize, &'a str)> = Vec::new();
+    let mut cur = idx + 1;
+    let mut in_arg_call = false;
+
+    let stmt_start = cur;
+    while let Some(t) = ctx.tokens.get(cur) {
+        if t.text == ";" || t.text == "}" {
+            cur += 1;
+            break;
+        }
+        if let Some(next_cur) =
+            try_consume_arg_call(ctx.tokens, cur, &mut arg_count, &mut string_args)
+        {
+            in_arg_call = true;
+            cur = next_cur;
+            continue;
+        }
+        cur += 1;
+    }
+    let stmt_end = cur;
+
+    // Also support wrapper helpers like `run_cmd("/usr/bin/tccutil", &["reset", "All"])` where
+    // args are passed as a sibling array/vec slice argument rather than `.arg(...)`/`.args(...)`.
+    if !in_arg_call && stmt_start < stmt_end {
+        let stmt_slice = &ctx.tokens[stmt_start..stmt_end];
+        if stmt_slice.iter().any(|t| t.text == "[") {
+            collect_command_arg_elements(stmt_slice, true, &mut arg_count, &mut string_args);
+            if arg_count > 0 {
+                in_arg_call = true;
+            }
+        }
+    }
+
+    if let Some(cmd_ident_idx) = find_enclosing_command_new_ident(ctx, idx) {
+        if let Some(var_name) = find_assigned_command_var(ctx, cmd_ident_idx) {
+            let mut brace_depth: i32 = 0;
+            while let Some(t) = ctx.tokens.get(cur) {
+                if t.kind == TokenKind::Punct {
+                    if t.text == "{" {
+                        brace_depth += 1;
+                    } else if t.text == "}" {
+                        brace_depth -= 1;
+                        if brace_depth < 0 {
+                            break;
+                        }
+                    }
+                }
+                if t.kind == TokenKind::Ident && t.text == var_name {
+                    let mut chain_cur = cur + 1;
+                    let mut consumed_any = false;
+                    // Consume chained `.arg(...).arg(...).args(...)` calls on `var_name` (`#5`).
+                    while let Some(next_cur) = try_consume_arg_call(
+                        ctx.tokens,
+                        chain_cur,
+                        &mut arg_count,
+                        &mut string_args,
+                    ) {
+                        in_arg_call = true;
+                        consumed_any = true;
+                        chain_cur = next_cur;
+                    }
+                    if consumed_any {
+                        cur = chain_cur;
+                        continue;
+                    }
+                }
+                cur += 1;
+            }
+        }
+    }
+
+    (in_arg_call, arg_count, string_args)
+}
+
+fn try_consume_arg_call<'a>(
+    tokens: &'a [Token],
+    dot_idx: usize,
+    arg_count: &mut usize,
+    string_args: &mut Vec<(usize, &'a str)>,
+) -> Option<usize> {
+    if tokens.get(dot_idx).is_none_or(|t| t.text != ".") {
+        return None;
+    }
+    let method = tokens.get(dot_idx + 1)?;
+    if method.kind != TokenKind::Ident || !matches!(method.text.as_str(), "arg" | "args") {
+        return None;
+    }
+    if tokens.get(dot_idx + 2).is_none_or(|t| t.text != "(") {
+        return None;
+    }
+    let end = find_matching_delim(tokens, dot_idx + 3, "(", ")")?;
+    collect_command_arg_elements(
+        &tokens[dot_idx + 3..end],
+        method.text == "args",
+        arg_count,
+        string_args,
+    );
+    Some(end + 1)
+}
+
+fn collect_command_arg_elements<'a>(
+    slice: &'a [Token],
+    is_plural: bool,
+    arg_count: &mut usize,
+    string_args: &mut Vec<(usize, &'a str)>,
+) {
+    if !is_plural {
+        *arg_count += 1;
+        if let Some(first) = slice.iter().find(|t| t.kind == TokenKind::StringLit) {
+            string_args.push((first.line, first.text.as_str()));
+        }
+        return;
+    }
+    // Count comma-separated elements inside `[...]` if present; otherwise treat as 1 iterable arg.
+    let Some(open_bracket) = slice.iter().position(|t| t.text == "[") else {
+        *arg_count += 1;
+        for t in slice {
+            if t.kind == TokenKind::StringLit {
+                string_args.push((t.line, t.text.as_str()));
+            }
+        }
+        return;
+    };
+    let Some(close_bracket) = find_matching_delim(slice, open_bracket + 1, "[", "]") else {
+        return;
+    };
+    let inner = &slice[open_bracket + 1..close_bracket];
+    if inner.is_empty() {
+        return;
+    }
+    let mut depth = 0usize;
+    let mut elem_has_tokens = false;
+    for t in inner {
+        if t.kind == TokenKind::Punct {
+            match t.text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "," if depth == 0 => {
+                    if elem_has_tokens {
+                        *arg_count += 1;
+                        elem_has_tokens = false;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        elem_has_tokens = true;
+        if depth == 0 && t.kind == TokenKind::StringLit {
+            string_args.push((t.line, t.text.as_str()));
+        }
+    }
+    if elem_has_tokens {
+        *arg_count += 1;
+    }
+}
+
+fn is_forbidden_notary_arg(val: &str) -> bool {
+    matches!(val, "--password" | "--apple-id" | "-p")
+        || val.starts_with("--password=")
+        || val.starts_with("--apple-id=")
+}
+
+fn check_macos_notary_password_rust(
+    ctx: &RustScanCtx<'_>,
+    idx: usize,
+    tok: &Token,
+    findings: &mut Vec<SastFinding>,
+) {
+    if tok.kind != TokenKind::StringLit
+        || has_sast_allow(ctx.lines, tok.line, "macos-notary-password")
+    {
+        return;
+    }
+
+    // Case A: multi-statement `let mut c = Command::new("/usr/bin/xcrun"); c.arg("notarytool"); c.arg("--password");`
+    if matches!(tok.text.as_str(), "xcrun" | "/usr/bin/xcrun") {
+        let (_, _, string_args) = collect_command_args_for_literal(ctx, idx);
+        if string_args.iter().any(|&(_, v)| v == "notarytool") {
+            if let Some(&(bad_line, bad_val)) = string_args
+                .iter()
+                .find(|&&(_, v)| is_forbidden_notary_arg(v))
+            {
+                findings.push(SastFinding {
+                    rule_id: "sast.rust.macos-notary-password-cli",
+                    path: ctx.rel_path.to_path_buf(),
+                    line: bad_line,
+                    message: format!(
+                        "never pass `{bad_val}` to `notarytool` on the CLI (use `--keychain-profile <profile>`; TDD.md §11)"
+                    ),
+                });
+            }
+        }
+        return;
+    }
+
+    // Case B: single-statement `vec!["notarytool", ..., "--password=..."]` or `run_cmd(..., &["notarytool", ...])`
+    // (skip when already enclosed directly inside `Command::new("xcrun")` to avoid duplicate reports).
+    if tok.text != "notarytool" {
+        return;
+    }
+    // Check if an earlier `"xcrun"` / `"/usr/bin/xcrun"` literal in the same statement already scanned it.
+    let mut back = idx;
+    while back > 0 {
+        back -= 1;
+        let prev = &ctx.tokens[back];
+        if prev.text == ";" || prev.text == "{" || prev.text == "}" {
+            break;
+        }
+        if prev.kind == TokenKind::StringLit
+            && matches!(prev.text.as_str(), "xcrun" | "/usr/bin/xcrun")
+        {
+            return;
+        }
+    }
+
+    let mut cur = idx + 1;
+    while let Some(t) = ctx.tokens.get(cur) {
+        if t.text == ";" || t.text == "}" {
+            break;
+        }
+        if t.kind == TokenKind::StringLit && is_forbidden_notary_arg(&t.text) {
+            findings.push(SastFinding {
+                rule_id: "sast.rust.macos-notary-password-cli",
+                path: ctx.rel_path.to_path_buf(),
+                line: t.line,
+                message: format!(
+                    "never pass `{}` to `notarytool` on the CLI (use `--keychain-profile <profile>`; TDD.md §11)",
+                    t.text
+                ),
+            });
+            return;
+        }
+        cur += 1;
+    }
+}
+
+fn check_objc_method_catch_unwind(
+    ctx: &RustScanCtx<'_>,
+    idx: usize,
+    tok: &Token,
+    findings: &mut Vec<SastFinding>,
+) {
+    // Match `#[unsafe(method(...))]` AND `#[unsafe(method_id(...))]` followed by optional visibility/unsafe + `fn` (`#5`).
+    if tok.text != "#"
+        || ctx.tokens.get(idx + 1).is_none_or(|t| t.text != "[")
+        || !ctx
+            .tokens
+            .get(idx + 2)
+            .is_some_and(|t| t.kind == TokenKind::Ident && t.text == "unsafe")
+        || ctx.tokens.get(idx + 3).is_none_or(|t| t.text != "(")
+        || !ctx.tokens.get(idx + 4).is_some_and(|t| {
+            t.kind == TokenKind::Ident && matches!(t.text.as_str(), "method" | "method_id")
+        })
+    {
+        return;
+    }
+    let Some(attr_end) = find_matching_delim(ctx.tokens, idx + 2, "[", "]") else {
+        return;
+    };
+    let mut cursor = attr_end + 1;
+    // Skip any stacked outer attributes `#[...]`.
+    while ctx.tokens.get(cursor).is_some_and(|t| t.text == "#")
+        && ctx.tokens.get(cursor + 1).is_some_and(|t| t.text == "[")
+    {
+        if let Some(next_end) = find_matching_delim(ctx.tokens, cursor + 2, "[", "]") {
+            cursor = next_end + 1;
+        } else {
+            break;
+        }
+    }
+    // Skip optional `pub` / `pub(...)` / `unsafe` before `fn`.
+    if ctx
+        .tokens
+        .get(cursor)
+        .is_some_and(|t| t.kind == TokenKind::Ident && t.text == "pub")
+    {
+        cursor += 1;
+        if ctx.tokens.get(cursor).is_some_and(|t| t.text == "(") {
+            if let Some(p_end) = find_matching_delim(ctx.tokens, cursor + 1, "(", ")") {
+                cursor = p_end + 1;
+            }
+        }
+    }
+    if ctx
+        .tokens
+        .get(cursor)
+        .is_some_and(|t| t.kind == TokenKind::Ident && t.text == "unsafe")
+    {
+        cursor += 1;
+    }
+    let Some(fn_tok) = ctx.tokens.get(cursor) else {
+        return;
+    };
+    if fn_tok.kind != TokenKind::Ident || fn_tok.text != "fn" {
+        return;
+    }
+    if has_sast_allow(ctx.lines, tok.line, "ffi-unwind")
+        || has_sast_allow(ctx.lines, fn_tok.line, "ffi-unwind")
+    {
+        return;
+    }
+    if let Some(body_tokens) = find_fn_body_tokens(ctx.tokens, cursor + 2) {
+        if !body_invokes_catch_unwind(body_tokens) {
+            findings.push(SastFinding {
+                rule_id: "sast.rust.ffi-missing-catch-unwind",
+                path: ctx.rel_path.to_path_buf(),
+                line: fn_tok.line,
+                message: "Objective-C `#[unsafe(method(...))]` callback must guard its body with `catch_unwind(...)` (AGENTS.md §5.1)".to_owned(),
+            });
+        }
+    }
 }
 
 fn check_macos_codesign_deep_rust(
@@ -930,12 +1419,16 @@ fn check_extern_fn_catch_unwind(
 }
 
 fn collect_command_aliases(tokens: &[Token]) -> BTreeSet<String> {
+    collect_type_aliases(tokens, "Command")
+}
+
+fn collect_type_aliases(tokens: &[Token], type_name: &str) -> BTreeSet<String> {
     let mut aliases = BTreeSet::new();
-    aliases.insert("Command".to_owned());
+    aliases.insert(type_name.to_owned());
     let mut idx = 0usize;
     while idx + 2 < tokens.len() {
         if tokens[idx].kind == TokenKind::Ident
-            && tokens[idx].text == "Command"
+            && tokens[idx].text == type_name
             && tokens[idx + 1].kind == TokenKind::Ident
             && tokens[idx + 1].text == "as"
             && tokens[idx + 2].kind == TokenKind::Ident
@@ -1736,6 +2229,26 @@ fn check_run_script_line(
             message: "never invoke `codesign --deep` in CI workflows (sign macOS bundles strictly inside-out; AGENTS.md §4)".to_owned(),
         });
     }
+    if contains_notary_password_cli(script) {
+        findings.push(SastFinding {
+            rule_id: "sast.gha.macos-notary-password-cli",
+            path: rel_path.to_path_buf(),
+            line: line_no,
+            message: "never pass `--password`/`--apple-id`/`-p` to `notarytool` in CI workflows (use `--keychain-profile`; TDD.md §11)".to_owned(),
+        });
+    }
+}
+
+fn contains_notary_password_cli(script: &str) -> bool {
+    let uncommented = strip_yaml_comment(script);
+    let words: Vec<&str> = uncommented
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '(' | ')')))
+        .collect();
+    let Some(pos) = words.iter().position(|w| *w == "notarytool") else {
+        return false;
+    };
+    words[pos + 1..].iter().any(|w| is_forbidden_notary_arg(w))
 }
 
 fn contains_codesign_deep(script: &str) -> bool {
@@ -1798,6 +2311,14 @@ fn flush_shell_line(
             path: rel_path.to_path_buf(),
             line: line_no,
             message: "never invoke `codesign --deep` in CI workflows (sign macOS bundles strictly inside-out; AGENTS.md §4)".to_owned(),
+        });
+    }
+    if contains_notary_password_cli(buf) {
+        findings.push(SastFinding {
+            rule_id: "sast.gha.macos-notary-password-cli",
+            path: rel_path.to_path_buf(),
+            line: line_no,
+            message: "never pass `--password`/`--apple-id`/`-p` to `notarytool` in CI workflows (use `--keychain-profile`; TDD.md §11)".to_owned(),
         });
     }
     buf.clear();
@@ -2439,6 +2960,128 @@ jobs:
                 "sast.gha.macos-codesign-deep",
                 "sast.gha.macos-codesign-deep",
                 "sast.gha.macos-codesign-deep",
+            ]
+        );
+    }
+
+    #[test]
+    fn sast_flags_unsafe_tccutil_notary_password_global_key_monitor_and_objc_method_unwind() {
+        let bad_macos = r#"
+use std::path::Path;
+use std::process::Command;
+use objc2_app_kit::NSEventMask as Mask;
+pub fn bad_ops(bundle_id: &str) {
+    let _ = Command::new("tccutil").args(["reset", "Accessibility", bundle_id]);
+    let _ = Command::new("/usr/bin/tccutil").args(["reset", "All"]);
+    let _ = Command::new("/usr/bin/tccutil").args(["reset", "Accessibility"]);
+    let _ = Command::new("/usr/bin/tccutil").args(["reset", "ScreenCapture", bundle_id]);
+    let _ = Command::new(Path::new("/usr/bin/tccutil")).args(["reset", "All"]);
+    let _ = run_cmd("/usr/bin/tccutil", &["reset", "All"]);
+    let _ = Command::new("/usr/bin/xcrun").args(["notarytool", "submit", "a.zip", "--apple-id", "a@b.c"]);
+    let _ = Command::new("/usr/bin/xcrun").args(["notarytool", "submit", "a.zip", "--password=secret"]);
+    let mut nc = Command::new("/usr/bin/xcrun");
+    nc.arg("notarytool").arg("submit").arg("a.zip");
+    nc.arg("--password").arg("secret");
+    let _ = vec!["notarytool", "submit", "--apple-id=a@b.c"];
+    let _ = NSEventMask::KeyDown;
+    let _ = NSEventMask::FlagsChanged;
+    let _ = NSEventMask::Any;
+    let _ = NSEventMask::all();
+    let _ = NSEventMask::from_bits_retain(1 << 10);
+    let _ = NSEventMask(1 << 10);
+    let _ = Mask::KeyUp;
+    let _ = NSAnyEventMask;
+    let _ = CGEvent::tap_create();
+    // Good patterns that MUST NOT trigger (including chained 2-statement tccutil `#5`!):
+    let _ = Command::new("/usr/bin/tccutil").args(["reset", "Accessibility", bundle_id]);
+    let mut ok_tcc = Command::new("/usr/bin/tccutil");
+    ok_tcc.arg("reset").arg("Accessibility").arg(bundle_id);
+    let _ = run_cmd("/usr/bin/tccutil", &["reset", "Accessibility", bundle_id]);
+    let _ = Command::new("/usr/bin/xcrun").args(["notarytool", "submit", "a.zip", "--keychain-profile", "notary", "--wait"]);
+    let _ = NSEventMask::LeftMouseDown;
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    struct BadTarget;
+    impl BadTarget {
+        #[unsafe(method(onBad:))]
+        fn on_bad(&self) {
+            let _ = 1;
+        }
+        #[unsafe(method_id(onBadId:))]
+        fn on_bad_id(&self) {
+            // catch_unwind( decoy comment MUST NOT pass!
+            let _ = 1;
+        }
+        #[unsafe(method(onGood:))]
+        fn on_good(&self) {
+            let _ = std::panic::catch_unwind(|| 1);
+        }
+    }
+);
+"#;
+        let ids: Vec<&str> = scan_rust_source(
+            Path::new("crates/aero-backend-macos/src/native/tray.rs"),
+            bad_macos,
+        )
+        .into_iter()
+        .map(|f| f.rule_id)
+        .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "sast.rust.macos-unsafe-tccutil",
+                "sast.rust.macos-unsafe-tccutil",
+                "sast.rust.macos-unsafe-tccutil",
+                "sast.rust.macos-unsafe-tccutil",
+                "sast.rust.macos-unsafe-tccutil",
+                "sast.rust.macos-unsafe-tccutil",
+                "sast.rust.macos-notary-password-cli",
+                "sast.rust.macos-notary-password-cli",
+                "sast.rust.macos-notary-password-cli",
+                "sast.rust.macos-notary-password-cli",
+                "sast.rust.macos-global-key-monitor",
+                "sast.rust.macos-global-key-monitor",
+                "sast.rust.macos-global-key-monitor",
+                "sast.rust.macos-global-key-monitor",
+                "sast.rust.macos-global-key-monitor",
+                "sast.rust.macos-global-key-monitor",
+                "sast.rust.macos-global-key-monitor",
+                "sast.rust.macos-global-key-monitor",
+                "sast.rust.macos-global-key-monitor",
+                "sast.rust.ffi-missing-catch-unwind",
+                "sast.rust.ffi-missing-catch-unwind",
+            ]
+        );
+    }
+
+    #[test]
+    fn sast_flags_notarytool_password_in_workflows_and_allows_keychain_profile() {
+        let bad_notary_wf = r"
+name: BadNotary
+permissions:
+  contents: read
+jobs:
+  notarize:
+    runs-on: macos-15
+    steps:
+      - run: xcrun notarytool submit app.zip --apple-id a@b.c --password=secret --wait
+      - run: |
+          xcrun notarytool submit app.zip \
+            -p secret --wait
+          xcrun notarytool submit app.zip --keychain-profile aerogrid --wait
+";
+        let wf_ids: Vec<&str> =
+            scan_workflow_source(Path::new(".github/workflows/release.yml"), bad_notary_wf)
+                .into_iter()
+                .map(|f| f.rule_id)
+                .collect();
+        assert_eq!(
+            wf_ids,
+            vec![
+                "sast.gha.macos-notary-password-cli",
+                "sast.gha.macos-notary-password-cli",
             ]
         );
     }

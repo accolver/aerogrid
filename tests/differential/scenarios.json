@@ -1,0 +1,437 @@
+[
+  {
+    "id": "config_v1_swallow_and_persistent_workspaces",
+    "toml": "config-version = 1\n[mode.main.binding]\ncmd-h = []\nalt-1 = 'workspace 1'\nalt-2 = 'workspace 2'\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1920, "height": 1080 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1920, "height": 1080 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "Editor" },
+      { "id": 2, "workspace": "1", "title": "Terminal" }
+    ],
+    "initial_focus": 1,
+    "commands": [
+      "list-workspaces --all",
+      "list-modes --current"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0, 0],
+      "stdouts": ["1\n2", "main"],
+      "focused_workspace": "1",
+      "focused_window": 1,
+      "window_rects": {
+        "1": { "x": 0, "y": 0, "width": 960, "height": 1079 },
+        "2": { "x": 960, "y": 0, "width": 960, "height": 1079 }
+      }
+    }
+  },
+  {
+    "id": "tiling_horizontal_gaps_and_height_inset",
+    "toml": "config-version = 2\npersistent-workspaces = ['1', '2']\n[gaps]\ninner.horizontal = 10\nouter.left = 20\nouter.right = 20\nouter.top = 10\nouter.bottom = 10\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1050, "height": 820 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1050, "height": 820 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "Left" },
+      { "id": 2, "workspace": "1", "title": "Right" }
+    ],
+    "initial_focus": 1,
+    "commands": [
+      "focus right"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0],
+      "stdouts": [""],
+      "focused_workspace": "1",
+      "focused_window": 2,
+      "window_rects": {
+        "1": { "x": 20, "y": 10, "width": 500, "height": 799 },
+        "2": { "x": 530, "y": 10, "width": 500, "height": 799 }
+      }
+    }
+  },
+  {
+    "id": "fullscreen_idempotent_exit_codes_and_no_outer_gaps",
+    "toml": "config-version = 2\npersistent-workspaces = ['1']\n[gaps]\nouter.left = 10\nouter.right = 10\nouter.top = 10\nouter.bottom = 10\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "App" }
+    ],
+    "initial_focus": 1,
+    "commands": [
+      "fullscreen on --no-outer-gaps",
+      "fullscreen on --fail-if-noop",
+      "fullscreen off",
+      "fullscreen off --fail-if-noop"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0, 2, 0, 2],
+      "stdouts": ["", "", "", ""],
+      "focused_workspace": "1",
+      "focused_window": 1,
+      "window_rects": {
+        "1": { "x": 10, "y": 10, "width": 980, "height": 779 }
+      }
+    }
+  },
+  {
+    "id": "swap_dfs_next_wrap_around_and_swap_focus",
+    "toml": "config-version = 2\npersistent-workspaces = ['1']\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1200, "height": 800 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1200, "height": 800 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "A" },
+      { "id": 2, "workspace": "1", "title": "B" },
+      { "id": 3, "workspace": "1", "title": "C" }
+    ],
+    "initial_focus": 3,
+    "commands": [
+      "swap dfs-next --wrap-around --swap-focus"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0],
+      "stdouts": [""],
+      "focused_workspace": "1",
+      "focused_window": 1,
+      "window_rects": {
+        "3": { "x": 0, "y": 0, "width": 400, "height": 799 },
+        "2": { "x": 400, "y": 0, "width": 400, "height": 799 },
+        "1": { "x": 800, "y": 0, "width": 400, "height": 799 }
+      }
+    }
+  },
+  {
+    "id": "layout_atomic_compound_tiles_vertical_and_accordion",
+    "toml": "config-version = 2\npersistent-workspaces = ['1']\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1000, "height": 801 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1000, "height": 801 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "Top" },
+      { "id": 2, "workspace": "1", "title": "Bottom" }
+    ],
+    "initial_focus": 1,
+    "commands": [
+      "layout v_tiles"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0],
+      "stdouts": [""],
+      "focused_workspace": "1",
+      "focused_window": 1,
+      "window_rects": {
+        "1": { "x": 0, "y": 0, "width": 1000, "height": 400 },
+        "2": { "x": 0, "y": 400, "width": 1000, "height": 400 }
+      }
+    }
+  },
+  {
+    "id": "move_cross_monitor_all_monitors_outer_frame",
+    "toml": "config-version = 2\npersistent-workspaces = ['1', '2']\n[workspace-to-monitor-force-assignment]\n'1' = 1\n'2' = 2\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "LeftMon",
+        "rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "is_primary": true
+      },
+      {
+        "id": 2,
+        "name": "RightMon",
+        "rect": { "x": 1000, "y": 0, "width": 1000, "height": 800 },
+        "visible_rect": { "x": 1000, "y": 0, "width": 1000, "height": 800 },
+        "is_primary": false
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "Mover" },
+      { "id": 2, "workspace": "2", "title": "Anchor" }
+    ],
+    "initial_focus": 1,
+    "commands": [
+      "move right --boundaries all-monitors-outer-frame --boundaries-action stop"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0],
+      "stdouts": [""],
+      "focused_workspace": "2",
+      "focused_window": 1,
+      "window_rects": {
+        "1": { "x": 1000, "y": 0, "width": 500, "height": 799 },
+        "2": { "x": 1500, "y": 0, "width": 500, "height": 799 }
+      }
+    }
+  },
+  {
+    "id": "explicit_window_id_focus_isolation",
+    "toml": "config-version = 2\npersistent-workspaces = ['1', '2']\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "StayFocused" },
+      { "id": 2, "workspace": "1", "title": "MovedOff" }
+    ],
+    "initial_focus": 1,
+    "commands": [
+      "move-node-to-workspace --window-id 2 2"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0],
+      "stdouts": [""],
+      "focused_workspace": "1",
+      "focused_window": 1,
+      "window_rects": {
+        "1": { "x": 0, "y": 0, "width": 1000, "height": 799 }
+      }
+    }
+  },
+  {
+    "id": "eval_stdin_and_strict_test_typing",
+    "toml": "config-version = 2\npersistent-workspaces = ['1', '2']\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "Neovim" }
+    ],
+    "initial_focus": 1,
+    "commands": [
+      "echo -- 1 2 | workspace --stdin next && workspace 1 && echo -- piped-ok",
+      "test %{window-id} = 1",
+      "test %{window-id} ~= '1'",
+      "test %{window-title} ~= '^Neo'"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0, 0, 2, 0],
+      "stdouts": ["piped-ok", "", "", ""],
+      "focused_workspace": "1",
+      "focused_window": 1,
+      "window_rects": {
+        "1": { "x": 0, "y": 0, "width": 1000, "height": 799 }
+      }
+    }
+  },
+  {
+    "id": "workspace_next_prev_and_auto_back_and_forth",
+    "toml": "config-version = 2\npersistent-workspaces = ['1', '2', '3']\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "W1" },
+      { "id": 2, "workspace": "2", "title": "W2" }
+    ],
+    "initial_focus": 1,
+    "commands": [
+      "workspace next",
+      "workspace 2 --auto-back-and-forth",
+      "workspace prev"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0, 0, 2],
+      "stdouts": ["", "", ""],
+      "focused_workspace": "1",
+      "focused_window": 1,
+      "window_rects": {
+        "1": { "x": 0, "y": 0, "width": 1000, "height": 799 }
+      }
+    }
+  },
+  {
+    "id": "split_join_with_and_balance_sizes",
+    "toml": "config-version = 2\npersistent-workspaces = ['1']\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1000, "height": 801 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1000, "height": 801 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "A" },
+      { "id": 2, "workspace": "1", "title": "B" },
+      { "id": 3, "workspace": "1", "title": "C" }
+    ],
+    "initial_focus": 2,
+    "commands": [
+      "join-with right",
+      "balance-sizes"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0, 0],
+      "stdouts": ["", ""],
+      "focused_workspace": "1",
+      "focused_window": 2,
+      "window_rects": {
+        "1": { "x": 0, "y": 0, "width": 500, "height": 800 },
+        "2": { "x": 500, "y": 0, "width": 500, "height": 400 },
+        "3": { "x": 500, "y": 400, "width": 500, "height": 400 }
+      }
+    }
+  },
+  {
+    "id": "allowlisted_run_callback_zero_match_exit_zero",
+    "toml": "config-version = 2\npersistent-workspaces = ['1']\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "Unmatched" }
+    ],
+    "initial_focus": 1,
+    "commands": [
+      "run-callback on-window-detected"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0],
+      "stdouts": [""],
+      "focused_workspace": "1",
+      "focused_window": 1,
+      "window_rects": {
+        "1": { "x": 0, "y": 0, "width": 1000, "height": 799 }
+      }
+    }
+  },
+  {
+    "id": "allowlisted_test_empty_rhs_literal",
+    "toml": "config-version = 2\npersistent-workspaces = ['1']\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1000, "height": 800 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "" }
+    ],
+    "initial_focus": 1,
+    "commands": [
+      "test %{window-title} = ''"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0],
+      "stdouts": [""],
+      "focused_workspace": "1",
+      "focused_window": 1,
+      "window_rects": {
+        "1": { "x": 0, "y": 0, "width": 1000, "height": 799 }
+      }
+    }
+  },
+  {
+    "id": "allowlisted_proportional_weights_narrow_monitor",
+    "toml": "config-version = 2\npersistent-workspaces = ['1', '2']\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Ultrawide",
+        "rect": { "x": 0, "y": 0, "width": 3440, "height": 1440 },
+        "visible_rect": { "x": 0, "y": 0, "width": 3440, "height": 1440 },
+        "is_primary": true
+      },
+      {
+        "id": 2,
+        "name": "Laptop",
+        "rect": { "x": 3440, "y": 0, "width": 1200, "height": 800 },
+        "visible_rect": { "x": 3440, "y": 0, "width": 1200, "height": 800 },
+        "is_primary": false
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "WideA" },
+      { "id": 2, "workspace": "1", "title": "WideB" }
+    ],
+    "initial_focus": 1,
+    "commands": [
+      "resize smart +1200",
+      "move-workspace-to-monitor right"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0, 0],
+      "stdouts": ["", ""],
+      "focused_workspace": "1",
+      "focused_window": 1,
+      "window_rects": {
+        "1": { "x": 3440, "y": 0, "width": 1019, "height": 799 },
+        "2": { "x": 4459, "y": 0, "width": 181, "height": 799 }
+      }
+    }
+  }
+]

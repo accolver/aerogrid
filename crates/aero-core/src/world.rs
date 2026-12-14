@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use aero_cli_args::LogicalWorkspaceName;
-use aero_platform::{CoordSpace, MonitorInfo, PlatformWindowHandle, Rect, SimInstant, Size};
+use aero_platform::{CoordSpace, MonitorInfo, PlatformWindowHandle, Point, Rect, SimInstant, Size};
 use slotmap::{SlotMap, new_key_type};
 use smallvec::SmallVec;
 
@@ -1751,7 +1751,8 @@ impl WorldState {
         any_expired
     }
 
-    /// Atomically remaps a window's OS handle (macOS `experimental-native-tabs` swap, `I3`).
+    /// Atomically remaps a window's OS handle (macOS `experimental-native-tabs` swap, `I3`),
+    /// including any proactive `closed_windows_cache` snapshot (`H5`).
     pub fn remap_window_handle(
         &mut self,
         old_handle: PlatformWindowHandle,
@@ -1768,7 +1769,275 @@ impl WorldState {
             w_node.platform_handle = Some(new_handle);
         }
         self.window_by_handle.insert(new_handle, wk);
+        if let Some(cache) = self.closed_windows_cache.as_mut() {
+            let _ = cache.remap_window_handle(old_handle, new_handle);
+        }
         Some(wk)
+    }
+
+    /// Commits a tiling window drag-to-swap (same workspace) or cross-monitor drag-to-move
+    /// (different visible workspace), matching upstream `moveWithMouse.swift:60-95` (`C3`).
+    pub fn commit_tiling_mouse_drop(
+        &mut self,
+        dragged: WindowKey,
+        target_ws: WorkspaceKey,
+        drop_point: Point,
+    ) -> bool {
+        let Some(src_ws) = self.window_workspace(dragged) else {
+            return false;
+        };
+        let Some(drag_node) = self.windows.get(dragged) else {
+            return false;
+        };
+        if !matches!(drag_node.placement, WindowPlacement::Tiling { .. })
+            || !drag_node.is_focusable_inhabited()
+        {
+            return false;
+        }
+        if !self.workspaces.contains_key(target_ws) || !self.is_workspace_visible(target_ws) {
+            return false;
+        }
+
+        let target_root = self.workspaces[target_ws].root_tiling;
+        let hit_target = self
+            .find_tiling_window_at_point_ex(target_root, drop_point, false, false)
+            .filter(|&t| t != dragged);
+
+        if target_ws == src_ws {
+            let Some(swap_target) = hit_target else {
+                return false;
+            };
+            return self.swap_same_workspace_tiling_windows(dragged, swap_target, false);
+        }
+
+        // Cross-monitor drop onto another visible workspace: MOVE `dragged` onto `target_ws` (`C3`).
+        let (target_parent, insert_idx) = if let Some(drop_target) = hit_target {
+            if let Some((parent, _)) =
+                self.nearest_alive_tiling_parent(TilingChild::Window(drop_target))
+            {
+                let orient = self.containers[parent].orientation;
+                let direct_idx = self
+                    .direct_child_index(parent, TilingChild::Window(drop_target))
+                    .unwrap_or(self.containers[parent].children.len());
+                let rect = self.windows[drop_target]
+                    .last_physical_rect
+                    .or(self.windows[drop_target].last_virtual_rect);
+                let after = rect.is_some_and(|r| {
+                    let c = r.center();
+                    match orient {
+                        Orientation::Horizontal => drop_point.x >= c.x,
+                        Orientation::Vertical => drop_point.y >= c.y,
+                    }
+                });
+                let idx = if after { direct_idx + 1 } else { direct_idx };
+                (parent, Some(idx))
+            } else {
+                (target_root, Some(0))
+            }
+        } else {
+            (target_root, Some(0))
+        };
+
+        self.reset_closed_windows_cache();
+        self.clear_last_closed_origin();
+        if let Some(w) = self.windows.get_mut(dragged) {
+            w.is_fullscreen = false;
+        }
+        // Clear any existing WM fullscreen window on `target_ws` so `I9` holds post-drop.
+        let target_mru: Vec<WindowKey> = self.workspaces[target_ws].mru_windows.clone();
+        for w in target_mru {
+            if let Some(node) = self.windows.get_mut(w) {
+                if node.is_fullscreen {
+                    node.is_fullscreen = false;
+                }
+            }
+        }
+
+        let ok = self.set_window_placement(
+            dragged,
+            WindowPlacement::Tiling {
+                parent: target_parent,
+            },
+            insert_idx,
+            MruPolicy::PromoteToFront,
+        );
+        if !ok {
+            return false;
+        }
+        let _ = self.focus_window(dragged, false);
+        self.finalize_command();
+        true
+    }
+
+    /// Swaps two inhabited tiling windows on the SAME workspace in place, preserving parents,
+    /// indices, weights, and container MRU invariants (`I1`–`I10`).
+    pub(crate) fn swap_same_workspace_tiling_windows(
+        &mut self,
+        win_a: WindowKey,
+        win_b: WindowKey,
+        swap_focus: bool,
+    ) -> bool {
+        if win_a == win_b {
+            return false;
+        }
+        let (Some(ws_a), Some(ws_b)) = (self.window_workspace(win_a), self.window_workspace(win_b))
+        else {
+            return false;
+        };
+        if ws_a != ws_b {
+            return false;
+        }
+        let (
+            Some(WindowPlacement::Tiling { parent: p_a }),
+            Some(WindowPlacement::Tiling { parent: p_b }),
+        ) = (
+            self.windows.get(win_a).map(|w| w.placement),
+            self.windows.get(win_b).map(|w| w.placement),
+        )
+        else {
+            return false;
+        };
+        let idx_a = self.containers[p_a]
+            .children
+            .iter()
+            .position(|&c| c == TilingChild::Window(win_a));
+        let idx_b = self.containers[p_b]
+            .children
+            .iter()
+            .position(|&c| c == TilingChild::Window(win_b));
+        let (Some(ia), Some(ib)) = (idx_a, idx_b) else {
+            return false;
+        };
+
+        self.reset_closed_windows_cache();
+        self.clear_last_closed_origin();
+        if let Some(w) = self.windows.get_mut(win_a) {
+            w.is_fullscreen = false;
+        }
+        if let Some(w) = self.windows.get_mut(win_b) {
+            w.is_fullscreen = false;
+        }
+
+        let weight_a = self.windows[win_a].weight;
+        let weight_b = self.windows[win_b].weight;
+        self.windows[win_a].weight = weight_b;
+        self.windows[win_b].weight = weight_a;
+
+        if p_a == p_b {
+            self.containers[p_a].children.swap(ia, ib);
+        } else {
+            self.containers[p_a].children[ia] = TilingChild::Window(win_b);
+            self.containers[p_b].children[ib] = TilingChild::Window(win_a);
+            if let Some(slot) = self.containers[p_a]
+                .mru_order
+                .iter_mut()
+                .find(|c| **c == TilingChild::Window(win_a))
+            {
+                *slot = TilingChild::Window(win_b);
+            }
+            if let Some(slot) = self.containers[p_b]
+                .mru_order
+                .iter_mut()
+                .find(|c| **c == TilingChild::Window(win_b))
+            {
+                *slot = TilingChild::Window(win_a);
+            }
+            self.windows[win_a].placement = WindowPlacement::Tiling { parent: p_b };
+            self.windows[win_b].placement = WindowPlacement::Tiling { parent: p_a };
+        }
+
+        if swap_focus {
+            if self.global_focus.window == Some(win_a) {
+                let _ = self.focus_window(win_b, false);
+            } else {
+                self.promote_window_mru(win_b);
+            }
+        } else {
+            self.promote_window_mru(win_a);
+        }
+        ws_key_mark_dirty(self, ws_a);
+        self.finalize_command();
+        true
+    }
+
+    fn direct_child_index(&self, parent: ContainerKey, descendant: TilingChild) -> Option<usize> {
+        let mut cur = descendant;
+        let mut guard = 0usize;
+        while guard <= self.containers.len() {
+            guard += 1;
+            let p = match cur {
+                TilingChild::Window(wk) => match self.windows.get(wk)?.placement {
+                    WindowPlacement::Tiling { parent } => parent,
+                    _ => return None,
+                },
+                TilingChild::Container(ck) => match self.containers.get(ck)?.parent {
+                    ContainerParent::Container(p) => p,
+                    ContainerParent::Workspace(_) => return None,
+                },
+            };
+            if p == parent {
+                return self.containers[parent]
+                    .children
+                    .iter()
+                    .position(|&c| c == cur);
+            }
+            cur = TilingChild::Container(p);
+        }
+        None
+    }
+
+    /// Updates a user-dragged floating window's rect and optionally reparents it onto `target_ws`
+    /// (resolved from `final_rect.center()`) WITHOUT calling `transfer_floating_rect` so the OS-
+    /// positioned coordinates and scale are never double-scaled or teleported (`H2`).
+    pub fn reparent_floating_window_from_user_drag(
+        &mut self,
+        win: WindowKey,
+        target_ws: WorkspaceKey,
+        final_rect: Rect,
+    ) -> bool {
+        let Some(WindowPlacement::Floating { workspace: src_ws }) =
+            self.windows.get(win).map(|w| w.placement)
+        else {
+            return false;
+        };
+        if !self.workspaces.contains_key(target_ws) {
+            return false;
+        }
+        if let Some(node) = self.windows.get_mut(win) {
+            node.floating_rect = Some(final_rect);
+            node.last_restore_rect = final_rect;
+        }
+        if target_ws == src_ws {
+            return true;
+        }
+        self.reset_closed_windows_cache();
+        if let Some(ws) = self.workspaces.get_mut(src_ws) {
+            ws.floating_windows.retain(|&w| w != win);
+            ws.mru_windows.retain(|&w| w != win);
+            ws.layout_dirty = true;
+        }
+        if let Some(node) = self.windows.get_mut(win) {
+            node.placement = WindowPlacement::Floating {
+                workspace: target_ws,
+            };
+        }
+        if let Some(ws) = self.workspaces.get_mut(target_ws) {
+            if !ws.floating_windows.contains(&win) {
+                ws.floating_windows.push(win);
+            }
+            ws.mru_windows.retain(|&w| w != win);
+            ws.mru_windows.insert(0, win);
+            ws.layout_dirty = true;
+        }
+        if self.global_focus.window == Some(win) {
+            if self.is_workspace_visible(target_ws) {
+                self.global_focus.workspace = target_ws;
+            } else {
+                self.repair_focus_if_invalid();
+            }
+        }
+        self.gc_and_sync_workspaces();
+        true
     }
 
     /// Handles OS window disappearance with proactive `closed_windows_cache` and lock-freeze

@@ -4,13 +4,12 @@
 //! Zero `unsafe` code is needed here: all raw FFI is isolated inside `ffi.rs`, `carbon.rs`,
 //! `ax.rs`, `worker.rs`, and `app.rs`.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aero_platform::{
     NativeWindowStateOp, PlatformError, PlatformWindowHandle, Point, RecoveryEntry, Rect,
-    RestoreSummary, Size, VolumeOp,
+    RestoreSummary, Size, TrayMenuState, VolumeOp,
 };
 use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
@@ -21,11 +20,13 @@ use crate::engine::{
 };
 use crate::eui::AxCallResult;
 use crate::keymap::CarbonHotkeySpec;
+use crate::native::audio::{CoreAudioVolumeController, adjust_default_output_volume_sync};
 use crate::native::ax::{
     cg_query_pointer_position, cg_warp_pointer, cg_window_layer_snapshot,
     is_left_mouse_button_down, recover_macos_entries_parallel,
 };
 use crate::native::ffi::process_start_time_us;
+use crate::native::login_item::{LoginItemManager, set_login_item_sync};
 use crate::native::worker::{
     PidWorkerEngineCallbacks, PidWorkerPool, tls_ax_close_window, tls_ax_dump_debug,
     tls_ax_fetch_title, tls_ax_get_eui, tls_ax_get_frame, tls_ax_raise_and_make_main,
@@ -41,13 +42,27 @@ pub(crate) type ReplaceHotkeysAsyncFn =
 /// Callback invoked to trigger a Main-Queue display + running-apps full refresh (`M3`).
 pub(crate) type FullRefreshAsyncFn = Arc<dyn Fn(u64) + Send + Sync>;
 
-/// Live macOS system driver plugging `objc2` / Carbon / `AXUIElement` / `CoreGraphics` into
-/// [`MacOsEngine`].
+/// Callback invoked to reconcile `NSEventMask::MouseMoved` FFM global monitor on Main Thread (`C6`).
+pub(crate) type FfmMonitorToggleFn = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Callback invoked to update the Main-Thread `NSStatusBar` tray snapshot (`C3`).
+pub(crate) type TrayUpdateFn = Arc<dyn Fn(TrayMenuState) + Send + Sync>;
+
+/// Callback invoked to trigger a debounced Main-Thread Secure Event Input probe (`C4`).
+pub(crate) type SecureInputProbeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// Live macOS system driver plugging `objc2` / Carbon / `AXUIElement` / `CoreGraphics` /
+/// `CoreAudio` / `SMAppService` into [`MacOsEngine`].
 pub struct LiveMacOsDriver {
     pool: Arc<PidWorkerPool>,
     macos_version: Option<(u32, u32)>,
     replace_hotkeys_async: ReplaceHotkeysAsyncFn,
     full_refresh_async: FullRefreshAsyncFn,
+    volume: CoreAudioVolumeController,
+    login_item: LoginItemManager,
+    toggle_ffm_monitor: FfmMonitorToggleFn,
+    update_tray: TrayUpdateFn,
+    probe_secure_input: SecureInputProbeFn,
 }
 
 impl std::fmt::Debug for LiveMacOsDriver {
@@ -55,23 +70,36 @@ impl std::fmt::Debug for LiveMacOsDriver {
         f.debug_struct("LiveMacOsDriver")
             .field("pool", &self.pool)
             .field("macos_version", &self.macos_version)
+            .field("volume", &self.volume)
+            .field("login_item", &self.login_item)
             .finish_non_exhaustive()
     }
 }
 
 impl LiveMacOsDriver {
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         pool: Arc<PidWorkerPool>,
         macos_version: Option<(u32, u32)>,
         replace_hotkeys_async: ReplaceHotkeysAsyncFn,
         full_refresh_async: FullRefreshAsyncFn,
+        volume: CoreAudioVolumeController,
+        login_item: LoginItemManager,
+        toggle_ffm_monitor: FfmMonitorToggleFn,
+        update_tray: TrayUpdateFn,
+        probe_secure_input: SecureInputProbeFn,
     ) -> Self {
         Self {
             pool,
             macos_version,
             replace_hotkeys_async,
             full_refresh_async,
+            volume,
+            login_item,
+            toggle_ffm_monitor,
+            update_tray,
+            probe_secure_input,
         }
     }
 }
@@ -101,8 +129,13 @@ impl PidWorkerEngineCallbacks for MacOsEngine<LiveMacOsDriver> {
         MacOsEngine::on_window_destroyed(self, pid, handle);
     }
 
-    fn on_main_window_changed(&self, pid: u32, curr_windows: &[ObservedTabWindow]) -> bool {
-        MacOsEngine::on_main_window_changed(self, pid, curr_windows)
+    fn on_main_window_changed(
+        &self,
+        pid: u32,
+        curr_windows: &[ObservedTabWindow],
+        active_main_wid: Option<u32>,
+    ) -> bool {
+        MacOsEngine::on_main_window_changed_with_active(self, pid, curr_windows, active_main_wid)
     }
 
     fn on_native_focus_changed(
@@ -332,32 +365,36 @@ impl MacOsSystemDriver for LiveMacOsDriver {
         });
     }
 
-    fn adjust_volume(&self, _op: VolumeOp) -> Result<(Option<u8>, Option<bool>), PlatformError> {
-        Err(PlatformError::CapabilityUnsupported(Cow::Borrowed(
-            "macOS CoreAudio volume control is scheduled for v0.3.0",
-        )))
+    fn adjust_volume(&self, op: VolumeOp) -> Result<(Option<u8>, Option<bool>), PlatformError> {
+        adjust_default_output_volume_sync(op)
     }
 
-    fn adjust_volume_async(&self, _op: VolumeOp, on_done: VolumeAdjustDoneCb) {
-        on_done(Err(PlatformError::CapabilityUnsupported(Cow::Borrowed(
-            "macOS CoreAudio volume control is scheduled for v0.3.0",
-        ))));
+    fn adjust_volume_async(&self, op: VolumeOp, on_done: VolumeAdjustDoneCb) {
+        self.volume.adjust_async(op, on_done);
     }
 
-    fn set_login_item(&self, _enabled: bool) -> Result<bool, PlatformError> {
-        Err(PlatformError::CapabilityUnsupported(Cow::Borrowed(
-            "macOS SMAppService login-item management is scheduled for v0.3.0",
-        )))
+    fn set_login_item(&self, enabled: bool) -> Result<bool, PlatformError> {
+        set_login_item_sync(enabled)
     }
 
     fn set_login_item_async(
         &self,
-        _enabled: bool,
+        enabled: bool,
         on_done: Box<dyn FnOnce(Result<bool, PlatformError>) + Send>,
     ) {
-        on_done(Err(PlatformError::CapabilityUnsupported(Cow::Borrowed(
-            "macOS SMAppService login-item management is scheduled for v0.3.0",
-        ))));
+        self.login_item.set_enabled_async(enabled, on_done);
+    }
+
+    fn on_focus_follows_mouse_changed(&self, enabled: bool) {
+        (self.toggle_ffm_monitor)(enabled);
+    }
+
+    fn update_tray_state(&self, state: TrayMenuState) {
+        (self.update_tray)(state);
+    }
+
+    fn on_ax_focused_window_changed(&self) {
+        (self.probe_secure_input)();
     }
 
     fn process_start_time_us(&self, pid: u32) -> Option<u64> {

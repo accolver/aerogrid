@@ -1,6 +1,6 @@
 # AeroGrid (`aerogrid`)
 
-> **Status:** Active Implementation — **`v0.1.0` Pure Core + `v0.2.0` macOS Classifier (137 `ax-dumps/`) + `v0.4.0` Pure-Rust Linux X11 Backend** complete and verified (see [TDD.md](./TDD.md) for the canonical Technical Design Document)
+> **Status:** Active Implementation — **`v0.1.0` Pure Core + `v0.2.0` macOS Alpha + `v0.3.0` macOS Beta (CoreAudio/HUDs/Tray/SecureInput/SMAppService, Drag/FFM, 45-Command Parity, L3 Differential Oracle, Packaging) + `v0.4.0` Pure-Rust Linux X11 Backend** implemented (see [TDD.md](./TDD.md) for the canonical Technical Design Document)
 
 **AeroGrid** (`github.com/accolver/aerogrid`) is a single-repository, cross-platform, i3-inspired tiling window manager written in **Rust** that brings the exact tree paradigm, modal keybindings, CLI/IPC workflow, and drop-in `~/.aerospace.toml` configuration of [`nikitabobko/AeroSpace`](https://github.com/nikitabobko/AeroSpace) to **macOS, Linux (X11 & Wayland), and Windows**.
 
@@ -8,10 +8,11 @@
 > ```bash
 > git clone https://github.com/accolver/aerogrid.git && cd aerogrid
 > cargo xtask check                                    # fmt, clippy (-D warnings), DAG/SAST, full tests
-> cargo test --workspace --all-targets --all-features  # L1 proptest, L2 snapshots/dumps, L4 adversarial, Linux L5 Xvfb E2E
+> cargo xtask diff-oracle --rust-only                  # L3 differential oracle corpus + upstream a35cf19 patch SHA-256
+> cargo test --workspace --all-targets --all-features  # L1 proptest, L2 snapshots/dumps, L3 oracle, L4 adversarial, Linux L5 Xvfb E2E
 > ```
-> - **Linux X11 (live today):** Run `cargo run --bin aerospaced -- --backend x11 --display :0` (or against `Xvfb`/`Xephyr`), then control it with `cargo run --bin aerospace -- list-monitors`.
-> - **macOS (today):** Builds cleanly and runs the entire pure core, CLI/UDS `--mock-backend` daemon, and all 137 upstream `ax-dumps/` macOS classifier tests (`cargo test -p aero-classify`). Native live macOS tiling (`aero-backend-macos` via `objc2` / Carbon / Accessibility APIs) is next (`v0.2.0` Slice 2).
+> - **macOS (`v0.3.0` Beta):** Build, linkage-audit, and inside-out sign `AeroSpaceRS.app` via `cargo xtask bundle-macos --release` (supports `--universal <arm64-dir> <x64-dir>`, `--notarize <keychain-profile>`, `--dmg`, `--cask-out`), or run the live L5 macOS E2E harness (`tests/e2e/macos/run_e2e.sh`) on an Accessibility-authorized macOS 13+ host.
+> - **Linux X11 (`v0.4.0`):** Run `cargo run --bin aerospaced -- --backend x11 --display :0` (or against `Xvfb`/`Xephyr`), then control it with `cargo run --bin aerospace -- list-monitors`.
 
 ---
 

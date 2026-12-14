@@ -103,33 +103,7 @@ fn read_env_window_id() -> Result<Option<u64>, String> {
 
 fn collect_stdin(cmd: &CmdArgs) -> Result<String, String> {
     let stdin_is_piped = !io::stdin().is_terminal();
-    let should_read = match cmd {
-        CmdArgs::Workspace {
-            target,
-            explicit_stdin,
-            ..
-        }
-        | CmdArgs::MoveNodeToWorkspace {
-            target,
-            explicit_stdin,
-            ..
-        } if target.is_relative() => match (stdin_is_piped, explicit_stdin) {
-            (true, None) => {
-                return Err(
-                    "When stdin is piped into relative workspace/move-node-to-workspace, explicitly pass --stdin or --no-stdin"
-                        .to_owned(),
-                );
-            }
-            (_, Some(true)) => true,
-            _ => false,
-        },
-        CmdArgs::Eval {
-            use_stdin: true, ..
-        } => true,
-        _ => false,
-    };
-
-    if !should_read {
+    if !cmd.expects_stdin(stdin_is_piped)? {
         return Ok(String::new());
     }
     read_capped_stdin(io::stdin().lock(), MAX_STDIN_LINES, MAX_REQUEST_FRAME_BYTES)
