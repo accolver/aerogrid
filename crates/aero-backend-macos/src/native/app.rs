@@ -667,39 +667,37 @@ fn stop_nsapp_on_main_thread(mtm: MainThreadMarker) {
 /// 3. Persisted `wal_monitors` from `recovery.json`
 ///
 /// # Errors
-/// Returns `Err` without touching `recovery.json` if macOS Accessibility trust is NOT granted (`H4`).
+/// Returns `Ok(MacOsRecoveryOutcome::default())` immediately when `entries` is empty (zero hidden
+/// windows to restore, no TCC trust required). For any non-empty `entries`, returns `Err` without
+/// touching `recovery.json` if macOS Accessibility trust is NOT granted (`H4`).
 pub fn recover_macos_windows_from_wal(
     entries: &[RecoveryEntry],
     wal_monitors: &[MacOsRecoveryMonitor],
     timeout: Duration,
 ) -> Result<MacOsRecoveryOutcome, String> {
-    if !is_accessibility_trusted(false) {
-        return Err(
-            "macOS Accessibility permission (kTCCServiceAccessibility) is not granted for this binary; preserving recovery.json"
-                .to_owned(),
-        );
-    }
-    if entries.is_empty() {
-        return Ok(MacOsRecoveryOutcome::default());
-    }
+    crate::recovery::recover_macos_windows_from_wal_with(
+        entries,
+        || is_accessibility_trusted(false),
+        |non_empty_entries| {
+            // Minimal `NSApplication` check-in (without `app.run()`) when invoked on Main Thread so
+            // `NSScreen::screens(mtm)` returns real `visibleFrame` work areas (`M4`).
+            let mut monitors = if let Some(mtm) = MainThreadMarker::new() {
+                let app = NSApplication::sharedApplication(mtm);
+                let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+                recovery_monitors_from_nsscreens(mtm)
+            } else {
+                Vec::new()
+            };
+            if monitors.is_empty() {
+                monitors = cg_fallback_recovery_monitors();
+            }
+            if monitors.is_empty() {
+                monitors = wal_monitors.to_vec();
+            }
 
-    // Minimal `NSApplication` check-in (without `app.run()`) when invoked on Main Thread so
-    // `NSScreen::screens(mtm)` returns real `visibleFrame` work areas (`M4`).
-    let mut monitors = if let Some(mtm) = MainThreadMarker::new() {
-        let app = NSApplication::sharedApplication(mtm);
-        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        recovery_monitors_from_nsscreens(mtm)
-    } else {
-        Vec::new()
-    };
-    if monitors.is_empty() {
-        monitors = cg_fallback_recovery_monitors();
-    }
-    if monitors.is_empty() {
-        monitors = wal_monitors.to_vec();
-    }
-
-    Ok(recover_macos_entries_parallel(entries, &monitors, timeout))
+            recover_macos_entries_parallel(non_empty_entries, &monitors, timeout)
+        },
+    )
 }
 
 type SharedEngineSlot = Arc<Mutex<Option<Arc<MacOsEngine<LiveMacOsDriver>>>>>;
@@ -1520,4 +1518,15 @@ fn register_display_param_observer(
         )
     };
     vec![tok]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_recover_macos_windows_from_wal_accepts_empty_entries_without_tcc() {
+        let res = recover_macos_windows_from_wal(&[], &[], Duration::from_millis(10));
+        assert_eq!(res, Ok(MacOsRecoveryOutcome::default()));
+    }
 }

@@ -83,6 +83,30 @@ pub enum MacOsRecoveryDecision {
     RestoreTo(Rect),
 }
 
+/// Error returned when macOS WAL recovery has hidden entries to restore but Accessibility trust
+/// (`kTCCServiceAccessibility`) is not granted (`TDD.md §7.3.4`, `H4`).
+pub const ACCESSIBILITY_RECOVERY_DENIED_MSG: &str = "macOS Accessibility permission (kTCCServiceAccessibility) is not granted for this binary; preserving recovery.json";
+
+/// Pure OS-boundary-injectable gating for macOS WAL recovery (`TDD.md §10.2`, `H4`).
+///
+/// Short-circuits empty `entries` before querying Accessibility trust so an empty WAL (zero
+/// tracked hidden windows) is consumed cleanly without touching OS APIs, matching Linux X11
+/// recovery. Any non-empty `entries` slice requires Accessibility trust and fails closed without
+/// invoking `recover`, preserving `recovery.json` untouched.
+pub fn recover_macos_windows_from_wal_with(
+    entries: &[RecoveryEntry],
+    is_trusted: impl FnOnce() -> bool,
+    recover: impl FnOnce(&[RecoveryEntry]) -> MacOsRecoveryOutcome,
+) -> Result<MacOsRecoveryOutcome, String> {
+    if entries.is_empty() {
+        return Ok(MacOsRecoveryOutcome::default());
+    }
+    if !is_trusted() {
+        return Err(ACCESSIBILITY_RECOVERY_DENIED_MSG.to_owned());
+    }
+    Ok(recover(entries))
+}
+
 /// Evaluates idempotent read-before-restore for one macOS WAL [`RecoveryEntry`] (`H8`).
 #[must_use]
 pub fn decide_macos_recovery_action(
@@ -479,5 +503,77 @@ mod tests {
             clamp_restore_rect_to_monitors(Rect::new(3900, 3900, 800, 600), &[zero_mon, m1]),
             Rect::new(1120, 480, 800, 600)
         );
+    }
+
+    #[test]
+    fn wal_recovery_gating_short_circuits_empty_and_fails_closed_when_untrusted() {
+        // 1. Empty WAL returns Ok(default) without querying Accessibility or invoking OS recovery.
+        let mut trusted_called = false;
+        let mut recover_called = false;
+        let empty_res = recover_macos_windows_from_wal_with(
+            &[],
+            || {
+                trusted_called = true;
+                false
+            },
+            |_| {
+                recover_called = true;
+                MacOsRecoveryOutcome {
+                    restored: 99,
+                    ..MacOsRecoveryOutcome::default()
+                }
+            },
+        );
+        assert_eq!(empty_res, Ok(MacOsRecoveryOutcome::default()));
+        assert!(!trusted_called, "empty WAL must not require TCC trust");
+        assert!(!recover_called, "empty WAL must not invoke OS recovery");
+
+        // 2. Non-empty WAL with untrusted process fails closed (H4) without invoking OS recovery.
+        let entry = sample_entry(
+            Rect::new(100, 100, 800, 600),
+            Some(Point::new(1919, 1079)),
+            42,
+        );
+        let mut denied_trusted_called = false;
+        let mut denied_recover_called = false;
+        let denied_res = recover_macos_windows_from_wal_with(
+            std::slice::from_ref(&entry),
+            || {
+                denied_trusted_called = true;
+                false
+            },
+            |_| {
+                denied_recover_called = true;
+                MacOsRecoveryOutcome::default()
+            },
+        );
+        assert_eq!(
+            denied_res,
+            Err(ACCESSIBILITY_RECOVERY_DENIED_MSG.to_owned())
+        );
+        assert!(denied_trusted_called);
+        assert!(
+            !denied_recover_called,
+            "untrusted non-empty WAL must fail closed and preserve recovery.json"
+        );
+
+        // 3. Non-empty WAL with trusted process delegates to OS recovery and propagates outcome.
+        let expected = MacOsRecoveryOutcome {
+            restored: 1,
+            skipped_visible: 0,
+            skipped_stale_pid: 0,
+            failed: 0,
+        };
+        let mut seen_len = 0usize;
+        let ok_res = recover_macos_windows_from_wal_with(
+            std::slice::from_ref(&entry),
+            || true,
+            |slice| {
+                seen_len = slice.len();
+                expected
+            },
+        );
+        assert_eq!(ok_res, Ok(expected));
+        assert_eq!(seen_len, 1);
     }
 }

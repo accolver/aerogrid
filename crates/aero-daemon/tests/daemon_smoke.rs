@@ -460,42 +460,112 @@ fn aerospaced_watchdog_and_cli_recover_windows_handoff_end_to_end() {
     //    Verifies `0600` status-file roundtrip AND automatic temp status-file cleanup!
     let sibling_cli = bin.with_file_name("aerospace");
     if sibling_cli.is_file() {
-        let cli_home = tmp.path().join("cli-home");
-        let cli_state = cli_home.join(".local").join("state");
-        assert!(std::fs::create_dir_all(&cli_state).is_ok());
-        assert!(
-            std::fs::set_permissions(&cli_state, std::fs::Permissions::from_mode(0o700)).is_ok()
-        );
-        let cli_out = Command::new(&sibling_cli)
-            .env("HOME", &cli_home)
-            .env("XDG_STATE_HOME", &cli_state)
-            .env_remove("AEROSPACE_SOCKET")
-            .env_remove("XDG_RUNTIME_DIR")
-            .arg("recover-windows")
-            .output()
-            .unwrap_or_else(|e| panic!("run real aerospace recover-windows failed: {e}"));
-        assert_eq!(
-            cli_out.status.code(),
-            Some(0),
-            "cli stderr: {}",
-            String::from_utf8_lossy(&cli_out.stderr)
-        );
-        let cli_stdout = String::from_utf8_lossy(&cli_out.stdout);
-        assert!(
-            cli_stdout.contains("no WAL found"),
-            "expected status report message via 0600 status file, got: {cli_stdout}"
-        );
-        // Verify CLI RAII guard cleaned up its temporary `recover-*.json` status file!
-        let leftover: Vec<_> = std::fs::read_dir(cli_state.join("aerospace-rs"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("recover-"))
-            .collect();
-        assert_eq!(
-            leftover.len(),
-            0,
-            "CLI must remove temporary status file after reading: {leftover:?}"
-        );
+        verify_cli_recover_windows_handoff(&sibling_cli, tmp.path());
     }
+}
+
+#[cfg(unix)]
+fn verify_cli_recover_windows_handoff(sibling_cli: &std::path::Path, tmp_root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    struct EmptyDirCleanupGuard {
+        path: PathBuf,
+        remove_on_drop: bool,
+    }
+    impl Drop for EmptyDirCleanupGuard {
+        fn drop(&mut self) {
+            if self.remove_on_drop {
+                let _ = std::fs::remove_dir(&self.path);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if std::path::Path::new("/Applications/AeroSpaceRS.app/Contents/Info.plist").is_file() {
+        eprintln!(
+            "NOTE: skipping CLI `aerospace recover-windows` smoke sub-check because \
+             /Applications/AeroSpaceRS.app is installed (would launch installed app via \
+             LaunchServices against the real user WAL)"
+        );
+        return;
+    }
+
+    let cli_home = tmp_root.join("cli-home");
+    let cli_state = cli_home.join(".local").join("state");
+    assert!(std::fs::create_dir_all(&cli_state).is_ok());
+    assert!(std::fs::set_permissions(&cli_state, std::fs::Permissions::from_mode(0o700)).is_ok());
+
+    let mut cmd = Command::new(sibling_cli);
+    cmd.env("HOME", &cli_home)
+        .env("XDG_STATE_HOME", &cli_state)
+        .env_remove("AEROSPACE_SOCKET");
+
+    #[cfg(target_os = "macos")]
+    let status_dir = {
+        cmd.env_remove("XDG_RUNTIME_DIR");
+        aero_ipc::unix_sec::resolve_private_state_dir()
+            .unwrap_or_else(|e| panic!("resolve_private_state_dir failed: {e}"))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let status_dir = {
+        // Set isolated `XDG_RUNTIME_DIR` on non-macOS so `resolve_private_state_dir()` never
+        // falls through to a host `/run/user/$UID` directory on systemd Linux runners.
+        let cli_runtime = cli_home.join("runtime");
+        assert!(std::fs::create_dir_all(&cli_runtime).is_ok());
+        assert!(
+            std::fs::set_permissions(&cli_runtime, std::fs::Permissions::from_mode(0o700)).is_ok()
+        );
+        cmd.env("XDG_RUNTIME_DIR", &cli_runtime);
+        cli_runtime.join("aerospace-rs")
+    };
+
+    let _cleanup_guard = EmptyDirCleanupGuard {
+        path: status_dir.clone(),
+        remove_on_drop: !status_dir.exists(),
+    };
+
+    let child = cmd
+        .arg("recover-windows")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn real aerospace recover-windows failed: {e}"));
+    let child_pid = child.id();
+    let cli_out = child
+        .wait_with_output()
+        .unwrap_or_else(|e| panic!("wait real aerospace recover-windows failed: {e}"));
+    assert_eq!(
+        cli_out.status.code(),
+        Some(0),
+        "cli stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_stdout = String::from_utf8_lossy(&cli_out.stdout);
+    assert!(
+        cli_stdout.contains("no WAL found"),
+        "expected status report message via 0600 status file, got: {cli_stdout}"
+    );
+    // Verify CLI RAII guard cleaned up its temporary `recover-<pid>-*.json` status file!
+    let pid_prefix = format!("recover-{child_pid}-");
+    let read_entries = std::fs::read_dir(&status_dir).unwrap_or_else(|e| {
+        panic!(
+            "expected status directory '{}' to exist after CLI recovery: {e}",
+            status_dir.display()
+        )
+    });
+    let leftover: Vec<_> = read_entries
+        .map(|entry| {
+            entry.unwrap_or_else(|e| {
+                panic!("failed reading status dir '{}': {e}", status_dir.display())
+            })
+        })
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&pid_prefix))
+        .collect();
+    assert_eq!(
+        leftover.len(),
+        0,
+        "CLI must remove temporary status file after reading: {leftover:?}"
+    );
 }

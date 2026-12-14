@@ -45,8 +45,9 @@ pub use keymap::{
 pub use layer_cache::{LAYER_CACHE_TTL_US, WindowLayerCache};
 pub use mailbox::{DrainedWorkerBatch, MAX_CONTROL_OPS, WorkerControlOp, WorkerMailbox};
 pub use recovery::{
-    FALLBACK_MENUBAR_NOTCH_INSET, MIN_VISIBLE_EDGE_PT, MacOsRecoveryDecision, MacOsRecoveryMonitor,
-    MacOsRecoveryOutcome, PARKED_CORNER_PROXIMITY_PT, clamp_restore_rect_to_monitors,
-    decide_macos_recovery_action, is_comfortably_visible_on_monitors,
+    ACCESSIBILITY_RECOVERY_DENIED_MSG, FALLBACK_MENUBAR_NOTCH_INSET, MIN_VISIBLE_EDGE_PT,
+    MacOsRecoveryDecision, MacOsRecoveryMonitor, MacOsRecoveryOutcome, PARKED_CORNER_PROXIMITY_PT,
+    clamp_restore_rect_to_monitors, decide_macos_recovery_action,
+    is_comfortably_visible_on_monitors, recover_macos_windows_from_wal_with,
 };
 pub use tabs::{NativeTabRemapOutcome, NativeTabTracker, ObservedTabWindow};

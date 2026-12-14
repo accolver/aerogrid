@@ -313,6 +313,15 @@ pub fn run_diff_oracle(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn git_in_dir(dir: &str) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["-C", dir]);
+    cmd
+}
+
 fn verify_upstream_checkout_and_apply_patch(
     upstream_dir: &Path,
     patch_path: &Path,
@@ -320,7 +329,19 @@ fn verify_upstream_checkout_and_apply_patch(
 ) -> Result<(), String> {
     let dir_str = upstream_dir.to_string_lossy().into_owned();
     let patch_str = patch_path.to_string_lossy().into_owned();
-    let head = run_cmd_capture("git", &["-C", &dir_str, "rev-parse", "HEAD"])?;
+    let head_out = git_in_dir(&dir_str)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|err| format!("failed to run git rev-parse HEAD: {err}"))?;
+    if !head_out.status.success() {
+        let stderr = String::from_utf8_lossy(&head_out.stderr).trim().to_owned();
+        return Err(format!(
+            "command `git -C {dir_str} rev-parse HEAD` failed ({}): {stderr}",
+            head_out.status
+        ));
+    }
+    let head = String::from_utf8(head_out.stdout)
+        .map_err(|err| format!("non-UTF-8 stdout from `git rev-parse HEAD`: {err}"))?;
     let head_trimmed = head.trim();
     if !head_trimmed.starts_with(expected_commit_prefix) {
         return Err(format!(
@@ -331,26 +352,246 @@ fn verify_upstream_checkout_and_apply_patch(
 
     // Apply patch idempotently ONLY if clean forward apply passes OR exact reverse apply proves
     // this exact patch is already applied (fail loudly on corrupt/mismatched checkouts, `M4`)!
-    let check_forward = Command::new("git")
-        .args(["-C", &dir_str, "apply", "--check", &patch_str])
-        .status()
+    let check_forward = git_in_dir(&dir_str)
+        .args(["apply", "--check", &patch_str])
+        .output()
         .map_err(|err| format!("failed to run git apply --check: {err}"))?;
-    if check_forward.success() {
-        run_cmd("git", &["-C", &dir_str, "apply", &patch_str])?;
+    if check_forward.status.success() {
+        eprintln!("==> git -C {dir_str} apply {patch_str}");
+        let apply_status = git_in_dir(&dir_str)
+            .args(["apply", &patch_str])
+            .status()
+            .map_err(|err| format!("failed to run git apply: {err}"))?;
+        if !apply_status.success() {
+            return Err(format!(
+                "command `git -C {dir_str} apply {patch_str}` exited with {apply_status}"
+            ));
+        }
         return Ok(());
     }
-    let check_reverse = Command::new("git")
-        .args(["-C", &dir_str, "apply", "--reverse", "--check", &patch_str])
-        .status()
+    let check_reverse = git_in_dir(&dir_str)
+        .args(["apply", "--reverse", "--check", &patch_str])
+        .output()
         .map_err(|err| format!("failed to run git apply --reverse --check: {err}"))?;
-    if check_reverse.success() {
+    if check_reverse.status.success() {
         return Ok(());
     }
+    let forward_stderr = String::from_utf8_lossy(&check_forward.stderr)
+        .trim()
+        .to_owned();
+    let reverse_stderr = String::from_utf8_lossy(&check_reverse.stderr)
+        .trim()
+        .to_owned();
     Err(format!(
-        "patch '{}' neither applies cleanly nor matches an already-applied checkout at '{}'",
+        "patch '{}' neither applies cleanly nor matches an already-applied checkout at '{}'\n  \
+         forward check stderr: {forward_stderr}\n  \
+         reverse check stderr: {reverse_stderr}",
         patch_path.display(),
         upstream_dir.display()
     ))
+}
+
+#[cfg(any(target_os = "macos", test))]
+const MAX_PLUGIN_SCAN_DEPTH: usize = 4;
+
+#[cfg(any(target_os = "macos", test))]
+const MAX_SWIFTINTERFACE_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(any(target_os = "macos", test))]
+fn dir_contains_swiftui_macros_plugin(plugins_dir: &Path, remaining_depth: usize) -> bool {
+    let Ok(entries) = fs::read_dir(plugins_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .contains("SwiftUIMacros")
+            && fs::metadata(&path).is_ok()
+        {
+            return true;
+        }
+        // Only descend into real (non-symlink) directories up to `remaining_depth` to avoid
+        // infinite recursion on cyclic symlinks.
+        if remaining_depth > 0
+            && entry.file_type().is_ok_and(|ft| ft.is_dir())
+            && dir_contains_swiftui_macros_plugin(&path, remaining_depth - 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn file_contains_bytes_bounded(path: &Path, needle: &[u8], max_bytes: u64) -> bool {
+    use std::io::Read;
+
+    if needle.is_empty() {
+        return true;
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut limited = file.take(max_bytes);
+    let overlap = needle.len().saturating_sub(1);
+    let mut buf = vec![0u8; 16 * 1024 + overlap];
+    let mut valid_len = 0usize;
+    loop {
+        let Ok(n) = limited.read(&mut buf[valid_len..]) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        let total = valid_len + n;
+        if buf[..total].windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+        if total >= overlap {
+            buf.copy_within((total - overlap)..total, 0);
+            valid_len = overlap;
+        } else {
+            valid_len = total;
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn swiftmodule_dir_references_swiftui_macros(module_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(module_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_interface = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext == "swiftinterface");
+        if !is_interface || !fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        if file_contains_bytes_bounded(&path, b"SwiftUIMacros", MAX_SWIFTINTERFACE_SCAN_BYTES) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn sdk_requires_swiftui_macros(sdk_root: &Path) -> bool {
+    let frameworks = sdk_root.join("System").join("Library").join("Frameworks");
+    for framework in ["SwiftUICore", "SwiftUI"] {
+        let fw_dir = frameworks.join(format!("{framework}.framework"));
+        let module_name = format!("{framework}.swiftmodule");
+        let candidates = [
+            fw_dir
+                .join("Versions")
+                .join("A")
+                .join("Modules")
+                .join(&module_name),
+            fw_dir.join("Modules").join(&module_name),
+        ];
+        if candidates
+            .iter()
+            .any(|dir| swiftmodule_dir_references_swiftui_macros(dir))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure, cross-OS validator for the active macOS Swift developer directory before running
+/// `swift build --product DifferentialOracle`.
+///
+/// - Rejects non-existent `DEVELOPER_DIR` / `xcode-select -p` paths with an actionable message.
+/// - Accepts full Xcode developer directories (`Platforms/MacOSX.platform`) immediately without
+///   probing internal Xcode plugin paths (avoids version-skew fragility in CI).
+/// - On CommandLineTools-only setups (`SDKs/` present, no `Platforms/MacOSX.platform`), fails fast
+///   ONLY when the active macOS SDK references `SwiftUIMacros` and CLT does not ship that plugin.
+#[cfg(any(target_os = "macos", test))]
+pub fn validate_macos_swift_toolchain(
+    dev_dir: &Path,
+    active_sdk: Option<&Path>,
+) -> Result<(), String> {
+    if !dev_dir.is_dir() {
+        return Err(format!(
+            "active macOS developer directory '{}' does not exist (check DEVELOPER_DIR or run \
+             `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`)",
+            dev_dir.display()
+        ));
+    }
+
+    // Full Xcode layout (`.../Xcode.app/Contents/Developer/Platforms/MacOSX.platform`).
+    if dev_dir.join("Platforms").join("MacOSX.platform").is_dir() {
+        return Ok(());
+    }
+
+    // CommandLineTools-only layout: verify whether active SDK needs `SwiftUIMacros` (which ships
+    // in full Xcode.app, not CommandLineTools).
+    if dev_dir.join("SDKs").is_dir() {
+        let plugins_dir = dev_dir
+            .join("usr")
+            .join("lib")
+            .join("swift")
+            .join("host")
+            .join("plugins");
+        if dir_contains_swiftui_macros_plugin(&plugins_dir, MAX_PLUGIN_SCAN_DEPTH) {
+            return Ok(());
+        }
+        let fallback_sdk = dev_dir.join("SDKs").join("MacOSX.sdk");
+        let sdk_path = match active_sdk {
+            Some(sdk) if sdk.is_dir() => sdk,
+            _ => fallback_sdk.as_path(),
+        };
+        if sdk_requires_swiftui_macros(sdk_path) {
+            return Err(format!(
+                "cannot compile upstream AeroSpace AppBundle with CommandLineTools-only toolchain \
+                 '{}': active SDK '{}' requires the `SwiftUIMacros` compiler plugin, which is \
+                 only shipped with full Xcode.app. Install/select full Xcode \
+                 (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` or \
+                 `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`), pass a \
+                 pre-built `--swift-bin <path>`, or run `cargo xtask diff-oracle --rust-only`.",
+                dev_dir.display(),
+                sdk_path.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn preflight_macos_swift_toolchain() -> Result<(), String> {
+    let dev_out = Command::new("xcode-select")
+        .arg("-p")
+        .output()
+        .map_err(|err| format!("failed to run `xcode-select -p`: {err}"))?;
+    if !dev_out.status.success() {
+        let stderr = String::from_utf8_lossy(&dev_out.stderr).trim().to_owned();
+        return Err(format!(
+            "`xcode-select -p` failed ({}): {stderr}",
+            dev_out.status
+        ));
+    }
+    let dev_dir_raw = String::from_utf8_lossy(&dev_out.stdout).trim().to_owned();
+    if dev_dir_raw.is_empty() {
+        return Err(
+            "`xcode-select -p` returned an empty path; select Xcode via `xcode-select -s` or DEVELOPER_DIR"
+                .to_owned(),
+        );
+    }
+    let active_sdk = Command::new("xcrun")
+        .arg("--show-sdk-path")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    validate_macos_swift_toolchain(Path::new(&dev_dir_raw), active_sdk.as_deref())
 }
 
 fn build_upstream_oracle(
@@ -358,6 +599,10 @@ fn build_upstream_oracle(
     upstream_dir: &Path,
     allowlist: &AllowlistDoc,
 ) -> Result<PathBuf, String> {
+    // Run macOS Xcode/CLT preflight BEFORE `git apply` mutates a clean upstream checkout.
+    #[cfg(target_os = "macos")]
+    preflight_macos_swift_toolchain()?;
+
     let patch_path = workspace_root.join(&allowlist.patch_file);
     let dir_str = upstream_dir.to_string_lossy().into_owned();
     verify_upstream_checkout_and_apply_patch(
@@ -439,5 +684,213 @@ mod tests {
             panic!("expected stale allowlist error");
         };
         assert!(stale_err[0].contains("STALE allowlist entry"));
+    }
+
+    #[test]
+    fn validate_macos_swift_toolchain_distinguishes_xcode_clt_and_invalid_dir() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir failed");
+        };
+
+        // 1. Nonexistent developer dir fails with DEVELOPER_DIR guidance.
+        let missing = tmp.path().join("does-not-exist");
+        let Err(err_missing) = validate_macos_swift_toolchain(&missing, None) else {
+            panic!("expected error for nonexistent developer dir");
+        };
+        assert!(err_missing.contains("DEVELOPER_DIR"));
+
+        // 2. Full Xcode layout passes immediately without probing internal plugin directories.
+        let xcode_dev = tmp.path().join("Xcode.app/Contents/Developer");
+        assert!(fs::create_dir_all(xcode_dev.join("Platforms/MacOSX.platform")).is_ok());
+        assert_eq!(validate_macos_swift_toolchain(&xcode_dev, None), Ok(()));
+
+        // 3. CLT-only layout where SDK requires SwiftUIMacros and plugin is absent fails fast.
+        let clt = tmp.path().join("CommandLineTools");
+        let sdk = clt.join("SDKs/MacOSX27.2.sdk");
+        let swiftui_mod = sdk.join(
+            "System/Library/Frameworks/SwiftUICore.framework/Versions/A/Modules/SwiftUICore.swiftmodule",
+        );
+        let plugins_dir = clt.join("usr/lib/swift/host/plugins");
+        assert!(fs::create_dir_all(&swiftui_mod).is_ok());
+        assert!(fs::create_dir_all(&plugins_dir).is_ok());
+        assert!(
+            fs::write(
+                swiftui_mod.join("arm64e-apple-macos.swiftinterface"),
+                "public macro State() = #externalMacro(module: \"SwiftUIMacros\", type: \"StateMacro\")\n"
+            )
+            .is_ok()
+        );
+        let Err(err_clt) = validate_macos_swift_toolchain(&clt, Some(&sdk)) else {
+            panic!("expected error for CLT missing SwiftUIMacros");
+        };
+        assert!(err_clt.contains("SwiftUIMacros"));
+        assert!(err_clt.contains("Xcode.app"));
+        assert!(err_clt.contains("--rust-only"));
+
+        // 4. CLT-only layout where older SDK does NOT reference SwiftUIMacros passes.
+        let old_sdk = clt.join("SDKs/MacOSX15.0.sdk");
+        let old_mod = old_sdk.join(
+            "System/Library/Frameworks/SwiftUI.framework/Versions/A/Modules/SwiftUI.swiftmodule",
+        );
+        assert!(fs::create_dir_all(&old_mod).is_ok());
+        assert!(
+            fs::write(
+                old_mod.join("arm64e-apple-macos.swiftinterface"),
+                "@propertyWrapper public struct State<Value> {}\n"
+            )
+            .is_ok()
+        );
+        assert_eq!(validate_macos_swift_toolchain(&clt, Some(&old_sdk)), Ok(()));
+
+        // 5. Fallback to `SDKs/MacOSX.sdk` when `active_sdk` is `None` or points to missing dir,
+        //    including unversioned `SwiftUI.framework/Modules/SwiftUI.swiftmodule` layout.
+        let fallback_mod = clt.join(
+            "SDKs/MacOSX.sdk/System/Library/Frameworks/SwiftUI.framework/Modules/SwiftUI.swiftmodule",
+        );
+        assert!(fs::create_dir_all(&fallback_mod).is_ok());
+        assert!(
+            fs::write(
+                fallback_mod.join("arm64e-apple-macos.swiftinterface"),
+                "public macro State() = #externalMacro(module: \"SwiftUIMacros\", type: \"StateMacro\")\n"
+            )
+            .is_ok()
+        );
+        assert!(validate_macos_swift_toolchain(&clt, None).is_err());
+        let missing_sdk = tmp.path().join("no-such-sdk");
+        assert!(validate_macos_swift_toolchain(&clt, Some(&missing_sdk)).is_err());
+
+        // 6. Cyclic symlinks and dangling `*SwiftUIMacros*` symlinks in `plugins` never crash or
+        //    falsely satisfy preflight.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            assert!(symlink(&plugins_dir, plugins_dir.join("loop")).is_ok());
+            assert!(
+                symlink(
+                    tmp.path().join("dangling-target"),
+                    plugins_dir.join("libSwiftUIMacros.dylib")
+                )
+                .is_ok()
+            );
+            assert!(validate_macos_swift_toolchain(&clt, Some(&sdk)).is_err());
+            assert!(fs::remove_file(plugins_dir.join("libSwiftUIMacros.dylib")).is_ok());
+        }
+
+        // 7. Invalid UTF-8 bytes preceding `SwiftUIMacros` in a `.swiftinterface` do not abort
+        //    scanning early (raw-byte chunked scan).
+        let binary_sdk = clt.join("SDKs/MacOSX27.2-binary.sdk");
+        let binary_mod = binary_sdk.join(
+            "System/Library/Frameworks/SwiftUICore.framework/Versions/A/Modules/SwiftUICore.swiftmodule",
+        );
+        assert!(fs::create_dir_all(&binary_mod).is_ok());
+        let mut raw_interface = vec![0xFFu8, 0xFE, b'\n'];
+        raw_interface.extend_from_slice(b"public macro State() = #externalMacro(module: \"SwiftUIMacros\", type: \"StateMacro\")\n");
+        assert!(
+            fs::write(
+                binary_mod.join("arm64e-apple-macos.swiftinterface"),
+                &raw_interface
+            )
+            .is_ok()
+        );
+        assert!(validate_macos_swift_toolchain(&clt, Some(&binary_sdk)).is_err());
+
+        // 8. Real `SwiftUIMacros` plugin in a nested subdirectory passes even with MacOSX27.2.sdk.
+        let nested_plugins = plugins_dir.join("nested");
+        assert!(fs::create_dir_all(&nested_plugins).is_ok());
+        assert!(fs::write(nested_plugins.join("libSwiftUIMacros.dylib"), b"").is_ok());
+        assert_eq!(validate_macos_swift_toolchain(&clt, Some(&sdk)), Ok(()));
+    }
+
+    #[test]
+    fn verify_upstream_checkout_and_apply_patch_handles_forward_idempotent_and_conflict() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir failed");
+        };
+        let repo = tmp.path().join("repo");
+        assert!(fs::create_dir_all(&repo).is_ok());
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let run_git = |args: &[&str]| {
+            let output = git_in_dir(&repo_str)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=",
+                    "-c",
+                    "init.templateDir=",
+                ])
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "AeroGrid Test")
+                .env("GIT_AUTHOR_EMAIL", "test@aerogrid.local")
+                .env("GIT_COMMITTER_NAME", "AeroGrid Test")
+                .env("GIT_COMMITTER_EMAIL", "test@aerogrid.local")
+                .output()
+                .unwrap_or_else(|e| panic!("failed running git {args:?}: {e}"));
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        let _ = run_git(&["init", "-b", "main"]);
+        assert!(fs::write(repo.join("sample.txt"), "hello\n").is_ok());
+        let _ = run_git(&["add", "sample.txt"]);
+        let _ = run_git(&["commit", "--no-verify", "-m", "initial"]);
+        let head = run_git(&["rev-parse", "HEAD"]);
+        let prefix = &head[..7];
+
+        let patch_path = tmp.path().join("change.patch");
+        let patch = "\
+diff --git a/sample.txt b/sample.txt
+--- a/sample.txt
++++ b/sample.txt
+@@ -1 +1 @@
+-hello
++patched
+";
+        assert!(fs::write(&patch_path, patch).is_ok());
+
+        // 0. Commit prefix mismatch fails loudly without modifying the working tree.
+        let wrong_prefix = if prefix.starts_with('0') {
+            "fffffff"
+        } else {
+            "0000000"
+        };
+        let Err(mismatch_err) =
+            verify_upstream_checkout_and_apply_patch(&repo, &patch_path, wrong_prefix)
+        else {
+            panic!("expected commit prefix mismatch error");
+        };
+        assert!(mismatch_err.contains(wrong_prefix));
+
+        // 1. Clean forward apply succeeds and modifies working tree.
+        assert_eq!(
+            verify_upstream_checkout_and_apply_patch(&repo, &patch_path, prefix),
+            Ok(())
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("sample.txt")).ok().as_deref(),
+            Some("patched\n")
+        );
+
+        // 2. Re-running on already-applied checkout succeeds idempotently via reverse check.
+        assert_eq!(
+            verify_upstream_checkout_and_apply_patch(&repo, &patch_path, prefix),
+            Ok(())
+        );
+
+        // 3. Corrupt/conflicting checkout fails with both forward and reverse stderr diagnostics.
+        assert!(fs::write(repo.join("sample.txt"), "diverged\n").is_ok());
+        let Err(conflict_err) =
+            verify_upstream_checkout_and_apply_patch(&repo, &patch_path, prefix)
+        else {
+            panic!("expected conflict error on diverged checkout");
+        };
+        assert!(conflict_err.contains("forward check stderr:"));
+        assert!(conflict_err.contains("reverse check stderr:"));
     }
 }
