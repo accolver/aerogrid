@@ -1,6 +1,6 @@
 # AeroGrid (`aerogrid`)
 
-> **Status:** Active Implementation — **`v0.1.0` Pure Core + `v0.2.0` macOS Alpha + `v0.3.0` macOS Beta (CoreAudio/HUDs/Tray/SecureInput/SMAppService, Drag/FFM, 45-Command Parity, L3 Differential Oracle, Packaging) + `v0.4.0` Pure-Rust Linux X11 Backend** implemented (see [TDD.md](./TDD.md) for the canonical Technical Design Document)
+> **Status:** Active Implementation — **`v0.1.0` Pure Core + `v0.2.0` macOS Alpha + `v0.3.0` macOS Beta + `v0.4.0` Linux X11 Production Backend (GA)** implemented and verified (see [TDD.md](./TDD.md) for the canonical Technical Design Document)
 
 **AeroGrid** (`github.com/accolver/aerogrid`) is a single-repository, cross-platform, i3-inspired tiling window manager written in **Rust** that brings the exact tree paradigm, modal keybindings, CLI/IPC workflow, and drop-in `~/.aerospace.toml` configuration of [`nikitabobko/AeroSpace`](https://github.com/nikitabobko/AeroSpace) to **macOS, Linux (X11 & Wayland), and Windows**.
 
@@ -183,6 +183,8 @@ aerogrid/
 ├── bridges/
 │   ├── gnome-shell/                 # EGO-compliant GNOME 46–51 ESM extension (`extension.js`, `compat.js`)
 │   └── kwin-plasma6/                # Plasma 6 KWin `declarativescript` KPackage (`main.qml`, 2 `KWin.DBusCall` slots)
+├── packaging/
+│   └── linux/aerospace.desktop      # Validated XDG Desktop Entry v1.5 XSession launcher
 ├── fixtures/
 │   ├── ax-dumps/                    # 137+ upstream macOS AX JSON5 dumps
 │   ├── x11-dumps/                   # Real X11 property & hints dumps

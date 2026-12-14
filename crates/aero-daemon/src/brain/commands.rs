@@ -695,7 +695,7 @@ impl DaemonBrain {
         explicit_stdin: Option<bool>,
         tx: &ActiveTransaction,
     ) -> CmdStepOutcome {
-        let wk = match self.resolve_required_window(window_id, tx) {
+        let wk = match self.resolve_required_window_allow_unparented(window_id, tx) {
             Ok(wk) => wk,
             Err(err) => return fail_outcome(err),
         };
@@ -927,7 +927,7 @@ impl DaemonBrain {
         window_id: Option<u64>,
         tx: &ActiveTransaction,
     ) -> CmdStepOutcome {
-        let wk = match self.resolve_required_window(window_id, tx) {
+        let wk = match self.resolve_required_window_allow_unparented(window_id, tx) {
             Ok(wk) => wk,
             Err(err) => return fail_outcome(err),
         };
@@ -1772,6 +1772,38 @@ impl DaemonBrain {
     ) -> Result<WindowKey, String> {
         self.resolve_optional_window(explicit_id, tx)?
             .ok_or_else(|| "No window is focused".to_owned())
+    }
+
+    /// Resolves a target window while permitting unparented (`NativeMinimized`) explicit/env
+    /// `--window-id` targets (`v0.4.0 H2`: `_NET_CLOSE_WINDOW` and non-relative `_NET_WM_DESKTOP`).
+    fn resolve_required_window_allow_unparented(
+        &self,
+        explicit_id: Option<u64>,
+        tx: &ActiveTransaction,
+    ) -> Result<WindowKey, String> {
+        if let Some(id) = explicit_id {
+            let wk = self
+                .world
+                .window_by_id(WindowId(id))
+                .ok_or_else(|| format!("Window {id} not found"))?;
+            if self.world.windows()[wk].is_pending_close() {
+                return Err(format!("Window {id} is pending close"));
+            }
+            return Ok(wk);
+        }
+        if let Some(id) = tx.anchor_window {
+            let wk = self.world.window_by_id(id).ok_or_else(|| {
+                format!(
+                    "Invalid window-id {} specified in AEROSPACE_WINDOW_ID",
+                    id.0
+                )
+            })?;
+            if self.world.windows()[wk].is_pending_close() {
+                return Err(format!("Window {} is pending close", id.0));
+            }
+            return Ok(wk);
+        }
+        self.resolve_required_window(None, tx)
     }
 
     fn resolve_workspace(

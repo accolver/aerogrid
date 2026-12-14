@@ -80,6 +80,29 @@ pub fn is_unix_pid_alive(pid: u32) -> bool {
     io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// Sends `SIGTERM` to a specific positive PID (`pid > 0`, never process-group `0` or broadcast `-1`).
+pub fn send_sigterm(pid: u32) -> io::Result<()> {
+    let pid_t = libc::pid_t::try_from(pid).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PID out of positive pid_t range",
+        )
+    })?;
+    if pid_t <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PID must be strictly positive",
+        ));
+    }
+    // SAFETY: `pid_t` is strictly positive (`> 0`), targeting a single OS process with `SIGTERM`.
+    let rc = unsafe { libc::kill(pid_t, libc::SIGTERM) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Resolves a hardened private per-user state directory (strictly ignoring `AEROSPACE_SOCKET`,
 /// `/tmp`, and `$TMPDIR` — `TDD.md §5.2, §10.2`, `AGENTS.md §4`).
 pub fn resolve_private_state_dir() -> io::Result<PathBuf> {
@@ -971,6 +994,22 @@ mod tests {
     fn unix_pid_liveness_detects_self_and_rejects_zero() {
         assert!(is_unix_pid_alive(std::process::id()));
         assert!(!is_unix_pid_alive(0));
+    }
+
+    #[test]
+    fn send_sigterm_rejects_zero_and_overflow_pids() {
+        let zero_err = send_sigterm(0).err();
+        assert_eq!(
+            zero_err.as_ref().map(io::Error::kind),
+            Some(io::ErrorKind::InvalidInput),
+            "send_sigterm(0) must reject process-group broadcast"
+        );
+        let max_err = send_sigterm(u32::MAX).err();
+        assert_eq!(
+            max_err.as_ref().map(io::Error::kind),
+            Some(io::ErrorKind::InvalidInput),
+            "send_sigterm(u32::MAX) must reject -1 broadcast"
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub use backend::{
     ApplyOutcome, CommandToken, DesiredLayoutPlan, FocusOp, HideMethod, NativeWindowStateOp,
     PlatformBackend, PlatformEvent, PointerHit, RecoveryEntry, RestoreSummary, RpcPayload,
     RuntimeBackendConfig, TrayAction, TrayMenuState, VolumeOp, WindowCreationInfo, WindowHideOp,
-    WindowShowMoveOp,
+    WindowShowMoveOp, WorkspaceDesktopSnapshot,
 };
 
 /// Monotonic simulated or injected timestamp in microseconds (TDD.md §3.1).

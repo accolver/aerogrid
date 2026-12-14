@@ -1544,7 +1544,10 @@ impl WorldState {
 
         let dst_root = self.workspaces[dst_ws].root_tiling;
         let new_placement = match self.windows[win].placement {
-            WindowPlacement::Floating { .. } => WindowPlacement::Floating { workspace: dst_ws },
+            WindowPlacement::Floating { .. }
+            | WindowPlacement::NativeMinimized {
+                restore_to: crate::RestorePlacement::Floating,
+            } => WindowPlacement::Floating { workspace: dst_ws },
             WindowPlacement::NativeFullscreen { restore_to, .. } => {
                 WindowPlacement::NativeFullscreen {
                     workspace: dst_ws,

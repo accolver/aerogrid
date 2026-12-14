@@ -45,6 +45,9 @@ atom_manager! {
         _NET_NUMBER_OF_DESKTOPS,
         _NET_DESKTOP_NAMES,
         _NET_WM_DESKTOP,
+        _NET_WORKAREA,
+        _NET_CLOSE_WINDOW,
+        _NET_WM_MOVERESIZE,
 
         // EWMH window types
         _NET_WM_WINDOW_TYPE,
@@ -83,9 +86,12 @@ atom_manager! {
 
 impl X11Atoms {
     /// Returns the list of EWMH atoms actively supported & published via `_NET_SUPPORTED` on root.
+    ///
+    /// Includes `_NET_WORKAREA` strictly when `include_workarea` is `true` (single-monitor setups,
+    /// matching i3 parity `H1`).
     #[must_use]
-    pub fn supported_ewmh_atoms(&self) -> Vec<Atom> {
-        vec![
+    pub fn supported_ewmh_atoms(&self, include_workarea: bool) -> Vec<Atom> {
+        let mut atoms = vec![
             self._NET_SUPPORTED,
             self._NET_SUPPORTING_WM_CHECK,
             self._NET_WM_NAME,
@@ -93,6 +99,12 @@ impl X11Atoms {
             self._NET_CLIENT_LIST,
             self._NET_CLIENT_LIST_STACKING,
             self._NET_ACTIVE_WINDOW,
+            self._NET_NUMBER_OF_DESKTOPS,
+            self._NET_DESKTOP_NAMES,
+            self._NET_CURRENT_DESKTOP,
+            self._NET_WM_DESKTOP,
+            self._NET_CLOSE_WINDOW,
+            self._NET_WM_MOVERESIZE,
             self._NET_WM_WINDOW_TYPE,
             self._NET_WM_WINDOW_TYPE_DESKTOP,
             self._NET_WM_WINDOW_TYPE_DOCK,
@@ -121,7 +133,11 @@ impl X11Atoms {
             self._NET_WM_STRUT,
             self._NET_WM_STRUT_PARTIAL,
             self._GTK_FRAME_EXTENTS,
-        ]
+        ];
+        if include_workarea {
+            atoms.push(self._NET_WORKAREA);
+        }
+        atoms
     }
 }
 

@@ -3482,6 +3482,8 @@ mod tests {
         engine.on_runtime_config_changed(RuntimeBackendConfig {
             automatically_unhide_macos_hidden_apps: true,
             focus_follows_mouse: false,
+            use_physical_preset: false,
+            wm_active: true,
         });
         assert_eq!(
             driver
@@ -3547,6 +3549,8 @@ mod tests {
         engine.on_runtime_config_changed(RuntimeBackendConfig {
             automatically_unhide_macos_hidden_apps: false,
             focus_follows_mouse: false,
+            use_physical_preset: false,
+            wm_active: true,
         });
         let _ = clock.advance_ms(1_000);
         engine.on_app_hidden_state_changed(pid, true);

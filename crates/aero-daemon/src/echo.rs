@@ -698,15 +698,21 @@ impl GeometryEchoFsm {
     }
 
     /// Authoritative OS drag end. Returns `true` if the window was actively being dragged.
+    ///
+    /// Leaves non-`UserManipulating` states (`Hidden`, `Applying`, `Settling`, `Clamped`) untouched
+    /// so a late cancel/end event never clobbers `GeometryState::Hidden` (`v0.4.0 C1`).
     pub fn on_user_drag_ended(&mut self, handle: PlatformWindowHandle, final_rect: Rect) -> bool {
         let Some(entry) = self.windows.get_mut(&handle) else {
             return false;
         };
-        let was_dragging = matches!(entry.state, GeometryState::UserManipulating);
-        entry.state = GeometryState::Idle {
-            last_expected_rect: Some(final_rect),
-        };
-        was_dragging
+        if matches!(entry.state, GeometryState::UserManipulating) {
+            entry.state = GeometryState::Idle {
+                last_expected_rect: Some(final_rect),
+            };
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns `true` if any tracked window is currently in `GeometryState::UserManipulating`.

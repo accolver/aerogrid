@@ -38,7 +38,7 @@ use aero_platform::{
     MonitorInfo, NativeWindowStateOp, PlatformBackend, PlatformError, PlatformEvent,
     PlatformWindowHandle, Point, PointerHit, RecoveryEntry, Rect, RestoreSummary, RpcPayload,
     RuntimeBackendConfig, SimInstant, TrayAction, TrayMenuState, WindowCreationInfo, WindowHideOp,
-    WindowShowMoveOp,
+    WindowShowMoveOp, WorkspaceDesktopSnapshot,
 };
 use smallvec::SmallVec;
 
@@ -74,6 +74,9 @@ pub const HUNG_APP_BACKOFF_US: [u64; 3] = [1_000_000, 2_000_000, 5_000_000];
 /// Click-intent grace window after `LeftMouseDown` so fast trackpad taps (`< 250 ms`) are not
 /// wrongly absorbed by `FocusEchoFsm` while keeping `suppress_from_hiding` intact (`H4`).
 pub const CLICK_INTENT_GRACE_US: u64 = 250_000;
+/// Upper bound on queued Lane-2 transactions accepted from external EWMH pager/client messages
+/// (`AGENTS.md §5.2`, `v0.4.0 M1`).
+const MAX_EXTERNAL_LANE2_QUEUE: usize = 256;
 
 /// Off-Brain async WAL handle-remap request serialized under `PlanCoordinator::stage_lock` (`C5`).
 #[derive(Debug, Clone)]
@@ -176,6 +179,7 @@ pub enum TransactionOrigin {
         window_id: WindowId,
     },
     Internal,
+    InternalActivate(WindowId),
 }
 
 /// Pending async RPC kind awaited by a suspended `ShellTransaction`.
@@ -262,6 +266,9 @@ pub(super) enum ShellFrame {
         saved_last_stdout: String,
         saved_pipe_input: String,
     },
+    ActivateWindow {
+        window_id: WindowId,
+    },
 }
 
 /// Outcome of executing one leaf `CmdArgs` inside an active `ShellTransaction`.
@@ -324,12 +331,18 @@ impl ActiveTransaction {
             TransactionOrigin::Ipc { stdin, .. } => stdin.clone(),
             _ => String::new(),
         };
-        Self {
-            origin: queued.origin,
-            frames: vec![ShellFrame::ExecShell {
+        let initial_frame = match queued.origin {
+            TransactionOrigin::InternalActivate(window_id) => {
+                ShellFrame::ActivateWindow { window_id }
+            }
+            _ => ShellFrame::ExecShell {
                 shell: queued.shell,
                 depth: 0,
-            }],
+            },
+        };
+        Self {
+            origin: queued.origin,
+            frames: vec![initial_frame],
             suspended: None,
             anchor_window: queued.anchor_window,
             anchor_workspace: queued.anchor_workspace,
@@ -423,6 +436,9 @@ pub struct DaemonBrain {
     pub(super) last_left_mouse_up_at: Option<SimInstant>,
     /// Last tray menu snapshot pushed to backend (dirty-diff avoids redundant main-thread updates, `M3`).
     pub(super) last_tray_state: Option<TrayMenuState>,
+    /// Last EWMH desktop/workarea snapshot pushed to Linux X11 backend (dirty-diff avoids redundant
+    /// root/window property churn, `H1`, `M4`).
+    pub(super) last_ewmh_desktops: Option<WorkspaceDesktopSnapshot>,
     /// Windows hidden by a specific plan so `ApplyOutcome::WalFailed` rolls back `hidden_handles`.
     pub(super) plan_hidden_handles: BTreeMap<u64, Vec<PlatformWindowHandle>>,
     /// Latest `plan_id` that touched each handle (gates `WalFailed` rollback against supersession).
@@ -543,6 +559,7 @@ impl DaemonBrain {
             last_left_mouse_down_at: None,
             last_left_mouse_up_at: None,
             last_tray_state: None,
+            last_ewmh_desktops: None,
             plan_hidden_handles: BTreeMap::new(),
             handle_last_plan_id: BTreeMap::new(),
             fired_window_callbacks: BTreeMap::new(),
@@ -569,6 +586,7 @@ impl DaemonBrain {
         let mut brain = brain;
         brain.sync_runtime_backend_config();
         brain.sync_tray_state();
+        brain.sync_ewmh_desktops();
         brain
     }
 
@@ -745,7 +763,7 @@ impl DaemonBrain {
         self.pending_exec_jobs.drain(..).collect()
     }
 
-    /// Synchronizes effective dynamic runtime config toggles (`C4`, `C6`) to the platform backend.
+    /// Synchronizes effective dynamic runtime config toggles (`C4`, `C6`, `H4`, `H1`, `H2`) to the platform backend.
     pub(super) fn sync_runtime_backend_config(&self) {
         self.backend
             .on_runtime_config_changed(RuntimeBackendConfig {
@@ -755,7 +773,82 @@ impl DaemonBrain {
                 focus_follows_mouse: self.enabled
                     && !self.read_only_daemon
                     && self.config.focus_follows_mouse.enabled,
+                // Intentionally NOT gated by `enabled` so `reload-config` while disabled preserves
+                // the updated setting for `enable on` (`H4`).
+                use_physical_preset: self.config.linux.use_physical_preset,
+                wm_active: self.enabled && !self.read_only_daemon,
             });
+    }
+
+    /// True on backends without OS-native fullscreen Spaces (e.g. Linux X11), where the WM must
+    /// hide/unhide `NativeFullscreen` windows across workspace switches and cover them with WAL (`C1`).
+    const fn native_fullscreen_is_wm_managed(&self) -> bool {
+        !matches!(
+            hide_method_for_profile(self.profile),
+            HideMethod::CornerPark
+        )
+    }
+
+    /// Pushes a canonically sorted, dirty-diffed EWMH workspace/desktop/workarea snapshot on Linux
+    /// X11 (`H1`, `M4`, `TDD.md §6.1, §8.2`).
+    pub(super) fn sync_ewmh_desktops(&mut self) {
+        if self.profile != TargetProfile::LinuxX11 {
+            return;
+        }
+        let mut workspace_names: Vec<String> = self
+            .world
+            .workspaces()
+            .values()
+            .map(|w| w.name.as_str().to_owned())
+            .collect();
+        workspace_names.sort();
+        let name_to_idx: BTreeMap<&str, u32> = workspace_names
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| (name.as_str(), u32::try_from(idx).unwrap_or(u32::MAX)))
+            .collect();
+
+        let focused_ws_name = self.world.workspaces()[self.world.global_focus().workspace]
+            .name
+            .as_str();
+        let current_desktop = name_to_idx.get(focused_ws_name).copied().unwrap_or(0);
+
+        let mut window_desktops: Vec<(PlatformWindowHandle, u32)> = self
+            .world
+            .windows()
+            .iter()
+            .filter_map(|(wk, win)| {
+                let handle = win.platform_handle()?;
+                let ws = self.world.window_workspace(wk)?;
+                let ws_name = self.world.workspaces()[ws].name.as_str();
+                let idx = name_to_idx.get(ws_name).copied()?;
+                Some((handle, idx))
+            })
+            .collect();
+        window_desktops.sort_unstable();
+
+        // Single-monitor `_NET_WORKAREA` only; multi-monitor sets `None` so X11 deletes
+        // `_NET_WORKAREA` cleanly (i3 parity, `H1`).
+        let workarea = if self.world.monitor_order().len() == 1 {
+            self.world
+                .monitor_order()
+                .first()
+                .and_then(|&mk| self.world.monitors().get(mk))
+                .map(|m| m.info.work_area)
+        } else {
+            None
+        };
+
+        let next = WorkspaceDesktopSnapshot {
+            workspace_names,
+            current_desktop,
+            window_desktops,
+            workarea,
+        };
+        if self.last_ewmh_desktops.as_ref() != Some(&next) {
+            self.last_ewmh_desktops = Some(next.clone());
+            self.backend.sync_ewmh_desktops(next);
+        }
     }
 
     /// Fire-and-forget `start-at-login` synchronization (`H4`, `H8`).
@@ -1093,6 +1186,7 @@ impl DaemonBrain {
                 self.world.unlock_and_prune_dead_tombstones(&live);
                 self.lock_frozen_handles.clear();
                 self.emit_layout_plan();
+                self.sync_ewmh_desktops();
             }
         }
 
@@ -1304,6 +1398,7 @@ impl DaemonBrain {
         });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn reduce_lane1_event(&mut self, event: PlatformEvent) {
         match event {
             PlatformEvent::ShutdownRequested => self.handle_shutdown_requested(),
@@ -1365,18 +1460,40 @@ impl DaemonBrain {
             }
             PlatformEvent::UserDragStarted { handle, at } => {
                 self.advance_now(at);
-                self.geometry_fsm.on_user_drag_started(handle);
+                // Capture pre-drag clamped rect BEFORE transitioning `GeometryEchoFsm` to `UserManipulating`.
                 self.begin_user_drag_tracking(handle, None);
+                self.geometry_fsm.on_user_drag_started(handle);
             }
             PlatformEvent::UserDragEnded {
                 handle,
                 final_rect,
+                pointer,
                 at,
             } => {
                 self.advance_now(at);
                 if self.geometry_fsm.on_user_drag_ended(handle, final_rect) {
-                    self.commit_user_drag(handle, final_rect, None);
+                    self.commit_user_drag(handle, final_rect, pointer);
                 }
+            }
+            PlatformEvent::ExternalDesktopSwitchRequested { workspace, at } => {
+                self.advance_now(at);
+                self.handle_external_desktop_switch(&workspace);
+            }
+            PlatformEvent::ExternalMoveWindowToDesktopRequested {
+                handle,
+                workspace,
+                at,
+            } => {
+                self.advance_now(at);
+                self.handle_external_move_window_to_desktop(handle, &workspace);
+            }
+            PlatformEvent::ExternalCloseWindowRequested { handle, at } => {
+                self.advance_now(at);
+                self.handle_external_close_window(handle);
+            }
+            PlatformEvent::ExternalActivateWindowRequested { handle, at } => {
+                self.advance_now(at);
+                self.handle_external_activate_window(handle);
             }
             PlatformEvent::ApplyOutcome { outcome, at } => {
                 self.advance_now(at);
@@ -1690,6 +1807,7 @@ impl DaemonBrain {
                     now_ms,
                 }));
         }
+        self.sync_ewmh_desktops();
     }
 
     fn handle_window_focused(
@@ -1796,6 +1914,7 @@ impl DaemonBrain {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_window_state_changed(
         &mut self,
         handle: PlatformWindowHandle,
@@ -1824,7 +1943,12 @@ impl DaemonBrain {
             // Idempotent when already `NativeFullscreen` (prevents follow-up OS event from
             // clobbering `restore_to` after `RpcResult`, `C1`).
             if !matches!(cur_placement, WindowPlacement::NativeFullscreen { .. }) {
-                if self.hidden_handles.remove(&handle) {
+                self.abort_user_drag_for_handle(handle);
+                // On X11 (no native Spaces), a hidden window entering fullscreen on an inactive
+                // workspace MUST remain in `hidden_handles` and WAL (`v0.4.0 C1`).
+                let drop_hidden = !self.native_fullscreen_is_wm_managed()
+                    || self.world.is_workspace_visible(cur_ws);
+                if drop_hidden && self.hidden_handles.remove(&handle) {
                     self.coordinator.forget_handle(handle);
                 }
                 self.last_dispatched_rects.remove(&handle);
@@ -1839,11 +1963,13 @@ impl DaemonBrain {
             }
         } else if is_minimized == Some(true) {
             if !matches!(cur_placement, WindowPlacement::NativeMinimized { .. }) {
+                self.abort_user_drag_for_handle(handle);
                 if self.hidden_handles.remove(&handle) {
                     self.coordinator.forget_handle(handle);
                 }
                 self.last_dispatched_rects.remove(&handle);
                 self.last_dispatched_floating.remove(&handle);
+                self.geometry_fsm.remove_handle(handle);
                 let placement = WindowPlacement::NativeMinimized {
                     restore_to: restore_kind_for(cur_placement),
                 };
@@ -1863,6 +1989,7 @@ impl DaemonBrain {
                 cur_placement,
                 WindowPlacement::Tiling { .. } | WindowPlacement::Floating { .. }
             ) {
+                self.abort_user_drag_for_handle(handle);
                 if self.hidden_handles.remove(&handle) {
                     self.coordinator.forget_handle(handle);
                 }
@@ -1893,6 +2020,9 @@ impl DaemonBrain {
         {
             self.last_dispatched_rects.remove(&handle);
             self.last_dispatched_floating.remove(&handle);
+            if !self.hidden_handles.contains(&handle) {
+                self.geometry_fsm.remove_handle(handle);
+            }
             let placement = restored_placement_for(&self.world, wk, cur_ws);
             let _ =
                 self.world
@@ -2127,6 +2257,91 @@ impl DaemonBrain {
         });
     }
 
+    fn handle_external_desktop_switch(&mut self, workspace: &str) {
+        if !self.enabled
+            || self.read_only_daemon
+            || self.world.is_lock_frozen()
+            || self.lane2_tx_queue.len() >= MAX_EXTERNAL_LANE2_QUEUE
+        {
+            return;
+        }
+        if let Ok(ws_name) = LogicalWorkspaceName::parse(workspace) {
+            self.enqueue_internal_cmd(CmdArgs::Workspace {
+                target: aero_cli_args::WorkspaceTarget::Direct(ws_name),
+                auto_back_and_forth: false,
+                wrap_around: false,
+                fail_if_noop: false,
+                explicit_stdin: None,
+            });
+        }
+    }
+
+    fn handle_external_move_window_to_desktop(
+        &mut self,
+        handle: PlatformWindowHandle,
+        workspace: &str,
+    ) {
+        if !self.enabled
+            || self.read_only_daemon
+            || self.world.is_lock_frozen()
+            || self.lane2_tx_queue.len() >= MAX_EXTERNAL_LANE2_QUEUE
+        {
+            return;
+        }
+        let Some(wk) = self.world.window_by_handle(handle) else {
+            return;
+        };
+        let wid = self.world.windows()[wk].id;
+        if let Ok(ws_name) = LogicalWorkspaceName::parse(workspace) {
+            self.enqueue_internal_cmd(CmdArgs::MoveNodeToWorkspace {
+                target: aero_cli_args::WorkspaceTarget::Direct(ws_name),
+                wrap_around: false,
+                fail_if_noop: false,
+                window_id: Some(wid.0),
+                focus_follows_window: false,
+                explicit_stdin: None,
+            });
+        }
+    }
+
+    fn handle_external_close_window(&mut self, handle: PlatformWindowHandle) {
+        if !self.enabled
+            || self.read_only_daemon
+            || self.world.is_lock_frozen()
+            || self.lane2_tx_queue.len() >= MAX_EXTERNAL_LANE2_QUEUE
+        {
+            return;
+        }
+        let Some(wk) = self.world.window_by_handle(handle) else {
+            return;
+        };
+        let wid = self.world.windows()[wk].id;
+        self.enqueue_internal_cmd(CmdArgs::Close {
+            quit_if_last_window: false,
+            window_id: Some(wid.0),
+        });
+    }
+
+    fn handle_external_activate_window(&mut self, handle: PlatformWindowHandle) {
+        if !self.enabled
+            || self.read_only_daemon
+            || self.world.is_lock_frozen()
+            || self.lane2_tx_queue.len() >= MAX_EXTERNAL_LANE2_QUEUE
+        {
+            return;
+        }
+        let Some(wk) = self.world.window_by_handle(handle) else {
+            return;
+        };
+        let wid = self.world.windows()[wk].id;
+        self.lane2_tx_queue.push_back(QueuedTransaction {
+            origin: TransactionOrigin::InternalActivate(wid),
+            shell: Shell::Empty,
+            anchor_window: Some(wid),
+            anchor_workspace: None,
+        });
+    }
+
     fn urgent_exit_mode_to_main(&mut self) {
         if !self.enabled
             || self.read_only_daemon
@@ -2163,6 +2378,7 @@ impl DaemonBrain {
             });
         }
         self.sync_tray_state();
+        self.sync_ewmh_desktops();
     }
 
     fn handle_tray_toggle_enable(&mut self) {
@@ -2383,6 +2599,7 @@ impl DaemonBrain {
             self.world.refresh_model();
             self.update_prev_live_focus();
             self.emit_layout_plan();
+            self.sync_ewmh_desktops();
         }
         did_work
     }
@@ -2468,6 +2685,18 @@ impl DaemonBrain {
         }
     }
 
+    fn abort_user_drag_for_handle(&mut self, handle: PlatformWindowHandle) {
+        if self
+            .active_user_drag
+            .take_if(|d| d.handle == handle)
+            .is_some()
+        {
+            if let Some(wk) = self.world.window_by_handle(handle) {
+                self.world.set_window_user_manipulating(wk, false);
+            }
+        }
+    }
+
     fn begin_user_drag_tracking(
         &mut self,
         handle: PlatformWindowHandle,
@@ -2528,6 +2757,10 @@ impl DaemonBrain {
             return;
         };
         self.world.set_window_user_manipulating(wk, false);
+        // Never mutate tiling/floating layout when disabled or running in `--read-only` (`v0.4.0 H1`).
+        if !self.enabled || self.read_only_daemon {
+            return;
+        }
         match self.world.windows()[wk].placement() {
             WindowPlacement::Floating { workspace: cur_ws } => {
                 // Reparent floating window by `final_rect.center()` without double-scaling (`H2`).
@@ -2775,7 +3008,67 @@ impl DaemonBrain {
                 depth,
             ),
             ShellFrame::ExecShell { shell, depth } => self.exec_shell_node(tx, shell, depth),
+            ShellFrame::ActivateWindow { window_id } => {
+                self.exec_internal_activate_window(tx, window_id)
+            }
         }
+    }
+
+    fn exec_internal_activate_window(
+        &mut self,
+        tx: &mut ActiveTransaction,
+        window_id: WindowId,
+    ) -> FrameStepControl {
+        if !self.enabled || self.read_only_daemon {
+            return FrameStepControl::Continue;
+        }
+        let Some(wk) = self.world.window_by_id(window_id) else {
+            return FrameStepControl::Continue;
+        };
+        if self.world.windows()[wk].is_pending_close() {
+            return FrameStepControl::Continue;
+        }
+        let prev_focus = self.world.global_focus().window;
+        let prev_mon = self.world.workspaces()[self.world.global_focus().workspace].monitor();
+        let live_handle = self.world.windows()[wk].platform_handle();
+
+        match self.world.windows()[wk].placement() {
+            WindowPlacement::NativeMinimized { .. } => {
+                let target_ws = self.world.global_focus().workspace;
+                let placement = restored_placement_for(&self.world, wk, target_ws);
+                if let Some(h) = live_handle {
+                    self.last_dispatched_rects.remove(&h);
+                    self.last_dispatched_floating.remove(&h);
+                    self.geometry_fsm.remove_handle(h);
+                }
+                let _ =
+                    self.world
+                        .set_window_placement(wk, placement, None, MruPolicy::PromoteToFront);
+            }
+            WindowPlacement::NativeHiddenApp { workspace, .. } => {
+                let placement = restored_placement_for(&self.world, wk, workspace);
+                if let Some(h) = live_handle {
+                    self.last_dispatched_rects.remove(&h);
+                    self.last_dispatched_floating.remove(&h);
+                    self.geometry_fsm.remove_handle(h);
+                }
+                let _ =
+                    self.world
+                        .set_window_placement(wk, placement, None, MruPolicy::PromoteToFront);
+            }
+            _ => {}
+        }
+
+        let _ = self.world.focus_window(wk, false);
+        // Never pre-set `last_dispatched_focus`/`last_observed_native_focus`; force Stage B
+        // `FocusOp { raise: true }` strictly AFTER Stage A maps/unhides (`C3`).
+        if live_handle.is_some() && self.last_dispatched_focus == live_handle {
+            self.last_dispatched_focus = None;
+        }
+        self.world.refresh_model();
+        self.update_prev_live_focus();
+        self.enqueue_focus_change_hooks(prev_focus, prev_mon, tx);
+        FrameStepControl::Continue
     }
 
     fn step_pipe_rest_frame(
@@ -2993,7 +3286,15 @@ impl DaemonBrain {
         }
         self.world.refresh_model();
         self.update_prev_live_focus();
+        self.enqueue_focus_change_hooks(prev_focus, prev_mon, tx);
+    }
 
+    fn enqueue_focus_change_hooks(
+        &self,
+        prev_focus: Option<WindowKey>,
+        prev_mon: aero_core::MonitorKey,
+        tx: &mut ActiveTransaction,
+    ) {
         // Enqueue `on-focus-changed` / `on-focused-monitor-changed` wrapped in `RestoreHookResult`
         // so hook exit codes/stdout NEVER corrupt the caller's `&&`/`||`/`|` control flow (`TDD.md §6.2.2`).
         let new_focus = self.world.global_focus().window;
@@ -3313,8 +3614,11 @@ impl DaemonBrain {
             (NativeWindowStateOp::SetFullscreen(_), true)
                 if !matches!(cur_placement, WindowPlacement::NativeFullscreen { .. }) =>
             {
+                let forget_hidden = !self.native_fullscreen_is_wm_managed()
+                    || self.world.is_workspace_visible(cur_ws);
                 Some((
-                    true,
+                    forget_hidden,
+                    false,
                     WindowPlacement::NativeFullscreen {
                         workspace: cur_ws,
                         restore_to: restore_kind_for(cur_placement),
@@ -3327,6 +3631,7 @@ impl DaemonBrain {
             {
                 Some((
                     false,
+                    false,
                     restored_placement_for(&self.world, window_key, cur_ws),
                     MruPolicy::PromoteToFront,
                 ))
@@ -3335,6 +3640,7 @@ impl DaemonBrain {
                 if !matches!(cur_placement, WindowPlacement::NativeMinimized { .. }) =>
             {
                 Some((
+                    true,
                     true,
                     WindowPlacement::NativeMinimized {
                         restore_to: restore_kind_for(cur_placement),
@@ -3347,18 +3653,28 @@ impl DaemonBrain {
             {
                 Some((
                     false,
+                    true,
                     restored_placement_for(&self.world, window_key, cur_ws),
                     MruPolicy::PreservePosition,
                 ))
             }
             _ => None,
         };
-        if let Some((forget_hidden, placement, mru)) = next {
+        if let Some((forget_hidden, clear_geo_fsm, placement, mru)) = next {
+            if matches!(
+                placement,
+                WindowPlacement::NativeFullscreen { .. } | WindowPlacement::NativeMinimized { .. }
+            ) {
+                self.abort_user_drag_for_handle(live_handle);
+            }
             if forget_hidden && self.hidden_handles.remove(&live_handle) {
                 self.coordinator.forget_handle(live_handle);
             }
             self.last_dispatched_rects.remove(&live_handle);
             self.last_dispatched_floating.remove(&live_handle);
+            if clear_geo_fsm && !self.hidden_handles.contains(&live_handle) {
+                self.geometry_fsm.remove_handle(live_handle);
+            }
             let _ = self
                 .world
                 .set_window_placement(window_key, placement, None, mru);
@@ -3498,6 +3814,7 @@ impl DaemonBrain {
     #[allow(clippy::too_many_lines)]
     fn collect_layout_diff(&mut self, tx_gen: u64) -> LayoutDiffBatch {
         let hide_method = hide_method_for_profile(self.profile);
+        let wm_manages_native_fs = self.native_fullscreen_is_wm_managed();
         let mut diff = LayoutDiffBatch::default();
 
         let mut win_keys: Vec<WindowKey> = self.world.windows().keys().collect();
@@ -3529,6 +3846,9 @@ impl DaemonBrain {
                     ),
                     WindowPlacement::Floating { .. } => {
                         (win.floating_rect.unwrap_or(win.last_restore_rect), true)
+                    }
+                    WindowPlacement::NativeFullscreen { .. } if wm_manages_native_fs => {
+                        (mon_info.rect, false)
                     }
                     _ => continue,
                 };
@@ -3568,10 +3888,12 @@ impl DaemonBrain {
                         cross_dpi_move: false,
                     });
                 }
-            } else if matches!(
+            } else if (matches!(
                 win.placement(),
                 WindowPlacement::Tiling { .. } | WindowPlacement::Floating { .. }
-            ) && !self.hidden_handles.contains(&handle)
+            ) || (wm_manages_native_fs
+                && matches!(win.placement(), WindowPlacement::NativeFullscreen { .. })))
+                && !self.hidden_handles.contains(&handle)
                 && !win.is_pending_native_transition()
             {
                 let restore_rect = win
@@ -3610,6 +3932,9 @@ impl DaemonBrain {
                 } else {
                     None
                 };
+                let win_pid = win.pid;
+                let win_process_start_time = win.process_start_time;
+                self.abort_user_drag_for_handle(handle);
                 self.hidden_handles.insert(handle);
                 self.geometry_fsm.on_hide(handle, tx_gen);
                 if diff.suppress_focus_from_hiding.len() < 8 {
@@ -3625,8 +3950,8 @@ impl DaemonBrain {
                 });
                 diff.recovery_entries.push(RecoveryEntry {
                     handle,
-                    pid: win.pid,
-                    process_start_time: win.process_start_time,
+                    pid: win_pid,
+                    process_start_time: win_process_start_time,
                     restore_rect,
                     parked_corner_pos: park_pos,
                     hide_method,
@@ -3643,12 +3968,21 @@ impl DaemonBrain {
         let mut show_and_move = Vec::new();
         let handles: Vec<PlatformWindowHandle> = self.hidden_handles.iter().copied().collect();
         for handle in handles {
-            let restore_rect = self
-                .world
-                .window_by_handle(handle)
-                .map_or(Rect::new(0, 0, 800, 600), |wk| {
-                    self.world.windows()[wk].last_restore_rect
-                });
+            let restore_rect =
+                self.world
+                    .window_by_handle(handle)
+                    .map_or(Rect::new(0, 0, 800, 600), |wk| {
+                        let win = &self.world.windows()[wk];
+                        if matches!(win.placement(), WindowPlacement::NativeFullscreen { .. }) {
+                            if let Some(ws) = self.world.window_workspace(wk) {
+                                return self.world.monitors()
+                                    [self.world.workspaces()[ws].monitor()]
+                                .info
+                                .rect;
+                            }
+                        }
+                        win.last_restore_rect
+                    });
             let is_floating = self.world.window_by_handle(handle).is_some_and(|wk| {
                 matches!(
                     self.world.windows()[wk].placement(),
@@ -3820,6 +4154,7 @@ impl DaemonBrain {
             });
         }
         self.sync_tray_state();
+        self.sync_ewmh_desktops();
     }
 
     fn handle_background_rpc_result(&mut self, result: Result<RpcPayload, PlatformError>) {

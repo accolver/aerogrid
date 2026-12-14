@@ -14,7 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use aero_backend_linux_x11::atoms::{X11Atoms, intern_all_atoms};
-use aero_backend_linux_x11::icccm::WM_STATE_ICONIC;
+use aero_backend_linux_x11::icccm::{WM_STATE_ICONIC, WM_STATE_NORMAL};
 use aero_backend_linux_x11::keymap::X11Keymap;
 use aero_ipc::ClientRequest;
 use aero_ipc::client::{IpcClient, IpcClientConfig};
@@ -39,16 +39,10 @@ impl ChildGuard {
     }
 
     fn send_sigterm(&self) {
-        let status = Command::new("python3")
-            .args([
-                "-c",
-                "import os, signal, sys; os.kill(int(sys.argv[1]), signal.SIGTERM)",
-                &self.pid().to_string(),
-            ])
-            .status();
+        let res = aero_ipc::unix_sec::send_sigterm(self.pid());
         assert!(
-            status.as_ref().is_ok_and(std::process::ExitStatus::success),
-            "failed to send SIGTERM to pid {}: {status:?}",
+            res.is_ok(),
+            "failed to send SIGTERM to pid {}: {res:?}",
             self.pid()
         );
     }
@@ -845,16 +839,17 @@ async fn l5_x11_sigkill_watchdog_crash_recovery_and_icccm_replace_yield() {
     );
 
     // SIGKILL (`kill -9`) aerospaced! Layer-2 `--watchdog` MUST detect EOF + acquire s.lock +
-    // verify BLAKE3 WAL + remap CrashTarget back to VIEWABLE + remove consumed WAL!
+    // verify BLAKE3 WAL + remap CrashTarget back to VIEWABLE + NormalState + remove consumed WAL!
     daemon1.kill_sigkill();
     assert!(
         poll_until(Duration::from_secs(4), || {
             read_map_state(&conn, win) == MapState::VIEWABLE
+                && read_wm_state_code(&conn, &atoms, win) == Some(WM_STATE_NORMAL)
                 && !has_hidden_atom(&conn, &atoms, win)
                 && !wal1.exists()
         })
         .await,
-        "Layer-2 --watchdog MUST recover hidden window after SIGKILL and prune WAL!"
+        "Layer-2 --watchdog MUST recover hidden window to VIEWABLE + NormalState after SIGKILL and prune WAL!"
     );
 
     // 2. ICCCM `--replace`: Instance A holds WM_S0 & hides `win`; Instance B runs `--replace` ->
@@ -1028,7 +1023,13 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
     );
     let _ = conn.map_window(late_dock);
     let _ = conn.flush();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            read_map_state(&conn, late_dock) == MapState::VIEWABLE
+        })
+        .await,
+        "late_dock must map cleanly before strut property is attached"
+    );
     // Now set the strut AFTER map -> WM must still observe PropertyNotify and relayout!
     let strut = [0u32, 0, 40, 0, 0, 0, 0, 0, 0, 1919, 0, 0];
     let _ = conn.change_property32(
@@ -1098,7 +1099,8 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
         "floating WinA ConfigureRequest must be honored: {:?}",
         read_geom(&conn, win_a)
     );
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Drive a synchronous Brain IPC round-trip and confirm Brain did NOT snap floating WinA back.
+    assert_eq!(ipc_cmd(&sock, &["list-windows", "--all"]).exit_code, 0);
     assert_eq!(
         read_geom(&conn, win_a),
         (120, 140, 500, 350),
@@ -1116,6 +1118,7 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
         "WinA must return to tiled geometry: {:?}",
         read_geom(&conn, win_a)
     );
+    while conn.poll_for_event().ok().flatten().is_some() {}
     let _ = conn.configure_window(
         win_a,
         &ConfigureWindowAux::new()
@@ -1125,7 +1128,22 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
             .height(300),
     );
     let _ = conn.flush();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            while let Ok(Some(ev)) = conn.poll_for_event() {
+                if !ev.server_generated() {
+                    if let Event::ConfigureNotify(cn) = ev {
+                        if cn.window == win_a && cn.x == 960 && cn.y == 40 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        })
+        .await,
+        "re-tiled WinA must receive synthetic ConfigureNotify rejecting hostile ConfigureRequest"
+    );
     assert_eq!(
         read_geom(&conn, win_a),
         (960, 40, 960, 1040),
@@ -1184,15 +1202,28 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
     );
 
     // 6. `move-mouse` + real `EnterNotify` FFM (`H6`): no_operation() bump lets subsequent user
-    //    mouse movement into WinB (left tile, x=0..960) fire FFM cleanly!
+    //    mouse movement into WinB (left tile, x=0..960) fire FFM cleanly once the 120ms layout
+    //    FFM cooldown elapses!
     assert_eq!(
         ipc_cmd(&sock, &["move-mouse", "window-force-center"]).exit_code,
         0
     );
-    tokio::time::sleep(Duration::from_millis(160)).await;
-    inject_xtest_motion(&conn, root, 300, 500);
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            conn.query_pointer(root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|p| p.root_x >= 960 && p.root_y >= 40)
+        })
+        .await,
+        "move-mouse must warp pointer onto WinA (right tile)"
+    );
     assert!(
         poll_until(Duration::from_secs(3), || {
+            // Re-enter WinB from WinA so X11 generates a fresh `EnterNotify(win_b)` once the
+            // 120ms layout FFM cooldown elapses (`H6`).
+            inject_xtest_motion(&conn, root, 1200, 500);
+            inject_xtest_motion(&conn, root, 300, 500);
             read_input_focus(&conn) == win_b
                 && ipc_cmd(&sock, &["list-windows", "--focused"])
                     .stdout
@@ -1250,7 +1281,7 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
         dup_out.as_ref().is_ok_and(|o| o.status.code() == Some(2)),
         "duplicate daemon must exit 2: {dup_out:?}"
     );
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(ipc_cmd(&sock, &["list-windows", "--all"]).exit_code, 0);
     assert_eq!(
         read_map_state(&conn, win_a),
         MapState::UNMAPPED,
@@ -1291,4 +1322,909 @@ fn l5_linux_binary_has_zero_libxcb_and_libxkbcommon_dynamic_links() {
             "aerospaced binary MUST NOT dynamically link '{forbidden}' (TDD.md §8.1, AGENTS.md §4):\n{stdout}"
         );
     }
+}
+
+fn read_cardinal_vec(conn: &RustConnection, win: Window, atom: u32) -> Option<Vec<u32>> {
+    let reply = conn
+        .get_property(false, win, atom, AtomEnum::CARDINAL, 0, 1024)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.type_ == x11rb::NONE {
+        return None;
+    }
+    Some(reply.value32()?.collect())
+}
+
+fn read_atom_vec(conn: &RustConnection, win: Window, atom: u32) -> Option<Vec<u32>> {
+    let reply = conn
+        .get_property(false, win, atom, AtomEnum::ATOM, 0, 256)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.type_ == x11rb::NONE {
+        return None;
+    }
+    Some(reply.value32()?.collect())
+}
+
+fn read_desktop_names(conn: &RustConnection, root: Window, atoms: &X11Atoms) -> Vec<String> {
+    let Some(reply) = conn
+        .get_property(
+            false,
+            root,
+            atoms._NET_DESKTOP_NAMES,
+            atoms.UTF8_STRING,
+            0,
+            4096,
+        )
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        return Vec::new();
+    };
+    reply
+        .value
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
+fn send_root_client_message(
+    conn: &RustConnection,
+    root: Window,
+    target_win: Window,
+    msg_type: u32,
+    data: [u32; 5],
+) {
+    let ev = ClientMessageEvent {
+        response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
+        format: 32,
+        sequence: 0,
+        window: target_win,
+        type_: msg_type,
+        data: ClientMessageData::from(data),
+    };
+    let _ = conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        ev,
+    );
+    let _ = conn.flush();
+}
+
+fn write_ewmh_test_config(dir: &Path) -> PathBuf {
+    let cfg = dir.join("aerospace-ewmh.toml");
+    let toml = r"
+config-version = 2
+persistent-workspaces = ['1', '2', '3']
+[mode.main.binding]
+alt-1 = 'workspace 1'
+alt-2 = 'workspace 2'
+alt-3 = 'workspace 3'
+";
+    assert!(std::fs::write(&cfg, toml).is_ok());
+    cfg
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn l5_x11_ewmh_desktops_workarea_pagers_fullscreen_and_minimize_lifecycle() {
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let sock = tmp.path().join("run").join("s.sock");
+    let wal = tmp.path().join("state").join("recovery.json");
+    let cfg = write_ewmh_test_config(tmp.path());
+
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    wait_for_socket(&sock).await;
+
+    let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
+        panic!("connect failed");
+    };
+    let root = conn.setup().roots[screen_num].root;
+    let Ok(atoms) = intern_all_atoms(&conn) else {
+        panic!("atoms failed");
+    };
+
+    // 1. Single-monitor dock + EWMH desktop properties + 4*N `_NET_WORKAREA` (`H1`, `M4`).
+    let dock = create_top_dock(&conn, root, &atoms, 32, 1919);
+    let win_a = create_test_window(
+        &conn,
+        root,
+        &atoms,
+        "WinA",
+        atoms._NET_WM_WINDOW_TYPE_NORMAL,
+        None,
+        None,
+    );
+    let win_b = create_test_window(
+        &conn,
+        root,
+        &atoms,
+        "WinB",
+        atoms._NET_WM_WINDOW_TYPE_NORMAL,
+        None,
+        None,
+    );
+    assert!(
+        poll_until(Duration::from_secs(4), || {
+            read_geom(&conn, win_a) == (0, 32, 960, 1048)
+                && read_geom(&conn, win_b) == (960, 32, 960, 1048)
+                && read_cardinal_vec(&conn, root, atoms._NET_NUMBER_OF_DESKTOPS) == Some(vec![3])
+                && read_desktop_names(&conn, root, &atoms) == vec!["1", "2", "3"]
+                && read_cardinal_vec(&conn, root, atoms._NET_CURRENT_DESKTOP) == Some(vec![0])
+                && read_cardinal_vec(&conn, win_a, atoms._NET_WM_DESKTOP) == Some(vec![0])
+                && read_cardinal_vec(&conn, root, atoms._NET_WORKAREA)
+                    == Some(vec![
+                        0, 32, 1920, 1048, 0, 32, 1920, 1048, 0, 32, 1920, 1048,
+                    ])
+        })
+        .await,
+        "single-monitor EWMH desktop & 4*N workarea mismatch: num={:?}, names={:?}, wa={:?}",
+        read_cardinal_vec(&conn, root, atoms._NET_NUMBER_OF_DESKTOPS),
+        read_desktop_names(&conn, root, &atoms),
+        read_cardinal_vec(&conn, root, atoms._NET_WORKAREA)
+    );
+    let supported = read_atom_vec(&conn, root, atoms._NET_SUPPORTED).unwrap_or_default();
+    for expected in [
+        atoms._NET_NUMBER_OF_DESKTOPS,
+        atoms._NET_DESKTOP_NAMES,
+        atoms._NET_CURRENT_DESKTOP,
+        atoms._NET_WM_DESKTOP,
+        atoms._NET_WORKAREA,
+        atoms._NET_CLOSE_WINDOW,
+        atoms._NET_WM_MOVERESIZE,
+    ] {
+        assert!(
+            supported.contains(&expected),
+            "_NET_SUPPORTED missing required EWMH atom {expected}"
+        );
+    }
+
+    // 2. Auto-hiding dock unmaps without destroying -> strut removed & workarea expands; re-mapping
+    //    the dock restores the 32px strut & `_NET_WORKAREA` cleanly (`M1`, `M2`, `M4`).
+    let _ = conn.unmap_window(dock);
+    let _ = conn.flush();
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_geom(&conn, win_a) == (0, 0, 960, 1080)
+                && read_cardinal_vec(&conn, root, atoms._NET_WORKAREA)
+                    == Some(vec![0, 0, 1920, 1080, 0, 0, 1920, 1080, 0, 0, 1920, 1080])
+        })
+        .await,
+        "unmapping auto-hide dock must reclaim work area & update _NET_WORKAREA: geom={:?}, wa={:?}",
+        read_geom(&conn, win_a),
+        read_cardinal_vec(&conn, root, atoms._NET_WORKAREA)
+    );
+    let _ = conn.map_window(dock);
+    let _ = conn.flush();
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_geom(&conn, win_a) == (0, 32, 960, 1048)
+                && read_cardinal_vec(&conn, root, atoms._NET_WORKAREA)
+                    == Some(vec![
+                        0, 32, 1920, 1048, 0, 32, 1920, 1048, 0, 32, 1920, 1048,
+                    ])
+        })
+        .await,
+        "re-mapping auto-hide dock must restore 32px top strut & _NET_WORKAREA: geom={:?}, wa={:?}",
+        read_geom(&conn, win_a),
+        read_cardinal_vec(&conn, root, atoms._NET_WORKAREA)
+    );
+    // Unmap dock again so subsequent fullscreen/tile coordinates use full (0, 0, 1920, 1080).
+    let _ = conn.unmap_window(dock);
+    let _ = conn.flush();
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_geom(&conn, win_a) == (0, 0, 960, 1080)
+        })
+        .await
+    );
+
+    // 3. Pager `_NET_CURRENT_DESKTOP` switches workspace; `_NET_WM_DESKTOP` moves window + rejects sticky `0xFFFF_FFFF` (`H2`, `M4`).
+    send_root_client_message(
+        &conn,
+        root,
+        root,
+        atoms._NET_CURRENT_DESKTOP,
+        [1, 0, 0, 0, 0],
+    );
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_cardinal_vec(&conn, root, atoms._NET_CURRENT_DESKTOP) == Some(vec![1])
+                && ipc_cmd(&sock, &["list-workspaces", "--focused"])
+                    .stdout
+                    .trim()
+                    == "2"
+        })
+        .await,
+        "pager _NET_CURRENT_DESKTOP=1 must switch to workspace 2"
+    );
+    send_root_client_message(
+        &conn,
+        root,
+        root,
+        atoms._NET_CURRENT_DESKTOP,
+        [0, 0, 0, 0, 0],
+    );
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_map_state(&conn, win_a) == MapState::VIEWABLE
+                && read_map_state(&conn, win_b) == MapState::VIEWABLE
+        })
+        .await
+    );
+    // Real pager `_NET_WM_DESKTOP = 2` moves WinA to workspace "3" (`M4`)!
+    send_root_client_message(&conn, root, win_a, atoms._NET_WM_DESKTOP, [2, 2, 0, 0, 0]);
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_cardinal_vec(&conn, win_a, atoms._NET_WM_DESKTOP) == Some(vec![2])
+                && read_map_state(&conn, win_a) == MapState::UNMAPPED
+                && ipc_cmd(&sock, &["list-windows", "--workspace", "3"])
+                    .stdout
+                    .contains("WinA")
+        })
+        .await,
+        "pager _NET_WM_DESKTOP=2 must move WinA to workspace 3 (`H2`, `M4`)"
+    );
+    // Move WinA back to desktop 0 (workspace "1") and wait for it to remap in the right tile `[WinB, WinA]`.
+    send_root_client_message(&conn, root, win_a, atoms._NET_WM_DESKTOP, [0, 2, 0, 0, 0]);
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_cardinal_vec(&conn, win_a, atoms._NET_WM_DESKTOP) == Some(vec![0])
+                && read_map_state(&conn, win_a) == MapState::VIEWABLE
+                && read_geom(&conn, win_a) == (960, 0, 960, 1080)
+        })
+        .await,
+        "pager _NET_WM_DESKTOP=0 must move WinA back to workspace 1 (`H2`, `M4`)"
+    );
+    // Reject sticky `0xFFFF_FFFF` on WinA (synchronized via X11Worker `debug-windows` barrier, `M4`).
+    send_root_client_message(
+        &conn,
+        root,
+        win_a,
+        atoms._NET_WM_DESKTOP,
+        [0xFFFF_FFFF, 2, 0, 0, 0],
+    );
+    let _ = conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+    assert_eq!(ipc_cmd(&sock, &["debug-windows"]).exit_code, 0);
+    assert_eq!(
+        read_cardinal_vec(&conn, win_a, atoms._NET_WM_DESKTOP),
+        Some(vec![0]),
+        "sticky 0xFFFF_FFFF _NET_WM_DESKTOP must be rejected and re-asserted (`H2`, `M4`)"
+    );
+
+    // 4. `macos-native-fullscreen on` via CLI IPC -> hides across workspace switch with WAL (`C1`)!
+    // WinA now occupies the right tile `(960, 0, 960, 1080)` after returning to workspace 1.
+    inject_xtest_click(&conn, root, 1200, 300);
+    assert!(poll_until(Duration::from_secs(2), || read_input_focus(&conn) == win_a).await);
+    assert_eq!(
+        ipc_cmd(&sock, &["macos-native-fullscreen", "on"]).exit_code,
+        0
+    );
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_geom(&conn, win_a) == (0, 0, 1920, 1080)
+                && has_state_atom(&conn, &atoms, win_a, atoms._NET_WM_STATE_FULLSCREEN)
+        })
+        .await,
+        "macos-native-fullscreen on must fullscreen WinA to (0,0,1920,1080)"
+    );
+    assert_eq!(ipc_cmd(&sock, &["workspace", "2"]).exit_code, 0);
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_map_state(&conn, win_a) == MapState::UNMAPPED
+                && has_hidden_atom(&conn, &atoms, win_a)
+                && wal.exists()
+        })
+        .await,
+        "X11 NativeFullscreen WinA MUST unmap + write WAL on workspace switch (`C1`)"
+    );
+    assert_eq!(ipc_cmd(&sock, &["workspace", "1"]).exit_code, 0);
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_map_state(&conn, win_a) == MapState::VIEWABLE
+                && read_geom(&conn, win_a) == (0, 0, 1920, 1080)
+        })
+        .await,
+        "switching back must remap NativeFullscreen WinA to full monitor rect (`C1`)"
+    );
+    assert_eq!(
+        ipc_cmd(&sock, &["macos-native-fullscreen", "off"]).exit_code,
+        0
+    );
+    // Exiting native fullscreen appends WinA back into root `[WinB, WinA]` (WinB left, WinA right).
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_geom(&conn, win_b) == (0, 0, 960, 1080)
+                && read_geom(&conn, win_a) == (960, 0, 960, 1080)
+                && !has_state_atom(&conn, &atoms, win_a, atoms._NET_WM_STATE_FULLSCREEN)
+        })
+        .await,
+        "exiting native fullscreen must re-tile [WinB, WinA]: WinB={:?}, WinA={:?}",
+        read_geom(&conn, win_b),
+        read_geom(&conn, win_a)
+    );
+
+    // 5. `macos-native-minimize` via CLI IPC -> UNMAPPED + IconicState + HIDDEN; then pager
+    //    `_NET_ACTIVE_WINDOW(source==2)` unminimizes & focuses WinB (`C2`, `C3`)!
+    inject_xtest_click(&conn, root, 200, 300);
+    assert!(poll_until(Duration::from_secs(2), || read_input_focus(&conn) == win_b).await);
+    assert_eq!(ipc_cmd(&sock, &["macos-native-minimize"]).exit_code, 0);
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_map_state(&conn, win_b) == MapState::UNMAPPED
+                && read_wm_state_code(&conn, &atoms, win_b) == Some(WM_STATE_ICONIC)
+                && has_hidden_atom(&conn, &atoms, win_b)
+        })
+        .await,
+        "macos-native-minimize MUST unmap WinB with IconicState + _NET_WM_STATE_HIDDEN (`C2`)"
+    );
+    send_root_client_message(
+        &conn,
+        root,
+        win_b,
+        atoms._NET_ACTIVE_WINDOW,
+        [2, 0, 0, 0, 0],
+    );
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_map_state(&conn, win_b) == MapState::VIEWABLE
+                && read_wm_state_code(&conn, &atoms, win_b) == Some(WM_STATE_NORMAL)
+                && !has_hidden_atom(&conn, &atoms, win_b)
+                && read_input_focus(&conn) == win_b
+                && read_net_active_window(&conn, root, &atoms) == Some(win_b)
+        })
+        .await,
+        "pager _NET_ACTIVE_WINDOW(source=2) MUST unminimize & focus WinB (`C2`, `C3`)"
+    );
+
+    // 6. Pager `_NET_CLOSE_WINDOW` delivers `WM_DELETE_WINDOW` to WinB (`H2`).
+    while conn.poll_for_event().ok().flatten().is_some() {}
+    send_root_client_message(&conn, root, win_b, atoms._NET_CLOSE_WINDOW, [0, 2, 0, 0, 0]);
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            while let Ok(Some(ev)) = conn.poll_for_event() {
+                if let Event::ClientMessage(cm) = ev {
+                    if cm.window == win_b
+                        && cm.type_ == atoms.WM_PROTOCOLS
+                        && cm.data.as_data32()[0] == atoms.WM_DELETE_WINDOW
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await,
+        "_NET_CLOSE_WINDOW must deliver WM_DELETE_WINDOW to WinB (`H2`)"
+    );
+
+    // 7. Clean standalone SIGTERM deletes root EWMH properties (`H3`).
+    daemon.send_sigterm();
+    assert!(
+        poll_until(Duration::from_secs(3), || daemon.try_wait().is_some()).await,
+        "daemon must exit cleanly after SIGTERM"
+    );
+    assert_eq!(
+        read_atom_vec(&conn, root, atoms._NET_SUPPORTED),
+        None,
+        "clean standalone shutdown MUST delete root _NET_SUPPORTED (`H3`)"
+    );
+    assert_eq!(
+        read_cardinal_vec(&conn, root, atoms._NET_WORKAREA),
+        None,
+        "clean standalone shutdown MUST delete root _NET_WORKAREA (`H3`)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l5_x11_dual_monitor_deletes_net_workarea() {
+    let xvfb = XvfbSession::start(3840, 1080).await;
+    xvfb.configure_dual_monitors();
+
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let sock = tmp.path().join("run").join("s.sock");
+    let wal = tmp.path().join("state").join("recovery.json");
+    let cfg = write_ewmh_test_config(tmp.path());
+
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    wait_for_socket(&sock).await;
+
+    let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
+        panic!("connect failed");
+    };
+    let root = conn.setup().roots[screen_num].root;
+    let Ok(atoms) = intern_all_atoms(&conn) else {
+        panic!("atoms failed");
+    };
+
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_cardinal_vec(&conn, root, atoms._NET_NUMBER_OF_DESKTOPS) == Some(vec![3])
+        })
+        .await
+    );
+    assert_eq!(
+        read_cardinal_vec(&conn, root, atoms._NET_WORKAREA),
+        None,
+        "multi-monitor setup MUST NOT publish _NET_WORKAREA (`H1`, i3 parity)"
+    );
+    let supported = read_atom_vec(&conn, root, atoms._NET_SUPPORTED).unwrap_or_default();
+    assert!(
+        !supported.contains(&atoms._NET_WORKAREA),
+        "multi-monitor _NET_SUPPORTED MUST omit _NET_WORKAREA (`H1`)"
+    );
+
+    daemon.send_sigterm();
+    assert!(poll_until(Duration::from_secs(3), || daemon.try_wait().is_some()).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let sock = tmp.path().join("run").join("s.sock");
+    let wal = tmp.path().join("state").join("recovery.json");
+    let cfg = write_ewmh_test_config(tmp.path());
+
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    wait_for_socket(&sock).await;
+
+    let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
+        panic!("connect failed");
+    };
+    let root = conn.setup().roots[screen_num].root;
+    let Ok(atoms) = intern_all_atoms(&conn) else {
+        panic!("atoms failed");
+    };
+
+    let win_a = create_test_window(
+        &conn,
+        root,
+        &atoms,
+        "WinA",
+        atoms._NET_WM_WINDOW_TYPE_NORMAL,
+        None,
+        None,
+    );
+    let win_b = create_test_window(
+        &conn,
+        root,
+        &atoms,
+        "WinB",
+        atoms._NET_WM_WINDOW_TYPE_NORMAL,
+        Some([10, 10, 8, 12]),
+        None,
+    );
+    assert!(
+        poll_until(Duration::from_secs(4), || {
+            read_geom(&conn, win_a) == (0, 0, 960, 1080)
+                && read_geom(&conn, win_b) == (950, -8, 980, 1100)
+        })
+        .await,
+        "expected initial split: WinA={:?}, WinB={:?}",
+        read_geom(&conn, win_a),
+        read_geom(&conn, win_b)
+    );
+
+    // Sync X server so `_NET_WM_MOVERESIZE` is queued on `aerospaced`'s X11 socket, then run one
+    // `debug-windows` RPC (which `X11Worker` executes strictly AFTER draining all pending X11
+    // events) — a deterministic happens-before barrier with zero pointer-grab contention!
+    let sync_x11_worker = |c: &RustConnection, s: &Path| {
+        let _ = c.get_input_focus().ok().and_then(|ck| ck.reply().ok());
+        assert_eq!(ipc_cmd(s, &["debug-windows"]).exit_code, 0);
+    };
+
+    // 1. Stale/released-button `_NET_WM_MOVERESIZE` on unfocused WinA MUST NOT steal focus from
+    //    WinB (`H1`) and MUST NOT leak pointer grab (`C4`, `M4`).
+    inject_xtest_click(&conn, root, 1400, 500);
+    assert!(
+        poll_until(Duration::from_secs(2), || read_input_focus(&conn) == win_b).await,
+        "clicking WinB must focus WinB before testing released-button _NET_WM_MOVERESIZE"
+    );
+    send_root_client_message(
+        &conn,
+        root,
+        win_a,
+        atoms._NET_WM_MOVERESIZE,
+        [200, 300, 8, 1, 1],
+    );
+    sync_x11_worker(&conn, &sock);
+    assert_eq!(
+        read_input_focus(&conn),
+        win_b,
+        "spoofed/released-button _NET_WM_MOVERESIZE on WinA MUST NOT steal focus from WinB (`H1`, `M4`)"
+    );
+    inject_xtest_click(&conn, root, 200, 300);
+    assert!(
+        poll_until(Duration::from_secs(2), || read_input_focus(&conn) == win_a).await,
+        "released-button _NET_WM_MOVERESIZE must immediately ungrab pointer so clicks focus WinA (`C4`, `M4`)"
+    );
+
+    // 2. Drag-to-resize (`SizeRight` = 3) on WinA by +200px -> WinA widens to 1160px, WinB shrinks to 760px!
+    inject_xtest_motion(&conn, root, 950, 500);
+    let _ = conn.xtest_fake_input(
+        x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
+        1,
+        0,
+        x11rb::NONE,
+        0,
+        0,
+        0,
+    );
+    let _ = conn.flush();
+    send_root_client_message(
+        &conn,
+        root,
+        win_a,
+        atoms._NET_WM_MOVERESIZE,
+        [950, 500, 3, 1, 1],
+    );
+    sync_x11_worker(&conn, &sock);
+    inject_xtest_motion(&conn, root, 1150, 500);
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            read_geom(&conn, win_a).2 >= 1100
+        })
+        .await,
+        "active _NET_WM_MOVERESIZE SizeRight must live-resize WinA: {:?}",
+        read_geom(&conn, win_a)
+    );
+    let _ = conn.xtest_fake_input(
+        x11rb::protocol::xproto::BUTTON_RELEASE_EVENT,
+        1,
+        0,
+        x11rb::NONE,
+        0,
+        0,
+        0,
+    );
+    let _ = conn.flush();
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            let (ax, _, aw, _) = read_geom(&conn, win_a);
+            let (bx, _, bw, _) = read_geom(&conn, win_b);
+            // WinB visible width = bw - 20 (`_GTK_FRAME_EXTENTS` left=10, right=10)
+            ax == 0
+                && (1140..=1180).contains(&aw)
+                && i32::from(bx) + 10 == i32::from(aw)
+                && (i32::from(aw) + i32::from(bw) - 20) == 1920
+        })
+        .await,
+        "drag-to-resize commit must update tiling weights cleanly: WinA={:?}, WinB={:?}, ptr={:?}, focus=0x{:x}, list={:?}",
+        read_geom(&conn, win_a),
+        read_geom(&conn, win_b),
+        conn.query_pointer(root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|p| (p.root_x, p.root_y, u16::from(p.mask))),
+        read_input_focus(&conn),
+        ipc_cmd(&sock, &["list-windows", "--all"]).stdout
+    );
+
+    // 3. Drag-to-swap (`Move` = 8) WinB (with `_GTK_FRAME_EXTENTS`) onto WinA's left tile -> tiles swap!
+    let _ = ipc_cmd(&sock, &["balance-sizes"]);
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            read_geom(&conn, win_a) == (0, 0, 960, 1080)
+                && read_geom(&conn, win_b) == (950, -8, 980, 1100)
+        })
+        .await
+    );
+    inject_xtest_motion(&conn, root, 1400, 500);
+    let _ = conn.xtest_fake_input(
+        x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
+        1,
+        0,
+        x11rb::NONE,
+        0,
+        0,
+        0,
+    );
+    let _ = conn.flush();
+    // Wait for WM's click-to-focus passive GrabButton to focus WinB and replay ButtonPress
+    // (matching a real GTK/Qt client, which only sends `_NET_WM_MOVERESIZE` after receiving the
+    // replayed ButtonPress!).
+    assert!(
+        poll_until(Duration::from_secs(2), || read_input_focus(&conn) == win_b).await,
+        "pressing Button1 on unfocused WinB must focus WinB and replay pointer"
+    );
+    send_root_client_message(
+        &conn,
+        root,
+        win_b,
+        atoms._NET_WM_MOVERESIZE,
+        [1400, 500, 8, 1, 1],
+    );
+    sync_x11_worker(&conn, &sock);
+    inject_xtest_motion(&conn, root, 300, 500);
+    assert!(
+        poll_until(Duration::from_secs(2), || { read_geom(&conn, win_b).0 < 0 }).await,
+        "active _NET_WM_MOVERESIZE Move must move WinB across root: {:?}",
+        read_geom(&conn, win_b)
+    );
+    let _ = conn.xtest_fake_input(
+        x11rb::protocol::xproto::BUTTON_RELEASE_EVENT,
+        1,
+        0,
+        x11rb::NONE,
+        0,
+        0,
+        0,
+    );
+    let _ = conn.flush();
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            // Swapped! WinB (left tile visible 0..960 -> outer -10,-8,980,1100), WinA (right 960..1920)
+            read_geom(&conn, win_b) == (-10, -8, 980, 1100)
+                && read_geom(&conn, win_a) == (960, 0, 960, 1080)
+        })
+        .await,
+        "drag-to-swap commit must swap WinB and WinA preserving _GTK_FRAME_EXTENTS: WinB={:?}, WinA={:?}",
+        read_geom(&conn, win_b),
+        read_geom(&conn, win_a)
+    );
+
+    // 4. `_NET_WM_MOVERESIZE_CANCEL` (11) cancels drag, ungrabs pointer, and restores geometry without swap (`C4`)!
+    inject_xtest_motion(&conn, root, 300, 500);
+    let _ = conn.xtest_fake_input(
+        x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
+        1,
+        0,
+        x11rb::NONE,
+        0,
+        0,
+        0,
+    );
+    let _ = conn.flush();
+    send_root_client_message(
+        &conn,
+        root,
+        win_b,
+        atoms._NET_WM_MOVERESIZE,
+        [300, 500, 8, 1, 1],
+    );
+    sync_x11_worker(&conn, &sock);
+    inject_xtest_motion(&conn, root, 1400, 500);
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            read_geom(&conn, win_b).0 > 500
+        })
+        .await
+    );
+    send_root_client_message(
+        &conn,
+        root,
+        win_b,
+        atoms._NET_WM_MOVERESIZE,
+        [0, 0, 11, 0, 1],
+    );
+    let _ = conn.xtest_fake_input(
+        x11rb::protocol::xproto::BUTTON_RELEASE_EVENT,
+        1,
+        0,
+        x11rb::NONE,
+        0,
+        0,
+        0,
+    );
+    let _ = conn.flush();
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_geom(&conn, win_b) == (-10, -8, 980, 1100)
+                && read_geom(&conn, win_a) == (960, 0, 960, 1080)
+        })
+        .await,
+        "_NET_WM_MOVERESIZE_CANCEL must restore geometry without swapping: WinB={:?}, WinA={:?}",
+        read_geom(&conn, win_b),
+        read_geom(&conn, win_a)
+    );
+
+    daemon.send_sigterm();
+    assert!(poll_until(Duration::from_secs(3), || daemon.try_wait().is_some()).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l5_x11_same_socket_replace_preserves_ewmh_and_recovers_hidden() {
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    // Exact SAME socket and WAL path for Instance A and Instance B (`C5`)!
+    let sock = tmp.path().join("run").join("s.sock");
+    let wal = tmp.path().join("state").join("recovery.json");
+    let cfg = write_ewmh_test_config(tmp.path());
+
+    let mut daemon_a = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    wait_for_socket(&sock).await;
+
+    let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
+        panic!("connect failed");
+    };
+    let root = conn.setup().roots[screen_num].root;
+    let Ok(atoms) = intern_all_atoms(&conn) else {
+        panic!("atoms failed");
+    };
+
+    let win = create_test_window(
+        &conn,
+        root,
+        &atoms,
+        "SameSocketTarget",
+        atoms._NET_WM_WINDOW_TYPE_NORMAL,
+        None,
+        None,
+    );
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            ipc_cmd(&sock, &["list-windows", "--all"])
+                .stdout
+                .contains("SameSocketTarget")
+        })
+        .await
+    );
+    // Hide window on ws1 by switching to ws2.
+    assert_eq!(ipc_cmd(&sock, &["workspace", "2"]).exit_code, 0);
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_map_state(&conn, win) == MapState::UNMAPPED && wal.exists()
+        })
+        .await
+    );
+
+    // Spawn Instance B with `--replace` pointing at the EXACT SAME `--socket` and `--wal-path` (`C5`)!
+    let mut daemon_b = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--replace"]);
+    assert!(
+        poll_until(Duration::from_secs(5), || {
+            daemon_a.try_wait().is_some_and(|st| st.success())
+        })
+        .await,
+        "Instance A must exit 0 cleanly on SelectionClear during same-socket --replace (`C5`)"
+    );
+    wait_for_socket(&sock).await;
+
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_map_state(&conn, win) == MapState::VIEWABLE
+                && read_wm_state_code(&conn, &atoms, win) == Some(WM_STATE_NORMAL)
+                && ipc_cmd(&sock, &["list-windows", "--all"])
+                    .stdout
+                    .contains("SameSocketTarget")
+        })
+        .await,
+        "Instance B must bind same socket, adopt restored window, and serve IPC (`C5`)"
+    );
+    // Verify Instance A did NOT delete Instance B's root EWMH properties on SelectionClear (`H3`)!
+    let check_win = conn
+        .get_property(
+            false,
+            root,
+            atoms._NET_SUPPORTING_WM_CHECK,
+            AtomEnum::WINDOW,
+            0,
+            1,
+        )
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32()?.next());
+    assert!(
+        check_win.is_some_and(|w| w != x11rb::NONE),
+        "Instance B's _NET_SUPPORTING_WM_CHECK must remain intact after Instance A SelectionClear (`H3`)"
+    );
+    assert!(
+        read_atom_vec(&conn, root, atoms._NET_SUPPORTED).is_some(),
+        "Instance B's _NET_SUPPORTED must remain intact after Instance A SelectionClear (`H3`)"
+    );
+
+    daemon_b.send_sigterm();
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            daemon_b.try_wait().is_some_and(|st| st.success())
+        })
+        .await,
+        "Instance B must exit 0 cleanly after SIGTERM"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l5_x11_live_use_physical_preset_reload() {
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let sock = tmp.path().join("run").join("s.sock");
+    let wal = tmp.path().join("state").join("recovery.json");
+    let cfg = tmp.path().join("aerospace-preset.toml");
+    let initial_toml = r"
+config-version = 2
+[key-mapping]
+preset = 'dvorak'
+[os.linux.key-mapping]
+use-physical-preset = false
+[mode.main.binding]
+alt-s = 'workspace 2'
+";
+    assert!(std::fs::write(&cfg, initial_toml).is_ok());
+
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    wait_for_socket(&sock).await;
+
+    let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
+        panic!("connect failed");
+    };
+    let root = conn.setup().roots[screen_num].root;
+    let Ok(atoms) = intern_all_atoms(&conn) else {
+        panic!("atoms failed");
+    };
+    let _win = create_test_window(
+        &conn,
+        root,
+        &atoms,
+        "PresetBarrier",
+        atoms._NET_WM_WINDOW_TYPE_NORMAL,
+        None,
+        None,
+    );
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            ipc_cmd(&sock, &["list-windows", "--all"])
+                .stdout
+                .contains("PresetBarrier")
+        })
+        .await
+    );
+    let live_keymap = X11Keymap::load_live(&conn);
+
+    // With `use-physical-preset = false` (default Linux XKB), logical `alt-s` fires on XKB keysym `s`!
+    inject_xtest_chord(&conn, &live_keymap, true, xkeysym::key::s);
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            ipc_cmd(&sock, &["list-workspaces", "--focused"])
+                .stdout
+                .trim()
+                == "2"
+        })
+        .await,
+        "logical alt-s must switch to workspace 2 when use-physical-preset = false"
+    );
+
+    // Reset to workspace 1, flip `use-physical-preset = true` in TOML, and `reload-config` live (`H4`)!
+    // Under Dvorak preset, logical `s` maps to ANSI physical `;` (`semicolon`), so XKB keysym `;`
+    // MUST now trigger `workspace 2` on the QWERTY Xvfb keymap!
+    assert_eq!(ipc_cmd(&sock, &["workspace", "1"]).exit_code, 0);
+    let updated_toml =
+        initial_toml.replace("use-physical-preset = false", "use-physical-preset = true");
+    assert!(std::fs::write(&cfg, updated_toml).is_ok());
+    let reload = ipc_cmd(&sock, &["reload-config"]);
+    assert_eq!(reload.exit_code, 0, "reload stderr: {}", reload.stderr);
+    // Happens-before barrier (`M4`): wait for `X11Worker` to apply `UpdateRuntimeConfig` +
+    // `SetActiveBindings` before injecting `alt+;`!
+    let _ = conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+    assert_eq!(ipc_cmd(&sock, &["debug-windows"]).exit_code, 0);
+
+    inject_xtest_chord(&conn, &live_keymap, true, xkeysym::key::semicolon);
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            ipc_cmd(&sock, &["list-workspaces", "--focused"])
+                .stdout
+                .trim()
+                == "2"
+        })
+        .await,
+        "after live reload-config with use-physical-preset = true (dvorak), physical semicolon must trigger alt-s (`H4`)"
+    );
+
+    daemon.send_sigterm();
+    assert!(poll_until(Duration::from_secs(3), || daemon.try_wait().is_some()).await);
 }

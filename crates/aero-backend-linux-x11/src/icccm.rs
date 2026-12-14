@@ -179,7 +179,7 @@ pub fn acquire_wm_ownership(
         AtomEnum::WINDOW,
         &[wm_check_win],
     )?;
-    let supported = atoms.supported_ewmh_atoms();
+    let supported = atoms.supported_ewmh_atoms(false);
     conn.change_property32(
         PropMode::REPLACE,
         root,
@@ -887,6 +887,14 @@ pub enum IcccmFocusResult {
     PendingGloballyActive(Window),
 }
 
+/// Result of [`apply_icccm_focus`] paired with the 64-bit X11 sequence number of the
+/// `SetInputFocus` / `WM_TAKE_FOCUS` request so stale pre-transition `FocusIn` events are dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedIcccmFocus {
+    pub result: IcccmFocusResult,
+    pub request_seq: Option<u64>,
+}
+
 /// Executes ICCCM §4.1.7 focus transfer across all 4 focus models using a real server timestamp.
 ///
 /// When `target` is `None`, focuses the mapped `INPUT_ONLY` `wm_check_win` (never unmapped ->
@@ -901,35 +909,65 @@ pub fn apply_icccm_focus<C: Connection>(
     target: Option<(Window, X11FocusModel)>,
     timestamp: Timestamp,
     park_fallback_if_no_input: bool,
-) -> IcccmFocusResult {
+) -> AppliedIcccmFocus {
     let Some((win, model)) = target else {
-        let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, wm_check_win, timestamp);
+        let request_seq = conn
+            .set_input_focus(InputFocus::POINTER_ROOT, wm_check_win, timestamp)
+            .ok()
+            .map(|c| c.sequence_number());
         set_net_active_window(conn, root, atoms, x11rb::NONE);
-        return IcccmFocusResult::Immediate(None);
+        return AppliedIcccmFocus {
+            result: IcccmFocusResult::Immediate(None),
+            request_seq,
+        };
     };
 
     match model {
         X11FocusModel::NoInput => {
-            if park_fallback_if_no_input {
-                let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, wm_check_win, timestamp);
+            let request_seq = if park_fallback_if_no_input {
+                let seq = conn
+                    .set_input_focus(InputFocus::POINTER_ROOT, wm_check_win, timestamp)
+                    .ok()
+                    .map(|c| c.sequence_number());
                 set_net_active_window(conn, root, atoms, x11rb::NONE);
+                seq
+            } else {
+                None
+            };
+            AppliedIcccmFocus {
+                result: IcccmFocusResult::Immediate(None),
+                request_seq,
             }
-            IcccmFocusResult::Immediate(None)
         }
         X11FocusModel::Passive => {
-            let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, timestamp);
+            let request_seq = conn
+                .set_input_focus(InputFocus::POINTER_ROOT, win, timestamp)
+                .ok()
+                .map(|c| c.sequence_number());
             set_net_active_window(conn, root, atoms, win);
-            IcccmFocusResult::Immediate(Some(win))
+            AppliedIcccmFocus {
+                result: IcccmFocusResult::Immediate(Some(win)),
+                request_seq,
+            }
         }
         X11FocusModel::LocallyActive => {
-            let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, timestamp);
-            send_wm_take_focus(conn, atoms, win, timestamp);
+            let request_seq = conn
+                .set_input_focus(InputFocus::POINTER_ROOT, win, timestamp)
+                .ok()
+                .map(|c| c.sequence_number());
+            let _ = send_wm_take_focus(conn, atoms, win, timestamp);
             set_net_active_window(conn, root, atoms, win);
-            IcccmFocusResult::Immediate(Some(win))
+            AppliedIcccmFocus {
+                result: IcccmFocusResult::Immediate(Some(win)),
+                request_seq,
+            }
         }
         X11FocusModel::GloballyActive => {
-            send_wm_take_focus(conn, atoms, win, timestamp);
-            IcccmFocusResult::PendingGloballyActive(win)
+            let request_seq = send_wm_take_focus(conn, atoms, win, timestamp);
+            AppliedIcccmFocus {
+                result: IcccmFocusResult::PendingGloballyActive(win),
+                request_seq,
+            }
         }
     }
 }
@@ -950,7 +988,7 @@ fn send_wm_take_focus<C: Connection>(
     atoms: &X11Atoms,
     win: Window,
     timestamp: Timestamp,
-) {
+) -> Option<u64> {
     let msg = ClientMessageEvent {
         response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
         format: 32,
@@ -959,7 +997,9 @@ fn send_wm_take_focus<C: Connection>(
         type_: atoms.WM_PROTOCOLS,
         data: ClientMessageData::from([atoms.WM_TAKE_FOCUS, timestamp, 0, 0, 0]),
     };
-    let _ = conn.send_event(false, win, EventMask::NO_EVENT, msg);
+    conn.send_event(false, win, EventMask::NO_EVENT, msg)
+        .ok()
+        .map(|c| c.sequence_number())
 }
 
 /// Closes a client cleanly via ICCCM `WM_DELETE_WINDOW` when supported, or `kill_client` fallback.

@@ -1652,47 +1652,53 @@ impl WorldState {
         }
     }
 
-    /// Marks `win` as `PendingClose`, saves `last_closed_origin`, and immediately repairs
-    /// `global_focus.window` to the next non-`PendingClose` MRU window (TDD.md §3.1).
+    /// Marks `win` as `PendingClose`, saves `last_closed_origin` (when attached to a workspace),
+    /// and immediately repairs `global_focus.window` to the next non-`PendingClose` MRU window (TDD.md §3.1).
     pub fn mark_pending_close(&mut self, win: WindowKey, deadline: SimInstant) {
-        let Some(ws) = self.window_workspace(win) else {
+        if !self.windows.contains_key(win) {
             return;
-        };
-        let rect = self
-            .windows
-            .get(win)
-            .and_then(|w| {
-                w.last_virtual_rect
-                    .or(w.floating_rect)
-                    .or(w.last_physical_rect)
-            })
-            .unwrap_or_default();
-        let (parent_container, child_index) = match self.windows.get(win).map(|w| w.placement) {
-            Some(WindowPlacement::Tiling { parent }) => {
-                let idx = self
-                    .containers
-                    .get(parent)
-                    .and_then(|c| {
-                        c.children
-                            .iter()
-                            .position(|&ch| ch == TilingChild::Window(win))
-                    })
-                    .unwrap_or(0);
-                (Some(parent), idx)
+        }
+        let ws = self.window_workspace(win);
+        if let Some(ws) = ws {
+            let rect = self
+                .windows
+                .get(win)
+                .and_then(|w| {
+                    w.last_virtual_rect
+                        .or(w.floating_rect)
+                        .or(w.last_physical_rect)
+                })
+                .unwrap_or_default();
+            let (parent_container, child_index) = match self.windows.get(win).map(|w| w.placement) {
+                Some(WindowPlacement::Tiling { parent }) => {
+                    let idx = self
+                        .containers
+                        .get(parent)
+                        .and_then(|c| {
+                            c.children
+                                .iter()
+                                .position(|&ch| ch == TilingChild::Window(win))
+                        })
+                        .unwrap_or(0);
+                    (Some(parent), idx)
+                }
+                _ => (None, 0),
+            };
+            if let Some(w_node) = self.windows.get_mut(win) {
+                w_node.pending_transition = Some(PendingTransition::PendingClose { deadline });
             }
-            _ => (None, 0),
-        };
-
-        if let Some(w_node) = self.windows.get_mut(win) {
+            self.last_closed_origin = Some(LastClosedOrigin {
+                workspace: ws,
+                rect,
+                parent_container,
+                child_index,
+            });
+            ws_key_mark_dirty(self, ws);
+        } else if let Some(w_node) = self.windows.get_mut(win) {
+            // Unparented windows (`NativeMinimized`) still record `PendingClose` so duplicate
+            // `close --window-id` / `_NET_CLOSE_WINDOW` dispatches are guarded (`v0.4.0 M3`).
             w_node.pending_transition = Some(PendingTransition::PendingClose { deadline });
         }
-        self.last_closed_origin = Some(LastClosedOrigin {
-            workspace: ws,
-            rect,
-            parent_container,
-            child_index,
-        });
-        ws_key_mark_dirty(self, ws);
 
         if self.global_focus.window == Some(win) {
             self.global_focus.window =

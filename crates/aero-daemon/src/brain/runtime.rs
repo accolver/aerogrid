@@ -173,7 +173,12 @@ impl DaemonHandle {
     /// non-blocking `try_send` (`H5`).
     pub fn send_platform_event_from_os_thread(&self, event: PlatformEvent) {
         match event {
-            PlatformEvent::PointerMoved { .. } | PlatformEvent::WindowGeometryObserved { .. } => {
+            PlatformEvent::PointerMoved { .. }
+            | PlatformEvent::WindowGeometryObserved { .. }
+            | PlatformEvent::ExternalDesktopSwitchRequested { .. }
+            | PlatformEvent::ExternalMoveWindowToDesktopRequested { .. }
+            | PlatformEvent::ExternalCloseWindowRequested { .. }
+            | PlatformEvent::ExternalActivateWindowRequested { .. } => {
                 let _ = self.tx.try_send(ActorMsg::PlatformEvent(event));
             }
             causal => {

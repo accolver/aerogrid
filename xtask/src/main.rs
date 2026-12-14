@@ -364,6 +364,7 @@ fn run_verify_deps() -> Result<(), String> {
     violations.extend(verify_pure_crate_targets_and_zero_unsafe(&metadata));
     violations.extend(verify_clippy_ban_configs(&metadata.workspace_root));
     violations.extend(verify_unsafe_safety_comments(&metadata.workspace_root));
+    violations.extend(verify_linux_desktop_entry(&metadata.workspace_root));
 
     if violations.is_empty() {
         println!(
@@ -941,6 +942,117 @@ fn extract_forbid_args(attr_tokens: &[Token], out: &mut BTreeSet<String>) {
     if !current.is_empty() {
         out.insert(current);
     }
+}
+
+fn verify_linux_desktop_entry(workspace_root: &Path) -> Vec<String> {
+    let desktop_path = workspace_root.join("packaging/linux/aerospace.desktop");
+    match fs::read_to_string(&desktop_path) {
+        Ok(content) => validate_xdg_desktop_entry(&content)
+            .into_iter()
+            .map(|msg| format!("{}: {msg}", desktop_path.display()))
+            .collect(),
+        Err(err) => vec![format!(
+            "missing required X11 xsession desktop entry {}: {err}",
+            desktop_path.display()
+        )],
+    }
+}
+
+/// Validates XDG Desktop Entry Specification v1.5 compliance for `/usr/share/xsessions/*.desktop`
+/// (`v0.4.0 M5`).
+fn validate_xdg_desktop_entry(content: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut in_desktop_entry = false;
+    let mut seen_header = false;
+    let mut keys: BTreeMap<String, String> = BTreeMap::new();
+
+    for (idx, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if line == "[Desktop Entry]" {
+                if seen_header {
+                    errors.push(format!(
+                        "line {}: duplicate [Desktop Entry] header",
+                        idx + 1
+                    ));
+                }
+                seen_header = true;
+                in_desktop_entry = true;
+            } else {
+                if !seen_header {
+                    errors.push(format!(
+                        "line {}: group header '{line}' appears before required first [Desktop Entry] group",
+                        idx + 1
+                    ));
+                }
+                in_desktop_entry = false;
+            }
+            continue;
+        }
+        if !seen_header {
+            errors.push(format!(
+                "line {}: key/value appears before [Desktop Entry] header",
+                idx + 1
+            ));
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            errors.push(format!("line {}: malformed entry (missing '=')", idx + 1));
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if keys.insert(key.to_owned(), val.to_owned()).is_some() {
+            errors.push(format!("line {}: duplicate key '{key}'", idx + 1));
+        }
+    }
+
+    if !seen_header {
+        errors.push("missing required [Desktop Entry] group header".to_owned());
+        return errors;
+    }
+
+    match keys.get("Type").map(String::as_str) {
+        Some("Application") => {}
+        Some(other) => errors.push(format!(
+            "Type must be 'Application' per XDG Desktop Entry Spec v1.5 (got '{other}')"
+        )),
+        None => errors.push("missing required key 'Type=Application'".to_owned()),
+    }
+    if keys.get("Name").is_none_or(String::is_empty) {
+        errors.push("missing or empty required key 'Name'".to_owned());
+    }
+    match keys.get("Exec").map(String::as_str) {
+        Some(exec) if exec.starts_with("aerospaced ") && exec.contains("--backend x11") => {}
+        Some(other) => errors.push(format!(
+            "Exec must launch 'aerospaced --backend x11' (got '{other}')"
+        )),
+        None => errors.push("missing required key 'Exec'".to_owned()),
+    }
+    match keys.get("TryExec").map(String::as_str) {
+        Some("aerospaced") => {}
+        Some(other) => errors.push(format!("TryExec must be 'aerospaced' (got '{other}')")),
+        None => errors.push("missing required key 'TryExec=aerospaced'".to_owned()),
+    }
+    for list_key in ["DesktopNames", "Keywords"] {
+        if let Some(val) = keys.get(list_key) {
+            if !val.ends_with(';') || val.len() <= 1 || val.starts_with(';') || val.contains(";;") {
+                errors.push(format!(
+                    "XDG list key '{list_key}' must contain non-empty ';'-terminated segments (got '{val}')"
+                ));
+            }
+        }
+    }
+    if keys.contains_key("Encoding") {
+        errors.push("deprecated XDG key 'Encoding' must not be present".to_owned());
+    }
+    errors
 }
 
 fn verify_unsafe_safety_comments(workspace_root: &Path) -> Vec<String> {
@@ -1668,5 +1780,39 @@ pub fn ok_multiline_attr_and_raw_ident() {
         let bad_tree = "aero-watchdog v0.1.0\ntokio v1.43.0\nobjc2-app-kit v0.3.0\naero-backend-macos v0.1.0\n";
         let violations = verify_watchdog_tree_output(bad_tree);
         assert_eq!(violations.len(), 3, "got: {violations:?}");
+    }
+
+    #[test]
+    fn xdg_desktop_entry_validator_checks_live_file_and_rejects_spec_violations() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir.parent().unwrap_or(manifest_dir);
+        assert_eq!(
+            verify_linux_desktop_entry(workspace_root),
+            Vec::<String>::new(),
+            "live packaging/linux/aerospace.desktop must satisfy XDG Desktop Entry Spec v1.5"
+        );
+
+        let bad = "[Other]\nFoo=Bar\n[Desktop Entry]\nName=AeroGrid\nType=XSession\nExec=aerospace\nDesktopNames=;;\nEncoding=UTF-8\n";
+        let errs = validate_xdg_desktop_entry(bad);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("appears before required first [Desktop Entry]")),
+            "errs={errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("Type must be 'Application'")),
+            "errs={errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("Exec must launch")),
+            "errs={errs:?}"
+        );
+        assert!(errs.iter().any(|e| e.contains("TryExec")), "errs={errs:?}");
+        assert!(
+            errs.iter().any(|e| e.contains("DesktopNames")),
+            "errs={errs:?}"
+        );
+        assert!(errs.iter().any(|e| e.contains("Encoding")), "errs={errs:?}");
     }
 }

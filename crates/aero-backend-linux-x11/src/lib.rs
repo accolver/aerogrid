@@ -7,6 +7,7 @@
 
 pub mod atoms;
 pub mod backend;
+pub mod drag;
 pub mod icccm;
 pub mod keymap;
 pub mod monitors;

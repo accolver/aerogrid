@@ -108,13 +108,37 @@ pub enum NativeWindowStateOp {
 }
 
 /// Dynamic runtime settings propagated from `DaemonBrain` to `PlatformBackend` across startup,
-/// `reload-config`, and `enable on|off` (`TDD.md §6.1, §7.3`).
+/// `reload-config`, and `enable on|off` (`TDD.md §6.1, §7.3, §8.2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct RuntimeBackendConfig {
     /// Effective macOS auto-unhide toggle (`enabled && !read_only && config.automatically_unhide_macos_hidden_apps`).
     pub automatically_unhide_macos_hidden_apps: bool,
     /// Effective global `MouseMoved` / FFM monitor toggle (`enabled && !read_only && config.focus_follows_mouse.enabled`).
     pub focus_follows_mouse: bool,
+    /// Effective Linux `[os.linux.key-mapping].use-physical-preset` setting (intentionally NOT gated
+    /// by `enabled` so config reloads while disabled preserve the setting for `enable on`, `H4`).
+    #[serde(default)]
+    pub use_physical_preset: bool,
+    /// True iff the WM is actively managing windows (`enabled && !read_only_daemon`), gating
+    /// interactive X11 `_NET_WM_MOVERESIZE` drags and direct unminimize fallback (`H1`, `H2`).
+    #[serde(default)]
+    pub wm_active: bool,
+}
+
+/// Authoritative EWMH workspace/desktop snapshot pushed off-Brain for X11 pagers & bars
+/// (`TDD.md §6.1, §8.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WorkspaceDesktopSnapshot {
+    /// Canonically sorted workspace names (`_NET_NUMBER_OF_DESKTOPS` & `_NET_DESKTOP_NAMES`).
+    pub workspace_names: Vec<String>,
+    /// 0-based index of the globally focused workspace in `workspace_names` (`_NET_CURRENT_DESKTOP`).
+    pub current_desktop: u32,
+    /// Canonically sorted `(handle, desktop_index)` pairs for managed windows on a workspace (`_NET_WM_DESKTOP`).
+    pub window_desktops: Vec<(PlatformWindowHandle, u32)>,
+    /// Authoritative single-monitor usable workarea (`_NET_WORKAREA` repeated `N` times); `None`
+    /// on multi-monitor setups so X11 deletes `_NET_WORKAREA` (i3 parity, `H1`).
+    pub workarea: Option<Rect>,
 }
 
 /// OS hit-test attribution accompanying [`PlatformEvent::PointerMoved`] (`TDD.md §6.3, §7.2`).
@@ -374,6 +398,30 @@ pub enum PlatformEvent {
     UserDragEnded {
         handle: PlatformWindowHandle,
         final_rect: Rect,
+        #[serde(default)]
+        pointer: Option<Point>,
+        at: SimInstant,
+    },
+    /// External EWMH pager/bar desktop switch request (`_NET_CURRENT_DESKTOP`, `TDD.md §6.2, §8.2`).
+    ExternalDesktopSwitchRequested {
+        workspace: String,
+        at: SimInstant,
+    },
+    /// External EWMH pager/bar move-window-to-desktop request (`_NET_WM_DESKTOP`, `TDD.md §6.2, §8.2`).
+    ExternalMoveWindowToDesktopRequested {
+        handle: PlatformWindowHandle,
+        workspace: String,
+        at: SimInstant,
+    },
+    /// External EWMH pager/bar close-window request (`_NET_CLOSE_WINDOW`, `TDD.md §6.2, §8.2`).
+    ExternalCloseWindowRequested {
+        handle: PlatformWindowHandle,
+        at: SimInstant,
+    },
+    /// External EWMH pager/bar activate/unminimize request (`_NET_ACTIVE_WINDOW` `source == 2`
+    /// or `MapRequest` on a minimized window, `TDD.md §6.2, §8.2`).
+    ExternalActivateWindowRequested {
+        handle: PlatformWindowHandle,
         at: SimInstant,
     },
     HotkeyTriggered {
@@ -457,6 +505,9 @@ pub trait PlatformBackend: Send + Sync {
     /// Pushes a coalesced tray/menubar UI snapshot off-Brain (`TDD.md §6.1, §7.3.4`).
     fn update_tray_state(&self, _state: TrayMenuState) {}
 
+    /// Pushes an authoritative EWMH workspace/desktop/workarea snapshot off-Brain (`TDD.md §6.1, §8.2`).
+    fn sync_ewmh_desktops(&self, _snapshot: WorkspaceDesktopSnapshot) {}
+
     /// Bounded synchronous unhide/restore for clean shutdown ONLY (never in POSIX signal handlers).
     fn restore_all_windows_blocking(
         &self,
@@ -474,6 +525,7 @@ pub mod mock {
     use crate::backend::{
         CommandToken, FocusOp, NativeWindowStateOp, PlatformBackend, RecoveryEntry, RestoreSummary,
         RuntimeBackendConfig, TrayMenuState, VolumeOp, WindowHideOp, WindowShowMoveOp,
+        WorkspaceDesktopSnapshot,
     };
     use crate::{BackendCapabilities, CompiledKeymap, PlatformWindowHandle, Point, Rect};
 
@@ -532,6 +584,7 @@ pub mod mock {
         },
         RuntimeConfigChanged(RuntimeBackendConfig),
         TrayStateUpdated(TrayMenuState),
+        EwmhDesktopsSynced(WorkspaceDesktopSnapshot),
         RestoreBlocking {
             entry_count: usize,
             timeout_ms: u64,
@@ -548,6 +601,7 @@ pub mod mock {
         fail_restore_count: usize,
         last_runtime_config: Option<RuntimeBackendConfig>,
         last_tray_state: Option<TrayMenuState>,
+        last_ewmh_desktops: Option<WorkspaceDesktopSnapshot>,
     }
 
     /// Deterministic in-memory `PlatformBackend` for L1/L4 vertical and fault-injection tests.
@@ -613,6 +667,13 @@ pub mod mock {
                 .lock()
                 .ok()
                 .and_then(|g| g.last_tray_state.clone())
+        }
+
+        pub fn last_ewmh_desktops(&self) -> Option<WorkspaceDesktopSnapshot> {
+            self.state
+                .lock()
+                .ok()
+                .and_then(|g| g.last_ewmh_desktops.clone())
         }
     }
 
@@ -771,6 +832,15 @@ pub mod mock {
             if let Ok(mut guard) = self.state.lock() {
                 guard.last_tray_state = Some(state.clone());
                 guard.dispatches.push(MockDispatch::TrayStateUpdated(state));
+            }
+        }
+
+        fn sync_ewmh_desktops(&self, snapshot: WorkspaceDesktopSnapshot) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.last_ewmh_desktops = Some(snapshot.clone());
+                guard
+                    .dispatches
+                    .push(MockDispatch::EwmhDesktopsSynced(snapshot));
             }
         }
 

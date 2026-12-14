@@ -3719,6 +3719,8 @@ esc = 'mode main'
         Some(aero_platform::RuntimeBackendConfig {
             automatically_unhide_macos_hidden_apps: false,
             focus_follows_mouse: true,
+            use_physical_preset: false,
+            wm_active: true,
         })
     );
     let _ = brain.enqueue_after_startup_command();
@@ -5470,5 +5472,1044 @@ persistent-workspaces = ['1', '2', '3']
         cur_ws, "2",
         "`workspace next` without `--stdin` MUST ignore piped stdin (`M5`)"
     );
+    brain.world().assert_invariants(true, true);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v04_x11_native_fullscreen_hides_with_wal_and_preserves_background_fullscreen() {
+    let clock = SimClock::new(1_000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::LinuxX11.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal.clone(),
+        PlanCoordinatorConfig::default(),
+    ));
+    let cfg = parse_config_str(
+        "config-version = 2\n",
+        &ParseOptions {
+            active_profile: TargetProfile::LinuxX11,
+            ..ParseOptions::default()
+        },
+    )
+    .active_config()
+    .clone();
+    let mon = MonitorInfo {
+        id: "DP-1".to_owned(),
+        name: "DP-1".to_owned(),
+        is_primary: true,
+        rect: Rect::new(0, 0, 1920, 1080),
+        work_area: Rect::new(0, 32, 1920, 1048),
+        coord_space: CoordSpace::Physical,
+        scale_factor: 1.0,
+        tiling_height_inset: 0,
+    };
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::LinuxX11,
+            config: cfg,
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![mon.clone()],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        Arc::clone(&coordinator),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    // Create WinA on ws1 (tiled to work_area 0,32,1920,1048).
+    let h_a = PlatformWindowHandle(0x1001);
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(h_a.0, 1001, "WinA"),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(backend.observed_rect(h_a), Some(mon.work_area));
+
+    // WinA enters native fullscreen on visible ws1 -> ShowAndMove targets full monitor `rect`!
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h_a,
+        is_native_fullscreen: Some(true),
+        is_minimized: None,
+        is_app_hidden: None,
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(backend.observed_rect(h_a), Some(mon.rect));
+
+    // Switch to ws2 -> on X11, NativeFullscreen MUST hide via X11Unmap + persist WAL (`C1`)!
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        1,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "2".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    assert!(
+        brain.is_window_hidden(h_a),
+        "X11 NativeFullscreen MUST hide when its workspace becomes inactive (`C1`)"
+    );
+    assert!(backend.is_hidden(h_a));
+    assert!(
+        coordinator
+            .current_recovery_entries()
+            .iter()
+            .any(|e| e.handle == h_a && e.hide_method == aero_platform::HideMethod::X11Unmap),
+        "hidden X11 NativeFullscreen window MUST be covered by WAL (`C1`)"
+    );
+
+    // Create WinB on ws2, switch back to ws1 -> WinA unhides to full `mon.rect`, WinB hides!
+    let h_b = PlatformWindowHandle(0x1002);
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(h_b.0, 1002, "WinB"),
+        at: t,
+    });
+    brain.drain_all(t);
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        2,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "1".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    assert!(!brain.is_window_hidden(h_a));
+    assert!(!backend.is_hidden(h_a));
+    assert_eq!(backend.observed_rect(h_a), Some(mon.rect));
+    assert!(brain.is_window_hidden(h_b));
+
+    // Background fullscreen: hidden WinB on inactive ws2 enters fullscreen -> MUST remain in
+    // `hidden_handles` AND WAL (`C1`), and unhide directly to `mon.rect` when switching to ws2!
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h_b,
+        is_native_fullscreen: Some(true),
+        is_minimized: None,
+        is_app_hidden: None,
+        at: t,
+    });
+    brain.drain_all(t);
+    assert!(
+        brain.is_window_hidden(h_b),
+        "background fullscreen on inactive X11 workspace MUST stay hidden (`C1`)"
+    );
+    assert!(
+        coordinator
+            .current_recovery_entries()
+            .iter()
+            .any(|e| e.handle == h_b),
+        "background fullscreen MUST retain WAL recovery coverage (`C1`)"
+    );
+
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        3,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "2".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    assert!(!brain.is_window_hidden(h_b));
+    assert!(!backend.is_hidden(h_b));
+    assert_eq!(backend.observed_rect(h_b), Some(mon.rect));
+    brain.world().assert_invariants(true, true);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v04_x11_ewmh_desktops_workarea_external_requests_and_minimized_targeting() {
+    let clock = SimClock::new(1_000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::LinuxX11.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let cfg = parse_config_str(
+        "config-version = 2\npersistent-workspaces = ['1', '2', '3']\n",
+        &ParseOptions {
+            active_profile: TargetProfile::LinuxX11,
+            ..ParseOptions::default()
+        },
+    )
+    .active_config()
+    .clone();
+    let mon1 = MonitorInfo {
+        id: "DP-1".to_owned(),
+        name: "DP-1".to_owned(),
+        is_primary: true,
+        rect: Rect::new(0, 0, 1920, 1080),
+        work_area: Rect::new(0, 28, 1920, 1052),
+        coord_space: CoordSpace::Physical,
+        scale_factor: 1.0,
+        tiling_height_inset: 0,
+    };
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::LinuxX11,
+            config: cfg.clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![mon1.clone()],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        Arc::clone(&coordinator),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    // 1. Single-monitor startup publishes sorted workspace_names + single-monitor workarea (`H1`, `M4`).
+    let snap = backend
+        .last_ewmh_desktops()
+        .unwrap_or_else(|| panic!("expected initial EWMH desktop snapshot"));
+    assert_eq!(snap.workspace_names, vec!["1", "2", "3"]);
+    assert_eq!(snap.current_desktop, 0);
+    assert_eq!(snap.workarea, Some(mon1.work_area));
+
+    // 2. Add two windows, minimize W2, verify explicit `--window-id` close/move & ExternalActivate (`C2`, `C3`, `H2`).
+    let h1 = PlatformWindowHandle(0x2001);
+    let h2 = PlatformWindowHandle(0x2002);
+    for (h, name) in [(h1, "One"), (h2, "Two")] {
+        let t = clock.advance_ms(1);
+        brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: test_window(h.0, 2000, name),
+            at: t,
+        });
+        brain.drain_all(t);
+    }
+    let wk2 = brain
+        .world()
+        .window_by_handle(h2)
+        .unwrap_or_else(|| panic!("wk2"));
+    let wid2 = brain.world().windows()[wk2].id.0;
+
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h2,
+        is_native_fullscreen: None,
+        is_minimized: Some(true),
+        is_app_hidden: None,
+        at: t,
+    });
+    brain.drain_all(t);
+    assert!(matches!(
+        brain.world().windows()[wk2].placement(),
+        aero_core::WindowPlacement::NativeMinimized { .. }
+    ));
+
+    // ExternalActivateWindowRequested restores minimized W2 -> ShowAndMove + FocusOp (`C3`)!
+    let before_count = backend.dispatches().len();
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle: h2, at: t });
+    brain.drain_all(t);
+    assert!(!matches!(
+        brain.world().windows()[wk2].placement(),
+        aero_core::WindowPlacement::NativeMinimized { .. }
+    ));
+    assert_eq!(backend.focused_window(), Some(h2));
+    let new_dispatches = &backend.dispatches()[before_count..];
+    assert!(
+        new_dispatches
+            .iter()
+            .any(|d| matches!(d, MockDispatch::ShowAndMove { ops, .. } if ops.iter().any(|o| o.handle == h2))),
+        "activating minimized window MUST emit Stage A ShowAndMove: {new_dispatches:?}"
+    );
+    assert!(
+        new_dispatches
+            .iter()
+            .any(|d| matches!(d, MockDispatch::HideAndFocus { focus: Some(f), .. } if f.target == Some(h2) && f.raise)),
+        "activating window MUST emit Stage B FocusOp with raise=true (`C3`): {new_dispatches:?}"
+    );
+
+    // Re-minimize W2, then move it to ws3 via ExternalMoveWindowToDesktopRequested (`H2`)!
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h2,
+        is_native_fullscreen: None,
+        is_minimized: Some(true),
+        is_app_hidden: None,
+        at: t,
+    });
+    brain.drain_all(t);
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::ExternalMoveWindowToDesktopRequested {
+        handle: h2,
+        workspace: "3".to_owned(),
+        at: t,
+    });
+    brain.drain_all(t);
+    let snap = backend
+        .last_ewmh_desktops()
+        .unwrap_or_else(|| panic!("snapshot"));
+    assert!(
+        snap.window_desktops.contains(&(h2, 2)),
+        "minimized window moved to ws3 via EWMH must appear on desktop index 2: {snap:?}"
+    );
+
+    // Re-minimize W2 and verify explicit `close --window-id <wid2>` dispatches CloseWindow (`H2`)!
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h2,
+        is_native_fullscreen: None,
+        is_minimized: Some(true),
+        is_app_hidden: None,
+        at: t,
+    });
+    brain.drain_all(t);
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        10,
+        ClientRequest::new(
+            vec![
+                "close".to_owned(),
+                "--window-id".to_owned(),
+                wid2.to_string(),
+            ],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    let close_tok = backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::CloseWindow { token, handle, .. } if handle == h2 => Some(token),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected CloseWindow dispatch for minimized window (`H2`)"));
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::RpcResult {
+        token: close_tok,
+        result: Ok(RpcPayload::CloseDispatched { closed: true }),
+        at: t,
+    });
+    brain.drain_all(t);
+    let _ = brain.take_completed_ipc();
+
+    // 3. Hotplug second monitor -> `_NET_WORKAREA` switches to `None` (`H1`)!
+    let mon2 = MonitorInfo {
+        id: "DP-2".to_owned(),
+        name: "DP-2".to_owned(),
+        is_primary: false,
+        rect: Rect::new(1920, 0, 1920, 1080),
+        work_area: Rect::new(1920, 0, 1920, 1080),
+        coord_space: CoordSpace::Physical,
+        scale_factor: 1.0,
+        tiling_height_inset: 0,
+    };
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::MonitorTopologyChanged {
+        epoch: 2,
+        monitors: vec![mon1.clone(), mon2],
+    });
+    brain.drain_all(t);
+    assert_eq!(
+        backend.last_ewmh_desktops().and_then(|s| s.workarea),
+        None,
+        "multi-monitor topology MUST clear _NET_WORKAREA (`H1`)"
+    );
+
+    // 4. `enable off` gates ALL 4 `External*Requested` events with zero dispatches (`H2`, `M4`)!
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        11,
+        ClientRequest::new(
+            vec!["enable".to_owned(), "off".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    assert_eq!(
+        backend.last_runtime_config().map(|c| c.wm_active),
+        Some(false),
+        "enable off MUST propagate wm_active = false to backend (`H1`, `H2`)"
+    );
+    let ws_before = brain.world().workspaces()[brain.world().global_focus().workspace]
+        .name
+        .as_str()
+        .to_owned();
+    let wk1 = brain
+        .world()
+        .window_by_handle(h1)
+        .unwrap_or_else(|| panic!("wk1"));
+    let h1_ws_before = brain.world().window_workspace(wk1);
+    let dispatches_before_off = backend.dispatches().len();
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::ExternalDesktopSwitchRequested {
+        workspace: "3".to_owned(),
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle: h2, at: t });
+    brain.push_platform_event(PlatformEvent::ExternalMoveWindowToDesktopRequested {
+        handle: h1,
+        workspace: "3".to_owned(),
+        at: t,
+    });
+    brain.push_platform_event(PlatformEvent::ExternalCloseWindowRequested { handle: h1, at: t });
+    brain.drain_all(t);
+    assert_eq!(
+        brain.world().workspaces()[brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        ws_before,
+        "ExternalDesktopSwitchRequested MUST be ignored while enable off (`H2`, `M4`)"
+    );
+    assert_eq!(
+        brain.world().window_workspace(wk1),
+        h1_ws_before,
+        "ExternalMoveWindowToDesktopRequested MUST be ignored while enable off (`H2`, `M4`)"
+    );
+    assert!(
+        matches!(
+            brain.world().windows()[wk2].placement(),
+            aero_core::WindowPlacement::NativeMinimized { .. }
+        ),
+        "ExternalActivateWindowRequested MUST NOT unminimize while enable off (`H2`, `M4`)"
+    );
+    assert!(
+        !backend.dispatches()[dispatches_before_off..]
+            .iter()
+            .any(|d| matches!(d, MockDispatch::CloseWindow { .. })),
+        "ExternalCloseWindowRequested MUST NOT dispatch CloseWindow while enable off (`H2`, `M4`)"
+    );
+
+    // 5. `--read-only` daemon gates ALL 4 `External*Requested` events (`H2`, `M4`)!
+    let ro_backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::LinuxX11.default_capabilities(),
+    ));
+    let ro_coord = Arc::new(PlanCoordinator::new(
+        ro_backend.clone(),
+        Arc::new(FaultWalWriter::new()),
+        PlanCoordinatorConfig::default(),
+    ));
+    let mut ro_brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::LinuxX11,
+            config: cfg,
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![mon1],
+            read_only: true,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        ro_backend.clone(),
+        ro_coord,
+        SubscriberHub::new(),
+        clock.now(),
+    );
+    assert_eq!(
+        ro_backend.last_runtime_config().map(|c| c.wm_active),
+        Some(false),
+        "--read-only MUST propagate wm_active = false to backend (`H1`, `H2`)"
+    );
+    let ro_h1 = PlatformWindowHandle(0x2101);
+    let t = clock.advance_ms(1);
+    ro_brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(ro_h1.0, 2100, "RoOne"),
+        at: t,
+    });
+    ro_brain.drain_all(t);
+    let ro_wk1 = ro_brain
+        .world()
+        .window_by_handle(ro_h1)
+        .unwrap_or_else(|| panic!("ro_wk1"));
+    let ro_ws_before = ro_brain.world().window_workspace(ro_wk1);
+    let ro_dispatches_before = ro_backend.dispatches().len();
+    let t = clock.advance_ms(1);
+    ro_brain.push_platform_event(PlatformEvent::ExternalDesktopSwitchRequested {
+        workspace: "3".to_owned(),
+        at: t,
+    });
+    ro_brain.push_platform_event(PlatformEvent::ExternalActivateWindowRequested {
+        handle: ro_h1,
+        at: t,
+    });
+    ro_brain.push_platform_event(PlatformEvent::ExternalMoveWindowToDesktopRequested {
+        handle: ro_h1,
+        workspace: "3".to_owned(),
+        at: t,
+    });
+    ro_brain.push_platform_event(PlatformEvent::ExternalCloseWindowRequested {
+        handle: ro_h1,
+        at: t,
+    });
+    ro_brain.drain_all(t);
+    assert_eq!(
+        ro_brain.world().workspaces()[ro_brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "1",
+        "ExternalDesktopSwitchRequested MUST be ignored in --read-only mode (`H2`, `M4`)"
+    );
+    assert_eq!(
+        ro_brain.world().window_workspace(ro_wk1),
+        ro_ws_before,
+        "ExternalMoveWindowToDesktopRequested MUST be ignored in --read-only mode (`H2`, `M4`)"
+    );
+    assert!(
+        !ro_backend.dispatches()[ro_dispatches_before..]
+            .iter()
+            .any(|d| matches!(d, MockDispatch::CloseWindow { .. })),
+        "ExternalCloseWindowRequested MUST NOT dispatch CloseWindow in --read-only mode (`H2`, `M4`)"
+    );
+    ro_brain.world().assert_invariants(true, true);
+    brain.world().assert_invariants(true, true);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v04_x11_user_drag_pointer_swap_and_ungated_use_physical_preset_propagation() {
+    let clock = SimClock::new(1_000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::LinuxX11.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let cfg = parse_config_str(
+        "config-version = 2\n[os.linux.key-mapping]\nuse-physical-preset = true\n",
+        &ParseOptions {
+            active_profile: TargetProfile::LinuxX11,
+            ..ParseOptions::default()
+        },
+    )
+    .active_config()
+    .clone();
+    let mon = MonitorInfo {
+        id: "DP-1".to_owned(),
+        name: "DP-1".to_owned(),
+        is_primary: true,
+        rect: Rect::new(0, 0, 1920, 1080),
+        work_area: Rect::new(0, 0, 1920, 1080),
+        coord_space: CoordSpace::Physical,
+        scale_factor: 1.0,
+        tiling_height_inset: 0,
+    };
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::LinuxX11,
+            config: cfg,
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![mon],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        Arc::clone(&coordinator),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    // 1. `use_physical_preset` propagates even after `enable off` (`H4`)!
+    assert_eq!(
+        backend.last_runtime_config().map(|c| c.use_physical_preset),
+        Some(true)
+    );
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        1,
+        ClientRequest::new(
+            vec!["enable".to_owned(), "off".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    assert_eq!(
+        backend.last_runtime_config().map(|c| c.use_physical_preset),
+        Some(true),
+        "use_physical_preset MUST remain ungated by `enabled` (`H4`)"
+    );
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        2,
+        ClientRequest::new(
+            vec!["enable".to_owned(), "on".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    // Complete `SetActiveBindings` RPC emitted by `enable on`.
+    if let Some(tok) = backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::SetActiveBindings { token, .. } => Some(token),
+            _ => None,
+        })
+    {
+        let t = clock.advance_ms(1);
+        brain.push_platform_event(PlatformEvent::RpcResult {
+            token: tok,
+            result: Ok(RpcPayload::BindingsApplied {
+                mode: "main".to_owned(),
+                warnings: Vec::new(),
+            }),
+            at: t,
+        });
+        brain.drain_all(t);
+    }
+
+    // 2. `UserDragEnded { pointer: Some(pt) }` uses exact drop pointer to swap tiles even when
+    //    `final_rect.center()` is still inside the source half (`C4`)!
+    let h_left = PlatformWindowHandle(0x3001);
+    let h_right = PlatformWindowHandle(0x3002);
+    for (h, name) in [(h_left, "Left"), (h_right, "Right")] {
+        let t = clock.advance_ms(1);
+        brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: test_window(h.0, 3000, name),
+            at: t,
+        });
+        brain.drain_all(t);
+    }
+    assert_eq!(
+        backend.observed_rect(h_left),
+        Some(Rect::new(0, 0, 960, 1080))
+    );
+    assert_eq!(
+        backend.observed_rect(h_right),
+        Some(Rect::new(960, 0, 960, 1080))
+    );
+
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::UserDragStarted {
+        handle: h_left,
+        at: t,
+    });
+    brain.drain_all(t);
+    let t = clock.advance_ms(50);
+    // Shift `final_rect` only +100px right (center x=580, still in left tile!), while drop pointer
+    // crossed into right tile (x=1200, y=500)!
+    brain.push_platform_event(PlatformEvent::UserDragEnded {
+        handle: h_left,
+        final_rect: Rect::new(100, 0, 960, 1080),
+        pointer: Some(Point::new(1200, 500)),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(
+        backend.observed_rect(h_left),
+        Some(Rect::new(960, 0, 960, 1080)),
+        "UserDragEnded.pointer MUST drive drag-to-swap target tile (`C4`)"
+    );
+    assert_eq!(
+        backend.observed_rect(h_right),
+        Some(Rect::new(0, 0, 960, 1080))
+    );
+    brain.world().assert_invariants(true, true);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v04_post_review_drag_hide_minimize_readonly_lock_and_minimized_floating() {
+    let clock = SimClock::new(1_000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::LinuxX11.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let cfg = parse_config_str(
+        "config-version = 2\npersistent-workspaces = ['1', '2', '3']\n",
+        &ParseOptions {
+            active_profile: TargetProfile::LinuxX11,
+            ..ParseOptions::default()
+        },
+    )
+    .active_config()
+    .clone();
+    let mon = MonitorInfo {
+        id: "DP-1".to_owned(),
+        name: "DP-1".to_owned(),
+        is_primary: true,
+        rect: Rect::new(0, 0, 1920, 1080),
+        work_area: Rect::new(0, 0, 1920, 1080),
+        coord_space: CoordSpace::Physical,
+        scale_factor: 1.0,
+        tiling_height_inset: 0,
+    };
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::LinuxX11,
+            config: cfg.clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![mon.clone()],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        Arc::clone(&coordinator),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    let h_a = PlatformWindowHandle(0x4001);
+    let h_b = PlatformWindowHandle(0x4002);
+    for (h, name) in [(h_a, "DragA"), (h_b, "DragB")] {
+        let t = clock.advance_ms(1);
+        brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: test_window(h.0, 4000, name),
+            at: t,
+        });
+        brain.drain_all(t);
+    }
+
+    // 1. C1: Workspace switch mid-drag MUST abort drag, hide `h_a`, and a late `UserDragEnded`
+    //    MUST NOT clobber `GeometryState::Hidden` or mutate tiling!
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::UserDragStarted { handle: h_a, at: t });
+    brain.drain_all(t);
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        1,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "2".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    assert!(
+        brain.is_window_hidden(h_a),
+        "workspace switch mid-drag MUST hide dragged window (`C1`)"
+    );
+    assert!(backend.is_hidden(h_a));
+    // Stray late `UserDragEnded` arriving while `h_a` is hidden MUST NOT unhide or mutate layout!
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::UserDragEnded {
+        handle: h_a,
+        final_rect: Rect::new(100, 100, 500, 500),
+        pointer: Some(Point::new(1500, 500)),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert!(
+        brain.is_window_hidden(h_a) && backend.is_hidden(h_a),
+        "late UserDragEnded while hidden MUST preserve Hidden state (`C1`)"
+    );
+
+    // Switch back to ws1 -> both `h_a` (left) and `h_b` (right) restore cleanly without swap!
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        2,
+        ClientRequest::new(
+            vec!["workspace".to_owned(), "1".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    assert_eq!(backend.observed_rect(h_a), Some(Rect::new(0, 0, 960, 1080)));
+    assert_eq!(
+        backend.observed_rect(h_b),
+        Some(Rect::new(960, 0, 960, 1080))
+    );
+
+    // 2. C1: Minimize mid-drag MUST abort drag cleanly without stranding `h_a`.
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::UserDragStarted { handle: h_a, at: t });
+    brain.drain_all(t);
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h_a,
+        is_native_fullscreen: None,
+        is_minimized: Some(true),
+        is_app_hidden: None,
+        at: t,
+    });
+    brain.drain_all(t);
+    let wk_a = brain
+        .world()
+        .window_by_handle(h_a)
+        .unwrap_or_else(|| panic!("wk_a"));
+    assert!(matches!(
+        brain.world().windows()[wk_a].placement(),
+        aero_core::WindowPlacement::NativeMinimized { .. }
+    ));
+    // Re-unminimize `h_a` cleanly.
+    let t = clock.advance_ms(1);
+    brain
+        .push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle: h_a, at: t });
+    brain.drain_all(t);
+    assert!(!matches!(
+        brain.world().windows()[wk_a].placement(),
+        aero_core::WindowPlacement::NativeMinimized { .. }
+    ));
+
+    // 3. M3: Minimized `Floating` window moved via `move-node-to-workspace` MUST stay `Floating`
+    //    (not coerced to Tiling), AND `mark_pending_close` works on minimized windows!
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        3,
+        ClientRequest::new(
+            vec!["layout".to_owned(), "floating".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    assert!(matches!(
+        brain.world().windows()[wk_a].placement(),
+        aero_core::WindowPlacement::Floating { .. }
+    ));
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h_a,
+        is_native_fullscreen: None,
+        is_minimized: Some(true),
+        is_app_hidden: None,
+        at: t,
+    });
+    brain.drain_all(t);
+    assert!(matches!(
+        brain.world().windows()[wk_a].placement(),
+        aero_core::WindowPlacement::NativeMinimized {
+            restore_to: aero_core::RestorePlacement::Floating,
+            ..
+        }
+    ));
+    let wid_a = brain.world().windows()[wk_a].id.0;
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        4,
+        ClientRequest::new(
+            vec![
+                "move-node-to-workspace".to_owned(),
+                "--window-id".to_owned(),
+                wid_a.to_string(),
+                "3".to_owned(),
+            ],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    assert!(
+        matches!(
+            brain.world().windows()[wk_a].placement(),
+            aero_core::WindowPlacement::Floating { .. }
+        ),
+        "moving minimized Floating window to ws3 MUST preserve Floating placement (`M3`), got {:?}",
+        brain.world().windows()[wk_a].placement()
+    );
+
+    // Re-minimize and dispatch `close --window-id` -> MUST mark `PendingClose` even while minimized (`M3`)!
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: h_a,
+        is_native_fullscreen: None,
+        is_minimized: Some(true),
+        is_app_hidden: None,
+        at: t,
+    });
+    brain.drain_all(t);
+    let t = clock.advance_ms(1);
+    brain.submit_ipc_request(
+        5,
+        ClientRequest::new(
+            vec![
+                "close".to_owned(),
+                "--window-id".to_owned(),
+                wid_a.to_string(),
+            ],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    let close_tok = backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::CloseWindow { token, handle, .. } if handle == h_a => Some(token),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected CloseWindow dispatch"));
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::RpcResult {
+        token: close_tok,
+        result: Ok(RpcPayload::CloseDispatched { closed: true }),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert!(
+        matches!(
+            brain.world().windows()[wk_a].pending_transition,
+            Some(aero_core::PendingTransition::PendingClose { .. })
+        ),
+        "close on minimized window MUST mark PendingClose (`M3`)"
+    );
+
+    // 4. M1: `External*Requested` MUST NOT unfreeze `SessionLocked`!
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::SessionLocked { at: t });
+    brain.drain_all(t);
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::ExternalDesktopSwitchRequested {
+        workspace: "3".to_owned(),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert!(
+        brain.world().is_lock_frozen(),
+        "ExternalDesktopSwitchRequested MUST NOT unfreeze SessionLocked (`M1`)"
+    );
+    assert_eq!(
+        brain.world().workspaces()[brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "1",
+        "ExternalDesktopSwitchRequested MUST NOT switch workspace while SessionLocked (`M1`)"
+    );
+    let t = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::SessionUnlocked { at: t });
+    brain.drain_all(t);
+
+    // 5. H1: Under `--read-only`, `UserDragStarted` + `UserDragEnded` MUST NOT mutate tiling!
+    let ro_backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::LinuxX11.default_capabilities(),
+    ));
+    let ro_coord = Arc::new(PlanCoordinator::new(
+        ro_backend.clone(),
+        Arc::new(FaultWalWriter::new()),
+        PlanCoordinatorConfig::default(),
+    ));
+    let mut ro_brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::LinuxX11,
+            config: cfg,
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![mon],
+            read_only: true,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        ro_backend.clone(),
+        ro_coord,
+        SubscriberHub::new(),
+        clock.now(),
+    );
+    let ro1 = PlatformWindowHandle(0x4101);
+    let ro2 = PlatformWindowHandle(0x4102);
+    for (h, name) in [(ro1, "RoLeft"), (ro2, "RoRight")] {
+        let t = clock.advance_ms(1);
+        ro_brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: test_window(h.0, 4100, name),
+            at: t,
+        });
+        ro_brain.drain_all(t);
+    }
+    let ro_wk1 = ro_brain
+        .world()
+        .window_by_handle(ro1)
+        .unwrap_or_else(|| panic!("ro_wk1"));
+    let ro_wk2 = ro_brain
+        .world()
+        .window_by_handle(ro2)
+        .unwrap_or_else(|| panic!("ro_wk2"));
+    let rect1_before = ro_brain.world().windows()[ro_wk1].last_physical_rect;
+    let rect2_before = ro_brain.world().windows()[ro_wk2].last_physical_rect;
+    let t = clock.advance_ms(1);
+    ro_brain.push_platform_event(PlatformEvent::UserDragStarted { handle: ro1, at: t });
+    ro_brain.push_platform_event(PlatformEvent::UserDragEnded {
+        handle: ro1,
+        final_rect: Rect::new(1000, 0, 960, 1080),
+        pointer: Some(Point::new(1500, 500)),
+        at: clock.advance_ms(10),
+    });
+    ro_brain.drain_all(clock.now());
+    assert_eq!(
+        ro_brain.world().windows()[ro_wk1].last_physical_rect,
+        rect1_before,
+        "--read-only UserDragEnded MUST NOT swap/resize tiling (`H1`)"
+    );
+    assert_eq!(
+        ro_brain.world().windows()[ro_wk2].last_physical_rect,
+        rect2_before
+    );
+    ro_brain.world().assert_invariants(true, true);
     brain.world().assert_invariants(true, true);
 }

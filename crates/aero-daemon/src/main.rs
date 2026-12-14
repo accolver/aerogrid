@@ -926,18 +926,21 @@ fn build_x11_startup_config(
         replace: flags.replace,
         force_replace_de: flags.force,
         use_physical_preset: synthesized.linux.use_physical_preset,
+        read_only: flags.read_only,
         initial_keymap,
         clock_origin: Some(clock_origin),
     }
 }
 
-/// Binds `IpcServer` with a bounded 3-second retry when `s.lock` is held temporarily by our own
-/// Layer-2 `--watchdog` finishing crash recovery (distinguished by `s.sock` being unreachable,
-/// `TDD.md §10.2` Layer 2, `C2`, `C5`).
+/// Binds `IpcServer` with a bounded retry when `s.lock` is held temporarily by:
+/// - our own Layer-2 `--watchdog` finishing crash recovery (`s.sock` unreachable, 3 s timeout), or
+/// - an outgoing `aerospaced` instance shutting down after `SelectionClear` during `--replace`
+///   (`allow_replace_wait == true`, 5 s timeout, retrying even while `s.sock` is closing, `v0.4.0 C5`).
 #[cfg(unix)]
 async fn bind_ipc_server_with_watchdog_retry(
     ipc_cfg: aero_ipc::server::IpcServerConfig,
     hub: std::sync::Arc<aero_ipc::subscribe::SubscriberHub>,
+    allow_replace_wait: bool,
 ) -> std::io::Result<aero_ipc::server::IpcServer> {
     use std::io::ErrorKind;
     use std::os::unix::net::UnixStream;
@@ -945,13 +948,21 @@ async fn bind_ipc_server_with_watchdog_retry(
 
     use aero_ipc::server::IpcServer;
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let timeout = if allow_replace_wait {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(3)
+    };
+    let deadline = Instant::now() + timeout;
     loop {
         match IpcServer::bind(ipc_cfg.clone(), std::sync::Arc::clone(&hub)) {
             Ok(server) => return Ok(server),
             Err(err) if err.kind() == ErrorKind::AddrInUse => {
-                // If `s.sock` accepts connections, another live daemon owns the session -> fail fast!
-                let live_daemon = UnixStream::connect(&ipc_cfg.socket_path).is_ok();
+                // Without `--replace`, fail fast if `s.sock` accepts connections (another live
+                // daemon owns the session). Under `--replace`, wait up to 5 s for Instance A to
+                // finish clean shutdown & drop `s.lock` after `SelectionClear` (`C5`).
+                let live_daemon =
+                    !allow_replace_wait && UnixStream::connect(&ipc_cfg.socket_path).is_ok();
                 if live_daemon || Instant::now() >= deadline {
                     return Err(err);
                 }
@@ -986,6 +997,40 @@ fn run_startup_wal_sweep(wal_path: &std::path::Path, display: Option<&str>) {
                 display,
                 &stale_wal.payload.entries,
             );
+            if summary.all_restored() {
+                let _ = remove_wal_if_present(wal_path);
+            }
+        } else {
+            let _ = remove_wal_if_present(wal_path);
+        }
+    }
+}
+
+/// Reconciles any leftover WAL entries through our already-connected `X11Backend` worker after
+/// same-socket `--replace` acquires `s.lock` (`v0.4.0 H4`), bypassing `SubstructureRedirect`.
+#[cfg(target_os = "linux")]
+async fn reconcile_leftover_wal_on_live_x11(
+    wal_path: &std::path::Path,
+    backend: &std::sync::Arc<aero_backend_linux_x11::X11Backend>,
+) {
+    if let Ok(Some(stale_wal)) = read_and_verify_wal(wal_path) {
+        let live_boot = current_os_boot_id();
+        if stale_wal.payload.os_boot_id == live_boot
+            || stale_wal.payload.os_boot_id == "os-boot-unknown"
+        {
+            let entries = stale_wal.payload.entries;
+            let backend_clone = std::sync::Arc::clone(backend);
+            let summary = tokio::task::spawn_blocking(move || {
+                backend_clone.recover_stale_wal_entries_blocking(
+                    &entries,
+                    std::time::Duration::from_millis(1500),
+                )
+            })
+            .await
+            .unwrap_or(aero_platform::RestoreSummary {
+                restored: 0,
+                failed: 1,
+            });
             if summary.all_restored() {
                 let _ = remove_wal_if_present(wal_path);
             }
@@ -1030,40 +1075,135 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
     ipc_cfg.compat_tmp_socket = flags.compat_tmp_socket;
     ipc_cfg.read_only = flags.read_only;
 
-    // Acquire exclusive `flock(s.lock)` FIRST so a duplicate daemon NEVER runs startup WAL recovery
-    // against a live daemon's hidden windows (`C2`, `C5`)!
-    let server = match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub)).await {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("ERROR: failed to bind IPC server: {err}");
-            return 2;
-        }
-    };
-    run_startup_wal_sweep(&wal_path, flags.display.as_deref());
-
-    let watchdog = if flags.no_watchdog {
-        None
-    } else {
-        WatchdogChild::spawn(&socket_path, &wal_path, flags.display.as_deref())
-    };
-    install_aborting_panic_hook();
+    if let Err(msg) = aero_ipc::validate_compat_tmp_socket_allowed(
+        ipc_cfg.compat_tmp_socket,
+        ipc_cfg.require_session_token,
+    ) {
+        eprintln!("ERROR: {msg}");
+        return 2;
+    }
 
     let clock_origin = Instant::now();
     let x11_cfg = build_x11_startup_config(&flags, &synthesized, clock_origin);
     let deferred_sink = DeferredX11EventSink::new();
     let sink_for_worker = Arc::clone(&deferred_sink);
-    let x11_start = match X11Backend::connect_and_start(
-        x11_cfg,
-        Arc::new(move |ev| sink_for_worker.push(ev)),
-    ) {
-        Ok(started) => started,
-        Err(err) => {
-            eprintln!("ERROR: failed to start Linux X11 backend: {err}");
-            if let Some(wd) = watchdog {
-                wd.signal_clean_exit();
+
+    let (server, watchdog, x11_start) = if flags.replace {
+        // Bind-first `--replace` (`v0.4.0 H4`):
+        // - If `IpcServer::bind` succeeds immediately, no live `aerospaced` holds `s.lock` (e.g.,
+        //   replacing i3/openbox or post-crash recovery), so run the WAL sweep strictly BEFORE
+        //   selecting `SubstructureRedirect`.
+        // - If `AddrInUse`, another `aerospaced` holds `s.lock`; acquire `WM_S{screen}` FIRST so
+        //   Instance A yields on `SelectionClear`, wait up to 5 s for `s.lock`, then reconcile any
+        //   leftover WAL through our live WM connection (bypassing `SubstructureRedirect`).
+        // - Any other bind error (`PermissionDenied`, symlink `O_NOFOLLOW`, etc.) fails fast BEFORE
+        //   evicting the existing WM!
+        match aero_ipc::server::IpcServer::bind(ipc_cfg.clone(), Arc::clone(&hub)) {
+            Ok(server) => {
+                run_startup_wal_sweep(&wal_path, flags.display.as_deref());
+                let watchdog = if flags.no_watchdog {
+                    None
+                } else {
+                    WatchdogChild::spawn(&socket_path, &wal_path, flags.display.as_deref())
+                };
+                install_aborting_panic_hook();
+                let started = match X11Backend::connect_and_start(
+                    x11_cfg,
+                    Arc::new(move |ev| sink_for_worker.push(ev)),
+                ) {
+                    Ok(started) => started,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to start Linux X11 backend: {err}");
+                        if let Some(wd) = watchdog {
+                            wd.signal_clean_exit();
+                        }
+                        return 2;
+                    }
+                };
+                (server, watchdog, started)
             }
-            return 2;
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                let started = match X11Backend::connect_and_start(
+                    x11_cfg,
+                    Arc::new(move |ev| sink_for_worker.push(ev)),
+                ) {
+                    Ok(started) => started,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to start Linux X11 backend: {err}");
+                        return 2;
+                    }
+                };
+                let server = match bind_ipc_server_with_watchdog_retry(
+                    ipc_cfg,
+                    Arc::clone(&hub),
+                    true,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!(
+                            "ERROR: failed to bind IPC server after --replace takeover: {err}"
+                        );
+                        let backend_for_abort = Arc::clone(&started.backend);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            backend_for_abort.shutdown_and_join_with_entries(
+                                &[],
+                                std::time::Duration::from_millis(1500),
+                            )
+                        })
+                        .await;
+                        return 2;
+                    }
+                };
+                reconcile_leftover_wal_on_live_x11(&wal_path, &started.backend).await;
+                let watchdog = if flags.no_watchdog {
+                    None
+                } else {
+                    WatchdogChild::spawn(&socket_path, &wal_path, flags.display.as_deref())
+                };
+                install_aborting_panic_hook();
+                (server, watchdog, started)
+            }
+            Err(err) => {
+                eprintln!("ERROR: failed to bind IPC server: {err}");
+                return 2;
+            }
         }
+    } else {
+        // Normal startup: acquire exclusive `flock(s.lock)` FIRST so a duplicate daemon NEVER runs
+        // startup WAL recovery or touches windows belonging to a live daemon (`C2`, `C5`)!
+        let server =
+            match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub), false).await {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("ERROR: failed to bind IPC server: {err}");
+                    return 2;
+                }
+            };
+        run_startup_wal_sweep(&wal_path, flags.display.as_deref());
+
+        let watchdog = if flags.no_watchdog {
+            None
+        } else {
+            WatchdogChild::spawn(&socket_path, &wal_path, flags.display.as_deref())
+        };
+        install_aborting_panic_hook();
+
+        let started = match X11Backend::connect_and_start(
+            x11_cfg,
+            Arc::new(move |ev| sink_for_worker.push(ev)),
+        ) {
+            Ok(started) => started,
+            Err(err) => {
+                eprintln!("ERROR: failed to start Linux X11 backend: {err}");
+                if let Some(wd) = watchdog {
+                    wd.signal_clean_exit();
+                }
+                return 2;
+            }
+        };
+        (server, watchdog, started)
     };
 
     let backend = x11_start.backend;
@@ -1073,7 +1213,9 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
         wal,
         PlanCoordinatorConfig::default(),
     ));
-    let handle = DaemonHandle::spawn_with_clock_origin(
+    // `defer_shutdown_restore = true`: `serve_x11_until_shutdown` runs the single authoritative
+    // clean-shutdown restore pass strictly AFTER stopping Brain and draining `PlanCoordinator` (`H3`).
+    let handle = DaemonHandle::spawn_with_clock_origin_and_options(
         BrainConfig {
             profile,
             config: synthesized,
@@ -1089,6 +1231,7 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
         Arc::clone(&coordinator),
         hub,
         clock_origin,
+        true,
     );
 
     if let Some(point) = x11_start.initial_pointer {
@@ -1138,20 +1281,38 @@ async fn serve_x11_until_shutdown(
     handle.trigger_after_startup().await;
 
     wait_for_termination_signal(daemon_shutdown_rx).await;
+    // C4/H3 Step 1: stop IPC accept loop while retaining `socket_guard` (`s.lock`).
     let _ = server_shutdown_tx.send(true);
-    // Keep `_socket_guard` (`s.lock`) alive through window restoration & WM teardown (`C5`)!
-    let _socket_guard = ipc_task.await.ok().and_then(Result::ok);
+    let socket_guard = ipc_task.await.ok().and_then(Result::ok);
 
-    // Layer 3 clean shutdown: synchronously restore all hidden windows ONCE before stopping actor
-    // and signaling the watchdog (`TDD.md §10.2` Layer 3).
-    let summary = coordinator.restore_all_windows_blocking(Duration::from_millis(1500));
-    let _ = backend.shutdown_and_join(Duration::from_millis(500));
-    handle.request_shutdown();
+    // C4/H3 Step 2–3: stop Brain without inline restore & drain all in-flight `PlanCoordinator` work.
+    handle.stop_actor_without_restore().await;
+    coordinator.wait_in_flight_idle().await;
+    let recovery_entries = coordinator.current_recovery_entries();
+
+    // C4/H3 Step 4: run single authoritative blocking restore + X11 worker join on `spawn_blocking`.
+    let backend_for_shutdown = Arc::clone(&backend);
+    let summary = tokio::task::spawn_blocking(move || {
+        backend_for_shutdown
+            .shutdown_and_join_with_entries(&recovery_entries, Duration::from_millis(1500))
+    })
+    .await
+    .unwrap_or(aero_platform::RestoreSummary {
+        restored: 0,
+        failed: 1,
+    });
+
+    // C4/H3 Step 5: on complete restore, remove WAL & signal clean exit BEFORE dropping `s.lock`;
+    // on partial/failed restore, drop `s.lock` FIRST so the watchdog can acquire `s.lock` on EOF!
     if summary.all_restored() {
         let _ = remove_wal_if_present(wal_path);
         if let Some(wd) = watchdog {
-            wd.signal_clean_exit();
+            let _ = tokio::task::spawn_blocking(move || wd.signal_clean_exit()).await;
         }
+        drop(socket_guard);
+    } else {
+        drop(socket_guard);
+        drop(watchdog);
     }
 }
 
@@ -1187,7 +1348,7 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
     ipc_cfg.compat_tmp_socket = flags.compat_tmp_socket;
     ipc_cfg.read_only = flags.read_only;
 
-    let server = match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub)).await {
+    let server = match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub), false).await {
         Ok(s) => s,
         Err(err) => {
             eprintln!("ERROR: failed to bind IPC server: {err}");
@@ -1424,6 +1585,7 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
             .block_on(bind_ipc_server_with_watchdog_retry(
                 ipc_cfg,
                 Arc::clone(&hub),
+                false,
             ))
             .map_err(|err| format!("failed to bind IPC server: {err}"))?;
         run_macos_startup_wal_sweep(&wal_path);
