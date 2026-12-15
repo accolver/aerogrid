@@ -58,6 +58,9 @@ EOF
 aerospace-rsEnabled=true
 ag-observerEnabled=true
 EOF
+    if [[ ${AEROGRID_KWIN_EXISTING:-0} == 1 ]]; then
+        sed -i 's/aerospace-rsEnabled=true/aerospace-rsEnabled=false/' "$XDG_CONFIG_HOME/kwinrc"
+    fi
     export KWIN_COMPOSE=Q QT_QUICK_BACKEND=software
     kwin_wayland --version
     kwin_wayland --virtual --width 1280 --height 800 --no-lockscreen --socket aerogrid-test \

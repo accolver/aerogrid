@@ -37,13 +37,16 @@ This directory provides reproducible headless verification for `aero-backend-lin
    ```bash
    cargo build --locked --bin aerospaced --bin aerospace
    bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    ```
    Use `Containerfile.kwin` and the read-only mounts in
    [desktop.yml](../../../.github/workflows/desktop.yml) on hosts without Plasma 6.
    An independent QML observer records KWin UUIDs, geometry, minimized state
    and taskbar/switcher/pager flags. The test matches the daemon's integer
    handles by fixture PID and distinct caption, then checks that the same
-   UUIDs regain their original frames and flags after daemon death.
+   UUIDs regain their original frames and flags after daemon death. The second
+   scenario maps both windows before enabling the bridge via KWin reconfigure,
+   exercising startup enumeration separately from `windowAdded`.
 
 5. **Protocol suite in a container (`Containerfile`)**:
    ```bash

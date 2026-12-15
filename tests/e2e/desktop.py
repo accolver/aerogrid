@@ -67,6 +67,10 @@ def run(work, daemon, cli, fixture_cmd):
     if mac and os.environ.get("AEROGRID_DISPOSABLE_AQUA") != "1":
         raise RuntimeError("requires a dedicated disposable Aqua login")
     kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
+    existing = kde and os.environ.get("AEROGRID_KWIN_EXISTING") == "1"
+    if existing and (not work.match("/tmp/aerogrid-test.*/run")
+                     or Path(os.environ["XDG_CONFIG_HOME"]) != work.parent / "config"):
+        raise RuntimeError("KWin reconfigure requires the private compositor runner")
     wal = work / "recovery.json"
     report = work / "frames.json"
     socket = os.environ["AEROSPACE_SOCKET"]
@@ -99,15 +103,6 @@ outer.bottom = 8
             names = query("list-monitors", "--format", "%{monitor-name}").splitlines()
             return len(names) == 1 and names[0] != "Wayland Display"
 
-        wait("real single display", connected, children, 30)
-        if mac and query("list-windows", "--all", "--count") != "0":
-            raise RuntimeError("expected an empty disposable Aqua login")
-        if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
-            raise RuntimeError("unexpected active mode or config path")
-        query("workspace", "1")
-        fixture = subprocess.Popen(fixture_cmd)
-        children.append(fixture)
-
         def snapshot():
             if kde:
                 lines = (work / "shell.log").read_text(errors="replace").splitlines()
@@ -120,6 +115,29 @@ outer.bottom = 8
                 return None
             data["windows"] = sorted(windows, key=lambda w: w["id"])
             return data
+
+        if existing:
+            fixture = subprocess.Popen(fixture_cmd)
+            children.append(fixture)
+            initial = wait("both GTK windows mapped before loading KWin bridge", snapshot, children)
+            config = Path(os.environ["XDG_CONFIG_HOME"]) / "kwinrc"
+            settings = config.read_text()
+            if "aerospace-rsEnabled=false" not in settings or tiled(initial["windows"], initial["area"]):
+                raise RuntimeError("expected an inactive KWin bridge")
+            config.write_text(settings.replace("aerospace-rsEnabled=false", "aerospace-rsEnabled=true"))
+            subprocess.run(["gdbus", "call", "--session", "--dest", "org.kde.KWin",
+                            "--object-path", "/KWin", "--method", "org.kde.KWin.reconfigure"],
+                           check=True, timeout=5)
+
+        wait("real single display", connected, children, 30)
+        if mac and query("list-windows", "--all", "--count") != "0":
+            raise RuntimeError("expected an empty disposable Aqua login")
+        if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
+            raise RuntimeError("unexpected active mode or config path")
+        query("workspace", "1")
+        if not existing:
+            fixture = subprocess.Popen(fixture_cmd)
+            children.append(fixture)
 
         def adopted():
             data = snapshot()
@@ -139,6 +157,8 @@ outer.bottom = 8
 
         before = wait("two native IDs adopted and tiled with 8px gaps", adopted, children)
         original = {w["id"]: w["frame"] for w in before["windows"]}
+        if existing and set(original) != {w["id"] for w in initial["windows"]}:
+            raise RuntimeError("the bridge did not adopt the original KWin UUIDs")
         handles = {w["id"]: w["handle"] for w in before["windows"]}
         flags = {w["id"]: w.get("flags") for w in before["windows"]}
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
