@@ -634,8 +634,8 @@ rules:
     languages: [generic]
     severity: ERROR
     message: >-
-      Never call `callDBus(...)` or non-Q_INVOKABLE `moveResize(...)` in KWin Plasma 6 QML
-      (use `KWin.DBusCall` and `window.frameGeometry = Qt.rect(...)`; TDD.md §8.3).
+      Never call `callDBus(...)`, `windowList()` or `moveResize(...)` in KWin Plasma 6 QML
+      (use `KWin.DBusCall`, `KWin.Workspace.windows` and `window.frameGeometry`; TDD.md §8.3).
     metadata:
       category: security
       cwe: "CWE-617: Reachable Assertion"
@@ -643,14 +643,14 @@ rules:
     paths:
       include:
         - "bridges/kwin-plasma6/**"
-    pattern-regex: '\b(?:callDBus|moveResize)\s*\('
+    pattern-regex: '\b(?:callDBus|windowList|moveResize)\s*\('
 
   - id: aerospace.qml.kwin-plasma5-api
     languages: [generic]
     severity: ERROR
     message: >-
       Never call removed Plasma 5 KWin APIs (`clientList` / `activeClient`) inside Plasma 6 QML
-      (use `windowList()` / `activeWindow`; TDD.md §8.3).
+      (use `windows` / `activeWindow`; TDD.md §8.3).
     metadata:
       category: security
       cwe: "CWE-477: Use of Obsolete Function"

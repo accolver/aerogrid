@@ -20,9 +20,12 @@ if [[ $# == 1 ]]; then
         rm -rf "$work"
     else
         echo "$1 test failed; diagnostics retained in $work" >&2
-        grep -v 'AG-FRAMES:' "$work/run/shell.log" | tail -100 >&2 || true
+        grep -v 'AG-FRAMES:' "$work/run/shell.log" | uniq | tail -100 >&2 || true
         tail -2 "$work/run/shell.log" >&2 || true
         if [[ -s $work/run/frames.json ]]; then cat "$work/run/frames.json" >&2; fi
+        if [[ -d /diagnostics ]]; then
+            find "$work/run" -maxdepth 1 -type f -exec cp '{}' /diagnostics/ \;
+        fi
         exit 1
     fi
     exit

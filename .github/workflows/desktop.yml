@@ -60,8 +60,17 @@ jobs:
       - name: Verify KWin Plasma 6 in a private virtual display
         if: matrix.desktop == 'kde'
         run: |
-          docker build -t aerogrid-kwin -f tests/e2e/linux-wayland/Containerfile.kwin tests/e2e/linux-wayland
+          docker build --build-arg FIXTURE_UID="$(id -u)" -t aerogrid-kwin -f tests/e2e/linux-wayland/Containerfile.kwin tests/e2e/linux-wayland
+          mkdir "$RUNNER_TEMP/kwin-diagnostics"
           docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$RUNNER_TEMP/kwin-diagnostics:/diagnostics" \
             -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
             -v "$PWD/target/debug/aerospaced:/workspace/target/debug/aerospaced:ro" \
             -v "$PWD/target/debug/aerospace:/workspace/target/debug/aerospace:ro" aerogrid-kwin
+      - name: Retain failed KWin observations and recovery evidence
+        if: failure() && matrix.desktop == 'kde'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kwin-diagnostics
+          path: ${{ runner.temp }}/kwin-diagnostics
+          retention-days: 3

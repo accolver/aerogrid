@@ -352,7 +352,8 @@ Item {
     }
 
     Component.onCompleted: {
-        const existing = KWin.Workspace.windowList();
+        // DeclarativeScriptWorkspaceWrapper exposes a QQmlListProperty.
+        const existing = KWin.Workspace.windows;
         for (let i = 0; i < existing.length; i++) {
             root.trackWindow(existing[i], false);
         }

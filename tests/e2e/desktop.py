@@ -64,6 +64,8 @@ def tiled(windows, area):
 
 def run(work, daemon, cli, fixture_cmd):
     mac = sys.platform == "darwin"
+    if mac and os.environ.get("AEROGRID_DISPOSABLE_AQUA") != "1":
+        raise RuntimeError("requires a dedicated disposable Aqua login")
     kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
     wal = work / "recovery.json"
     report = work / "frames.json"
@@ -98,6 +100,8 @@ outer.bottom = 8
             return len(names) == 1 and names[0] != "Wayland Display"
 
         wait("real single display", connected, children, 30)
+        if mac and query("list-windows", "--all", "--count") != "0":
+            raise RuntimeError("expected an empty disposable Aqua login")
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
             raise RuntimeError("unexpected active mode or config path")
         query("workspace", "1")

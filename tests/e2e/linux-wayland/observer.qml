@@ -11,7 +11,9 @@ Item {
         repeat: true
         onTriggered: {
             const windows = []
-            for (const win of KWin.Workspace.windowList()) {
+            const stack = KWin.Workspace.stackingOrder
+            for (let i = 0; i < stack.length; i++) {
+                const win = stack[i]
                 if (!win.caption.startsWith("AeroGridFixture-"))
                     continue
                 // Set one deliberately non-default flag once, before the first

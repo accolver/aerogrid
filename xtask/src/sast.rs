@@ -2132,14 +2132,14 @@ fn check_js_token_rules(
             });
         }
         if tok.kind == TokenKind::Ident
-            && tok.text == "moveResize"
+            && matches!(tok.text.as_str(), "moveResize" | "windowList")
             && tokens.get(idx + 1).is_some_and(|t| t.text == "(")
         {
             findings.push(SastFinding {
                 rule_id: "sast.bridge.kwin-banned-api",
                 path: rel_path.to_path_buf(),
                 line: tok.line,
-                message: "never call non-Q_INVOKABLE `window.moveResize(...)` in KWin Plasma 6 QML (assign `Qt.rect(...)` to `window.frameGeometry`; TDD.md §8.3)".to_owned(),
+                message: "KWin QML requires `Workspace.windows` and `window.frameGeometry` instead of `windowList()` and `moveResize()` (TDD.md §8.3)".to_owned(),
             });
         }
         if tok.kind == TokenKind::Ident
@@ -2149,7 +2149,7 @@ fn check_js_token_rules(
                 rule_id: "sast.bridge.kwin-plasma5-api",
                 path: rel_path.to_path_buf(),
                 line: tok.line,
-                message: "banned Plasma 5 KWin API (`clientList`/`activeClient`); use Plasma 6 `windowList()`/`activeWindow` (TDD.md §8.3)".to_owned(),
+                message: "banned Plasma 5 KWin API (`clientList`/`activeClient`); use Plasma 6 `windows`/`activeWindow` (TDD.md §8.3)".to_owned(),
             });
         }
         if tok.kind == TokenKind::StringLit && tok.text.starts_with("/tmp/") {
@@ -3459,6 +3459,7 @@ async function read(s) { eval("x"); return s.read_line_utf8_async(0, null); }
 Item {
     function bad(win) {
         win.moveResize(0, 0, 100, 100);
+        const startup = KWin.Workspace.windowList();
         const xs = workspace.clientList();
         const f = "/tmp/foo";
     }
@@ -3474,6 +3475,7 @@ Item {
         assert_eq!(
             kwin_ids,
             vec![
+                "sast.bridge.kwin-banned-api",
                 "sast.bridge.kwin-banned-api",
                 "sast.bridge.kwin-plasma5-api",
                 "sast.bridge.tmpdir-path",
