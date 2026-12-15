@@ -789,6 +789,162 @@ async fn verify_xtest_hotkeys_and_synthetic_unmap(
     );
 }
 
+fn observed_visibility(conn: &RustConnection, atoms: &X11Atoms, win: Window) -> Option<bool> {
+    let map = conn
+        .get_window_attributes(win)
+        .ok()?
+        .reply()
+        .ok()?
+        .map_state;
+    let state = read_wm_state_code(conn, atoms, win)?;
+    let reply = conn
+        .get_property(false, win, atoms._NET_WM_STATE, AtomEnum::ATOM, 0, 256)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.bytes_after != 0 {
+        return None;
+    }
+    let hidden =
+        reply.type_ != x11rb::NONE && reply.value32()?.any(|a| a == atoms._NET_WM_STATE_HIDDEN);
+    match (map, state, hidden) {
+        (MapState::VIEWABLE, WM_STATE_NORMAL, false) => Some(true),
+        (MapState::UNMAPPED, WM_STATE_ICONIC, true) => Some(false),
+        _ => None,
+    }
+}
+
+fn journal_matches_hidden(path: &Path, daemon_pid: u32, hidden: &[Window]) -> bool {
+    let Ok(Some(doc)) = aero_daemon::wal::read_and_verify_wal(path) else {
+        return false;
+    };
+    let entries = &doc.payload.entries;
+    doc.payload.daemon_pid == daemon_pid
+        && entries.len() == hidden.len()
+        && hidden.iter().all(|&win| {
+            entries.iter().any(|entry| {
+                entry.handle.0 == u64::from(win)
+                    && entry.hide_method == aero_platform::HideMethod::X11Unmap
+                    && entry.pid == std::process::id()
+            })
+        })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    wait_for_socket(&sock).await;
+    let Ok((conn, screen)) = RustConnection::connect(Some(&xvfb.display)) else {
+        panic!("connect failed");
+    };
+    let root = conn.setup().roots[screen].root;
+    let Ok(atoms) = intern_all_atoms(&conn) else {
+        panic!("atoms failed");
+    };
+    let create = |name| {
+        create_test_window(
+            &conn,
+            root,
+            &atoms,
+            name,
+            atoms._NET_WM_WINDOW_TYPE_NORMAL,
+            None,
+            None,
+        )
+    };
+    let matches_state = |win, visible| observed_visibility(&conn, &atoms, win) == Some(visible);
+    let tiles = [create("Left"), create("Right")];
+    let split_evenly = || {
+        read_geom(&conn, tiles[0]) == (0, 0, 960, 1080)
+            && read_geom(&conn, tiles[1]) == (960, 0, 960, 1080)
+    };
+    let timeout = Duration::from_secs(3);
+    assert!(poll_until(timeout, split_evenly).await);
+    assert_eq!(ipc_cmd(&sock, &["workspace", "2"]).exit_code, 0);
+    assert!(poll_until(timeout, || tiles.iter().all(|&w| matches_state(w, false))).await);
+    let control = create("Control");
+    let full = || read_geom(&conn, control) == (0, 0, 1920, 1080);
+    assert!(poll_until(timeout, || full() && matches_state(control, true)).await);
+
+    // Phase 1 can include both workspaces. Wait for the exact post-prune set.
+    for turn in 0..32 {
+        let show_tiles = turn % 2 == 0;
+        let workspace = if show_tiles { "1" } else { "2" };
+        let hidden = if show_tiles {
+            std::slice::from_ref(&control)
+        } else {
+            &tiles
+        };
+        assert_eq!(ipc_cmd(&sock, &["workspace", workspace]).exit_code, 0);
+        assert!(
+            poll_until(timeout, || {
+                tiles.iter().all(|&w| matches_state(w, show_tiles))
+                    && matches_state(control, !show_tiles)
+                    && split_evenly()
+                    && full()
+                    && journal_matches_hidden(&wal, daemon.pid(), hidden)
+            })
+            .await,
+            "native state and journal diverged at turn {turn}: {:?}",
+            aero_daemon::wal::read_and_verify_wal(&wal)
+        );
+    }
+
+    // Synchronize with X before discarding notifications from prior switches.
+    let mask = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
+    let attrs = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(mask);
+    assert!(
+        conn.change_window_attributes(control, &attrs)
+            .is_ok_and(|c| c.check().is_ok())
+    );
+    loop {
+        match conn.poll_for_event() {
+            Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(err) => panic!("lost pre-crash observations: {err}"),
+        }
+    }
+    assert!(daemon.child.kill().is_ok());
+    assert_eq!(daemon.child.wait().ok().and_then(|s| s.signal()), Some(9));
+    assert!(
+        poll_until(Duration::from_secs(4), || {
+            matches!(wal.try_exists(), Ok(false))
+                && tiles.iter().all(|&w| matches_state(w, true))
+                && matches_state(control, true)
+                && split_evenly()
+                && full()
+        })
+        .await
+    );
+    assert_control_untouched(&conn, &atoms, control);
+}
+
+fn assert_control_untouched(conn: &RustConnection, atoms: &X11Atoms, control: Window) {
+    loop {
+        match conn.poll_for_event() {
+            Ok(None) => break,
+            Ok(Some(Event::UnmapNotify(e))) => assert_ne!(e.window, control),
+            Ok(Some(Event::PropertyNotify(e))) if e.window == control => {
+                assert!(![atoms.WM_STATE, atoms._NET_WM_STATE].contains(&e.atom));
+            }
+            Ok(Some(Event::ConfigureNotify(e))) if e.window == control => {
+                assert_eq!((e.x, e.y, e.width, e.height), (0, 0, 1920, 1080));
+            }
+            Ok(Some(_)) => {}
+            Err(err) => panic!("lost control observations: {err}"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l5_x11_sigkill_watchdog_crash_recovery_and_icccm_replace_yield() {
     let xvfb = XvfbSession::start(1920, 1080).await;
