@@ -5,10 +5,19 @@ import AppKit
 final class FixtureWindow: NSWindow {
     var refuseOrigin = false
     private(set) var refused = 0
+    private(set) var refusedAfterExit = 0
+
+    private func recordRefusal() {
+        refused += 1
+        // Classify at the write itself, not when the 100 ms reporter next runs.
+        if FileManager.default.fileExists(atPath: CommandLine.arguments[1] + ".exited") {
+            refusedAfterExit += 1
+        }
+    }
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         if refuseOrigin && frameRect.origin != frame.origin {
-            refused += 1
+            recordRefusal()
             return
         }
         super.setFrame(frameRect, display: flag)
@@ -16,7 +25,7 @@ final class FixtureWindow: NSWindow {
 
     override func setFrameOrigin(_ point: NSPoint) {
         if refuseOrigin && point != frame.origin {
-            refused += 1
+            recordRefusal()
             return
         }
         super.setFrameOrigin(point)
@@ -94,6 +103,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
              "titleBar": Int((window.frame.height - window.contentLayoutRect.height).rounded()),
              "id": window.windowNumber, "key": window.isKeyWindow && NSApp.isActive,
              "refusing": window.refuseOrigin, "refused": window.refused,
+             "refusedAfterExit": window.refusedAfterExit,
              "miniaturized": window.isMiniaturized, "visible": window.isVisible, "frame": rect(window.frame),
              "minimized": window.isMiniaturized || !window.isVisible]
         }

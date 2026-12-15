@@ -31,7 +31,7 @@ def trial(s):
 
     s.observe("only the refused window remains journaled",
               lambda: s.records[target]["refused"] > 0 and retained())
-    previous = s.records[target]["refused"]
+    require(s.records[target]["refusedAfterExit"] == 0, "unexpected post-exit evidence")
     journal = s.wal.read_bytes()
     watchdog = subprocess.check_output(
         ["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"], timeout=3, text=True)
@@ -39,12 +39,13 @@ def trial(s):
     foreground()
     manager.kill()
     require(manager.wait(5) == -signal.SIGKILL, "wrong exit status")
+    Path(str(s.reports[fixture]) + ".exited").touch(exist_ok=False)
     s.children.remove(manager)
     wait("watchdog recovery finished", lambda: subprocess.run(
         ["pgrep", "-u", str(os.getuid()), "-ix", "AeroSpaceRS|aerospaced-watchdog"],
         stdout=subprocess.DEVNULL, timeout=2).returncode == 1, s.children, 15)
     s.observe("watchdog attempted restore and preserved journal",
-              lambda: s.records[target]["refused"] > previous and retained())
+              lambda: s.records[target]["refusedAfterExit"] > 0 and retained())
 
     def replay(name):
         foreground()
