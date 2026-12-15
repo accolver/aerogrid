@@ -160,6 +160,8 @@ These rules protect against verified OS/systems traps already caught during desi
 
 ## 6. Workflow & Definition of Done (Every Task / PR)
 
+**Track unfinished work in GitHub.** Before handoff or merge, search open issues in `accolver/aerogrid` and create or update one independent issue for each unresolved defect, skipped or blocked check, deferred task, and actionable finding outside the current scope or `TDD.md`. Include the affected platform, tested revision, evidence or reason for deferral, reproduction steps where applicable, and measurable completion criteria. Link issues from the PR and relevant checklist; local notes and TODO comments alone are insufficient. Keep items open until verified and record the evidence before closing. Tracking does not waive required gates or authorize an undocumented divergence. If GitHub is unavailable, record the pending issues in the handoff and report the blocker.
+
 Work in **small, vertical, milestone-scoped slices**. Before declaring any implementation task complete, verify every applicable gate:
 
 1. **Design Gate:** Changes align with [TDD.md](./TDD.md) (or `TDD.md`/`README.md` updated and pre-implementation adversarial review completed for design changes).

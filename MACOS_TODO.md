@@ -6,6 +6,8 @@ Use the [Aqua runbook](tests/e2e/macos/README.md) in a disposable foreground acc
 
 ## P0 · Protect windows during recovery
 
+GitHub: [reconnect](https://github.com/accolver/aerogrid/issues/8) · [parking](https://github.com/accolver/aerogrid/issues/9) · [partial startup](https://github.com/accolver/aerogrid/issues/10) · [disk full](https://github.com/accolver/aerogrid/issues/11) · [watchdog](https://github.com/accolver/aerogrid/issues/12)
+
 **Next action** — Resolve the [physical reconnect failure](MACOS_NATIVE_VALIDATION.md#physical-disconnection) before signing off docking workflows.
 
 - [ ] **Reconnect after recovery.** On `4e11018`, the watchdog restored reachability while disconnected. Once all processes exited, reconnecting the display returned a window to its previous parked frame. Preserve the existing recovery exit behavior. Repeat `--multi-unplug` from `34597f2` and require every original window to stay reachable without clobbering visible controls.
@@ -35,6 +37,8 @@ trials. Keep the remaining fault cases open until individually verified.
 
 ## P1 · Multiple monitors and scaling
 
+GitHub: [primary display](https://github.com/accolver/aerogrid/issues/13) · [hotplug](https://github.com/accolver/aerogrid/issues/14) · [work areas](https://github.com/accolver/aerogrid/issues/15)
+
 See [three physical displays](MACOS_NATIVE_VALIDATION.md#three-physical-displays) for the mixed-scale M4 Pro runs on `4e11018` using `b7fb24e` and the remaining cable risk.
 
 - [x] Compare AppKit frames, spatial monitor IDs and native screen indices in side-by-side and stacked arrangements with negative coordinates.
@@ -45,6 +49,10 @@ See [three physical displays](MACOS_NATIVE_VALIDATION.md#three-physical-displays
 - [ ] Check Dock placement, auto-hide, menu bar and notch against each screen's visible frame. Repeat after sleep and wake. Obtain approval before changing persistent settings.
 
 ## P1 · Interactive use and application lifecycle
+
+GitHub: [shortcuts](https://github.com/accolver/aerogrid/issues/16) · [TOML reload](https://github.com/accolver/aerogrid/issues/17) · [wake](https://github.com/accolver/aerogrid/issues/18) · [real apps](https://github.com/accolver/aerogrid/issues/19) · [churn](https://github.com/accolver/aerogrid/issues/20) · [permissions](https://github.com/accolver/aerogrid/issues/21)
+
+- [ ] [Option-drag](https://github.com/accolver/aerogrid/issues/39): test native title-bar movement, ordinary swap, resize, browser tab merging and source-window withdrawal in a disposable Aqua login.
 
 - [x] [Built-in keyboard on b2f073e](MACOS_NATIVE_VALIDATION.md#built-in-keyboard-follow-up) verified focus, layout, modal entry and exit, Command–H suppression and one resize. Option–Shift–J also passed after restoring Raycast and Mouseless.
 - [ ] Check the intermittent shortcut failure after a fresh login, alternate layouts and deliberate registration conflicts.
@@ -62,6 +70,8 @@ See [three physical displays](MACOS_NATIVE_VALIDATION.md#three-physical-displays
 
 ## P1 · Performance and endurance
 
+GitHub: [idle CPU and memory](https://github.com/accolver/aerogrid/issues/22) · [latency](https://github.com/accolver/aerogrid/issues/23)
+
 Use a separately staged release build with its own manual Accessibility approval. Keep the approved test bundle unchanged. Report sample counts and percentiles against [TDD §12.2](TDD.md).
 
 - [ ] Investigate debug idle CPU of 0.38% versus <0.1%. Release CPU also exceeded budget at 0.149% empty and 0.116% with two windows over 60 seconds each. The fullscreen build measured about 0.089% in two 90-second samples. Profile wakeups and repeat longer measurements. Measure private memory directly against <40 MB and check growth during an extended session.
@@ -70,11 +80,15 @@ Use a separately staged release build with its own manual Accessibility approval
 
 ## Release candidate gates
 
+GitHub: [soak](https://github.com/accolver/aerogrid/issues/24) · [distribution](https://github.com/accolver/aerogrid/issues/25)
+
 - [x] Verify the [native fullscreen fix](MACOS_NATIVE_VALIDATION.md#native-lifecycle-follow-up) with the reauthorized release build and rerun the recovery, lifecycle and everyday suites on the same signature.
 - [ ] Run the 24-hour macOS soak with leak checks, extended fuzzing, security review, permission audit and performance sign-off per TDD §13. A short local fuzz campaign cannot establish endurance.
 - [ ] Verify signed and notarized distribution, update behavior, migration instructions and physical multi-monitor sign-off before release.
 
 ## Final verification
+
+GitHub: [final suites](https://github.com/accolver/aerogrid/issues/26) · [independent review](https://github.com/accolver/aerogrid/issues/27)
 
 - [ ] Re-run repository gates, the Swift differential oracle, hosted WindowServer smoke, both everyday passes and at least ten strict crash trials on the final candidate. Retain failure artifacts and verify cleanup after every trial.
 - [ ] Resolve critical and high findings with independent review. Update the validation report with remaining limitations and the daily-driver decision.
