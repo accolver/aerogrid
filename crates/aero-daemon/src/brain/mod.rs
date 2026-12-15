@@ -1454,7 +1454,7 @@ impl DaemonBrain {
             }
             PlatformEvent::WindowDestroyed { handle, at } => {
                 self.advance_now(at);
-                self.confirm_corner_destroy(handle);
+                self.confirm_managed_destroy(handle);
                 self.handle_window_destroyed(handle);
             }
             PlatformEvent::WindowHandleRemapped {
@@ -1558,6 +1558,22 @@ impl DaemonBrain {
             PlatformEvent::ExternalActivateWindowRequested { handle, at } => {
                 self.advance_now(at);
                 self.handle_external_activate_window(handle);
+            }
+            PlatformEvent::X11Viewable {
+                handle,
+                tx_gen,
+                topology_epoch,
+                pid,
+                start,
+            } => {
+                if self.profile == TargetProfile::LinuxX11 && self.topology_epoch == topology_epoch
+                {
+                    self.confirm_native_show(
+                        handle,
+                        tx_gen,
+                        crate::coordinator::ShowEvidence::X11Viewable { pid, start },
+                    );
+                }
             }
             PlatformEvent::ApplyOutcome { outcome, at } => {
                 self.advance_now(at);
@@ -1947,13 +1963,13 @@ impl DaemonBrain {
     }
 
     fn forget_non_corner(&self, handle: PlatformWindowHandle) {
-        if self.profile != TargetProfile::MacOs {
+        if !matches!(self.profile, TargetProfile::MacOs | TargetProfile::LinuxX11) {
             self.coordinator.forget_handle(handle);
         }
     }
 
-    fn confirm_corner_destroy(&mut self, handle: PlatformWindowHandle) {
-        if self.profile != TargetProfile::MacOs {
+    fn confirm_managed_destroy(&mut self, handle: PlatformWindowHandle) {
+        if !matches!(self.profile, TargetProfile::MacOs | TargetProfile::LinuxX11) {
             return;
         }
         let Some(wk) = self.world.window_by_handle(handle) else {
@@ -4291,8 +4307,22 @@ impl DaemonBrain {
         else {
             return;
         };
-        if self.profile != TargetProfile::MacOs
-            || self.hidden_handles.contains(&handle)
+        if self.profile == TargetProfile::MacOs {
+            self.confirm_native_show(
+                handle,
+                tx_gen,
+                crate::coordinator::ShowEvidence::Corner(observed),
+            );
+        }
+    }
+
+    fn confirm_native_show(
+        &mut self,
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        evidence: crate::coordinator::ShowEvidence,
+    ) {
+        if self.hidden_handles.contains(&handle)
             || !self
                 .coordinator
                 .awaits_show(handle, (tx_gen, self.topology_epoch))
@@ -4304,7 +4334,7 @@ impl DaemonBrain {
             handle,
             tx_gen,
             topology_epoch: self.topology_epoch,
-            observed,
+            evidence,
             monitors: self.wal_monitor_entries(),
             wal_seq: self.wal_seq,
             now_ms: self.now.0 / 1_000,

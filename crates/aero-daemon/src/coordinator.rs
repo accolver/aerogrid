@@ -59,13 +59,19 @@ struct TrackedEntry {
     pending_show: Option<(u64, u64)>,
 }
 
-/// A candidate corner release. Revalidated after preceding FIFO operations complete.
+#[derive(Debug, Clone, Copy)]
+pub enum ShowEvidence {
+    Corner(aero_platform::Rect),
+    X11Viewable { pid: u32, start: u64 },
+}
+
+/// A candidate release. Revalidated after preceding FIFO operations complete.
 #[derive(Debug, Clone)]
 pub struct ShowReceipt {
     pub handle: PlatformWindowHandle,
     pub tx_gen: u64,
     pub topology_epoch: u64,
-    pub observed: aero_platform::Rect,
+    pub evidence: ShowEvidence,
     pub monitors: Vec<WalMonitorEntry>,
     pub wal_seq: u64,
     pub now_ms: u64,
@@ -278,7 +284,7 @@ impl PlanCoordinator {
         let handles = self
             .current_recovery_entries()
             .into_iter()
-            .filter(|e| e.hide_method != HideMethod::CornerPark)
+            .filter(|e| !matches!(e.hide_method, HideMethod::CornerPark | HideMethod::X11Unmap))
             .map(|e| e.handle)
             .collect::<Vec<_>>();
         self.prune_handles_and_write(&handles, wal_seq, monitors, now_ms);
@@ -301,14 +307,19 @@ impl PlanCoordinator {
                 .await;
     }
 
-    fn stage_shows(&self, plan: &DesiredLayoutPlan) -> Vec<PlatformWindowHandle> {
+    fn stage_shows(&self, plan: &mut DesiredLayoutPlan) -> Vec<PlatformWindowHandle> {
         let Ok(mut tracked) = self.hidden_entries.lock() else {
             return Vec::new();
         };
         let mut immediate = Vec::new();
-        for op in &plan.show_and_move {
+        for op in &mut plan.show_and_move {
             if let Some(t) = tracked.get_mut(&op.handle) {
-                if t.entry.hide_method == HideMethod::CornerPark {
+                if matches!(
+                    t.entry.hide_method,
+                    HideMethod::CornerPark | HideMethod::X11Unmap
+                ) {
+                    // Renew native verification if an earlier show was superseded.
+                    op.unhide |= t.entry.hide_method == HideMethod::X11Unmap;
                     t.pending_show = Some((op.tx_gen, op.topology_epoch));
                 } else if op.unhide {
                     immediate.push(op.handle);
@@ -326,16 +337,6 @@ impl PlanCoordinator {
     }
 
     pub(crate) fn confirm_show(&self, receipt: ShowReceipt) {
-        let r = receipt.observed;
-        if r.width <= 0
-            || r.height <= 0
-            || !receipt
-                .monitors
-                .iter()
-                .any(|m| m.visible_rect.contains_rect(r))
-        {
-            return;
-        }
         let entries = {
             let Ok(g) = self.hidden_entries.lock() else {
                 return;
@@ -343,10 +344,27 @@ impl PlanCoordinator {
             let Some(t) = g.get(&receipt.handle) else {
                 return;
             };
-            if t.pending_show != Some((receipt.tx_gen, receipt.topology_epoch))
-                || t.entry
-                    .parked_corner_pos
-                    .is_some_and(|p| p.x.abs_diff(r.x) <= 24 && p.y.abs_diff(r.y) <= 24)
+            let verified = match (t.entry.hide_method, receipt.evidence) {
+                (HideMethod::CornerPark, ShowEvidence::Corner(r)) => {
+                    r.width > 0
+                        && r.height > 0
+                        && receipt
+                            .monitors
+                            .iter()
+                            .any(|m| m.visible_rect.contains_rect(r))
+                        && !t
+                            .entry
+                            .parked_corner_pos
+                            .is_some_and(|p| p.x.abs_diff(r.x) <= 24 && p.y.abs_diff(r.y) <= 24)
+                }
+                (HideMethod::X11Unmap, ShowEvidence::X11Viewable { pid, start }) => {
+                    (pid, start) == (t.entry.pid, t.entry.process_start_time)
+                }
+                _ => false,
+            };
+            if !verified
+                || t.park_seq >= receipt.wal_seq
+                || t.pending_show != Some((receipt.tx_gen, receipt.topology_epoch))
             {
                 return;
             }
@@ -376,8 +394,10 @@ impl PlanCoordinator {
             let Some(t) = g.get(&receipt.handle) else {
                 return;
             };
-            if t.entry.hide_method != HideMethod::CornerPark
-                || t.park_seq >= receipt.wal_seq
+            if !matches!(
+                t.entry.hide_method,
+                HideMethod::CornerPark | HideMethod::X11Unmap
+            ) || t.park_seq >= receipt.wal_seq
                 || (t.entry.pid, t.entry.process_start_time) != (receipt.pid, receipt.start)
             {
                 return;
@@ -446,13 +466,13 @@ impl PlanCoordinator {
     /// Deterministic synchronous staging for L4 `SimClock` tests (zero wall-clock sleeps).
     pub fn execute_plan_sync(
         &self,
-        plan: DesiredLayoutPlan,
+        mut plan: DesiredLayoutPlan,
         monitors: Vec<WalMonitorEntry>,
         now_ms: u64,
     ) -> Vec<ApplyOutcome> {
         let mut outcomes = Vec::new();
         let has_hides = !plan.hides.is_empty();
-        let unhidden_handles = self.stage_shows(&plan);
+        let unhidden_handles = self.stage_shows(&mut plan);
 
         // Stage A: Show/Move dispatches immediately!
         if !plan.show_and_move.is_empty() {
@@ -529,7 +549,7 @@ impl PlanCoordinator {
         let mut outcomes = Vec::new();
         let has_shows = !plan.show_and_move.is_empty();
         let has_hides = !plan.hides.is_empty();
-        let unhidden_handles = self.stage_shows(&plan);
+        let unhidden_handles = self.stage_shows(&mut plan);
 
         let wal_cancelled = Arc::new(AtomicBool::new(false));
         let wal_future = if has_hides {

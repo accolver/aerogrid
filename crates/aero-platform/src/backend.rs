@@ -361,6 +361,14 @@ impl RepeatPermit {
 /// Normalized platform events fed into the Brain actor's Causal & Coalesced queues (TDD.md §6.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlatformEvent {
+    /// Native map-state reply after a checked X11 remap, not a geometry echo.
+    X11Viewable {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        topology_epoch: u64,
+        pid: u32,
+        start: u64,
+    },
     ShutdownRequested,
     SessionLocked {
         at: SimInstant,

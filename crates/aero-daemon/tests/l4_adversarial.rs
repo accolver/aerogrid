@@ -478,6 +478,61 @@ fn alt_move_waits_for_native_end_and_uses_native_cancel_frame() {
 }
 
 #[test]
+fn x11_unhide_submission_is_not_viewability() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxX11, false);
+    h.spawn_window(10, 100, "Editor");
+    h.run_ipc_sync(&["workspace", "2"]);
+    h.run_ipc_sync(&["workspace", "1"]);
+    let show = h.last_unhide();
+    h.report_frame(&show, show.target_rect);
+    h.run_ipc_sync(&["enable", "off"]);
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(1));
+    let mut report = |op: &aero_platform::WindowShowMoveOp, pid, start, epoch| {
+        h.brain.push_platform_event(PlatformEvent::X11Viewable {
+            handle: op.handle,
+            tx_gen: op.tx_gen,
+            topology_epoch: epoch,
+            pid,
+            start,
+        });
+        h.brain.drain_all(h.clock.advance_ms(1));
+        h.wal.latest().map(|d| d.payload.entries.len())
+    };
+    assert_eq!(report(&show, 100, 1100, show.topology_epoch + 1), Some(1));
+    assert_eq!(report(&show, 101, 1100, show.topology_epoch), Some(1));
+    assert_eq!(report(&show, 100, 1101, show.topology_epoch), Some(1));
+    assert_eq!(report(&show, 100, 1100, show.topology_epoch), Some(0));
+}
+
+#[test]
+fn x11_rehide_invalidates_old_viewability_and_failed_prune_retains_evidence() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxX11, false);
+    h.spawn_window(10, 100, "Editor");
+    h.run_ipc_sync(&["workspace", "2"]);
+    h.run_ipc_sync(&["workspace", "1"]);
+    let first = h.last_unhide();
+    h.run_ipc_sync(&["workspace", "2"]);
+    h.run_ipc_sync(&["enable", "off"]);
+    let second = h.last_unhide();
+    assert!(second.tx_gen > first.tx_gen);
+    for (op, count) in [(&first, 1), (&second, 1), (&second, 0), (&second, 0)] {
+        if op.tx_gen == first.tx_gen {
+            h.wal.fail_next_prunes(1, "disk full");
+        }
+        h.brain.push_platform_event(PlatformEvent::X11Viewable {
+            handle: op.handle,
+            tx_gen: op.tx_gen,
+            topology_epoch: op.topology_epoch,
+            pid: 100,
+            start: 1100,
+        });
+        h.brain.drain_all(h.clock.advance_ms(1));
+        assert_eq!(h.coordinator.current_recovery_entries().len(), count);
+        assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(count));
+    }
+}
+
+#[test]
 fn recovery_evidence_zero_identity_never_parks() {
     let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
     let mut info = test_window(10, 100, "Unknown");
@@ -1689,7 +1744,7 @@ async fn recovery_evidence_async_rehide_invalidates_receipt_and_failed_prune_kee
             handle: a,
             tx_gen,
             topology_epoch,
-            observed: area,
+            evidence: aero_daemon::coordinator::ShowEvidence::Corner(area),
             monitors: monitors.clone(),
             wal_seq,
             now_ms: h.clock.now().0 / 1000,

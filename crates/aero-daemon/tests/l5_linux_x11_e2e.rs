@@ -901,6 +901,214 @@ fn churn_completion(pid: u32) -> impl FnMut(u64) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x11_startup_refuses_overwriting_unresolved_journal() {
+    use aero_daemon::wal::{
+        DiskWalWriter, WAL_SCHEMA_VERSION, WalDocument, WalPayload, WalWriter, current_os_boot_id,
+    };
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let win = create_test_window(
+        &conn,
+        root,
+        &atoms,
+        "Unresolved",
+        atoms._NET_WM_WINDOW_TYPE_NORMAL,
+        None,
+        None,
+    );
+    assert!(conn.unmap_window(win).is_ok_and(|c| c.check().is_ok()));
+    assert!(
+        conn.delete_property(win, atoms._NET_WM_PID)
+            .is_ok_and(|c| c.check().is_ok())
+    );
+    let doc = WalDocument::seal(WalPayload {
+        schema_version: WAL_SCHEMA_VERSION,
+        daemon_pid: u32::MAX,
+        os_boot_id: current_os_boot_id(),
+        wal_seq: 9,
+        updated_at_ms: 0,
+        monitors: vec![],
+        entries: vec![aero_platform::RecoveryEntry {
+            handle: aero_platform::PlatformWindowHandle(u64::from(win)),
+            pid: std::process::id(),
+            process_start_time: 0,
+            restore_rect: aero_platform::Rect::new(50, 50, 400, 300),
+            parked_corner_pos: None,
+            hide_method: aero_platform::HideMethod::X11Unmap,
+            taskbar_removed: false,
+        }],
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(DiskWalWriter::new(wal.clone()).write_wal(&doc).is_ok());
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    assert!(
+        poll_until(Duration::from_secs(3), || daemon
+            .try_wait()
+            .is_some_and(|s| s.code() == Some(2)))
+        .await
+    );
+    assert_eq!(
+        aero_daemon::wal::read_and_verify_wal(&wal).ok().flatten(),
+        Some(doc)
+    );
+    assert_eq!(read_map_state(&conn, win), MapState::UNMAPPED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x11_replay_requires_identity_and_actual_mapping() {
+    use aero_backend_linux_x11::recover_x11_windows_from_wal;
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let win = create_test_window(
+        &conn,
+        root,
+        &atoms,
+        "Replay",
+        atoms._NET_WM_WINDOW_TYPE_NORMAL,
+        None,
+        None,
+    );
+    assert!(conn.unmap_window(win).is_ok_and(|c| c.check().is_ok()));
+    let pid = std::process::id();
+    let entry = aero_platform::RecoveryEntry {
+        handle: aero_platform::PlatformWindowHandle(u64::from(win)),
+        pid,
+        process_start_time: aero_backend_linux_x11::icccm::read_proc_start_time(pid)
+            .unwrap_or_else(|| panic!("missing process start")),
+        restore_rect: aero_platform::Rect::new(50, 50, 400, 300),
+        parked_corner_pos: None,
+        hide_method: aero_platform::HideMethod::X11Unmap,
+        taskbar_removed: false,
+    };
+    let replay = |e| recover_x11_windows_from_wal(Some(&xvfb.display), &[e]);
+    assert!(
+        conn.delete_property(win, atoms._NET_WM_PID)
+            .is_ok_and(|c| c.check().is_ok())
+    );
+    assert_eq!(replay(entry.clone()).failed, 1);
+    assert_eq!(read_map_state(&conn, win), MapState::UNMAPPED);
+    assert!(
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms._NET_WM_PID,
+            AtomEnum::CARDINAL,
+            &[pid]
+        )
+        .is_ok_and(|c| c.check().is_ok())
+    );
+    let mut unknown = entry.clone();
+    unknown.pid = 0;
+    unknown.process_start_time = 0;
+    assert_eq!(replay(unknown).failed, 1);
+    assert_eq!(read_map_state(&conn, win), MapState::UNMAPPED);
+
+    // A competing WM accepts MapRequest without actually mapping the client.
+    let redirect = |mask| {
+        let attrs = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(mask);
+        assert!(
+            conn.change_window_attributes(root, &attrs)
+                .is_ok_and(|c| c.check().is_ok())
+        );
+    };
+    redirect(EventMask::SUBSTRUCTURE_REDIRECT);
+    assert_eq!(replay(entry.clone()).failed, 1);
+    assert_eq!(read_map_state(&conn, win), MapState::UNMAPPED);
+    redirect(EventMask::NO_EVENT);
+    assert_eq!(replay(entry.clone()).restored, 1);
+    assert_eq!(observed_visibility(&conn, &atoms, win), Some(true));
+    assert!(conn.destroy_window(win).is_ok_and(|c| c.check().is_ok()));
+    assert_eq!(replay(entry), aero_platform::RestoreSummary::default());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x11_crash_before_remap_preserves_control() {
+    use std::os::unix::process::ExitStatusExt;
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    wait_for_socket(&sock).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let create = |name| {
+        create_test_window(
+            &conn,
+            root,
+            &atoms,
+            name,
+            atoms._NET_WM_WINDOW_TYPE_NORMAL,
+            None,
+            None,
+        )
+    };
+    let tile = create("Tile");
+    let visible = |w| {
+        observed_visibility(&conn, &atoms, w) == Some(true)
+            && read_geom(&conn, w) == (0, 0, 1920, 1080)
+    };
+    let timeout = Duration::from_secs(3);
+    assert!(poll_until(timeout, || visible(tile)).await);
+    assert_eq!(ipc_cmd(&sock, &["workspace", "2"]).exit_code, 0);
+    assert!(
+        poll_until(timeout, || observed_visibility(&conn, &atoms, tile)
+            == Some(false)
+            && journal_matches_hidden(&wal, daemon.pid(), &[tile]))
+        .await
+    );
+    let control = create("Control");
+    assert!(poll_until(timeout, || visible(control)).await);
+    let mask = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
+    let attrs = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(mask);
+    assert!(
+        conn.change_window_attributes(control, &attrs)
+            .is_ok_and(|c| c.check().is_ok())
+    );
+    // This client remains able to query the server while the WM cannot map.
+    assert!(conn.grab_server().is_ok_and(|c| c.check().is_ok()));
+    drain_switch_events(&conn);
+    assert_eq!(ipc_cmd(&sock, &["workspace", "1"]).exit_code, 0);
+    // The new hide in the journal proves the coordinator staged the show.
+    assert!(
+        poll_until(timeout, || journal_matches_hidden(
+            &wal,
+            daemon.pid(),
+            &[tile, control]
+        ))
+        .await
+    );
+    assert_eq!(read_map_state(&conn, tile), MapState::UNMAPPED);
+    assert!(visible(control));
+    assert!(daemon.child.kill().is_ok());
+    assert_eq!(daemon.child.wait().ok().and_then(|s| s.signal()), Some(9));
+    assert!(journal_matches_hidden(&wal, daemon.pid(), &[tile, control]));
+    assert!(conn.ungrab_server().is_ok_and(|c| c.check().is_ok()));
+    assert!(
+        poll_until(Duration::from_secs(4), || matches!(
+            wal.try_exists(),
+            Ok(false)
+        ) && visible(tile)
+            && visible(control))
+        .await
+    );
+    assert_control_untouched(&conn, &atoms, control);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
     use std::os::unix::process::ExitStatusExt;
 

@@ -38,10 +38,10 @@ use crate::icccm::{
     IcccmFocusResult, InspectedX11Window, WM_STATE_ICONIC, WM_STATE_NORMAL, WM_STATE_WITHDRAWN,
     WmOwnership, acquire_wm_ownership, apply_icccm_focus, clamp_i16, clamp_u16_dim,
     close_x11_window, format_x11_debug_info, handle_to_x11_window, inspect_window,
-    is_managed_decision, poll_event_with_seq_before_deadline, publish_client_lists,
-    read_gtk_frame_extents, read_net_wm_state, read_proc_start_time, read_window_name,
-    read_window_strut, read_wm_protocols, send_synthetic_configure_notify, set_net_active_window,
-    set_net_wm_state_atom, set_net_wm_state_hidden, set_wm_state,
+    is_managed_decision, needs_wal_restore, poll_event_with_seq_before_deadline,
+    publish_client_lists, read_gtk_frame_extents, read_net_wm_state, read_proc_start_time,
+    read_window_name, read_window_strut, read_wm_protocols, send_synthetic_configure_notify,
+    set_net_active_window, set_net_wm_state_atom, set_net_wm_state_hidden, set_wm_state,
 };
 use crate::keymap::{ActiveX11Grabs, X11Keymap, enable_xkb_events};
 use crate::monitors::{query_monitors, select_randr_events};
@@ -199,6 +199,7 @@ struct ActiveX11Drag {
 #[allow(clippy::struct_excessive_bools)]
 struct TrackedWindow {
     window: Window,
+    identity: (u32, u64),
     is_floating: bool,
     is_hidden: bool,
     is_minimized: bool,
@@ -806,6 +807,7 @@ fn register_inspected_window(
     let process_start_time = read_proc_start_time(info.pid).unwrap_or(0);
     let tracked = TrackedWindow {
         window: info.window,
+        identity: (info.pid, process_start_time),
         is_floating,
         is_hidden,
         is_minimized: false,
@@ -1357,14 +1359,9 @@ impl X11Worker {
                     self.atoms._NET_WM_STATE_DEMANDS_ATTENTION,
                     false,
                 );
-                if let Ok(cookie) = self.conn.map_window(win) {
-                    self.pending_ops.insert(
-                        cookie.sequence_number(),
-                        PendingX11Op::ShowMove {
-                            handle: op.handle,
-                            tx_gen: op.tx_gen,
-                        },
-                    );
+                if !crate::icccm::map_and_verify(&self.conn, win) {
+                    tracked.is_hidden = true;
+                    continue;
                 }
             }
             tracked.last_enforced_outer_rect = Rect::new(
@@ -1374,6 +1371,16 @@ impl X11Worker {
                 i32::try_from(oh).unwrap_or(op.target_rect.height),
             );
             tracked.last_observed_visible_rect = op.target_rect;
+            if needs_remap {
+                let (pid, start) = tracked.identity;
+                self.emit(PlatformEvent::X11Viewable {
+                    handle: op.handle,
+                    tx_gen: op.tx_gen,
+                    topology_epoch: op.topology_epoch,
+                    pid,
+                    start,
+                });
+            }
             self.emit(PlatformEvent::ApplyOutcome {
                 outcome: ApplyOutcome::Applied {
                     handle: op.handle,
@@ -1805,42 +1812,12 @@ impl X11Worker {
                 summary.failed += 1;
                 continue;
             };
-            if self
-                .conn
-                .get_window_attributes(win)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_none()
-            {
+            if !needs_wal_restore(&self.conn, &self.atoms, win, entry, &mut summary) {
                 continue;
-            }
-            if entry.pid != 0 {
-                if let Some(live_pid) = self
-                    .conn
-                    .get_property(false, win, self.atoms._NET_WM_PID, AtomEnum::CARDINAL, 0, 1)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                    .and_then(|r| r.value32()?.next())
-                {
-                    if live_pid != 0 && live_pid != entry.pid {
-                        continue;
-                    }
-                }
-                if entry.process_start_time != 0
-                    && read_proc_start_time(entry.pid) != Some(entry.process_start_time)
-                {
-                    continue;
-                }
             }
             set_wm_state(self.conn.as_ref(), &self.atoms, win, WM_STATE_NORMAL);
             set_net_wm_state_hidden(self.conn.as_ref(), &self.atoms, win, false);
-            if self
-                .conn
-                .map_window(win)
-                .ok()
-                .and_then(|c| c.check().ok())
-                .is_some()
-            {
+            if crate::icccm::map_and_verify(&self.conn, win) {
                 if let Some(t) = self.tracked.get_mut(&win) {
                     let was_minimized = t.is_minimized;
                     t.is_hidden = false;
@@ -3158,10 +3135,13 @@ impl X11Worker {
             .filter(|t| t.is_hidden || (!from_selection_clear && t.is_minimized))
             .map(|t| t.window)
             .collect();
+        let mut summary = RestoreSummary::default();
         for entry in extra_entries {
             if matches!(entry.hide_method, HideMethod::X11Unmap) {
                 if let Some(win) = handle_to_x11_window(entry.handle) {
-                    if !to_remap.contains(&win) {
+                    if !to_remap.contains(&win)
+                        && needs_wal_restore(&self.conn, &self.atoms, win, entry, &mut summary)
+                    {
                         to_remap.push(win);
                     }
                 }
@@ -3171,7 +3151,6 @@ impl X11Worker {
             ungrab_click_to_focus(self.conn.as_ref(), win);
         }
 
-        let mut summary = RestoreSummary::default();
         for win in to_remap {
             if self
                 .conn
@@ -3184,13 +3163,7 @@ impl X11Worker {
             }
             set_wm_state(self.conn.as_ref(), &self.atoms, win, WM_STATE_NORMAL);
             set_net_wm_state_hidden(self.conn.as_ref(), &self.atoms, win, false);
-            if self
-                .conn
-                .map_window(win)
-                .ok()
-                .and_then(|c| c.check().ok())
-                .is_some()
-            {
+            if crate::icccm::map_and_verify(&self.conn, win) {
                 summary.restored += 1;
             } else {
                 summary.failed += 1;

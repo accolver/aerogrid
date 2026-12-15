@@ -1072,6 +1072,66 @@ pub fn format_x11_debug_info(info: &InspectedX11Window) -> String {
     )
 }
 
+pub(crate) fn map_and_verify(conn: &RustConnection, win: Window) -> bool {
+    conn.map_window(win).is_ok_and(|c| c.check().is_ok())
+        && conn
+            .get_window_attributes(win)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|a| a.map_state == MapState::VIEWABLE)
+}
+
+/// A union journal includes still-visible candidates. Do not rewrite their
+/// properties, but repair partial hides interrupted before `UnmapWindow`.
+/// Unknown identity or transport failure must retain the journal.
+pub(crate) fn needs_wal_restore(
+    conn: &RustConnection,
+    atoms: &X11Atoms,
+    win: Window,
+    entry: &RecoveryEntry,
+    summary: &mut RestoreSummary,
+) -> bool {
+    use x11rb::errors::ReplyError;
+    let attrs = match conn
+        .get_window_attributes(win)
+        .map_err(ReplyError::from)
+        .and_then(x11rb::cookie::Cookie::reply)
+    {
+        Ok(attrs) => attrs,
+        Err(ReplyError::X11Error(e)) if e.error_kind == x11rb::protocol::ErrorKind::Window => {
+            return false;
+        }
+        Err(_) => {
+            summary.failed += 1;
+            return false;
+        }
+    };
+    let state = read_u32_prop(conn, win, atoms.WM_STATE, atoms.WM_STATE);
+    if state == Some(WM_STATE_WITHDRAWN)
+        || (attrs.map_state == MapState::VIEWABLE
+            && state != Some(WM_STATE_ICONIC)
+            && !read_net_wm_state(conn, win, atoms).hidden)
+    {
+        return false;
+    }
+    let live = read_u32_prop(conn, win, atoms._NET_WM_PID, AtomEnum::CARDINAL.into());
+    if live.is_some_and(|p| p != 0 && entry.pid != 0 && p != entry.pid) {
+        return false;
+    }
+    if entry.pid == 0 || live != Some(entry.pid) {
+        summary.failed += 1;
+        return false;
+    }
+    if entry.process_start_time != 0 {
+        let Some(start) = read_proc_start_time(entry.pid) else {
+            summary.failed += 1;
+            return false;
+        };
+        return start == entry.process_start_time;
+    }
+    true
+}
+
 /// Standalone Layer-2/Layer-4 X11 crash recovery (`TDD.md §10.2`).
 ///
 /// Connects to `display` (or `$DISPLAY`), verifies every surviving `X11Unmap` handle from the WAL
@@ -1108,41 +1168,12 @@ pub fn recover_x11_windows_from_wal(
             summary.failed += 1;
             continue;
         };
-        // Verify XID still exists (and PID matches if `_NET_WM_PID` is advertised & WAL recorded it).
-        if conn
-            .get_window_attributes(win)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_none()
-        {
-            // Window closed before crash recovery ran -> already gone, not a recovery failure.
+        if !needs_wal_restore(&conn, &atoms, win, entry, &mut summary) {
             continue;
-        }
-        if entry.pid != 0 {
-            if let Some(live_pid) =
-                read_u32_prop(&conn, win, atoms._NET_WM_PID, AtomEnum::CARDINAL.into())
-            {
-                if live_pid != 0 && live_pid != entry.pid {
-                    // XID recycled by a different process -> never touch foreign window!
-                    continue;
-                }
-            }
-            // If WAL recorded a Linux `/proc/<pid>/stat` start time, verify the exact process
-            // instance is still alive so recycled PIDs + XIDs are never touched (`C2`).
-            if entry.process_start_time != 0
-                && read_proc_start_time(entry.pid) != Some(entry.process_start_time)
-            {
-                continue;
-            }
         }
         set_wm_state(&conn, &atoms, win, WM_STATE_NORMAL);
         set_net_wm_state_hidden(&conn, &atoms, win, false);
-        if conn
-            .map_window(win)
-            .ok()
-            .and_then(|c| c.check().ok())
-            .is_some()
-        {
+        if map_and_verify(&conn, win) {
             summary.restored += 1;
         } else {
             summary.failed += 1;
