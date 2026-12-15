@@ -1138,6 +1138,23 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn on_carbon_repeat(
+        &self,
+        spec: &CarbonHotkeySpec,
+        permit: aero_platform::backend::RepeatPermit,
+    ) {
+        if spec.repeatable && spec.keymap_gen == self.current_keymap_gen.load(Ordering::SeqCst) {
+            (self.event_sink)(PlatformEvent::HotkeyRepeat {
+                binding_id: spec.binding_id,
+                mode: spec.mode.clone(),
+                registration: spec.registration,
+                permit,
+                at: self.clock.now(),
+            });
+        }
+    }
+
     /// Handles Carbon hotkey callback, dropping stale callbacks from superseded modes via `keymap_gen` (`H7`).
     pub fn on_carbon_hotkey_fired(&self, binding_id: u32, keymap_gen: u64) -> bool {
         if keymap_gen != self.current_keymap_gen.load(Ordering::SeqCst) {
@@ -1842,7 +1859,10 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
         keymap: Arc<CompiledKeymap>,
     ) {
         let keymap_gen = self.current_keymap_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let specs = compile_carbon_keymap(&keymap, keymap_gen);
+        let mut specs = compile_carbon_keymap(&keymap, keymap_gen);
+        for spec in &mut specs {
+            spec.registration = Some(token);
+        }
         let macos_ver = self.driver.macos_version();
         let mode_owned = mode.to_owned();
         let sink = Arc::clone(&self.event_sink);

@@ -406,6 +406,7 @@ fn apply_secure_input_update_on_main(
     match update {
         SecureInputUpdate::Unchanged => {}
         SecureInputUpdate::Activated(culprit) => {
+            super::repeat::cancel();
             let mon_id = focused_monitor_id.lock().ok().and_then(|g| g.clone());
             HUD_MANAGER.with(|cell| {
                 cell.borrow_mut()
@@ -444,6 +445,9 @@ fn set_secure_input_screen_locked_on_main(
     locked: bool,
     focused_monitor_id: &Arc<Mutex<Option<String>>>,
 ) {
+    if locked {
+        super::repeat::cancel();
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -455,6 +459,9 @@ fn set_secure_input_display_asleep_on_main(
     asleep: bool,
     focused_monitor_id: &Arc<Mutex<Option<String>>>,
 ) {
+    if asleep {
+        super::repeat::cancel();
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -967,8 +974,12 @@ where
 
     // 3. Install Main-Thread Carbon hotkey handler (`H3`, `M3`).
     let engine_for_hotkey = Arc::clone(&engine);
-    let carbon = match CarbonHotkeyManager::install(Arc::new(move |binding_id, keymap_gen| {
-        let _ = engine_for_hotkey.on_carbon_hotkey_fired(binding_id, keymap_gen);
+    let carbon = match CarbonHotkeyManager::install(Arc::new(move |spec, permit| {
+        if let Some(permit) = permit {
+            engine_for_hotkey.on_carbon_repeat(spec, permit);
+        } else {
+            let _ = engine_for_hotkey.on_carbon_hotkey_fired(spec.binding_id, spec.keymap_gen);
+        }
     })) {
         Ok(mgr) => Some(mgr),
         Err(status) => {
