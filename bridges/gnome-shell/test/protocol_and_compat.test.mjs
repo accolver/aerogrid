@@ -79,18 +79,22 @@ test('safeUnmaximize handles GNOME 46-48, GNOME 49-51 partial tile, and null act
     assert.equal(safeUnmaximize(gnome50), true);
     assert.equal(seenFlags, 2);
 
-    // GNOME 46-48 uses `get_maximized()` + `unmaximize(flags)`
+    // GNOME 46-48 exposes axis properties and requires unmaximize(flags).
     let legacyFlags = 0;
     const gnome46 = {
         get_compositor_private: () => ({}),
-        get_maximized: () => 3,
+        get_maximized: () => { throw new Error('legacy getter should not be called'); },
+        maximized_horizontally: true,
+        maximized_vertically: false,
         unmaximize: (f) => {
             legacyFlags = f;
         },
     };
-    assert.equal(getMaximizeFlags(gnome46), 3);
+    assert.equal(getMaximizeFlags(gnome46), 1);
     assert.equal(safeUnmaximize(gnome46), true);
-    assert.equal(legacyFlags, 3);
+    assert.equal(legacyFlags, 1);
+    gnome46.maximized_vertically = true;
+    assert.equal(getMaximizeFlags(gnome46), 3);
 });
 
 test('getDefaultSeat prefers GNOME 51 stage.context.get_backend() over legacy Clutter backend', () => {

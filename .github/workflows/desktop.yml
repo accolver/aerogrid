@@ -54,6 +54,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gnome-shell dbus-daemon libgl1-mesa-dri python3-gi gir1.2-gtk-3.0
       - run: cargo build --locked --bin aerospaced --bin aerospace
+      - name: Lint GNOME sources and the installed extension
+        if: matrix.desktop == 'gnome'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/bridge-tools"
+          source "$RUNNER_TEMP/bridge-tools/bin/activate"
+          pip install 'https://codeload.github.com/GNOME/extensions-web/zip/6eb6c127bccf02dfb61f3593bc4a8340de113d03#subdirectory=shexli'
+          npm install --prefix "$RUNNER_TEMP/bridge-tools" --ignore-scripts --no-audit --no-fund eslint@9.39.5
+          export PATH="$RUNNER_TEMP/bridge-tools/node_modules/.bin:$PATH"
+          bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh
       - name: Run native Wayland clients and verify Shell crash restoration
         if: matrix.desktop == 'gnome'
         run: bash tests/e2e/linux-wayland/run-compositor.sh gnome

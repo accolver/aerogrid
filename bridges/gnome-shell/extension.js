@@ -106,9 +106,12 @@ export default class AeroGridGnomeBridge extends Extension {
             this._cancellable.cancel();
             this._cancellable = null;
         }
-        this._clearTimer('_reconnectTimer');
-        this._clearTimer('_disconnectRestoreTimer');
-        this._clearTimer('_modalEscapeTimer');
+        if (this._reconnectTimer) {
+            GLib.Source.remove(this._reconnectTimer);
+            this._reconnectTimer = 0;
+        }
+        this._clearDisconnectTimer();
+        this._clearModalTimer();
         for (const srcId of this._firstFrameTimers.values()) {
             GLib.Source.remove(srcId);
         }
@@ -134,12 +137,14 @@ export default class AeroGridGnomeBridge extends Extension {
         this._clearAllAccelerators();
 
         // 4. Destroy panel indicator.
+        if (this._panelLabel) {
+            this._panelLabel.destroy();
+            this._panelLabel = null;
+        }
         if (this._indicator) {
             this._indicator.destroy();
             this._indicator = null;
         }
-        this._panelLabel = null;
-
         // 5. Disconnect ALL signals strictly BEFORE un-minimizing hidden windows (`R2-C1`).
         for (const { obj, id } of this._globalSignals) {
             try {
@@ -641,7 +646,7 @@ export default class AeroGridGnomeBridge extends Extension {
         this._outputStream = conn.get_output_stream();
         this._reader.reset();
         this._reconnectAttempt = 0;
-        this._clearTimer('_disconnectRestoreTimer');
+        this._clearDisconnectTimer();
 
         // Emit authoritative `Hello` snapshot (`is_reconnect: true`) so Rust emits
         // `BridgeReconnected` and replays bindings/tray (`R2-C1`, `R1-M7`).
@@ -1211,7 +1216,7 @@ export default class AeroGridGnomeBridge extends Extension {
     }
 
     _armModalEscapeFailsafe() {
-        this._clearTimer('_modalEscapeTimer');
+        this._clearModalTimer();
         this._modalEscapeTimer = GLib.timeout_add(
             GLib.PRIORITY_DEFAULT,
             MODAL_ESCAPE_FAILSAFE_MS,
@@ -1228,7 +1233,7 @@ export default class AeroGridGnomeBridge extends Extension {
     }
 
     _exitModalMode() {
-        this._clearTimer('_modalEscapeTimer');
+        this._clearModalTimer();
         this._modalActive = false;
         this._modalBindings = [];
         if (this._modalGrab) {
@@ -1250,11 +1255,17 @@ export default class AeroGridGnomeBridge extends Extension {
         }
     }
 
-    _clearTimer(propName) {
-        const id = this[propName];
-        if (id && id !== 0) {
-            GLib.Source.remove(id);
-            this[propName] = 0;
+    _clearDisconnectTimer() {
+        if (this._disconnectRestoreTimer) {
+            GLib.Source.remove(this._disconnectRestoreTimer);
+            this._disconnectRestoreTimer = 0;
+        }
+    }
+
+    _clearModalTimer() {
+        if (this._modalEscapeTimer) {
+            GLib.Source.remove(this._modalEscapeTimer);
+            this._modalEscapeTimer = 0;
         }
     }
 }

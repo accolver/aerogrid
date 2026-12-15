@@ -2,8 +2,7 @@
 // Pure ESM module with zero GJS imports so Node.js unit tests can verify every version branch.
 
 /**
- * Reads maximize flags safely across GNOME Shell 46-48 (`get_maximized()`) and 49-51
- * (`get_maximize_flags()` / `maximized_horizontally|vertically`).
+ * Read Mutter 49+ flags or the horizontal/vertical properties available since 46.
  *
  * @param {any} win
  * @returns {number} bitmask (`0` = unmaximized, `1` = horizontal, `2` = vertical, `3` = both)
@@ -20,9 +19,6 @@ export function getMaximizeFlags(win) {
         typeof win.maximized_vertically === 'boolean'
     ) {
         return (win.maximized_horizontally ? 1 : 0) | (win.maximized_vertically ? 2 : 0);
-    }
-    if (typeof win.get_maximized === 'function') {
-        return Number(win.get_maximized()) || 0;
     }
     return 0;
 }
