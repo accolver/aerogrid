@@ -397,6 +397,30 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
         other => panic!("expected ShowAndMove, got {other:?}"),
     }
 
+    // Real bridge frames from both older and Alt-aware GNOME extensions.
+    write_half.write_all(concat!(
+        "{\"type\":\"UserDragStarted\",\"window_id\":101}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":102,\"alt_move_start\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n"
+    ).as_bytes()).await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        let events = events.lock().unwrap();
+        events.iter().any(|e| {
+            matches!(
+                e,
+                PlatformEvent::UserDragStarted {
+                    handle: PlatformWindowHandle(101),
+                    alt_move_start: None,
+                    ..
+                }
+            )
+        }) && events.iter().any(|e| {
+            matches!(e, PlatformEvent::UserDragStarted {
+            handle: PlatformWindowHandle(102), alt_move_start: Some(frame), ..
+        } if *frame == Rect::new(960,32,960,1048))
+        })
+    })
+    .await;
+
     // Send `FrameApplied` back and assert `ApplyOutcome::Applied`.
     let mut ack = serde_json::to_vec(&GnomeBridgeToDaemon::FrameApplied {
         window_id: 101,
@@ -519,9 +543,15 @@ except (BrokenPipeError, ConnectionResetError):
     );
 
     // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
+    let before_eof = events.lock().unwrap().len();
     drop(write_half);
     drop(reader);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before_eof..]
+            .iter()
+            .any(|event| matches!(event, PlatformEvent::BridgeDragCancelled { .. }))
+    })
+    .await;
     assert!(
         !events
             .lock()

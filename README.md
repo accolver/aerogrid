@@ -87,6 +87,12 @@ flowchart TB
 
 ---
 
+### Drag a tile into floating mode
+
+Hold **Option** (macOS) or **Alt** (X11 or GNOME) before starting a title-bar move. Drag the window to the desired position and release. It stays floating, and the other tiles fill the gap. Use `aerospace layout tiling` to put the focused window back. Plain dragging still swaps tiles. Resizing or clicking without a move does not detach a tile.
+
+For browsers, use the browser's own tab strip to combine tabs. AeroGrid changes window placement, not tab ownership. The gesture needs a native window move; on GNOME, install the updated bridge. [Plasma's QML bridge](https://github.com/accolver/aerogrid/issues/38) lacks reliable modifier information and retains ordinary dragging.
+
 ## 4. Seamless `~/.aerospace.toml` Migration & Cross-Platform Config
 
 An unmodified upstream `~/.aerospace.toml` (`config-version = 1` or `2`) runs **verbatim** on macOS—including all 26 root keys, all 45 CLI commands, `cmd-h = []` shortcut swallowing, embedded shell expressions (`|`, `&&`, `||`, `;`), dynamic per-monitor `[gaps]`, `[key-mapping]`, `[workspace-to-monitor-force-assignment]`, and both modern (`if = "test ..."`) and legacy `[[on-window-detected]]` matchers.
@@ -238,13 +244,24 @@ A **5-layer verification pyramid** runs continuously in CI so platform backends 
 
 ### Outstanding validation work
 
-- [ ] **P0 macOS recovery:** Run the [authorized Aqua trials](MACOS_TODO.md) on the revised recovery candidate, starting with refused restoration. Repeat the baseline crash and everyday suites on that same build.
+- [ ] **P0 macOS recovery:** Resolve [unreachable windows on reconnect](https://github.com/accolver/aerogrid/issues/8) and [parking drift after unplug](https://github.com/accolver/aerogrid/issues/9). Repeat the [authorized Aqua trials](MACOS_TODO.md) on the final candidate.
 - [ ] **P1 macOS:** Complete the [daily-driver checklist](MACOS_TODO.md), including mixed-DPI hotplug, physical shortcuts, real apps and release-build profiling.
 - [ ] **P1 Linux:** Extend Xvfb, GNOME 46 and KWin 6.3 coverage to interactive X11 and additional compositor versions. Test physical shortcuts, GTK and Qt apps, lock/unlock, suspend/resume and bridge restarts. Verify focus and window visibility independently after each transition.
 - [ ] **P1 Linux displays:** Exercise mixed-scale monitors, primary-display changes and unplug/reconnect with parked windows. Crash while a display is absent and verify all windows are reachable without moving visible controls.
 - [ ] **Release readiness:** Record tested revisions, session versions and sanitized results for 24-hour soaks, extended fuzzing and release performance against [TDD §12](TDD.md). Resolve P0/P1 findings before release sign-off.
 
-Windows work is paused. The cross-platform release gates below still apply.
+Linux issues: [displays](https://github.com/accolver/aerogrid/issues/28) · [real apps](https://github.com/accolver/aerogrid/issues/29) · [session lifecycle](https://github.com/accolver/aerogrid/issues/30) · [compositor versions](https://github.com/accolver/aerogrid/issues/31) · [performance](https://github.com/accolver/aerogrid/issues/32) · [soak](https://github.com/accolver/aerogrid/issues/33) · [packages](https://github.com/accolver/aerogrid/issues/34) · [interrupted recovery](https://github.com/accolver/aerogrid/issues/35).
+
+**X11 endurance run.** On a dedicated Linux host with Xvfb and `/proc` available, run:
+
+```sh
+AEROGRID_X11_SOAK_SECONDS=86400 cargo test --release -p aero-daemon \
+  --test l5_linux_x11_e2e workspace_churn -- --nocapture
+```
+
+Allow extra time for compilation and watchdog cleanup. The default test runs 32 switches; the optional duration accepts 1–86400 seconds and always finishes a full pair. It checks each desktop against the journal, samples daemon private KiB, descriptors and tasks every minute, then kills the daemon and verifies recovery. Save the revision, Xvfb version and output for [#33](https://github.com/accolver/aerogrid/issues/33). Review growth after warmup separately: the three-window fixture does not establish the full desktop memory budget.
+
+Release issues: [extended fuzzing](https://github.com/accolver/aerogrid/issues/36) · [security review](https://github.com/accolver/aerogrid/issues/37) · [migration](https://github.com/accolver/aerogrid/issues/44). [Windows work is paused](https://github.com/accolver/aerogrid/issues/45). The cross-platform release gates below still apply.
 
 ### Milestones
 

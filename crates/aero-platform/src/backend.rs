@@ -427,6 +427,8 @@ pub enum PlatformEvent {
     },
     LeftMouseDown {
         point: Point,
+        #[serde(default)]
+        alt: bool,
         at: SimInstant,
     },
     LeftMouseUp {
@@ -439,6 +441,13 @@ pub enum PlatformEvent {
     },
     UserDragStarted {
         handle: PlatformWindowHandle,
+        /// Native pre-move frame, only for an Alt-modified move (not resize).
+        #[serde(default)]
+        alt_move_start: Option<Rect>,
+        at: SimInstant,
+    },
+    /// A compositor lost its input stream. Do not commit an unobserved drop.
+    BridgeDragCancelled {
         at: SimInstant,
     },
     UserDragEnded {

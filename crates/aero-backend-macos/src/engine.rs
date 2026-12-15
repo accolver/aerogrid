@@ -594,8 +594,9 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
     }
 
     /// Forwards a global `LeftMouseDown` click coordinate into Brain (`H4`, `TDD.md §7.2`).
-    pub fn on_left_mouse_down(&self, point: Point) {
+    pub fn on_left_mouse_down(&self, point: Point, alt: bool) {
         (self.event_sink)(PlatformEvent::LeftMouseDown {
+            alt,
             point,
             at: self.clock.now(),
         });

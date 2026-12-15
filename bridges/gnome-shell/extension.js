@@ -349,7 +349,14 @@ export default class AeroGridGnomeBridge extends Extension {
             if (!win || !this._isInteractiveDragGrab(grabOp)) {
                 return;
             }
-            this._send({ type: 'UserDragStarted', window_id: Number(win.get_id()) });
+            const moving = grabOp === Meta.GrabOp.MOVING ||
+                grabOp === Meta.GrabOp.MOVING_UNCONSTRAINED;
+            const alt = Boolean(global.get_pointer()[2] & Clutter.ModifierType.MOD1_MASK);
+            this._send({
+                type: 'UserDragStarted',
+                window_id: Number(win.get_id()),
+                alt_move_start: moving && alt ? toPlainRect(win.get_frame_rect()) : null,
+            });
         });
         this._connectSignal(global.display, 'grab-op-end', (_disp, win, grabOp) => {
             if (!win || !this._isInteractiveDragGrab(grabOp)) {
@@ -386,6 +393,7 @@ export default class AeroGridGnomeBridge extends Extension {
     _isInteractiveDragGrab(grabOp) {
         return (
             grabOp === Meta.GrabOp.MOVING ||
+            grabOp === Meta.GrabOp.MOVING_UNCONSTRAINED ||
             grabOp === Meta.GrabOp.RESIZING_NW ||
             grabOp === Meta.GrabOp.RESIZING_N ||
             grabOp === Meta.GrabOp.RESIZING_NE ||

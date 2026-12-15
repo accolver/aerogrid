@@ -160,6 +160,8 @@ pub enum GnomeBridgeToDaemon {
     },
     UserDragStarted {
         window_id: u64,
+        #[serde(default)]
+        alt_move_start: Option<Rect>,
     },
     UserDragEnded {
         window_id: u64,

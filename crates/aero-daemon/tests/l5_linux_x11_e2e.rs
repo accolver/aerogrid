@@ -830,6 +830,76 @@ fn journal_matches_hidden(path: &Path, daemon_pid: u32, hidden: &[Window]) -> bo
         })
 }
 
+fn drain_switch_events(conn: &RustConnection) {
+    loop {
+        match conn.poll_for_event() {
+            Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(err) => panic!("lost pre-crash observations: {err}"),
+        }
+    }
+}
+
+fn soak_sample(pid: u32) -> [i64; 3] {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let rollup = std::fs::read_to_string(proc.join("smaps_rollup"))
+        .unwrap_or_else(|e| panic!("smaps_rollup: {e}"));
+    let kib = |name: &str| {
+        rollup
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|s| s.trim().strip_suffix(" kB"))
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or_else(|| panic!("missing or invalid {name}"))
+    };
+    let count = |name: &str| {
+        std::fs::read_dir(proc.join(name))
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .try_fold(0_i64, |n, entry| entry.map(|_| n + 1))
+            .unwrap_or_else(|e| panic!("reading {name}: {e}"))
+    };
+    [
+        kib("Private_Clean:") + kib("Private_Dirty:"),
+        count("fd"),
+        count("task"),
+    ]
+}
+
+fn soak_duration() -> Option<Duration> {
+    std::env::var_os("AEROGRID_X11_SOAK_SECONDS").map(|value| {
+        let seconds = value
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|s| (1..=86400).contains(s))
+            .unwrap_or_else(|| panic!("AEROGRID_X11_SOAK_SECONDS must be 1..=86400"));
+        Duration::from_secs(seconds)
+    })
+}
+
+fn churn_completion(pid: u32) -> impl FnMut(u64) -> bool {
+    let duration = soak_duration();
+    let started = Instant::now();
+    let baseline = duration.map(|_| soak_sample(pid));
+    let mut peak = baseline.unwrap_or_default();
+    let mut next_sample = Duration::from_secs(60);
+    move |turn| {
+        let elapsed = started.elapsed();
+        let done = turn >= 32 && duration.is_none_or(|limit| elapsed >= limit);
+        if let Some(initial) = baseline {
+            if done || elapsed >= next_sample {
+                let current = soak_sample(pid);
+                peak = std::array::from_fn(|i| peak[i].max(current[i]));
+                let delta: [i64; 3] = std::array::from_fn(|i| current[i] - initial[i]);
+                eprintln!(
+                    "X11 {elapsed:?} switches={turn} [private_KiB, fds, tasks] initial={initial:?} current={current:?} peak={peak:?} delta={delta:?}"
+                );
+                next_sample = elapsed + Duration::from_secs(60);
+            }
+        }
+        done
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
     use std::os::unix::process::ExitStatusExt;
@@ -875,8 +945,10 @@ async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
     let full = || read_geom(&conn, control) == (0, 0, 1920, 1080);
     assert!(poll_until(timeout, || full() && matches_state(control, true)).await);
 
+    let mut complete = churn_completion(daemon.pid());
+    let mut turn = 0_u64;
     // Phase 1 can include both workspaces. Wait for the exact post-prune set.
-    for turn in 0..32 {
+    loop {
         let show_tiles = turn % 2 == 0;
         let workspace = if show_tiles { "1" } else { "2" };
         let hidden = if show_tiles {
@@ -897,6 +969,11 @@ async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
             "native state and journal diverged at turn {turn}: {:?}",
             aero_daemon::wal::read_and_verify_wal(&wal)
         );
+        drain_switch_events(&conn);
+        turn += 1;
+        if !show_tiles && complete(turn) {
+            break;
+        }
     }
 
     // Synchronize with X before discarding notifications from prior switches.
@@ -906,13 +983,7 @@ async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
         conn.change_window_attributes(control, &attrs)
             .is_ok_and(|c| c.check().is_ok())
     );
-    loop {
-        match conn.poll_for_event() {
-            Ok(None) => break,
-            Ok(Some(_)) => {}
-            Err(err) => panic!("lost pre-crash observations: {err}"),
-        }
-    }
+    drain_switch_events(&conn);
     assert!(daemon.child.kill().is_ok());
     assert_eq!(daemon.child.wait().ok().and_then(|s| s.signal()), Some(9));
     assert!(
@@ -1035,7 +1106,10 @@ async fn l5_x11_sigkill_watchdog_crash_recovery_and_icccm_replace_yield() {
 
     // Instance A exited cleanly on SelectionClear AND Instance B adopted `win`!
     assert!(
-        poll_until(Duration::from_secs(3), || daemon_a.try_wait().is_some()).await,
+        poll_until(Duration::from_secs(3), || daemon_a
+            .try_wait()
+            .is_some_and(|s| s.success()))
+        .await,
         "old WM must exit cleanly on SelectionClear during --replace"
     );
     assert!(
@@ -2133,6 +2207,17 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
     );
 
     // 4. `_NET_WM_MOVERESIZE_CANCEL` (11) cancels drag, ungrabs pointer, and restores geometry without swap (`C4`)!
+    let keymap = X11Keymap::load_live(&conn);
+    let Some(&(alt, _)) = keymap.keycodes_for_keysym(xkeysym::key::Alt_L).first() else {
+        panic!("Alt_L missing");
+    };
+    let input = |event, detail| {
+        assert!(
+            conn.xtest_fake_input(event, detail, 0, x11rb::NONE, 0, 0, 0)
+                .is_ok_and(|request| request.check().is_ok())
+        );
+    };
+    input(x11rb::protocol::xproto::KEY_PRESS_EVENT, alt);
     inject_xtest_motion(&conn, root, 300, 500);
     let _ = conn.xtest_fake_input(
         x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
@@ -2183,6 +2268,32 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
         })
         .await,
         "_NET_WM_MOVERESIZE_CANCEL must restore geometry without swapping: WinB={:?}, WinA={:?}",
+        read_geom(&conn, win_b),
+        read_geom(&conn, win_a)
+    );
+
+    // Alt is still held. Releasing it during the move must not turn the drop into a swap.
+    inject_xtest_motion(&conn, root, 300, 20);
+    input(x11rb::protocol::xproto::BUTTON_PRESS_EVENT, 1);
+    send_root_client_message(
+        &conn,
+        root,
+        win_b,
+        atoms._NET_WM_MOVERESIZE,
+        [300, 20, 8, 1, 1],
+    );
+    sync_x11_worker(&conn, &sock);
+    inject_xtest_motion(&conn, root, 1100, 20);
+    assert!(poll_until(Duration::from_secs(2), || read_geom(&conn, win_b).0 == 790).await);
+    input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, alt);
+    input(x11rb::protocol::xproto::BUTTON_RELEASE_EVENT, 1);
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_geom(&conn, win_b) == (790, -8, 980, 1100)
+                && read_geom(&conn, win_a) == (0, 0, 1920, 1080)
+        })
+        .await,
+        "Alt drop should preserve GTK frame and reflow the other tile: {:?} {:?}",
         read_geom(&conn, win_b),
         read_geom(&conn, win_a)
     );
