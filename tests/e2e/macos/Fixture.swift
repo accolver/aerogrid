@@ -1,10 +1,33 @@
 import AppKit
 
+// Only the fault-injection scenario arms this window after observing stable parking.
+@MainActor
+final class FixtureWindow: NSWindow {
+    var refuseOrigin = false
+    private(set) var refused = 0
+
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        if refuseOrigin && frameRect.origin != frame.origin {
+            refused += 1
+            return
+        }
+        super.setFrame(frameRect, display: flag)
+    }
+
+    override func setFrameOrigin(_ point: NSPoint) {
+        if refuseOrigin && point != frame.origin {
+            refused += 1
+            return
+        }
+        super.setFrameOrigin(point)
+    }
+}
+
 // Report actual AppKit frames, independently of the daemon's AX observations.
 @main
 @MainActor
 final class Fixture: NSObject, NSApplicationDelegate {
-    private var windows: [NSWindow] = []
+    private var windows: [FixtureWindow] = []
     private var seq = 0
 
     static func main() {
@@ -29,7 +52,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
             fatalError("Fixture requires one screen and a report path")
         }
         for index in 0..<2 {
-            let window = NSWindow(
+            let window = FixtureWindow(
                 contentRect: NSRect(x: 100, y: 100, width: 360, height: 240),
                 styleMask: [.titled, .resizable, .closable, .miniaturizable],
                 backing: .buffered, defer: false
@@ -47,6 +70,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
 
     @objc private func report() {
         guard let screen = NSScreen.screens.first else { return }
+        windows[1].refuseOrigin = FileManager.default.fileExists(atPath: CommandLine.arguments[1] + ".refuse")
         // Only the hosted smoke test asks the fixture to withdraw its own window.
         if windows[0].isVisible && FileManager.default.fileExists(atPath: CommandLine.arguments[1] + ".withdraw") {
             windows[0].orderOut(nil)
@@ -69,6 +93,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
             ["pid": ProcessInfo.processInfo.processIdentifier,
              "titleBar": Int((window.frame.height - window.contentLayoutRect.height).rounded()),
              "id": window.windowNumber, "key": window.isKeyWindow && NSApp.isActive,
+             "refusing": window.refuseOrigin, "refused": window.refused,
              "miniaturized": window.isMiniaturized, "visible": window.isVisible, "frame": rect(window.frame),
              "minimized": window.isMiniaturized || !window.isVisible]
         }

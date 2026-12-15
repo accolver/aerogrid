@@ -25,6 +25,14 @@ scenario needs an Accessibility-authorized Aqua session.
 AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh
 ```
 
+For the refused-restore regression, use the same isolated login and signed
+candidate, then run `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --refused-restore`.
+One Cocoa window rejects origin changes after parking. The other must return
+to its exact frame and leave the journal. The watchdog and a manual recovery
+must leave the refused entry intact. A second manual recovery after removing
+the obstruction must restore that window and clear the journal. The test
+requires observed refusal counters; an injector that never fires fails.
+
 The test launches the signed bundle through macOS LaunchServices. Running
 the inner executable directly from SSH can fail Accessibility checks even
 after the user authorizes the app. The launcher tracks the exact invocation,
