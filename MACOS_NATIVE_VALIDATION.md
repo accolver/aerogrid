@@ -2,6 +2,72 @@
 
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
 
+## Sleep, keyboard and workspace stress
+
+The [fullscreen candidate](#fullscreen-candidate-results) stayed signed and
+unchanged on the same single-display M4 Pro. The SSH harness used the
+foreground disposable Aqua login, temporary TOML and private state. The
+interactive probes used a temporary AppKit fixture with instructions and
+notification counters. No system-wide keyboard monitoring was enabled.
+
+**Sleep and wake PASS for one observed cycle.** With one visible tile and one
+parked sibling on another workspace, `pmset sleepnow` produced workspace and
+display sleep notifications, screen lock, display and system wake and unlock.
+After the tester clicked the fixture, the server PID, workspace 2, both exact
+frames, journal identity and corner placement matched. AppKit and CLI focus
+agreed after that click. Focus immediately before the click was unmeasured.
+
+A subsequent workspace round trip failed a supplemental assertion requiring
+the parked window to retain its old width. Visiting workspace 1 expanded
+that window from 888 to 1784 points as the sole tile. It then parked at the
+same (1799,1137) origin with its new width. A control without sleep reproduced
+the change, restored both tiles on workspace 2 and drained the journal.
+The original combined script did not pass end to end.
+
+**Physical shortcuts BLOCKED.** The tester reported getting stuck at
+Option–Shift–J. Rightward focus did not converge in 90 seconds. A separate
+`trigger-binding --mode main alt-shift-j` control moved native and CLI focus
+correctly. A second process registering the same Carbon shortcut does not
+establish whether AeroGrid registered it, since AeroGrid uses nonexclusive
+registration. The guided retry saw the initial subscription event, no
+`binding-triggered` event, no matching J in the fixture's local key handler
+and no secure input at the checkpoints. Both J and the alternate
+Control–Option–Command–Y prompt expired without confirmed physical input
+during the retry. Physical delivery, repeat and empty-binding suppression
+remain open. No shortcut implementation change was justified by this evidence.
+
+**Stress PASS.** Run
+`AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --stress`
+with [18fa105](https://github.com/accolver/aerogrid/commit/18fa105).
+The final run verified 1,040 transitions plus the initial subscription
+snapshot, including event type, previous and current workspace. All 20
+batches converged to the original two native IDs and exact frames with
+matching AppKit and CLI focus. Each batch included a separately observed
+park and return, CLI mode changes, 8→24→8 point horizontal gaps and an
+invalid reload that preserved 24 points. Only batch boundaries and explicit
+parking checks sampled native geometry. Shutdown left no journal or test process.
+
+An earlier probe incorrectly required deletion of the running journal.
+The captured snapshot had zero entries. The test checks for no outstanding
+entries while running and requires deletion at shutdown. The first full
+exploratory run also reported zero leaked bytes via `leaks` after 20 batches.
+Independent review prompted convergence checks before reload and complete
+event tuple validation. `cargo xtask check`, `cargo xtask security` and
+`cargo machete` passed after the final test edit.
+
+**Rapid-switch crash checks PASS, 10/10.** A supplemental
+`python3 -Bu burstcrash.py "$work"` probe used the daily session and
+launched a fresh daemon and fixture per trial. After 12 rapid round trips,
+it checked both journaled corners, the watchdog child and server identity.
+Five SIGKILLs while parked left two entries each at the first post-exit
+sample. Five more followed a return command without waiting for convergence.
+All five of those samples already contained zero entries, so they cannot
+establish a crash mid-write. Each exit was −9. All 20 windows matched the
+original native IDs and exact frames with no journal and clean teardown.
+Observed kill through two fresh matching samples took 323–333 ms while
+parked and 224–226 ms after return, including polling. Private logs and
+snapshots were retained outside Git.
+
 ## Native lifecycle follow-up
 
 On the same isolated Apple M4 Pro and PR #4 binary, 12 cycles of launching,

@@ -40,13 +40,15 @@ Requires a second display. Record logical frames, scale factors, primary display
 
 ## P1 · Interactive use and application lifecycle
 
-- [ ] Exercise physical shortcuts, modifiers, repeat, modal entry and exit, alternate keyboard layouts and registration conflicts. Verify `cmd-h = []` swallows the shortcut. CLI binding dispatch alone cannot establish this.
+- [ ] Investigate the [Option–Shift–J timeout](MACOS_NATIVE_VALIDATION.md#sleep-keyboard-and-workspace-stress). Exercise physical shortcuts, modifiers, repeat, modal entry and exit, alternate keyboard layouts and registration conflicts. Verify `cmd-h = []` swallows the shortcut. CLI binding dispatch alone cannot establish this.
 - [ ] Load representative sanitized AeroSpace TOML files. Compare behavior with pinned upstream, including reload under key repeat and invalid configuration rollback.
 - [x] Native macOS fullscreen entry and exit with AppKit notifications, four original frames, focus and workspace membership verified twice on [the fixed build](MACOS_NATIVE_VALIDATION.md#fullscreen-candidate-results).
-- [ ] Test manual Spaces changes, sleep and wake, lock and unlock. Verify focus, workspace membership and frames across each transition.
+- [x] One [sleep, lock, wake and unlock cycle](MACOS_NATIVE_VALIDATION.md#sleep-keyboard-and-workspace-stress) with visible and parked windows on b2f073e. Focus was checked after a click.
+- [ ] Verify focus before interaction after waking, repeat across manual Spaces changes and check workspace membership and frames.
 - [x] Two disposable TextEdit documents tiled and returned exactly. AppKit sheets, popovers and floating utility panels preserved the original tiles in [native lifecycle tests](MACOS_NATIVE_VALIDATION.md#fullscreen-candidate-results).
 - [ ] Exercise custom title bars, modal dialogs, complex third-party apps and crash recovery with real documents created for testing.
 - [x] Repeated launch and exit during layout and verified focus and resize of a healthy app while a separate fixture was stopped. See [native results](MACOS_NATIVE_VALIDATION.md#fullscreen-candidate-results).
+- [x] [Workspace stress and 10 crash trials](MACOS_NATIVE_VALIDATION.md#sleep-keyboard-and-workspace-stress) on b2f073e. The 18fa105 harness checked all 1,040 transitions and native convergence after each burst.
 - [ ] Stress stale AX results, reused IDs, missed raises, notification loops and geometry oscillation over an extended run.
 - [ ] Audit AX thread affinity and registration teardown. Check that startup, normal operation and recovery request no Screen Recording or Input Monitoring permission.
 
