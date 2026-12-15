@@ -1,6 +1,5 @@
 # macOS native validation · 2026-12-15
 
-
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
 
 ## Native lifecycle follow-up
@@ -34,8 +33,61 @@ The targeted command was `cargo test -p aero-daemon --test l4_adversarial macos_
 The separately staged release daemon SHA-256 is
 `a6fe9a76a73a58cecf69cab0213dc431bc02ffae2c7e812316d6ca38b112ef48`.
 The initial `--lifecycle` launch exited 2 because the new signature lacked
-Accessibility trust. Native retest pending. Earlier PR #4 passes below do
-not certify this binary.
+Accessibility trust. After manual authorization, I verified the unchanged hash
+and strict signature in the disposable foreground session.
+
+### Fullscreen candidate results
+
+**Native fullscreen ordering PASS, 2/2.** The [fixed daemon](https://github.com/accolver/aerogrid/commit/b2f073e)
+passed both [lifecycle runs](tests/e2e/macos/lifecycle.py) on the M4 Pro, macOS
+27.2.1, one 1800 × 1169 point display at 2× with work area (0,39,1800,1130).
+B returned after A. All four original frames and workspace memberships matched.
+AppKit and CLI focus agreed. Only B reported entry and exit callbacks. The
+two lifecycle runs also completed 24 launch and termination cycles with no
+stale or lost window IDs.
+
+| Same signed release daemon | Result | Evidence |
+|---|---|---|
+| WindowServer | PASS | The adapter saw both AppKit IDs and independent withdrawal of one. |
+| Everyday | PASS | 14/14 twice, including the nested overlapping grid and exact gap changes through zero. |
+| Strict recovery | PASS | 10/10 forced crashes. Independent replay of saved evidence matched all 20 fixture IDs, PIDs, original and restored rectangles, journal targets (1799,1137), 8-point inner gaps and workspace events 1 then 2. The harness required the watchdog, exit −9 and journal removal. |
+| Refused restore | PASS | 3/3 with post-exit refusals, byte-preserved evidence and exact retry. No extra control move or resize notifications. |
+| Stalled unhide | PASS | 3/3 including damaged copies, responsive controls, journal retention through SIGKILL and exact restoration. |
+| Partial replay | PASS | Three trials with [0c405eb](https://github.com/accolver/aerogrid/commit/0c405eb). A 40-point user move survived all phases. The stopped process produced two failures and two visible skips, then retry skipped all four visible windows and cleared the private journal. After termination two stale PID and two visible skips were recorded. |
+| Identity faults | PASS | One supplemental run used WalDocument::seal on private copies of a real four-entry fixture journal. Unknown boot identity preserved all four entries. Zero process start time gave two failures and two visible skips. Incrementing the recorded start time by one gave two stale skips and two visible skips. No user frame or notification counter changed. This simulates a mismatch, not actual kernel PID reuse. |
+| Accessibility denial | PASS | A direct SSH launch of the inner executable with --recover-only and --no-ax-prompt returned 2, reported two failures and left a private journal byte-identical. LaunchServices trust remained enabled. |
+| CLI timing | PASS | 200 launches per command. Median and nearest-rank p95 were 2.09 and 3.24 ms for list-modes --current, 2.88 and 3.90 ms for workspace 2. Both p95 results met the <5 ms target. |
+| Existing journal write failure | PASS | [Three final runs](https://github.com/accolver/aerogrid/commit/d270391) denied file creation only in a private journal directory. Ten observations per run preserved the bytes, frames and counters. Restoring writes allowed a newer two-entry journal. After return only the hidden sibling remained recorded. The replay phases also passed in each run. |
+| Auxiliary windows | PASS | [Two final lifecycle runs](https://github.com/accolver/aerogrid/commit/eefccf8) confirmed a visible attached sheet and popover left only two tiles. A utility panel was independently identified as floating. No tile moved or resized during any presentation or dismissal. Fullscreen and churn passed again in both runs. |
+| Real application | PASS | Two private disposable TextEdit documents and two fixture windows tiled as a four-column row. Independent WindowServer bounds for both documents matched, parked, then returned exactly. Only the test documents and the newly launched instance were closed. |
+| Hung application | PASS | A second process gained verified focus and resized by 64 points in about 140 ms while the first remained stopped. Both pairs balanced after resume. Single supplemental trial, including command and polling overhead. |
+
+**Timing and memory.** Ten separate timed trials on the same binary measured median
+startup through two stable tiled observations at 926 ms, command through observed
+parking at 117 ms and SIGKILL request through exact frames and absent journal at
+236 ms (229–346 ms). These are observed completion times including 100 ms polling,
+not internal processing times. The timed trials supplement the strict ten above.
+
+Process CPU time divided by elapsed time over 90 seconds measured 0.0885% with
+two windows and 0.0887% empty. Both samples met the 0.1% threshold. With 0.01 s
+CPU resolution and earlier over-budget runs, more sampling is warranted.
+Physical footprint was 13.8 MB in each vmmap summary. A single macOS leaks scan
+reported zero leaked bytes. Neither measurement replaces a direct private-memory
+measurement or the 24-hour soak.
+
+Independent reviews of the replay and auxiliary tests prompted a post-return
+journal check and stricter control move and resize assertions. The local gates
+passed again after these edits. The daemon was unchanged throughout these trials.
+
+Run the commands in [release commands and evidence](#release-commands-and-evidence)
+against the new staging directory, plus `--lifecycle` and `--partial-replay` as
+described in the [runbook](tests/e2e/macos/README.md). Local evidence is stored
+under `target/native-evidence/fullscreen`. The supplemental local probes were
+`metrics.py`, `timing.py`, `hung.py`, `documents.py` with `bounds.swift`, and
+`identity_check.py` with `identity.rs`. The denied direct launch used
+`--recover-only --no-ax-prompt` with a private socket, copied journal and status file.
+The supplemental scripts are outside the committed harness. Do not publish the raw logs.
+
 
 ### Local verification of the fullscreen change
 
