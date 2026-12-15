@@ -319,6 +319,24 @@ pub(crate) fn plan_with_inset(
     if spill(monitor, initial) == 0 {
         return initial;
     }
+    // A shorter destination can shrink the frame. Keep ordinary windows
+    // on the source display when only its upper edge has clearance.
+    if !zoom && window_size.height <= monitor.work_area.height {
+        let alternate = match preferred {
+            OptimalHideCorner::BottomRight => OptimalHideCorner::BottomLeft,
+            OptimalHideCorner::BottomLeft => OptimalHideCorner::BottomRight,
+        };
+        let other = anchor(monitor, alternate);
+        if spill(monitor, other) == 0 {
+            return other;
+        }
+        for corner in [preferred, alternate] {
+            let candidate = Point::new(anchor(monitor, corner).x, monitor.work_area.y);
+            if spill(monitor, candidate) == 0 {
+                return candidate;
+            }
+        }
+    }
     // Prefer the source screen, then an outside edge (less susceptible
     // to a late change in window size), then the nearest anchor. If every
     // corner is obstructed, minimize exposed area with a stable tie break.

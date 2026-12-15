@@ -2748,8 +2748,28 @@ mod tests {
         // Even one point on the screen below can make AppKit clamp a parked frame.
         assert_eq!(
             plan(&above, &screens, Size::new(1268, 1393)),
-            Some(Point::new(-1267, 950))
+            Some(Point::new(-1267, -1440))
         );
+    }
+
+    #[test]
+    fn parking_tall_window_above_shorter_screens_keeps_its_size_on_source() {
+        let mut h = setup_test_engine();
+        let engine = h.engine.with_standard_title_bar(32.0);
+        let mut lower = h.initial_monitors.remove(0);
+        lower.rect = Rect::new(0, 0, 3440, 982);
+        lower.work_area = Rect::new(0, 33, 3440, 949);
+        let upper = MonitorInfo {
+            id: "upper".into(),
+            rect: Rect::new(0, -1440, 2560, 1440),
+            work_area: Rect::new(0, -1410, 2560, 1410),
+            is_primary: false,
+            ..lower.clone()
+        };
+        let screens = [upper.clone(), lower];
+        let target =
+            engine.plan_corner_park_position(&upper, &screens, Size::new(1268, 1393), "fixture");
+        assert_eq!(target, Some(Point::new(-1267, -1410)));
     }
 
     #[test]
