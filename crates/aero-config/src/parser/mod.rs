@@ -10,7 +10,7 @@ use aero_cli_args::{CmdArgs, LogicalWorkspaceName, MonitorDescription, Shell, Wo
 use aero_platform::BackendCapabilities;
 use toml_edit::ImDocument;
 
-use crate::keymap::{KeyMappingConfig, export_platform_keymap};
+use crate::keymap::{KeyMappingConfig, export_profile_keymap};
 use crate::parser::fields::{
     ExecPatch, FieldParseCtx, GapsPatch, KeyMappingPatch, parse_bool,
     parse_deprecated_after_login_command, parse_deprecated_indent, parse_deprecated_startup_layout,
@@ -785,7 +785,7 @@ fn synthesize_profile(
     cfg.keymaps = cfg
         .modes
         .iter()
-        .map(|(name, mode)| export_platform_keymap(name, mode))
+        .map(|(name, mode)| export_profile_keymap(name, mode, profile == TargetProfile::MacOs))
         .collect();
 
     cfg

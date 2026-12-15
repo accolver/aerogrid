@@ -47,6 +47,41 @@ mod tests {
     }
 
     #[test]
+    fn mac_repeat_only_relative_resize() {
+        let parsed = parse_config_str(
+            r"
+config-version = 2
+[mode.main.binding]
+alt-a = 'resize width +4'
+alt-b = 'resize height -7'
+alt-c = 'resize width 500'
+alt-d = 'close'
+alt-e = ['resize width +4', 'close']
+cmd-h = []
+",
+            &mac_opts(),
+        );
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        for profile in TargetProfile::ALL {
+            let map = parsed.profiles[&profile]
+                .keymaps
+                .iter()
+                .find(|m| m.mode == "main")
+                .unwrap_or_else(|| panic!("missing main mode"));
+            assert_eq!(map.bindings.len(), 6);
+            for b in &map.bindings {
+                assert_eq!(
+                    b.repeatable,
+                    profile != TargetProfile::MacOs
+                        || matches!(b.raw_notation.as_str(), "alt-a" | "alt-b"),
+                    "{profile:?} {}",
+                    b.raw_notation
+                );
+            }
+        }
+    }
+
+    #[test]
     fn five_profile_capabilities_match_canonical_55_cell_tdd_matrix() {
         use BackendCapabilities as Cap;
 
