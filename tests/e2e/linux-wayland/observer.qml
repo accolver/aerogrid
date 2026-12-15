@@ -4,6 +4,7 @@ import org.kde.kwin as KWin
 
 Item {
     property int seq: 0
+    property bool seeded: false
     Timer {
         interval: 100
         running: true
@@ -13,6 +14,12 @@ Item {
             for (const win of KWin.Workspace.windowList()) {
                 if (!win.caption.startsWith("AeroGridFixture-"))
                     continue
+                // Set one deliberately non-default flag once, before the first
+                // report. A blanket reset on disconnect must fail the test.
+                if (!seeded && win.caption === "AeroGridFixture-1") {
+                    win.skipPager = true
+                    seeded = true
+                }
                 const r = win.frameGeometry
                 windows.push({
                     id: String(win.internalId), title: win.caption, pid: win.pid,

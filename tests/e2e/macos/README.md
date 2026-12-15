@@ -1,8 +1,10 @@
 # L5 Real-OS macOS E2E Verification Harness
 
 This test verifies adoption, tiling, parking and watchdog recovery with real
-AppKit windows. The hosted `Desktop validation` job compiles and signs the
-fixture only. The full scenario needs an Accessibility-authorized Aqua session.
+AppKit windows. The hosted `Desktop validation` job runs the signed fixture
+and checks the Rust backend's WindowServer layer snapshot before and after
+one window is withdrawn, keeping the other as a control. The full watchdog
+scenario needs an Accessibility-authorized Aqua session.
 
 ## Prerequisites
 

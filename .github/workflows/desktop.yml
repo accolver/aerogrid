@@ -14,7 +14,7 @@ permissions: {}
 jobs:
   appkit:
     runs-on: macos-15
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -23,6 +23,14 @@ jobs:
           persist-credentials: false
       - name: Compile and verify the Cocoa fixture (no Accessibility grant)
         run: bash tests/e2e/macos/build_fixture.sh "$RUNNER_TEMP"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Verify native WindowServer discovery and withdrawal
+        run: |
+          cargo build --locked -p aero-backend-macos --example observe_fixture
+          python3 -B tests/e2e/macos/hosted.py \
+            "$RUNNER_TEMP/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" target/debug/examples/observe_fixture
   wayland:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

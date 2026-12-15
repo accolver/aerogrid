@@ -1,4 +1,4 @@
-"""Black-box, single-display L5 test shared by the GNOME and Aqua runners."""
+"""Black-box, single-display L5 test shared by GNOME, KWin and Aqua."""
 
 import json
 import os
@@ -137,6 +137,8 @@ outer.bottom = 8
         original = {w["id"]: w["frame"] for w in before["windows"]}
         handles = {w["id"]: w["handle"] for w in before["windows"]}
         flags = {w["id"]: w.get("flags") for w in before["windows"]}
+        if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
+            raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
@@ -181,8 +183,13 @@ outer.bottom = 8
                            check=True, timeout=3)
         close(subscriber)
         children.remove(subscriber)
-        if not hidden():
-            raise RuntimeError("windows no longer hidden before SIGKILL")
+        def still_hidden():
+            fresh = hidden()
+            if not fresh:
+                raise RuntimeError("windows no longer hidden before SIGKILL")
+            return fresh["seq"] > parked["seq"]
+
+        wait("fresh hidden observation immediately before SIGKILL", still_hidden, children, 2)
         manager.kill()
         if manager.wait(timeout=5) != -9:
             raise RuntimeError("daemon did not exit via SIGKILL")

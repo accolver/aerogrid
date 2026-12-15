@@ -38,6 +38,10 @@ final class Fixture: NSObject, NSApplicationDelegate {
 
     @objc private func report() {
         guard let screen = NSScreen.screens.first else { return }
+        // Only the hosted smoke test asks the fixture to withdraw its own window.
+        if windows[0].isVisible && FileManager.default.fileExists(atPath: CommandLine.arguments[1] + ".withdraw") {
+            windows[0].orderOut(nil)
+        }
         func rect(_ frame: NSRect) -> [Int] {
             let x = Int(frame.minX.rounded())
             let y = Int((screen.frame.height - frame.maxY).rounded())

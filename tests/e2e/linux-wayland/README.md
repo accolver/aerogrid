@@ -33,7 +33,19 @@ This directory provides reproducible headless verification for `aero-backend-lin
    events, journal entries and automatic restoration after daemon `SIGKILL`.
    Missing prerequisites or a bridge that fails to load fail the test.
 
-4. **Protocol suite in a container (`Containerfile`)**:
+4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):
+   ```bash
+   cargo build --locked --bin aerospaced --bin aerospace
+   bash tests/e2e/linux-wayland/run-compositor.sh kde
+   ```
+   Use `Containerfile.kwin` and the read-only mounts in
+   [desktop.yml](../../../.github/workflows/desktop.yml) on hosts without Plasma 6.
+   An independent QML observer records KWin UUIDs, geometry, minimized state
+   and taskbar/switcher/pager flags. The test matches the daemon's integer
+   handles by fixture PID and distinct caption, then checks that the same
+   UUIDs regain their original frames and flags after daemon death.
+
+5. **Protocol suite in a container (`Containerfile`)**:
    ```bash
    podman build -t aerogrid-wayland-e2e -f tests/e2e/linux-wayland/Containerfile .
    podman run --rm aerogrid-wayland-e2e
