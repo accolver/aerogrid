@@ -1,6 +1,6 @@
 # macOS native validation · 2026-12-14
 
-**Do not adopt as a daily driver yet.** The locked arm64 build, 267 tests per configuration and native WindowServer smoke passed. The daemon rejected the initial Accessibility check before adoption. Crash recovery remains unverified. Two independent reviewers identified potential loss of recovery information.
+**Do not adopt as a daily driver yet.** The locked arm64 build, 267 tests per configuration and native WindowServer smoke passed. The daemon adopted and tiled two Cocoa windows after the launch fix. All ten strict runs failed the corner check. Separately, ten forced crashes from the observed offset recovered both windows automatically. Two independent reviewers identified potential loss of recovery information.
 
 ## Scope and environment
 
@@ -26,18 +26,50 @@ The first sandbox run lacked registry access and failed 15 tests in a separate o
 | Swift differential comparison | BLOCKED | Pinned upstream a35cf1960637f0416ecd5375b28ba726a432bc2f available. Driver rejected CLT-only environment missing SwiftUIMacros. Local comparison did not run. |
 | Swift differential comparison on macOS CI | PASS | [Exact main commit job](https://github.com/accolver/aerogrid/actions/runs/49471610655/job/152293095126) logged Swift 6.4.3, 13 scenarios matched and three allowlisted divergences verified. This covers the oracle corpus only. |
 | Hosted WindowServer | PASS | Two non-minimized AppKit windows reported by the signed fixture. Rust found both IDs on layer zero, then observed withdrawal of the first with the control still visible and unchanged process identity. Layer-zero count returned to zero. |
-| Accessibility gate | PASS | Both launches rejected missing trust with exit 2 and no recovery journal. No prompt requested by the harness. |
-| Authorized Accessibility and watchdog | BLOCKED | Waiting for trust. No PID/ID matching, 8px frame check, events, parking, journal matching, watchdog presence, SIGKILL, restoration or cleanup observed. |
+| Accessibility gate | PASS | Two initial launches rejected missing trust with exit 2 and no recovery journal. No prompt requested by the harness. |
+| Authorized startup and tiling | PASS | Both CLI native IDs matched the fixture PID and AppKit IDs. Left and right frames were (8,47,888,1023) and (904,47,888,1023) in a (0,39,1800,1040) work area. Inner gap exactly 8 points. Original one-point tolerance retained. |
+| Workspace subscription | PASS | Initial focused-workspace-changed for 1, then previous 1 and current 2. |
+| Corner parking | FAIL | WAL had two matching IDs, PID and restore frames. Both targets were (1799,1078). Nine uninterrupted trials ended at (1799,1047) for both windows. The first trial also saw a work-area change. All ten stopped before SIGKILL. |
+| Strict watchdog scenario | BLOCKED | Parking prerequisite failed. No crash from the specified corner was attempted. |
+| Separate crash diagnostic | PASS | 10/10 automatic restorations from the measured offset. No manual recovery, stranded fixtures, stale journals or remaining fixture, daemon or watchdog processes observed at final cleanup. No already-visible control was included. |
 | Extended desktop matrix | NOT TESTED | Baseline unmet. Creation and destruction, layouts, focus, motion, floating, resize, fullscreen, minimize, dialogs, rapid churn, shortcuts, repeats, modes, TOML compatibility, empty bindings, reload and keyboard maps remain open. |
-| Displays and lifecycle | NOT TESTED | Workspace moves and persistence, mixed DPI, hotplug, work areas, hangs, lock, sleep, TCC denial, replacement, shutdown and rapid-switch crashes remain open. |
+| Displays and lifecycle | NOT TESTED | Workspace moves and persistence, mixed DPI, hotplug, work areas, hangs, lock, sleep, replacement, shutdown and rapid-switch crashes remain open. |
 
-**Crash recovery rate is undefined.** Zero of ten planned trials ran. No evidence about stranded or overwritten windows, leaks or orphaned helpers.
+## Recovery and performance
 
-No live performance measurements. TDD §12.2 targets idle CPU below 0.1%, macOS physical footprint below 40 MB, CLI round trip below 5 ms p95 and hotkey dispatch below 16 ms p95. Layout convergence, workspace latency and recovery duration are also unmeasured.
+**Strict baseline 0/10 complete. Diagnostic recovery 10/10 successful.** The diagnostic required the original corner predicate to fail for both windows and the actual position to equal (1799,1047) exactly. It verified the two fixture IDs, PID, tiled frames, events, each WAL restore frame and target, watchdog child, fresh native observation and socket peer. Only then did it kill the verified daemon, require kernel status −9 and wait for a newer AppKit observation with both original frames exactly restored and the WAL absent. This measures recovery from an observed fault. It does not satisfy the specified corner prerequisite.
+
+All durations below are milliseconds on the debug build. Launch includes fixture startup, switch includes CLI invocation, and recovery includes signal dispatch, PID verification and polling. AppKit samples every 100 ms. These are observed completion times, not internal dispatch timings.
+
+| Trial | Launch to tiled | Switch to offset | Kill to verified restore |
+|---:|---:|---:|---:|
+| 1 | 316.73 | 116.81 | 221.17 |
+| 2 | 316.44 | 120.10 | 224.09 |
+| 3 | 312.38 | 124.73 | 228.35 |
+| 4 | 314.91 | 116.40 | 229.92 |
+| 5 | 314.25 | 118.29 | 231.99 |
+| 6 | 308.31 | 120.23 | 227.01 |
+| 7 | 316.57 | 119.57 | 233.18 |
+| 8 | 313.83 | 118.50 | 222.42 |
+| 9 | 316.87 | 115.84 | 222.98 |
+| 10 | 307.26 | 116.53 | 221.06 |
+| Median | 314.58 | 118.40 | 225.55 |
+
+- CLI process launch through response for `list-windows --all --count` on an empty desktop measured 2.78 ms median and 3.98 ms nearest-rank p95 over 200 samples. The maximum was 9.64 ms. This is below the 5 ms p95 budget for this query. The specific TDD workspace-switch workload remains unverified.
+- Empty desktop daemon CPU increased by 0.05 seconds over 12.036 seconds, approximately 0.42% of a core against a target below 0.1%. A short sample using `ps -o time=` starting just after startup warrants a longer release-build measurement. `vmmap -summary` reported physical footprint 12.7 MB, peak 12.8 MB, below the 40 MB target.
+- No physical hotkey latency measurement against the 16 ms p95 budget. No conclusions about long-term memory growth.
+
+## Live findings
+
+**High — Accessibility attribution in SSH tests.** Even after granting trust to the staged bundle, the original L5 test failed with exit 2. The same signed daemon and read-only arguments launched directly over SSH failed, while LaunchServices opened the private socket and the CLI returned zero windows. Commit `79d879129795abea1fc8b944430856cd7e4684c9` changes only the harness and its documentation. The existing real adoption assertion went from failing to passing with the bundle launcher. The final revision adds cleanup and identity hardening. No daemon rebuild or signature changes. The repeat of cargo xtask check, security with cargo-deny, and cargo machete passed.
+
+Independent design review required a real kernel exit status and private socket peer verification. Code review caught failure cleanup depending on live IPC and incomplete startup cleanup. The revised wrapper separates cleanup from peer verification, resolves executable paths and checks the unique command. Review found no remaining high or critical launcher issues. A very late launch after the last cleanup scan remains possible. A separate non-GUI signal check returned -9, which does not establish watchdog recovery.
+
+**High — corner parking mismatch.** The first trial failed to demonstrate the required hide. The reported work area changed from y=39 to y=30 and the foreground account changed around this trial. The precise timing of that switch is unknown. The final frames alone cannot distinguish an AX clamp, a later system reposition or a daemon error. In macOS eui.rs, apply_corner_hide reports Hidden on successful position write without reading back the frame. Across nine more runs, every sampled console identity remained the test user. The stable 31-point vertical mismatch is reproducible without switching accounts. No evidence identifies the exact source of the constraint yet. The authorized daemon was kept unchanged and the one-point tolerance was preserved. The fixture and daemon closed, and the original journal was copied before teardown. The local evidence archive parking1.tar contains the observations, events and saved journal.
 
 ## Independent adversarial review
 
-These are static risk assessments against the commit above. No native reproduction, runtime fix or regression test is claimed. No application code or specification changed.
+These are static risk assessments against the commit above. The race scenarios below were not independently reproduced or fixed. No application code or specification changed.
 
 1. **Critical — unhide can outrun recovery tracking.** In aero-daemon/src/coordinator.rs lines 449–451 and 494–500, dispatch precedes pruning by requested unhide handle. The macOS engine queues work asynchronously (engine.rs lines 1728–1735). A stalled worker could leave a parked window without a journal entry. Test a kill during return to the visible workspace, with a second already-visible window protected against overwrite.
 2. **Critical — unchanged parked frame can count as restored.** Both reviewers flagged macOS eui.rs lines 284–299 and native/ax.rs lines 937–943. Applied and Clamped can carry a readback still at the corner. Recovery counts either as success. Verify a refused position write retains the WAL and prevents cleanup.
@@ -45,7 +77,7 @@ These are static risk assessments against the commit above. No native reproducti
 4. **High — stale discovery and focus.** A worker can finish a slow batch after process teardown, or return a focus result after frontmost PID changes (native/worker.rs lines 1102–1127, 1357–1430 and 1475–1490). Test handle reuse and cross-app focus during a hung AX read.
 5. **Medium — delayed operations.** Review AXRaise failure masked by AXMain success (native/ax.rs lines 511–522), sequential attribute queries and watchdog timeout while the launched recovery process remains alive. AX thread affinity, notification loops, geometry echoes, classification and registration conflicts still need native stress evidence.
 
-The current desktop harness kills after stable parking and compares against pre-hide tiled frames. It does not cover in-flight unhide or an already-visible stale journal entry. Run those separately after the baseline. Stage once in the disposable account, authorize that exact app and preserve its signature through all trials.
+The standard desktop harness kills after stable parking and compares against pre-hide tiled frames. It does not cover in-flight unhide or an already-visible stale journal entry. Run those separately after the baseline. Stage once in the disposable account, authorize that exact app and preserve its signature through all trials.
 
 ## Commands and evidence
 
@@ -80,4 +112,4 @@ cargo test --workspace --doc --all-features
 cargo test --workspace --all-targets --all-features --no-fail-fast
 ```
 
-Bundle checks used `plutil -lint`, `file`, `codesign --verify --strict --verbose=2`, `otool -L` and `nm -u`. Current evidence includes hosted.log, first.log, retry.log, audit.log, xtask check.log, security-local.log and machete-local.log. Host paths are omitted.
+Bundle checks used `plutil -lint`, `file`, `codesign --verify --strict --verbose=2`, `otool -L` and `nm -u`. The temporary observer copied frames and WAL before harness cleanup during runs 2–10. The additional isolated diagnostic ran as `python3 -B clamp_recovery.py` ten times. The local archive validation-evidence.tar includes the diagnostic and observer scripts, timing data, before/offset/after frames and journal copies. Raw host logs are excluded from the PR. Current evidence includes hosted.log, first.log, retry.log, audit.log, xtask check.log, security-local.log and machete-local.log. Host paths are omitted.
