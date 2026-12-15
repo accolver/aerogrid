@@ -23,7 +23,8 @@ The first sandbox run lacked registry access and failed 15 tests in a separate o
 | cargo xtask security | PASS | Built-in checks, Semgrep (24 rules, 103 files, zero findings), Gitleaks and cargo-deny passed. Duplicate version warnings for syn, toml_datetime, toml_edit and winnow. cargo-audit and zizmor unavailable and skipped. |
 | cargo machete | PASS | Initially missing. Installed in a temporary prefix alongside cargo-deny. No unused dependencies. |
 | Rust oracle | PASS | 13 scenarios, three allowlist entries and upstream patch SHA-256 verified. |
-| Swift differential comparison | BLOCKED | Pinned upstream a35cf1960637f0416ecd5375b28ba726a432bc2f available. Driver rejected CLT-only environment missing SwiftUIMacros. CI pins Swift 6.4.3. No parity claim. |
+| Swift differential comparison | BLOCKED | Pinned upstream a35cf1960637f0416ecd5375b28ba726a432bc2f available. Driver rejected CLT-only environment missing SwiftUIMacros. Local comparison did not run. |
+| Swift differential comparison on macOS CI | PASS | [Exact main commit job](https://github.com/accolver/aerogrid/actions/runs/49471610655/job/152293095126) logged Swift 6.4.3, 13 scenarios matched and three allowlisted divergences verified. This covers the oracle corpus only. |
 | Hosted WindowServer | PASS | Two non-minimized AppKit windows reported by the signed fixture. Rust found both IDs on layer zero, then observed withdrawal of the first with the control still visible and unchanged process identity. Layer-zero count returned to zero. |
 | Accessibility gate | PASS | Both launches rejected missing trust with exit 2 and no recovery journal. No prompt requested by the harness. |
 | Authorized Accessibility and watchdog | BLOCKED | Waiting for trust. No PID/ID matching, 8px frame check, events, parking, journal matching, watchdog presence, SIGKILL, restoration or cleanup observed. |
