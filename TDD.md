@@ -741,6 +741,8 @@ The pure classifier consumes a snapshot, never an HWND. The backend bounds UTF-1
 
 ### 12.1 5-Layer Verification Pyramid
 
+**Desktop L5 isolation and evidence:** Run the macOS crash scenario only in a dedicated disposable Aqua login. An isolated IPC path does not limit AX enumeration; never use a personal desktop, edit existing documents or toggle system audio during the crash test. A separate AppKit fixture reports its own native IDs and frames. On Linux use a private session bus, HOME and XDG paths, native Wayland clients and an independent compositor observer. Require real adoption and tiled frames, matching per-window journal entries **and** observable parking/minimization before SIGKILL. Require fresh restoration observations without restarting the daemon. Only macOS watchdog recovery must clear the WAL automatically; Wayland's compositor timer cannot edit the daemon journal. Retain diagnostics on failure.
+
 | Layer | Target Crates / Scope | Execution Environment | Cadence & Budget | Key Assertions |
 |---|---|---|---|---|
 | **L1: `proptest` State-Machine Invariants** | `aero-core` | `ubuntu`/`macos`/`windows` (no GUI) | Every PR (`256` cases, `< 5s`); Nightly (`10,000` cases) | Random 50–500 op streams (lifecycle, tombstones, `PendingTransition`, tree ops, shrink/saturation `resize`, monitor hotplug, lock/unlock). Asserts **`I1`–`I10`**, exact zero-overlap pixel partitioning (incl. odd gaps & mixed DPI), determinism, and `closed_windows_cache` restoration. |

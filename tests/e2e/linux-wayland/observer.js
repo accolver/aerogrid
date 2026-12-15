@@ -1,0 +1,35 @@
+// Test-only GNOME extension: independent observations, no AeroGrid protocol access.
+import GLib from 'gi://GLib';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+function rect(r) {
+    return [r.x, r.y, r.width, r.height];
+}
+
+export default class Observer extends Extension {
+    enable() {
+        let seq = 0;
+        const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'frames.json']);
+        this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            if (Main.overview.visible)
+                Main.overview.hide();
+            const ws = global.workspace_manager.get_workspace_by_index(0);
+            const windows = global.get_window_actors().map(actor => actor.meta_window)
+                .filter(w => w?.get_title()?.startsWith('AeroGridFixture-'))
+                .map(w => ({
+                    pid: w.get_pid(),
+                    id: w.get_id(),
+                    frame: rect(w.get_frame_rect()),
+                    minimized: w.minimized,
+                }));
+            const area = rect(ws.get_work_area_for_monitor(0));
+            GLib.file_set_contents(path, JSON.stringify({seq: ++seq, area, windows}));
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    disable() {
+        GLib.Source.remove(this.timer);
+    }
+}
