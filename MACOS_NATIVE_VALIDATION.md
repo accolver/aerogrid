@@ -2,7 +2,24 @@
 
 **Do not adopt as a daily driver yet.** The locked arm64 build, 267 tests per configuration and native WindowServer smoke passed. The daemon adopted and tiled two Cocoa windows after the launch fix. All ten strict runs failed the corner check. Separately, ten forced crashes from the observed offset recovered both windows automatically. Two independent reviewers identified potential loss of recovery information.
 
-## Scope and environment
+## Parking fix and current status
+
+The everyday suite landed in `97d9503`. Candidate `14195177b561a71e47165ee834c11d8d14de8617` changes macOS parking. The results below this section describe the original daemon unless specified otherwise.
+
+AppKit kept a 32-point title bar within the work area. The old planner allowed one point vertically. A regression test reproduced the 31-point discrepancy before the fix. The new planner measures the standard title bar at startup and accounts for it before journaling. The fixture independently measures its own window chrome. The journal must match the expected position exactly and observed frames retain the one-point tolerance. Replaying saved observations rejected the old journal and a two-point displacement. Custom window chrome remains unverified. TDD §1.3 records the divergence.
+
+| Candidate check | Result | Evidence |
+|---|---|---|
+| `cargo xtask check` | PASS | 269 tests in each configuration, formatting, Clippy, dependency checks, built-in SAST and doc tests |
+| `cargo xtask security` and `cargo machete` | PASS | Temporary tool prefix on PATH. Duplicate dependency warnings. cargo-audit and zizmor unavailable. |
+| `cargo xtask diff-oracle --rust-only` | PASS | 13 scenarios |
+| `cargo xtask bundle-macos --out-dir "$D/candidate"` | PASS | Separately staged signed build. Daemon SHA-256 `3ba868deb0f8fbc85ca7c11c82859b684fd7e67f0c987a4e64655b69bc7b3ccc` |
+| macOS CI | PASS | [Verify](https://github.com/accolver/aerogrid/actions/runs/49481324979/job/152325479393) and [AppKit](https://github.com/accolver/aerogrid/actions/runs/49481325003/job/152325268405) |
+| Strict recovery and everyday reruns | BLOCKED | First launch exited 2 without Accessibility trust. A prompt was requested for this copy. The five-minute isolation check timed out with one visible window. No completed candidate recovery trials. |
+
+Independent design and code reviews of the parking change found no critical or high issues remaining in that change. The earlier recovery risks below remain open.
+
+## Original build scope and environment
 
 - GitHub main and local source both resolved to `563f1e40be5a8597300b2df4d2a5b5b8f1eb7b5e`. Validation branch `validation/macos-native` in a separate local clone. [Draft PR #3](https://github.com/accolver/aerogrid/pull/3). Initial report commit `9ae149adcdc4086c3c89011efe88a927ff7b054f` adds documentation only. Its source and lockfile match the tested main commit.
 - Apple M4 Pro, arm64, macOS 27.2.1 (26B131). The isolated Aqua session reported one 1800 × 1169 point display at 2×, with AppKit visible frame (0, 90, 1800, 1040). The initial sandbox had exposed zero screens.
@@ -62,7 +79,7 @@ AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --daily
 
 The usability checks require hidden windows to lie along the horizontal edge with at most one point inside the work area. The separate strict check still enforces both coordinates. In the six-window test the overlapping windows occupied (8,47,856,510) and (40,47,856,510). After retiling they occupied (8,47,440,510) and (456,47,440,510). The four other windows retained their frames. Earlier harness iterations exposed invalid CLI filter combinations, a changing Dock work area and a focus assumption. The final checks use workspace-scoped PID filters, contemporaneous AppKit work areas and explicit focus history. The original one-point tolerance remains unchanged.
 
-Local evidence is under target/native-evidence/daily, including the last two run logs, per-group observations and the observed and journaled positions. The new suite remains uncommitted pending a green run. No daemon changes were made.
+Local evidence is under target/native-evidence/daily, including the last two run logs, per-group observations and the observed and journaled positions. These runs used the original daemon and the test changes subsequently committed in `97d9503`.
 
 ## Recovery and performance
 
@@ -98,7 +115,7 @@ Independent design review required a real kernel exit status and private socket 
 
 ## Independent adversarial review
 
-These are static risk assessments against the commit above. The race scenarios below were not independently reproduced or fixed. No application code or specification changed.
+These static assessments concern the original 563f1e4 daemon. The parking change does not address these race scenarios. They still need independent reproduction.
 
 1. **Critical — unhide can outrun recovery tracking.** In aero-daemon/src/coordinator.rs lines 449–451 and 494–500, dispatch precedes pruning by requested unhide handle. The macOS engine queues work asynchronously (engine.rs lines 1728–1735). A stalled worker could leave a parked window without a journal entry. Test a kill during return to the visible workspace, with a second already-visible window protected against overwrite.
 2. **Critical — unchanged parked frame can count as restored.** Both reviewers flagged macOS eui.rs lines 284–299 and native/ax.rs lines 937–943. Applied and Clamped can carry a readback still at the corner. Recovery counts either as success. Verify a refused position write retains the WAL and prevents cleanup.
