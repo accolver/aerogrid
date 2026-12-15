@@ -21,6 +21,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Check recorded reconnect geometry
+        run: python3 -B tests/e2e/macos/test_unplug.py
       - name: Compile and verify the Cocoa fixture (no Accessibility grant)
         run: bash tests/e2e/macos/build_fixture.sh "$RUNNER_TEMP"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
@@ -31,6 +33,8 @@ jobs:
           cargo build --locked -p aero-backend-macos --example observe_fixture
           python3 -B tests/e2e/macos/hosted.py \
             "$RUNNER_TEMP/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" target/debug/examples/observe_fixture
+      - name: Exercise real journal ENOSPC on an isolated disk image
+        run: bash tests/e2e/macos/wal_enospc.sh
   wayland:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

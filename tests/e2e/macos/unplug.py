@@ -139,6 +139,11 @@ def run(s):
             ["pgrep", "-u", str(os.getuid()), "-ix", "AeroSpaceRS|aerospaced-watchdog"],
             stdout=subprocess.DEVNULL, timeout=2).returncode == 1, s.children, 12)
         require(read_topology() == screens, "reconnected before recovery exit")
+        # The last successful sample can predate the recovery application's
+        # exit. Establish a fresh baseline with no possible recovery writer.
+        s.observe("stable after recovery exit", lambda: snapshot() == screens
+                  and not s.wal.exists() and all(visible(w, screens) for w in s.ids)
+                  and all(s.frames[w] == frame for w, frame in controls.items()))
         print("RESTORED", s.frames, flush=True)
     finally:
         foreground()
@@ -148,12 +153,26 @@ def run(s):
 
     notify("Checking all windows")
     since = None
+    previous_frames = s.frames.copy()
+    first_failure = None
 
     def restored():
-        nonlocal since
+        nonlocal since, previous_frames, first_failure
         live = snapshot()
-        if (len(live) != 3 or {m["id"] for m in live} != {m["id"] for m in initial}
-                or not all(visible(w, live) for w in s.ids) or s.wal.exists()):
+        if len(live) != 3 or {m["id"] for m in live} != {m["id"] for m in initial}:
+            since = None
+            return False
+        if s.frames != previous_frames:
+            changes = {w: [previous_frames[w], frame] for w, frame in s.frames.items()
+                       if previous_frames[w] != frame}
+            print("FRAME CHANGE", changes, flush=True)
+            previous_frames = s.frames.copy()
+        missing = {w: s.frames[w] for w in s.ids if not visible(w, live)}
+        if missing and first_failure is None:
+            first_failure = {"inaccessible": missing, "displays": live}
+            (s.work / "first-inaccessible.json").write_text(json.dumps(first_failure))
+            print("FIRST INACCESSIBLE", first_failure, flush=True)
+        if missing or s.wal.exists():
             since = None
             return False
         if since is None:
@@ -162,6 +181,8 @@ def run(s):
 
     s.observe("all four reachable after reconnect", restored)
     print("RECONNECTED", s.frames, flush=True)
+    if first_failure:
+        errors.append("transient inaccessible window after reconnect; see first-inaccessible.json")
     require(not errors, str(errors))
 
 
