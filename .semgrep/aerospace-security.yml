@@ -1,4 +1,12 @@
 rules:
+  - id: aerospace.rust.journal-path-log
+    languages: [rust]
+    severity: ERROR
+    message: Omit private filesystem paths from recovery logs.
+    paths:
+      include: ["crates/aero-daemon/src/**"]
+    pattern-regex: '(?i)\b(?:e?println)!\s*\(\s*"[^"]*(?:journal|wal)[^"]*"\s*,[^;]*?\.display\s*\('
+
   - id: aerospace.rust.command-shell-injection
     languages: [rust]
     severity: ERROR

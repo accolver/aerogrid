@@ -1332,8 +1332,7 @@ fn x11_journal_cleared(path: &std::path::Path) -> bool {
         return true;
     }
     eprintln!(
-        "ERROR: unresolved X11 recovery journal at {}; refusing to overwrite it",
-        path.display()
+        "ERROR: unresolved X11 recovery journal; retry --recover-only on the original display"
     );
     false
 }
