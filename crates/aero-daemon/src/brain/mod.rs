@@ -1533,7 +1533,7 @@ impl DaemonBrain {
             }
             PlatformEvent::ApplyOutcome { outcome, at } => {
                 self.advance_now(at);
-                self.reduce_apply_outcome(outcome);
+                self.reduce_apply_outcome(outcome, at);
             }
             PlatformEvent::RpcResult { token, result, at } => {
                 self.advance_now(at);
@@ -2681,7 +2681,7 @@ impl DaemonBrain {
         }
     }
 
-    fn reduce_apply_outcome(&mut self, outcome: ApplyOutcome) {
+    fn reduce_apply_outcome(&mut self, outcome: ApplyOutcome, at: SimInstant) {
         self.confirm_corner_show(&outcome);
         match outcome {
             ApplyOutcome::WindowGone { handle, tx_gen }
@@ -2758,36 +2758,42 @@ impl DaemonBrain {
                 );
                 let _ = self.last_dispatched_rects.remove(&new_handle);
             }
-            other => {
-                let tol = self.tolerance_for_handle(outcome_handle(&other));
-                match self.geometry_fsm.on_apply_outcome(&other, tol, self.now) {
-                    GeometryOutcomeAction::EnteredClamped { min_size } => {
-                        if let Some(h) = outcome_handle(&other) {
-                            if let Some(wk) = self.world.window_by_handle(h) {
-                                self.world.set_window_manageability(
-                                    wk,
-                                    Manageability::Clamped { min_size },
-                                );
-                            }
-                        }
+            ref other => self.reduce_geometry_outcome(other, at),
+        }
+    }
+
+    fn reduce_geometry_outcome(&mut self, other: &ApplyOutcome, at: SimInstant) {
+        let tol = self.tolerance_for_handle(outcome_handle(other));
+        if self.profile == TargetProfile::MacOs
+            && self.world.monitors().len() > 1
+            && self.geometry_fsm.defer_macos_resize(other, tol, at)
+        {
+            return;
+        }
+        match self.geometry_fsm.on_apply_outcome(other, tol, self.now) {
+            GeometryOutcomeAction::EnteredClamped { min_size } => {
+                if let Some(h) = outcome_handle(other) {
+                    if let Some(wk) = self.world.window_by_handle(h) {
+                        self.world
+                            .set_window_manageability(wk, Manageability::Clamped { min_size });
                     }
-                    GeometryOutcomeAction::ClearedClamped => {
-                        if let Some(h) = outcome_handle(&other) {
-                            if let Some(wk) = self.world.window_by_handle(h) {
-                                self.world
-                                    .set_window_manageability(wk, Manageability::Managed);
-                            }
-                        }
-                    }
-                    GeometryOutcomeAction::NeedsRetry => {
-                        if let Some(h) = outcome_handle(&other) {
-                            let _ = self.last_dispatched_rects.remove(&h);
-                            self.emit_layout_plan();
-                        }
-                    }
-                    GeometryOutcomeAction::None => {}
                 }
             }
+            GeometryOutcomeAction::ClearedClamped => {
+                if let Some(h) = outcome_handle(other) {
+                    if let Some(wk) = self.world.window_by_handle(h) {
+                        self.world
+                            .set_window_manageability(wk, Manageability::Managed);
+                    }
+                }
+            }
+            GeometryOutcomeAction::NeedsRetry => {
+                if let Some(h) = outcome_handle(other) {
+                    let _ = self.last_dispatched_rects.remove(&h);
+                    self.emit_layout_plan();
+                }
+            }
+            GeometryOutcomeAction::None => {}
         }
     }
 

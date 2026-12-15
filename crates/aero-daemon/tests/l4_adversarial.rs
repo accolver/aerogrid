@@ -7526,3 +7526,86 @@ fn appkit_screen_index_survives_spatial_sort_and_refresh() {
         raw.swap(1, 2);
     }
 }
+
+#[test]
+fn macos_short_readback_waits_for_screen_change_and_retries_once() {
+    let handle = PlatformWindowHandle(10);
+    let last = |h: &L4Harness| {
+        h.backend
+            .dispatches()
+            .into_iter()
+            .rev()
+            .find_map(|d| match d {
+                MockDispatch::ShowAndMove { ops, .. } => {
+                    ops.into_iter().find(|op| op.handle == handle)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing frame dispatch"))
+    };
+    for case in ["retry", "matched", "hidden", "clamped", "queued"] {
+        let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+        h.brain
+            .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+                epoch: 1,
+                monitors: vec![
+                    test_monitor("m1", 0, 1512, 982, 2.0),
+                    test_monitor("m2", 1512, 2560, 1440, 1.0),
+                ],
+            });
+        h.brain.drain_all(h.clock.advance_ms(1));
+        h.spawn_window(10, 100, "Transfer");
+        let answer = h.run_ipc_sync(&["move-node-to-monitor", "2"]);
+        assert_eq!(answer.exit_code, 0);
+        let op = last(&h);
+        let target = op.target_rect;
+        assert!(target.x >= 1512 && target.height > 1300);
+        let short = Rect {
+            height: 944,
+            ..target
+        };
+        let echo = |h: &mut L4Harness| {
+            let at = h.clock.advance_ms(1);
+            h.brain
+                .push_platform_event(PlatformEvent::WindowGeometryObserved {
+                    handle,
+                    rect: target,
+                    left_mouse_down: false,
+                    at,
+                });
+            if case != "queued" {
+                h.brain.drain_all(at);
+            }
+        };
+        echo(&mut h);
+        h.report_frame(&op, short);
+        h.brain.expire_deadlines(h.clock.advance_ms(20));
+        assert_eq!(last(&h).tx_gen, op.tx_gen, "retried before AppKit settled");
+        if case == "matched" {
+            echo(&mut h);
+        }
+        if case == "hidden" {
+            h.run_ipc_sync(&["focus-monitor", "2"]);
+            h.run_ipc_sync(&["workspace", "9"]);
+            assert!(h.brain.is_window_hidden(handle));
+        }
+        h.brain.expire_deadlines(h.clock.advance_ms(650));
+        let retry = last(&h);
+        if matches!(case, "hidden" | "matched") {
+            assert_eq!(retry.tx_gen, op.tx_gen);
+            continue;
+        }
+        assert!(retry.tx_gen > op.tx_gen);
+        assert_eq!(retry.target_rect, target);
+        h.report_frame(&retry, if case == "clamped" { short } else { target });
+        assert_eq!(
+            matches!(
+                h.brain.geometry_fsm().state(handle),
+                Some(GeometryState::Clamped { .. })
+            ),
+            case == "clamped"
+        );
+        h.brain.expire_deadlines(h.clock.advance_ms(700));
+        assert_eq!(last(&h).tx_gen, retry.tx_gen);
+    }
+}
