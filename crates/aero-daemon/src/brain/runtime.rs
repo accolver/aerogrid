@@ -732,6 +732,14 @@ async fn run_coordinator_worker(
 ) {
     while let Some(op) = rx.recv().await {
         match op {
+            PendingCoordinatorOp::ConfirmDestroy(receipt) => {
+                Arc::clone(&coordinator)
+                    .confirm_destroy_async(receipt)
+                    .await;
+            }
+            PendingCoordinatorOp::ConfirmShow(receipt) => {
+                Arc::clone(&coordinator).confirm_show_async(receipt).await;
+            }
             PendingCoordinatorOp::ExecutePlan(packet) => {
                 let after_states = packet.after_plan_native_states;
                 let outcomes = Arc::clone(&coordinator)

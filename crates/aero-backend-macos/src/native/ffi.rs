@@ -141,6 +141,19 @@ pub fn process_start_time_us(pid: u32) -> Option<u64> {
     (start_us != 0).then_some(start_us)
 }
 
+pub(super) fn process_definitely_gone(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: Thread-independent positive PID existence probe; no pointers, signal delivery
+    // or callbacks. Only ESRCH proves absence; permission errors are inconclusive.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 /// Ignores default `SIGTERM`/`SIGINT` dispositions process-wide so GCD `DISPATCH_SOURCE_TYPE_SIGNAL`
 /// reliably receives termination signals on the Main Queue without POSIX signal-handler UB (`C4`).
 ///

@@ -2232,16 +2232,13 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
 
         for (pid, pid_entries) in by_pid {
             let live_start = self.driver.process_start_time_us(pid);
-            if deadline_exceeded {
-                for rem in pid_entries {
-                    if rem.process_start_time != 0 && live_start == Some(rem.process_start_time) {
-                        summary.failed += 1;
-                    }
-                }
+            if live_start.is_none() || monitors.is_empty() || deadline_exceeded {
+                summary.failed += pid_entries.len();
                 continue;
             }
 
             let Some(worker) = self.get_or_create_worker(pid) else {
+                summary.failed += pid_entries.len();
                 continue;
             };
             let mut eui_started = false;
@@ -2252,28 +2249,23 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
 
             for (idx, entry) in pid_entries.iter().enumerate() {
                 // Verify anti-PID-recycling start time STRICTLY BEFORE any AX IPC (`M1`).
-                if entry.process_start_time == 0 || live_start != Some(entry.process_start_time) {
+                if entry.process_start_time == 0 {
+                    summary.failed += 1;
+                    continue;
+                }
+                if live_start != Some(entry.process_start_time) {
                     continue;
                 }
                 if Instant::now() >= deadline {
                     deadline_exceeded = true;
-                    for rem in &pid_entries[idx..] {
-                        if rem.process_start_time != 0 && live_start == Some(rem.process_start_time)
-                        {
-                            summary.failed += 1;
-                        }
-                    }
+                    summary.failed += pid_entries.len() - idx;
                     break;
                 }
 
                 let frame_res = self.driver.ax_get_window_frame(pid, entry.handle);
-                let live_frame = match frame_res.value {
-                    Ok(rect) => rect,
-                    Err(AxErrorCode::InvalidUIElement) => continue,
-                    Err(_) => {
-                        summary.failed += 1;
-                        continue;
-                    }
+                let Ok(live_frame) = frame_res.value else {
+                    summary.failed += 1;
+                    continue;
                 };
 
                 if let MacOsRecoveryDecision::RestoreTo(target_rect) =
@@ -2289,12 +2281,10 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
                     } else {
                         AxGeometryExecOutcome::TransientFailure
                     };
-                    match exec {
-                        AxGeometryExecOutcome::Apply(
-                            ApplyOutcome::Applied { .. } | ApplyOutcome::Clamped { .. },
-                        ) => summary.restored += 1,
-                        AxGeometryExecOutcome::Apply(ApplyOutcome::WindowGone { .. }) => {}
-                        _ => summary.failed += 1,
+                    if crate::recovery::verified_restore(&exec, entry, live_start, &monitors) {
+                        summary.restored += 1;
+                    } else {
+                        summary.failed += 1;
                     }
                 }
             }
@@ -2337,6 +2327,7 @@ mod tests {
     use crate::corner::{AppKitRect, ZOOM_BUNDLE_ID};
 
     struct SimMacOsDriver {
+        refuse_position: AtomicBool,
         left_mouse_down: AtomicBool,
         layers: Mutex<Vec<(u32, i32)>>,
         frames: Mutex<BTreeMap<PlatformWindowHandle, Rect>>,
@@ -2359,6 +2350,7 @@ mod tests {
     impl SimMacOsDriver {
         fn new() -> Self {
             Self {
+                refuse_position: AtomicBool::new(false),
                 left_mouse_down: AtomicBool::new(false),
                 layers: Mutex::new(Vec::new()),
                 frames: Mutex::new(BTreeMap::new()),
@@ -2453,6 +2445,9 @@ mod tests {
             handle: PlatformWindowHandle,
             origin: Point,
         ) -> AxCallResult<()> {
+            if self.refuse_position.load(Ordering::SeqCst) {
+                return AxCallResult::ok((), 100);
+            }
             if let Ok(mut g) = self.frames.lock() {
                 let entry = g.entry(handle).or_default();
                 entry.x = origin.x;
@@ -2836,6 +2831,77 @@ mod tests {
             })
         });
         assert!(saw_desktop_focus);
+    }
+
+    #[test]
+    fn recovery_evidence_unknown_pid_or_missing_ax_frame_is_not_success() {
+        let TestEngineHarness { driver, engine, .. } = setup_test_engine();
+        let entry = RecoveryEntry {
+            handle: PlatformWindowHandle(101),
+            pid: 500,
+            process_start_time: 42_000,
+            restore_rect: Rect::new(8, 33, 800, 600),
+            parked_corner_pos: Some(Point::new(1919, 1048)),
+            hide_method: HideMethod::CornerPark,
+            taskbar_removed: false,
+        };
+        for (start, failures) in [(None, 1), (Some(42_000), 1), (Some(99_000), 0)] {
+            if let Some(start) = start {
+                driver
+                    .start_times
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(500, start);
+            }
+            let result = engine
+                .restore_all_windows_blocking(std::slice::from_ref(&entry), Duration::from_secs(1));
+            assert_eq!(
+                (result.restored, result.failed),
+                (0, failures),
+                "start: {start:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_evidence_refused_position_fails_then_retry_restores_only_parked_window() {
+        let TestEngineHarness { driver, engine, .. } = setup_test_engine();
+        let parked = Rect::new(1919, 1048, 800, 600);
+        let visible = Rect::new(155, 122, 500, 300);
+        let target = Rect::new(8, 33, 800, 600);
+        let entries = [101, 102].map(|id| RecoveryEntry {
+            handle: PlatformWindowHandle(id),
+            pid: 500,
+            process_start_time: 42_000,
+            restore_rect: target,
+            parked_corner_pos: Some(Point::new(parked.x, parked.y)),
+            hide_method: HideMethod::CornerPark,
+            taskbar_removed: false,
+        });
+        driver
+            .start_times
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(500, 42_000);
+        driver
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([(entries[0].handle, parked), (entries[1].handle, visible)]);
+        for (refuse, expected) in [(true, parked), (false, target)] {
+            driver.refuse_position.store(refuse, Ordering::SeqCst);
+            let summary = engine.restore_all_windows_blocking(&entries, Duration::from_secs(1));
+            let frames = driver
+                .frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(frames[&entries[0].handle], expected);
+            assert_eq!(frames[&entries[1].handle], visible);
+            assert_eq!(
+                (summary.restored, summary.failed),
+                (usize::from(!refuse), usize::from(refuse))
+            );
+        }
     }
 
     #[test]

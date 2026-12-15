@@ -10,6 +10,24 @@
 
 use aero_platform::{Point, RecoveryEntry, Rect};
 
+/// AX may acknowledge a write while the actual position remains at the anchor.
+pub(crate) fn verified_restore(
+    result: &crate::eui::AxGeometryExecOutcome,
+    entry: &RecoveryEntry,
+    live_start: Option<u64>,
+    monitors: &[MacOsRecoveryMonitor],
+) -> bool {
+    use aero_platform::ApplyOutcome;
+    let crate::eui::AxGeometryExecOutcome::Apply(
+        ApplyOutcome::Applied { observed_rect, .. } | ApplyOutcome::Clamped { observed_rect, .. },
+    ) = result
+    else {
+        return false;
+    };
+    decide_macos_recovery_action(entry, live_start, *observed_rect, monitors)
+        == MacOsRecoveryDecision::SkipAlreadyVisible
+}
+
 /// Notch + menu bar top inset (`40 pt`) applied strictly when falling back to raw `CGDisplayBounds`
 /// without a persisted `visible_rect` (`TDD.md §10.2`, `H8`).
 pub const FALLBACK_MENUBAR_NOTCH_INSET: i32 = 40;

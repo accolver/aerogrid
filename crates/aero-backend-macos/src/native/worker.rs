@@ -377,26 +377,31 @@ impl PidWorkerPool {
 
     /// Signals every Per-PID worker to stop simultaneously and waits up to `timeout` for clean
     /// teardown (including forced EUI restoration) so clean shutdown (`C4`, `H1`) is bounded.
-    pub(crate) fn shutdown_all(&self, timeout: Duration) {
+    pub(crate) fn shutdown_all(&self, timeout: Duration) -> bool {
         self.shutting_down.store(true, Ordering::SeqCst);
-        let all: Vec<Arc<PidThreadHandle>> = self
+        let Ok(all) = self
             .workers
             .lock()
-            .map(|mut m| m.drain().map(|(_, h)| h).collect())
-            .unwrap_or_default();
+            .map(|mut m| m.drain().map(|(_, h)| h).collect::<Vec<_>>())
+        else {
+            return false;
+        };
         for handle in &all {
             handle.request_stop();
         }
         let deadline = Instant::now() + timeout;
         for handle in &all {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            if let Ok(rx) = handle.done_rx.lock() {
-                let _ = rx.recv_timeout(remaining);
+            if remaining.is_zero()
+                || !handle
+                    .done_rx
+                    .lock()
+                    .is_ok_and(|rx| rx.recv_timeout(remaining).is_ok())
+            {
+                return false;
             }
         }
+        true
     }
 }
 

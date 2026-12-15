@@ -20,8 +20,8 @@ use aero_classify::macos::{
     AxAttr, AxButtonState, AxNativeTabGroupFingerprint, MacosActivationPolicy, MacosAxSnapshot,
 };
 use aero_platform::{
-    ApplyOutcome, NativeWindowStateOp, PlatformError, PlatformWindowHandle, Point, PointerHit,
-    RecoveryEntry, Rect, SimInstant, Size,
+    NativeWindowStateOp, PlatformError, PlatformWindowHandle, Point, PointerHit, RecoveryEntry,
+    Rect, SimInstant, Size,
 };
 use objc2_application_services::{
     AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
@@ -38,7 +38,7 @@ use objc2_core_graphics::{
     kCGWindowLayer, kCGWindowNumber,
 };
 
-use crate::eui::{AxCallResult, AxErrorCode, AxFrameOps, AxGeometryExecOutcome, EuiSessionState};
+use crate::eui::{AxCallResult, AxErrorCode, AxFrameOps, EuiSessionState};
 use crate::native::ffi::{_AXUIElementGetWindow, process_start_time_us};
 use crate::recovery::{
     MacOsRecoveryDecision, MacOsRecoveryMonitor, MacOsRecoveryOutcome, decide_macos_recovery_action,
@@ -632,9 +632,19 @@ pub(crate) fn ax_dump_debug_info(win: &AXUIElement, pid: u32, wid: u32) -> AxCal
 #[must_use]
 pub fn cg_window_layer_snapshot() -> Vec<(u32, i32)> {
     let opts = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let Some(arr) = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) else {
-        return Vec::new();
-    };
+    window_layers(opts).unwrap_or_default()
+}
+
+/// An AX omission alone cannot distinguish a closed window from an incomplete AX list.
+/// Require a complete, nonempty `WindowServer` inventory including offscreen windows.
+#[must_use]
+pub fn window_definitely_absent(handle: PlatformWindowHandle) -> bool {
+    window_layers(CGWindowListOption::OptionAll)
+        .is_some_and(|all| !all.is_empty() && all.iter().all(|&(id, _)| u64::from(id) != handle.0))
+}
+
+fn window_layers(opts: CGWindowListOption) -> Option<Vec<(u32, i32)>> {
+    let arr = CGWindowListCopyWindowInfo(opts, kCGNullWindowID)?;
     let count = arr.count();
     let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
 
@@ -673,7 +683,10 @@ pub fn cg_window_layer_snapshot() -> Vec<(u32, i32)> {
             }
         }
     }
-    out
+    if opts == CGWindowListOption::OptionAll && out.len() != usize::try_from(count).ok()? {
+        return None;
+    }
+    Some(out)
 }
 
 fn cf_dict_get_i64(dict: &CFDictionary, key: *const c_void) -> Option<i64> {
@@ -810,6 +823,15 @@ pub fn recover_macos_entries_parallel(
     if entries.is_empty() {
         return MacOsRecoveryOutcome::default();
     }
+    if !monitors
+        .iter()
+        .any(|m| m.rect.width > 0 && m.rect.height > 0)
+    {
+        return MacOsRecoveryOutcome {
+            failed: entries.len(),
+            ..Default::default()
+        };
+    }
     configure_system_wide_ax_timeout();
     let deadline = Instant::now() + timeout;
 
@@ -858,7 +880,11 @@ fn recover_single_pid(
     // Filter recycled/dead PIDs strictly BEFORE any AX IPC (`M1`).
     let mut verified: Vec<&RecoveryEntry> = Vec::new();
     for &entry in entries {
-        if entry.process_start_time == 0 || live_start != Some(entry.process_start_time) {
+        if live_start.is_none() && super::ffi::process_definitely_gone(pid) {
+            out.skipped_stale_pid += 1;
+        } else if entry.process_start_time == 0 || live_start.is_none() {
+            out.failed += 1;
+        } else if live_start != Some(entry.process_start_time) {
             out.skipped_stale_pid += 1;
         } else {
             verified.push(entry);
@@ -877,23 +903,11 @@ fn recover_single_pid(
         out.failed += verified.len();
         return out;
     };
-    let live_windows: HashMap<u32, CFRetained<AXUIElement>> = match ax_copy_windows_result(&app) {
-        Ok(list) => list.into_iter().collect(),
-        Err(AxErrorCode::InvalidUIElement) => {
-            // Only treat as gone if the process actually exited; otherwise fail conservatively (`C2`).
-            if process_start_time_us(pid) == live_start {
-                out.failed += verified.len();
-            } else {
-                out.skipped_stale_pid += verified.len();
-            }
-            return out;
-        }
-        Err(_) => {
-            // Hung app (`CannotComplete`) or revoked TCC (`ApiDisabled`): NEVER report `failed = 0` (`C2`)!
-            out.failed += verified.len();
-            return out;
-        }
+    let Ok(list) = ax_copy_windows_result(&app) else {
+        out.failed += verified.len();
+        return out;
     };
+    let live_windows: HashMap<_, _> = list.into_iter().collect();
 
     let mut ax_ops = FreshRecoveryAxOps {
         app: &app,
@@ -909,21 +923,24 @@ fn recover_single_pid(
             break;
         }
         let Some(wid) = u32::try_from(entry.handle.0).ok() else {
+            out.failed += 1;
             continue;
         };
         let Some(win) = live_windows.get(&wid) else {
-            // Window no longer exists — not stranded!
+            if !window_definitely_absent(entry.handle) {
+                out.failed += 1;
+            }
             continue;
         };
-        let live_frame = match ax_get_frame(win).value {
-            Ok(rect) => rect,
-            Err(AxErrorCode::InvalidUIElement) => continue,
-            Err(_) => {
-                out.failed += 1;
-                continue;
-            }
+        let Ok(live_frame) = ax_get_frame(win).value else {
+            out.failed += 1;
+            continue;
         };
 
+        if process_start_time_us(pid) != live_start {
+            out.failed += 1;
+            continue;
+        }
         match decide_macos_recovery_action(entry, live_start, live_frame, monitors) {
             MacOsRecoveryDecision::SkipStaleProcess => out.skipped_stale_pid += 1,
             MacOsRecoveryDecision::SkipAlreadyVisible => out.skipped_visible += 1,
@@ -934,12 +951,12 @@ fn recover_single_pid(
                     eui.begin_frame_batch(&mut ax_ops, now);
                     eui_started = true;
                 }
-                match eui.apply_size_pos_size(&mut ax_ops, entry.handle, 0, target_rect, now) {
-                    AxGeometryExecOutcome::Apply(
-                        ApplyOutcome::Applied { .. } | ApplyOutcome::Clamped { .. },
-                    ) => out.restored += 1,
-                    AxGeometryExecOutcome::Apply(ApplyOutcome::WindowGone { .. }) => {}
-                    _ => out.failed += 1,
+                let result =
+                    eui.apply_size_pos_size(&mut ax_ops, entry.handle, 0, target_rect, now);
+                if crate::recovery::verified_restore(&result, entry, live_start, monitors) {
+                    out.restored += 1;
+                } else {
+                    out.failed += 1;
                 }
             }
         }
