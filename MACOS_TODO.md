@@ -6,7 +6,12 @@ Use the [Aqua runbook](tests/e2e/macos/README.md) in a disposable foreground acc
 
 ## P0 · Protect windows during recovery
 
-**Next action** — Test recovery replacement races and incomplete enumeration on a live process. See the [fullscreen candidate results](MACOS_NATIVE_VALIDATION.md#fullscreen-candidate-results) for the latest release measurements.
+**Next action** — Resolve the [physical reconnect failure](MACOS_NATIVE_VALIDATION.md#physical-disconnection) before signing off docking workflows.
+
+- [ ] **Reconnect after recovery.** On `4e11018`, the watchdog restored reachability while disconnected. Once all processes exited, reconnecting the display returned a window to its previous parked frame. Preserve the existing recovery exit behavior. Repeat `--multi-unplug` from `34597f2` and require every original window to stay reachable without clobbering visible controls.
+- [ ] **Post-unplug parking.** Investigate an observed 502-point-wide window parked at x=−462 against a journaled x=−2543. Reconcile size changes during topology updates without exposing a wider strip or dropping recovery evidence.
+
+Test recovery replacement races and incomplete enumeration on a live process. See the [fullscreen candidate results](MACOS_NATIVE_VALIDATION.md#fullscreen-candidate-results) for the latest release measurements.
 The [PR #4 release run](MACOS_NATIVE_VALIDATION.md#pr-4-release-build) on f238c12
 passed 10/10 strict crash trials, 14/14 everyday groups twice and three refused-restore
 trials. Keep the remaining fault cases open until individually verified.
@@ -30,11 +35,12 @@ trials. Keep the remaining fault cases open until individually verified.
 
 ## P1 · Multiple monitors and scaling
 
-Requires a second display. Record logical frames, scale factors, primary display and usable work areas before and after each change.
+See [three physical displays](MACOS_NATIVE_VALIDATION.md#three-physical-displays) for the mixed-scale M4 Pro runs on `4e11018` using `b7fb24e` and the remaining cable risk.
 
-- [ ] Add a multi-display fixture that reports per-screen AppKit frames and matches them to daemon monitor IDs. Check side-by-side and stacked arrangements, including negative coordinates.
-- [ ] Test Retina and non-Retina together. Move a nested grid with an accordion child between displays. Verify gaps in logical points, exact partitions, overlap confined to the intended child and no accumulated rounding drift.
-- [ ] Switch workspaces independently, move windows and workspaces between monitors, then change primary display. Verify focus, persistent and empty workspaces, and unaffected windows on the other screen.
+- [x] Compare AppKit frames, spatial monitor IDs and native screen indices in side-by-side and stacked arrangements with negative coordinates.
+- [x] Test Retina and non-Retina together. Move a nested grid with an accordion child between displays. Verify gaps in logical points, exact partitions, overlap confined to the intended child and no accumulated rounding drift.
+- [x] Move windows and workspaces, switch independently to empty workspaces and check native focus and unaffected tiles. Repeat with an external primary.
+- [ ] Change primary during live management and verify persistent workspace assignments through the change.
 - [ ] Disconnect and reconnect with visible and parked windows. Test a crash while a display is absent. Verify every window remains reachable, recovery uses a connected display and reconnecting creates no duplicates.
 - [ ] Check Dock placement, auto-hide, menu bar and notch against each screen's visible frame. Repeat after sleep and wake. Obtain approval before changing persistent settings.
 

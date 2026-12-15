@@ -2,6 +2,119 @@
 
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
 
+## Three physical displays
+
+The disposable foreground Aqua login on an M4 Pro running macOS 27.2.1
+(26B131) used an isolated TOML, socket and recovery journal. All displays
+were extended, landscape and unrotated. Coordinates below are global
+top-left logical points observed by the fixture in the original layout.
+
+| Screen | Scale | Full frame | AppKit visible frame |
+| --- | --- | --- | --- |
+| Built-in, primary | 2× | 0, 0, 1512, 982 | 0, 33, 1512, 949 |
+| External | 1× | 1512, 0, 2560, 1440 | 1512, 30, 2560, 1410 |
+| External | 2× | 4072, 0, 1920, 1080 | 4072, 30, 1920, 1050 |
+
+Temporary CoreGraphics configurations also placed the 1× panel at
+(−2560, 0), above the laptop at (0, −1440), and at (0, 0) as primary
+with the laptop at (−1512, 0). The helper used application-lifetime
+changes. Separate probes verified the original positions after exit.
+
+### Failures and fixes
+
+The baseline signed release `eb7b226` completed eight consecutive original
+layout trials before trial nine stopped during tile placement. A native
+tile on the third display measured 948×944 instead of 948×1033. Other
+arrangements exposed additional failures.
+
+| Finding | Evidence and resolution |
+| --- | --- |
+| Medium · incorrect AppKit indices | With the external display to the left, CLI reported 1,2,3 instead of AppKit’s 2,1,3. `0fe753a` carries each screen's original one-based index through spatial sorting and refresh. The regression reorders identical model names with unchanged geometry. |
+| High · hidden window exposed | A window parked at (1511,950) extended 743 points onto the right-hand display. `ad243c9` checks the final frame against every full display before committing the journal and chooses a clear edge. |
+| High · stacked screen clamp | Moving a 1268×1393 window above a shorter laptop to its lower edge left the window at (−1267,33) with height 949. The first fallback still caused resizing. `45980ac` uses an unobstructed source upper corner when both lower anchors are blocked. |
+| High · short transfer | AppKit traces showed repeated height 944 at y=38, the previous screen’s 982-point bottom, before the destination screen update. `4e11018` defers the existing single retry for an undersized macOS multi-screen readback at the requested origin. A queued stale echo found during independent review reproduced a missed retry. Only newer observations can cancel it. |
+
+Independent design and implementation reviews covered AppKit order, side
+Docks, Zoom, title-bar offsets, visible controls, WAL consistency and
+out-of-order geometry reports. Focused regressions failed before the fixes.
+The tests include simulated deadlines, late convergence, hiding and
+persistent constraints. The final release used the production sources at
+`4e11018`, harness `b7fb24e`, daemon SHA-256
+`1220340788923941b47cdd6dcd60f8c3998608327493daad5f1d7c7676347b83`.
+See [draft PR #5](https://github.com/accolver/aerogrid/pull/5).
+
+### Native results
+
+**PASS · 10/10 complete fixed-layout runs.** The final candidate ran
+`AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi`
+seven times in the original layout and once per alternate arrangement.
+Each run moved a six-window grid with an overlapping accordion child
+through screens 1→2→3→2→1→3→1. Native frames, per-screen placement,
+8-point gaps, focus, workspace assignment and AppKit indices agreed.
+
+**PASS · 20/20 forced crashes.** Each run crashed once with four windows
+parked and two visible controls, then again with all six parked. Across
+the ten runs, all 100 parked instances returned to exact original frames
+and the 20 visible controls matched their pre-crash frames. Every trial
+verified the watchdog, actual SIGKILL exit, journal removal and clean
+shutdown. The WAL matched fixture PIDs, IDs, monitor work areas and
+parked positions. No parked frame exposed more than one column on the
+combined desktop. These counts exclude earlier candidates and hot-plug.
+
+### Physical disconnection
+
+On `eb7b226`, removing the 1× display left both windows on the other
+screens reachable. The 2× external moved from x=4072 to x=1512 and back.
+Both native IDs, keyboard focus and CLI focus survived the round trip.
+
+**FAIL · reconnect after a crash.** In a separate trial the removed panel
+held one visible and one parked window. With the panel disconnected, the
+watchdog recovered after SIGKILL, all four title bars were reachable and
+the WAL disappeared. After reconnection the original hidden window was
+observed again at (4071,1408), its old parked position. The test verified
+four IDs but that alone missed the stranding. Do not count this as
+successful end-to-end recovery.
+
+**High · reproduced on the final release.** The stricter
+`AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug`
+regression (`34597f2`) failed as intended on the observed fault. It verified
+the journaled window and one-column exposure before disconnect. Two
+separate problems followed.
+
+1. While disconnected, the newly parked window actually measured
+   (−462,950,502,941) while its WAL target was (−2543,950). This leaves a
+   40-point strip. The observed width had changed since the plan.
+2. After SIGKILL that window returned to (1512,30,1920,952). The other
+   three visible frames stayed unchanged, the journal cleared, and the
+   daemon, recovery app and watchdog were gone before the reconnect prompt.
+   After reconnect the originally hidden window moved from (760,41,752,941)
+   to (4071,1408,2544,944). Only one column intersected the desktop. The
+   fixture detected the inaccessible window and failed. Both observations
+   are consistent with the system or application restoring per-display
+   positions. The precise source of the later move is unconfirmed.
+
+Both runs left the desktop empty after fixture cleanup. The original
+display positions and scales were verified again. **Do not sign off
+v1.0 for docking workflows.** Recovery with a static topology passed.
+A successful recovery while disconnected cannot guarantee reachability
+after a later display change. Persistent workspace reassignment during a
+live primary switch, side-Dock behavior and multi-display sleep remain open.
+
+### Verification
+
+- `cargo xtask check`, `cargo xtask security`, `cargo machete` and
+  `cargo xtask bundle-macos --release --out-dir <stage>` passed locally.
+  The release audit included linkage and inside-out signing. The security
+  gate reported cargo-audit and zizmor unavailable locally.
+- `cargo xtask diff-oracle --rust-only` passed 13 cases and three allowlist
+  entries. `cargo xtask diff-oracle --upstream-dir <a35cf19>` was blocked
+  by the Command Line Tools SDK missing Xcode’s SwiftUIMacros plugin.
+- The three LLVM coverage-instrumented libFuzzer targets ran 25,000 inputs
+  each with `-max_len=4096 -timeout=10` without a reported crash. This was
+  a short smoke run without AddressSanitizer.
+- Native logs and sanitized geometry snapshots were kept outside Git.
+  No latency or energy claims are inferred from the functional tests.
+
 ## Sleep, keyboard and workspace stress
 
 The [fullscreen candidate](#fullscreen-candidate-results) stayed signed and
