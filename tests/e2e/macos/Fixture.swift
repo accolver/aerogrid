@@ -1,0 +1,63 @@
+import AppKit
+
+// Report actual AppKit frames, independently of the daemon's AX observations.
+@main
+@MainActor
+final class Fixture: NSObject, NSApplicationDelegate {
+    private var windows: [NSWindow] = []
+    private var seq = 0
+
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = Fixture()
+        app.setActivationPolicy(.regular)
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard NSScreen.screens.count == 1, CommandLine.arguments.count == 2 else {
+            fatalError("Fixture requires one screen and a report path")
+        }
+        for index in 0..<2 {
+            let window = NSWindow(
+                contentRect: NSRect(x: 100, y: 100, width: 360, height: 240),
+                styleMask: [.titled, .resizable, .closable, .miniaturizable],
+                backing: .buffered, defer: false
+            )
+            window.title = "AeroGridFixture-\(index)"
+            window.isReleasedWhenClosed = false
+            windows.append(window)
+            window.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let timer = Timer(timeInterval: 0.1, target: self, selector: #selector(report),
+                          userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @objc private func report() {
+        guard let screen = NSScreen.screens.first else { return }
+        func rect(_ frame: NSRect) -> [Int] {
+            let x = Int(frame.minX.rounded())
+            let y = Int((screen.frame.height - frame.maxY).rounded())
+            return [x, y, Int(frame.maxX.rounded()) - x,
+                    Int((screen.frame.height - frame.minY).rounded()) - y]
+        }
+        seq += 1
+        let observations: [[String: Any]] = windows.map { window in
+            ["pid": ProcessInfo.processInfo.processIdentifier,
+             "id": window.windowNumber, "frame": rect(window.frame),
+             "minimized": window.isMiniaturized || !window.isVisible]
+        }
+        let snapshot: [String: Any] = [
+            "seq": seq, "windows": observations, "area": rect(screen.visibleFrame)
+        ]
+        do {
+            let data = try JSONSerialization.data(withJSONObject: snapshot)
+            try data.write(to: URL(fileURLWithPath: CommandLine.arguments[1]), options: .atomic)
+        } catch {
+            fatalError("Cannot publish native window frames: \(error)")
+        }
+    }
+}

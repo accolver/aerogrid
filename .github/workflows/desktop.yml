@@ -12,6 +12,17 @@ on:
 permissions: {}
 
 jobs:
+  appkit:
+    runs-on: macos-15
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Compile and verify the Cocoa fixture (no Accessibility grant)
+        run: bash tests/e2e/macos/build_fixture.sh "$RUNNER_TEMP"
   gnome:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

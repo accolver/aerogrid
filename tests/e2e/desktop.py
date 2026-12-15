@@ -88,6 +88,8 @@ outer.bottom = 8
             return len(names) == 1 and names[0] != "Wayland Display"
 
         wait("real single display", connected, children, 30)
+        if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
+            raise RuntimeError("unexpected active mode or config path")
         query("workspace", "1")
         fixture = subprocess.Popen(fixture_cmd)
         children.append(fixture)
@@ -147,6 +149,10 @@ outer.bottom = 8
 
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         (work / "hidden.json").write_text(json.dumps(parked))
+        if mac and not subprocess.run(
+            ["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"], timeout=3
+        ).returncode == 0:
+            raise RuntimeError("watchdog is not running")
         close(subscriber)
         children.remove(subscriber)
         manager.kill()
