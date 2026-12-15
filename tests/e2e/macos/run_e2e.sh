@@ -31,7 +31,11 @@ if (( $(printf %s "$AEROSPACE_SOCKET" | wc -c) > 103 )); then
     exit 2
 fi
 bash tests/e2e/macos/build_fixture.sh "$work"
-if [[ ${1:-} == --lifecycle ]]; then
+if [[ ${1:-} == --partial-replay ]]; then
+    python3 -B tests/e2e/macos/partial_replay.py "$work" "$bin" \
+        "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" 2>&1 | tee "$work/test.log"
+    exit 0
+elif [[ ${1:-} == --lifecycle ]]; then
     python3 -B tests/e2e/macos/lifecycle.py "$work" "$bin" \
         "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" 2>&1 | tee "$work/test.log"
     exit 0
@@ -48,7 +52,7 @@ elif [[ ${1:-} == --daily ]]; then
         "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" 2>&1 | tee "$work/test.log"
     exit 0
 elif (( $# )); then
-    echo 'Usage: run_e2e.sh [--daily|--refused-restore|--stalled-unhide|--lifecycle]' >&2
+    echo 'Usage: run_e2e.sh [--daily|--refused-restore|--stalled-unhide|--lifecycle|--partial-replay]' >&2
     exit 2
 fi
 python3 tests/e2e/desktop.py "$work" "$bin/AeroSpaceRS" "$bin/aerospace" \

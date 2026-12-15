@@ -48,6 +48,7 @@ final class FixtureWindow: NSWindow, NSWindowDelegate {
 final class Fixture: NSObject, NSApplicationDelegate {
     private var windows: [FixtureWindow] = []
     private var seq = 0
+    private var repositioned = false
 
     static func main() {
         let app = NSApplication.shared
@@ -92,6 +93,13 @@ final class Fixture: NSObject, NSApplicationDelegate {
     @objc private func report() {
         guard let screen = NSScreen.screens.first else { return }
         windows[1].refuseOrigin = FileManager.default.fileExists(atPath: CommandLine.arguments[1] + ".refuse")
+        // Simulate a user moving a visible control after the manager has quit.
+        if !repositioned && FileManager.default.fileExists(atPath: CommandLine.arguments[1] + ".move") {
+            repositioned = true
+            let control = windows[0]
+            let delta: CGFloat = control.frame.midX < screen.frame.midX ? 40 : -40
+            control.setFrameOrigin(NSPoint(x: control.frame.minX + delta, y: control.frame.minY))
+        }
         // Only the hosted smoke test asks the fixture to withdraw its own window.
         if windows[0].isVisible && FileManager.default.fileExists(atPath: CommandLine.arguments[1] + ".withdraw") {
             windows[0].orderOut(nil)

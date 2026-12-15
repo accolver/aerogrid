@@ -138,3 +138,20 @@ The refused-restore trial also requires the control to report moves during
 parking and unhide, then no further move or resize notifications through
 watchdog recovery, failed replay and final retry. These counters measure
 AppKit notifications, not attempted AX calls.
+
+## Partial recovery and visible controls
+
+Run `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --partial-replay`
+in the isolated session. Four windows park across two clients. After a graceful
+shutdown restores them, the fixture moves a control 40 points. The test then
+replays a private copy of the genuine journal via the signed recovery app.
+
+| Client state | Required outcome |
+|---|---|
+| Stopped | Two failures, two visible skips, unchanged journal bytes |
+| Resumed | Four visible skips, journal removed |
+| Terminated | Two stale PID skips, two visible skips, journal removed |
+
+No replay may write a restore frame. The fixture checks exact frames and
+unchanged move and resize counters. The test resumes the child in a finally
+block. The terminated case tests dead processes. It does not force PID reuse.
