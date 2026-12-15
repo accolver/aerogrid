@@ -1,0 +1,237 @@
+"""Black-box, single-display L5 test shared by GNOME, KWin and Aqua."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def wait(label, probe, processes, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for process in processes:
+            if process.poll() is not None:
+                raise RuntimeError(f"{process.args[0]} exited with {process.returncode}")
+        try:
+            result = probe()
+            if result:
+                print(f"PASS: {label}", flush=True)
+                return result
+        except (FileNotFoundError, json.JSONDecodeError, subprocess.CalledProcessError):
+            pass  # Waiting for the first report, socket, or committed journal.
+        time.sleep(0.1)
+    raise TimeoutError(label)
+
+
+def close(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def near(a, b):
+    return len(a) == len(b) and all(abs(x - y) <= 1 for x, y in zip(a, b))
+
+
+def at_corner(frame, area, position):
+    x, y, width, height = area
+    anchors = ([x - frame[2] + 1, y + height - 1], [x + width - 1, y + height - 1])
+    return position and any(
+        [position["x"], position["y"]] == anchor and near(frame[:2], anchor)
+        for anchor in anchors
+    )
+
+
+def tiled(windows, area):
+    """The two actual frames must partition the work area minus configured gaps."""
+    x, y, w, h = area
+    frames = sorted(window["frame"] for window in windows)
+    if any(window["minimized"] for window in windows):
+        return False
+    left, right = frames
+    return (
+        near(left, [x + 8, y + 8, (w - 24) / 2, h - 16])
+        and near(right, [x + 8 + left[2] + 8, y + 8, (w - 24) / 2, h - 16])
+        and right[0] - left[0] - left[2] == 8
+    )
+
+
+def run(work, daemon, cli, fixture_cmd):
+    mac = sys.platform == "darwin"
+    if mac and os.environ.get("AEROGRID_DISPOSABLE_AQUA") != "1":
+        raise RuntimeError("requires a dedicated disposable Aqua login")
+    kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
+    existing = kde and os.environ.get("AEROGRID_KWIN_EXISTING") == "1"
+    if existing and (not work.match("/tmp/aerogrid-test.*/run")
+                     or Path(os.environ["XDG_CONFIG_HOME"]) != work.parent / "config"):
+        raise RuntimeError("KWin reconfigure requires the private compositor runner")
+    wal = work / "recovery.json"
+    report = work / "frames.json"
+    socket = os.environ["AEROSPACE_SOCKET"]
+    cfg = work / "aerospace.toml"
+    cfg.write_text("""config-version = 2
+persistent-workspaces = ['1', '2']
+default-root-container-orientation = 'horizontal'
+[gaps]
+inner.horizontal = 8
+inner.vertical = 8
+outer.left = 8
+outer.right = 8
+outer.top = 8
+outer.bottom = 8
+""")
+
+    def query(*args):
+        return subprocess.check_output(
+            [cli, *args], text=True, timeout=6, stderr=subprocess.STDOUT
+        ).strip()
+
+    args = [daemon, "--config-path", cfg, "--socket", socket, "--wal-path", wal]
+    args += ["--backend", "macos", "--no-ax-prompt"] if mac else ["--backend", "kde" if kde else "gnome"]
+    children = []
+    try:
+        manager = subprocess.Popen(args)
+        children.append(manager)
+
+        def connected():
+            names = query("list-monitors", "--format", "%{monitor-name}").splitlines()
+            return len(names) == 1 and names[0] != "Wayland Display"
+
+        def snapshot():
+            if kde:
+                lines = (work / "shell.log").read_text(errors="replace").splitlines()
+                data = json.loads(next(line.split("AG-FRAMES:", 1)[1] for line in reversed(lines)
+                                       if "AG-FRAMES:" in line))
+            else:
+                data = json.loads(report.read_text())
+            windows = [w for w in data["windows"] if w["pid"] == fixture.pid]
+            if len(windows) != 2 or len({w["id"] for w in windows}) != 2:
+                return None
+            data["windows"] = sorted(windows, key=lambda w: w["id"])
+            return data
+
+        if existing:
+            fixture = subprocess.Popen(fixture_cmd)
+            children.append(fixture)
+            initial = wait("both GTK windows mapped before loading KWin bridge", snapshot, children)
+            config = Path(os.environ["XDG_CONFIG_HOME"]) / "kwinrc"
+            settings = config.read_text()
+            if "aerospace-rsEnabled=false" not in settings or tiled(initial["windows"], initial["area"]):
+                raise RuntimeError("expected an inactive KWin bridge")
+            config.write_text(settings.replace("aerospace-rsEnabled=false", "aerospace-rsEnabled=true"))
+            subprocess.run(["gdbus", "call", "--session", "--dest", "org.kde.KWin",
+                            "--object-path", "/KWin", "--method", "org.kde.KWin.reconfigure"],
+                           check=True, timeout=5)
+
+        wait("real single display", connected, children, 30)
+        if mac and query("list-windows", "--all", "--count") != "0":
+            raise RuntimeError("expected an empty disposable Aqua login")
+        if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
+            raise RuntimeError("unexpected active mode or config path")
+        query("workspace", "1")
+        if not existing:
+            fixture = subprocess.Popen(fixture_cmd)
+            children.append(fixture)
+
+        def adopted():
+            data = snapshot()
+            if not data or not tiled(data["windows"], data["area"]):
+                return None
+            rows = query("list-windows", "--workspace", "1", "--pid", str(fixture.pid),
+                         "--format", "%{window-id-native}|%{window-title}").splitlines()
+            if len(rows) != 2:
+                return None
+            ids = {label: int(handle) for handle, label in (row.split("|", 1) for row in rows)}
+            for window in data["windows"]:
+                # KWin's native UUID is mapped to an opaque integer by the backend.
+                window["handle"] = ids.get(window["title"]) if kde else window["id"]
+            if len(set(ids.values())) != 2 or len(ids) != 2:
+                return None
+            return data if {w["handle"] for w in data["windows"]} == set(ids.values()) else None
+
+        before = wait("two native IDs adopted and tiled with 8px gaps", adopted, children)
+        original = {w["id"]: w["frame"] for w in before["windows"]}
+        if existing and set(original) != {w["id"] for w in initial["windows"]}:
+            raise RuntimeError("the bridge did not adopt the original KWin UUIDs")
+        handles = {w["id"]: w["handle"] for w in before["windows"]}
+        flags = {w["id"]: w.get("flags") for w in before["windows"]}
+        if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
+            raise RuntimeError(f"unexpected initial KWin flags: {flags}")
+        (work / "before.json").write_text(json.dumps(before))
+        events = work / "subscribe.jsonl"
+        with events.open("w") as out:
+            subscriber = subprocess.Popen([cli, "subscribe", "focused-workspace-changed"], stdout=out)
+        children.append(subscriber)
+
+        def observed(name):
+            return any(json.loads(line).get("workspace") == name for line in events.read_text().splitlines())
+
+        wait("initial workspace event", lambda: observed("1"), children)
+        if mac and query("list-windows", "--all", "--count") != "2":
+            raise RuntimeError("unexpected windows in disposable Aqua login")
+        query("workspace", "2")
+        wait("workspace change event", lambda: observed("2"), children)
+
+        def hidden():
+            data = snapshot()
+            journal = json.loads(wal.read_text())
+            if not data or data["seq"] <= before["seq"] or journal["daemon_pid"] != manager.pid:
+                return None
+            entries = {e["handle"]: e for e in journal["entries"] if e["pid"] == fixture.pid}
+            if len(journal["entries"]) != 2 or entries.keys() != set(handles.values()):
+                return None
+            for window in data["windows"]:
+                entry = entries.get(handles.get(window["id"]))
+                if not entry or entry["hide_method"] != ("CornerPark" if mac else "WaylandMinimize"):
+                    return None
+                if mac:
+                    pos = entry["parked_corner_pos"]
+                    if not at_corner(window["frame"], before["area"], pos):
+                        return None
+                    if near(window["frame"], original[window["id"]]):
+                        return None
+                elif not window["minimized"] or (kde and window["flags"] != [True, True, True]):
+                    return None
+            return data
+
+        parked = wait("journal and native hide evidence for both windows", hidden, children)
+        (work / "hidden.json").write_text(json.dumps(parked))
+        if mac:
+            subprocess.run(["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"],
+                           check=True, timeout=3)
+        close(subscriber)
+        children.remove(subscriber)
+        def still_hidden():
+            fresh = hidden()
+            if not fresh:
+                raise RuntimeError("windows no longer hidden before SIGKILL")
+            return fresh["seq"] > parked["seq"]
+
+        wait("fresh hidden observation immediately before SIGKILL", still_hidden, children, 2)
+        manager.kill()
+        if manager.wait(timeout=5) != -9:
+            raise RuntimeError("daemon did not exit via SIGKILL")
+        children.remove(manager)
+        after_exit = wait("observer available after daemon exit", snapshot, children, 2)
+
+        def restored():
+            data = snapshot()
+            return (data and data["seq"] > after_exit["seq"] and (not mac or not wal.exists())
+                    and all(not w["minimized"] and w.get("flags") == flags.get(w["id"])
+                            and near(w["frame"], original.get(w["id"], []))
+                            for w in data["windows"]))
+
+        wait("both original frames restored after SIGKILL", restored, children, 15 if mac else 7)
+    finally:
+        for child in reversed(children):
+            close(child)
+
+
+if __name__ == "__main__":
+    run(Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:])

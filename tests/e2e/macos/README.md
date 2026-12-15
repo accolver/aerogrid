@@ -1,26 +1,41 @@
 # L5 Real-OS macOS E2E Verification Harness
 
-This harness (`tests/e2e/macos/run_e2e.sh`) verifies `AeroSpaceRS.app` against real macOS 13+ APIs (`AppKit`, `ApplicationServices` / Accessibility, `Carbon` hotkeys, `CoreAudio`, `IOKit`, `SMAppService`, and `aerospaced-watchdog` crash recovery).
+This test verifies adoption, tiling, parking and watchdog recovery with real
+AppKit windows. The hosted `Desktop validation` job runs the signed fixture
+and checks the Rust backend's WindowServer layer snapshot before and after
+one window is withdrawn, keeping the other as a control. The full watchdog
+scenario needs an Accessibility-authorized Aqua session.
 
 ## Prerequisites
 
-1. **macOS 13 (Ventura) or newer** with an interactive GUI desktop session (physical Mac or Tart macOS VM).
+1. **Dedicated disposable macOS 13+ Aqua login**, preferably a Tart VM, with
+   one display, no other window manager, and no unrelated application windows.
+   Start the test over SSH as the logged-in GUI user to keep Terminal out of
+   the layout. The daemon manages all eligible windows even with isolated IPC.
+   Install Python 3, Rust and Xcode Command Line Tools.
 2. **Accessibility Permission (TCC):**
    - Stage the bundle once (`cargo xtask bundle-macos`), then grant Accessibility trust to `AeroSpaceRS.app` in **System Settings → Privacy & Security → Accessibility**.
-3. **No competing window manager running** (quit upstream `AeroSpace.app` before running so Carbon hotkeys and AX observers do not collide).
+3. Leave that bundle in place until the test finishes. Re-signing it can
+   invalidate the Accessibility grant. Set `AEROSPACE_E2E_APP_DIR` to the
+   containing directory if using an already signed build.
 
 ## Running
 
 ```bash
-chmod +x tests/e2e/macos/run_e2e.sh
-./tests/e2e/macos/run_e2e.sh
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh
 ```
 
 ## What It Verifies
 
-1. **Bundle Packaging & Binary Audits:** `cargo xtask bundle-macos` staging into the stable TCC-trusted `target/debug/AeroSpaceRS.app` (override with `AEROSPACE_E2E_APP_DIR`), 10-framework `otool -arch all -L` ban audit on `aerospaced-watchdog` and `aerospace` (plus zero `ScreenCaptureKit`/`HIToolbox` on `AeroSpaceRS`), and strictly inside-out `/usr/bin/codesign --verify --strict`.
-2. **Real Cocoa Fixtures, Live IPC, `volume --no-gui`, & `subscribe`:** Opens two real TextEdit fixture windows (`AeroGrid-E2E-1`, `AeroGrid-E2E-2`), launches `AeroSpaceRS` with isolated `--config-path`, `--socket`, `--wal-path`, and `--no-ax-prompt`, verifies adoption on workspace `1`, CoreAudio `volume --no-gui mute-toggle` round-trip, live `subscribe` JSONL events, and switching to workspace `2` (confirming isolated WAL creation before crash).
-3. **`SIGKILL` Watchdog Recovery:** Kills `AeroSpaceRS` with `kill -9` and polls (bounded convergence, zero blind sleeps) until `aerospaced-watchdog` invokes `/usr/bin/open -g -n <bundle> --args --recover-only`, deletes the isolated `recovery.json`, and restores both TextEdit fixture windows back onscreen with valid non-parked bounds.
+1. Verify the existing daemon bundle and helpers, then build a separate
+   `AeroGridFixture.app` in a private directory under `~/.local/state`.
+2. Compare both AppKit window numbers with CLI results for the fixture PID.
+   Verify the actual frames against the screen work area and configured gaps.
+3. Subscribe to workspace changes, switch to workspace 2 and require both
+   windows to reach their own journaled corner positions before `SIGKILL`.
+4. Observe the same windows returning to their saved frames and the watchdog
+   clearing the journal. On failure the printed directory retains the reports,
+   log and any surviving WAL for diagnosis.
 
 ## Release Packaging (Universal + Notarization + DMG + Homebrew Cask)
 

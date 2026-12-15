@@ -1,6 +1,6 @@
 # AeroGrid (`aerogrid`)
 
-> **Status:** Implemented through `v0.5.0` Linux Wayland. The Wayland harness exercises bridge protocols over real sockets and D-Bus; live GNOME Shell and KWin verification is pending. `v0.6.0` Windows Alpha is in progress: the offline Win32 classifier is available, but the native Windows backend is not yet implemented. See [TDD.md](./TDD.md) for release gates.
+> **Status:** Implemented through `v0.5.0` Linux Wayland. Current focus: [Linux desktop validation](./tests/e2e/linux-wayland/README.md) and [macOS recovery testing](./tests/e2e/macos/README.md). Windows Alpha is paused after the offline Win32 classifier. See [TDD.md](./TDD.md) for release gates.
 
 **AeroGrid** (`github.com/accolver/aerogrid`) is a single-repository, cross-platform, i3-inspired tiling window manager written in **Rust** that brings the exact tree paradigm, modal keybindings, CLI/IPC workflow, and drop-in `~/.aerospace.toml` configuration of [`nikitabobko/AeroSpace`](https://github.com/nikitabobko/AeroSpace) to **macOS, Linux (X11 & Wayland), and Windows**.
 
@@ -11,7 +11,7 @@
 > cargo xtask diff-oracle --rust-only                  # L3 differential oracle corpus + upstream a35cf19 patch SHA-256
 > cargo test --workspace --all-targets --all-features  # L1 proptest, L2 snapshots/dumps, L3 oracle, L4 adversarial, Linux L5 Xvfb E2E
 > ```
-> - **macOS (`v0.3.0` Beta):** Build, linkage-audit, and inside-out sign `AeroSpaceRS.app` via `cargo xtask bundle-macos --release` (supports `--universal <arm64-dir> <x64-dir>`, `--notarize <keychain-profile>`, `--dmg`, `--cask-out`), or run the live L5 macOS E2E harness (`tests/e2e/macos/run_e2e.sh`) on an Accessibility-authorized macOS 13+ host.
+> - **macOS (`v0.3.0` Beta):** Build, linkage-audit, and inside-out sign `AeroSpaceRS.app` via `cargo xtask bundle-macos --release` (supports `--universal <arm64-dir> <x64-dir>`, `--notarize <keychain-profile>`, `--dmg`, `--cask-out`). Run the [watchdog recovery test](./tests/e2e/macos/README.md) only in an Accessibility-authorized disposable Aqua login.
 > - **Linux X11 (`v0.4.0`):** Run `cargo run --bin aerospaced -- --backend x11 --display :0` (or against `Xvfb`/`Xephyr`), then control it with `cargo run --bin aerospace -- list-monitors`.
 > - **Linux Wayland (`v0.5.0`):** Install the GNOME 46–51 or KDE Plasma 6 bridge via `cargo run --bin aerospace -- install-bridge gnome` (or `kde`), launch `aerospaced` (auto-detects GNOME/KDE via Session D-Bus before `DISPLAY`, or force `--backend gnome` / `--backend kde`), and run the headless Wayland verification suite via `bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh`.
 

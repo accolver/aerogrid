@@ -20,7 +20,35 @@ This directory provides reproducible headless verification for `aero-backend-lin
    node --test bridges/gnome-shell/test/protocol_and_compat.test.mjs
    ```
 
-3. **Full Compositor Container (`Containerfile`)**:
+3. **Live GNOME Shell** (Ubuntu 24.04 in `.github/workflows/desktop.yml`):
+   ```bash
+   cargo build --locked --bin aerospaced --bin aerospace
+   bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   ```
+   Requires GNOME Shell, Mesa software rendering, D-Bus, Python GI and GTK 3.
+   The runner starts its own headless Shell, user data directories and session
+   bus. It installs the production bridge using the daemon installer. A second,
+   test-only extension reports actual Mutter frames and minimized state for
+   two native GTK clients. The test checks CLI adoption, tiling, workspace
+   events, journal entries and automatic restoration after daemon `SIGKILL`.
+   Missing prerequisites or a bridge that fails to load fail the test.
+
+4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):
+   ```bash
+   cargo build --locked --bin aerospaced --bin aerospace
+   bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
+   ```
+   Use `Containerfile.kwin` and the read-only mounts in
+   [desktop.yml](../../../.github/workflows/desktop.yml) on hosts without Plasma 6.
+   An independent QML observer records KWin UUIDs, geometry, minimized state
+   and taskbar/switcher/pager flags. The test matches the daemon's integer
+   handles by fixture PID and distinct caption, then checks that the same
+   UUIDs regain their original frames and flags after daemon death. The second
+   scenario maps both windows before enabling the bridge via KWin reconfigure,
+   exercising startup enumeration separately from `windowAdded`.
+
+5. **Protocol suite in a container (`Containerfile`)**:
    ```bash
    podman build -t aerogrid-wayland-e2e -f tests/e2e/linux-wayland/Containerfile .
    podman run --rm aerogrid-wayland-e2e

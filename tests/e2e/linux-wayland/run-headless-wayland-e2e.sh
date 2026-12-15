@@ -12,14 +12,18 @@ node --test bridges/gnome-shell/test/protocol_and_compat.test.mjs
 
 if command -v eslint >/dev/null 2>&1; then
     echo "==> Running eslint on bridges/gnome-shell"
-    eslint bridges/gnome-shell
+    eslint --config tests/e2e/linux-wayland/eslint.config.mjs bridges/gnome-shell
 else
     echo "==> eslint not installed; skipped"
 fi
 
 if command -v shexli >/dev/null 2>&1; then
     echo "==> Running GNOME shexli on bridges/gnome-shell"
-    shexli bridges/gnome-shell
+    cargo build --locked --bin aerospaced
+    staging=$(mktemp -d)
+    trap 'rm -rf "$staging"' EXIT
+    HOME="$staging" XDG_DATA_HOME="$staging/data" target/debug/aerospaced --install-bridge gnome
+    shexli "$staging/data/gnome-shell/extensions/aerospace-rs@aerospace-rs.io"
 else
     echo "==> shexli not installed; skipped"
 fi

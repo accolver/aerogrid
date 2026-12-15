@@ -1,0 +1,85 @@
+name: Desktop validation
+on:
+  push:
+    paths:
+      - '.github/workflows/desktop.yml'
+      - 'bridges/**'
+      - 'crates/**'
+      - 'tests/e2e/**'
+      - 'Cargo.*'
+  pull_request:
+  workflow_dispatch:
+permissions: {}
+
+jobs:
+  appkit:
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Compile and verify the Cocoa fixture (no Accessibility grant)
+        run: bash tests/e2e/macos/build_fixture.sh "$RUNNER_TEMP"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Verify native WindowServer discovery and withdrawal
+        run: |
+          cargo build --locked -p aero-backend-macos --example observe_fixture
+          python3 -B tests/e2e/macos/hosted.py \
+            "$RUNNER_TEMP/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" target/debug/examples/observe_fixture
+  wayland:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        desktop: [gnome, kde]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install GNOME Shell, software renderer and GTK
+        if: matrix.desktop == 'gnome'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnome-shell dbus-daemon libgl1-mesa-dri python3-gi gir1.2-gtk-3.0
+      - run: cargo build --locked --bin aerospaced --bin aerospace
+      - name: Lint GNOME sources and the installed extension
+        if: matrix.desktop == 'gnome'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/bridge-tools"
+          source "$RUNNER_TEMP/bridge-tools/bin/activate"
+          pip install 'https://codeload.github.com/GNOME/extensions-web/zip/6eb6c127bccf02dfb61f3593bc4a8340de113d03#subdirectory=shexli'
+          npm install --prefix "$RUNNER_TEMP/bridge-tools" --ignore-scripts --no-audit --no-fund eslint@9.39.5
+          export PATH="$RUNNER_TEMP/bridge-tools/node_modules/.bin:$PATH"
+          bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh
+      - name: Run native Wayland clients and verify Shell crash restoration
+        if: matrix.desktop == 'gnome'
+        run: bash tests/e2e/linux-wayland/run-compositor.sh gnome
+      - name: Verify KWin Plasma 6 in a private virtual display
+        if: matrix.desktop == 'kde'
+        run: |
+          docker build --build-arg FIXTURE_UID="$(id -u)" -t aerogrid-kwin -f tests/e2e/linux-wayland/Containerfile.kwin tests/e2e/linux-wayland
+          mkdir "$RUNNER_TEMP/kwin-diagnostics"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$RUNNER_TEMP/kwin-diagnostics:/diagnostics" \
+            -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
+            -v "$PWD/target/debug/aerospaced:/workspace/target/debug/aerospaced:ro" \
+            -v "$PWD/target/debug/aerospace:/workspace/target/debug/aerospace:ro" aerogrid-kwin
+      - name: Retain failed KWin observations and recovery evidence
+        if: failure() && matrix.desktop == 'kde'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kwin-diagnostics
+          path: ${{ runner.temp }}/kwin-diagnostics
+          retention-days: 3
