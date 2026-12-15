@@ -36,6 +36,24 @@ Control–Option–Command–Y prompt expired without confirmed physical input
 during the retry. Physical delivery, repeat and empty-binding suppression
 remain open. No shortcut implementation change was justified by this evidence.
 
+**Guided follow-up on the same binary.** The tester confirmed Space and
+Option–Shift–J on the US layout. The temporary fixture recorded neither
+key locally and the connected subscriber received no binding event. With
+AeroGrid stopped, a standalone AppKit control received Start and both Skip
+button actions. Installing the Carbon handler and registering Option–Shift–J
+both returned success, but no callback was observed. A second standalone
+control with an editable field received one local key-down (Space) and
+modifier changes. The expected J followed by Space was absent. The control
+recorded only test outcomes and counts, without saving field contents.
+
+A fresh daemon and temporary bindings then exercised prompts for Space, J,
+Option–Shift–J, Option–Shift–V, Control–Option–Command–Y and Option–Shift–S.
+All six ended with Skip. The subscriber received its initial workspace
+snapshot and zero binding events. The CLI control still moved focus and
+shutdown was clean. These observations do not isolate a daemon defect.
+Repeat with a confirmed directly attached keyboard, first verifying plain
+J and Space in an unbound control. Keep physical shortcut sign-off blocked.
+
 **Stress PASS.** Run
 `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --stress`
 with [18fa105](https://github.com/accolver/aerogrid/commit/18fa105).
