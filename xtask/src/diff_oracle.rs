@@ -837,8 +837,10 @@ mod tests {
         };
 
         let _ = run_git(&["init", "-b", "main"]);
+        // Keep the fixture byte-exact even when Git for Windows enables autocrlf.
+        assert!(fs::write(repo.join(".gitattributes"), "sample.txt text eol=lf\n").is_ok());
         assert!(fs::write(repo.join("sample.txt"), "hello\n").is_ok());
-        let _ = run_git(&["add", "sample.txt"]);
+        let _ = run_git(&["add", ".gitattributes", "sample.txt"]);
         let _ = run_git(&["commit", "--no-verify", "-m", "initial"]);
         let head = run_git(&["rev-parse", "HEAD"]);
         let prefix = &head[..7];

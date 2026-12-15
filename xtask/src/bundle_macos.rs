@@ -984,23 +984,17 @@ mod tests {
             );
         }
         assert!(invocations[0].contains(&"io.aerospace-rs.watchdog".to_owned()));
-        assert!(
-            invocations[0]
-                .last()
-                .is_some_and(|p| p.ends_with("Contents/MacOS/aerospaced-watchdog"))
+        assert_eq!(
+            invocations[0].last().map(Path::new),
+            Some(bundle.join("Contents/MacOS/aerospaced-watchdog").as_path())
         );
         assert!(invocations[1].contains(&"io.aerospace-rs.cli".to_owned()));
-        assert!(
-            invocations[1]
-                .last()
-                .is_some_and(|p| p.ends_with("Contents/MacOS/aerospace"))
+        assert_eq!(
+            invocations[1].last().map(Path::new),
+            Some(bundle.join("Contents/MacOS/aerospace").as_path())
         );
         assert!(!invocations[2].contains(&"--identifier".to_owned()));
-        assert!(
-            invocations[2]
-                .last()
-                .is_some_and(|p| p.ends_with("AeroSpaceRS.app"))
-        );
+        assert_eq!(invocations[2].last().map(Path::new), Some(bundle));
 
         let dev_id = inside_out_codesign_invocations(bundle, "Developer ID Application: Test");
         assert!(dev_id[0].contains(&"--options".to_owned()));
