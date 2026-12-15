@@ -24,7 +24,7 @@ use aero_platform::{
     WindowShowMoveOp,
 };
 
-use crate::corner::{RawMacOsDisplay, normalize_macos_monitors, plan_macos_corner_park_position};
+use crate::corner::{RawMacOsDisplay, normalize_macos_monitors, plan_with_inset};
 use crate::eui::{
     AxCallResult, AxErrorCode, AxErrorDisposition, AxFrameOps, AxGeometryExecOutcome,
     EUI_IDLE_RESTORE_US, EuiSessionState, EuiState, classify_ax_error,
@@ -1716,14 +1716,13 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
         window_size: Size,
         app_id: &str,
     ) -> Option<Point> {
-        let mut point = plan_macos_corner_park_position(monitor, all_monitors, window_size, app_id);
-        // AppKit keeps the title bar inside the work area's bottom edge.
-        // Plan that origin before the WAL write so the worker gets the same point.
-        if app_id != crate::corner::ZOOM_BUNDLE_ID {
-            let area = monitor.work_area;
-            point.y = area.bottom().saturating_sub(self.parking_inset).max(area.y);
-        }
-        Some(point)
+        Some(plan_with_inset(
+            monitor,
+            all_monitors,
+            window_size,
+            app_id,
+            self.parking_inset,
+        ))
     }
 
     fn dispatch_show_and_move(&self, _plan_id: u64, ops: Vec<WindowShowMoveOp>) {
@@ -2712,6 +2711,45 @@ mod tests {
             initial_monitors,
             engine,
         }
+    }
+
+    #[test]
+    fn parking_avoids_spilling_onto_taller_neighbors_or_the_screen_below() {
+        let mut h = setup_test_engine();
+        let engine = h.engine.with_standard_title_bar(32.0);
+        let base = h.initial_monitors.remove(0);
+        let screen = |id: &str, rect: Rect| MonitorInfo {
+            id: id.into(),
+            work_area: rect,
+            rect,
+            ..base.clone()
+        };
+        let laptop = screen("laptop", Rect::new(0, 0, 1512, 982));
+        let right = screen("right", Rect::new(1512, 0, 1920, 1080));
+        let left = screen("left", Rect::new(-2560, 0, 2560, 1440));
+        let above = screen("above", Rect::new(0, -1440, 2560, 1440));
+        let plan = |source, screens: &[MonitorInfo], size| {
+            engine.plan_corner_park_position(source, screens, size, "fixture")
+        };
+        let size = Size::new(744, 932);
+        let mut screens = [left, laptop.clone(), right];
+        assert_eq!(plan(&laptop, &screens, size), Some(Point::new(3431, 1048)));
+        screens.reverse();
+        assert_eq!(plan(&laptop, &screens, size), Some(Point::new(3431, 1048)));
+        assert_eq!(
+            engine.plan_corner_park_position(&laptop, &screens, size, ZOOM_BUNDLE_ID),
+            Some(Point::new(3432, 1080))
+        );
+        // A right-side Dock leaves a wide strip inside the full display.
+        screens[0].work_area.width -= 60;
+        assert_eq!(plan(&laptop, &screens, size), Some(Point::new(-3303, 1408)));
+        screens[0].work_area.width += 60;
+        screens[2] = above.clone();
+        // Even one point on the screen below can make AppKit clamp a parked frame.
+        assert_eq!(
+            plan(&above, &screens, Size::new(1268, 1393)),
+            Some(Point::new(-1267, 950))
+        );
     }
 
     #[test]
