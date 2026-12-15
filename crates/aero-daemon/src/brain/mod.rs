@@ -468,6 +468,7 @@ pub struct DaemonBrain {
     pub(super) plan_hidden_handles: BTreeMap<u64, Vec<PlatformWindowHandle>>,
     /// Latest X11 hide generation and whether an earlier attempt might have run.
     pending_x11_hides: BTreeMap<PlatformWindowHandle, (u64, bool)>,
+    pending_x11_shows: BTreeMap<PlatformWindowHandle, (u64, u64)>,
     /// Latest `plan_id` that touched each handle (gates `WalFailed` rollback against supersession).
     pub(super) handle_last_plan_id: BTreeMap<PlatformWindowHandle, u64>,
     mac_geometry_generation: BTreeMap<PlatformWindowHandle, (u64, u64)>,
@@ -594,6 +595,7 @@ impl DaemonBrain {
             last_ewmh_desktops: None,
             plan_hidden_handles: BTreeMap::new(),
             pending_x11_hides: BTreeMap::new(),
+            pending_x11_shows: BTreeMap::new(),
             handle_last_plan_id: BTreeMap::new(),
             mac_geometry_generation: BTreeMap::new(),
             fired_window_callbacks: BTreeMap::new(),
@@ -1571,6 +1573,14 @@ impl DaemonBrain {
             } => {
                 if self.profile == TargetProfile::LinuxX11 && self.topology_epoch == topology_epoch
                 {
+                    if self.pending_x11_shows.get(&handle) == Some(&(tx_gen, topology_epoch))
+                        && self.world.window_by_handle(handle).is_some_and(|wk| {
+                            let win = &self.world.windows()[wk];
+                            (win.pid, win.process_start_time) == (pid, start)
+                        })
+                    {
+                        self.pending_x11_shows.remove(&handle);
+                    }
                     self.confirm_native_show(
                         handle,
                         tx_gen,
@@ -1683,6 +1693,7 @@ impl DaemonBrain {
         // any stale `Manageability::Clamped` metadata on `WorldState` (`R2-H3`).
         self.hidden_handles.clear();
         self.pending_x11_hides.clear();
+        self.pending_x11_shows.clear();
         self.last_dispatched_rects.clear();
         self.last_dispatched_floating.clear();
         self.last_dispatched_focus = None;
@@ -1968,6 +1979,7 @@ impl DaemonBrain {
 
     fn forget_non_corner(&mut self, handle: PlatformWindowHandle) {
         self.pending_x11_hides.remove(&handle);
+        self.pending_x11_shows.remove(&handle);
         if !matches!(self.profile, TargetProfile::MacOs | TargetProfile::LinuxX11) {
             self.coordinator.forget_handle(handle);
         }
@@ -2022,6 +2034,8 @@ impl DaemonBrain {
         let was_hidden = self.hidden_handles.remove(&old_handle);
         self.pending_x11_hides.remove(&old_handle);
         self.pending_x11_hides.remove(&new_handle);
+        self.pending_x11_shows.remove(&old_handle);
+        self.pending_x11_shows.remove(&new_handle);
         if was_hidden {
             self.hidden_handles.insert(new_handle);
         }
@@ -2275,6 +2289,7 @@ impl DaemonBrain {
                         .set_window_placement(wk, placement, None, MruPolicy::PromoteToFront);
             }
         } else if is_minimized == Some(true) {
+            self.pending_x11_shows.remove(&handle);
             if !matches!(cur_placement, WindowPlacement::NativeMinimized { .. }) {
                 self.abort_user_drag_for_handle(handle);
                 if self.hidden_handles.remove(&handle) {
@@ -3165,6 +3180,7 @@ impl DaemonBrain {
             return;
         }
         self.world.set_window_user_manipulating(wk, true);
+        self.pending_x11_shows.remove(&handle);
         if self
             .active_user_drag
             .as_ref()
@@ -4261,15 +4277,30 @@ impl DaemonBrain {
             .window
             .and_then(|wk| self.world.windows().get(wk))
             .and_then(aero_core::WindowNode::platform_handle);
-        if !self.pending_x11_hides.is_empty()
-            && (!diff.show_and_move.is_empty()
-                || !diff.hides.is_empty()
-                || desired_focus != self.last_dispatched_focus
-                || self.pending_warp_pointer.is_some())
+        if !diff.show_and_move.is_empty()
+            || !diff.hides.is_empty()
+            || desired_focus != self.last_dispatched_focus
+            || self.pending_warp_pointer.is_some()
+            || diff.retry_shows.iter().any(|(_, op)| {
+                self.pending_x11_shows
+                    .get(&op.handle)
+                    .is_some_and(|&(_, epoch)| epoch != self.topology_epoch)
+            })
         {
             self.carry_x11_hides(&mut diff, tx_gen);
+            for (request, op) in diff.retry_shows {
+                if self.geometry_fsm.prepare_set_frame(request) {
+                    diff.show_and_move.push(op);
+                }
+            }
         }
-        let focus_op = if desired_focus != self.last_dispatched_focus || !diff.hides.is_empty() {
+        let focus_op = if desired_focus != self.last_dispatched_focus
+            || !diff.hides.is_empty()
+            || diff
+                .show_and_move
+                .iter()
+                .any(|op| self.pending_x11_shows.contains_key(&op.handle))
+        {
             self.focus_gen = self.focus_gen.saturating_add(1);
             self.last_dispatched_focus = desired_focus;
             self.focus_fsm.arm_focus_plan(
@@ -4480,10 +4511,12 @@ impl DaemonBrain {
                 }
                 let prev_rect = self.last_dispatched_rects.get(&handle).copied();
                 let prev_floating = self.last_dispatched_floating.get(&handle).copied();
-                if (was_hidden
+                let retry = self.pending_x11_shows.contains_key(&handle);
+                let changed = was_hidden
                     || prev_rect != Some(target_rect)
-                    || prev_floating != Some(is_floating))
-                    && self.geometry_fsm.prepare_set_frame(SetFrameRequest {
+                    || prev_floating != Some(is_floating);
+                if changed || retry {
+                    let request = SetFrameRequest {
                         handle,
                         tx_gen,
                         req_rect: target_rect,
@@ -4492,23 +4525,25 @@ impl DaemonBrain {
                         async_configure,
                         tolerance: tol,
                         now: self.now,
-                    })
-                {
-                    if was_hidden {
-                        self.hidden_handles.remove(&handle);
-                    }
-                    self.last_dispatched_rects.insert(handle, target_rect);
-                    self.last_dispatched_floating.insert(handle, is_floating);
-                    diff.show_and_move.push(WindowShowMoveOp {
+                    };
+                    let op = WindowShowMoveOp {
                         handle,
                         tx_gen,
                         topology_epoch: self.topology_epoch,
-                        unhide: was_hidden,
+                        unhide: was_hidden || retry,
                         target_rect,
                         is_floating,
                         is_native_fullscreen,
                         cross_dpi_move: false,
-                    });
+                    };
+                    if !changed {
+                        diff.retry_shows.push((request, op));
+                    } else if self.geometry_fsm.prepare_set_frame(request) {
+                        self.hidden_handles.remove(&handle);
+                        self.last_dispatched_rects.insert(handle, target_rect);
+                        self.last_dispatched_floating.insert(handle, is_floating);
+                        diff.show_and_move.push(op);
+                    }
                 }
             } else if (matches!(
                 win.placement(),
@@ -4588,7 +4623,12 @@ impl DaemonBrain {
         self.tx_gen = self.tx_gen.saturating_add(1);
         let tx_gen = self.tx_gen;
         let mut show_and_move = Vec::new();
-        let handles: Vec<PlatformWindowHandle> = self.hidden_handles.iter().copied().collect();
+        let handles: BTreeSet<_> = self
+            .hidden_handles
+            .iter()
+            .chain(self.pending_x11_shows.keys())
+            .copied()
+            .collect();
         for handle in handles {
             let restore_rect =
                 self.world
@@ -4684,7 +4724,14 @@ impl DaemonBrain {
             self.handle_last_plan_id.insert(op.handle, plan.plan_id);
         }
         if self.profile == TargetProfile::LinuxX11 && !self.sync_plan_execution {
+            for op in &plan.show_and_move {
+                if op.unhide {
+                    self.pending_x11_shows
+                        .insert(op.handle, (op.tx_gen, op.topology_epoch));
+                }
+            }
             for op in &plan.hides {
+                self.pending_x11_shows.remove(&op.handle);
                 let retry = self.pending_x11_hides.contains_key(&op.handle);
                 self.pending_x11_hides.insert(op.handle, (op.tx_gen, retry));
             }
@@ -5015,6 +5062,7 @@ enum FrameStepControl {
 
 #[derive(Default)]
 struct LayoutDiffBatch {
+    retry_shows: Vec<(SetFrameRequest, WindowShowMoveOp)>,
     show_and_move: Vec<WindowShowMoveOp>,
     hides: Vec<WindowHideOp>,
     recovery_entries: Vec<RecoveryEntry>,

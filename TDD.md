@@ -513,6 +513,7 @@ pub trait PlatformBackend: Send + Sync {
      3. On WAL `Ok`: dispatches Stage B (`dispatch_hide_and_focus`), and dispatches Stage C (`dispatch_warp_pointer`) once the target window's Phase-2 `ApplyOutcome` lands (or times out).
      4. On WAL `Err` / timeout: **fail-safe without deadlocking** — aborts Stage B hides for that plan (never hiding windows without WAL coverage!), emits `ApplyOutcome::WalFailed` to Brain, and raises a persistent tray/CLI warning.
    - X11 layout plans are incremental. Carry still-required, unacknowledged hides into independently nonempty replacement plans, including focus or warp changes. Recompute identity and topology and gate again on WAL. A matching `Hidden` ends retries. Failed retries retain uncertain hidden ownership for subsequent unhide; no-op refreshes must not generate new plans.
+   - Retain X11 unhide intent until matching native viewability or a contrary lifecycle transition. Renew it on superseding layouts and topology changes, including `enable off`. A delayed verification for a visible window under native drag must query state without moving it or cancelling the grab.
 
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 

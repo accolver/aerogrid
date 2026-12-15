@@ -1291,13 +1291,27 @@ impl X11Worker {
             tracked.is_floating = op.is_floating;
             let needs_remap = op.unhide || tracked.is_hidden || tracked.is_minimized;
             if self.active_drag.as_ref().is_some_and(|d| d.window == win) {
-                if needs_remap {
+                if tracked.is_hidden || tracked.is_minimized {
                     self.cancel_active_drag(false, false);
                 } else {
-                    let observed_rect = self
-                        .tracked
-                        .get(&win)
-                        .map_or(op.target_rect, |t| t.last_observed_visible_rect);
+                    let observed_rect = tracked.last_observed_visible_rect;
+                    let (pid, start) = tracked.identity;
+                    if op.unhide
+                        && self
+                            .conn
+                            .get_window_attributes(win)
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .is_some_and(|a| a.map_state == MapState::VIEWABLE)
+                    {
+                        self.emit(PlatformEvent::X11Viewable {
+                            handle: op.handle,
+                            tx_gen: op.tx_gen,
+                            topology_epoch: op.topology_epoch,
+                            pid,
+                            start,
+                        });
+                    }
                     self.emit(PlatformEvent::ApplyOutcome {
                         outcome: ApplyOutcome::Applied {
                             handle: op.handle,
