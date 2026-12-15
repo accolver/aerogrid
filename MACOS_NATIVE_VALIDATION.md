@@ -1,34 +1,32 @@
 # macOS native validation · 2026-12-14
 
-**Do not adopt as a daily driver yet.** The arm64 build and ad hoc signing worked in an offline copy. The Cocoa fixture aborted before the harness confirmed two visible windows. Neither normal window management nor crash recovery has been demonstrated in this run. Two independent reviewers identified potential loss of recovery information.
+**Do not adopt as a daily driver yet.** The locked arm64 build, 267 tests per configuration and native WindowServer smoke passed. The daemon rejected the initial Accessibility check before adoption. Crash recovery remains unverified. Two independent reviewers identified potential loss of recovery information.
 
 ## Scope and environment
 
-- GitHub main and local source both resolved to `563f1e40be5a8597300b2df4d2a5b5b8f1eb7b5e`. Validation branch `validation/macos-native` in a separate local clone. Publication blocked by GitHub DNS failure and connector write approval policy. No PR URL.
-- Apple M4 Pro, arm64, macOS 27.2.1 (26B131). `system_profiler SPDisplaysDataType` identified the GPU only. `NSScreen.screens` returned an empty array. Physical displays and scaling remain unknown.
+- GitHub main and local source both resolved to `563f1e40be5a8597300b2df4d2a5b5b8f1eb7b5e`. Validation branch `validation/macos-native` in a separate local clone. [Draft PR #3](https://github.com/accolver/aerogrid/pull/3). Initial report commit `9ae149adcdc4086c3c89011efe88a927ff7b054f` adds documentation only. Its source and lockfile match the tested main commit.
+- Apple M4 Pro, arm64, macOS 27.2.1 (26B131). The isolated Aqua session reported one 1800 × 1169 point display at 2×, with AppKit visible frame (0, 90, 1800, 1040). The initial sandbox had exposed zero screens.
 - Rust 1.100.1, Cargo 1.100.1, Apple Swift 6.4.2. Xcode Command Line Tools 27.2.0.0.1792721180. Full Xcode unavailable. Tart and Swiftly absent from PATH.
-- No verified disposable Aqua session. No live manager launched in the everyday login, no grant requested, no config or system settings changed. No live recovery journal or frames were captured.
+- Verified the local SSH host key, test UID and foreground console. Checked for competing managers and zero visible layer-zero windows. No manager ran in the everyday session. The harness used a temporary config and isolated socket and WAL. No app rebuild or signing after staging.
+- Verified the copied daemon, CLI and watchdog SHA-256 hashes against the staged binaries. Daemon hash `bc7b5e445dd478864b867c64fec7d6f026ffc944251efaae8a6e42160fafb9c1`.
 
 ## Results
 
-The original locked build could not reach crates.io. The cache lacked 26 locked archives including futures-lite 2.7.0. In a second scratch clone only, `cargo update --offline` resolved available packages. Only Cargo.lock changed there. A comparison of normal and build dependencies from cargo tree for the four macOS packages found no selected name/version pair absent from the original lockfile. This does not certify the original locked workspace. All Cargo results below marked offline use the scratch resolution.
+The first sandbox run lacked registry access and failed 15 tests in a separate offline copy. An independent Unix socket bind returned EPERM. The initial fixture aborted before observation. The following results supersede that run using the original unchanged Cargo.lock with normal network and socket access.
 
 | Check | Result | Evidence |
 |---|---|---|
-| Original Cargo gates and probe build | BLOCKED | Registry DNS failure. Offline resolution also failed with the original lock. |
-| Offline native debug build and bundle | PASS | arm64 daemon, CLI and watchdog. Valid plist. Build log signed watchdog, CLI and then enclosing app. Strict verification passed individually and on the app. |
+| Native debug build, probe and bundle | PASS | arm64 daemon, CLI and watchdog. Valid plist. Signed watchdog, CLI and enclosing app in that order. Individual and outer strict verification passed. |
 | Direct linkage | PASS | No direct HIToolbox or ScreenCaptureKit. Watchdog linked only libSystem and libiconv. Daemon imports RegisterEventHotKey. |
 | Screen Recording and Input Monitoring prompts | NOT TESTED | No matching request symbols found in import audit. Runtime consent behavior remains unknown. |
-| Offline xtask check | FAIL | Format, both Clippy passes, dependency checks and built-in SAST passed. Both cli_ipc_e2e tests failed at bind even with a short temporary directory. Independent Python AF_UNIX bind returned EPERM. |
-| Offline all-feature workspace tests | FAIL | 252 passed, 15 failed across five targets. In addition to the CLI and L4 rows, six UDS integration failures, one watcher failure and two daemon smoke failures (recovery status write denied and readiness timeout). Doc test command passed with zero cases. |
-| Offline xtask security | PASS | Built-in checks, Semgrep (24 rules, 103 files, zero findings) and Gitleaks passed. cargo-deny, cargo-audit and zizmor unavailable and skipped. |
-| cargo machete | BLOCKED | Subcommand absent. |
-| Offline backend and watchdog tests | PASS | 35 backend, one watchdog unit and one watchdog smoke test. No live Cocoa restoration in these tests. |
-| Offline daemon L4 | FAIL | 35 passed, three socket bind failures and one config watcher startup failure. Watcher cause unresolved. Disk-full hide refusal and hung-app timeout cases passed. |
-| Rust oracle, offline | PASS | 13 scenarios, three allowlist entries and upstream patch SHA-256 verified. |
+| cargo xtask check | PASS | Format, both Clippy passes, dependency checks, built-in SAST, 267 default and 267 all-feature tests, doc test command. The two runs overlap. |
+| cargo xtask security | PASS | Built-in checks, Semgrep (24 rules, 103 files, zero findings), Gitleaks and cargo-deny passed. Duplicate version warnings for syn, toml_datetime, toml_edit and winnow. cargo-audit and zizmor unavailable and skipped. |
+| cargo machete | PASS | Initially missing. Installed in a temporary prefix alongside cargo-deny. No unused dependencies. |
+| Rust oracle | PASS | 13 scenarios, three allowlist entries and upstream patch SHA-256 verified. |
 | Swift differential comparison | BLOCKED | Pinned upstream a35cf1960637f0416ecd5375b28ba726a432bc2f available. Driver rejected CLT-only environment missing SwiftUIMacros. CI pins Swift 6.4.3. No parity claim. |
-| Hosted WindowServer | FAIL | Signed fixture built. hosted.py saw exit -6 (SIGABRT) waiting for two visible windows. Fixture requires one screen. No evidence of ID discovery, withdrawal or control retention. Abort cause unconfirmed. |
-| Accessibility and watchdog | BLOCKED | No isolated single-display session. No PID/ID matching, 8px frame check, events, parking, journal matching, watchdog presence, SIGKILL, restoration or cleanup observed. |
+| Hosted WindowServer | PASS | Two non-minimized AppKit windows reported by the signed fixture. Rust found both IDs on layer zero, then observed withdrawal of the first with the control still visible and unchanged process identity. Layer-zero count returned to zero. |
+| Accessibility gate | PASS | Both launches rejected missing trust with exit 2 and no recovery journal. No prompt requested by the harness. |
+| Authorized Accessibility and watchdog | BLOCKED | Waiting for trust. No PID/ID matching, 8px frame check, events, parking, journal matching, watchdog presence, SIGKILL, restoration or cleanup observed. |
 | Extended desktop matrix | NOT TESTED | Baseline unmet. Creation and destruction, layouts, focus, motion, floating, resize, fullscreen, minimize, dialogs, rapid churn, shortcuts, repeats, modes, TOML compatibility, empty bindings, reload and keyboard maps remain open. |
 | Displays and lifecycle | NOT TESTED | Workspace moves and persistence, mixed DPI, hotplug, work areas, hangs, lock, sleep, TCC denial, replacement, shutdown and rapid-switch crashes remain open. |
 
@@ -50,7 +48,7 @@ The current desktop harness kills after stable parking and compares against pre-
 
 ## Commands and evidence
 
-The principal commands were run from each clone root as applicable. The scratch retry used a writable temporary Cargo home containing the local registry cache, offline mode and temporary Swift module caches. Semgrep initially failed to load trust anchors and then could not write its log. The retry used the system CA file and a disposable home with version checks and metrics off. No scratch dependency changes are included in the validation branch.
+The original run and follow-up used separate build directories. The follow-up installed cargo-machete and cargo-deny under a temporary prefix and added its bin directory to PATH. The hosted test ran over SSH in the isolated account with the signed fixture copied into the staging root. The full test started only after the foreground and isolation checks.
 
 ```sh
 WORK=$(mktemp -d)
@@ -64,14 +62,16 @@ swift --version
 git rev-parse HEAD
 cargo xtask check
 cargo xtask security
-HOME="$WORK/semgrep" SSL_CERT_FILE=/etc/ssl/cert.pem SEMGREP_ENABLE_VERSION_CHECK=0 SEMGREP_SEND_METRICS=off SEMGREP_VERSION_CHECK_TIMEOUT=1 cargo xtask security
-cargo machete
+cargo install --locked --root "$D/tools" cargo-machete cargo-deny
+PATH="$D/tools/bin:$PATH" cargo xtask security
+PATH="$D/tools/bin:$PATH" cargo machete
 cargo xtask bundle-macos
 cargo xtask diff-oracle --rust-only
 cargo xtask diff-oracle --upstream-dir /private/tmp/aerogrid-v030-verify/upstream-a35cf19
 bash tests/e2e/macos/build_fixture.sh "$WORK"
 cargo build --locked -p aero-backend-macos --example observe_fixture
 python3 -B tests/e2e/macos/hosted.py "$WORK/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" target/debug/examples/observe_fixture
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh
 cargo tree --locked -p aero-backend-macos -p aero-daemon -p aero-watchdog -p aero-cli -e normal,build --prefix none --format '{p}'
 cargo test --locked -p aero-backend-macos -p aero-watchdog --all-features
 cargo test --locked -p aero-daemon --test l4_adversarial --all-features
@@ -79,4 +79,4 @@ cargo test --workspace --doc --all-features
 cargo test --workspace --all-targets --all-features --no-fail-fast
 ```
 
-Bundle checks used `plutil -lint`, `file`, `codesign --verify --strict --verbose=2`, `otool -L` and `nm -u`. Local logs include hosted.log, audit.log, native-tests.log, l4.log, check2.log, security4.log and full.log. Raw host paths are omitted.
+Bundle checks used `plutil -lint`, `file`, `codesign --verify --strict --verbose=2`, `otool -L` and `nm -u`. Current evidence includes hosted.log, first.log, retry.log, audit.log, xtask check.log, security-local.log and machete-local.log. Host paths are omitted.
