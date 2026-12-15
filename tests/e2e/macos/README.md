@@ -207,3 +207,20 @@ the overall run even if individual geometry groups pass.
 Preserve stdout privately for the AppKit snapshots and `PARKED` records.
 The harness retains the work directory on failure. This fixed-layout suite
 does not change system settings or exercise cable disconnection.
+
+### Operator-assisted unplug and crash recovery
+
+With the main display on the left and a detachable display in the middle,
+run `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug`.
+Use the disposable desktop only. Disconnect the center display when the
+fixture prompts, wait for the reconnect prompt, then reconnect that display.
+Each physical action has a three-minute deadline. Keep both other displays
+connected. Do not switch users or interact with other windows.
+
+The test starts with one visible and one parked window on the removable
+screen. After removal, macOS may relocate either window. The test requires
+a journaled, physically inaccessible window from that pair before killing
+the daemon. It verifies recovery and exit while the display is absent,
+then requires all four original windows to stay reachable after reconnect.
+A setup timeout is inconclusive for crash recovery. Preserve the failure
+directory and compare BEFORE, RESTORED and the final frames.

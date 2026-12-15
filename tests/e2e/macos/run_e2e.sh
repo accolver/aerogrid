@@ -30,9 +30,11 @@ if (( $(printf %s "$AEROSPACE_SOCKET" | wc -c) > 103 )); then
     echo "Darwin socket path exceeds 103 bytes" >&2
     exit 2
 fi
-if [[ ${1:-} == --multi && $# == 1 ]]; then
+if [[ ( ${1:-} == --multi || ${1:-} == --multi-unplug ) && $# == 1 ]]; then
+    scenario=multi
+    if [[ $1 == --multi-unplug ]]; then scenario=unplug; fi
     bash tests/e2e/macos/build_fixture.sh "$work" --multi
-    python3 -B tests/e2e/macos/multi.py "$work" "$bin" \
+    python3 -B "tests/e2e/macos/$scenario.py" "$work" "$bin" \
         "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" 2>&1 | tee "$work/test.log"
     exit 0
 fi
@@ -62,7 +64,7 @@ elif [[ ${1:-} == --daily ]]; then
         "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" 2>&1 | tee "$work/test.log"
     exit 0
 elif (( $# )); then
-    echo 'Usage: run_e2e.sh [--multi|--daily|--stress|--refused-restore|--stalled-unhide|--lifecycle|--partial-replay]' >&2
+    echo 'Usage: run_e2e.sh [--multi|--multi-unplug|--daily|--stress|--refused-restore|--stalled-unhide|--lifecycle|--partial-replay]' >&2
     exit 2
 fi
 python3 tests/e2e/desktop.py "$work" "$bin/AeroSpaceRS" "$bin/aerospace" \

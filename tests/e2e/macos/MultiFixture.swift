@@ -5,6 +5,9 @@ import AppKit
 final class MultiFixture: NSObject, NSApplicationDelegate {
     private var windows = [NSWindow]()
     private var seq = 0
+    private var labels = [NSTextField]()
+    private let prompt = URL(fileURLWithPath: CommandLine.arguments[1])
+        .deletingLastPathComponent().appendingPathComponent("prompt")
 
     static func main() {
         let app = NSApplication.shared
@@ -31,6 +34,13 @@ final class MultiFixture: NSObject, NSApplicationDelegate {
                 backing: .buffered, defer: false)
             window.title = "AeroGrid Multi \(i)"
             window.isReleasedWhenClosed = false
+            if FileManager.default.fileExists(atPath: prompt.path) {
+                let label = NSTextField(labelWithString: "Preparing the unplug test")
+                label.font = NSFont.systemFont(ofSize: 20)
+                label.frame = NSRect(x: 15, y: 55, width: 640, height: 55)
+                window.contentView?.addSubview(label)
+                labels.append(label)
+            }
             windows.append(window)
             window.makeKeyAndOrderFront(nil)
         }
@@ -70,6 +80,13 @@ final class MultiFixture: NSObject, NSApplicationDelegate {
              "screen": w.screen.map(id) ?? 0, "frame": rect(w.frame),
              "key": w.isKeyWindow && NSApp.isActive, "minimized": w.isMiniaturized || !w.isVisible,
              "titleBar": Int((w.frame.height - w.contentLayoutRect.height).rounded())]
+        }
+        if !labels.isEmpty, let message = try? String(contentsOf: prompt, encoding: .utf8) {
+            for (label, window) in zip(labels, windows) {
+                let index = (ordered.firstIndex(where: { id($0) == window.screen.map(id) }) ?? -1) + 1
+                let text = "Screen \(index)   •   \(message)"
+                if label.stringValue != text { label.stringValue = text }
+            }
         }
         seq += 1
         let snapshot: [String: Any] = ["seq": seq, "windows": rows, "displays": displays,
