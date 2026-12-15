@@ -2,6 +2,10 @@
 
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
 
+**Scope:** The native measurements below cover PR #3. [PR #4](https://github.com/accolver/aerogrid/pull/4)
+changes journal cleanup, startup and watchdog handoff. Its automated checks and
+outstanding authorized Aqua trials are tracked in the [P0 recovery checklist](MACOS_TODO.md#p0--protect-windows-during-recovery).
+
 **The revised debug build passed 10/10 strict crash trials and 14/14 everyday groups twice.** All 20 windows returned to their exact pre-switch frames without intervention. Daily-driver sign-off remains open because idle CPU exceeded budget, recovery risks need further investigation and physical hotkeys and lifecycle cases remain unverified.
 
 ## Parking fix and current status

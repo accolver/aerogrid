@@ -153,7 +153,7 @@ impl SecureInputTracker {
                 .culprit
                 .as_ref()
                 .and_then(|c| c.pid)
-                .is_some_and(|pid| !is_pid_alive(pid));
+                .is_some_and(super::ffi::process_definitely_gone);
 
         self.active = true;
         if need_culprit_refresh {
@@ -164,21 +164,6 @@ impl SecureInputTracker {
             SecureInputUpdate::Unchanged
         }
     }
-}
-
-fn is_pid_alive(pid: u32) -> bool {
-    let Ok(pid_i32) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid_i32 <= 0 {
-        return false;
-    }
-    // SAFETY: `kill(pid, 0)` performs a read-only process existence check on positive PIDs.
-    let rc = unsafe { libc::kill(pid_i32, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn read_dict_bool(dict: &CFDictionary, key_str: &str) -> Option<bool> {

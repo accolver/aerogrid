@@ -92,6 +92,8 @@ pub struct PendingWalRemap {
 /// Strictly FIFO coordinator operation emitted by the Brain in async mode (`H2`, `M1`).
 #[derive(Debug, Clone)]
 pub enum PendingCoordinatorOp {
+    ConfirmDestroy(crate::coordinator::DestroyReceipt),
+    ConfirmShow(crate::coordinator::ShowReceipt),
     ExecutePlan(Box<DispatchedPlanPacket>),
     RemapHandle(PendingWalRemap),
     SetNativeWindowState {
@@ -462,6 +464,7 @@ pub struct DaemonBrain {
     pub(super) plan_hidden_handles: BTreeMap<u64, Vec<PlatformWindowHandle>>,
     /// Latest `plan_id` that touched each handle (gates `WalFailed` rollback against supersession).
     pub(super) handle_last_plan_id: BTreeMap<PlatformWindowHandle, u64>,
+    mac_geometry_generation: BTreeMap<PlatformWindowHandle, (u64, u64)>,
     /// Fired `[[on-window-detected]]` callback indices per window (for 500ms title-hydration gate).
     pub(super) fired_window_callbacks: BTreeMap<WindowId, BTreeSet<usize>>,
     /// Snapshot of handles observed when `SessionLocked` froze the world.
@@ -583,6 +586,7 @@ impl DaemonBrain {
             last_ewmh_desktops: None,
             plan_hidden_handles: BTreeMap::new(),
             handle_last_plan_id: BTreeMap::new(),
+            mac_geometry_generation: BTreeMap::new(),
             fired_window_callbacks: BTreeMap::new(),
             lock_frozen_handles: BTreeSet::new(),
             unlock_prune_deadline: None,
@@ -1441,6 +1445,7 @@ impl DaemonBrain {
             }
             PlatformEvent::WindowDestroyed { handle, at } => {
                 self.advance_now(at);
+                self.confirm_corner_destroy(handle);
                 self.handle_window_destroyed(handle);
             }
             PlatformEvent::WindowHandleRemapped {
@@ -1884,11 +1889,43 @@ impl DaemonBrain {
         self.last_dispatched_floating.remove(&handle);
         self.unmanageable_handles.remove(&handle);
         self.geometry_fsm.remove_handle(handle);
-        self.coordinator.forget_handle(handle);
+        self.mac_geometry_generation.remove(&handle);
+        self.forget_non_corner(handle);
 
         if let Some(wk) = self.world.window_by_handle(handle) {
             let wid = self.world.windows()[wk].id;
             self.fired_window_callbacks.remove(&wid);
+        }
+    }
+
+    fn forget_non_corner(&self, handle: PlatformWindowHandle) {
+        if self.profile != TargetProfile::MacOs {
+            self.coordinator.forget_handle(handle);
+        }
+    }
+
+    fn confirm_corner_destroy(&mut self, handle: PlatformWindowHandle) {
+        if self.profile != TargetProfile::MacOs {
+            return;
+        }
+        let Some(wk) = self.world.window_by_handle(handle) else {
+            return;
+        };
+        let win = &self.world.windows()[wk];
+        self.wal_seq = self.wal_seq.saturating_add(1);
+        let receipt = crate::coordinator::DestroyReceipt {
+            handle,
+            pid: win.pid,
+            start: win.process_start_time,
+            wal_seq: self.wal_seq,
+            monitors: self.wal_monitor_entries(),
+            now_ms: self.now.0 / 1000,
+        };
+        if self.sync_plan_execution {
+            self.coordinator.confirm_destroy(receipt);
+        } else {
+            self.pending_coordinator_ops
+                .push_back(PendingCoordinatorOp::ConfirmDestroy(receipt));
         }
     }
 
@@ -1933,6 +1970,8 @@ impl DaemonBrain {
             self.last_observed_native_focus = Some(new_handle);
         }
         self.geometry_fsm.remap_handle(old_handle, new_handle);
+        self.mac_geometry_generation.remove(&old_handle);
+        self.mac_geometry_generation.remove(&new_handle);
         self.focus_fsm.remap_handle(old_handle, new_handle);
         if let Some(pid) = self.handle_last_plan_id.remove(&old_handle) {
             self.handle_last_plan_id.insert(new_handle, pid);
@@ -2151,7 +2190,7 @@ impl DaemonBrain {
                 let drop_hidden = !self.native_fullscreen_is_wm_managed()
                     || self.world.is_workspace_visible(cur_ws);
                 if drop_hidden && self.hidden_handles.remove(&handle) {
-                    self.coordinator.forget_handle(handle);
+                    self.forget_non_corner(handle);
                 }
                 self.last_dispatched_rects.remove(&handle);
                 self.last_dispatched_floating.remove(&handle);
@@ -2167,7 +2206,7 @@ impl DaemonBrain {
             if !matches!(cur_placement, WindowPlacement::NativeMinimized { .. }) {
                 self.abort_user_drag_for_handle(handle);
                 if self.hidden_handles.remove(&handle) {
-                    self.coordinator.forget_handle(handle);
+                    self.forget_non_corner(handle);
                 }
                 self.last_dispatched_rects.remove(&handle);
                 self.last_dispatched_floating.remove(&handle);
@@ -2193,7 +2232,7 @@ impl DaemonBrain {
             ) {
                 self.abort_user_drag_for_handle(handle);
                 if self.hidden_handles.remove(&handle) {
-                    self.coordinator.forget_handle(handle);
+                    self.forget_non_corner(handle);
                 }
                 self.last_dispatched_rects.remove(&handle);
                 self.last_dispatched_floating.remove(&handle);
@@ -2626,7 +2665,13 @@ impl DaemonBrain {
     }
 
     fn reduce_apply_outcome(&mut self, outcome: ApplyOutcome) {
+        self.confirm_corner_show(&outcome);
         match outcome {
+            ApplyOutcome::WindowGone { handle, tx_gen }
+            | ApplyOutcome::AccessDenied { handle, tx_gen }
+                if self.profile == TargetProfile::MacOs
+                    && self.mac_geometry_generation.get(&handle)
+                        != Some(&(tx_gen, self.topology_epoch)) => {}
             ApplyOutcome::FocusApplied { focus_gen, target } => {
                 self.last_observed_native_focus = target;
                 self.focus_fsm.on_focus_applied(focus_gen, self.now);
@@ -2646,7 +2691,7 @@ impl DaemonBrain {
                 self.last_dispatched_rects.remove(&handle);
                 self.last_dispatched_floating.remove(&handle);
                 self.geometry_fsm.remove_handle(handle);
-                self.coordinator.forget_handle(handle);
+                self.forget_non_corner(handle);
                 if let Some(wk) = self.world.window_by_handle(handle) {
                     self.world.set_window_manageability(
                         wk,
@@ -3883,7 +3928,7 @@ impl DaemonBrain {
                 self.abort_user_drag_for_handle(live_handle);
             }
             if forget_hidden && self.hidden_handles.remove(&live_handle) {
-                self.coordinator.forget_handle(live_handle);
+                self.forget_non_corner(live_handle);
             }
             self.last_dispatched_rects.remove(&live_handle);
             self.last_dispatched_floating.remove(&live_handle);
@@ -4024,6 +4069,47 @@ impl DaemonBrain {
             return;
         }
         self.dispatch_built_plan(plan);
+    }
+
+    fn confirm_corner_show(&mut self, outcome: &ApplyOutcome) {
+        let (ApplyOutcome::Applied {
+            handle,
+            tx_gen,
+            observed_rect: observed,
+        }
+        | ApplyOutcome::Clamped {
+            handle,
+            tx_gen,
+            observed_rect: observed,
+            ..
+        }) = *outcome
+        else {
+            return;
+        };
+        if self.profile != TargetProfile::MacOs
+            || self.hidden_handles.contains(&handle)
+            || !self
+                .coordinator
+                .awaits_show(handle, (tx_gen, self.topology_epoch))
+        {
+            return;
+        }
+        self.wal_seq = self.wal_seq.saturating_add(1);
+        let receipt = crate::coordinator::ShowReceipt {
+            handle,
+            tx_gen,
+            topology_epoch: self.topology_epoch,
+            observed,
+            monitors: self.wal_monitor_entries(),
+            wal_seq: self.wal_seq,
+            now_ms: self.now.0 / 1_000,
+        };
+        if self.sync_plan_execution {
+            self.coordinator.confirm_show(receipt);
+        } else {
+            self.pending_coordinator_ops
+                .push_back(PendingCoordinatorOp::ConfirmShow(receipt));
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4269,6 +4355,18 @@ impl DaemonBrain {
     fn dispatch_built_plan(&mut self, plan: DesiredLayoutPlan) {
         self.plan_id = plan.plan_id;
         self.coordinator.mark_latest_plan_id(plan.plan_id);
+        if self.profile == TargetProfile::MacOs {
+            self.mac_geometry_generation.extend(
+                plan.show_and_move
+                    .iter()
+                    .map(|op| (op.handle, (op.tx_gen, op.topology_epoch))),
+            );
+            self.mac_geometry_generation.extend(
+                plan.hides
+                    .iter()
+                    .map(|op| (op.handle, (op.tx_gen, op.topology_epoch))),
+            );
+        }
         for op in &plan.show_and_move {
             self.handle_last_plan_id.insert(op.handle, plan.plan_id);
         }

@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aero_platform::{
-    ApplyOutcome, DesiredLayoutPlan, PlatformBackend, PlatformWindowHandle, RecoveryEntry,
-    RestoreSummary,
+    ApplyOutcome, DesiredLayoutPlan, HideMethod, PlatformBackend, PlatformWindowHandle,
+    RecoveryEntry, RestoreSummary,
 };
 
 use crate::wal::{WAL_SCHEMA_VERSION, WalDocument, WalMonitorEntry, WalPayload, WalWriter};
@@ -52,6 +52,35 @@ impl Default for PlanCoordinatorConfig {
     }
 }
 
+#[derive(Clone)]
+struct TrackedEntry {
+    entry: RecoveryEntry,
+    park_seq: u64,
+    pending_show: Option<(u64, u64)>,
+}
+
+/// A candidate corner release. Revalidated after preceding FIFO operations complete.
+#[derive(Debug, Clone)]
+pub struct ShowReceipt {
+    pub handle: PlatformWindowHandle,
+    pub tx_gen: u64,
+    pub topology_epoch: u64,
+    pub observed: aero_platform::Rect,
+    pub monitors: Vec<WalMonitorEntry>,
+    pub wal_seq: u64,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DestroyReceipt {
+    pub handle: PlatformWindowHandle,
+    pub pid: u32,
+    pub start: u64,
+    pub wal_seq: u64,
+    pub monitors: Vec<WalMonitorEntry>,
+    pub now_ms: u64,
+}
+
 /// Off-Brain plan stager & active recovery-entry tracker (`TDD.md §6.2.3`, `§10.2`).
 ///
 /// Serializes async plan staging via an internal async mutex and tracks `latest_plan_id` so
@@ -62,7 +91,7 @@ pub struct PlanCoordinator {
     wal: Arc<dyn WalWriter>,
     config: PlanCoordinatorConfig,
     /// Authoritative set of currently hidden windows persisted to `recovery.json`.
-    hidden_entries: Mutex<BTreeMap<PlatformWindowHandle, RecoveryEntry>>,
+    hidden_entries: Mutex<BTreeMap<PlatformWindowHandle, TrackedEntry>>,
     /// Bounded ring of recent native-tab handle remaps `(watermark_plan_id, old, new)` applied
     /// strictly to queued plans where `plan.plan_id <= watermark_plan_id` (`C5`, Review #2 `H2`).
     recent_remaps: Mutex<VecDeque<(u64, PlatformWindowHandle, PlatformWindowHandle)>>,
@@ -113,7 +142,7 @@ impl PlanCoordinator {
     pub fn current_recovery_entries(&self) -> Vec<RecoveryEntry> {
         self.hidden_entries
             .lock()
-            .map(|g| g.values().cloned().collect())
+            .map(|g| g.values().map(|t| t.entry.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -199,9 +228,10 @@ impl PlanCoordinator {
     ) -> Option<Vec<RecoveryEntry>> {
         let mut guard = self.hidden_entries.lock().ok()?;
         let mut entry = guard.remove(&old_handle)?;
-        entry.handle = new_handle;
+        entry.entry.handle = new_handle;
+        entry.pending_show = None;
         guard.insert(new_handle, entry);
-        Some(guard.values().cloned().collect())
+        Some(guard.values().map(|t| t.entry.clone()).collect())
     }
 
     fn rewrite_plan_for_recent_remaps(&self, plan: &mut DesiredLayoutPlan) {
@@ -243,19 +273,15 @@ impl PlanCoordinator {
         }
     }
 
-    /// Prunes all tracked hidden entries and writes an empty WAL synchronously (sync test mode).
+    /// Bulk pruning is never evidence of successful corner restoration.
     pub fn prune_all_hidden(&self, wal_seq: u64, monitors: Vec<WalMonitorEntry>, now_ms: u64) {
-        let had_any = {
-            let Ok(mut guard) = self.hidden_entries.lock() else {
-                return;
-            };
-            let was_non_empty = !guard.is_empty();
-            guard.clear();
-            was_non_empty
-        };
-        if had_any {
-            self.write_pruned_snapshot(Vec::new(), wal_seq, monitors, now_ms);
-        }
+        let handles = self
+            .current_recovery_entries()
+            .into_iter()
+            .filter(|e| e.hide_method != HideMethod::CornerPark)
+            .map(|e| e.handle)
+            .collect::<Vec<_>>();
+        self.prune_handles_and_write(&handles, wal_seq, monitors, now_ms);
     }
 
     /// Off-Brain async `prune_all_hidden` serialized under `stage_lock` (zero Brain disk I/O, `M1`).
@@ -269,31 +295,115 @@ impl PlanCoordinator {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
-        let had_any = {
-            let Ok(mut guard) = self.hidden_entries.lock() else {
+        let this = Arc::clone(&self);
+        let _ =
+            tokio::task::spawn_blocking(move || this.prune_all_hidden(wal_seq, monitors, now_ms))
+                .await;
+    }
+
+    fn stage_shows(&self, plan: &DesiredLayoutPlan) -> Vec<PlatformWindowHandle> {
+        let Ok(mut tracked) = self.hidden_entries.lock() else {
+            return Vec::new();
+        };
+        let mut immediate = Vec::new();
+        for op in &plan.show_and_move {
+            if let Some(t) = tracked.get_mut(&op.handle) {
+                if t.entry.hide_method == HideMethod::CornerPark {
+                    t.pending_show = Some((op.tx_gen, op.topology_epoch));
+                } else if op.unhide {
+                    immediate.push(op.handle);
+                }
+            }
+        }
+        immediate
+    }
+
+    pub(crate) fn awaits_show(&self, handle: PlatformWindowHandle, generation: (u64, u64)) -> bool {
+        self.hidden_entries.lock().is_ok_and(|g| {
+            g.get(&handle)
+                .is_some_and(|t| t.pending_show == Some(generation))
+        })
+    }
+
+    pub(crate) fn confirm_show(&self, receipt: ShowReceipt) {
+        let r = receipt.observed;
+        if r.width <= 0
+            || r.height <= 0
+            || !receipt
+                .monitors
+                .iter()
+                .any(|m| m.visible_rect.contains_rect(r))
+        {
+            return;
+        }
+        let entries = {
+            let Ok(g) = self.hidden_entries.lock() else {
                 return;
             };
-            let was_non_empty = !guard.is_empty();
-            guard.clear();
-            was_non_empty
-        };
-        if had_any {
-            let payload = WalPayload {
-                schema_version: WAL_SCHEMA_VERSION,
-                daemon_pid: self.config.daemon_pid,
-                os_boot_id: self.config.os_boot_id.clone(),
-                wal_seq,
-                updated_at_ms: now_ms,
-                monitors,
-                entries: Vec::new(),
+            let Some(t) = g.get(&receipt.handle) else {
+                return;
             };
-            if let Ok(doc) = WalDocument::seal(payload) {
-                let wal = Arc::clone(&self.wal);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = wal.prune_wal(&doc);
-                })
-                .await;
+            if t.pending_show != Some((receipt.tx_gen, receipt.topology_epoch))
+                || t.entry
+                    .parked_corner_pos
+                    .is_some_and(|p| p.x.abs_diff(r.x) <= 24 && p.y.abs_diff(r.y) <= 24)
+            {
+                return;
             }
+            g.values()
+                .filter(|t| t.entry.handle != receipt.handle)
+                .map(|t| t.entry.clone())
+                .collect()
+        };
+        if self.write_pruned_snapshot(entries, receipt.wal_seq, receipt.monitors, receipt.now_ms) {
+            self.forget_handle(receipt.handle);
+        }
+    }
+
+    pub async fn confirm_show_async(self: Arc<Self>, receipt: ShowReceipt) {
+        let _stage_guard = self.stage_lock.lock().await;
+        if !self.shutting_down.load(Ordering::SeqCst) {
+            let this = Arc::clone(&self);
+            let _ = tokio::task::spawn_blocking(move || this.confirm_show(receipt)).await;
+        }
+    }
+
+    pub(crate) fn confirm_destroy(&self, receipt: DestroyReceipt) {
+        let entries = {
+            let Ok(g) = self.hidden_entries.lock() else {
+                return;
+            };
+            let Some(t) = g.get(&receipt.handle) else {
+                return;
+            };
+            if t.entry.hide_method != HideMethod::CornerPark
+                || t.park_seq >= receipt.wal_seq
+                || (t.entry.pid, t.entry.process_start_time) != (receipt.pid, receipt.start)
+            {
+                return;
+            }
+            g.values()
+                .filter(|t| t.entry.handle != receipt.handle)
+                .map(|t| t.entry.clone())
+                .collect()
+        };
+        if self.write_pruned_snapshot(entries, receipt.wal_seq, receipt.monitors, receipt.now_ms) {
+            self.forget_handle(receipt.handle);
+        }
+    }
+
+    pub async fn confirm_destroy_async(self: Arc<Self>, receipt: DestroyReceipt) {
+        let _guard = self.stage_lock.lock().await;
+        if !self.shutting_down.load(Ordering::SeqCst) {
+            let this = Arc::clone(&self);
+            let _ = tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "macos")]
+                if !aero_backend_macos::native::ax::window_definitely_absent(receipt.handle) {
+                    return;
+                }
+                this.confirm_destroy(receipt);
+            })
+            .await;
         }
     }
 
@@ -342,7 +452,7 @@ impl PlanCoordinator {
     ) -> Vec<ApplyOutcome> {
         let mut outcomes = Vec::new();
         let has_hides = !plan.hides.is_empty();
-        let unhidden_handles = collect_unhidden_handles(&plan);
+        let unhidden_handles = self.stage_shows(&plan);
 
         // Stage A: Show/Move dispatches immediately!
         if !plan.show_and_move.is_empty() {
@@ -419,7 +529,7 @@ impl PlanCoordinator {
         let mut outcomes = Vec::new();
         let has_shows = !plan.show_and_move.is_empty();
         let has_hides = !plan.hides.is_empty();
-        let unhidden_handles = collect_unhidden_handles(&plan);
+        let unhidden_handles = self.stage_shows(&plan);
 
         let wal_cancelled = Arc::new(AtomicBool::new(false));
         let wal_future = if has_hides {
@@ -523,7 +633,7 @@ impl PlanCoordinator {
                     if self.latest_plan_id.load(Ordering::Acquire) > plan_id {
                         false
                     } else {
-                        self.commit_hidden_entries_in_memory(recovery_entries);
+                        self.commit_hidden_entries_in_memory(recovery_entries, wal_seq);
                         true
                     }
                 }
@@ -569,9 +679,18 @@ impl PlanCoordinator {
         let mut merged = self
             .hidden_entries
             .lock()
-            .map(|g| g.clone())
+            .map(|g| {
+                g.iter()
+                    .map(|(&h, t)| (h, t.entry.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            })
             .map_err(|_| "hidden_entries mutex poisoned".to_owned())?;
         for entry in new_entries {
+            if entry.hide_method == HideMethod::CornerPark
+                && (entry.pid == 0 || entry.process_start_time == 0)
+            {
+                return Err("cannot park without a verified process identity".to_owned());
+            }
             merged.insert(entry.handle, entry.clone());
         }
         let payload = WalPayload {
@@ -586,10 +705,17 @@ impl PlanCoordinator {
         WalDocument::seal(payload).map_err(|e| e.to_string())
     }
 
-    fn commit_hidden_entries_in_memory(&self, new_entries: &[RecoveryEntry]) {
+    fn commit_hidden_entries_in_memory(&self, new_entries: &[RecoveryEntry], park_seq: u64) {
         if let Ok(mut guard) = self.hidden_entries.lock() {
             for entry in new_entries {
-                guard.insert(entry.handle, entry.clone());
+                guard.insert(
+                    entry.handle,
+                    TrackedEntry {
+                        park_seq,
+                        entry: entry.clone(),
+                        pending_show: None,
+                    },
+                );
             }
         }
     }
@@ -603,7 +729,7 @@ impl PlanCoordinator {
     ) -> Result<(), String> {
         let doc = self.prepare_wal_doc_with_hides(wal_seq, new_entries, monitors, now_ms)?;
         self.wal.write_wal(&doc).map_err(|e| e.to_string())?;
-        self.commit_hidden_entries_in_memory(new_entries);
+        self.commit_hidden_entries_in_memory(new_entries, wal_seq);
         Ok(())
     }
 
@@ -626,7 +752,7 @@ impl PlanCoordinator {
         if !changed {
             return;
         }
-        let entries: Vec<RecoveryEntry> = guard.values().cloned().collect();
+        let entries: Vec<RecoveryEntry> = guard.values().map(|t| t.entry.clone()).collect();
         drop(guard);
         self.write_pruned_snapshot(entries, wal_seq, monitors, now_ms);
     }
@@ -637,7 +763,7 @@ impl PlanCoordinator {
         wal_seq: u64,
         monitors: Vec<WalMonitorEntry>,
         now_ms: u64,
-    ) {
+    ) -> bool {
         let payload = WalPayload {
             schema_version: WAL_SCHEMA_VERSION,
             daemon_pid: self.config.daemon_pid,
@@ -647,16 +773,6 @@ impl PlanCoordinator {
             monitors,
             entries,
         };
-        if let Ok(doc) = WalDocument::seal(payload) {
-            let _ = self.wal.prune_wal(&doc);
-        }
+        WalDocument::seal(payload).is_ok_and(|doc| self.wal.prune_wal(&doc).is_ok())
     }
-}
-
-fn collect_unhidden_handles(plan: &DesiredLayoutPlan) -> Vec<PlatformWindowHandle> {
-    plan.show_and_move
-        .iter()
-        .filter(|op| op.unhide)
-        .map(|op| op.handle)
-        .collect()
 }

@@ -65,6 +65,31 @@ struct L4Harness {
 }
 
 impl L4Harness {
+    fn last_unhide(&self) -> aero_platform::WindowShowMoveOp {
+        self.backend
+            .dispatches()
+            .into_iter()
+            .rev()
+            .find_map(|d| match d {
+                MockDispatch::ShowAndMove { ops, .. } => ops.into_iter().find(|op| op.unhide),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected unhide"))
+    }
+
+    fn report_frame(&mut self, op: &aero_platform::WindowShowMoveOp, observed_rect: Rect) {
+        let at = self.clock.advance_ms(1);
+        self.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::Applied {
+                handle: op.handle,
+                tx_gen: op.tx_gen,
+                observed_rect,
+            },
+            at,
+        });
+        self.brain.drain_all(at);
+    }
+
     fn new(toml: &str, profile: TargetProfile, read_only: bool) -> Self {
         let clock = SimClock::new(10_000);
         let parsed = parse_config_str(
@@ -165,6 +190,99 @@ impl L4Harness {
 }
 
 #[test]
+fn recovery_evidence_zero_identity_never_parks() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let mut info = test_window(10, 100, "Unknown");
+    info.process_start_time = 0;
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowCreated { info, at });
+    h.brain.drain_all(at);
+    h.run_ipc_sync(&["workspace", "2"]);
+    assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+    assert!(!h.brain.is_window_hidden(PlatformWindowHandle(10)));
+    assert!(h.brain.wal_warning().is_some());
+    assert!(h.wal.latest().is_none());
+}
+
+#[test]
+fn recovery_evidence_destroy_prunes_only_confirmed_handle() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    h.spawn_window(10, 100, "First");
+    h.spawn_window(11, 100, "Second");
+    h.run_ipc_sync(&["workspace", "2"]);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::WindowDestroyed {
+        handle: PlatformWindowHandle(10),
+        at,
+    });
+    h.brain.drain_all(at);
+    let Some(doc) = h.wal.latest() else {
+        panic!("missing journal")
+    };
+    assert_eq!(doc.payload.entries.len(), 1);
+    assert_eq!(doc.payload.entries[0].handle, PlatformWindowHandle(11));
+}
+
+#[test]
+fn recovery_evidence_stale_negative_ack_after_rehide() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    h.spawn_window(10, 100, "Editor");
+    h.run_ipc_sync(&["workspace", "2"]);
+    h.run_ipc_sync(&["workspace", "1"]);
+    let show = h.last_unhide();
+    h.run_ipc_sync(&["workspace", "2"]);
+    for outcome in [
+        ApplyOutcome::WindowGone {
+            handle: show.handle,
+            tx_gen: show.tx_gen,
+        },
+        ApplyOutcome::AccessDenied {
+            handle: show.handle,
+            tx_gen: show.tx_gen,
+        },
+    ] {
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+        h.brain.drain_all(at);
+        assert!(h.brain.is_window_hidden(show.handle));
+        assert_eq!(h.coordinator.current_recovery_entries().len(), 1);
+    }
+}
+
+#[test]
+fn recovery_evidence_stalled_show_and_stale_ack_cannot_erase_a_parked_window() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    h.spawn_window(10, 100, "Editor");
+    h.run_ipc_sync(&["workspace", "2"]);
+    let Some(parked) = h.wal.latest() else {
+        panic!("missing park journal")
+    };
+    h.run_ipc_sync(&["workspace", "1"]);
+    let first = h.last_unhide();
+    assert_eq!(
+        h.wal.latest().map(|d| d.payload.entries),
+        Some(parked.payload.entries.clone())
+    );
+    assert_eq!(
+        h.coordinator.current_recovery_entries(),
+        parked.payload.entries
+    );
+    h.report_frame(&first, Rect::new(1919, 1047, 1920, 1080));
+    assert_eq!(h.coordinator.current_recovery_entries().len(), 1);
+    h.run_ipc_sync(&["workspace", "2"]);
+    h.run_ipc_sync(&["workspace", "1"]);
+    let second = h.last_unhide();
+    assert!(second.tx_gen > first.tx_gen);
+    h.report_frame(&first, first.target_rect);
+    h.run_ipc_sync(&["enable", "off"]);
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(1));
+    h.report_frame(&second, second.target_rect);
+    assert!(h.wal.latest().is_some_and(|d| d.payload.entries.is_empty()));
+}
+
+#[test]
 fn wal_failure_aborts_stage_b_hides_fail_safe_and_prunes_on_re_show() {
     let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
     let _w1 = h.spawn_window(10, 100, "Editor");
@@ -200,6 +318,8 @@ fn wal_failure_aborts_stage_b_hides_fail_safe_and_prunes_on_re_show() {
     let _ = h.run_ipc_sync(&["workspace", "1"]);
     assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
     assert!(!h.brain.is_window_hidden(PlatformWindowHandle(10)));
+    let show = h.last_unhide();
+    h.report_frame(&show, show.target_rect);
     assert_eq!(h.wal.recorded_prunes().len(), 1);
     let Some(pruned_wal) = h.wal.latest() else {
         panic!("expected pruned WAL doc");
@@ -829,6 +949,9 @@ run = ['workspace 9']
     assert!(!h.brain.is_enabled());
     assert_eq!(h.brain.active_mode(), None);
     assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+    let show = h.last_unhide();
+    assert_eq!(h.coordinator.current_recovery_entries().len(), 1);
+    h.report_frame(&show, show.target_rect);
     assert_eq!(
         h.wal.latest().map(|d| d.payload.entries.len()),
         Some(0),
@@ -1253,6 +1376,61 @@ fn make_switch_plan(
         warp_pointer: None,
         suppress_focus_from_hiding: smallvec::SmallVec::new(),
     }
+}
+
+#[tokio::test]
+async fn recovery_evidence_async_rehide_invalidates_receipt_and_failed_prune_keeps_tracking() {
+    use aero_daemon::{WalMonitorEntry, coordinator::ShowReceipt};
+    let h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let a = PlatformWindowHandle(11);
+    let b = PlatformWindowHandle(12);
+    let area = Rect::new(0, 0, 1920, 1080);
+    let monitors = vec![WalMonitorEntry {
+        display_id: "m".into(),
+        visible_rect: area,
+    }];
+    let apply = |plan| {
+        Arc::clone(&h.coordinator).execute_plan_async(
+            plan,
+            monitors.clone(),
+            h.clock.now().0 / 1000,
+        )
+    };
+    let ack = |tx_gen, topology_epoch, wal_seq| {
+        Arc::clone(&h.coordinator).confirm_show_async(ShowReceipt {
+            handle: a,
+            tx_gen,
+            topology_epoch,
+            observed: area,
+            monitors: monitors.clone(),
+            wal_seq,
+            now_ms: h.clock.now().0 / 1000,
+        })
+    };
+    assert_eq!(apply(make_switch_plan(1, b, a, 100)).await, []);
+    assert_eq!(apply(make_switch_plan(2, a, b, 101)).await, []);
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(2));
+    assert_eq!(apply(make_switch_plan(3, b, a, 100)).await, []);
+    ack(2, 1, 4).await;
+    assert_eq!(apply(make_switch_plan(5, a, b, 101)).await, []);
+    ack(5, 2, 6).await;
+    assert_eq!(h.wal.recorded_prunes(), []);
+    h.wal.fail_next_prunes(1, "disk full");
+    ack(5, 1, 7).await;
+    assert_eq!(h.coordinator.current_recovery_entries().len(), 2);
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(2));
+    ack(5, 1, 8).await;
+    let Some(doc) = h.wal.latest() else {
+        panic!("missing WAL")
+    };
+    assert!(doc.verify().is_ok());
+    assert_eq!(doc.payload.wal_seq, 8);
+    assert_eq!(
+        doc.payload.entries,
+        h.coordinator.current_recovery_entries()
+    );
+    assert_eq!(doc.payload.entries.len(), 1);
+    assert_eq!(doc.payload.entries[0].handle, b);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5212,6 +5390,12 @@ persistent-workspaces = ['1', '2']
     // Execute FIFO in exact order (mirroring `run_coordinator_worker`).
     for op in ops {
         match op {
+            aero_daemon::PendingCoordinatorOp::ConfirmDestroy(receipt) => {
+                Arc::clone(&coord2).confirm_destroy_async(receipt).await;
+            }
+            aero_daemon::PendingCoordinatorOp::ConfirmShow(receipt) => {
+                Arc::clone(&coord2).confirm_show_async(receipt).await;
+            }
             aero_daemon::PendingCoordinatorOp::ExecutePlan(pkt) => {
                 let _ = Arc::clone(&coord2)
                     .execute_plan_async(pkt.plan, pkt.monitors, pkt.now_ms)

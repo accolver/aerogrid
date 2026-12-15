@@ -602,6 +602,10 @@ fn run_recover_only(flags: &DaemonCliFlags, holds_lock_exclusively: bool) -> u8 
 
     // Guard 1: never replay a stale journal from an earlier OS boot against recycled IDs (`C2`).
     let live_boot_id = current_os_boot_id();
+    #[cfg(target_os = "macos")]
+    if let Some(rep) = macos_boot_error(&doc.payload, &live_boot_id) {
+        return finish_recover_only(flags, &rep);
+    }
     if !flags.force
         && doc.payload.os_boot_id != live_boot_id
         && doc.payload.os_boot_id != "os-boot-unknown"
@@ -647,26 +651,21 @@ fn execute_macos_wal_recovery(
 ) -> RecoveryStatusReport {
     use std::time::Duration;
 
-    use aero_backend_macos::MacOsRecoveryMonitor;
     use aero_backend_macos::native::recover_macos_windows_from_wal;
 
-    let wal_monitors: Vec<MacOsRecoveryMonitor> = payload
-        .monitors
-        .iter()
-        .map(|m| MacOsRecoveryMonitor {
-            display_id: m.display_id.clone(),
-            rect: m.visible_rect,
-            is_visible_work_area: true,
-        })
-        .collect();
-    match recover_macos_windows_from_wal(
-        &payload.entries,
-        &wal_monitors,
-        Duration::from_millis(1500),
-    ) {
+    match recover_macos_windows_from_wal(&payload.entries, &[], Duration::from_millis(1500)) {
         Ok(outcome) => {
             if outcome.all_restored() {
-                let _ = remove_wal_if_present(wal_path);
+                if let Err(err) = remove_wal_if_present(wal_path) {
+                    return RecoveryStatusReport::error(
+                        Some(payload.wal_seq),
+                        outcome.restored,
+                        outcome.skipped_visible,
+                        outcome.skipped_stale_pid,
+                        0,
+                        format!("cannot clear recovered WAL: {err}"),
+                    );
+                }
             }
             let msg = format!(
                 "recover-only: verified WAL seq={} (restored={}, skipped_visible={}, skipped_stale_pid={}, failed={})",
@@ -1994,51 +1993,55 @@ impl MacOsWatchdogChild {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn run_macos_startup_wal_sweep(wal_path: &Path) {
-    use std::time::Duration;
-
-    use aero_backend_macos::MacOsRecoveryMonitor;
-    use aero_backend_macos::native::recover_macos_windows_from_wal;
-
-    if let Ok(Some(stale_wal)) = read_and_verify_wal(wal_path) {
-        let live_boot = current_os_boot_id();
-        if stale_wal.payload.os_boot_id == live_boot
-            || stale_wal.payload.os_boot_id == "os-boot-unknown"
-        {
-            let wal_monitors: Vec<MacOsRecoveryMonitor> = stale_wal
-                .payload
-                .monitors
-                .iter()
-                .map(|m| MacOsRecoveryMonitor {
-                    display_id: m.display_id.clone(),
-                    rect: m.visible_rect,
-                    is_visible_work_area: true,
-                })
-                .collect();
-            match recover_macos_windows_from_wal(
-                &stale_wal.payload.entries,
-                &wal_monitors,
-                Duration::from_millis(1500),
-            ) {
-                Ok(outcome) if outcome.all_restored() => {
-                    let _ = remove_wal_if_present(wal_path);
-                }
-                Ok(outcome) => {
-                    eprintln!(
-                        "WARN: startup WAL sweep left {} failed window(s); preserving {}",
-                        outcome.failed,
-                        wal_path.display()
-                    );
-                }
-                Err(err) => {
-                    eprintln!("WARN: startup WAL sweep skipped: {err}");
-                }
-            }
-        } else {
-            let _ = remove_wal_if_present(wal_path);
-        }
+#[cfg(any(target_os = "macos", test))]
+fn macos_boot_error(payload: &aero_daemon::WalPayload, live: &str) -> Option<RecoveryStatusReport> {
+    if payload.entries.is_empty()
+        || [payload.os_boot_id.as_str(), live]
+            .iter()
+            .all(|s| !s.is_empty() && *s != "os-boot-unknown")
+    {
+        return None;
     }
+    Some(RecoveryStatusReport::error(
+        Some(payload.wal_seq),
+        0,
+        0,
+        0,
+        payload.entries.len(),
+        "boot identity unavailable; retaining recovery.json",
+    ))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn run_macos_startup_wal_sweep(
+    path: &Path,
+    boot: &str,
+    recover: impl FnOnce(&Path, &aero_daemon::WalPayload) -> RecoveryStatusReport,
+) -> Result<(), String> {
+    let Some(doc) =
+        read_and_verify_wal(path).map_err(|e| format!("cannot verify {}: {e}", path.display()))?
+    else {
+        return Ok(());
+    };
+    let payload = doc.payload;
+    if macos_boot_error(&payload, boot).is_some() {
+        return Err(format!(
+            "boot identity unavailable; preserving {}",
+            path.display()
+        ));
+    }
+    if payload.entries.is_empty() || payload.os_boot_id != boot {
+        return remove_wal_if_present(path).map_err(|e| e.to_string());
+    }
+    let report = recover(path, &payload);
+    if !report.ok || report.failed != 0 {
+        return Err(format!(
+            "startup recovery incomplete: {}; preserving {}",
+            report.message,
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2117,7 +2120,15 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
                 false,
             ))
             .map_err(|err| format!("failed to bind IPC server: {err}"))?;
-        run_macos_startup_wal_sweep(&wal_path);
+        let coordinator_config = PlanCoordinatorConfig::default();
+        if coordinator_config.os_boot_id == "os-boot-unknown" {
+            return Err("cannot establish macOS boot identity for crash recovery".to_owned());
+        }
+        run_macos_startup_wal_sweep(
+            &wal_path,
+            &coordinator_config.os_boot_id,
+            execute_macos_wal_recovery,
+        )?;
 
         let watchdog = if flags.no_watchdog {
             None
@@ -2140,7 +2151,7 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
         let coordinator = Arc::new(PlanCoordinator::new(
             live.engine.clone(),
             wal,
-            PlanCoordinatorConfig::default(),
+            coordinator_config,
         ));
         let rt_handle = rt.handle().clone();
         // Delegate clean-shutdown restoration strictly to `C4` Steps 4–5 (zero double-restore, `H9`).
@@ -2235,8 +2246,7 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
 
         let finalize_after_restore =
             Box::new(move |outcome: aero_backend_macos::MacOsRecoveryOutcome| {
-                if outcome.all_restored() {
-                    let _ = remove_wal_if_present(&wal_path);
+                if outcome.all_restored() && remove_wal_if_present(&wal_path).is_ok() {
                     if let Some(wd) = watchdog {
                         wd.signal_clean_exit();
                     }
@@ -2286,6 +2296,55 @@ fn main() -> StdExitCode {
 #[cfg(test)]
 mod tests {
     use super::{RequestedBackend, parse_daemon_flags, run_args};
+
+    #[test]
+    fn recovery_evidence_startup_preserves_partial_unknown_and_corrupt_journals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use aero_daemon::{DiskWalWriter, WAL_SCHEMA_VERSION, WalDocument, WalPayload, WalWriter};
+        use aero_platform::{HideMethod, PlatformWindowHandle, RecoveryEntry, Rect};
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("state/recovery.json");
+        let doc = WalDocument::seal(WalPayload {
+            schema_version: WAL_SCHEMA_VERSION,
+            daemon_pid: 99,
+            os_boot_id: "boot".into(),
+            wal_seq: 1,
+            updated_at_ms: 0,
+            monitors: vec![],
+            entries: vec![RecoveryEntry {
+                handle: PlatformWindowHandle(7),
+                pid: 42,
+                process_start_time: 100,
+                restore_rect: Rect::new(0, 0, 800, 600),
+                parked_corner_pos: None,
+                hide_method: HideMethod::CornerPark,
+                taskbar_removed: false,
+            }],
+        })?;
+        DiskWalWriter::new(path.clone()).write_wal(&doc)?;
+        let original = std::fs::read(&path)?;
+        for boot in ["boot", "os-boot-unknown"] {
+            assert!(
+                super::run_macos_startup_wal_sweep(&path, boot, |_, payload| {
+                    assert_eq!(boot, "boot");
+                    assert_eq!(payload, &doc.payload);
+                    super::RecoveryStatusReport::error(Some(1), 0, 0, 0, 1, "AX denied")
+                })
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&path)?, original);
+        }
+        std::fs::write(&path, b"{")?;
+        assert!(
+            super::run_macos_startup_wal_sweep(&path, "boot", |_, _| panic!("corrupt WAL"))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path)?, b"{");
+        std::fs::write(&path, original)?;
+        super::run_macos_startup_wal_sweep(&path, "other-boot", |_, _| panic!("stale WAL"))?;
+        assert!(!path.exists());
+        Ok(())
+    }
 
     #[test]
     fn daemon_version_and_help_exit_zero_and_invalid_flags_exit_two() {

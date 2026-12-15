@@ -31,12 +31,16 @@ if (( $(printf %s "$AEROSPACE_SOCKET" | wc -c) > 103 )); then
     exit 2
 fi
 bash tests/e2e/macos/build_fixture.sh "$work"
-if [[ ${1:-} == --daily ]]; then
+if [[ ${1:-} == --refused-restore ]]; then
+    python3 -B tests/e2e/macos/refused_restore.py "$work" "$bin" \
+        "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" 2>&1 | tee "$work/test.log"
+    exit 0
+elif [[ ${1:-} == --daily ]]; then
     python3 -B tests/e2e/macos/daily.py "$work" "$bin" \
         "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" 2>&1 | tee "$work/test.log"
     exit 0
 elif (( $# )); then
-    echo 'Usage: run_e2e.sh [--daily]' >&2
+    echo 'Usage: run_e2e.sh [--daily|--refused-restore]' >&2
     exit 2
 fi
 python3 tests/e2e/desktop.py "$work" "$bin/AeroSpaceRS" "$bin/aerospace" \

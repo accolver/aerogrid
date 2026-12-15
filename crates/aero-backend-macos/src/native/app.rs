@@ -664,7 +664,8 @@ fn stop_nsapp_on_main_thread(mtm: MainThreadMarker) {
 /// Monitor resolution precedence (`M4`):
 /// 1. Live `NSScreen::screens(mtm)` (after minimal `NSApplication::sharedApplication` check-in without `app.run()`)
 /// 2. Live `CGDisplayBounds` fallback (`is_visible_work_area = false`, applying `40 pt` notch inset)
-/// 3. Persisted `wal_monitors` from `recovery.json`
+///
+/// Persisted bounds alone cannot establish live visibility.
 ///
 /// # Errors
 /// Returns `Ok(MacOsRecoveryOutcome::default())` immediately when `entries` is empty (zero hidden
@@ -672,7 +673,7 @@ fn stop_nsapp_on_main_thread(mtm: MainThreadMarker) {
 /// touching `recovery.json` if macOS Accessibility trust is NOT granted (`H4`).
 pub fn recover_macos_windows_from_wal(
     entries: &[RecoveryEntry],
-    wal_monitors: &[MacOsRecoveryMonitor],
+    _wal_monitors: &[MacOsRecoveryMonitor],
     timeout: Duration,
 ) -> Result<MacOsRecoveryOutcome, String> {
     crate::recovery::recover_macos_windows_from_wal_with(
@@ -690,9 +691,6 @@ pub fn recover_macos_windows_from_wal(
             };
             if monitors.is_empty() {
                 monitors = cg_fallback_recovery_monitors();
-            }
-            if monitors.is_empty() {
-                monitors = wal_monitors.to_vec();
             }
 
             recover_macos_entries_parallel(non_empty_entries, &monitors, timeout)
@@ -1165,24 +1163,17 @@ fn build_shutdown_trigger(
                     .recv_timeout(Duration::from_millis(500))
                     .unwrap_or_default();
                 if monitors.is_empty() {
-                    monitors = eng_ref
-                        .current_monitors()
-                        .into_iter()
-                        .map(|m| MacOsRecoveryMonitor {
-                            display_id: m.id,
-                            rect: m.work_area,
-                            is_visible_work_area: true,
-                        })
-                        .collect();
-                }
-                if monitors.is_empty() {
                     monitors = cg_fallback_recovery_monitors();
                 }
 
                 // C4 Step 4b: mark all workers stopped BEFORE joining so no in-flight worker can
                 // execute `exec_pid_hide` concurrently with Step 5 restore (`H1`).
                 eng_ref.mark_all_stopped();
-                pool_ref.shutdown_all(Duration::from_millis(1200));
+                if !pool_ref.shutdown_all(Duration::from_millis(1200)) {
+                    // Never hand the lock or watchdog pipe to a restorer while a late AX
+                    // write can still land. Kernel teardown releases both after termination.
+                    std::process::abort();
+                }
 
                 // C4 Step 5: run ONE bounded parallel idempotent restore pass (`1500 ms`).
                 let outcome = recover_macos_entries_parallel(
