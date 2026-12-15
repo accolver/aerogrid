@@ -1,10 +1,88 @@
-# macOS native validation · 2026-12-14
+# macOS native validation · 2026-12-15
+
 
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
 
-**Scope:** The native measurements below cover PR #3. [PR #4](https://github.com/accolver/aerogrid/pull/4)
-changes journal cleanup, startup and watchdog handoff. Its automated checks and
-outstanding authorized Aqua trials are tracked in the [P0 recovery checklist](MACOS_TODO.md#p0--protect-windows-during-recovery).
+## PR #4 release build
+
+Tested [f238c12](https://github.com/accolver/aerogrid/commit/f238c12c7153e190cb39e13077318ada5522d4e1)
+on Apple M4 Pro, macOS 27.2.1 (26B131), one 1800 × 1169 display at 2×.
+The foreground disposable login used private configuration, socket and journal paths.
+The release daemon SHA-256 was `204fee7f9d3ee07929eaa46c6f7f46ee9a539bbb73b1b0d8541b3af03f7b1beb`.
+The CLI, watchdog and daemon matched the staged copies. The signed app stayed unchanged
+after manual authorization. [PR #5](https://github.com/accolver/aerogrid/pull/5) adds harness changes only.
+
+| Check | Result | Observation |
+|---|---|---|
+| WindowServer | PASS | Both native IDs found. First withdrew while the other stayed visible. Repeated from private state after a temporary-directory sandbox warning. |
+| Refused restore | PASS | 3/3 using [d7d2712](https://github.com/accolver/aerogrid/commit/d7d2712b135713d2b78754687f66f2a57bcfa5cf). Each trial observed new refusals in all three phases and successful retry. |
+| Strict SIGKILL | PASS | 10/10. Independently checked native ID and PID pairs, subscription events for 1 and 2, journal targets and restore rectangles, and exact restoration of 20/20 windows. No manual intervention, remaining journals or stranded fixtures. |
+| Everyday suite | PASS | 14/14 twice, including nested accordions, focus, tiling, reload, minimize and graceful exit. |
+| Local gates | PASS | Eight focused recovery tests, workspace checks, security with installed tools, machete, release packaging and Rust oracle (13 cases). [Swift comparison passed on CI for d7d2712](https://github.com/accolver/aerogrid/actions/runs/49564979030/job/152614595045). |
+
+### Refusal evidence
+
+All three trials yielded the same observations. Both windows started at (8,47,888,1023)
+and (904,47,888,1023). The journal recorded matching native handles, fixture PID
+and original frames. Both parked at (1799,1047). Each control returned exactly
+to its saved frame before the crash. In the first run the target returned to
+(8,47,888,1023) and the control remained at (904,47,888,1023).
+
+| Checkpoint | Total refused writes | After daemon exit | Journal |
+|---|---:|---:|---|
+| Armed | 0 | 0 | Sequence 1, both windows |
+| Before SIGKILL | 2 | 0 | Sequence 2, only the refused target |
+| Watchdog finished | 3 | 1 | Byte-identical to pre-kill |
+| Manual attempt | 4 | 2 | Byte-identical, one failure and zero restores |
+| Obstruction removed and retried | 4 | 2 | Absent, one restoration and zero failures |
+
+The pre-kill counters come from the last frame sample. A watchdog that writes
+before the post-exit marker appears could cause an inconclusive failure. The
+test requires fresh post-exit evidence and never counts that case as success.
+
+### Other recovery faults and release performance
+
+- **Stalled unhide PASS, 3/3** on [4612d76](https://github.com/accolver/aerogrid/commit/4612d76). Four Cocoa windows across two PIDs. Truncated and checksum-invalid private copies produced distinct verification errors, zero recovery counts and no byte changes. With one process stopped, two fresh reports showed the responsive pair at its original frames. Only the stopped pair remained journaled through SIGKILL. On resume all four frames matched exactly and the journal disappeared. An earlier single-client probe also passed 3/3. A queued AX write may complete after resume. Sampling cannot establish continuous immobility between reports.
+- **Startup refusal PASS, 1/1.** A local extension of the refusal trial relaunched the same bundle on the private socket with one unresolved entry. Startup reported incomplete recovery, exited and left the journal byte-identical. The refusal count rose from four to five. Removing the obstruction allowed recovery. The work area in this later run extended to y=1169, with the expected parked y=1137.
+- **Write obstruction PASS, 1/1.** A directory at the private WAL destination blocked replacement. Both frames stayed visible in five consecutive checks after switching. Removing the obstruction allowed normal parking and return. This case did not exercise disk exhaustion or an existing valid journal.
+- **Shutdown handoff PASS, 3/3 sampled outcomes.** With the fixture stopped during workspace return, SIGTERM led to SIGABRT as designed for the 1200 ms worker deadline. The WAL survived process exit. Resuming the fixture led to exact automatic recovery and cleanup. Two timed repetitions verified the watchdog child, measured 1.213 and 1.215 seconds to termination and checked four further observation pairs for late parking. The exact instant of watchdog launch relative to kernel termination was not instrumented.
+- **CLI PASS.** On the same release build with two fixtures, 200 fresh processes per query gave median and nearest-rank p95 of 2.45 and 4.35 ms for `list-modes --current`, 2.93 and 3.34 ms for `workspace 2`. Each switch was followed by an untimed return. Both met the <5 ms p95 budget. This measures CLI completion, not native convergence.
+- **Idle CPU FAIL.** Two 60-second samples using process CPU time divided by elapsed time gave 0.116% with two windows and 0.149% empty versus <0.1%. CPU time resolution was 0.01 seconds. Physical footprint was 13.8 MB in both vmmap summaries. Direct private memory and long-term growth remain unverified.
+
+Independent review prompted fresh control samples, immediate failure on missing or malformed journal reads during unhide, and distinct refusal evidence per attempt. The native tests above exercised those checks. No production code changed. Daily-driver sign-off remains open.
+
+### Release commands and evidence
+
+Run the desktop commands only in the [isolated session](tests/e2e/macos/README.md).
+The staged directory is supplied through `AEROSPACE_E2E_APP_DIR`. Local evidence
+is under `target/native-evidence/pr4` and excluded from Git.
+
+```sh
+cargo xtask bundle-macos --release --out-dir "$STAGE"
+cargo test -p aero-backend-macos -p aero-daemon recovery_evidence
+cargo xtask check
+cargo xtask security
+cargo machete
+cargo xtask diff-oracle --rust-only
+cargo build --locked -p aero-backend-macos --example observe_fixture
+bash tests/e2e/macos/build_fixture.sh "$work"
+python3 -B tests/e2e/macos/hosted.py "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" ./observe_fixture
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --refused-restore
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --stalled-unhide
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --daily
+```
+
+The private archive includes the supplemental scripts and logs. With a freshly built fixture
+and `PYTHONPATH=tests/e2e`, invocations included `python3 -Bu probe.py "$work" perf`,
+`python3 -Bu writefail.py "$work"` and `python3 -Bu handoff2.py "$work" stall`.
+The startup probe used the same arguments as refused_restore.py. These local probes are
+separate from the committed, repeatable harness modes.
+
+## Historical results · PR #3 debug build (2026-12-14)
+
+The remaining sections describe earlier builds. See the [current checklist](MACOS_TODO.md)
+for outstanding recovery, hardware and performance work.
 
 **The revised debug build passed 10/10 strict crash trials and 14/14 everyday groups twice.** All 20 windows returned to their exact pre-switch frames without intervention. Daily-driver sign-off remains open because idle CPU exceeded budget, recovery risks need further investigation and physical hotkeys and lifecycle cases remain unverified.
 
