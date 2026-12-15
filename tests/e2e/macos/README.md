@@ -123,6 +123,18 @@ requires all four original frames and journal cleanup. This measures the final
 state. A queued AX write may complete on resume, and frame samples cannot rule
 out transient movement between observations.
 
+## Rapid workspace switching
+
+On the same empty disposable desktop, run
+`AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --stress`.
+Leave the keyboard and mouse idle. The test keeps the same daemon and two
+fixture windows for 20 batches. Each batch sends 25 workspace round trips
+without waiting for intermediate frames, then checks exact native frames,
+focus agreement, ordered subscription events and zero outstanding recovery
+entries. A separate round trip waits for both journaled corners before
+returning. Each batch also exercises service mode, a gap change, invalid
+reload and rollback. Shutdown must remove the journal and leave no test processes.
+
 ## Native fullscreen and process lifecycle
 
 Use `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --lifecycle`
