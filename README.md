@@ -252,7 +252,16 @@ A **5-layer verification pyramid** runs continuously in CI so platform backends 
 
 Linux issues: [displays](https://github.com/accolver/aerogrid/issues/28) · [real apps](https://github.com/accolver/aerogrid/issues/29) · [session lifecycle](https://github.com/accolver/aerogrid/issues/30) · [compositor versions](https://github.com/accolver/aerogrid/issues/31) · [performance](https://github.com/accolver/aerogrid/issues/32) · [soak](https://github.com/accolver/aerogrid/issues/33) · [packages](https://github.com/accolver/aerogrid/issues/34) · [interrupted recovery](https://github.com/accolver/aerogrid/issues/35).
 
-Release issues: [extended fuzzing](https://github.com/accolver/aerogrid/issues/36) · [security and migration](https://github.com/accolver/aerogrid/issues/37). Windows work is paused. The cross-platform release gates below still apply.
+**X11 endurance run.** On a dedicated Linux host with Xvfb and `/proc` available, run:
+
+```sh
+AEROGRID_X11_SOAK_SECONDS=86400 cargo test --release -p aero-daemon \
+  --test l5_linux_x11_e2e workspace_churn -- --nocapture
+```
+
+Allow extra time for compilation and watchdog cleanup. The default test runs 32 switches; the optional duration accepts 1–86400 seconds and always finishes a full pair. It checks each desktop against the journal, samples daemon private KiB, descriptors and tasks every minute, then kills the daemon and verifies recovery. Save the revision, Xvfb version and output for [#33](https://github.com/accolver/aerogrid/issues/33). Review growth after warmup separately: the three-window fixture does not establish the full desktop memory budget.
+
+Release issues: [extended fuzzing](https://github.com/accolver/aerogrid/issues/36) · [security review](https://github.com/accolver/aerogrid/issues/37) · [migration](https://github.com/accolver/aerogrid/issues/44). [Windows work is paused](https://github.com/accolver/aerogrid/issues/45). The cross-platform release gates below still apply.
 
 ### Milestones
 
