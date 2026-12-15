@@ -1055,7 +1055,8 @@ impl DaemonBrain {
             }
             PlatformEvent::HotkeyTriggered { binding_id, at } => {
                 self.advance_now(at);
-                self.enqueue_hotkey_binding(binding_id);
+                self.auto_unlock_on_live_activity();
+                self.enqueue_hotkey_binding(binding_id, false);
             }
             other => self.lane1_os_queue.push_back(other),
         }
@@ -1383,8 +1384,7 @@ impl DaemonBrain {
         }
     }
 
-    fn enqueue_hotkey_binding(&mut self, binding_id: u32) {
-        self.auto_unlock_on_live_activity();
+    fn enqueue_hotkey_binding(&mut self, binding_id: u32, repeating: bool) {
         if !self.enabled || self.read_only_daemon {
             return;
         }
@@ -1409,6 +1409,9 @@ impl DaemonBrain {
         else {
             return;
         };
+        if repeating && !aero_config::keymap::is_relative_resize(&shell) {
+            return;
+        }
         self.hub.publish(&ServerEvent::BindingTriggered {
             mode: mode_name.clone(),
             binding: binding_label.clone(),
@@ -1535,6 +1538,29 @@ impl DaemonBrain {
             PlatformEvent::RpcResult { token, result, at } => {
                 self.advance_now(at);
                 self.resume_suspended_rpc(token, result);
+            }
+            PlatformEvent::HotkeyRepeat {
+                binding_id,
+                registration,
+                mode,
+                permit,
+                at,
+            } => {
+                // Never reinterpret a queued ordinal in another mode, wake a locked
+                // session or save up resizes behind a stalled command.
+                if permit.claim()
+                    && registration == self.latest_bindings_token
+                    && self.active_mode.as_ref() == Some(&mode)
+                    && !self.shutdown_requested
+                    && !self.world.is_lock_frozen()
+                    && self.unlock_prune_deadline.is_none()
+                    && self.lane1_os_queue.is_empty()
+                    && self.active_tx.is_none()
+                    && self.lane2_tx_queue.is_empty()
+                    && self.now.saturating_duration_since_us(at) <= 100_000
+                {
+                    self.enqueue_hotkey_binding(binding_id, true);
+                }
             }
             PlatformEvent::WindowGeometryObserved { .. }
             | PlatformEvent::WindowTitleChanged { .. }

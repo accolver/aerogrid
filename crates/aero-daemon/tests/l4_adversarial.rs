@@ -7402,3 +7402,72 @@ fn check_fullscreen_return(interleave_float: bool) {
         }
     }
 }
+
+#[test]
+fn mac_repeat_claims_only_live_resize_once_and_never_unlocks() {
+    use aero_platform::backend::RepeatPermit;
+    let mut h = L4Harness::new(
+        "config-version = 2\ndefault-root-container-orientation = 'horizontal'\n[mode.main.binding]\nalt-a = 'resize width +4'\nalt-b = 'workspace 2'\n",
+        TargetProfile::MacOs,
+        false,
+    );
+    h.spawn_window(1, 100, "left");
+    h.spawn_window(2, 100, "right");
+    assert_eq!(h.run_ipc_sync(&["focus", "left"]).exit_code, 0);
+    let widths = |h: &L4Harness| {
+        let mut widths: Vec<_> = h
+            .brain
+            .world()
+            .windows()
+            .values()
+            .filter_map(|w| w.last_physical_rect.map(|r| r.width))
+            .collect();
+        widths.sort_unstable();
+        widths
+    };
+    assert_eq!(widths(&h), [960, 960]);
+    let at = h.clock.advance_ms(500);
+    let repeat = |binding_id, registration, mode: &str, permit| PlatformEvent::HotkeyRepeat {
+        binding_id,
+        registration,
+        mode: mode.to_owned(),
+        permit,
+        at,
+    };
+    let good = repeat(1, None, "main", RepeatPermit::default());
+    h.brain.push_platform_event(good.clone());
+    h.brain.drain_all(at);
+    assert_eq!(widths(&h), [956, 964]);
+    let revoked = RepeatPermit::default();
+    h.brain
+        .push_platform_event(repeat(1, None, "main", revoked.clone()));
+    revoked.cancel();
+    h.brain.drain_all(at);
+    for event in [
+        good,
+        repeat(1, Some(CommandToken(9)), "main", RepeatPermit::default()),
+        repeat(1, None, "service", RepeatPermit::default()),
+        repeat(2, None, "main", RepeatPermit::default()),
+    ] {
+        h.brain.push_platform_event(event);
+        h.brain.drain_all(at);
+    }
+    assert_eq!(widths(&h), [956, 964]);
+    assert_eq!(
+        h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "1"
+    );
+    h.brain
+        .push_platform_event(repeat(1, None, "main", RepeatPermit::default()));
+    h.brain
+        .push_platform_event(PlatformEvent::SessionLocked { at });
+    h.brain.drain_all(at);
+    h.brain
+        .push_platform_event(repeat(1, None, "main", RepeatPermit::default()));
+    h.brain.drain_all(at);
+    assert!(h.brain.world().is_lock_frozen());
+    assert_eq!(widths(&h), [956, 964]);
+    h.brain.world().assert_invariants(true, true);
+}
