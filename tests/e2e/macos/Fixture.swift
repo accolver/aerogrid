@@ -49,6 +49,45 @@ final class Fixture: NSObject, NSApplicationDelegate {
     private var windows: [FixtureWindow] = []
     private var seq = 0
     private var repositioned = false
+    private var sheet: NSWindow?
+    private var panel: NSPanel?
+    private var popover: NSPopover?
+    private var auxiliary = ""
+
+    private func updateAuxiliary() {
+        let path = CommandLine.arguments[1] + ".aux"
+        let request = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        guard request != auxiliary else { return }
+        auxiliary = request
+        let parent = windows[0]
+        let rect = NSRect(x: 200, y: 200, width: 250, height: 120)
+        switch request {
+        case "sheet":
+            let child = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: true)
+            sheet = child
+            parent.beginSheet(child)
+        case "popover":
+            guard let view = parent.contentView else { return }
+            let controller = NSViewController()
+            controller.view = NSView(frame: rect)
+            let child = NSPopover()
+            popover = child
+            child.contentViewController = controller
+            child.contentSize = rect.size
+            child.show(relativeTo: NSRect(x: 100, y: 100, width: 20, height: 20),
+                       of: view, preferredEdge: .maxY)
+        case "panel":
+            let child = NSPanel(contentRect: rect, styleMask: [.titled, .utilityWindow, .closable],
+                                backing: .buffered, defer: true)
+            panel = child
+            child.isFloatingPanel = true
+            child.orderFront(nil)
+        default:
+            if let sheet, parent.attachedSheet === sheet { parent.endSheet(sheet) }
+            panel?.orderOut(nil)
+            popover?.close()
+        }
+    }
 
     static func main() {
         let app = NSApplication.shared
@@ -117,6 +156,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
             return [x, y, Int(frame.maxX.rounded()) - x,
                     Int((screen.frame.height - frame.minY).rounded()) - y]
         }
+        updateAuxiliary()
         seq += 1
         let observations: [[String: Any]] = windows.map { window in
             ["pid": ProcessInfo.processInfo.processIdentifier,
@@ -131,7 +171,13 @@ final class Fixture: NSObject, NSApplicationDelegate {
              "minimized": window.isMiniaturized || !window.isVisible]
         }
         let snapshot: [String: Any] = [
-            "seq": seq, "windows": observations, "area": rect(screen.visibleFrame)
+            "seq": seq, "windows": observations, "area": rect(screen.visibleFrame),
+            "auxiliary": [
+                "sheet": sheet?.isVisible == true && windows[0].attachedSheet === sheet,
+                "popover": popover?.isShown == true,
+                "panel": panel?.isVisible == true
+            ],
+            "panelID": panel?.windowNumber ?? -1
         ]
         do {
             let data = try JSONSerialization.data(withJSONObject: snapshot)

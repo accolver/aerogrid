@@ -161,3 +161,10 @@ read-only, verifies file creation fails, and requests another hide. Ten fresh
 AppKit observations must show the existing journal and both window frames
 unchanged. The harness restores permissions in a finally block and requires a
 newer two-entry journal and both parked frames after writes resume.
+
+The lifecycle suite also opens and dismisses an attached sheet, a popover and
+a floating utility panel in a separate fixture session. While each is visible
+the original tiled frames must stay exact. The panel must appear with its own
+native ID, matching process ID and floating layout. After dismissal only the
+original two tiles may remain. The check covers AppKit fixture behavior and
+does not establish compatibility with every application's custom dialogs.

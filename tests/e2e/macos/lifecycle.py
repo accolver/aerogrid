@@ -48,6 +48,44 @@ def fullscreen(s):
     require(set(map(int, ids.splitlines())) == original.keys(), "changed workspace membership")
 
 
+def auxiliary(s):
+    fixture, = s.reports
+    marker = Path(str(s.reports[fixture]) + ".aux")
+    original = s.frames.copy()
+    baseline = {n: (w["moves"], w["resizes"]) for n, w in s.records.items()}
+    expected = {n: (key, fixture.pid, "h_tiles") for n, key in s.ids.items()}
+
+    def matches(kind):
+        require(all((w["moves"], w["resizes"]) == baseline[n]
+                    for n, w in s.records.items()), "auxiliary window changed tile geometry")
+        data = s.snapshots[fixture]
+        active = {k for k, shown in data["auxiliary"].items() if shown}
+        if active != ({kind} if kind else set()) or s.frames != original:
+            return False
+        rows = s.cli("list-windows", "--all", "--format",
+                     "%{window-id-native}|%{window-id}|%{app-pid}|%{window-layout}").splitlines()
+        managed = {}
+        for row in rows:
+            native, key, pid, layout = row.split("|")
+            managed[int(native)] = (int(key), int(pid), layout)
+        if len(managed) != len(rows):
+            return False
+        if kind == "panel":
+            panel = data["panelID"]
+            if panel <= 0 or panel in expected or panel not in managed:
+                return False
+            key, pid, layout = managed.pop(panel)
+            if pid != fixture.pid or key in s.ids.values() or layout != "floating":
+                return False
+        return managed == expected
+
+    for kind in ("sheet", "popover", "panel"):
+        marker.write_text(kind)
+        s.observe(f"{kind} preserves tiles", lambda: matches(kind))
+        marker.unlink()
+        s.observe(f"{kind} dismissed", lambda: matches(""))
+
+
 def churn(s):
     original = s.ids.copy()
     for i in range(12):
@@ -70,7 +108,7 @@ if __name__ == "__main__":
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, cancel)
     work, binary, fixture = (Path(arg).resolve() for arg in sys.argv[1:])
-    for scenario in (fullscreen, churn):
+    for scenario in (auxiliary, fullscreen, churn):
         folder = work / scenario.__name__
         folder.mkdir(mode=0o700)
         session = Session(folder, binary, fixture)

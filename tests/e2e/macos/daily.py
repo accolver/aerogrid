@@ -82,6 +82,7 @@ class Session:
         self.ids = {}
         self.frames = {}
         self.records = {}
+        self.snapshots = {}
 
     def cli(self, *args, status=0):
         foreground()
@@ -149,6 +150,7 @@ class Session:
                 d = json.loads(path.read_text())
                 if d["seq"] <= previous[p]:
                     return False
+                self.snapshots[p] = d
                 areas.add(tuple(d["area"]))
                 for w in d["windows"]:
                     require(w["pid"] == p.pid, "fixture PID mismatch")
