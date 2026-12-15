@@ -88,7 +88,55 @@ The built-in keyboard follow-up above supersedes this initial result.
 
 ### Continuous key repeat
 
-**FAIL for continuous resize on b2f073e.** The built-in keyboard and US layout
+**PASS on [eb7b226](https://github.com/accolver/aerogrid/commit/eb7b226).**
+The separately staged release daemon had SHA-256
+`5f96c286479f5a8b15e4c52833ed33dcdc13c23871f235bc838a6d7fb9601ee1`.
+The tester granted Accessibility to that build in the disposable account.
+All trials used the same signature and built-in US keyboard. Both Raycast
+and Mouseless had been restored. Only single relative resize bindings
+repeat. This is an intentional [macOS extension](TDD.md#13-upstream-aerospace-practices-preserved-vs-intentional-divergence-allowlist).
+
+| Input with two balanced 888-point windows | Binding events | Final left / right widths |
+|---|---:|---:|
+| Hold Option–Shift–R | 37 | 1036 / 740 |
+| Hold Option–Shift–Right Arrow | 37 | 1036 / 740 |
+| Brief Option–Shift–R tap | 1 | 892 / 884 |
+| Switch to service mode while holding Option–Shift–R | 5 | 908 / 868 |
+| Release only Shift during Option–Shift–Right Arrow | 24 | 984 / 792 |
+
+Temporary guided probes `rep12.py` and `stop12.py` used the daily harness,
+`resize width +4`, a verified live subscription and fresh AppKit frames.
+Each of the first two holds received a release cue after three seconds.
+The divider moved 148 points in each trial, with the eight-point gap unchanged. No additional dispatch
+arrived after the mode switch. The modifier trial stabilized before the
+end of the hold. Each trial restored balanced frames and the sessions
+shut down cleanly. Counts include human reaction time. They do not measure
+latency from physical release or promise an exact rate.
+
+The initial regression caught unconditional repeat eligibility. Tests now
+cover five synthesized profiles, exact simulated resize geometry, duplicate,
+canceled and expired ticks, stale mode and registration, lock handling and
+stale timers. Independent review identified an overflow case where a repeat
+evicted a session lock. The new FIFO test failed before the fix and passed
+afterward. The reviewer verified the fix and the additional cancellation tests.
+
+Local checks passed with `cargo xtask check`, `cargo xtask security`,
+`cargo machete`, `cargo xtask diff-oracle --rust-only` and
+`cargo xtask bundle-macos --release --out-dir "$STAGE"`. The three seeded
+coverage-guided fuzz targets completed 25,000 runs each without a crash.
+The local Swift comparison requires full Xcode. The installed Command Line
+Tools lack SwiftUIMacros. The [CI Swift job](https://github.com/accolver/aerogrid/actions/runs/49581423288/job/152673765338)
+was queued when these results were recorded. Local security checks skipped
+cargo-audit and zizmor, which passed in the [CI security run](https://github.com/accolver/aerogrid/actions/runs/49581423311).
+
+The [native runbook](tests/e2e/macos/README.md) passed on the same signed
+build. The hosted probe verified two native IDs and independent withdrawal.
+Ten runs of `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh`
+restored both original frames after SIGKILL in every trial. Two more runs
+with `--daily` passed 14/14 groups each. The final desktop check found no
+test windows or processes. The daemon hash matched the staged build.
+
+**Original failure on b2f073e.** The built-in keyboard and US layout
 were unchanged. Raycast and Mouseless remained running. With two balanced
 tiles, the temporary main-mode bindings `alt-shift-r` and `alt-shift-right`
 each ran `resize width +4`. The fixture displayed a release cue three seconds
@@ -106,9 +154,8 @@ Both AeroGrid trials changed the widths from 888/888 to 892/884 points,
 kept the eight-point gap and returned to 888/888 after balancing. The
 subscription and native frames agreed. Both test apps exited cleanly.
 
-The Mac [Carbon handler](crates/aero-backend-macos/src/native/carbon.rs)
-dispatches on hotkey press and does not schedule additional commands while
-held. The standalone result explains the single dispatch on this Mac.
+The [original Carbon handler](https://github.com/accolver/aerogrid/blob/b2f073e/crates/aero-backend-macos/src/native/carbon.rs)
+dispatched on hotkey press without scheduling additional commands while held. The standalone result explains the single dispatch on this Mac.
 The pinned upstream source also uses a key-down handler. No live upstream
 comparison was performed for this test, so parity remains undetermined.
 

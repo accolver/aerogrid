@@ -42,7 +42,7 @@ Requires a second display. Record logical frames, scale factors, primary display
 
 - [x] [Built-in keyboard on b2f073e](MACOS_NATIVE_VALIDATION.md#built-in-keyboard-follow-up) verified focus, layout, modal entry and exit, Command–H suppression and one resize. Option–Shift–J also passed after restoring Raycast and Mouseless.
 - [ ] Check the intermittent shortcut failure after a fresh login, alternate layouts and deliberate registration conflicts.
-- [ ] [Continuous resize failed on b2f073e](MACOS_NATIVE_VALIDATION.md#continuous-key-repeat). Compare held shortcuts with pinned AeroSpace before deciding repeat policy. Verify release, modifier changes and mode switches stop any repeated action.
+- [x] [Continuous resize on eb7b226](MACOS_NATIVE_VALIDATION.md#continuous-key-repeat) verified two held shortcuts, one tap, release, modifier loss and a mode change on the built-in keyboard.
 - [ ] Load representative sanitized AeroSpace TOML files. Compare behavior with pinned upstream, including reload under key repeat and invalid configuration rollback.
 - [x] Native macOS fullscreen entry and exit with AppKit notifications, four original frames, focus and workspace membership verified twice on [the fixed build](MACOS_NATIVE_VALIDATION.md#fullscreen-candidate-results).
 - [x] One [sleep, lock, wake and unlock cycle](MACOS_NATIVE_VALIDATION.md#sleep-keyboard-and-workspace-stress) with visible and parked windows on b2f073e. Focus was checked after a click.
