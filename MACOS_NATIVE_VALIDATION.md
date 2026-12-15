@@ -42,7 +42,7 @@ service mode and returned to main. Command–H with `cmd-h = []` fired
 without an AppKit hide notification. Both tiles remained visible and
 the next J moved focus right. The two-second hold prompt for Option–Shift–R
 produced one event and one 16-point width increase. Balancing restored the
-tiles. The hold duration was not independently measured. Repeat is unverified.
+tiles. See the [dedicated repeat trial](#continuous-key-repeat) below.
 
 | Active keyboard utilities | Option–Shift–J outcome |
 |---|---|
@@ -85,6 +85,34 @@ All six ended with Skip. The subscriber received its initial workspace
 snapshot and zero binding events. The CLI control still moved focus and
 shutdown was clean. These observations do not isolate a daemon defect.
 The built-in keyboard follow-up above supersedes this initial result.
+
+### Continuous key repeat
+
+**FAIL for continuous resize on b2f073e.** The built-in keyboard and US layout
+were unchanged. Raycast and Mouseless remained running. With two balanced
+tiles, the temporary main-mode bindings `alt-shift-r` and `alt-shift-right`
+each ran `resize width +4`. The fixture displayed a release cue three seconds
+after the first binding event and sampled frames for two more seconds.
+The daemon trial did not measure physical release times.
+
+| Native check | Observed result |
+|---|---|
+| Plain Right Arrow in AppKit | One down, 106 repeat events and one up in 3.928 s. First repeat after 417 ms, median interval 33.3 ms. |
+| Option–Shift–R | One binding event, one four-point resize. |
+| Option–Shift–Right Arrow | One binding event, one four-point resize. |
+| Same arrow chord registered directly in a temporary Carbon app with AeroGrid stopped | The first attempt timed out without input. The retry measured 3.845 s from press to release with no intervening press. |
+
+Both AeroGrid trials changed the widths from 888/888 to 892/884 points,
+kept the eight-point gap and returned to 888/888 after balancing. The
+subscription and native frames agreed. Both test apps exited cleanly.
+
+The Mac [Carbon handler](crates/aero-backend-macos/src/native/carbon.rs)
+dispatches on hotkey press and does not schedule additional commands while
+held. The standalone result explains the single dispatch on this Mac.
+The pinned upstream source also uses a key-down handler. No live upstream
+comparison was performed for this test, so parity remains undetermined.
+
+### Workspace stress
 
 **Stress PASS.** Run
 `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --stress`
