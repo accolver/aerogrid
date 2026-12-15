@@ -577,13 +577,8 @@ fn run_recover_only(flags: &DaemonCliFlags, holds_lock_exclusively: bool) -> u8 
     };
     let doc = match read_and_verify_wal(&wal_path) {
         Ok(None) => {
-            let rep = RecoveryStatusReport::ok(
-                None,
-                0,
-                0,
-                0,
-                format!("recover-only: no WAL found at {}", wal_path.display()),
-            );
+            let rep =
+                RecoveryStatusReport::ok(None, 0, 0, 0, "recover-only: no WAL found".to_owned());
             return finish_recover_only(flags, &rep);
         }
         Ok(Some(doc)) => doc,
