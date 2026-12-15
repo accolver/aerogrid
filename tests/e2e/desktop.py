@@ -39,9 +39,12 @@ def near(a, b):
     return len(a) == len(b) and all(abs(x - y) <= 1 for x, y in zip(a, b))
 
 
-def at_corner(frame, area, position):
+def at_corner(frame, area, position, title_bar):
     x, y, width, height = area
-    anchors = ([x - frame[2] + 1, y + height - 1], [x + width - 1, y + height - 1])
+    if not 0 < title_bar <= height:
+        return False
+    bottom = y + height - title_bar
+    anchors = ([x - frame[2] + 1, bottom], [x + width - 1, bottom])
     return position and any(
         [position["x"], position["y"]] == anchor and near(frame[:2], anchor)
         for anchor in anchors
@@ -196,7 +199,7 @@ outer.bottom = 8
                     return None
                 if mac:
                     pos = entry["parked_corner_pos"]
-                    if not at_corner(window["frame"], before["area"], pos):
+                    if not at_corner(window["frame"], before["area"], pos, window["titleBar"]):
                         return None
                     if near(window["frame"], original[window["id"]]):
                         return None

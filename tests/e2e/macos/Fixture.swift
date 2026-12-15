@@ -67,6 +67,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
         seq += 1
         let observations: [[String: Any]] = windows.map { window in
             ["pid": ProcessInfo.processInfo.processIdentifier,
+             "titleBar": Int((window.frame.height - window.contentLayoutRect.height).rounded()),
              "id": window.windowNumber, "key": window.isKeyWindow && NSApp.isActive,
              "miniaturized": window.isMiniaturized, "visible": window.isVisible, "frame": rect(window.frame),
              "minimized": window.isMiniaturized || !window.isVisible]

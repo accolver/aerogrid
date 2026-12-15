@@ -435,7 +435,7 @@ class Session:
                     "positions": {k: v["parked_corner_pos"] for k, v in entries.items()},
                     "observed": self.frames, "area": self.area}))
             return entries.keys() == self.ids.keys() and all(
-                at_corner(rect, self.area, entries[n]["parked_corner_pos"])
+                at_corner(rect, self.area, entries[n]["parked_corner_pos"], self.records[n]["titleBar"])
                 for n, rect in self.frames.items())
         self.observe("strict journaled corner", matches)
 

@@ -41,6 +41,11 @@ foreground throughout the run.
    Verify the actual frames against the screen work area and configured gaps.
 3. Subscribe to workspace changes, switch to workspace 2 and require both
    windows to reach their own journaled corner positions before `SIGKILL`.
+   The fixture measures the actual title bar from its frame and content area.
+   The journal must put the window one point inside the horizontal edge and
+   exactly one title-bar height above the bottom. The live frame must match
+   within the existing one-point tolerance. This catches a stale journal even
+   when the window is mostly offscreen.
 4. Observe the same windows returning to their saved frames and the watchdog
    clearing the journal. On failure the printed directory retains the reports,
    log and any surviving WAL for diagnosis.

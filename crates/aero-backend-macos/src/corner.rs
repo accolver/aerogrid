@@ -255,7 +255,7 @@ pub fn compute_park_position(
     }
 }
 
-/// End-to-end pure corner-park planner invoked by `MacOsEngine::plan_corner_park_position` (`C3`).
+/// Upstream corner anchor before the standard title-bar adjustment in `MacOsEngine::plan_corner_park_position` (`C3`).
 #[must_use]
 pub fn plan_macos_corner_park_position(
     monitor: &MonitorInfo,
@@ -274,7 +274,7 @@ pub fn plan_macos_corner_park_position(
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn round_f64_to_i32(val: f64) -> i32 {
+pub(crate) fn round_f64_to_i32(val: f64) -> i32 {
     if !val.is_finite() {
         return 0;
     }

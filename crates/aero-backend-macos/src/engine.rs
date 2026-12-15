@@ -396,6 +396,7 @@ pub struct MacOsEngine<D: MacOsSystemDriver> {
     clock: Arc<dyn Clock>,
     event_sink: MacOsEventSink,
     cfg: MacOsEngineConfig,
+    parking_inset: i32,
     automatically_unhide: AtomicBool,
     latest_focus_gen: Arc<AtomicU64>,
     current_keymap_gen: AtomicU64,
@@ -437,6 +438,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             clock,
             event_sink,
             cfg,
+            parking_inset: 1,
             automatically_unhide: AtomicBool::new(initial_unhide),
             latest_focus_gen: Arc::new(AtomicU64::new(0)),
             current_keymap_gen: AtomicU64::new(0),
@@ -455,6 +457,13 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 unhide_breakers: BTreeMap::new(),
             })),
         }
+    }
+
+    /// Capture the main-thread measurement once, before sharing the engine.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn with_standard_title_bar(mut self, height: f64) -> Self {
+        self.parking_inset = crate::corner::round_f64_to_i32(height).max(1);
+        self
     }
 
     /// Capabilities matching `TDD.md §6.1` and `TargetProfile::MacOs.default_capabilities()` (`H1`).
@@ -1690,12 +1699,14 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
         window_size: Size,
         app_id: &str,
     ) -> Option<Point> {
-        Some(plan_macos_corner_park_position(
-            monitor,
-            all_monitors,
-            window_size,
-            app_id,
-        ))
+        let mut point = plan_macos_corner_park_position(monitor, all_monitors, window_size, app_id);
+        // AppKit keeps the title bar inside the work area's bottom edge.
+        // Plan that origin before the WAL write so the worker gets the same point.
+        if app_id != crate::corner::ZOOM_BUNDLE_ID {
+            let area = monitor.work_area;
+            point.y = area.bottom().saturating_sub(self.parking_inset).max(area.y);
+        }
+        Some(point)
     }
 
     fn dispatch_show_and_move(&self, _plan_id: u64, ops: Vec<WindowShowMoveOp>) {
@@ -2686,6 +2697,49 @@ mod tests {
             initial_monitors,
             engine,
         }
+    }
+
+    #[test]
+    fn parking_reserves_standard_title_bar_before_wal_commit() {
+        let mut h = setup_test_engine();
+        h.engine = h.engine.with_standard_title_bar(32.0);
+        let mut monitor = h.initial_monitors.remove(0);
+        monitor.work_area = Rect::new(0, 39, 1800, 1040);
+        let plan = |app| {
+            h.engine
+                .plan_corner_park_position(&monitor, &[], Size::new(888, 1023), app)
+        };
+        assert_eq!(
+            plan("io.aerogrid.test.fixture"),
+            Some(Point::new(1799, 1047))
+        );
+        assert_eq!(plan(ZOOM_BUNDLE_ID), Some(Point::new(1800, 1079)));
+    }
+
+    #[test]
+    fn parking_handles_left_dock_choice_and_invalid_measurements() {
+        let mut h = setup_test_engine();
+        let mut monitor = h.initial_monitors.remove(0);
+        monitor.rect = Rect::new(-1800, -1169, 1800, 1169);
+        // Dock on the right forces the left corner on this negative-origin screen.
+        monitor.work_area = Rect::new(-1800, -1130, 1710, 1130);
+        let plan = |engine: &MacOsEngine<SimMacOsDriver>, width| {
+            engine.plan_corner_park_position(
+                &monitor,
+                std::slice::from_ref(&monitor),
+                Size::new(width, 600),
+                "app",
+            )
+        };
+        let engine = h.engine.with_standard_title_bar(28.0);
+        assert_eq!(plan(&engine, 800), Some(Point::new(-2599, -28)));
+        assert_eq!(plan(&engine, 0), Some(Point::new(-91, -28)));
+        for invalid in [0.0, -3.0, f64::NAN, f64::INFINITY] {
+            let fallback = setup_test_engine().engine.with_standard_title_bar(invalid);
+            assert_eq!(plan(&fallback, 800), Some(Point::new(-2599, -1)));
+        }
+        let tall = engine.with_standard_title_bar(2000.0);
+        assert_eq!(plan(&tall, 800), Some(Point::new(-2599, -1130)));
     }
 
     #[test]
