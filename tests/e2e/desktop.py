@@ -39,9 +39,12 @@ def near(a, b):
     return len(a) == len(b) and all(abs(x - y) <= 1 for x, y in zip(a, b))
 
 
-def at_corner(frame, area, position):
+def at_corner(frame, area, position, title_bar):
     x, y, width, height = area
-    anchors = ([x - frame[2] + 1, y + height - 1], [x + width - 1, y + height - 1])
+    if not 0 < title_bar <= height:
+        return False
+    bottom = y + height - title_bar
+    anchors = ([x - frame[2] + 1, bottom], [x + width - 1, bottom])
     return position and any(
         [position["x"], position["y"]] == anchor and near(frame[:2], anchor)
         for anchor in anchors
@@ -96,7 +99,11 @@ outer.bottom = 8
     args += ["--backend", "macos", "--no-ax-prompt"] if mac else ["--backend", "kde" if kde else "gnome"]
     children = []
     try:
-        manager = subprocess.Popen(args)
+        if mac:
+            from macos.launch import AquaDaemon
+            manager = AquaDaemon(args, work)
+        else:
+            manager = subprocess.Popen(args)
         children.append(manager)
 
         def connected():
@@ -192,7 +199,7 @@ outer.bottom = 8
                     return None
                 if mac:
                     pos = entry["parked_corner_pos"]
-                    if not at_corner(window["frame"], before["area"], pos):
+                    if not at_corner(window["frame"], before["area"], pos, window["titleBar"]):
                         return None
                     if near(window["frame"], original[window["id"]]):
                         return None
@@ -214,6 +221,8 @@ outer.bottom = 8
             return fresh["seq"] > parked["seq"]
 
         wait("fresh hidden observation immediately before SIGKILL", still_hidden, children, 2)
+        if mac and manager.peer() != manager.pid:
+            raise RuntimeError("server identity changed")
         manager.kill()
         if manager.wait(timeout=5) != -9:
             raise RuntimeError("daemon did not exit via SIGKILL")

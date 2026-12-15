@@ -33,16 +33,16 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy,
     NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSRunningApplication, NSScreen, NSWorkspace, NSWorkspaceApplicationKey,
-    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
-    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
-    NSWorkspaceDidUnhideApplicationNotification, NSWorkspaceScreensDidSleepNotification,
-    NSWorkspaceScreensDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
-    NSWorkspaceSessionDidResignActiveNotification,
+    NSEventType, NSRunningApplication, NSScreen, NSWindow, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
+    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
+    NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
+    NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
 };
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNumber,
-    NSObjectProtocol, NSPoint, NSProcessInfo, NSString, ns_string,
+    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSString, ns_string,
 };
 
 use crate::corner::{AppKitRect, RawMacOsDisplay, normalize_macos_monitors};
@@ -789,6 +789,7 @@ fn build_hotkey_replacer() -> Arc<dyn Fn(Vec<CarbonHotkeySpec>, HotkeyReplaceDon
 }
 
 fn build_live_engine(
+    mtm: MainThreadMarker,
     start: MacOsRuntimeStart,
     macos_version: Option<(u32, u32)>,
     initial_monitors: Vec<MonitorInfo>,
@@ -868,17 +869,26 @@ fn build_live_engine(
         update_tray,
         probe_secure_input,
     ));
-    let engine = Arc::new(MacOsEngine::new(
-        driver,
-        start.clock,
-        start.event_sink,
-        MacOsEngineConfig {
-            self_pid: start.self_pid,
-            experimental_native_tabs: start.experimental_native_tabs,
-            hidden_app_policy: start.hidden_app_policy,
-            initial_monitors,
-        },
-    ));
+    // A zero-height content rect isolates the frame decoration in AppKit points.
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::Miniaturizable;
+    let decoration = NSWindow::frameRectForContentRect_styleMask(NSRect::ZERO, style, mtm);
+    let engine = Arc::new(
+        MacOsEngine::new(
+            driver,
+            start.clock,
+            start.event_sink,
+            MacOsEngineConfig {
+                self_pid: start.self_pid,
+                experimental_native_tabs: start.experimental_native_tabs,
+                hidden_app_policy: start.hidden_app_policy,
+                initial_monitors,
+            },
+        )
+        .with_standard_title_bar(decoration.size.height),
+    );
     let engine_dyn: Arc<dyn PidWorkerEngineCallbacks> = engine.clone();
     pool.attach_engine(Arc::downgrade(&engine_dyn));
     if let Ok(mut g) = engine_slot_for_refresh.lock() {
@@ -949,6 +959,7 @@ where
         engine,
         refresh_slot: engine_slot_for_refresh,
     } = build_live_engine(
+        mtm,
         start,
         macos_version,
         initial_monitors.clone(),

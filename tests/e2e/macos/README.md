@@ -25,6 +25,14 @@ scenario needs an Accessibility-authorized Aqua session.
 AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh
 ```
 
+The test launches the signed bundle through macOS LaunchServices. Running
+the inner executable directly from SSH can fail Accessibility checks even
+after the user authorizes the app. The launcher tracks the exact invocation,
+checks the server PID on the private socket before the crash, and reads the
+actual exit status from Darwin kqueue. On failure, inspect `daemon.log`
+and `test.log` in the retained directory. Keep the test account in the
+foreground throughout the run.
+
 ## What It Verifies
 
 1. Verify the existing daemon bundle and helpers, then build a separate
@@ -33,6 +41,11 @@ AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh
    Verify the actual frames against the screen work area and configured gaps.
 3. Subscribe to workspace changes, switch to workspace 2 and require both
    windows to reach their own journaled corner positions before `SIGKILL`.
+   The fixture measures the actual title bar from its frame and content area.
+   The journal must put the window one point inside the horizontal edge and
+   exactly one title-bar height above the bottom. The live frame must match
+   within the existing one-point tolerance. This catches a stale journal even
+   when the window is mostly offscreen.
 4. Observe the same windows returning to their saved frames and the watchdog
    clearing the journal. On failure the printed directory retains the reports,
    log and any surviving WAL for diagnosis.
@@ -54,3 +67,29 @@ cargo xtask bundle-macos \
   --dmg \
   --cask-out packaging/homebrew/aerogrid.rb
 ```
+
+## Everyday workspace and layout checks
+
+Use the same disposable foreground session and existing authorized app as above.
+Close all application windows, including minimized windows and windows on other
+Spaces. The preflight checks the active screen only. From the repo root over SSH
+as the logged-in test user, run
+
+```bash
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --daily
+```
+
+Each group starts a fresh daemon with a private config, socket and journal.
+The fixture reports native IDs, key window and frames. Checks cover horizontal
+and vertical tiles and accordions, directional focus, swap and move, resize and
+balance, WM fullscreen, floating, a 2×2 grid, flattening, process exit, modes,
+config reload, empty workspaces, back-and-forth, window transfers, native
+minimize and restore, close, graceful shutdown and exact corner parking.
+The mixed layout cases put a vertical accordion next to a tiled column and
+a horizontal accordion inside the top-left cell of a six-window grid. Both
+verify focus and the other tiles before returning the child to tiles. Binding commands exercise dispatch
+only. Physical shortcuts and macOS Spaces require separate checks.
+
+A group failure is recorded before the next isolated group. A session change,
+unexpected process exit or failed cleanup stops the run. The log and private
+artifacts are retained on failure. The default crash scenario remains separate.
