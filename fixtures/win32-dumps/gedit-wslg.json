@@ -1,0 +1,11 @@
+{
+  "valid": true, "visible": true, "iconic": false, "zoomed": false,
+  "cloak_bits": 0, "self_hidden": false, "self_cloaked": false,
+  "desktop": "Current", "style": 2516779008, "ex_style": 524288,
+  "owner_visible": null, "class": "RAIL_WINDOW",
+  "host": {"pid": 10, "executable": "mstsc.exe"}, "hosted_child": null,
+  "splash": false,
+  "frame": {"left": 100, "top": 100, "right": 900, "bottom": 700},
+  "monitor": {"left": 0, "top": 0, "right": 1920, "bottom": 1080},
+  "spans_monitors": false, "foreground": true, "d3d_fullscreen": false
+}

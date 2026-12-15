@@ -1,6 +1,6 @@
 # AeroGrid (`aerogrid`)
 
-> **Status:** Active Implementation — **`v0.1.0` Pure Core + `v0.2.0` macOS Alpha + `v0.3.0` macOS Beta + `v0.4.0` Linux X11 Production Backend (GA) + `v0.5.0` Linux Wayland Support (GNOME 46–51 & KDE Plasma 6 Bridges)** implemented and verified (see [TDD.md](./TDD.md) for the canonical Technical Design Document)
+> **Status:** Implemented through `v0.5.0` Linux Wayland. The Wayland harness exercises bridge protocols over real sockets and D-Bus; live GNOME Shell and KWin verification is pending. `v0.6.0` Windows Alpha is in progress: the offline Win32 classifier is available, but the native Windows backend is not yet implemented. See [TDD.md](./TDD.md) for release gates.
 
 **AeroGrid** (`github.com/accolver/aerogrid`) is a single-repository, cross-platform, i3-inspired tiling window manager written in **Rust** that brings the exact tree paradigm, modal keybindings, CLI/IPC workflow, and drop-in `~/.aerospace.toml` configuration of [`nikitabobko/AeroSpace`](https://github.com/nikitabobko/AeroSpace) to **macOS, Linux (X11 & Wayland), and Windows**.
 
