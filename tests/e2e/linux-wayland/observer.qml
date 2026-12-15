@@ -1,0 +1,29 @@
+// Separate KWin script, independent of the bridge and daemon.
+import QtQuick
+import org.kde.kwin as KWin
+
+Item {
+    property int seq: 0
+    Timer {
+        interval: 100
+        running: true
+        repeat: true
+        onTriggered: {
+            const windows = []
+            for (const win of KWin.Workspace.windowList()) {
+                if (!win.caption.startsWith("AeroGridFixture-"))
+                    continue
+                const r = win.frameGeometry
+                windows.push({
+                    id: String(win.internalId), title: win.caption, pid: win.pid,
+                    frame: [r.x, r.y, r.width, r.height], minimized: win.minimized,
+                    flags: [win.skipTaskbar, win.skipSwitcher, win.skipPager]
+                })
+            }
+            const screen = KWin.Workspace.screens[0].geometry
+            console.log("AG-FRAMES:" + JSON.stringify({
+                seq: ++seq, windows: windows, area: [screen.x, screen.y, screen.width, screen.height]
+            }))
+        }
+    }
+}

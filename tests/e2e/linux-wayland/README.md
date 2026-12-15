@@ -23,7 +23,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
 3. **Live GNOME Shell** (Ubuntu 24.04 in `.github/workflows/desktop.yml`):
    ```bash
    cargo build --locked --bin aerospaced --bin aerospace
-   bash tests/e2e/linux-wayland/run-gnome.sh
+   bash tests/e2e/linux-wayland/run-compositor.sh gnome
    ```
    Requires GNOME Shell, Mesa software rendering, D-Bus, Python GI and GTK 3.
    The runner starts its own headless Shell, user data directories and session

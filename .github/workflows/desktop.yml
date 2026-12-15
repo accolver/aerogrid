@@ -23,9 +23,13 @@ jobs:
           persist-credentials: false
       - name: Compile and verify the Cocoa fixture (no Accessibility grant)
         run: bash tests/e2e/macos/build_fixture.sh "$RUNNER_TEMP"
-  gnome:
+  wayland:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        desktop: [gnome, kde]
     permissions:
       contents: read
     steps:
@@ -37,9 +41,19 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install GNOME Shell, software renderer and GTK
+        if: matrix.desktop == 'gnome'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gnome-shell dbus-daemon libgl1-mesa-dri python3-gi gir1.2-gtk-3.0
       - run: cargo build --locked --bin aerospaced --bin aerospace
       - name: Run native Wayland clients and verify Shell crash restoration
-        run: bash tests/e2e/linux-wayland/run-gnome.sh
+        if: matrix.desktop == 'gnome'
+        run: bash tests/e2e/linux-wayland/run-compositor.sh gnome
+      - name: Verify KWin Plasma 6 in a private virtual display
+        if: matrix.desktop == 'kde'
+        run: |
+          docker build -t aerogrid-kwin -f tests/e2e/linux-wayland/Containerfile.kwin tests/e2e/linux-wayland
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
+            -v "$PWD/target/debug/aerospaced:/workspace/target/debug/aerospaced:ro" \
+            -v "$PWD/target/debug/aerospace:/workspace/target/debug/aerospace:ro" aerogrid-kwin

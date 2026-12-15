@@ -1,0 +1,9 @@
+FROM debian:13-slim
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    dbus-daemon kwin-wayland kwin-common kwin-data libgl1-mesa-dri python3-gi gir1.2-gtk-3.0 \
+    qml6-module-qtquick qml6-module-qtquick-window qml6-module-qtqml-workerscript \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home fixture
+USER fixture
+WORKDIR /workspace
+CMD ["bash", "tests/e2e/linux-wayland/run-compositor.sh", "kde"]

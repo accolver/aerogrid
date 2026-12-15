@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Run only in an isolated headless Shell, never the caller's desktop.
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+umask 077
+case "${1:-}" in
+    gnome) export XDG_CURRENT_DESKTOP=GNOME ;;
+    kde) export XDG_CURRENT_DESKTOP=KDE ;;
+    *) echo "Usage: $0 gnome|kde" >&2; exit 2 ;;
+esac
+if [[ $# == 1 ]]; then
+    work=$(mktemp -d /tmp/aerogrid-test.XXXXXXXX)
+    export HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_DATA_HOME="$work/data"
+    export XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/state"
+    mkdir "$HOME" "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+    unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS AEROSPACE_SOCKET WAYLAND_SOCKET
+    export GSETTINGS_BACKEND=keyfile XDG_SESSION_TYPE=wayland
+    export LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland NO_AT_BRIDGE=1
+    if timeout -k 10 120 dbus-run-session -- bash tests/e2e/linux-wayland/run-compositor.sh "$1" --private-session; then
+        rm -rf "$work"
+    else
+        echo "$1 test failed; diagnostics retained in $work" >&2
+        grep -v 'AG-FRAMES:' "$work/run/shell.log" | tail -100 >&2 || true
+        tail -2 "$work/run/shell.log" >&2 || true
+        if [[ -s $work/run/frames.json ]]; then cat "$work/run/frames.json" >&2; fi
+        exit 1
+    fi
+    exit
+fi
+[[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
+bin="$PWD/target/debug"
+export AEROSPACE_SOCKET="$XDG_RUNTIME_DIR/aerospace-rs/s.sock"
+"$bin/aerospaced" --install-bridge "$1"
+if [[ $1 == gnome ]]; then
+observer="$XDG_DATA_HOME/gnome-shell/extensions/observer@aerogrid.test"
+mkdir "$observer"
+cp tests/e2e/linux-wayland/observer.js "$observer/extension.js"
+cat > "$observer/metadata.json" <<'EOF'
+{"uuid":"observer@aerogrid.test","name":"AeroGrid test observer","description":"Observe fixture frames","shell-version":["46","47","48","49","50","51"]}
+EOF
+gsettings set org.gnome.shell enabled-extensions "['aerospace-rs@aerospace-rs.io', 'observer@aerogrid.test']"
+gsettings set org.gnome.desktop.interface enable-animations false
+gnome-shell --version
+gnome-shell --wayland --headless --virtual-monitor 1280x800 --wayland-display aerogrid-test \
+    >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
+else
+    observer="$XDG_DATA_HOME/kwin/scripts/ag-observer"
+    mkdir -p "$observer/contents/ui"
+    cp tests/e2e/linux-wayland/observer.qml "$observer/contents/ui/main.qml"
+    cat > "$observer/metadata.json" <<'EOF'
+{"KPackageStructure":"KWin/Script","KPlugin":{"Id":"ag-observer","Name":"Fixture observer","Version":"1.0"},"X-Plasma-API":"declarativescript","X-Plasma-MainScript":"ui/main.qml"}
+EOF
+    cat > "$XDG_CONFIG_HOME/kwinrc" <<'EOF'
+[Plugins]
+aerospace-rsEnabled=true
+ag-observerEnabled=true
+EOF
+    export KWIN_COMPOSE=Q QT_QUICK_BACKEND=software
+    kwin_wayland --version
+    kwin_wayland --virtual --width 1280 --height 800 --no-lockscreen --socket aerogrid-test \
+        >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
+fi
+shell_pid=$!
+stop_compositor() {
+    kill "$shell_pid" 2>/dev/null || true
+    for ((i=0; i<50; i++)); do
+        kill -0 "$shell_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -KILL "$shell_pid" 2>/dev/null || true
+    wait "$shell_pid" || true
+}
+trap stop_compositor EXIT
+export WAYLAND_DISPLAY=aerogrid-test
+for ((i=0; i<200; i++)); do
+    kill -0 "$shell_pid"
+    if [[ $1 == kde && -S $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ]] &&
+        grep -q 'AG-FRAMES:' "$XDG_RUNTIME_DIR/shell.log"; then
+        exec_ready=1
+        break
+    elif [[ $1 == gnome && -s $XDG_RUNTIME_DIR/frames.json && -S $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ]] &&
+        gdbus introspect --session --dest org.gnome.Shell --object-path /org/aerospace_rs/GnomeBridge |
+            grep -q 'org.aerospace_rs.GnomeBridge'; then
+        exec_ready=1
+        break
+    fi
+    sleep 0.1
+done
+[[ ${exec_ready:-0} == 1 ]] || { echo 'Shell extensions did not become ready' >&2; exit 1; }
+/usr/bin/python3 tests/e2e/desktop.py "$XDG_RUNTIME_DIR" "$bin/aerospaced" "$bin/aerospace" \
+    /usr/bin/python3 tests/e2e/linux-wayland/fixture.py

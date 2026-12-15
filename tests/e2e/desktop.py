@@ -39,6 +39,15 @@ def near(a, b):
     return len(a) == len(b) and all(abs(x - y) <= 1 for x, y in zip(a, b))
 
 
+def at_corner(frame, area, position):
+    x, y, width, height = area
+    anchors = ([x - frame[2] + 1, y + height - 1], [x + width - 1, y + height - 1])
+    return position and any(
+        [position["x"], position["y"]] == anchor and near(frame[:2], anchor)
+        for anchor in anchors
+    )
+
+
 def tiled(windows, area):
     """The two actual frames must partition the work area minus configured gaps."""
     x, y, w, h = area
@@ -55,6 +64,7 @@ def tiled(windows, area):
 
 def run(work, daemon, cli, fixture_cmd):
     mac = sys.platform == "darwin"
+    kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
     wal = work / "recovery.json"
     report = work / "frames.json"
     socket = os.environ["AEROSPACE_SOCKET"]
@@ -77,7 +87,7 @@ outer.bottom = 8
         ).strip()
 
     args = [daemon, "--config-path", cfg, "--socket", socket, "--wal-path", wal]
-    args += ["--backend", "macos", "--no-ax-prompt"] if mac else ["--backend", "gnome"]
+    args += ["--backend", "macos", "--no-ax-prompt"] if mac else ["--backend", "kde" if kde else "gnome"]
     children = []
     try:
         manager = subprocess.Popen(args)
@@ -95,7 +105,12 @@ outer.bottom = 8
         children.append(fixture)
 
         def snapshot():
-            data = json.loads(report.read_text())
+            if kde:
+                lines = (work / "shell.log").read_text(errors="replace").splitlines()
+                data = json.loads(next(line.split("AG-FRAMES:", 1)[1] for line in reversed(lines)
+                                       if "AG-FRAMES:" in line))
+            else:
+                data = json.loads(report.read_text())
             windows = [w for w in data["windows"] if w["pid"] == fixture.pid]
             if len(windows) != 2 or len({w["id"] for w in windows}) != 2:
                 return None
@@ -106,12 +121,22 @@ outer.bottom = 8
             data = snapshot()
             if not data or not tiled(data["windows"], data["area"]):
                 return None
-            ids = query("list-windows", "--workspace", "1", "--pid", str(fixture.pid),
-                        "--format", "%{window-id-native}").splitlines()
-            return data if sorted(map(int, ids)) == [w["id"] for w in data["windows"]] else None
+            rows = query("list-windows", "--workspace", "1", "--pid", str(fixture.pid),
+                         "--format", "%{window-id-native}|%{window-title}").splitlines()
+            if len(rows) != 2:
+                return None
+            ids = {label: int(handle) for handle, label in (row.split("|", 1) for row in rows)}
+            for window in data["windows"]:
+                # KWin's native UUID is mapped to an opaque integer by the backend.
+                window["handle"] = ids.get(window["title"]) if kde else window["id"]
+            if len(set(ids.values())) != 2 or len(ids) != 2:
+                return None
+            return data if {w["handle"] for w in data["windows"]} == set(ids.values()) else None
 
         before = wait("two native IDs adopted and tiled with 8px gaps", adopted, children)
         original = {w["id"]: w["frame"] for w in before["windows"]}
+        handles = {w["id"]: w["handle"] for w in before["windows"]}
+        flags = {w["id"]: w.get("flags") for w in before["windows"]}
         (work / "before.json").write_text(json.dumps(before))
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
@@ -122,6 +147,8 @@ outer.bottom = 8
             return any(json.loads(line).get("workspace") == name for line in events.read_text().splitlines())
 
         wait("initial workspace event", lambda: observed("1"), children)
+        if mac and query("list-windows", "--all", "--count") != "2":
+            raise RuntimeError("unexpected windows in disposable Aqua login")
         query("workspace", "2")
         wait("workspace change event", lambda: observed("2"), children)
 
@@ -131,39 +158,42 @@ outer.bottom = 8
             if not data or data["seq"] <= before["seq"] or journal["daemon_pid"] != manager.pid:
                 return None
             entries = {e["handle"]: e for e in journal["entries"] if e["pid"] == fixture.pid}
-            if entries.keys() != original.keys():
+            if len(journal["entries"]) != 2 or entries.keys() != set(handles.values()):
                 return None
             for window in data["windows"]:
-                entry = entries.get(window["id"])
+                entry = entries.get(handles.get(window["id"]))
                 if not entry or entry["hide_method"] != ("CornerPark" if mac else "WaylandMinimize"):
                     return None
                 if mac:
                     pos = entry["parked_corner_pos"]
-                    if not pos or not near(window["frame"][:2], [pos["x"], pos["y"]]):
+                    if not at_corner(window["frame"], before["area"], pos):
                         return None
                     if near(window["frame"], original[window["id"]]):
                         return None
-                elif not window["minimized"]:
+                elif not window["minimized"] or (kde and window["flags"] != [True, True, True]):
                     return None
             return data
 
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         (work / "hidden.json").write_text(json.dumps(parked))
-        if mac and not subprocess.run(
-            ["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"], timeout=3
-        ).returncode == 0:
-            raise RuntimeError("watchdog is not running")
+        if mac:
+            subprocess.run(["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"],
+                           check=True, timeout=3)
         close(subscriber)
         children.remove(subscriber)
+        if not hidden():
+            raise RuntimeError("windows no longer hidden before SIGKILL")
         manager.kill()
         if manager.wait(timeout=5) != -9:
             raise RuntimeError("daemon did not exit via SIGKILL")
         children.remove(manager)
+        after_exit = wait("observer available after daemon exit", snapshot, children, 2)
 
         def restored():
             data = snapshot()
-            return (data and data["seq"] > parked["seq"] and (not mac or not wal.exists())
-                    and all(not w["minimized"] and near(w["frame"], original.get(w["id"], []))
+            return (data and data["seq"] > after_exit["seq"] and (not mac or not wal.exists())
+                    and all(not w["minimized"] and w.get("flags") == flags.get(w["id"])
+                            and near(w["frame"], original.get(w["id"], []))
                             for w in data["windows"]))
 
         wait("both original frames restored after SIGKILL", restored, children, 15 if mac else 7)
