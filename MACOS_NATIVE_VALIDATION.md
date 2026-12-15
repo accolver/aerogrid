@@ -1,6 +1,6 @@
 # macOS native validation · 2026-12-14
 
-**Do not adopt as a daily driver yet.** The locked arm64 build, 267 tests per configuration and native WindowServer smoke passed. The daemon adopted and tiled two Cocoa windows after the launch fix. All ten strict runs failed the corner check. Separately, ten forced crashes from the observed offset recovered both windows automatically. Two independent reviewers identified potential loss of recovery information.
+**The revised debug build passed 10/10 strict crash trials and 14/14 everyday groups twice.** All 20 windows returned to their exact pre-switch frames without intervention. Daily-driver sign-off remains open because idle CPU exceeded budget, recovery risks need further investigation and physical hotkeys and lifecycle cases remain unverified.
 
 ## Parking fix and current status
 
@@ -15,7 +15,18 @@ AppKit kept a 32-point title bar within the work area. The old planner allowed o
 | `cargo xtask diff-oracle --rust-only` | PASS | 13 scenarios |
 | `cargo xtask bundle-macos --out-dir "$D/candidate"` | PASS | Separately staged signed build. Daemon SHA-256 `3ba868deb0f8fbc85ca7c11c82859b684fd7e67f0c987a4e64655b69bc7b3ccc` |
 | macOS CI | PASS | [Verify](https://github.com/accolver/aerogrid/actions/runs/49481324979/job/152325479393) and [AppKit](https://github.com/accolver/aerogrid/actions/runs/49481325003/job/152325268405) |
-| Strict recovery and everyday reruns | BLOCKED | First launch exited 2 without Accessibility trust. A prompt was requested for this copy. The five-minute isolation check timed out with one visible window. No completed candidate recovery trials. |
+| Swift differential comparison | PASS | [macOS CI on 0c8e143](https://github.com/accolver/aerogrid/actions/runs/49481903340/job/152327375284), same application code |
+| Accessibility denial and approval | PASS | Initial attempts exited before adoption. A manual grant for this specific signed copy enabled subsequent launches. No rebuild or re-signing. |
+| Strict recovery | PASS | 10/10 consecutive authorized trials. Journal and actual AppKit coordinates matched at (1799,1047) for all 20 windows. |
+| Everyday suite | PASS | Two consecutive passes of all 14 groups listed below, including the six-window grid with an overlapping child and strict parking. |
+| Rapid workspace changes and crash on return | PASS | Three additional runs of 25 round trips each. In each run both frames converged, strict parking passed, then SIGKILL immediately after the return command left both frames restored and no WAL. This does not establish whether the AX worker was still in flight. |
+| Idle CPU | FAIL | Ten one-second top samples after the initial reading, two stable fixtures. Mean 0.38% against <0.1%. Debug build only. Memory column 13 MB, private resident size unavailable. |
+| CLI workspace 2 | PASS | 100 timed calls interleaved with returns to workspace 1. Median 3.21 ms and nearest-rank p95 4.83 ms against <5 ms. Both frames matched after 200 commands. |
+| CLI list-modes --current | FAIL | Three 100-call samples with p95 7.08, 6.43 and 8.50 ms against the general 5 ms goal. Includes Python process launch and output capture. |
+
+The signed app directory was exported as `AEROSPACE_E2E_APP_DIR`. The strict and daily commands below ran with the disposable flag. A separate observer captured the reports, subscription events and journal before cleanup. Independent replay checked PID and native ID pairs, WAL restore rectangles, the exact corner, events for workspaces 1 and 2, final visibility and exact frame equality. Each harness run verified the watchdog child, socket peer, kernel exit status −9 and absent journal after recovery. No stranded windows, remaining manager, watchdog or fixture were detected. No isolated kill-to-restore timing was collected for the revised build.
+
+Private evidence is retained under `target/native-evidence/titlebar` (run02 and run3 through run11, daily1.log and daily2.log). Additional local probes used `PYTHONPATH=tests/e2e python3 -Bu <probe>.py "$work"` with a new fixture directory per invocation. The archive includes burst.py, switch.py, sample.py and their logs. The rapid-return probe cannot exclude a transient displacement between fixture samples.
 
 Independent design and code reviews of the parking change found no critical or high issues remaining in that change. The earlier recovery risks below remain open.
 
@@ -27,7 +38,7 @@ Independent design and code reviews of the parking change found no critical or h
 - Verified the local SSH host key, test UID and foreground console. Checked for competing managers and zero visible layer-zero windows. No manager ran in the everyday session. The harness used a temporary config and isolated socket and WAL. No app rebuild or signing after staging.
 - Verified the copied daemon, CLI and watchdog SHA-256 hashes against the staged binaries. Daemon hash `bc7b5e445dd478864b867c64fec7d6f026ffc944251efaae8a6e42160fafb9c1`.
 
-## Results
+## Original build results
 
 The first sandbox run lacked registry access and failed 15 tests in a separate offline copy. An independent Unix socket bind returned EPERM. The initial fixture aborted before observation. The following results supersede that run using the original unchanged Cargo.lock with normal network and socket access.
 
@@ -52,7 +63,7 @@ The first sandbox run lacked registry access and failed 15 tests in a separate o
 | Everyday native suite | FAIL | 13 of 14 groups passed in each of the final two runs. Strict parking failed in both. |
 | Additional coverage | NOT TESTED | Native Spaces and fullscreen, physical shortcuts and repeats, keyboard maps, dialogs, rapid churn, multi-display hotplug, mixed DPI, hangs, lock, sleep, replacement and rapid-switch crashes. |
 
-## Everyday functionality follow-up
+## Original build everyday functionality
 
 The local suite on branch validation/macos-native at 5da67e5 used the same authorized daemon. Only the separate Swift fixture was rebuilt. Each group launched a fresh manager with private TOML, socket and WAL, then checked cleanup. The two complete runs produced the same outcome. The last included frame evidence and an explicit floating-window ID check. All 14 groups shut down cleanly. Run from an empty, disposable single-display Aqua session using the prerequisites in tests/e2e/macos/README.md.
 
@@ -81,7 +92,7 @@ The usability checks require hidden windows to lie along the horizontal edge wit
 
 Local evidence is under target/native-evidence/daily, including the last two run logs, per-group observations and the observed and journaled positions. These runs used the original daemon and the test changes subsequently committed in `97d9503`.
 
-## Recovery and performance
+## Original build recovery and performance
 
 **Strict baseline 0/10 complete. Diagnostic recovery 10/10 successful.** The diagnostic required the original corner predicate to fail for both windows and the actual position to equal (1799,1047) exactly. It verified the two fixture IDs, PID, tiled frames, events, each WAL restore frame and target, watchdog child, fresh native observation and socket peer. Only then did it kill the verified daemon, require kernel status −9 and wait for a newer AppKit observation with both original frames exactly restored and the WAL absent. This measures recovery from an observed fault. It does not satisfy the specified corner prerequisite.
 
