@@ -49,6 +49,7 @@ Every intentional behavioral divergence from upstream `nikitabobko/AeroSpace` (`
 
 | Area | Upstream Behavior (`a35cf19`) | AeroGrid Design | Oracle Classification |
 |---|---|---|---|
+| Default resize step | The pinned default config binds `alt-minus` and `alt-equal` to `resize smart` with −50 and +50. | The embedded AeroGrid config uses −100 and +100 for faster adjustment. Explicit TOML bindings and CLI amounts retain their configured values. | Intentional default binding change across all profiles |
 | macOS held resize | Pinned HotkeyBinding.swift dispatches on Carbon press. A held chord delivered only one press in a native control. | Repeat only direct relative resize commands to support continuous adjustment, without repeating destructive commands or compound shells. | Intentional native input extension, no TOML or CLI changes |
 | Tree typing & global state | Untyped `TreeNode` class + 239-line runtime `getChildParentRelation()` `die()` + `@MainActor` globals | Typed `SlotMap` arenas + closed `WindowPlacement` enum inside owned `WorldState: Clone + Send` | **Structural** (identical observable behavior) |
 | Concurrency & reentrancy | Reentrant `@MainActor` `async/await` sessions (`refresh.swift:198` hotfix) | 2-Lane Brain actor (immediate OS Causal Queue + serialized `ShellTransaction` lane) + off-thread `PlanCoordinator` & OS workers | **Bug Fix** (eliminates mid-layout GC & AST races) |

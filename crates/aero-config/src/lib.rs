@@ -22,7 +22,7 @@ pub use schema::{
     resolve_monitor_description,
 };
 
-/// Embedded verbatim upstream-compatible `default-config.toml` (`config-version = 2`).
+/// Embedded `AeroGrid` `default-config.toml` (`config-version = 2`).
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("../default-config.toml");
 
 #[cfg(test)]
@@ -165,6 +165,38 @@ cmd-h = []
             mac.exec.resolved_env.get("PATH").map(String::as_str),
             Some("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin")
         );
+    }
+
+    #[test]
+    fn resize_steps_use_embedded_defaults_or_explicit_toml() {
+        use aero_cli_args::{
+            ResizeDimensionArg,
+            ResizeUnitsArg::{Add, Subtract},
+        };
+
+        let custom = parse_config_str(
+            "config-version = 2\n[mode.main.binding]\nalt-minus = 'resize smart -25'\nalt-equal = 'resize smart +50'\n",
+            &mac_opts(),
+        );
+        for (config, shrink, grow) in [(default_config(&mac_opts()), 100, 100), (custom, 25, 50)] {
+            assert!(config.errors.is_empty(), "{:?}", config.errors);
+            for profile in TargetProfile::ALL {
+                let main = &config.profiles[&profile].modes["main"];
+                for (key, units) in [("alt-minus", Subtract(shrink)), ("alt-equal", Add(grow))] {
+                    let shell = &main.bindings[key].commands;
+                    assert_eq!(
+                        shell,
+                        &Shell::Cmd(CmdArgs::Resize {
+                            dimension: ResizeDimensionArg::Smart,
+                            units,
+                            window_id: None,
+                        }),
+                        "{profile:?} {key}"
+                    );
+                    assert!(keymap::is_relative_resize(shell));
+                }
+            }
+        }
     }
 
     #[test]

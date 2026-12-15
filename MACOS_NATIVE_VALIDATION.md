@@ -86,6 +86,22 @@ snapshot and zero binding events. The CLI control still moved focus and
 shutdown was clean. These observations do not isolate a daemon defect.
 The built-in keyboard follow-up above supersedes this initial result.
 
+### Default resize step
+
+**PASS for the embedded configuration and native layout.** The config
+test checked the signed resize amounts on all five profiles. The daemon
+smoke test read both embedded bindings over IPC with an empty temporary
+home and the mock backend. Both tests failed on the earlier 50-unit step.
+
+For the native trial, the authorized eb7b226 release loaded a byte-identical
+copy of the updated [default TOML](crates/aero-config/default-config.toml)
+from a temporary file. With two AppKit windows, `trigger-binding --mode
+main alt-equal` changed the widths from 900/900 to 1000/800 points.
+`alt-minus` returned them to 900/900. Reloading custom steps of +50 and
+−25 produced 950/850 and then 925/875. Each check required exact frames,
+the same native IDs and the same key window. The trial used CLI binding
+dispatch. Physical repeat was tested separately below.
+
 ### Continuous key repeat
 
 **PASS on [eb7b226](https://github.com/accolver/aerogrid/commit/eb7b226).**

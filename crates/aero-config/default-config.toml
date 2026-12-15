@@ -1,4 +1,4 @@
-# Default aerospace-rs configuration (100% verbatim upstream AeroSpace v2 parity).
+# AeroGrid defaults using AeroSpace v2 syntax.
 config-version = 2
 
 after-startup-command = []
@@ -44,8 +44,9 @@ gaps.outer.right =      0
     alt-shift-k = 'move up'
     alt-shift-l = 'move right'
 
-    alt-minus = 'resize smart -50'
-    alt-equal = 'resize smart +50'
+    # Set the shrink and grow steps independently. Each repeat uses the same step.
+    alt-minus = 'resize smart -100'
+    alt-equal = 'resize smart +100'
 
     alt-1 = 'workspace 1'
     alt-2 = 'workspace 2'

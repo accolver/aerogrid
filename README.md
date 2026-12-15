@@ -91,6 +91,22 @@ flowchart TB
 
 An unmodified upstream `~/.aerospace.toml` (`config-version = 1` or `2`) runs **verbatim** on macOS—including all 26 root keys, all 45 CLI commands, `cmd-h = []` shortcut swallowing, embedded shell expressions (`|`, `&&`, `||`, `;`), dynamic per-monitor `[gaps]`, `[key-mapping]`, `[workspace-to-monitor-force-assignment]`, and both modern (`if = "test ..."`) and legacy `[[on-window-detected]]` matchers.
 
+### Resize shortcuts
+
+By default, **Option–Minus** shrinks the focused tile and **Option–Equal** grows it by 100 points on macOS, subject to layout limits. Holding either shortcut repeats the same step.
+
+To change the step, edit these entries under `[mode.main.binding]` in `~/.aerospace.toml`. This example restores the 50-point step. You can use different amounts for each direction.
+
+```toml
+[mode.main.binding]
+alt-minus = 'resize smart -50'
+alt-equal = 'resize smart +50'
+```
+
+Run `aerospace reload-config` to apply the changes. If you have no config file, start with a copy of the [full default configuration](crates/aero-config/default-config.toml) to keep the other shortcuts. A user file replaces the embedded defaults.
+
+### Cross-platform overlays
+
 Users sharing one dotfile across macOS, Linux, and Windows can opt into cross-platform overlays—**validated across all five synthesized OS/backend profiles (`macos`, `linux/x11`, `linux/gnome`, `linux/kde`, `windows`) on every OS** so editing on macOS immediately catches typos in Linux or Windows sections:
 
 ```toml
