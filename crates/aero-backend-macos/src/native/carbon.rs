@@ -13,19 +13,20 @@ use crate::keymap::CarbonHotkeySpec;
 use crate::native::ffi::{
     CallNextEventHandler, EVENT_NOT_HANDLED_ERR, EventHandlerCallRef, EventHandlerRef,
     EventHotKeyID, EventHotKeyRef, EventRef, EventTypeSpec, GetApplicationEventTarget,
-    GetEventParameter, InstallEventHandler, IsSecureEventInputEnabled, K_EVENT_CLASS_KEYBOARD,
-    K_EVENT_HOT_KEY_PRESSED, K_EVENT_PARAM_DIRECT_OBJECT, OSStatus, RegisterEventHotKey,
-    RemoveEventHandler, TYPE_EVENT_HOT_KEY_ID, UnregisterEventHotKey,
+    GetEventKind, GetEventParameter, InstallEventHandler, IsSecureEventInputEnabled,
+    K_EVENT_CLASS_KEYBOARD, K_EVENT_HOT_KEY_PRESSED, K_EVENT_HOT_KEY_RELEASED,
+    K_EVENT_PARAM_DIRECT_OBJECT, OSStatus, RegisterEventHotKey, RemoveEventHandler,
+    TYPE_EVENT_HOT_KEY_ID, UnregisterEventHotKey,
 };
 
 const HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"AGRD");
 
-pub(crate) type HotkeyCallback = Arc<dyn Fn(u32, u64) + Send + Sync>;
+pub(crate) type HotkeyCallback =
+    Arc<dyn Fn(&CarbonHotkeySpec, Option<aero_platform::backend::RepeatPermit>) + Send + Sync>;
 
 struct ActiveHotKey {
     hk_ref: EventHotKeyRef,
-    binding_id: u32,
-    keymap_gen: u64,
+    spec: CarbonHotkeySpec,
 }
 
 /// Shared lookup table accessed strictly on the macOS Main Thread (both `replace_hotkeys` and
@@ -52,10 +53,11 @@ impl CarbonHotkeyManager {
             by_cookie: HashMap::new(),
         });
         let ctx_ptr = Box::into_raw(ctx);
-        let event_type = EventTypeSpec {
-            event_class: K_EVENT_CLASS_KEYBOARD,
-            event_kind: K_EVENT_HOT_KEY_PRESSED,
-        };
+        let event_types =
+            [K_EVENT_HOT_KEY_PRESSED, K_EVENT_HOT_KEY_RELEASED].map(|event_kind| EventTypeSpec {
+                event_class: K_EVENT_CLASS_KEYBOARD,
+                event_kind,
+            });
         let mut handler_ref: EventHandlerRef = std::ptr::null_mut();
         // SAFETY: Called on Main Thread; `ctx_ptr` remains alive until `shutdown()` removes the
         // Carbon event handler via `RemoveEventHandler` before reclaiming `ctx_ptr`.
@@ -63,8 +65,8 @@ impl CarbonHotkeyManager {
             InstallEventHandler(
                 GetApplicationEventTarget(),
                 carbon_hotkey_handler,
-                1,
-                &raw const event_type,
+                event_types.len(),
+                event_types.as_ptr(),
                 ctx_ptr.cast::<c_void>(),
                 &raw mut handler_ref,
             )
@@ -96,6 +98,7 @@ impl CarbonHotkeyManager {
         // Main Thread, so no concurrent access to `*self.ctx_ptr` can occur during this method.
         let ctx = unsafe { &mut *self.ctx_ptr };
 
+        super::repeat::cancel();
         // Unregister-before-clear (`TDD.md §7.3.4`).
         for active in ctx.by_cookie.values() {
             if !active.hk_ref.is_null() {
@@ -134,8 +137,7 @@ impl CarbonHotkeyManager {
                     cookie,
                     ActiveHotKey {
                         hk_ref,
-                        binding_id: spec.binding_id,
-                        keymap_gen: spec.keymap_gen,
+                        spec: spec.clone(),
                     },
                 );
             } else {
@@ -160,8 +162,9 @@ impl CarbonHotkeyManager {
         if !self.handler_ref.is_null() {
             // SAFETY: Removing handler on Main Thread guarantees Carbon will never invoke
             // `carbon_hotkey_handler` again before `ctx_ptr` is freed below.
-            unsafe {
-                let _ = RemoveEventHandler(self.handler_ref);
+            if unsafe { RemoveEventHandler(self.handler_ref) } != 0 {
+                // Carbon may still call the empty handler. Keep its context alive.
+                self.ctx_ptr = std::ptr::null_mut();
             }
             self.handler_ref = std::ptr::null_mut();
         }
@@ -224,16 +227,21 @@ unsafe extern "C" fn carbon_hotkey_handler(
         let matched = {
             // SAFETY: `user_data` is valid for the lifetime of the installed handler on Main Thread.
             let ctx = unsafe { &*user_data.cast::<CarbonHandlerContext>() };
-            ctx.by_cookie.get(&hk_id.id).map(|active| {
-                (
-                    Arc::clone(&ctx.on_hotkey),
-                    active.binding_id,
-                    active.keymap_gen,
-                )
-            })
+            ctx.by_cookie
+                .get(&hk_id.id)
+                .map(|active| (Arc::clone(&ctx.on_hotkey), active.spec.clone()))
         };
-        if let Some((on_hotkey, binding_id, keymap_gen)) = matched {
-            on_hotkey(binding_id, keymap_gen);
+        if let Some((on_hotkey, spec)) = matched {
+            // SAFETY: Carbon owns this non-null event for the duration of the main-thread
+            // callback. Reading the kind neither reenters the run loop nor transfers ownership.
+            match unsafe { GetEventKind(event) } {
+                K_EVENT_HOT_KEY_RELEASED => super::repeat::release(hk_id.id),
+                K_EVENT_HOT_KEY_PRESSED => {
+                    super::repeat::press(hk_id.id, &spec, &on_hotkey);
+                    on_hotkey(&spec, None);
+                }
+                _ => return EVENT_NOT_HANDLED_ERR,
+            }
             return 0;
         }
         // Dropped stale cookie from superseded mode (`H3`, `H7`).

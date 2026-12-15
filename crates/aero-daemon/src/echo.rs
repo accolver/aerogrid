@@ -309,6 +309,7 @@ pub enum GeometryState {
         req_rect: Rect,
         last_observed_rect: Option<Rect>,
         worker_acked: bool,
+        deferred_at: Option<SimInstant>,
         observed_matched: bool,
         settle_deadline: SimInstant,
         retry_deadline_us: u64,
@@ -449,6 +450,7 @@ impl GeometryEchoFsm {
             req_rect: req.req_rect,
             last_observed_rect: None,
             worker_acked: false,
+            deferred_at: None,
             observed_matched: false,
             settle_deadline: req.now.saturating_add_us(deadline_delta),
             retry_deadline_us: deadline_delta,
@@ -463,6 +465,52 @@ impl GeometryEchoFsm {
         entry.state = GeometryState::Hidden {
             expected_gen: tx_gen,
         };
+    }
+
+    /// An undersized AX readback at the right origin can reflect the old
+    /// screen's bounds until `AppKit` processes the display change. Keep the
+    /// original deadline so a late match cancels the single pending retry.
+    pub(crate) fn defer_macos_resize(
+        &mut self,
+        outcome: &ApplyOutcome,
+        tolerance: i32,
+        at: SimInstant,
+    ) -> bool {
+        let ApplyOutcome::Applied {
+            handle,
+            tx_gen,
+            observed_rect: rect,
+        } = outcome
+        else {
+            return false;
+        };
+        let Some(GeometryState::Applying {
+            expected_gen,
+            req_rect,
+            last_observed_rect,
+            worker_acked,
+            observed_matched,
+            deferred_at,
+            mismatch_count: 0,
+            ..
+        }) = self.windows.get_mut(handle).map(|entry| &mut entry.state)
+        else {
+            return false;
+        };
+        if *expected_gen != *tx_gen
+            || rect.x != req_rect.x
+            || rect.y != req_rect.y
+            || rect.width > req_rect.width
+            || rect.height > req_rect.height
+            || rects_within_tolerance(*rect, *req_rect, tolerance)
+        {
+            return false;
+        }
+        *deferred_at = Some(at);
+        *last_observed_rect = Some(*rect);
+        *worker_acked = true;
+        *observed_matched = false;
+        true
     }
 
     /// Reduces a worker [`ApplyOutcome`] with strict `tx_gen` gating (`gen < expected_gen` dropped).
@@ -891,10 +939,15 @@ fn observe_while_applying(
         req_rect,
         last_observed_rect,
         worker_acked,
+        deferred_at,
         observed_matched,
         ..
     } = &mut entry.state
     {
+        // Coalesced geometry may predate the worker reply processed in Lane 1.
+        if deferred_at.is_some_and(|at| now <= at) {
+            return GeometryObservationAction::Absorb;
+        }
         *last_observed_rect = Some(observed_rect);
         let req = *req_rect;
         let expected = *expected_gen;

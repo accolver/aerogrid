@@ -1,10 +1,518 @@
-# macOS native validation · 2026-12-14
+# macOS native validation · 2026-12-15
 
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
 
-**Scope:** The native measurements below cover PR #3. [PR #4](https://github.com/accolver/aerogrid/pull/4)
-changes journal cleanup, startup and watchdog handoff. Its automated checks and
-outstanding authorized Aqua trials are tracked in the [P0 recovery checklist](MACOS_TODO.md#p0--protect-windows-during-recovery).
+## Three physical displays
+
+The disposable foreground Aqua login on an M4 Pro running macOS 27.2.1
+(26B131) used an isolated TOML, socket and recovery journal. All displays
+were extended, landscape and unrotated. Coordinates below are global
+top-left logical points observed by the fixture in the original layout.
+
+| Screen | Scale | Full frame | AppKit visible frame |
+| --- | --- | --- | --- |
+| Built-in, primary | 2× | 0, 0, 1512, 982 | 0, 33, 1512, 949 |
+| External | 1× | 1512, 0, 2560, 1440 | 1512, 30, 2560, 1410 |
+| External | 2× | 4072, 0, 1920, 1080 | 4072, 30, 1920, 1050 |
+
+Temporary CoreGraphics configurations also placed the 1× panel at
+(−2560, 0), above the laptop at (0, −1440), and at (0, 0) as primary
+with the laptop at (−1512, 0). The helper used application-lifetime
+changes. Separate probes verified the original positions after exit.
+
+### Failures and fixes
+
+The baseline signed release `eb7b226` completed eight consecutive original
+layout trials before trial nine stopped during tile placement. A native
+tile on the third display measured 948×944 instead of 948×1033. Other
+arrangements exposed additional failures.
+
+| Finding | Evidence and resolution |
+| --- | --- |
+| Medium · incorrect AppKit indices | With the external display to the left, CLI reported 1,2,3 instead of AppKit’s 2,1,3. `0fe753a` carries each screen's original one-based index through spatial sorting and refresh. The regression reorders identical model names with unchanged geometry. |
+| High · hidden window exposed | A window parked at (1511,950) extended 743 points onto the right-hand display. `ad243c9` checks the final frame against every full display before committing the journal and chooses a clear edge. |
+| High · stacked screen clamp | Moving a 1268×1393 window above a shorter laptop to its lower edge left the window at (−1267,33) with height 949. The first fallback still caused resizing. `45980ac` uses an unobstructed source upper corner when both lower anchors are blocked. |
+| High · short transfer | AppKit traces showed repeated height 944 at y=38, the previous screen’s 982-point bottom, before the destination screen update. `4e11018` defers the existing single retry for an undersized macOS multi-screen readback at the requested origin. A queued stale echo found during independent review reproduced a missed retry. Only newer observations can cancel it. |
+
+Independent design and implementation reviews covered AppKit order, side
+Docks, Zoom, title-bar offsets, visible controls, WAL consistency and
+out-of-order geometry reports. Focused regressions failed before the fixes.
+The tests include simulated deadlines, late convergence, hiding and
+persistent constraints. The final release used the production sources at
+`4e11018`, harness `b7fb24e`, daemon SHA-256
+`1220340788923941b47cdd6dcd60f8c3998608327493daad5f1d7c7676347b83`.
+See [draft PR #5](https://github.com/accolver/aerogrid/pull/5).
+
+### Native results
+
+**PASS · 10/10 complete fixed-layout runs.** The final candidate ran
+`AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi`
+seven times in the original layout and once per alternate arrangement.
+Each run moved a six-window grid with an overlapping accordion child
+through screens 1→2→3→2→1→3→1. Native frames, per-screen placement,
+8-point gaps, focus, workspace assignment and AppKit indices agreed.
+
+**PASS · 20/20 forced crashes.** Each run crashed once with four windows
+parked and two visible controls, then again with all six parked. Across
+the ten runs, all 100 parked instances returned to exact original frames
+and the 20 visible controls matched their pre-crash frames. Every trial
+verified the watchdog, actual SIGKILL exit, journal removal and clean
+shutdown. The WAL matched fixture PIDs, IDs, monitor work areas and
+parked positions. No parked frame exposed more than one column on the
+combined desktop. These counts exclude earlier candidates and hot-plug.
+
+### Physical disconnection
+
+On `eb7b226`, removing the 1× display left both windows on the other
+screens reachable. The 2× external moved from x=4072 to x=1512 and back.
+Both native IDs, keyboard focus and CLI focus survived the round trip.
+
+**FAIL · reconnect after a crash.** In a separate trial the removed panel
+held one visible and one parked window. With the panel disconnected, the
+watchdog recovered after SIGKILL, all four title bars were reachable and
+the WAL disappeared. After reconnection the original hidden window was
+observed again at (4071,1408), its old parked position. The test verified
+four IDs but that alone missed the stranding. Do not count this as
+successful end-to-end recovery.
+
+**High · reproduced on the final release.** The stricter
+`AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug`
+regression (`34597f2`) failed as intended on the observed fault. It verified
+the journaled window and one-column exposure before disconnect. Two
+separate problems followed.
+
+1. While disconnected, the newly parked window actually measured
+   (−462,950,502,941) while its WAL target was (−2543,950). This leaves a
+   40-point strip. The observed width had changed since the plan.
+2. After SIGKILL that window returned to (1512,30,1920,952). The other
+   three visible frames stayed unchanged, the journal cleared, and the
+   daemon, recovery app and watchdog were gone before the reconnect prompt.
+   After reconnect the originally hidden window moved from (760,41,752,941)
+   to (4071,1408,2544,944). Only one column intersected the desktop. The
+   fixture detected the inaccessible window and failed. Both observations
+   are consistent with the system or application restoring per-display
+   positions. The precise source of the later move is unconfirmed.
+
+Both runs left the desktop empty after fixture cleanup. The original
+display positions and scales were verified again. **Do not sign off
+v1.0 for docking workflows.** Recovery with a static topology passed.
+A successful recovery while disconnected cannot guarantee reachability
+after a later display change. Persistent workspace reassignment during a
+live primary switch, side-Dock behavior and multi-display sleep remain open.
+
+### Verification
+
+- `cargo xtask check`, `cargo xtask security`, `cargo machete` and
+  `cargo xtask bundle-macos --release --out-dir <stage>` passed locally.
+  The release audit included linkage and inside-out signing. The security
+  gate reported cargo-audit and zizmor unavailable locally.
+- `cargo xtask diff-oracle --rust-only` passed 13 cases and three allowlist
+  entries. `cargo xtask diff-oracle --upstream-dir <a35cf19>` was blocked
+  by the Command Line Tools SDK missing Xcode’s SwiftUIMacros plugin.
+- The three LLVM coverage-instrumented libFuzzer targets ran 25,000 inputs
+  each with `-max_len=4096 -timeout=10` without a reported crash. This was
+  a short smoke run without AddressSanitizer.
+- Native logs and sanitized geometry snapshots were kept outside Git.
+  No latency or energy claims are inferred from the functional tests.
+
+## Sleep, keyboard and workspace stress
+
+The [fullscreen candidate](#fullscreen-candidate-results) stayed signed and
+unchanged on the same single-display M4 Pro. The SSH harness used the
+foreground disposable Aqua login, temporary TOML and private state. The
+interactive probes used a temporary AppKit fixture with instructions and
+notification counters. No system-wide keyboard monitoring was enabled.
+
+**Sleep and wake PASS for one observed cycle.** With one visible tile and one
+parked sibling on another workspace, `pmset sleepnow` produced workspace and
+display sleep notifications, screen lock, display and system wake and unlock.
+After the tester clicked the fixture, the server PID, workspace 2, both exact
+frames, journal identity and corner placement matched. AppKit and CLI focus
+agreed after that click. Focus immediately before the click was unmeasured.
+
+A subsequent workspace round trip failed a supplemental assertion requiring
+the parked window to retain its old width. Visiting workspace 1 expanded
+that window from 888 to 1784 points as the sole tile. It then parked at the
+same (1799,1137) origin with its new width. A control without sleep reproduced
+the change, restored both tiles on workspace 2 and drained the journal.
+The original combined script did not pass end to end.
+
+### Built-in keyboard follow-up
+
+**Physical shortcuts PASS for the tested sequence on b2f073e.** The tester
+used the built-in US keyboard. AeroSpace was absent. With permission, we
+temporarily quit Mouseless in the other login and Raycast in the test
+login. Both active keyboard handlers disappeared from the event tap list.
+The standalone AppKit field received J and Space in order and Carbon
+delivered Option–Shift–J.
+
+A fresh daemon with private bindings then emitted nine ordered
+`binding-triggered` events following the initial workspace snapshot.
+Option–Shift–J and K moved focus right and left in both AppKit and the CLI.
+Option–Shift–V stacked the two tiles vertically and B restored the exact
+side-by-side frames. Option–Shift–S entered service mode. Escape fired in
+service mode and returned to main. Command–H with `cmd-h = []` fired
+without an AppKit hide notification. Both tiles remained visible and
+the next J moved focus right. The two-second hold prompt for Option–Shift–R
+produced one event and one 16-point width increase. Balancing restored the
+tiles. See the [dedicated repeat trial](#continuous-key-repeat) below.
+
+| Active keyboard utilities | Option–Shift–J outcome |
+|---|---|
+| Both temporarily stopped | PASS twice in the full sequence |
+| Test Raycast reopened | PASS once with a new daemon |
+| Mouseless also reopened | PASS once with a new daemon |
+
+Both utilities returned to their original accounts and both handlers were
+visible again. The other login's Raycast stayed open throughout. The last
+two checks each verified a main-mode binding event and matching rightward
+focus. All three sessions shut down cleanly. The initial failure did not
+recur after restarting the utilities. This does not establish which utility,
+if either, caused it. No configuration or daemon changes were made.
+
+**Earlier blocked attempts.** The tester reported getting stuck at
+Option–Shift–J. Rightward focus did not converge in 90 seconds. A separate
+`trigger-binding --mode main alt-shift-j` control moved native and CLI focus
+correctly. A second process registering the same Carbon shortcut does not
+establish whether AeroGrid registered it, since AeroGrid uses nonexclusive
+registration. The guided retry saw the initial subscription event, no
+`binding-triggered` event, no matching J in the fixture's local key handler
+and no secure input at the checkpoints. Both J and the alternate
+Control–Option–Command–Y prompt expired without confirmed physical input
+during the retry. Physical delivery, repeat and empty-binding suppression
+remain open. No shortcut implementation change was justified by this evidence.
+
+**Guided follow-up on the same binary.** The tester confirmed Space and
+Option–Shift–J on the US layout. The temporary fixture recorded neither
+key locally and the connected subscriber received no binding event. With
+AeroGrid stopped, a standalone AppKit control received Start and both Skip
+button actions. Installing the Carbon handler and registering Option–Shift–J
+both returned success, but no callback was observed. A second standalone
+control with an editable field received one local key-down (Space) and
+modifier changes. The expected J followed by Space was absent. The control
+recorded only test outcomes and counts, without saving field contents.
+
+A fresh daemon and temporary bindings then exercised prompts for Space, J,
+Option–Shift–J, Option–Shift–V, Control–Option–Command–Y and Option–Shift–S.
+All six ended with Skip. The subscriber received its initial workspace
+snapshot and zero binding events. The CLI control still moved focus and
+shutdown was clean. These observations do not isolate a daemon defect.
+The built-in keyboard follow-up above supersedes this initial result.
+
+### Default resize step
+
+**PASS for the embedded configuration and native layout.** The config
+test checked the signed resize amounts on all five profiles. The daemon
+smoke test read both embedded bindings over IPC with an empty temporary
+home and the mock backend. Both tests failed on the earlier 50-unit step.
+
+For the native trial, the authorized eb7b226 release loaded a byte-identical
+copy of the updated [default TOML](crates/aero-config/default-config.toml)
+from a temporary file. With two AppKit windows, `trigger-binding --mode
+main alt-equal` changed the widths from 900/900 to 1000/800 points.
+`alt-minus` returned them to 900/900. Reloading custom steps of +50 and
+−25 produced 950/850 and then 925/875. Each check required exact frames,
+the same native IDs and the same key window. The trial used CLI binding
+dispatch. Physical repeat was tested separately below.
+
+### Continuous key repeat
+
+**PASS on [eb7b226](https://github.com/accolver/aerogrid/commit/eb7b226).**
+The separately staged release daemon had SHA-256
+`5f96c286479f5a8b15e4c52833ed33dcdc13c23871f235bc838a6d7fb9601ee1`.
+The tester granted Accessibility to that build in the disposable account.
+All trials used the same signature and built-in US keyboard. Both Raycast
+and Mouseless had been restored. Only single relative resize bindings
+repeat. This is an intentional [macOS extension](TDD.md#13-upstream-aerospace-practices-preserved-vs-intentional-divergence-allowlist).
+
+| Input with two balanced 888-point windows | Binding events | Final left / right widths |
+|---|---:|---:|
+| Hold Option–Shift–R | 37 | 1036 / 740 |
+| Hold Option–Shift–Right Arrow | 37 | 1036 / 740 |
+| Brief Option–Shift–R tap | 1 | 892 / 884 |
+| Switch to service mode while holding Option–Shift–R | 5 | 908 / 868 |
+| Release only Shift during Option–Shift–Right Arrow | 24 | 984 / 792 |
+
+Temporary guided probes `rep12.py` and `stop12.py` used the daily harness,
+`resize width +4`, a verified live subscription and fresh AppKit frames.
+Each of the first two holds received a release cue after three seconds.
+The divider moved 148 points in each trial, with the eight-point gap unchanged. No additional dispatch
+arrived after the mode switch. The modifier trial stabilized before the
+end of the hold. Each trial restored balanced frames and the sessions
+shut down cleanly. Counts include human reaction time. They do not measure
+latency from physical release or promise an exact rate.
+
+The initial regression caught unconditional repeat eligibility. Tests now
+cover five synthesized profiles, exact simulated resize geometry, duplicate,
+canceled and expired ticks, stale mode and registration, lock handling and
+stale timers. Independent review identified an overflow case where a repeat
+evicted a session lock. The new FIFO test failed before the fix and passed
+afterward. The reviewer verified the fix and the additional cancellation tests.
+
+Local checks passed with `cargo xtask check`, `cargo xtask security`,
+`cargo machete`, `cargo xtask diff-oracle --rust-only` and
+`cargo xtask bundle-macos --release --out-dir "$STAGE"`. The three seeded
+coverage-guided fuzz targets completed 25,000 runs each without a crash.
+The local Swift comparison requires full Xcode. The installed Command Line
+Tools lack SwiftUIMacros. The [CI Swift job](https://github.com/accolver/aerogrid/actions/runs/49581423288/job/152673765338)
+was queued when these results were recorded. Local security checks skipped
+cargo-audit and zizmor, which passed in the [CI security run](https://github.com/accolver/aerogrid/actions/runs/49581423311).
+
+The [native runbook](tests/e2e/macos/README.md) passed on the same signed
+build. The hosted probe verified two native IDs and independent withdrawal.
+Ten runs of `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh`
+restored both original frames after SIGKILL in every trial. Two more runs
+with `--daily` passed 14/14 groups each. The final desktop check found no
+test windows or processes. The daemon hash matched the staged build.
+
+**Original failure on b2f073e.** The built-in keyboard and US layout
+were unchanged. Raycast and Mouseless remained running. With two balanced
+tiles, the temporary main-mode bindings `alt-shift-r` and `alt-shift-right`
+each ran `resize width +4`. The fixture displayed a release cue three seconds
+after the first binding event and sampled frames for two more seconds.
+The daemon trial did not measure physical release times.
+
+| Native check | Observed result |
+|---|---|
+| Plain Right Arrow in AppKit | One down, 106 repeat events and one up in 3.928 s. First repeat after 417 ms, median interval 33.3 ms. |
+| Option–Shift–R | One binding event, one four-point resize. |
+| Option–Shift–Right Arrow | One binding event, one four-point resize. |
+| Same arrow chord registered directly in a temporary Carbon app with AeroGrid stopped | The first attempt timed out without input. The retry measured 3.845 s from press to release with no intervening press. |
+
+Both AeroGrid trials changed the widths from 888/888 to 892/884 points,
+kept the eight-point gap and returned to 888/888 after balancing. The
+subscription and native frames agreed. Both test apps exited cleanly.
+
+The [original Carbon handler](https://github.com/accolver/aerogrid/blob/b2f073e/crates/aero-backend-macos/src/native/carbon.rs)
+dispatched on hotkey press without scheduling additional commands while held. The standalone result explains the single dispatch on this Mac.
+The pinned upstream source also uses a key-down handler. No live upstream
+comparison was performed for this test, so parity remains undetermined.
+
+### Workspace stress
+
+**Stress PASS.** Run
+`AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --stress`
+with [18fa105](https://github.com/accolver/aerogrid/commit/18fa105).
+The final run verified 1,040 transitions plus the initial subscription
+snapshot, including event type, previous and current workspace. All 20
+batches converged to the original two native IDs and exact frames with
+matching AppKit and CLI focus. Each batch included a separately observed
+park and return, CLI mode changes, 8→24→8 point horizontal gaps and an
+invalid reload that preserved 24 points. Only batch boundaries and explicit
+parking checks sampled native geometry. Shutdown left no journal or test process.
+
+An earlier probe incorrectly required deletion of the running journal.
+The captured snapshot had zero entries. The test checks for no outstanding
+entries while running and requires deletion at shutdown. The first full
+exploratory run also reported zero leaked bytes via `leaks` after 20 batches.
+Independent review prompted convergence checks before reload and complete
+event tuple validation. `cargo xtask check`, `cargo xtask security` and
+`cargo machete` passed after the final test edit.
+
+**Rapid-switch crash checks PASS, 10/10.** A supplemental
+`python3 -Bu burstcrash.py "$work"` probe used the daily session and
+launched a fresh daemon and fixture per trial. After 12 rapid round trips,
+it checked both journaled corners, the watchdog child and server identity.
+Five SIGKILLs while parked left two entries each at the first post-exit
+sample. Five more followed a return command without waiting for convergence.
+All five of those samples already contained zero entries, so they cannot
+establish a crash mid-write. Each exit was −9. All 20 windows matched the
+original native IDs and exact frames with no journal and clean teardown.
+Observed kill through two fresh matching samples took 323–333 ms while
+parked and 224–226 ms after return, including polling. Private logs and
+snapshots were retained outside Git.
+
+## Native lifecycle follow-up
+
+On the same isolated Apple M4 Pro and PR #4 binary, 12 cycles of launching,
+tiling and terminating an additional two-window app left exactly the original
+two native IDs each time. Three more refused-restore trials with the
+[extended fixture](https://github.com/accolver/aerogrid/commit/3bd97a1) recorded
+two move and two resize notifications for the parked control. Its move count
+advanced to three on unhide and remained three through watchdog replay,
+manual refusal and retry. No further resize notifications occurred. This
+covers changes reported by AppKit, not every possible compositor event.
+
+**Native fullscreen ordering FAIL on f238c12.** With four equal tiles A, B,
+C, D, focus A then B. After B enters and exits native fullscreen, AeroGrid
+produced A, C, D, B. The focused window moved from x=458 to x=1350 in an
+1800-point workspace. The pinned AeroSpace source in
+[MacWindow.swift](https://github.com/nikitabobko/AeroSpace/blob/a35cf19/Sources/AppBundle/tree/MacWindow.swift#L222-L257)
+reinserts B after the remaining most recently used tile A. In the two-window
+case that same rule puts a returning left window on the right. That behavior
+is expected.
+
+The daemon previously appended every tiled return at the root. The
+[macOS change](https://github.com/accolver/aerogrid/commit/b2f073e)
+uses the live tiling tree when handling notifications, reconciliation and
+command completion. The four-tile L4 test failed before the fix and passed
+afterward. Independent review identified an intervening floating focus case,
+also reproduced before correction, and empty branches during traversal.
+The targeted command was `cargo test -p aero-daemon --test l4_adversarial macos_fullscreen_exit`.
+
+The separately staged release daemon SHA-256 is
+`a6fe9a76a73a58cecf69cab0213dc431bc02ffae2c7e812316d6ca38b112ef48`.
+The initial `--lifecycle` launch exited 2 because the new signature lacked
+Accessibility trust. After manual authorization, I verified the unchanged hash
+and strict signature in the disposable foreground session.
+
+### Fullscreen candidate results
+
+**Native fullscreen ordering PASS, 2/2.** The [fixed daemon](https://github.com/accolver/aerogrid/commit/b2f073e)
+passed both [lifecycle runs](tests/e2e/macos/lifecycle.py) on the M4 Pro, macOS
+27.2.1, one 1800 × 1169 point display at 2× with work area (0,39,1800,1130).
+B returned after A. All four original frames and workspace memberships matched.
+AppKit and CLI focus agreed. Only B reported entry and exit callbacks. The
+two lifecycle runs also completed 24 launch and termination cycles with no
+stale or lost window IDs.
+
+| Same signed release daemon | Result | Evidence |
+|---|---|---|
+| WindowServer | PASS | The adapter saw both AppKit IDs and independent withdrawal of one. |
+| Everyday | PASS | 14/14 twice, including the nested overlapping grid and exact gap changes through zero. |
+| Strict recovery | PASS | 10/10 forced crashes. Independent replay of saved evidence matched all 20 fixture IDs, PIDs, original and restored rectangles, journal targets (1799,1137), 8-point inner gaps and workspace events 1 then 2. The harness required the watchdog, exit −9 and journal removal. |
+| Refused restore | PASS | 3/3 with post-exit refusals, byte-preserved evidence and exact retry. No extra control move or resize notifications. |
+| Stalled unhide | PASS | 3/3 including damaged copies, responsive controls, journal retention through SIGKILL and exact restoration. |
+| Partial replay | PASS | Three trials with [0c405eb](https://github.com/accolver/aerogrid/commit/0c405eb). A 40-point user move survived all phases. The stopped process produced two failures and two visible skips, then retry skipped all four visible windows and cleared the private journal. After termination two stale PID and two visible skips were recorded. |
+| Identity faults | PASS | One supplemental run used WalDocument::seal on private copies of a real four-entry fixture journal. Unknown boot identity preserved all four entries. Zero process start time gave two failures and two visible skips. Incrementing the recorded start time by one gave two stale skips and two visible skips. No user frame or notification counter changed. This simulates a mismatch, not actual kernel PID reuse. |
+| Accessibility denial | PASS | A direct SSH launch of the inner executable with --recover-only and --no-ax-prompt returned 2, reported two failures and left a private journal byte-identical. LaunchServices trust remained enabled. |
+| CLI timing | PASS | 200 launches per command. Median and nearest-rank p95 were 2.09 and 3.24 ms for list-modes --current, 2.88 and 3.90 ms for workspace 2. Both p95 results met the <5 ms target. |
+| Existing journal write failure | PASS | [Three final runs](https://github.com/accolver/aerogrid/commit/d270391) denied file creation only in a private journal directory. Ten observations per run preserved the bytes, frames and counters. Restoring writes allowed a newer two-entry journal. After return only the hidden sibling remained recorded. The replay phases also passed in each run. |
+| Auxiliary windows | PASS | [Two final lifecycle runs](https://github.com/accolver/aerogrid/commit/eefccf8) confirmed a visible attached sheet and popover left only two tiles. A utility panel was independently identified as floating. No tile moved or resized during any presentation or dismissal. Fullscreen and churn passed again in both runs. |
+| Real application | PASS | Two private disposable TextEdit documents and two fixture windows tiled as a four-column row. Independent WindowServer bounds for both documents matched, parked, then returned exactly. Only the test documents and the newly launched instance were closed. |
+| Hung application | PASS | A second process gained verified focus and resized by 64 points in about 140 ms while the first remained stopped. Both pairs balanced after resume. Single supplemental trial, including command and polling overhead. |
+
+**Timing and memory.** Ten separate timed trials on the same binary measured median
+startup through two stable tiled observations at 926 ms, command through observed
+parking at 117 ms and SIGKILL request through exact frames and absent journal at
+236 ms (229–346 ms). These are observed completion times including 100 ms polling,
+not internal processing times. The timed trials supplement the strict ten above.
+
+Process CPU time divided by elapsed time over 90 seconds measured 0.0885% with
+two windows and 0.0887% empty. Both samples met the 0.1% threshold. With 0.01 s
+CPU resolution and earlier over-budget runs, more sampling is warranted.
+Physical footprint was 13.8 MB in each vmmap summary. A single macOS leaks scan
+reported zero leaked bytes. Neither measurement replaces a direct private-memory
+measurement or the 24-hour soak.
+
+Independent reviews of the replay and auxiliary tests prompted a post-return
+journal check and stricter control move and resize assertions. The local gates
+passed again after these edits. The daemon was unchanged throughout these trials.
+
+Run the commands in [release commands and evidence](#release-commands-and-evidence)
+against the new staging directory, plus `--lifecycle` and `--partial-replay` as
+described in the [runbook](tests/e2e/macos/README.md). Local evidence is stored
+under `target/native-evidence/fullscreen`. The supplemental local probes were
+`metrics.py`, `timing.py`, `hung.py`, `documents.py` with `bounds.swift`, and
+`identity_check.py` with `identity.rs`. The denied direct launch used
+`--recover-only --no-ax-prompt` with a private socket, copied journal and status file.
+The supplemental scripts are outside the committed harness. Do not publish the raw logs.
+
+
+### Local verification of the fullscreen change
+
+`cargo xtask check`, `cargo xtask security` with installed tools, and
+`cargo machete` passed. The release bundle passed signature and linkage audits.
+Using the local Apple Silicon Rust compiler, I built the repository's three
+libFuzzer targets in a temporary copy against the working crates with LLVM
+sancov-module, level 3, inline 8-bit counters, PC tables and comparison tracing.
+After 25,000 seeded warmup runs per target, `-max_total_time=60 -max_len=4096 -timeout=10`
+completed 420,646 shell parser, 319,293 config parser and 900,547 IPC frame
+iterations without a reported crash. This short coverage-guided run used no
+address sanitizer and does not close the extended fuzz or soak gates.
+
+## PR #4 release build
+
+Tested [f238c12](https://github.com/accolver/aerogrid/commit/f238c12c7153e190cb39e13077318ada5522d4e1)
+on Apple M4 Pro, macOS 27.2.1 (26B131), one 1800 × 1169 display at 2×.
+The foreground disposable login used private configuration, socket and journal paths.
+The release daemon SHA-256 was `204fee7f9d3ee07929eaa46c6f7f46ee9a539bbb73b1b0d8541b3af03f7b1beb`.
+The CLI, watchdog and daemon matched the staged copies. The signed app stayed unchanged
+after manual authorization. [PR #5](https://github.com/accolver/aerogrid/pull/5) adds harness changes only.
+
+| Check | Result | Observation |
+|---|---|---|
+| WindowServer | PASS | Both native IDs found. First withdrew while the other stayed visible. Repeated from private state after a temporary-directory sandbox warning. |
+| Refused restore | PASS | 3/3 using [d7d2712](https://github.com/accolver/aerogrid/commit/d7d2712b135713d2b78754687f66f2a57bcfa5cf). Each trial observed new refusals in all three phases and successful retry. |
+| Strict SIGKILL | PASS | 10/10. Independently checked native ID and PID pairs, subscription events for 1 and 2, journal targets and restore rectangles, and exact restoration of 20/20 windows. No manual intervention, remaining journals or stranded fixtures. |
+| Everyday suite | PASS | 14/14 twice, including nested accordions, focus, tiling, reload, minimize and graceful exit. |
+| Local gates | PASS | Eight focused recovery tests, workspace checks, security with installed tools, machete, release packaging and Rust oracle (13 cases). [Swift comparison passed on CI for d7d2712](https://github.com/accolver/aerogrid/actions/runs/49564979030/job/152614595045). |
+
+### Live gap reloads
+
+The grid group passed in an additional 14/14 everyday run. A final focused
+rerun also verified exact original frame restoration after review. The four
+native IDs stayed fixed. In the first focused run on a (0,39,1800,1130)
+work area, horizontal and vertical gaps changed from 8 to 24 and 16 points,
+with left/top/right/bottom margins of 12/14/18/20. Removing just the inner gaps
+left 8-point margins. With all six values zero, both rows met at x=900 and
+both columns met at y=604 with no gap or overlap. The outer bounds ran from
+(0,39) to (1800,1168), including the platform's separate one-point bottom
+reservation. All changes used temporary TOML and live reload.
+
+### Refusal evidence
+
+All three trials yielded the same observations. Both windows started at (8,47,888,1023)
+and (904,47,888,1023). The journal recorded matching native handles, fixture PID
+and original frames. Both parked at (1799,1047). Each control returned exactly
+to its saved frame before the crash. In the first run the target returned to
+(8,47,888,1023) and the control remained at (904,47,888,1023).
+
+| Checkpoint | Total refused writes | After daemon exit | Journal |
+|---|---:|---:|---|
+| Armed | 0 | 0 | Sequence 1, both windows |
+| Before SIGKILL | 2 | 0 | Sequence 2, only the refused target |
+| Watchdog finished | 3 | 1 | Byte-identical to pre-kill |
+| Manual attempt | 4 | 2 | Byte-identical, one failure and zero restores |
+| Obstruction removed and retried | 4 | 2 | Absent, one restoration and zero failures |
+
+The pre-kill counters come from the last frame sample. A watchdog that writes
+before the post-exit marker appears could cause an inconclusive failure. The
+test requires fresh post-exit evidence and never counts that case as success.
+
+### Other recovery faults and release performance
+
+- **Stalled unhide PASS, 3/3** on [4612d76](https://github.com/accolver/aerogrid/commit/4612d76). Four Cocoa windows across two PIDs. Truncated and checksum-invalid private copies produced distinct verification errors, zero recovery counts and no byte changes. With one process stopped, two fresh reports showed the responsive pair at its original frames. Only the stopped pair remained journaled through SIGKILL. On resume all four frames matched exactly and the journal disappeared. An earlier single-client probe also passed 3/3. A queued AX write may complete after resume. Sampling cannot establish continuous immobility between reports.
+- **Startup refusal PASS, 1/1.** A local extension of the refusal trial relaunched the same bundle on the private socket with one unresolved entry. Startup reported incomplete recovery, exited and left the journal byte-identical. The refusal count rose from four to five. Removing the obstruction allowed recovery. The work area in this later run extended to y=1169, with the expected parked y=1137.
+- **Write obstruction PASS, 1/1.** A directory at the private WAL destination blocked replacement. Both frames stayed visible in five consecutive checks after switching. Removing the obstruction allowed normal parking and return. This case did not exercise disk exhaustion or an existing valid journal.
+- **Shutdown handoff PASS, 3/3 sampled outcomes.** With the fixture stopped during workspace return, SIGTERM led to SIGABRT as designed for the 1200 ms worker deadline. The WAL survived process exit. Resuming the fixture led to exact automatic recovery and cleanup. Two timed repetitions verified the watchdog child, measured 1.213 and 1.215 seconds to termination and checked four further observation pairs for late parking. The exact instant of watchdog launch relative to kernel termination was not instrumented.
+- **CLI PASS.** On the same release build with two fixtures, 200 fresh processes per query gave median and nearest-rank p95 of 2.45 and 4.35 ms for `list-modes --current`, 2.93 and 3.34 ms for `workspace 2`. Each switch was followed by an untimed return. Both met the <5 ms p95 budget. This measures CLI completion, not native convergence.
+- **Idle CPU FAIL.** Two 60-second samples using process CPU time divided by elapsed time gave 0.116% with two windows and 0.149% empty versus <0.1%. CPU time resolution was 0.01 seconds. Physical footprint was 13.8 MB in both vmmap summaries. Direct private memory and long-term growth remain unverified.
+
+Independent review prompted fresh control samples, immediate failure on missing or malformed journal reads during unhide, and distinct refusal evidence per attempt. The native tests above exercised those checks. No production code changed. Daily-driver sign-off remains open.
+
+### Release commands and evidence
+
+Run the desktop commands only in the [isolated session](tests/e2e/macos/README.md).
+The staged directory is supplied through `AEROSPACE_E2E_APP_DIR`. Local evidence
+is under `target/native-evidence/pr4` and excluded from Git.
+
+```sh
+cargo xtask bundle-macos --release --out-dir "$STAGE"
+cargo test -p aero-backend-macos -p aero-daemon recovery_evidence
+cargo xtask check
+cargo xtask security
+cargo machete
+cargo xtask diff-oracle --rust-only
+cargo build --locked -p aero-backend-macos --example observe_fixture
+bash tests/e2e/macos/build_fixture.sh "$work"
+python3 -B tests/e2e/macos/hosted.py "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" ./observe_fixture
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --refused-restore
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --stalled-unhide
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --daily
+```
+
+The private archive includes the supplemental scripts and logs. With a freshly built fixture
+and `PYTHONPATH=tests/e2e`, invocations included `python3 -Bu probe.py "$work" perf`,
+`python3 -Bu writefail.py "$work"` and `python3 -Bu handoff2.py "$work" stall`.
+The startup probe used the same arguments as refused_restore.py. These local probes are
+separate from the committed, repeatable harness modes.
+
+## Historical results · PR #3 debug build (2026-12-14)
+
+The remaining sections describe earlier builds. See the [current checklist](MACOS_TODO.md)
+for outstanding recovery, hardware and performance work.
 
 **The revised debug build passed 10/10 strict crash trials and 14/14 everyday groups twice.** All 20 windows returned to their exact pre-switch frames without intervention. Daily-driver sign-off remains open because idle CPU exceeded budget, recovery risks need further investigation and physical hotkeys and lifecycle cases remain unverified.
 

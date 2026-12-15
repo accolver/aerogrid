@@ -110,6 +110,9 @@ pub fn normalize_macos_monitors(raw: &[RawMacOsDisplay]) -> Vec<MonitorInfo> {
                 work_area,
                 coord_space: CoordSpace::Logical,
                 scale_factor: scale,
+                appkit_screen_index: u32::try_from(idx + 1)
+                    .ok()
+                    .and_then(std::num::NonZeroU32::new),
                 tiling_height_inset: 1,
             }
         })
@@ -255,7 +258,7 @@ pub fn compute_park_position(
     }
 }
 
-/// Upstream corner anchor before the standard title-bar adjustment in `MacOsEngine::plan_corner_park_position` (`C3`).
+/// Corner planner using a one-point fallback for unknown title-bar height (`C3`).
 #[must_use]
 pub fn plan_macos_corner_park_position(
     monitor: &MonitorInfo,
@@ -263,14 +266,107 @@ pub fn plan_macos_corner_park_position(
     window_size: Size,
     app_id: &str,
 ) -> Point {
-    let corner = all_monitors
+    plan_with_inset(monitor, all_monitors, window_size, app_id, 1)
+}
+
+pub(crate) fn plan_with_inset(
+    monitor: &MonitorInfo,
+    all_monitors: &[MonitorInfo],
+    window_size: Size,
+    app_id: &str,
+    inset: i32,
+) -> Point {
+    let preferred = all_monitors
         .iter()
         .position(|m| m.id == monitor.id)
         .or_else(|| all_monitors.iter().position(|m| m.rect == monitor.rect))
         .map_or(OptimalHideCorner::BottomRight, |idx| {
             compute_optimal_hide_corner(idx, all_monitors).corner
         });
-    compute_park_position(corner, monitor.work_area, window_size, app_id)
+    let zoom = app_id == ZOOM_BUNDLE_ID;
+    let anchor = |screen: &MonitorInfo, corner| {
+        let area = screen.work_area;
+        let mut point = compute_park_position(corner, area, window_size, app_id);
+        if !zoom {
+            point.y = area.bottom().saturating_sub(inset).max(area.y);
+        }
+        point
+    };
+    let initial = anchor(monitor, preferred);
+    if all_monitors.len() < 2 || window_size.width <= 0 || window_size.height <= 0 {
+        return initial;
+    }
+    // Probe points can miss a short overlap. Check the final title-bar-adjusted
+    // frame. Even a single extra column on a lower screen can cause AppKit to
+    // relocate the window and invalidate the recorded recovery position.
+    let spill = |screen: &MonitorInfo, point: Point| {
+        let frame = Rect::new(point.x, point.y, window_size.width, window_size.height);
+        all_monitors.iter().fold(0_i64, |total, other| {
+            let r = other.rect;
+            let allowed = i32::from(!zoom && r == screen.rect);
+            let width = frame
+                .right()
+                .min(r.right())
+                .saturating_sub(frame.x.max(r.x));
+            let height = frame
+                .bottom()
+                .min(r.bottom())
+                .saturating_sub(frame.y.max(r.y));
+            let excess = i64::from(width.saturating_sub(allowed).max(0)) * i64::from(height.max(0));
+            total.saturating_add(excess)
+        })
+    };
+    if spill(monitor, initial) == 0 {
+        return initial;
+    }
+    // A shorter destination can shrink the frame. Keep ordinary windows
+    // on the source display when only its upper edge has clearance.
+    if !zoom && window_size.height <= monitor.work_area.height {
+        let alternate = match preferred {
+            OptimalHideCorner::BottomRight => OptimalHideCorner::BottomLeft,
+            OptimalHideCorner::BottomLeft => OptimalHideCorner::BottomRight,
+        };
+        let other = anchor(monitor, alternate);
+        if spill(monitor, other) == 0 {
+            return other;
+        }
+        for corner in [preferred, alternate] {
+            let candidate = Point::new(anchor(monitor, corner).x, monitor.work_area.y);
+            if spill(monitor, candidate) == 0 {
+                return candidate;
+            }
+        }
+    }
+    // Prefer the source screen, then an outside edge (less susceptible
+    // to a late change in window size), then the nearest anchor. If every
+    // corner is obstructed, minimize exposed area with a stable tie break.
+    let min_x = all_monitors.iter().map(|m| m.rect.x).min();
+    let max_x = all_monitors.iter().map(|m| m.rect.right()).max();
+    all_monitors
+        .iter()
+        .flat_map(|screen| {
+            [
+                OptimalHideCorner::BottomLeft,
+                OptimalHideCorner::BottomRight,
+            ]
+            .map(|corner| (screen, anchor(screen, corner)))
+        })
+        .min_by_key(|(screen, p)| {
+            let distance = u64::from(p.x.abs_diff(initial.x)) + u64::from(p.y.abs_diff(initial.y));
+            (
+                spill(screen, *p),
+                screen.id != monitor.id,
+                Some(
+                    p.x.saturating_add(window_size.width)
+                        .saturating_sub(i32::from(!zoom)),
+                ) != min_x
+                    && Some(p.x.saturating_add(i32::from(!zoom))) != max_x,
+                distance,
+                p.x,
+                p.y,
+            )
+        })
+        .map_or(initial, |(_, point)| point)
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -294,6 +390,7 @@ mod tests {
             work_area,
             coord_space: CoordSpace::Logical,
             scale_factor: 2.0,
+            appkit_screen_index: None,
             tiling_height_inset: 1,
         }
     }

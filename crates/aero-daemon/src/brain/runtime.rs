@@ -1126,7 +1126,9 @@ impl FifoPlatformEventSink {
     fn is_coalescable_noise(ev: &PlatformEvent) -> bool {
         matches!(
             ev,
-            PlatformEvent::PointerMoved { .. } | PlatformEvent::WindowGeometryObserved { .. }
+            PlatformEvent::PointerMoved { .. }
+                | PlatformEvent::WindowGeometryObserved { .. }
+                | PlatformEvent::HotkeyRepeat { .. }
         )
     }
 
@@ -1264,6 +1266,36 @@ impl FifoPlatformEventSink {
 #[cfg(test)]
 mod fifo_sink_tests {
     use super::*;
+
+    #[test]
+    fn mac_repeat_cannot_evict_session_lock() {
+        let sink = FifoPlatformEventSink::new();
+        sink.push(PlatformEvent::SessionLocked { at: SimInstant(1) });
+        for epoch in 1..MAX_FIFO_OVERFLOW_EVENTS {
+            sink.push(PlatformEvent::FullRefreshRequested {
+                epoch: epoch as u64,
+            });
+        }
+        sink.push(PlatformEvent::HotkeyRepeat {
+            binding_id: 1,
+            mode: "main".to_owned(),
+            registration: None,
+            at: SimInstant(2),
+            permit: aero_platform::backend::RepeatPermit::default(),
+        });
+        let guard = sink
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let FifoSinkState::Buffering(buf) = &*guard else {
+            panic!("unexpected attached state")
+        };
+        assert!(matches!(
+            buf.front(),
+            Some(PlatformEvent::SessionLocked { .. })
+        ));
+        assert_eq!(buf.len(), MAX_FIFO_OVERFLOW_EVENTS);
+    }
 
     #[tokio::test]
     async fn fifo_sink_preserves_strict_causal_order_when_inbox_is_full() {

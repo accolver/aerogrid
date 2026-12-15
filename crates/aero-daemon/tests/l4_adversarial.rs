@@ -34,6 +34,7 @@ fn test_monitor(id: &str, x: i32, w: i32, h: i32, scale: f64) -> MonitorInfo {
         work_area: Rect::new(x, 0, w, h),
         coord_space: CoordSpace::Logical,
         scale_factor: scale,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     }
 }
@@ -1717,6 +1718,7 @@ async fn runtime_reload_config_dynamically_starts_and_stops_auto_reload_watcher(
                 work_area: Rect::new(0, 0, 1920, 1080),
                 coord_space: CoordSpace::Logical,
                 scale_factor: 1.0,
+                appkit_screen_index: None,
                 tiling_height_inset: 0,
             }],
             read_only: false,
@@ -2509,6 +2511,7 @@ async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_resto
                 work_area: Rect::new(0, 25, 1920, 1055),
                 coord_space: CoordSpace::Logical,
                 scale_factor: 2.0,
+                appkit_screen_index: None,
                 tiling_height_inset: 1,
             }],
             read_only: false,
@@ -5698,6 +5701,7 @@ fn v04_x11_native_fullscreen_hides_with_wal_and_preserves_background_fullscreen(
         work_area: Rect::new(0, 32, 1920, 1048),
         coord_space: CoordSpace::Physical,
         scale_factor: 1.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let mut brain = DaemonBrain::new(
@@ -5865,6 +5869,7 @@ fn v04_x11_ewmh_desktops_workarea_external_requests_and_minimized_targeting() {
         work_area: Rect::new(0, 28, 1920, 1052),
         coord_space: CoordSpace::Physical,
         scale_factor: 1.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let mut brain = DaemonBrain::new(
@@ -6027,6 +6032,7 @@ fn v04_x11_ewmh_desktops_workarea_external_requests_and_minimized_targeting() {
         work_area: Rect::new(1920, 0, 1920, 1080),
         coord_space: CoordSpace::Physical,
         scale_factor: 1.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let t = clock.advance_ms(1);
@@ -6224,6 +6230,7 @@ fn v04_x11_user_drag_pointer_swap_and_ungated_use_physical_preset_propagation() 
         work_area: Rect::new(0, 0, 1920, 1080),
         coord_space: CoordSpace::Physical,
         scale_factor: 1.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let mut brain = DaemonBrain::new(
@@ -6381,6 +6388,7 @@ fn v04_post_review_drag_hide_minimize_readonly_lock_and_minimized_floating() {
         work_area: Rect::new(0, 0, 1920, 1080),
         coord_space: CoordSpace::Physical,
         scale_factor: 1.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let mut brain = DaemonBrain::new(
@@ -6759,6 +6767,7 @@ fn l4_wayland_bridge_reconnected_lock_unlock_prunes_closed_and_rehides_inactive_
         work_area: Rect::new(0, 32, 1920, 1048),
         coord_space: CoordSpace::Logical,
         scale_factor: 2.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let parsed = parse_config_str(
@@ -6875,6 +6884,7 @@ fn l4_wayland_xwayland_logical_tolerance_and_500ms_async_configure_deadline() {
         work_area: Rect::new(0, 0, 1920, 1080),
         coord_space: CoordSpace::Logical,
         scale_factor: 2.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let mut brain = DaemonBrain::new(
@@ -7331,4 +7341,271 @@ fn l4_wayland_fullscreen_floating_restores_float_bridge_reconnect_batches_and_st
         "BridgeReconnected with 3 new windows MUST emit exactly 1 batched ShowAndMove (`R2-H3`)"
     );
     brain.world().assert_invariants(true, true);
+}
+
+#[test]
+fn macos_fullscreen_exit_inserts_after_remaining_mru_tile() {
+    for interleave_float in [false, true] {
+        check_fullscreen_return(interleave_float);
+    }
+}
+
+fn check_fullscreen_return(interleave_float: bool) {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let ids = [1, 2, 3, 4].map(|handle| h.spawn_window(handle, 100, "Tile"));
+    let frames = |h: &L4Harness| {
+        let world = h.brain.world();
+        ids.map(|id| {
+            let Some(wk) = world.window_by_id(id) else {
+                panic!("missing tile")
+            };
+            world.windows()[wk].last_physical_rect
+        })
+    };
+    let mut focus = vec![ids[0], ids[1]];
+    if interleave_float {
+        let float = h.spawn_window(5, 101, "Float");
+        assert_eq!(
+            h.run_ipc_sync(&["layout", "--window-id", &float.0.to_string(), "floating"])
+                .exit_code,
+            0
+        );
+        focus.insert(1, float);
+    }
+    for id in focus {
+        assert_eq!(
+            h.run_ipc_sync(&["focus", "--window-id", &id.0.to_string()])
+                .exit_code,
+            0
+        );
+    }
+    let before = frames(&h);
+    assert!(before.iter().all(Option::is_some));
+    for fullscreen in [true, false, false] {
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowStateChanged {
+                handle: PlatformWindowHandle(2),
+                is_native_fullscreen: Some(fullscreen),
+                is_minimized: None,
+                is_app_hidden: None,
+                at,
+            });
+        h.brain.drain_all(at);
+        h.brain.world().assert_invariants(true, true);
+        let world = h.brain.world();
+        let Some(wk) = world.window_by_id(ids[1]) else {
+            panic!("missing fullscreen target")
+        };
+        if fullscreen {
+            assert!(matches!(
+                world.windows()[wk].placement(),
+                aero_core::WindowPlacement::NativeFullscreen { .. }
+            ));
+            assert_eq!(frames(&h)[1], None);
+        } else {
+            assert!(matches!(
+                world.windows()[wk].placement(),
+                aero_core::WindowPlacement::Tiling { .. }
+            ));
+            assert_eq!(frames(&h), before);
+        }
+    }
+}
+
+#[test]
+fn mac_repeat_claims_only_live_resize_once_and_never_unlocks() {
+    use aero_platform::backend::RepeatPermit;
+    let mut h = L4Harness::new(
+        "config-version = 2\ndefault-root-container-orientation = 'horizontal'\n[mode.main.binding]\nalt-a = 'resize width +4'\nalt-b = 'workspace 2'\n",
+        TargetProfile::MacOs,
+        false,
+    );
+    h.spawn_window(1, 100, "left");
+    h.spawn_window(2, 100, "right");
+    assert_eq!(h.run_ipc_sync(&["focus", "left"]).exit_code, 0);
+    let widths = |h: &L4Harness| {
+        let mut widths: Vec<_> = h
+            .brain
+            .world()
+            .windows()
+            .values()
+            .filter_map(|w| w.last_physical_rect.map(|r| r.width))
+            .collect();
+        widths.sort_unstable();
+        widths
+    };
+    assert_eq!(widths(&h), [960, 960]);
+    let at = h.clock.advance_ms(500);
+    let repeat = |binding_id, registration, mode: &str, permit| PlatformEvent::HotkeyRepeat {
+        binding_id,
+        registration,
+        mode: mode.to_owned(),
+        permit,
+        at,
+    };
+    let good = repeat(1, None, "main", RepeatPermit::default());
+    h.brain.push_platform_event(good.clone());
+    h.brain.drain_all(at);
+    assert_eq!(widths(&h), [956, 964]);
+    let revoked = RepeatPermit::default();
+    h.brain
+        .push_platform_event(repeat(1, None, "main", revoked.clone()));
+    revoked.cancel();
+    h.brain.drain_all(at);
+    for event in [
+        good,
+        repeat(1, Some(CommandToken(9)), "main", RepeatPermit::default()),
+        repeat(1, None, "service", RepeatPermit::default()),
+        repeat(2, None, "main", RepeatPermit::default()),
+    ] {
+        h.brain.push_platform_event(event);
+        h.brain.drain_all(at);
+    }
+    assert_eq!(widths(&h), [956, 964]);
+    assert_eq!(
+        h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "1"
+    );
+    h.brain.push_platform_event(PlatformEvent::HotkeyRepeat {
+        binding_id: 1,
+        mode: "main".to_owned(),
+        registration: None,
+        permit: RepeatPermit::default(),
+        at: SimInstant(at.0 - 100_001),
+    });
+    h.brain.drain_all(at);
+    assert_eq!(widths(&h), [956, 964]);
+    h.brain
+        .push_platform_event(repeat(1, None, "main", RepeatPermit::default()));
+    h.brain
+        .push_platform_event(PlatformEvent::SessionLocked { at });
+    h.brain.drain_all(at);
+    h.brain
+        .push_platform_event(repeat(1, None, "main", RepeatPermit::default()));
+    h.brain.drain_all(at);
+    assert!(h.brain.world().is_lock_frozen());
+    assert_eq!(widths(&h), [956, 964]);
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
+fn appkit_screen_index_survives_spatial_sort_and_refresh() {
+    use aero_backend_macos::{AppKitRect, RawMacOsDisplay, normalize_macos_monitors};
+    let screen = |cg_display_id, x| {
+        let frame = AppKitRect::new(x, 0.0, 1440.0, 900.0);
+        RawMacOsDisplay {
+            cg_display_id,
+            name: "Same Model".into(),
+            appkit_frame: frame,
+            appkit_visible_frame: frame,
+            backing_scale_factor: 2.0,
+        }
+    };
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let args = [
+        "list-monitors",
+        "--format",
+        "%{monitor-id}|%{monitor-appkit-nsscreen-screens-id}|%{monitor-is-main}",
+    ];
+    assert_eq!(h.run_ipc_sync(&args).stdout.trim(), "1|1|true");
+    let mut raw = [screen(88, 0.0), screen(42, -1440.0), screen(17, 1440.0)];
+    for (epoch, expected) in [
+        (1, "1|2|false\n2|1|true\n3|3|false"),
+        (2, "1|3|false\n2|1|true\n3|2|false"),
+    ] {
+        let monitors = normalize_macos_monitors(&raw);
+        h.brain
+            .push_platform_event(PlatformEvent::MonitorTopologyChanged { epoch, monitors });
+        h.brain.drain_all(h.clock.advance_ms(1));
+        let reply = h.run_ipc_sync(&args);
+        assert_eq!(reply.exit_code, 0);
+        assert_eq!(reply.stdout.trim(), expected);
+        raw.swap(1, 2);
+    }
+}
+
+#[test]
+fn macos_short_readback_waits_for_screen_change_and_retries_once() {
+    let handle = PlatformWindowHandle(10);
+    let last = |h: &L4Harness| {
+        h.backend
+            .dispatches()
+            .into_iter()
+            .rev()
+            .find_map(|d| match d {
+                MockDispatch::ShowAndMove { ops, .. } => {
+                    ops.into_iter().find(|op| op.handle == handle)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing frame dispatch"))
+    };
+    for case in ["retry", "matched", "hidden", "clamped", "queued"] {
+        let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+        h.brain
+            .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+                epoch: 1,
+                monitors: vec![
+                    test_monitor("m1", 0, 1512, 982, 2.0),
+                    test_monitor("m2", 1512, 2560, 1440, 1.0),
+                ],
+            });
+        h.brain.drain_all(h.clock.advance_ms(1));
+        h.spawn_window(10, 100, "Transfer");
+        let answer = h.run_ipc_sync(&["move-node-to-monitor", "2"]);
+        assert_eq!(answer.exit_code, 0);
+        let op = last(&h);
+        let target = op.target_rect;
+        assert!(target.x >= 1512 && target.height > 1300);
+        let short = Rect {
+            height: 944,
+            ..target
+        };
+        let echo = |h: &mut L4Harness| {
+            let at = h.clock.advance_ms(1);
+            h.brain
+                .push_platform_event(PlatformEvent::WindowGeometryObserved {
+                    handle,
+                    rect: target,
+                    left_mouse_down: false,
+                    at,
+                });
+            if case != "queued" {
+                h.brain.drain_all(at);
+            }
+        };
+        echo(&mut h);
+        h.report_frame(&op, short);
+        h.brain.expire_deadlines(h.clock.advance_ms(20));
+        assert_eq!(last(&h).tx_gen, op.tx_gen, "retried before AppKit settled");
+        if case == "matched" {
+            echo(&mut h);
+        }
+        if case == "hidden" {
+            h.run_ipc_sync(&["focus-monitor", "2"]);
+            h.run_ipc_sync(&["workspace", "9"]);
+            assert!(h.brain.is_window_hidden(handle));
+        }
+        h.brain.expire_deadlines(h.clock.advance_ms(650));
+        let retry = last(&h);
+        if matches!(case, "hidden" | "matched") {
+            assert_eq!(retry.tx_gen, op.tx_gen);
+            continue;
+        }
+        assert!(retry.tx_gen > op.tx_gen);
+        assert_eq!(retry.target_rect, target);
+        h.report_frame(&retry, if case == "clamped" { short } else { target });
+        assert_eq!(
+            matches!(
+                h.brain.geometry_fsm().state(handle),
+                Some(GeometryState::Clamped { .. })
+            ),
+            case == "clamped"
+        );
+        h.brain.expire_deadlines(h.clock.advance_ms(700));
+        assert_eq!(last(&h).tx_gen, retry.tx_gen);
+    }
 }

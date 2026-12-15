@@ -28,7 +28,7 @@ use aero_cli_args::{
 use aero_config::{SynthesizedConfig, TargetProfile};
 use aero_core::{
     DragResizeSnapshot, DragSide, Manageability, MruPolicy, NewWindowSpec, Orientation,
-    RestorePlacement, TitleHydrationState, UnmanageableReason, WindowId, WindowKey,
+    RestorePlacement, TilingChild, TitleHydrationState, UnmanageableReason, WindowId, WindowKey,
     WindowPlacement, WorkspaceKey, WorldState,
 };
 use aero_ipc::subscribe::SubscriberHub;
@@ -1055,7 +1055,8 @@ impl DaemonBrain {
             }
             PlatformEvent::HotkeyTriggered { binding_id, at } => {
                 self.advance_now(at);
-                self.enqueue_hotkey_binding(binding_id);
+                self.auto_unlock_on_live_activity();
+                self.enqueue_hotkey_binding(binding_id, false);
             }
             other => self.lane1_os_queue.push_back(other),
         }
@@ -1383,8 +1384,7 @@ impl DaemonBrain {
         }
     }
 
-    fn enqueue_hotkey_binding(&mut self, binding_id: u32) {
-        self.auto_unlock_on_live_activity();
+    fn enqueue_hotkey_binding(&mut self, binding_id: u32, repeating: bool) {
         if !self.enabled || self.read_only_daemon {
             return;
         }
@@ -1409,6 +1409,9 @@ impl DaemonBrain {
         else {
             return;
         };
+        if repeating && !aero_config::keymap::is_relative_resize(&shell) {
+            return;
+        }
         self.hub.publish(&ServerEvent::BindingTriggered {
             mode: mode_name.clone(),
             binding: binding_label.clone(),
@@ -1530,11 +1533,34 @@ impl DaemonBrain {
             }
             PlatformEvent::ApplyOutcome { outcome, at } => {
                 self.advance_now(at);
-                self.reduce_apply_outcome(outcome);
+                self.reduce_apply_outcome(outcome, at);
             }
             PlatformEvent::RpcResult { token, result, at } => {
                 self.advance_now(at);
                 self.resume_suspended_rpc(token, result);
+            }
+            PlatformEvent::HotkeyRepeat {
+                binding_id,
+                registration,
+                mode,
+                permit,
+                at,
+            } => {
+                // Never reinterpret a queued ordinal in another mode, wake a locked
+                // session or save up resizes behind a stalled command.
+                if permit.claim()
+                    && registration == self.latest_bindings_token
+                    && self.active_mode.as_ref() == Some(&mode)
+                    && !self.shutdown_requested
+                    && !self.world.is_lock_frozen()
+                    && self.unlock_prune_deadline.is_none()
+                    && self.lane1_os_queue.is_empty()
+                    && self.active_tx.is_none()
+                    && self.lane2_tx_queue.is_empty()
+                    && self.now.saturating_duration_since_us(at) <= 100_000
+                {
+                    self.enqueue_hotkey_binding(binding_id, true);
+                }
             }
             PlatformEvent::WindowGeometryObserved { .. }
             | PlatformEvent::WindowTitleChanged { .. }
@@ -1682,13 +1708,7 @@ impl DaemonBrain {
                         .world
                         .window_workspace(wk)
                         .unwrap_or(self.world.global_focus().workspace);
-                    let restored = restored_placement_for(&self.world, wk, cur_ws);
-                    let _ = self.world.set_window_placement(
-                        wk,
-                        restored,
-                        None,
-                        MruPolicy::PreservePosition,
-                    );
+                    self.restore_fullscreen(wk, cur_ws, MruPolicy::PreservePosition);
                 } else if !info.is_minimized
                     && matches!(cur_placement, WindowPlacement::NativeMinimized { .. })
                 {
@@ -2252,10 +2272,7 @@ impl DaemonBrain {
         {
             self.last_dispatched_rects.remove(&handle);
             self.last_dispatched_floating.remove(&handle);
-            let placement = restored_placement_for(&self.world, wk, cur_ws);
-            let _ = self
-                .world
-                .set_window_placement(wk, placement, None, MruPolicy::PromoteToFront);
+            self.restore_fullscreen(wk, cur_ws, MruPolicy::PromoteToFront);
         } else if is_minimized == Some(false)
             && matches!(cur_placement, WindowPlacement::NativeMinimized { .. })
         {
@@ -2664,7 +2681,7 @@ impl DaemonBrain {
         }
     }
 
-    fn reduce_apply_outcome(&mut self, outcome: ApplyOutcome) {
+    fn reduce_apply_outcome(&mut self, outcome: ApplyOutcome, at: SimInstant) {
         self.confirm_corner_show(&outcome);
         match outcome {
             ApplyOutcome::WindowGone { handle, tx_gen }
@@ -2741,36 +2758,42 @@ impl DaemonBrain {
                 );
                 let _ = self.last_dispatched_rects.remove(&new_handle);
             }
-            other => {
-                let tol = self.tolerance_for_handle(outcome_handle(&other));
-                match self.geometry_fsm.on_apply_outcome(&other, tol, self.now) {
-                    GeometryOutcomeAction::EnteredClamped { min_size } => {
-                        if let Some(h) = outcome_handle(&other) {
-                            if let Some(wk) = self.world.window_by_handle(h) {
-                                self.world.set_window_manageability(
-                                    wk,
-                                    Manageability::Clamped { min_size },
-                                );
-                            }
-                        }
+            ref other => self.reduce_geometry_outcome(other, at),
+        }
+    }
+
+    fn reduce_geometry_outcome(&mut self, other: &ApplyOutcome, at: SimInstant) {
+        let tol = self.tolerance_for_handle(outcome_handle(other));
+        if self.profile == TargetProfile::MacOs
+            && self.world.monitors().len() > 1
+            && self.geometry_fsm.defer_macos_resize(other, tol, at)
+        {
+            return;
+        }
+        match self.geometry_fsm.on_apply_outcome(other, tol, self.now) {
+            GeometryOutcomeAction::EnteredClamped { min_size } => {
+                if let Some(h) = outcome_handle(other) {
+                    if let Some(wk) = self.world.window_by_handle(h) {
+                        self.world
+                            .set_window_manageability(wk, Manageability::Clamped { min_size });
                     }
-                    GeometryOutcomeAction::ClearedClamped => {
-                        if let Some(h) = outcome_handle(&other) {
-                            if let Some(wk) = self.world.window_by_handle(h) {
-                                self.world
-                                    .set_window_manageability(wk, Manageability::Managed);
-                            }
-                        }
-                    }
-                    GeometryOutcomeAction::NeedsRetry => {
-                        if let Some(h) = outcome_handle(&other) {
-                            let _ = self.last_dispatched_rects.remove(&h);
-                            self.emit_layout_plan();
-                        }
-                    }
-                    GeometryOutcomeAction::None => {}
                 }
             }
+            GeometryOutcomeAction::ClearedClamped => {
+                if let Some(h) = outcome_handle(other) {
+                    if let Some(wk) = self.world.window_by_handle(h) {
+                        self.world
+                            .set_window_manageability(wk, Manageability::Managed);
+                    }
+                }
+            }
+            GeometryOutcomeAction::NeedsRetry => {
+                if let Some(h) = outcome_handle(other) {
+                    let _ = self.last_dispatched_rects.remove(&h);
+                    self.emit_layout_plan();
+                }
+            }
+            GeometryOutcomeAction::None => {}
         }
     }
 
@@ -3848,6 +3871,27 @@ impl DaemonBrain {
         }
     }
 
+    fn restore_fullscreen(&mut self, wk: WindowKey, ws: WorkspaceKey, policy: MruPolicy) {
+        let placement = restored_placement_for(&self.world, wk, ws);
+        // AeroSpace a35cf19 MacWindow.swift:247 unbinds the fullscreen leaf
+        // before looking up the remaining MRU leaf. Never cache a parent across
+        // a Space transition: normalization can remove or reparent it.
+        let insertion = (self.profile == TargetProfile::MacOs
+            && matches!(placement, WindowPlacement::Tiling { .. }))
+        .then(|| fullscreen_insertion(&self.world, wk, ws))
+        .flatten();
+        if let Some((parent, index)) = insertion {
+            self.world.set_window_placement(
+                wk,
+                WindowPlacement::Tiling { parent },
+                Some(index),
+                policy,
+            );
+            return;
+        }
+        self.world.set_window_placement(wk, placement, None, policy);
+    }
+
     fn reconcile_native_window_placement(
         &mut self,
         window_key: WindowKey,
@@ -3935,9 +3979,12 @@ impl DaemonBrain {
             if clear_geo_fsm && !self.hidden_handles.contains(&live_handle) {
                 self.geometry_fsm.remove_handle(live_handle);
             }
-            let _ = self
-                .world
-                .set_window_placement(window_key, placement, None, mru);
+            if matches!(op, NativeWindowStateOp::SetFullscreen(_)) && !active {
+                self.restore_fullscreen(window_key, cur_ws, mru);
+            } else {
+                self.world
+                    .set_window_placement(window_key, placement, None, mru);
+            }
         }
         self.emit_layout_plan();
         self.publish_state_diff_events();
@@ -4635,6 +4682,41 @@ const fn restore_kind_for(placement: WindowPlacement) -> RestorePlacement {
         | WindowPlacement::NativeHiddenApp { restore_to, .. } => restore_to,
         WindowPlacement::Popup => RestorePlacement::Reclassify,
     }
+}
+
+fn fullscreen_insertion(
+    world: &WorldState,
+    returning: WindowKey,
+    ws: WorkspaceKey,
+) -> Option<(aero_core::ContainerKey, usize)> {
+    fn recent_leaf(world: &WorldState, parent: aero_core::ContainerKey) -> Option<TilingChild> {
+        world
+            .containers()
+            .get(parent)?
+            .mru_order()
+            .iter()
+            .find_map(|&child| match child {
+                TilingChild::Container(nested) => recent_leaf(world, nested),
+                TilingChild::Window(_) => Some(child),
+            })
+    }
+
+    let workspace = &world.workspaces()[ws];
+    // The returning tile promoted its branch before fullscreen. An older
+    // floating window in the flat history must not mask that branch. A
+    // newly focused float, however, has no tiling parent.
+    let recent = *workspace.mru_windows().first()?;
+    if recent != returning
+        && !matches!(
+            world.windows()[recent].placement(),
+            WindowPlacement::Tiling { .. }
+        )
+    {
+        return None;
+    }
+    let leaf = recent_leaf(world, workspace.root_tiling())?;
+    let (parent, index) = world.nearest_alive_tiling_parent(leaf)?;
+    Some((parent, index + 1))
 }
 
 fn restored_placement_for(world: &WorldState, wk: WindowKey, ws: WorkspaceKey) -> WindowPlacement {

@@ -9,6 +9,7 @@ pub mod driver;
 pub mod ffi;
 pub mod hud;
 pub mod login_item;
+mod repeat;
 pub mod secure_input;
 pub mod tray;
 pub mod worker;

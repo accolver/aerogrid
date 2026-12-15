@@ -26,6 +26,9 @@ pub const OSSTATUS_PARAM_ERR: i32 = -50;
 pub struct CarbonHotkeySpec {
     /// Upstream 1-based binding ID dispatched back to `Brain` in `PlatformEvent::HotkeyTriggered`.
     pub binding_id: u32,
+    pub mode: String,
+    pub registration: Option<aero_platform::CommandToken>,
+    pub repeatable: bool,
     /// Monotonic keymap-generation cookie paired with `binding_id` to drop stale mode callbacks (`H7`).
     pub keymap_gen: u64,
     pub raw_notation: String,
@@ -168,13 +171,16 @@ pub fn compile_carbon_keymap(keymap: &CompiledKeymap, keymap_gen: u64) -> Vec<Ca
     keymap
         .bindings
         .iter()
-        .map(|b| compile_single_binding(b, keymap_gen))
+        .map(|b| compile_single_binding(b, keymap_gen, &keymap.mode))
         .collect()
 }
 
-fn compile_single_binding(b: &CompiledBinding, keymap_gen: u64) -> CarbonHotkeySpec {
+fn compile_single_binding(b: &CompiledBinding, keymap_gen: u64, mode: &str) -> CarbonHotkeySpec {
     CarbonHotkeySpec {
         binding_id: b.id,
+        mode: mode.to_owned(),
+        registration: None,
+        repeatable: b.repeatable,
         keymap_gen,
         raw_notation: b.raw_notation.clone(),
         modifiers: b.modifiers,

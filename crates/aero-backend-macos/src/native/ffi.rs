@@ -4,7 +4,7 @@
 //!
 //! Strictly limited to the 3 documented shims:
 //! 1. `_AXUIElementGetWindow` (`ApplicationServices.framework`)
-//! 2. 8 Carbon event-hotkey functions linked strictly via `Carbon.framework` (never private subframeworks)
+//! 2. 9 Carbon event-hotkey functions linked strictly via `Carbon.framework` (never private subframeworks)
 //! 3. `libSystem` `proc_pidinfo(PROC_PIDTBSDINFO)` for zombie-aware anti-PID-recycling start time,
 //!    plus GCD signal-mask helpers and safe `aerospaced-watchdog` child spawning (`C4`).
 
@@ -38,6 +38,7 @@ pub(crate) type EventHotKeyRef = *mut c_void;
 pub(crate) type OSStatus = i32;
 
 pub(crate) const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+pub(crate) const K_EVENT_HOT_KEY_RELEASED: u32 = 6;
 pub(crate) const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
 pub(crate) const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
 pub(crate) const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
@@ -69,6 +70,7 @@ pub(crate) type EventHandlerUPP = unsafe extern "C" fn(
 // (never directly against private subframeworks; `TDD.md §7.1`, `AGENTS.md §4`).
 unsafe extern "C" {
     pub(crate) fn GetApplicationEventTarget() -> EventTargetRef;
+    pub(crate) fn GetEventKind(event: EventRef) -> u32;
     pub(crate) fn InstallEventHandler(
         target: EventTargetRef,
         handler: EventHandlerUPP,

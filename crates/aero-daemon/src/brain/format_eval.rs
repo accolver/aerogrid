@@ -255,9 +255,12 @@ pub fn expand_monitor_var(
         .map_or(1, |idx| idx + 1);
     let idx_i64 = i64::try_from(one_based).unwrap_or(i64::MAX);
     Ok(match var {
-        MonitorFormatVar::MonitorId | MonitorFormatVar::MonitorAppkitNsscreenScreensId => {
-            Primitive::Int(idx_i64)
-        }
+        MonitorFormatVar::MonitorId => Primitive::Int(idx_i64),
+        MonitorFormatVar::MonitorAppkitNsscreenScreensId => Primitive::Int(
+            node.info
+                .appkit_screen_index
+                .map_or(idx_i64, |index| i64::from(index.get())),
+        ),
         MonitorFormatVar::MonitorName => Primitive::String(node.info.name.clone()),
         MonitorFormatVar::MonitorIsMain => Primitive::Bool(node.info.is_primary),
     })

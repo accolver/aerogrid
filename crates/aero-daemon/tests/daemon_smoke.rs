@@ -127,6 +127,14 @@ async fn aerospaced_auto_discovers_default_config_and_rejects_ambiguous_configs(
         ipc(&sock1, &["config", "--config-path"]).await.stdout,
         "<built-in default>"
     );
+    for (binding, expected) in [
+        ("mode.main.binding.alt-minus", "resize smart -100"),
+        ("mode.main.binding.alt-equal", "resize smart +100"),
+    ] {
+        let value = ipc(&sock1, &["config", "--get", binding]).await;
+        assert_eq!(value.exit_code, 0);
+        assert_eq!(value.stdout, expected);
+    }
     let default_ws = ipc(&sock1, &["list-workspaces", "--all"]).await;
     assert_eq!(default_ws.exit_code, 0);
     assert!(
@@ -686,6 +694,7 @@ fn aerospaced_wayland_cli_install_bridge_autodetect_and_fifo_sink_on_tokio() {
             work_area: Rect::new(0, 0, 1920, 1080),
             coord_space: CoordSpace::Logical,
             scale_factor: 1.0,
+            appkit_screen_index: None,
             tiling_height_inset: 0,
         };
         let handle = DaemonHandle::spawn_with_clock_origin_and_options(

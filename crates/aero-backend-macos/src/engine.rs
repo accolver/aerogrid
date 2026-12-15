@@ -24,7 +24,7 @@ use aero_platform::{
     WindowShowMoveOp,
 };
 
-use crate::corner::{RawMacOsDisplay, normalize_macos_monitors, plan_macos_corner_park_position};
+use crate::corner::{RawMacOsDisplay, normalize_macos_monitors, plan_with_inset};
 use crate::eui::{
     AxCallResult, AxErrorCode, AxErrorDisposition, AxFrameOps, AxGeometryExecOutcome,
     EUI_IDLE_RESTORE_US, EuiSessionState, EuiState, classify_ax_error,
@@ -1138,6 +1138,23 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn on_carbon_repeat(
+        &self,
+        spec: &CarbonHotkeySpec,
+        permit: aero_platform::backend::RepeatPermit,
+    ) {
+        if spec.repeatable && spec.keymap_gen == self.current_keymap_gen.load(Ordering::SeqCst) {
+            (self.event_sink)(PlatformEvent::HotkeyRepeat {
+                binding_id: spec.binding_id,
+                mode: spec.mode.clone(),
+                registration: spec.registration,
+                permit,
+                at: self.clock.now(),
+            });
+        }
+    }
+
     /// Handles Carbon hotkey callback, dropping stale callbacks from superseded modes via `keymap_gen` (`H7`).
     pub fn on_carbon_hotkey_fired(&self, binding_id: u32, keymap_gen: u64) -> bool {
         if keymap_gen != self.current_keymap_gen.load(Ordering::SeqCst) {
@@ -1699,14 +1716,13 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
         window_size: Size,
         app_id: &str,
     ) -> Option<Point> {
-        let mut point = plan_macos_corner_park_position(monitor, all_monitors, window_size, app_id);
-        // AppKit keeps the title bar inside the work area's bottom edge.
-        // Plan that origin before the WAL write so the worker gets the same point.
-        if app_id != crate::corner::ZOOM_BUNDLE_ID {
-            let area = monitor.work_area;
-            point.y = area.bottom().saturating_sub(self.parking_inset).max(area.y);
-        }
-        Some(point)
+        Some(plan_with_inset(
+            monitor,
+            all_monitors,
+            window_size,
+            app_id,
+            self.parking_inset,
+        ))
     }
 
     fn dispatch_show_and_move(&self, _plan_id: u64, ops: Vec<WindowShowMoveOp>) {
@@ -1842,7 +1858,10 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
         keymap: Arc<CompiledKeymap>,
     ) {
         let keymap_gen = self.current_keymap_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let specs = compile_carbon_keymap(&keymap, keymap_gen);
+        let mut specs = compile_carbon_keymap(&keymap, keymap_gen);
+        for spec in &mut specs {
+            spec.registration = Some(token);
+        }
         let macos_ver = self.driver.macos_version();
         let mode_owned = mode.to_owned();
         let sink = Arc::clone(&self.event_sink);
@@ -2692,6 +2711,65 @@ mod tests {
             initial_monitors,
             engine,
         }
+    }
+
+    #[test]
+    fn parking_avoids_spilling_onto_taller_neighbors_or_the_screen_below() {
+        let mut h = setup_test_engine();
+        let engine = h.engine.with_standard_title_bar(32.0);
+        let base = h.initial_monitors.remove(0);
+        let screen = |id: &str, rect: Rect| MonitorInfo {
+            id: id.into(),
+            work_area: rect,
+            rect,
+            ..base.clone()
+        };
+        let laptop = screen("laptop", Rect::new(0, 0, 1512, 982));
+        let right = screen("right", Rect::new(1512, 0, 1920, 1080));
+        let left = screen("left", Rect::new(-2560, 0, 2560, 1440));
+        let above = screen("above", Rect::new(0, -1440, 2560, 1440));
+        let plan = |source, screens: &[MonitorInfo], size| {
+            engine.plan_corner_park_position(source, screens, size, "fixture")
+        };
+        let size = Size::new(744, 932);
+        let mut screens = [left, laptop.clone(), right];
+        assert_eq!(plan(&laptop, &screens, size), Some(Point::new(3431, 1048)));
+        screens.reverse();
+        assert_eq!(plan(&laptop, &screens, size), Some(Point::new(3431, 1048)));
+        assert_eq!(
+            engine.plan_corner_park_position(&laptop, &screens, size, ZOOM_BUNDLE_ID),
+            Some(Point::new(3432, 1080))
+        );
+        // A right-side Dock leaves a wide strip inside the full display.
+        screens[0].work_area.width -= 60;
+        assert_eq!(plan(&laptop, &screens, size), Some(Point::new(-3303, 1408)));
+        screens[0].work_area.width += 60;
+        screens[2] = above.clone();
+        // Even one point on the screen below can make AppKit clamp a parked frame.
+        assert_eq!(
+            plan(&above, &screens, Size::new(1268, 1393)),
+            Some(Point::new(-1267, -1440))
+        );
+    }
+
+    #[test]
+    fn parking_tall_window_above_shorter_screens_keeps_its_size_on_source() {
+        let mut h = setup_test_engine();
+        let engine = h.engine.with_standard_title_bar(32.0);
+        let mut lower = h.initial_monitors.remove(0);
+        lower.rect = Rect::new(0, 0, 3440, 982);
+        lower.work_area = Rect::new(0, 33, 3440, 949);
+        let upper = MonitorInfo {
+            id: "upper".into(),
+            rect: Rect::new(0, -1440, 2560, 1440),
+            work_area: Rect::new(0, -1410, 2560, 1410),
+            is_primary: false,
+            ..lower.clone()
+        };
+        let screens = [upper.clone(), lower];
+        let target =
+            engine.plan_corner_park_position(&upper, &screens, Size::new(1268, 1393), "fixture");
+        assert_eq!(target, Some(Point::new(-1267, -1410)));
     }
 
     #[test]

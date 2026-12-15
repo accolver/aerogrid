@@ -37,6 +37,7 @@ impl WaylandMonitorWire {
             work_area: self.work_area,
             coord_space: CoordSpace::Logical,
             scale_factor: scale,
+            appkit_screen_index: None,
             tiling_height_inset: 0,
         }
     }

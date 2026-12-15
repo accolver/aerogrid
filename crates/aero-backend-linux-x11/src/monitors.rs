@@ -64,6 +64,7 @@ pub fn query_monitors<C: Connection>(
             work_area: Rect::new(work.x, work.y, work.width, work.height),
             coord_space: CoordSpace::Physical,
             scale_factor,
+            appkit_screen_index: None,
             tiling_height_inset: 0,
         });
     }
@@ -115,6 +116,7 @@ fn query_randr_monitors<C: Connection>(
             work_area: Rect::new(work.x, work.y, work.width, work.height),
             coord_space: CoordSpace::Physical,
             scale_factor,
+            appkit_screen_index: None,
             tiling_height_inset: 0,
         });
     }

@@ -253,6 +253,9 @@ pub struct MonitorInfo {
     pub scale_factor: f64,
     /// Subtracted once from workspace tiling root physical height (`1` on macOS, `0` elsewhere).
     pub tiling_height_inset: u32,
+    /// One-based position in the original `AppKit` screen snapshot, independent of spatial order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appkit_screen_index: Option<std::num::NonZeroU32>,
 }
 
 impl MonitorInfo {
@@ -487,6 +490,7 @@ mod tests {
             work_area: Rect::new(0, 25, 1920, 1055),
             coord_space: CoordSpace::Logical,
             scale_factor: 2.0,
+            appkit_screen_index: None,
             tiling_height_inset: 1,
         };
         assert!((base.unit_scale() - 1.0).abs() < f64::EPSILON);
@@ -494,6 +498,7 @@ mod tests {
         let physical = MonitorInfo {
             coord_space: CoordSpace::Physical,
             scale_factor: 1.5,
+            appkit_screen_index: None,
             tiling_height_inset: 0,
             ..base.clone()
         };

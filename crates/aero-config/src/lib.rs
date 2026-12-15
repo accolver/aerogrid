@@ -22,7 +22,7 @@ pub use schema::{
     resolve_monitor_description,
 };
 
-/// Embedded verbatim upstream-compatible `default-config.toml` (`config-version = 2`).
+/// Embedded `AeroGrid` `default-config.toml` (`config-version = 2`).
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("../default-config.toml");
 
 #[cfg(test)]
@@ -43,6 +43,41 @@ mod tests {
             active_profile: TargetProfile::MacOs,
             inherited_env,
             running_experimental_native_tabs: None,
+        }
+    }
+
+    #[test]
+    fn mac_repeat_only_relative_resize() {
+        let parsed = parse_config_str(
+            r"
+config-version = 2
+[mode.main.binding]
+alt-a = 'resize width +4'
+alt-b = 'resize height -7'
+alt-c = 'resize width 500'
+alt-d = 'close'
+alt-e = ['resize width +4', 'close']
+cmd-h = []
+",
+            &mac_opts(),
+        );
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        for profile in TargetProfile::ALL {
+            let map = parsed.profiles[&profile]
+                .keymaps
+                .iter()
+                .find(|m| m.mode == "main")
+                .unwrap_or_else(|| panic!("missing main mode"));
+            assert_eq!(map.bindings.len(), 6);
+            for b in &map.bindings {
+                assert_eq!(
+                    b.repeatable,
+                    profile != TargetProfile::MacOs
+                        || matches!(b.raw_notation.as_str(), "alt-a" | "alt-b"),
+                    "{profile:?} {}",
+                    b.raw_notation
+                );
+            }
         }
     }
 
@@ -130,6 +165,38 @@ mod tests {
             mac.exec.resolved_env.get("PATH").map(String::as_str),
             Some("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin")
         );
+    }
+
+    #[test]
+    fn resize_steps_use_embedded_defaults_or_explicit_toml() {
+        use aero_cli_args::{
+            ResizeDimensionArg,
+            ResizeUnitsArg::{Add, Subtract},
+        };
+
+        let custom = parse_config_str(
+            "config-version = 2\n[mode.main.binding]\nalt-minus = 'resize smart -25'\nalt-equal = 'resize smart +50'\n",
+            &mac_opts(),
+        );
+        for (config, shrink, grow) in [(default_config(&mac_opts()), 100, 100), (custom, 25, 50)] {
+            assert!(config.errors.is_empty(), "{:?}", config.errors);
+            for profile in TargetProfile::ALL {
+                let main = &config.profiles[&profile].modes["main"];
+                for (key, units) in [("alt-minus", Subtract(shrink)), ("alt-equal", Add(grow))] {
+                    let shell = &main.bindings[key].commands;
+                    assert_eq!(
+                        shell,
+                        &Shell::Cmd(CmdArgs::Resize {
+                            dimension: ResizeDimensionArg::Smart,
+                            units,
+                            window_id: None,
+                        }),
+                        "{profile:?} {key}"
+                    );
+                    assert!(keymap::is_relative_resize(shell));
+                }
+            }
+        }
     }
 
     #[test]
@@ -472,6 +539,7 @@ alt-s = 'split horizontal'
                 work_area: Rect::new(0, 25, 1440, 875),
                 scale_factor: 2.0,
                 coord_space: CoordSpace::Logical,
+                appkit_screen_index: None,
                 tiling_height_inset: 1,
                 is_primary: true,
             },
@@ -482,6 +550,7 @@ alt-s = 'split horizontal'
                 work_area: Rect::new(1440, 0, 2560, 1440),
                 scale_factor: 1.0,
                 coord_space: CoordSpace::Logical,
+                appkit_screen_index: None,
                 tiling_height_inset: 1,
                 is_primary: false,
             },
@@ -829,6 +898,7 @@ run = 'move-mouse window-force-center'
                 work_area: Rect::new(0, 0, 1920, 1080),
                 coord_space: CoordSpace::Logical,
                 scale_factor: 1.0,
+                appkit_screen_index: None,
                 tiling_height_inset: 0,
             },
             MonitorInfo {
@@ -839,6 +909,7 @@ run = 'move-mouse window-force-center'
                 work_area: Rect::new(0, 0, 1920, 1080),
                 coord_space: CoordSpace::Logical,
                 scale_factor: 1.0,
+                appkit_screen_index: None,
                 tiling_height_inset: 0,
             },
         ];

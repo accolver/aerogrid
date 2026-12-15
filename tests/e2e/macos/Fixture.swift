@@ -2,7 +2,17 @@ import AppKit
 
 // Only the fault-injection scenario arms this window after observing stable parking.
 @MainActor
-final class FixtureWindow: NSWindow {
+final class FixtureWindow: NSWindow, NSWindowDelegate {
+    private(set) var moves = 0
+    private(set) var resizes = 0
+    private(set) var entered = 0
+    private(set) var exited = 0
+
+    func windowDidMove(_ notification: Notification) { moves += 1 }
+    func windowDidResize(_ notification: Notification) { resizes += 1 }
+    func windowDidEnterFullScreen(_ notification: Notification) { entered += 1 }
+    func windowDidExitFullScreen(_ notification: Notification) { exited += 1 }
+
     var refuseOrigin = false
     private(set) var refused = 0
     private(set) var refusedAfterExit = 0
@@ -38,6 +48,46 @@ final class FixtureWindow: NSWindow {
 final class Fixture: NSObject, NSApplicationDelegate {
     private var windows: [FixtureWindow] = []
     private var seq = 0
+    private var repositioned = false
+    private var sheet: NSWindow?
+    private var panel: NSPanel?
+    private var popover: NSPopover?
+    private var auxiliary = ""
+
+    private func updateAuxiliary() {
+        let path = CommandLine.arguments[1] + ".aux"
+        let request = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        guard request != auxiliary else { return }
+        auxiliary = request
+        let parent = windows[0]
+        let rect = NSRect(x: 200, y: 200, width: 250, height: 120)
+        switch request {
+        case "sheet":
+            let child = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: true)
+            sheet = child
+            parent.beginSheet(child)
+        case "popover":
+            guard let view = parent.contentView else { return }
+            let controller = NSViewController()
+            controller.view = NSView(frame: rect)
+            let child = NSPopover()
+            popover = child
+            child.contentViewController = controller
+            child.contentSize = rect.size
+            child.show(relativeTo: NSRect(x: 100, y: 100, width: 20, height: 20),
+                       of: view, preferredEdge: .maxY)
+        case "panel":
+            let child = NSPanel(contentRect: rect, styleMask: [.titled, .utilityWindow, .closable],
+                                backing: .buffered, defer: true)
+            panel = child
+            child.isFloatingPanel = true
+            child.orderFront(nil)
+        default:
+            if let sheet, parent.attachedSheet === sheet { parent.endSheet(sheet) }
+            panel?.orderOut(nil)
+            popover?.close()
+        }
+    }
 
     static func main() {
         let app = NSApplication.shared
@@ -66,6 +116,8 @@ final class Fixture: NSObject, NSApplicationDelegate {
                 styleMask: [.titled, .resizable, .closable, .miniaturizable],
                 backing: .buffered, defer: false
             )
+            window.delegate = window
+            window.collectionBehavior.insert(.fullScreenPrimary)
             window.title = "AeroGridFixture-\(index)"
             window.isReleasedWhenClosed = false
             windows.append(window)
@@ -80,6 +132,13 @@ final class Fixture: NSObject, NSApplicationDelegate {
     @objc private func report() {
         guard let screen = NSScreen.screens.first else { return }
         windows[1].refuseOrigin = FileManager.default.fileExists(atPath: CommandLine.arguments[1] + ".refuse")
+        // Simulate a user moving a visible control after the manager has quit.
+        if !repositioned && FileManager.default.fileExists(atPath: CommandLine.arguments[1] + ".move") {
+            repositioned = true
+            let control = windows[0]
+            let delta: CGFloat = control.frame.midX < screen.frame.midX ? 40 : -40
+            control.setFrameOrigin(NSPoint(x: control.frame.minX + delta, y: control.frame.minY))
+        }
         // Only the hosted smoke test asks the fixture to withdraw its own window.
         if windows[0].isVisible && FileManager.default.fileExists(atPath: CommandLine.arguments[1] + ".withdraw") {
             windows[0].orderOut(nil)
@@ -97,9 +156,13 @@ final class Fixture: NSObject, NSApplicationDelegate {
             return [x, y, Int(frame.maxX.rounded()) - x,
                     Int((screen.frame.height - frame.minY).rounded()) - y]
         }
+        updateAuxiliary()
         seq += 1
         let observations: [[String: Any]] = windows.map { window in
             ["pid": ProcessInfo.processInfo.processIdentifier,
+             "moves": window.moves, "resizes": window.resizes,
+             "entered": window.entered, "exited": window.exited,
+             "fullscreen": window.styleMask.contains(.fullScreen),
              "titleBar": Int((window.frame.height - window.contentLayoutRect.height).rounded()),
              "id": window.windowNumber, "key": window.isKeyWindow && NSApp.isActive,
              "refusing": window.refuseOrigin, "refused": window.refused,
@@ -108,7 +171,13 @@ final class Fixture: NSObject, NSApplicationDelegate {
              "minimized": window.isMiniaturized || !window.isVisible]
         }
         let snapshot: [String: Any] = [
-            "seq": seq, "windows": observations, "area": rect(screen.visibleFrame)
+            "seq": seq, "windows": observations, "area": rect(screen.visibleFrame),
+            "auxiliary": [
+                "sheet": sheet?.isVisible == true && windows[0].attachedSheet === sheet,
+                "popover": popover?.isShown == true,
+                "panel": panel?.isVisible == true
+            ],
+            "panelID": panel?.windowNumber ?? -1
         ]
         do {
             let data = try JSONSerialization.data(withJSONObject: snapshot)

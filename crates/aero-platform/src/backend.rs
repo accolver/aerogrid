@@ -337,6 +337,27 @@ pub struct WindowCreationInfo {
     pub is_xwayland: bool,
 }
 
+/// A tick can be consumed once. Release or supersession invalidates queued copies.
+#[derive(Clone, Debug, Default)]
+pub struct RepeatPermit(Arc<std::sync::atomic::AtomicBool>);
+
+impl PartialEq for RepeatPermit {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl RepeatPermit {
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn claim(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
 /// Normalized platform events fed into the Brain actor's Causal & Coalesced queues (TDD.md §6.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlatformEvent {
@@ -447,6 +468,15 @@ pub enum PlatformEvent {
     /// or `MapRequest` on a minimized window, `TDD.md §6.2, §8.2`).
     ExternalActivateWindowRequested {
         handle: PlatformWindowHandle,
+        at: SimInstant,
+    },
+    /// In-process only. A repeat is never an IPC command or an unlock signal.
+    #[serde(skip)]
+    HotkeyRepeat {
+        binding_id: u32,
+        registration: Option<CommandToken>,
+        mode: String,
+        permit: RepeatPermit,
         at: SimInstant,
     },
     HotkeyTriggered {

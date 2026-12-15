@@ -9,7 +9,7 @@ scenario needs an Accessibility-authorized Aqua session.
 ## Prerequisites
 
 1. **Dedicated disposable macOS 13+ Aqua login**, preferably a Tart VM, with
-   one display, no other window manager, and no unrelated application windows.
+   one display (three for `--multi`), no other window manager, and no unrelated application windows.
    Start the test over SSH as the logged-in GUI user to keep Terminal out of
    the layout. The daemon manages all eligible windows even with isolated IPC.
    Install Python 3, Rust and Xcode Command Line Tools.
@@ -32,6 +32,10 @@ to its exact frame and leave the journal. The watchdog and a manual recovery
 must leave the refused entry intact. A second manual recovery after removing
 the obstruction must restore that window and clear the journal. The test
 requires observed refusal counters; an injector that never fires fails.
+Capture stdout in a private log outside the work directory. Lines starting with
+`RECOVERY ` contain JSON with the fixture IDs, frames, counters and selected journal
+fields. Compare the increments across daemon, watchdog and manual attempts.
+Require a zero exit and the final cleanup pass before counting a successful trial.
 
 The test launches the signed bundle through macOS LaunchServices. Running
 the inner executable directly from SSH can fail Accessibility checks even
@@ -93,6 +97,11 @@ and vertical tiles and accordions, directional focus, swap and move, resize and
 balance, WM fullscreen, floating, a 2×2 grid, flattening, process exit, modes,
 config reload, empty workspaces, back-and-forth, window transfers, native
 minimize and restore, close, graceful shutdown and exact corner parking.
+The grid group reloads different horizontal and vertical gaps, applies asymmetric
+outer margins, removes inner gaps, clears all six values, then restores the
+original 8-point spacing. It measures every shared edge exactly on the same four
+native windows. The platform's one-point bottom inset is separate from the gaps.
+
 The mixed layout cases put a vertical accordion next to a tiled column and
 a horizontal accordion inside the top-left cell of a six-window grid. Both
 verify focus and the other tiles before returning the child to tiles. Binding commands exercise dispatch
@@ -101,3 +110,117 @@ only. Physical shortcuts and macOS Spaces require separate checks.
 A group failure is recorded before the next isolated group. A session change,
 unexpected process exit or failed cleanup stops the run. The log and private
 artifacts are retained on failure. The default crash scenario remains separate.
+
+## Stalled workspace return
+
+Run `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --stalled-unhide`
+in the same isolated environment. The harness verifies that truncated and
+checksum-invalid copies fail verification without modifying the live journal.
+It then stops one of two fixture processes, returns to workspace 1 and waits
+for the responsive pair to return and leave the journal. It kills the daemon,
+checks the stopped pair still has recovery records, resumes that fixture and
+requires all four original frames and journal cleanup. This measures the final
+state. A queued AX write may complete on resume, and frame samples cannot rule
+out transient movement between observations.
+
+## Rapid workspace switching
+
+On the same empty disposable desktop, run
+`AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --stress`.
+Leave the keyboard and mouse idle. The test keeps the same daemon and two
+fixture windows for 20 batches. Each batch sends 25 workspace round trips
+without waiting for intermediate frames, then checks exact native frames,
+focus agreement, ordered subscription events and zero outstanding recovery
+entries. A separate round trip waits for both journaled corners before
+returning. Each batch also exercises service mode, a gap change, invalid
+reload and rollback. Shutdown must remove the journal and leave no test processes.
+
+## Native fullscreen and process lifecycle
+
+Use `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --lifecycle`
+on the isolated desktop. This changes native Spaces. The fixture records
+AppKit fullscreen callbacks, move notifications and resize notifications.
+The test focuses A then B in a four-tile row. After B enters and exits native
+fullscreen, it must follow A again with exact original frames, matching
+workspace membership and native and CLI focus. The second scenario launches
+and terminates twelve fixture processes while changing layouts and checks
+that only the two original windows remain after each cycle.
+
+The refused-restore trial also requires the control to report moves during
+parking and unhide, then no further move or resize notifications through
+watchdog recovery, failed replay and final retry. These counters measure
+AppKit notifications, not attempted AX calls.
+
+## Partial recovery and visible controls
+
+Run `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --partial-replay`
+in the isolated session. Four windows park across two clients. After a graceful
+shutdown restores them, the fixture moves a control 40 points. The test then
+replays a private copy of the genuine journal via the signed recovery app.
+
+| Client state | Required outcome |
+|---|---|
+| Stopped | Two failures, two visible skips, unchanged journal bytes |
+| Resumed | Four visible skips, journal removed |
+| Terminated | Two stale PID skips, two visible skips, journal removed |
+
+No replay may write a restore frame. The fixture checks exact frames and
+unchanged move and resize counters. The test resumes the child in a finally
+block. The terminated case tests dead processes. It does not force PID reuse.
+
+Before replay, a separate session makes only its new private journal directory
+read-only, verifies file creation fails, and requests another hide. Ten fresh
+AppKit observations must show the existing journal and both window frames
+unchanged. The harness restores permissions in a finally block and requires a
+newer two-entry journal and both parked frames after writes resume.
+
+The lifecycle suite also opens and dismisses an attached sheet, a popover and
+a floating utility panel in a separate fixture session. While each is visible
+the original tiled frames must stay exact. The panel must appear with its own
+native ID, matching process ID and floating layout. After dismissal only the
+original two tiles may remain. The check covers AppKit fixture behavior and
+does not establish compatibility with every application's custom dialogs.
+
+## Three physical displays
+
+Use the same isolated foreground login and authorized bundle. Arrange three
+extended displays in advance and keep them connected throughout the run.
+Start with the laptop on the left, then repeat with another screen on the
+left, one above and an external primary. Record the actual AppKit coordinates.
+Use a mix of Retina and 1× screens to check scaling.
+
+```bash
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi
+```
+
+The separate Swift fixture checks for three screens and an empty desktop.
+Three processes each open two windows. The harness compares CLI monitor
+numbers and main status with AppKit, moves a nested grid between all screens,
+then checks tiled pairs, native focus and independent workspace switches.
+It compares the exact journal, title bar, window size and visible width across
+all three full display frames. A clear upper edge is valid only when the
+source's lower corners are obstructed. Two independent SIGKILL trials leave
+four and six windows parked, respectively. Require exact restoration, unchanged
+visible controls, no journal and clean shutdown. A screen-index mismatch fails
+the overall run even if individual geometry groups pass.
+
+Preserve stdout privately for the AppKit snapshots and `PARKED` records.
+The harness retains the work directory on failure. This fixed-layout suite
+does not change system settings or exercise cable disconnection.
+
+### Operator-assisted unplug and crash recovery
+
+With the main display on the left and a detachable display in the middle,
+run `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug`.
+Use the disposable desktop only. Disconnect the center display when the
+fixture prompts, wait for the reconnect prompt, then reconnect that display.
+Each physical action has a three-minute deadline. Keep both other displays
+connected. Do not switch users or interact with other windows.
+
+The test starts with one visible and one parked window on the removable
+screen. After removal, macOS may relocate either window. The test requires
+a journaled, physically inaccessible window from that pair before killing
+the daemon. It verifies recovery and exit while the display is absent,
+then requires all four original windows to stay reachable after reconnect.
+A setup timeout is inconclusive for crash recovery. Preserve the failure
+directory and compare BEFORE, RESTORED and the final frames.

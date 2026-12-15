@@ -91,6 +91,22 @@ flowchart TB
 
 An unmodified upstream `~/.aerospace.toml` (`config-version = 1` or `2`) runs **verbatim** on macOS—including all 26 root keys, all 45 CLI commands, `cmd-h = []` shortcut swallowing, embedded shell expressions (`|`, `&&`, `||`, `;`), dynamic per-monitor `[gaps]`, `[key-mapping]`, `[workspace-to-monitor-force-assignment]`, and both modern (`if = "test ..."`) and legacy `[[on-window-detected]]` matchers.
 
+### Resize shortcuts
+
+By default, **Option–Minus** shrinks the focused tile and **Option–Equal** grows it by 100 points on macOS, subject to layout limits. Holding either shortcut repeats the same step.
+
+To change the step, edit these entries under `[mode.main.binding]` in `~/.aerospace.toml`. This example restores the 50-point step. You can use different amounts for each direction.
+
+```toml
+[mode.main.binding]
+alt-minus = 'resize smart -50'
+alt-equal = 'resize smart +50'
+```
+
+Run `aerospace reload-config` to apply the changes. If you have no config file, start with a copy of the [full default configuration](crates/aero-config/default-config.toml) to keep the other shortcuts. A user file replaces the embedded defaults.
+
+### Cross-platform overlays
+
 Users sharing one dotfile across macOS, Linux, and Windows can opt into cross-platform overlays—**validated across all five synthesized OS/backend profiles (`macos`, `linux/x11`, `linux/gnome`, `linux/kde`, `windows`) on every OS** so editing on macOS immediately catches typos in Linux or Windows sections:
 
 ```toml
@@ -155,6 +171,7 @@ We explicitly carry forward upstream's real-world fixes—rather than rediscover
 - **CRDT-Style Tombstones & Proactive `closed_windows_cache`:** Preserves tree topology across screen locks, hidden native Spaces, and native tabs by snapshotting `WorldState` proactively before window removals (not waiting for late OS lock notifications).
 - **Batch-Scoped `AXEnhancedUserInterface` Guard & `Size → Pos → Size`:** Prevents half-resized Chromium/Electron/Firefox frames and cross-monitor clamping without per-window Chromium AX-tree thrashing or hung-app restore stalls.
 - **Anti-Flicker Ordered Layout Phases:** Shows incoming workspace windows before hiding outgoing ones via a non-blocking Tokio `PlanCoordinator`, with OS-correct focus ordering (focus before unmap on X11) and pointer warp strictly sequenced after target frame apply.
+- **Hold to resize on macOS.** Bind a shortcut to a single relative resize such as `alt-shift-r = 'resize width +4'`. Tap for one step or hold for continuous resizing. Release the shortcut or change modes to stop. A 30-second safety limit ends a long hold. Absolute sizes and compound commands stay single-shot.
 - **Carbon Hotkeys + Secure Input Culprit HUD (macOS):** Zero overhead on normal typing, works across input sources (`qwerty`/`dvorak`/`colemak` + ISO `sectionSign`), and identifies leaking Secure Input PIDs via IOKit—plus a tray escape hatch if `SecureInput` engages inside `service` mode.
 - **Error-Accumulating Config Parser & Dual Exit Codes:** Collects all config diagnostics in one pass (with `ConfigBacktrace` + `file:line:col` spans + did-you-mean suggestions) and preserves AeroSpace's exit code convention (`0` = success/true, `1` = conditional false, `2` = error).
 
