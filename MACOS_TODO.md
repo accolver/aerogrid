@@ -21,7 +21,7 @@ trials. Keep the remaining fault cases open until individually verified.
 
 - [x] **Refused or clamped restore.** [3/3 native trials](MACOS_NATIVE_VALIDATION.md#refusal-evidence) verified independent daemon, watchdog and manual refusals, byte-identical retained evidence, exact retry restoration and cleanup.
 - [x] **Stopped client during unhide.** [3/3 native trials](MACOS_NATIVE_VALIDATION.md#other-recovery-faults-and-release-performance) verified the responsive pair left the WAL while the stopped pair stayed recorded through SIGKILL. Repeat using `--stalled-unhide` in the [Aqua runbook](tests/e2e/macos/README.md).
-- [ ] **Continuous control observation.** Add fixture-side movement history for an already-visible control during restoration. Rule out transient moves between samples.
+- [x] **Control movement notifications.** [Three refusal trials](MACOS_NATIVE_VALIDATION.md#native-lifecycle-follow-up) used per-window AppKit move and resize counters. The control moved during parking and unhide, then reported no changes through recovery.
 - [ ] **Partial recovery.** Startup refused an unresolved real window once. Exercise incomplete AX enumeration, unavailable process or boot identity, permission loss, and reused PIDs and window IDs.
 - [ ] **Journal failures.** Truncation, checksum rejection and an obstructed destination passed. Exercise failed replacement of an existing valid WAL, disk exhaustion and error reporting.
 - [ ] **Watchdog lifecycle.** Three stalled shutdowns recovered after the worker deadline. Instrument launch ordering, delay the recovery app beyond timeout and try daemon replacement. Check for duplicate restorers, orphan processes and late parking.
@@ -52,6 +52,12 @@ Use a separately staged release build with its own manual Accessibility approval
 - [ ] Investigate debug idle CPU of 0.38% versus <0.1%. Release CPU also exceeded budget at 0.149% empty and 0.116% with two windows over 60 seconds each. Profile idle wakeups and repeat longer measurements. Measure private memory directly against <40 MB and check growth during an extended session.
 - [x] Repeat cold CLI commands. [Release results](MACOS_NATIVE_VALIDATION.md#other-recovery-faults-and-release-performance) met the target at 3.34 ms and 4.35 ms p95 respectively. Debug p95 was 4.83 ms for `workspace 2` and 6.43–8.50 ms for `list-modes --current`.
 - [ ] Measure physical hotkey to dispatch (<16 ms p95), Brain transaction (<0.5 ms p99) and journal write (<0.2 ms p99). Record native layout convergence, workspace visibility and kill-to-restore times separately from CLI responses.
+
+## Release candidate gates
+
+- [ ] Verify the [native fullscreen fix](MACOS_NATIVE_VALIDATION.md#native-lifecycle-follow-up) with the reauthorized release build and rerun the recovery, lifecycle and everyday suites on the same signature.
+- [ ] Run the 24-hour macOS soak with leak checks, extended fuzzing, security review, permission audit and performance sign-off per TDD §13. A short local fuzz campaign cannot establish endurance.
+- [ ] Verify signed and notarized distribution, update behavior, migration instructions and physical multi-monitor sign-off before release.
 
 ## Final verification
 

@@ -3,6 +3,52 @@
 
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
 
+## Native lifecycle follow-up
+
+On the same isolated Apple M4 Pro and PR #4 binary, 12 cycles of launching,
+tiling and terminating an additional two-window app left exactly the original
+two native IDs each time. Three more refused-restore trials with the
+[extended fixture](https://github.com/accolver/aerogrid/commit/3bd97a1) recorded
+two move and two resize notifications for the parked control. Its move count
+advanced to three on unhide and remained three through watchdog replay,
+manual refusal and retry. No further resize notifications occurred. This
+covers changes reported by AppKit, not every possible compositor event.
+
+**Native fullscreen ordering FAIL on f238c12.** With four equal tiles A, B,
+C, D, focus A then B. After B enters and exits native fullscreen, AeroGrid
+produced A, C, D, B. The focused window moved from x=458 to x=1350 in an
+1800-point workspace. The pinned AeroSpace source in
+[MacWindow.swift](https://github.com/nikitabobko/AeroSpace/blob/a35cf19/Sources/AppBundle/tree/MacWindow.swift#L222-L257)
+reinserts B after the remaining most recently used tile A. In the two-window
+case that same rule puts a returning left window on the right. That behavior
+is expected.
+
+The daemon previously appended every tiled return at the root. The
+[macOS change](https://github.com/accolver/aerogrid/commit/b2f073e)
+uses the live tiling tree when handling notifications, reconciliation and
+command completion. The four-tile L4 test failed before the fix and passed
+afterward. Independent review identified an intervening floating focus case,
+also reproduced before correction, and empty branches during traversal.
+The targeted command was `cargo test -p aero-daemon --test l4_adversarial macos_fullscreen_exit`.
+
+The separately staged release daemon SHA-256 is
+`a6fe9a76a73a58cecf69cab0213dc431bc02ffae2c7e812316d6ca38b112ef48`.
+The initial `--lifecycle` launch exited 2 because the new signature lacked
+Accessibility trust. Native retest pending. Earlier PR #4 passes below do
+not certify this binary.
+
+### Local verification of the fullscreen change
+
+`cargo xtask check`, `cargo xtask security` with installed tools, and
+`cargo machete` passed. The release bundle passed signature and linkage audits.
+Using the local Apple Silicon Rust compiler, I built the repository's three
+libFuzzer targets in a temporary copy against the working crates with LLVM
+sancov-module, level 3, inline 8-bit counters, PC tables and comparison tracing.
+After 25,000 seeded warmup runs per target, `-max_total_time=60 -max_len=4096 -timeout=10`
+completed 420,646 shell parser, 319,293 config parser and 900,547 IPC frame
+iterations without a reported crash. This short coverage-guided run used no
+address sanitizer and does not close the extended fuzz or soak gates.
+
 ## PR #4 release build
 
 Tested [f238c12](https://github.com/accolver/aerogrid/commit/f238c12c7153e190cb39e13077318ada5522d4e1)
