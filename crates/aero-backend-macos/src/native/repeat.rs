@@ -153,6 +153,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeat_release_supersession_and_stale_timer() {
+        let hold = |cookie, permit| Hold {
+            identity: Arc::new(()),
+            cookie,
+            started: Instant::now(),
+            callback: Arc::new(|_, _| panic!("stale tick dispatched")),
+            interval: Duration::from_millis(40),
+            pending: Some(permit),
+            spec: CarbonHotkeySpec {
+                binding_id: 1,
+                keymap_gen: 1,
+                mode: "main".to_owned(),
+                registration: None,
+                repeatable: true,
+                raw_notation: "alt-r".to_owned(),
+                modifiers: KeyModifiers::ALT,
+                virtual_keycode: 15,
+                carbon_modifiers: crate::keymap::CARBON_OPTION_KEY,
+            },
+        };
+        let old = RepeatPermit::default();
+        let first = hold(7, old.clone());
+        let stale = Arc::clone(&first.identity);
+        HELD.with(|cell| cell.replace(Some(first)));
+        let next = RepeatPermit::default();
+        HELD.with(|cell| cell.replace(Some(hold(8, next.clone()))));
+        assert!(!old.claim());
+        release(7);
+        tick(&stale);
+        assert!(HELD.with(|cell| cell.borrow().as_ref().is_some_and(|h| h.cookie == 8)));
+        release(8);
+        assert!(!next.claim());
+        let pending = RepeatPermit::default();
+        HELD.with(|cell| cell.replace(Some(hold(8, pending.clone()))));
+        cancel();
+        assert!(!pending.claim());
+        assert!(HELD.with(|cell| cell.borrow().is_none()));
+    }
+
+    #[test]
     fn repeat_settings_and_modifiers_fail_closed() {
         for invalid in [0.0, -0.1, f64::NAN, f64::INFINITY, 500.0] {
             assert!(timing(invalid, 0.05).is_none());

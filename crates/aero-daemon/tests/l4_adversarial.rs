@@ -7459,6 +7459,15 @@ fn mac_repeat_claims_only_live_resize_once_and_never_unlocks() {
             .as_str(),
         "1"
     );
+    h.brain.push_platform_event(PlatformEvent::HotkeyRepeat {
+        binding_id: 1,
+        mode: "main".to_owned(),
+        registration: None,
+        permit: RepeatPermit::default(),
+        at: SimInstant(at.0 - 100_001),
+    });
+    h.brain.drain_all(at);
+    assert_eq!(widths(&h), [956, 964]);
     h.brain
         .push_platform_event(repeat(1, None, "main", RepeatPermit::default()));
     h.brain
