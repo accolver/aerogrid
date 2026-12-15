@@ -15,27 +15,52 @@ def trial(s):
     before = s.frames.copy()
     s.parking()
     parked = s.frames.copy()
+    initial = json.loads(s.wal.read_bytes())
+    entries = {e["handle"]: e for e in initial["entries"]}
+    require(initial["daemon_pid"] == manager.pid and len(initial["entries"]) == 2
+            and entries.keys() == before.keys(), "wrong initial journal")
+    for n, entry in entries.items():
+        rect = entry["restore_rect"]
+        require(entry["pid"] == fixture.pid and entry["hide_method"] == "CornerPark"
+                and [rect[k] for k in ("x", "y", "width", "height")] == before[n],
+                "journal does not match fixture identity and original frame")
     marker = Path(str(s.reports[fixture]) + ".refuse")
     marker.touch()
     s.observe("one armed fixture", lambda: sum(w["refusing"] for w in s.records.values()) == 1)
     target, = [n for n, w in s.records.items() if w["refusing"]]
     control, = set(before) - {target}
     require(s.cli("list-windows", "--all", "--count") == "2", "unexpected desktop windows")
+    def evidence(stage, doc):
+        # Successful runs delete the private work directory. Never dump the raw WAL.
+        print("RECOVERY " + json.dumps({
+            "stage": stage, "target": target, "control": control, "frames": s.frames,
+            "refused": s.records[target]["refused"],
+            "refusedAfterExit": s.records[target]["refusedAfterExit"],
+            "wal_seq": doc["wal_seq"] if doc else None,
+            "entries": [{k: e[k] for k in ("handle", "pid", "restore_rect", "parked_corner_pos")}
+                        for e in doc["entries"]] if doc else [],
+        }), flush=True)
+
+    evidence("armed", initial)
+    armed_count = s.records[target]["refused"]
     s.cli("workspace", "1")
 
-    def retained():
-        doc = json.loads(s.wal.read_text())
+    def retained(raw):
+        doc = json.loads(raw)
         return (doc["daemon_pid"] == manager.pid and
-                [(e["handle"], e["pid"]) for e in doc["entries"]] == [(target, fixture.pid)] and
+                doc["entries"] == [entries[target]] and
                 s.frames[target] == parked[target] and s.frames[control] == before[control])
 
     s.observe("only the refused window remains journaled",
-              lambda: s.records[target]["refused"] > 0 and retained())
+              lambda: s.records[target]["refused"] > armed_count and retained(s.wal.read_bytes()))
     require(s.records[target]["refusedAfterExit"] == 0, "unexpected post-exit evidence")
-    journal = s.wal.read_bytes()
     watchdog = subprocess.check_output(
         ["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"], timeout=3, text=True)
     require(len(watchdog.split()) == 1 and manager.peer() == manager.pid, "wrong manager or watchdog")
+    journal = s.wal.read_bytes()
+    require(retained(journal), "target changed before crash")
+    snapshot = json.loads(journal)
+    evidence("before-kill", snapshot)
     foreground()
     manager.kill()
     require(manager.wait(5) == -signal.SIGKILL, "wrong exit status")
@@ -44,8 +69,13 @@ def trial(s):
     wait("watchdog recovery finished", lambda: subprocess.run(
         ["pgrep", "-u", str(os.getuid()), "-ix", "AeroSpaceRS|aerospaced-watchdog"],
         stdout=subprocess.DEVNULL, timeout=2).returncode == 1, s.children, 15)
+    def unchanged():
+        return s.wal.read_bytes() == journal and retained(journal)
+
     s.observe("watchdog attempted restore and preserved journal",
-              lambda: s.records[target]["refusedAfterExit"] > 0 and retained())
+              lambda: s.records[target]["refusedAfterExit"] > 0 and unchanged())
+    evidence("watchdog", snapshot)
+    watchdog_count = s.records[target]["refusedAfterExit"]
 
     def replay(name):
         foreground()
@@ -53,16 +83,25 @@ def trial(s):
         subprocess.run(["/usr/bin/open", "-g", "-n", "-W", s.binary.parents[1], "--args",
                         "--recover-only", "--socket", os.environ["AEROSPACE_SOCKET"],
                         "--wal-path", s.wal, "--status-file", status], timeout=15, check=True)
-        return json.loads(status.read_text())
+        report = json.loads(status.read_text())
+        require(report["wal_seq"] == snapshot["wal_seq"]
+                and report["skipped_visible"] == report["skipped_stale_pid"] == 0,
+                f"{name}: wrong journal or skipped entry")
+        return report
 
     failed = replay("refused")
     require(not failed["ok"] and failed["failed"] == 1 and failed["restored"] == 0
             and s.wal.read_bytes() == journal, f"unexpected failed recovery: {failed}")
+    s.observe("manual recovery attempted another refused write",
+              lambda: s.records[target]["refusing"] and unchanged()
+              and s.records[target]["refusedAfterExit"] > watchdog_count)
+    evidence("manual-refusal", snapshot)
     marker.unlink()
-    s.observe("obstruction removed", lambda: not s.records[target]["refusing"] and retained())
+    s.observe("obstruction removed", lambda: not s.records[target]["refusing"] and unchanged())
     result = replay("retry")
     require(result["ok"] and result["restored"] == 1 and result["failed"] == 0, str(result))
     s.observe("exact restoration with unchanged control", lambda: s.frames == before and not s.wal.exists())
+    evidence("restored", None)
 
 
 if __name__ == "__main__":
@@ -73,3 +112,4 @@ if __name__ == "__main__":
         trial(session)
     finally:
         session.shutdown()
+    print("PASS: refused restore and cleanup")

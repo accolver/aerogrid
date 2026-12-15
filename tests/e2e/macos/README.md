@@ -32,6 +32,10 @@ to its exact frame and leave the journal. The watchdog and a manual recovery
 must leave the refused entry intact. A second manual recovery after removing
 the obstruction must restore that window and clear the journal. The test
 requires observed refusal counters; an injector that never fires fails.
+Capture stdout in a private log outside the work directory. Lines starting with
+`RECOVERY ` contain JSON with the fixture IDs, frames, counters and selected journal
+fields. Compare the increments across daemon, watchdog and manual attempts.
+Require a zero exit and the final cleanup pass before counting a successful trial.
 
 The test launches the signed bundle through macOS LaunchServices. Running
 the inner executable directly from SSH can fail Accessibility checks even
