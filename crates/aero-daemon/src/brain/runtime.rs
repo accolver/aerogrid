@@ -61,9 +61,7 @@ enum ActorMsg {
     },
     TriggerManualWatcherReload,
     RunAfterStartup,
-    StopWithoutRestore {
-        done: oneshot::Sender<()>,
-    },
+    StopWithoutRestore,
     InitialSubscribe {
         events: Vec<ServerEventType>,
         reply: oneshot::Sender<Vec<ServerEvent>>,
@@ -210,15 +208,12 @@ impl DaemonHandle {
     /// actor loop so the caller can drain `PlanCoordinator` + stop Per-PID workers and then run a
     /// single authoritative restore pass (`C4`).
     pub async fn stop_actor_without_restore(&self) {
-        let (tx, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(ActorMsg::StopWithoutRestore { done: tx })
-            .await
-            .is_ok()
-        {
-            let _ = rx.await;
-        }
+        // SelectionClear can already be tearing down the actor. A final send
+        // can race the receiver's drop and never receive an individual reply.
+        // The actor owns the sole receiver and only drops it on loop exit;
+        // never close it early. Coordinator drain is a separate barrier.
+        let _ = self.tx.send(ActorMsg::StopWithoutRestore).await;
+        self.tx.closed().await;
     }
 
     /// Triggers an off-Brain configuration reload on the actor's runtime (safe to call from any
@@ -238,7 +233,7 @@ impl DaemonHandle {
         let _ = self
             .tx
             .try_send(ActorMsg::PlatformEvent(PlatformEvent::ShutdownRequested));
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
     }
 
     /// Subscribes to daemon shutdown notifications (e.g., `SIGTERM`, `SelectionClear`).
@@ -456,10 +451,7 @@ async fn run_actor_loop(
                             }
                         }
                     }
-                    ActorMsg::StopWithoutRestore { done } => {
-                        let _ = done.send(());
-                        break;
-                    }
+                    ActorMsg::StopWithoutRestore => break,
                     ActorMsg::InitialSubscribe { events, reply } => {
                         let initial = brain.initial_subscribe_events(&events);
                         let _ = reply.send(initial);
@@ -1295,6 +1287,36 @@ mod fifo_sink_tests {
             Some(PlatformEvent::SessionLocked { .. })
         ));
         assert_eq!(buf.len(), MAX_FIFO_OVERFLOW_EVENTS);
+    }
+
+    #[tokio::test]
+    async fn shutdown_survives_unconsumed_stop_and_late_subscription() {
+        let (tx, mut rx) = mpsc::channel::<ActorMsg>(1);
+        let (shutdown_tx, first) = watch::channel(false);
+        let handle = DaemonHandle {
+            tx,
+            next_request_id: Arc::new(AtomicU64::new(1)),
+            hub: SubscriberHub::new(),
+            shutdown_tx,
+        };
+        // SelectionClear may end the actor after the stop marker is queued
+        // but before it can consume or acknowledge that marker.
+        let mut stop = std::pin::pin!(handle.stop_actor_without_restore());
+        tokio::select! {
+            biased;
+            () = &mut stop => panic!("returned while receiver still open"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(rx.len(), 1);
+        rx.close();
+        tokio::select! {
+            biased;
+            () = &mut stop => {}
+            () = tokio::task::yield_now() => panic!("hung on abandoned stop marker"),
+        }
+        drop(first);
+        handle.request_shutdown();
+        assert!(*handle.subscribe_shutdown().borrow());
     }
 
     #[tokio::test]

@@ -570,6 +570,8 @@ stateDiagram-v2
 
 ---
 
+**Actor shutdown barrier.** Persist shutdown notification even without current subscribers. The actor owns its inbox receiver until loop exit; never close it while still dispatching work. External teardown sends the stop marker and awaits inbox closure, not an acknowledgment that can be abandoned during concurrent `SelectionClear`. Drain the coordinator separately before restoration and lock release.
+
 ## 7. macOS Backend Specification (`aero-backend-macos` — Target #1)
 
 ### 7.1 Crate Stack & Audited Raw FFI Surface
