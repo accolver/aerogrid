@@ -25,6 +25,14 @@ scenario needs an Accessibility-authorized Aqua session.
 AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh
 ```
 
+The test launches the signed bundle through macOS LaunchServices. Running
+the inner executable directly from SSH can fail Accessibility checks even
+after the user authorizes the app. The launcher tracks the exact invocation,
+checks the server PID on the private socket before the crash, and reads the
+actual exit status from Darwin kqueue. On failure, inspect `daemon.log`
+and `test.log` in the retained directory. Keep the test account in the
+foreground throughout the run.
+
 ## What It Verifies
 
 1. Verify the existing daemon bundle and helpers, then build a separate

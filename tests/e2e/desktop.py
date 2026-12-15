@@ -96,7 +96,11 @@ outer.bottom = 8
     args += ["--backend", "macos", "--no-ax-prompt"] if mac else ["--backend", "kde" if kde else "gnome"]
     children = []
     try:
-        manager = subprocess.Popen(args)
+        if mac:
+            from macos.launch import AquaDaemon
+            manager = AquaDaemon(args, work)
+        else:
+            manager = subprocess.Popen(args)
         children.append(manager)
 
         def connected():
@@ -214,6 +218,8 @@ outer.bottom = 8
             return fresh["seq"] > parked["seq"]
 
         wait("fresh hidden observation immediately before SIGKILL", still_hidden, children, 2)
+        if mac and manager.peer() != manager.pid:
+            raise RuntimeError("server identity changed")
         manager.kill()
         if manager.wait(timeout=5) != -9:
             raise RuntimeError("daemon did not exit via SIGKILL")
