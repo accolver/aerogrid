@@ -2,7 +2,17 @@ import AppKit
 
 // Only the fault-injection scenario arms this window after observing stable parking.
 @MainActor
-final class FixtureWindow: NSWindow {
+final class FixtureWindow: NSWindow, NSWindowDelegate {
+    private(set) var moves = 0
+    private(set) var resizes = 0
+    private(set) var entered = 0
+    private(set) var exited = 0
+
+    func windowDidMove(_ notification: Notification) { moves += 1 }
+    func windowDidResize(_ notification: Notification) { resizes += 1 }
+    func windowDidEnterFullScreen(_ notification: Notification) { entered += 1 }
+    func windowDidExitFullScreen(_ notification: Notification) { exited += 1 }
+
     var refuseOrigin = false
     private(set) var refused = 0
     private(set) var refusedAfterExit = 0
@@ -66,6 +76,8 @@ final class Fixture: NSObject, NSApplicationDelegate {
                 styleMask: [.titled, .resizable, .closable, .miniaturizable],
                 backing: .buffered, defer: false
             )
+            window.delegate = window
+            window.collectionBehavior.insert(.fullScreenPrimary)
             window.title = "AeroGridFixture-\(index)"
             window.isReleasedWhenClosed = false
             windows.append(window)
@@ -100,6 +112,9 @@ final class Fixture: NSObject, NSApplicationDelegate {
         seq += 1
         let observations: [[String: Any]] = windows.map { window in
             ["pid": ProcessInfo.processInfo.processIdentifier,
+             "moves": window.moves, "resizes": window.resizes,
+             "entered": window.entered, "exited": window.exited,
+             "fullscreen": window.styleMask.contains(.fullScreen),
              "titleBar": Int((window.frame.height - window.contentLayoutRect.height).rounded()),
              "id": window.windowNumber, "key": window.isKeyWindow && NSApp.isActive,
              "refusing": window.refuseOrigin, "refused": window.refused,

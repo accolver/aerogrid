@@ -122,3 +122,19 @@ checks the stopped pair still has recovery records, resumes that fixture and
 requires all four original frames and journal cleanup. This measures the final
 state. A queued AX write may complete on resume, and frame samples cannot rule
 out transient movement between observations.
+
+## Native fullscreen and process lifecycle
+
+Use `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --lifecycle`
+on the isolated desktop. This changes native Spaces. The fixture records
+AppKit fullscreen callbacks, move notifications and resize notifications.
+The test focuses A then B in a four-tile row. After B enters and exits native
+fullscreen, it must follow A again with exact original frames, matching
+workspace membership and native and CLI focus. The second scenario launches
+and terminates twelve fixture processes while changing layouts and checks
+that only the two original windows remain after each cycle.
+
+The refused-restore trial also requires the control to report moves during
+parking and unhide, then no further move or resize notifications through
+watchdog recovery, failed replay and final retry. These counters measure
+AppKit notifications, not attempted AX calls.

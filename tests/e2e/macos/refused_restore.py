@@ -13,6 +13,7 @@ def trial(s):
     s.start()
     manager, fixture = s.children
     before = s.frames.copy()
+    initial_moves = {n: w["moves"] for n, w in s.records.items()}
     s.parking()
     parked = s.frames.copy()
     initial = json.loads(s.wal.read_bytes())
@@ -30,9 +31,18 @@ def trial(s):
     target, = [n for n, w in s.records.items() if w["refusing"]]
     control, = set(before) - {target}
     require(s.cli("list-windows", "--all", "--count") == "2", "unexpected desktop windows")
+
+    def control_counts():
+        w = s.records[control]
+        return w["moves"], w["resizes"]
+
+    parked_moves = control_counts()[0]
+    require(parked_moves > initial_moves[control], "control did not report parking")
+
     def evidence(stage, doc):
         # Successful runs delete the private work directory. Never dump the raw WAL.
         print("RECOVERY " + json.dumps({
+            "controlMovesAndResizes": control_counts(),
             "stage": stage, "target": target, "control": control, "frames": s.frames,
             "refused": s.records[target]["refused"],
             "refusedAfterExit": s.records[target]["refusedAfterExit"],
@@ -54,6 +64,8 @@ def trial(s):
     s.observe("only the refused window remains journaled",
               lambda: s.records[target]["refused"] > armed_count and retained(s.wal.read_bytes()))
     require(s.records[target]["refusedAfterExit"] == 0, "unexpected post-exit evidence")
+    baseline = control_counts()
+    require(baseline[0] > parked_moves, "control did not report unhide")
     watchdog = subprocess.check_output(
         ["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"], timeout=3, text=True)
     require(len(watchdog.split()) == 1 and manager.peer() == manager.pid, "wrong manager or watchdog")
@@ -69,8 +81,9 @@ def trial(s):
     wait("watchdog recovery finished", lambda: subprocess.run(
         ["pgrep", "-u", str(os.getuid()), "-ix", "AeroSpaceRS|aerospaced-watchdog"],
         stdout=subprocess.DEVNULL, timeout=2).returncode == 1, s.children, 15)
+
     def unchanged():
-        return s.wal.read_bytes() == journal and retained(journal)
+        return control_counts() == baseline and s.wal.read_bytes() == journal and retained(journal)
 
     s.observe("watchdog attempted restore and preserved journal",
               lambda: s.records[target]["refusedAfterExit"] > 0 and unchanged())
@@ -101,6 +114,7 @@ def trial(s):
     result = replay("retry")
     require(result["ok"] and result["restored"] == 1 and result["failed"] == 0, str(result))
     s.observe("exact restoration with unchanged control", lambda: s.frames == before and not s.wal.exists())
+    require(control_counts() == baseline, "visible control moved or resized during recovery")
     evidence("restored", None)
 
 
