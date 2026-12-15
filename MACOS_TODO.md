@@ -6,13 +6,35 @@ Use the [Aqua runbook](tests/e2e/macos/README.md) in a disposable foreground acc
 
 ## P0 · Protect windows during recovery
 
-These are open review risks. Reproduce each before changing production code. Add a failing regression test for each confirmed bug.
+**Next action: run the refused-restore test on the Mac.** [PR #4](https://github.com/accolver/aerogrid/pull/4)
+candidate `1aa4422` passed all 21 hosted checks, including [desktop validation](https://github.com/accolver/aerogrid/actions/runs/49487213290).
+The hosted AppKit test covers window discovery and withdrawal. The authorized
+crash results above are from PR #3 and do not establish recovery on this candidate.
+
+### Implemented and verified in automated tests
+
+- [x] Reproduced premature journal pruning and false restoration success. Require a matching generation and observed visibility before releasing a parked window. Preserve the record on failed prune or refused movement.
+- [x] Added regression coverage for stale acknowledgements, missing process identity, confirmed destruction, partial startup recovery and corrupt journals. Run `cargo test -p aero-backend-macos -p aero-daemon recovery_evidence` to repeat the eight targeted tests.
+- [x] Completed independent design and code review. The final review found no critical or high issues. The fixture now counts watchdog refusals only after confirmed daemon exit.
+
+### Still requires native evidence
+
+Stage and manually authorize the candidate bundle using the [Aqua runbook](tests/e2e/macos/README.md).
+Use the same signed build for the entire trial. In the isolated foreground login run:
+
+```sh
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --refused-restore
+```
+
+Record the commit, bundle hash, macOS version, refusal counters, journal contents
+before and after recovery, and both final frames. If the injector never fires,
+record the test as inconclusive. Keep these items open until verified on macOS.
 
 - [ ] **Unhide interrupted by a crash.** Stall one application's Accessibility (AX) worker, request a workspace return and kill the daemon before the write completes. Confirm the journal retains the hidden window until restoration is verified. Keep an already-visible control window at a distinct frame and verify it never moves.
 - [ ] **Refused or clamped restore.** Force a write that leaves the window parked. Verify recovery reports failure and retains the entry. Retry after the obstruction clears and verify exact restoration and journal cleanup.
 - [ ] **Partial recovery.** Exercise incomplete AX enumeration, unavailable process or boot identity, permission loss and daemon restart. Preserve unresolved entries across startup. Never restore onto a reused PID or window ID.
 - [ ] **Journal failures.** Inject write failure, truncation and corruption in private test state. Confirm a failed write prevents hiding, existing recoverable data survives, and errors are reported.
-- [ ] **Watchdog lifecycle.** Delay the recovery app beyond the timeout and try daemon replacement. Check for duplicate restorers, orphan processes, stranded windows and stale journals.
+- [ ] **Watchdog lifecycle.** Block an AX write past the worker shutdown deadline. Verify the daemon terminates before watchdog recovery and no late park occurs. Delay the recovery app beyond the timeout and try daemon replacement. Check for duplicate restorers, orphan processes, stranded windows and stale journals.
 
 ## P1 · Multiple monitors and scaling
 
