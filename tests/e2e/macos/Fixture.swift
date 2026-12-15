@@ -9,6 +9,15 @@ final class Fixture: NSObject, NSApplicationDelegate {
 
     static func main() {
         let app = NSApplication.shared
+        if CommandLine.arguments.dropFirst().first == "--empty-desktop" {
+            guard NSScreen.screens.count == 1,
+                  let windows = CGWindowListCopyWindowInfo(
+                    [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+                  ) as? [[String: Any]],
+                  !windows.contains(where: { ($0[kCGWindowLayer as String] as? Int) == 0 })
+            else { exit(2) }
+            return
+        }
         let delegate = Fixture()
         app.setActivationPolicy(.regular)
         app.delegate = delegate
@@ -42,6 +51,13 @@ final class Fixture: NSObject, NSApplicationDelegate {
         if windows[0].isVisible && FileManager.default.fileExists(atPath: CommandLine.arguments[1] + ".withdraw") {
             windows[0].orderOut(nil)
         }
+        // The driver requests a user-style restore only after observing minimize.
+        let restore = CommandLine.arguments[1] + ".restore"
+        if FileManager.default.fileExists(atPath: restore) {
+            for window in windows where window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+        }
         func rect(_ frame: NSRect) -> [Int] {
             let x = Int(frame.minX.rounded())
             let y = Int((screen.frame.height - frame.maxY).rounded())
@@ -51,7 +67,8 @@ final class Fixture: NSObject, NSApplicationDelegate {
         seq += 1
         let observations: [[String: Any]] = windows.map { window in
             ["pid": ProcessInfo.processInfo.processIdentifier,
-             "id": window.windowNumber, "frame": rect(window.frame),
+             "id": window.windowNumber, "key": window.isKeyWindow && NSApp.isActive,
+             "miniaturized": window.isMiniaturized, "visible": window.isVisible, "frame": rect(window.frame),
              "minimized": window.isMiniaturized || !window.isVisible]
         }
         let snapshot: [String: Any] = [

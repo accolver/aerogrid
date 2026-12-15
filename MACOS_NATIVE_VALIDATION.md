@@ -32,8 +32,37 @@ The first sandbox run lacked registry access and failed 15 tests in a separate o
 | Corner parking | FAIL | WAL had two matching IDs, PID and restore frames. Both targets were (1799,1078). Nine uninterrupted trials ended at (1799,1047) for both windows. The first trial also saw a work-area change. All ten stopped before SIGKILL. |
 | Strict watchdog scenario | BLOCKED | Parking prerequisite failed. No crash from the specified corner was attempted. |
 | Separate crash diagnostic | PASS | 10/10 automatic restorations from the measured offset. No manual recovery, stranded fixtures, stale journals or remaining fixture, daemon or watchdog processes observed at final cleanup. No already-visible control was included. |
-| Extended desktop matrix | NOT TESTED | Baseline unmet. Creation and destruction, layouts, focus, motion, floating, resize, fullscreen, minimize, dialogs, rapid churn, shortcuts, repeats, modes, TOML compatibility, empty bindings, reload and keyboard maps remain open. |
-| Displays and lifecycle | NOT TESTED | Workspace moves and persistence, mixed DPI, hotplug, work areas, hangs, lock, sleep, replacement, shutdown and rapid-switch crashes remain open. |
+| Everyday native suite | FAIL | 13 of 14 groups passed in each of the final two runs. Strict parking failed in both. |
+| Additional coverage | NOT TESTED | Native Spaces and fullscreen, physical shortcuts and repeats, keyboard maps, dialogs, rapid churn, multi-display hotplug, mixed DPI, hangs, lock, sleep, replacement and rapid-switch crashes. |
+
+## Everyday functionality follow-up
+
+The local suite on branch validation/macos-native at 5da67e5 used the same authorized daemon. Only the separate Swift fixture was rebuilt. Each group launched a fresh manager with private TOML, socket and WAL, then checked cleanup. The two complete runs produced the same outcome. The last included frame evidence and an explicit floating-window ID check. All 14 groups shut down cleanly. Run from an empty, disposable single-display Aqua session using the prerequisites in tests/e2e/macos/README.md.
+
+```sh
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --daily
+```
+
+| Group | Result | Native observation or check |
+|---|---|---|
+| Layouts | PASS | Horizontal and vertical tiles and both accordion orientations |
+| Navigation | PASS | Four directional focus changes checked against AppKit key status and CLI IDs, plus swap and move |
+| Resize | PASS | Width and height increased by 64 points, neighbors adjusted and balance restored |
+| Presentation | PASS | WM fullscreen and floating transitions, sibling expansion and return to tiling |
+| Grid | PASS | Four windows, two processes, 2×2 grid, cross-column focus, flattening and reflow on process exit |
+| Mixed columns | PASS | Left vertical accordion beside two right tiles, focus transfer and return to grid |
+| Nested cells | PASS | Six windows across three processes. Top-left pair overlapped horizontally, focus changed, the other cells kept their frames and the pair returned to tiles |
+| Configuration | PASS | CLI binding dispatch, modal entry and exit, empty binding, gap reload, invalid TOML rejection and previous layout retained |
+| Workspaces | PASS | Three round trips via an empty workspace and persistent names |
+| Transfer | PASS | Move with focus, return to source and move back, with CLI membership and sibling geometry |
+| Minimize | PASS | CLI native minimize, sibling expansion, fixture-initiated AppKit restore |
+| Close | PASS | Target disappeared from CLI and native visibility, survivor expanded |
+| Graceful shutdown | PASS | SIGTERM restored both pre-switch frames and removed the WAL |
+| Exact parking | FAIL | Both frames at (1799,1047) versus (1799,1078) in the journal |
+
+The usability checks require hidden windows to lie along the horizontal edge with at most one point inside the work area. The separate strict check still enforces both coordinates. In the six-window test the overlapping windows occupied (8,47,856,510) and (40,47,856,510). After retiling they occupied (8,47,440,510) and (456,47,440,510). The four other windows retained their frames. Earlier harness iterations exposed invalid CLI filter combinations, a changing Dock work area and a focus assumption. The final checks use workspace-scoped PID filters, contemporaneous AppKit work areas and explicit focus history. The original one-point tolerance remains unchanged.
+
+Local evidence is under target/native-evidence/daily, including the last two run logs, per-group observations and the observed and journaled positions. The new suite remains uncommitted pending a green run. No daemon changes were made.
 
 ## Recovery and performance
 

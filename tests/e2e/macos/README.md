@@ -62,3 +62,29 @@ cargo xtask bundle-macos \
   --dmg \
   --cask-out packaging/homebrew/aerogrid.rb
 ```
+
+## Everyday workspace and layout checks
+
+Use the same disposable foreground session and existing authorized app as above.
+Close all application windows, including minimized windows and windows on other
+Spaces. The preflight checks the active screen only. From the repo root over SSH
+as the logged-in test user, run
+
+```bash
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --daily
+```
+
+Each group starts a fresh daemon with a private config, socket and journal.
+The fixture reports native IDs, key window and frames. Checks cover horizontal
+and vertical tiles and accordions, directional focus, swap and move, resize and
+balance, WM fullscreen, floating, a 2×2 grid, flattening, process exit, modes,
+config reload, empty workspaces, back-and-forth, window transfers, native
+minimize and restore, close, graceful shutdown and exact corner parking.
+The mixed layout cases put a vertical accordion next to a tiled column and
+a horizontal accordion inside the top-left cell of a six-window grid. Both
+verify focus and the other tiles before returning the child to tiles. Binding commands exercise dispatch
+only. Physical shortcuts and macOS Spaces require separate checks.
+
+A group failure is recorded before the next isolated group. A session change,
+unexpected process exit or failed cleanup stops the run. The log and private
+artifacts are retained on failure. The default crash scenario remains separate.
