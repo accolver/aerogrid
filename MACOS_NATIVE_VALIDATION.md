@@ -1,5 +1,7 @@
 # macOS native validation · 2026-12-14
 
+Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
+
 **The revised debug build passed 10/10 strict crash trials and 14/14 everyday groups twice.** All 20 windows returned to their exact pre-switch frames without intervention. Daily-driver sign-off remains open because idle CPU exceeded budget, recovery risks need further investigation and physical hotkeys and lifecycle cases remain unverified.
 
 ## Parking fix and current status
