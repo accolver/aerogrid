@@ -276,10 +276,8 @@ async fn negotiate_and_authenticate(
                 .as_deref()
                 .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
             if !valid {
-                let denied = ServerAnswer::fail(
-                    "ERROR: invalid or missing IPC session token",
-                    &state.config.server_version_and_hash,
-                );
+                let denied =
+                    ServerAnswer::fail(crate::TOKEN_DENIED, &state.config.server_version_and_hash);
                 let _ = tokio::time::timeout(
                     timeout,
                     write_frame_async(stream, &denied, MAX_RESPONSE_FRAME_BYTES),

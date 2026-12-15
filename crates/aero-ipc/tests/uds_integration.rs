@@ -21,6 +21,42 @@ use aero_ipc::{
 };
 use tokio::sync::watch;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_auth_denial_survives_large_in_flight_requests() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = tmp.path().join("private/s.sock");
+    let mut cfg = IpcServerConfig::new(path.clone(), "test");
+    cfg.require_session_token = true;
+    let (_, shutdown, server) = spawn_test_server(cfg, SubscriberHub::new());
+    let result = tokio::task::spawn_blocking(move || {
+        let mut cfg = IpcClientConfig::new(path);
+        cfg.require_session_token = true;
+        cfg.session_token = Some("invalid".into());
+        let client = IpcClient::new(cfg);
+        // Larger than a typical UDS send buffer, but a valid request below the wire cap.
+        let mut req = ClientRequest::new(
+            vec!["subscribe".into(), "mode-changed".into()],
+            "x".repeat(MAX_REQUEST_FRAME_BYTES - 1024),
+            None,
+            None,
+        );
+        let sub = client.subscribe(&req, |_| panic!("unauthorized event"));
+        req.args = vec!["true".into()];
+        (sub, client.send_request(&req))
+    })
+    .await;
+    let _ = shutdown.send(true);
+    let _ = server.await;
+    let Ok((sub, rpc)) = result else {
+        panic!("client failed: {result:?}");
+    };
+    assert!(matches!(sub, Err(IpcClientError::AuthRejected)), "{sub:?}");
+    assert!(
+        matches!(&rpc, Ok(answer) if answer.exit_code == 2 && answer.stderr.contains("session token")),
+        "{rpc:?}"
+    );
+}
+
 struct EchoService;
 
 impl IpcServiceHandler for EchoService {

@@ -24,5 +24,9 @@ libc.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+[[test]]
+name = "uds_integration"
+required-features = ["server"]
+
 [lints]
 workspace = true

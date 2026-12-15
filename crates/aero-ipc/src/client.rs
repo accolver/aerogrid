@@ -41,6 +41,37 @@ pub enum IpcClientError {
     EventLineTooLarge,
 }
 
+fn exchange_request(
+    stream: &mut UnixStream,
+    negotiated: u32,
+    request: &ClientRequest,
+) -> Result<ServerAnswer, FrameError> {
+    match write_frame(stream, request, MAX_REQUEST_FRAME_BYTES) {
+        Ok(()) => read_frame(stream, MAX_RESPONSE_FRAME_BYTES),
+        Err(FrameError::Io(err))
+            if negotiated == PROTOCOL_VERSION_V2
+                && matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+        {
+            // The daemon can send a denial and close before the pipelined request
+            // finishes writing. Only consume an already queued denial. This socket
+            // is discarded on either outcome, never retried or used for streaming.
+            if stream.set_nonblocking(true).is_ok() {
+                if let Ok(answer) = read_frame::<_, ServerAnswer>(stream, MAX_RESPONSE_FRAME_BYTES)
+                {
+                    if answer.exit_code == 2 && answer.stderr == crate::TOKEN_DENIED {
+                        return Ok(answer);
+                    }
+                }
+            }
+            Err(FrameError::Io(err))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Configuration for synchronous `aero-cli` IPC requests.
 #[derive(Debug, Clone)]
 pub struct IpcClientConfig {
@@ -105,13 +136,11 @@ impl IpcClient {
             };
             write_frame(&mut stream, &auth, MAX_AUTH_FRAME_BYTES)?;
         }
-        write_frame(&mut stream, request, MAX_REQUEST_FRAME_BYTES)?;
-
         // Read uniform `ServerAnswer` ACK frame BEFORE switching to JSONL streaming (`TDD.md §5.2`),
         // cleanly surfacing auth failures, invalid flags, and `MAX_SUBSCRIBERS` rejections!
-        let ack: ServerAnswer = read_frame(&mut stream, MAX_RESPONSE_FRAME_BYTES)?;
+        let ack = exchange_request(&mut stream, negotiated, request)?;
         if ack.exit_code != 0 {
-            if ack.stderr.contains("session token") {
+            if ack.exit_code == 2 && ack.stderr == crate::TOKEN_DENIED {
                 return Err(IpcClientError::AuthRejected);
             }
             return Err(IpcClientError::SubscribeRejected(ack.stderr));
@@ -189,9 +218,7 @@ impl IpcClient {
             write_frame(&mut stream, &auth, MAX_AUTH_FRAME_BYTES)
                 .map_err(|e| SendAttemptError::Fatal(IpcClientError::Frame(e)))?;
         }
-        write_frame(&mut stream, request, MAX_REQUEST_FRAME_BYTES)
-            .map_err(|e| SendAttemptError::Fatal(IpcClientError::Frame(e)))?;
-        read_frame::<_, ServerAnswer>(&mut stream, MAX_RESPONSE_FRAME_BYTES)
+        exchange_request(&mut stream, negotiated, request)
             .map_err(|e| SendAttemptError::Fatal(IpcClientError::Frame(e)))
     }
 
@@ -250,5 +277,42 @@ impl SendAttemptError {
             )),
             Self::Fatal(err) => err,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_peer_preserves_queued_denial_above_auth_frame_size() -> io::Result<()> {
+        let (mut client, mut peer) = UnixStream::pair()?;
+        let denial = ServerAnswer::fail(crate::TOKEN_DENIED, "v".repeat(MAX_AUTH_FRAME_BYTES));
+        assert!(write_frame(&mut peer, &denial, MAX_RESPONSE_FRAME_BYTES).is_ok());
+        drop(peer);
+        let request = ClientRequest::new(vec!["true".into()], String::new(), None, None);
+        assert!(matches!(
+            exchange_request(&mut client, PROTOCOL_VERSION_V2, &request),
+            Ok(answer) if answer.exit_code == 2 && answer.stderr == crate::TOKEN_DENIED
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn closed_peer_cannot_mask_failed_write_with_unrelated_answer() -> io::Result<()> {
+        let request = ClientRequest::new(vec!["true".into()], String::new(), None, None);
+        for answer in [
+            ServerAnswer::ok("success", "test"),
+            ServerAnswer::fail("other session token error", "test"),
+        ] {
+            let (mut client, mut peer) = UnixStream::pair()?;
+            assert!(write_frame(&mut peer, &answer, MAX_RESPONSE_FRAME_BYTES).is_ok());
+            drop(peer);
+            assert!(matches!(
+                exchange_request(&mut client, PROTOCOL_VERSION_V2, &request),
+                Err(FrameError::Io(e)) if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
+            ));
+        }
+        Ok(())
     }
 }
