@@ -512,6 +512,7 @@ pub trait PlatformBackend: Send + Sync {
      2. Awaits `WalResult { seq, Result<(), io::Error> }` with bounded timeout (`50 ms` Unix / `250 ms` Windows) AND a bounded `<= 16 ms` Phase-1/2 arrival barrier (so fast incoming windows render before outgoing windows hide, while a hung incoming app never stalls hiding!).
      3. On WAL `Ok`: dispatches Stage B (`dispatch_hide_and_focus`), and dispatches Stage C (`dispatch_warp_pointer`) once the target window's Phase-2 `ApplyOutcome` lands (or times out).
      4. On WAL `Err` / timeout: **fail-safe without deadlocking** — aborts Stage B hides for that plan (never hiding windows without WAL coverage!), emits `ApplyOutcome::WalFailed` to Brain, and raises a persistent tray/CLI warning.
+   - X11 layout plans are incremental. Carry still-required, unacknowledged hides into independently nonempty replacement plans, including focus or warp changes. Recompute identity and topology and gate again on WAL. A matching `Hidden` ends retries. Failed retries retain uncertain hidden ownership for subsequent unhide; no-op refreshes must not generate new plans.
 
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 

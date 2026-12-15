@@ -92,6 +92,15 @@ impl L4Harness {
     }
 
     fn new(toml: &str, profile: TargetProfile, read_only: bool) -> Self {
+        Self::with_execution(toml, profile, read_only, true)
+    }
+
+    fn with_execution(
+        toml: &str,
+        profile: TargetProfile,
+        read_only: bool,
+        sync_plan_execution: bool,
+    ) -> Self {
         let clock = SimClock::new(10_000);
         let parsed = parse_config_str(
             toml,
@@ -125,7 +134,7 @@ impl L4Harness {
                 monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
                 read_only,
                 server_version_and_hash: "0.1.0-l4".to_owned(),
-                sync_plan_execution: true,
+                sync_plan_execution,
             },
             backend.clone(),
             Arc::clone(&coordinator),
@@ -475,6 +484,181 @@ fn alt_move_waits_for_native_end_and_uses_native_cancel_frame() {
             assert_eq!(world.windows()[source].floating_rect, Some(moved));
         }
     }
+}
+
+#[tokio::test]
+async fn x11_unrelated_new_layout_cannot_cancel_pending_workspace_hide() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+    h.spawn_window(10, 100, "Original");
+    let _ = h.brain.take_pending_async_plans();
+    h.run_ipc_sync(&["workspace", "2"]);
+    let pending = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing hide"));
+    let first = &pending.plan;
+    let hidden = PlatformWindowHandle(10);
+    assert_eq!(first.hides[0].handle, hidden);
+    // A second layout supersedes the first before the coordinator can start.
+    h.spawn_window(20, 200, "New workspace");
+    let mut packets = h.brain.take_pending_async_plans();
+    let last = packets
+        .pop()
+        .unwrap_or_else(|| panic!("missing second layout"));
+    assert!(last.plan.plan_id > first.plan_id);
+    let expected = first.recovery_entries.clone();
+    for packet in [pending, last] {
+        let outcomes = Arc::clone(&h.coordinator)
+            .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+            .await;
+        assert_eq!(outcomes, []);
+    }
+    assert!(h.backend.is_hidden(hidden));
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries), Some(expected));
+}
+
+#[tokio::test]
+async fn x11_supersession_after_stage_a_preserves_outgoing_control() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+    let tile = PlatformWindowHandle(10);
+    let control = PlatformWindowHandle(20);
+    h.spawn_window(tile.0, 100, "Tile");
+    h.run_ipc_sync(&["workspace", "2"]);
+    let setup = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing setup"));
+    assert_eq!(
+        Arc::clone(&h.coordinator)
+            .execute_plan_async(setup.plan, setup.monitors, setup.now_ms)
+            .await,
+        []
+    );
+    assert!(h.backend.is_hidden(tile));
+    h.spawn_window(control.0, 200, "Control");
+    let _ = h.brain.take_pending_async_plans();
+    h.run_ipc_sync(&["workspace", "1"]);
+    let switch = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing switch"));
+    let show = switch.plan.show_and_move[0].clone();
+    let mut staged = std::pin::pin!(Arc::clone(&h.coordinator).execute_plan_async(
+        switch.plan,
+        switch.monitors,
+        switch.now_ms
+    ));
+    // Poll once through synchronous Stage A, before the arrival barrier.
+    tokio::select! {
+        biased;
+        _ = &mut staged => panic!("missing arrival barrier"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(!h.backend.is_hidden(tile));
+    assert!(!h.backend.is_hidden(control));
+    h.spawn_window(30, 300, "Sibling");
+    let replacement = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing replacement"));
+    assert_eq!(staged.await, []);
+    assert!(!h.backend.is_hidden(control));
+    assert_eq!(
+        Arc::clone(&h.coordinator)
+            .execute_plan_async(replacement.plan, replacement.monitors, replacement.now_ms)
+            .await,
+        []
+    );
+    assert!(h.backend.is_hidden(control));
+    assert!(!h.backend.is_hidden(tile));
+    assert_eq!(show.handle, tile);
+    assert!(
+        h.coordinator
+            .current_recovery_entries()
+            .iter()
+            .any(|e| e.handle == control)
+    );
+}
+
+#[tokio::test]
+async fn x11_failed_retry_must_not_forget_a_hide_already_sent() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+    h.spawn_window(10, 100, "Original");
+    let _ = h.brain.take_pending_async_plans();
+    h.run_ipc_sync(&["workspace", "2"]);
+    let first = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing hide"));
+    let hide = first.plan.hides[0].clone();
+    assert_eq!(
+        Arc::clone(&h.coordinator)
+            .execute_plan_async(first.plan, first.monitors, first.now_ms)
+            .await,
+        []
+    );
+    assert!(h.backend.is_hidden(hide.handle));
+    h.run_ipc_sync(&["workspace", "2"]);
+    assert_eq!(h.brain.take_pending_async_plans().len(), 0);
+    h.spawn_window(20, 200, "New");
+    let retry = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing retry"));
+    assert!(retry.plan.hides[0].tx_gen > hide.tx_gen);
+    h.wal.fail_next_writes(1, "disk full");
+    let outcomes = Arc::clone(&h.coordinator)
+        .execute_plan_async(retry.plan, retry.monitors, retry.now_ms)
+        .await;
+    assert!(matches!(
+        outcomes.as_slice(),
+        [ApplyOutcome::WalFailed { .. }]
+    ));
+    let at = h.clock.advance_ms(1);
+    for outcome in outcomes {
+        h.brain
+            .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+    }
+    h.brain.drain_all(at);
+    assert!(h.brain.is_window_hidden(hide.handle));
+    h.run_ipc_sync(&["workspace", "1"]);
+    let show = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing show"));
+    assert!(
+        show.plan
+            .show_and_move
+            .iter()
+            .any(|op| op.handle == hide.handle && op.unhide)
+    );
+    assert_eq!(
+        Arc::clone(&h.coordinator)
+            .execute_plan_async(show.plan, show.monitors, show.now_ms)
+            .await,
+        []
+    );
+    assert!(!h.backend.is_hidden(hide.handle));
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Hidden {
+            handle: hide.handle,
+            tx_gen: hide.tx_gen,
+        },
+        at,
+    });
+    h.brain.drain_all(at);
+    assert!(!h.brain.is_window_hidden(hide.handle));
 }
 
 #[test]
