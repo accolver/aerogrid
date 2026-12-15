@@ -20,6 +20,18 @@ after manual authorization. [PR #5](https://github.com/accolver/aerogrid/pull/5)
 | Everyday suite | PASS | 14/14 twice, including nested accordions, focus, tiling, reload, minimize and graceful exit. |
 | Local gates | PASS | Eight focused recovery tests, workspace checks, security with installed tools, machete, release packaging and Rust oracle (13 cases). [Swift comparison passed on CI for d7d2712](https://github.com/accolver/aerogrid/actions/runs/49564979030/job/152614595045). |
 
+### Live gap reloads
+
+The grid group passed in an additional 14/14 everyday run. A final focused
+rerun also verified exact original frame restoration after review. The four
+native IDs stayed fixed. In the first focused run on a (0,39,1800,1130)
+work area, horizontal and vertical gaps changed from 8 to 24 and 16 points,
+with left/top/right/bottom margins of 12/14/18/20. Removing just the inner gaps
+left 8-point margins. With all six values zero, both rows met at x=900 and
+both columns met at y=604 with no gap or overlap. The outer bounds ran from
+(0,39) to (1800,1168), including the platform's separate one-point bottom
+reservation. All changes used temporary TOML and live reload.
+
 ### Refusal evidence
 
 All three trials yielded the same observations. Both windows started at (8,47,888,1023)

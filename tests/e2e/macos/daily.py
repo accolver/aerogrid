@@ -241,6 +241,7 @@ class Session:
         self.cli("join-with", "--window-id", self.ids[c], "right")
         self.cli("balance-sizes")
         require(self.tiles(2, 2) == [a, b, c, d], "wrong grid order")
+        self.grid_gaps(a, b, c, d)
         # Crossing into a column descends to its most recently focused leaf.
         self.focus(d)
         self.focus(a)
@@ -258,6 +259,44 @@ class Session:
         self.ids = originals
         self.tiles(2, 1)
         require(self.cli("list-windows", "--all", "--count") == "2", "stale closed windows")
+
+    def grid_gaps(self, a, b, c, d):
+        # Keep the same four native IDs through every live reload. Compare all
+        # shared edges directly, independently of the layout partition helper.
+        original_area, original_frames = self.area, self.frames.copy()
+        keys = ("inner.horizontal", "inner.vertical", "outer.left", "outer.top",
+                "outer.right", "outer.bottom")
+        for gaps in ((24, 16, 12, 14, 18, 20), (0, 0, 8, 8, 8, 8),
+                     (0, 0, 0, 0, 0, 0), (8, 8, 8, 8, 8, 8)):
+            config = CONFIG
+            for key, value in zip(keys, gaps):
+                config = config.replace(f"{key} = 8", f"{key} = {value}")
+            self.cfg.write_text(config)
+            self.cli("reload-config", "--no-gui")
+
+            def matches():
+                horizontal, vertical, left, top, right, bottom = gaps
+                x, y, width, height = self.area
+                for first, second in ((a, c), (b, d)):
+                    l, r = self.frames[first], self.frames[second]
+                    if (l[0] - x, r[0] - sum(l[::2]), x + width - sum(r[::2])) != (
+                            left, horizontal, right):
+                        return False
+                # macOS reserves one bottom point independently of outer.bottom.
+                for first, second in ((a, b), (c, d)):
+                    u, v = self.frames[first], self.frames[second]
+                    if (u[1] - y, v[1] - sum(u[1::2]), y + height - 1 - sum(v[1::2])) != (
+                            top, vertical, bottom):
+                        return False
+                return (self.frames[a][::2] == self.frames[b][::2]
+                        and self.frames[c][::2] == self.frames[d][::2]
+                        and self.frames[a][1::2] == self.frames[c][1::2]
+                        and self.frames[b][1::2] == self.frames[d][1::2])
+
+            self.observe(f"exact grid gaps {gaps}", matches)
+        require(self.tiles(2, 2) == [a, b, c, d], "gap reload changed grid order")
+        if self.area == original_area:
+            require(self.frames == original_frames, "restoring gaps changed the original grid")
 
     def mixed_columns(self):
         self.add_pair()

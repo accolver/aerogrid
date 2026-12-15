@@ -97,6 +97,11 @@ and vertical tiles and accordions, directional focus, swap and move, resize and
 balance, WM fullscreen, floating, a 2×2 grid, flattening, process exit, modes,
 config reload, empty workspaces, back-and-forth, window transfers, native
 minimize and restore, close, graceful shutdown and exact corner parking.
+The grid group reloads different horizontal and vertical gaps, applies asymmetric
+outer margins, removes inner gaps, clears all six values, then restores the
+original 8-point spacing. It measures every shared edge exactly on the same four
+native windows. The platform's one-point bottom inset is separate from the gaps.
+
 The mixed layout cases put a vertical accordion next to a tiled column and
 a horizontal accordion inside the top-left cell of a six-window grid. Both
 verify focus and the other tiles before returning the child to tiles. Binding commands exercise dispatch
