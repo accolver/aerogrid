@@ -26,8 +26,14 @@ const REQUIRED_SEMGREP_RULE_IDS: &[&str] = &[
     "aerospace.rust.objc-method-missing-catch-unwind",
     "aerospace.rust.tokio-mpsc-subscriber",
     "aerospace.rust.libc-fchmod-socket",
+    "aerospace.rust.wayland-proc-exe-auth",
+    "aerospace.rust.kde-unsafe-kglobalaccel-flags",
     "aerospace.js.bridge-eval-and-banned-gnome-apis",
+    "aerospace.js.gnome-unbounded-readline",
     "aerospace.json.gnome-unlock-dialog",
+    "aerospace.qml.kwin-banned-api",
+    "aerospace.qml.kwin-plasma5-api",
+    "aerospace.bridge.tmpdir-path",
     "aerospace.actions.untrusted-expression-in-run",
     "aerospace.actions.macos-codesign-deep",
     "aerospace.actions.macos-notary-password-cli",
@@ -458,8 +464,13 @@ pub fn scan_rust_source(rel_path: &Path, source: &str) -> Vec<SastFinding> {
             || rel_str.starts_with("crates/aero-daemon/src/")
             || rel_str.starts_with("crates/aero-watchdog/src/")
             || rel_str.starts_with("crates/aero-cli/src/")
-            || rel_str.starts_with("crates/aero-backend-macos/src/"),
+            || rel_str.starts_with("crates/aero-backend-macos/src/")
+            || rel_str.starts_with("crates/aero-backend-linux-common/src/")
+            || rel_str.starts_with("crates/aero-backend-linux-x11/src/")
+            || rel_str.starts_with("crates/aero-backend-linux-wayland/src/"),
         is_ipc_src: rel_str.starts_with("crates/aero-ipc/src/"),
+        is_wayland_src: rel_str.starts_with("crates/aero-backend-linux-wayland/src/")
+            || rel_str.starts_with("crates/aero-backend-linux-common/src/"),
         test_ranges: collect_cfg_test_token_ranges(&tokens),
         command_aliases: collect_command_aliases(&tokens),
         event_mask_aliases: collect_type_aliases(&tokens, "NSEventMask"),
@@ -473,6 +484,7 @@ pub fn scan_rust_source(rel_path: &Path, source: &str) -> Vec<SastFinding> {
     findings
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct RustScanCtx<'a> {
     rel_path: &'a Path,
     lines: &'a [&'a str],
@@ -480,6 +492,7 @@ struct RustScanCtx<'a> {
     is_prod_file: bool,
     forbids_tmpdir: bool,
     is_ipc_src: bool,
+    is_wayland_src: bool,
     test_ranges: Vec<(usize, usize)>,
     command_aliases: BTreeSet<String>,
     event_mask_aliases: BTreeSet<String>,
@@ -551,6 +564,7 @@ fn check_banned_rust_token(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_rust_security_patterns(
     ctx: &RustScanCtx<'_>,
     idx: usize,
@@ -571,6 +585,100 @@ fn check_rust_security_patterns(
             line: tok.line,
             message: "never place daemon/IPC/macOS sockets or WAL in `temp_dir()` / `$TMPDIR` (72h macOS dirhelper deletion; AGENTS.md §4)".to_owned(),
         });
+    }
+
+    if ctx.is_wayland_src
+        && in_prod_code
+        && tok.kind == TokenKind::StringLit
+        && !has_sast_allow(ctx.lines, tok.line, "wayland-proc-exe")
+    {
+        let inline_proc_auth = tok.text.contains("/proc/")
+            && (tok.text.contains("/exe")
+                || tok.text.contains("/cmdline")
+                || tok.text.contains("/comm"));
+        let joined_proc_auth = (tok.text == "/proc" || tok.text == "/proc/")
+            && ctx.tokens[(idx + 1)..(idx + 16).min(ctx.tokens.len())]
+                .iter()
+                .any(|t| {
+                    t.kind == TokenKind::StringLit
+                        && matches!(t.text.as_str(), "exe" | "cmdline" | "comm")
+                });
+        if inline_proc_auth || joined_proc_auth {
+            findings.push(SastFinding {
+                rule_id: "sast.rust.wayland-proc-exe-auth",
+                path: ctx.rel_path.to_path_buf(),
+                line: tok.line,
+                message: "never authenticate Wayland bridges via `/proc/<pid>/{exe,cmdline,comm}` (breaks NixOS wrappers; use D-Bus `GetConnectionUnixProcessID`; AGENTS.md §4)".to_owned(),
+            });
+        }
+    }
+
+    // Catch unsafe `0x4` `KGlobalAccel` flag both inline inside `setShortcutKeys(...)` calls AND
+    // via `const`/`static`/`let` `KGLOBALACCEL_FLAGS* = 0x4` constant indirection (`R1-H7`).
+    if ctx.is_wayland_src
+        && in_prod_code
+        && tok.kind == TokenKind::Ident
+        && tok.text.contains("KGLOBALACCEL_FLAGS")
+        && idx > 0
+        && matches!(
+            ctx.tokens[idx - 1].text.as_str(),
+            "const" | "static" | "let" | "mut"
+        )
+        && !has_sast_allow(ctx.lines, tok.line, "kde-kglobalaccel-flags")
+    {
+        let stmt_end = ctx.tokens[idx..]
+            .iter()
+            .position(|t| t.text == ";")
+            .map_or(ctx.tokens.len(), |off| idx + off);
+        let slice = &ctx.tokens[idx..stmt_end];
+        let assigned_4 = (1..slice.len().saturating_sub(1)).any(|k| {
+            slice[k].text == "="
+                && !matches!(slice[k - 1].text.as_str(), "=" | "!" | "<" | ">")
+                && slice[k + 1].kind == TokenKind::NumberLit
+                && parse_rust_int_literal(&slice[k + 1].text) == Some(4)
+        });
+        if assigned_4 {
+            findings.push(SastFinding {
+                rule_id: "sast.rust.kde-unsafe-kglobalaccel-flags",
+                path: ctx.rel_path.to_path_buf(),
+                line: tok.line,
+                message: "never define `KGLOBALACCEL_FLAGS*` as `0x4` without `SetPresent (0x2)` (always pass `0x6` + 4-int sequence to avoid KDE Bug #524700 SIGABRT; AGENTS.md §4)".to_owned(),
+            });
+        }
+    }
+
+    if ctx.is_wayland_src
+        && in_prod_code
+        && tok.kind == TokenKind::StringLit
+        && tok.text == "setShortcutKeys"
+        && !has_sast_allow(ctx.lines, tok.line, "kde-kglobalaccel-flags")
+    {
+        // Scope strictly to the enclosing `.call("setShortcutKeys", ...)` argument list so
+        // nearby `seq.len() == 4` checks after the call never false-positive (`R1-H7`)!
+        let call_end = if idx > 0 && ctx.tokens[idx - 1].text == "(" {
+            find_matching_delim(ctx.tokens, idx, "(", ")")
+                .unwrap_or((idx + 24).min(ctx.tokens.len()))
+        } else {
+            (idx + 24).min(ctx.tokens.len())
+        };
+        let has_raw_0x4 = ctx.tokens[idx..call_end]
+            .iter()
+            .enumerate()
+            .any(|(off, t)| {
+                if t.kind != TokenKind::NumberLit {
+                    return false;
+                }
+                let prev_is_semi = off > 0 && ctx.tokens[idx + off - 1].text == ";";
+                !prev_is_semi && parse_rust_int_literal(&t.text) == Some(4)
+            });
+        if has_raw_0x4 {
+            findings.push(SastFinding {
+                rule_id: "sast.rust.kde-unsafe-kglobalaccel-flags",
+                path: ctx.rel_path.to_path_buf(),
+                line: tok.line,
+                message: "never pass flag `0x4` without `SetPresent (0x2)` to `KGlobalAccel.setShortcutKeys` (always pass `0x6` + 4-int sequence to avoid KDE Bug #524700 SIGABRT; AGENTS.md §4)".to_owned(),
+            });
+        }
     }
 
     if ctx.is_ipc_src
@@ -1539,6 +1647,28 @@ fn find_matching_delim(
     None
 }
 
+fn parse_rust_int_literal(raw: &str) -> Option<u64> {
+    let cleaned = raw.replace('_', "");
+    let mut core = cleaned.as_str();
+    for suffix in [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+    ] {
+        if let Some(stripped) = core.strip_suffix(suffix) {
+            core = stripped;
+            break;
+        }
+    }
+    if let Some(hex) = core.strip_prefix("0x").or_else(|| core.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = core.strip_prefix("0b").or_else(|| core.strip_prefix("0B")) {
+        u64::from_str_radix(bin, 2).ok()
+    } else if let Some(oct) = core.strip_prefix("0o").or_else(|| core.strip_prefix("0O")) {
+        u64::from_str_radix(oct, 8).ok()
+    } else {
+        core.parse::<u64>().ok()
+    }
+}
+
 fn collect_cfg_test_token_ranges(tokens: &[Token]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut idx = 0usize;
@@ -1748,6 +1878,10 @@ pub fn scan_bridge_source(rel_path: &Path, content: &str) -> Vec<SastFinding> {
         findings.extend(scan_gnome_metadata_json(rel_path, content));
         return findings;
     }
+    if rel_str.ends_with("bridges/kwin-plasma6/metadata.json") {
+        findings.extend(scan_kwin_metadata_json(rel_path, content));
+        return findings;
+    }
 
     let is_js = has_ext(rel_path, "js") || has_ext(rel_path, "mjs");
     let is_qml = has_ext(rel_path, "qml");
@@ -1808,6 +1942,57 @@ fn scan_gnome_metadata_json(rel_path: &Path, content: &str) -> Vec<SastFinding> 
     findings
 }
 
+fn scan_kwin_metadata_json(rel_path: &Path, content: &str) -> Vec<SastFinding> {
+    let mut findings = Vec::new();
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(content) else {
+        findings.push(SastFinding {
+            rule_id: "sast.bridge.kwin-metadata",
+            path: rel_path.to_path_buf(),
+            line: 1,
+            message: "invalid JSON in bridges/kwin-plasma6/metadata.json".to_owned(),
+        });
+        return findings;
+    };
+    if val.get("X-Plasma-API").and_then(serde_json::Value::as_str) != Some("declarativescript") {
+        findings.push(SastFinding {
+            rule_id: "sast.bridge.kwin-metadata",
+            path: rel_path.to_path_buf(),
+            line: 1,
+            message: "bridges/kwin-plasma6/metadata.json must set `X-Plasma-API: \"declarativescript\"` (TDD.md §8.3)".to_owned(),
+        });
+    }
+    if val
+        .get("KPackageStructure")
+        .and_then(serde_json::Value::as_str)
+        != Some("KWin/Script")
+    {
+        findings.push(SastFinding {
+            rule_id: "sast.bridge.kwin-metadata",
+            path: rel_path.to_path_buf(),
+            line: 1,
+            message:
+                "bridges/kwin-plasma6/metadata.json must set `KPackageStructure: \"KWin/Script\"`"
+                    .to_owned(),
+        });
+    }
+    if val
+        .get("KPlugin")
+        .and_then(|kp| kp.get("Id"))
+        .and_then(serde_json::Value::as_str)
+        != Some("aerospace-rs")
+    {
+        findings.push(SastFinding {
+            rule_id: "sast.bridge.kwin-metadata",
+            path: rel_path.to_path_buf(),
+            line: 1,
+            message: "bridges/kwin-plasma6/metadata.json must set `KPlugin.Id: \"aerospace-rs\"`"
+                .to_owned(),
+        });
+    }
+    findings
+}
+
+#[allow(clippy::too_many_lines)]
 fn check_js_token_rules(
     rel_path: &Path,
     tokens: &[Token],
@@ -1904,22 +2089,81 @@ fn check_js_token_rules(
                         .to_owned(),
             });
         }
+        if matches!(
+            tok.text.as_str(),
+            "read_line" | "read_line_utf8" | "read_line_async" | "read_line_utf8_async"
+        ) && tokens.get(idx + 1).is_some_and(|t| t.text == "(")
+        {
+            findings.push(SastFinding {
+                rule_id: "sast.bridge.gnome-unbounded-readline",
+                path: rel_path.to_path_buf(),
+                line: tok.line,
+                message: "never call unbounded `Gio.DataInputStream.read_line*` in GNOME bridge (use bounded 64 KiB `read_bytes_async` + 1 MiB cap; TDD.md §8.3)".to_owned(),
+            });
+        }
     }
 
-    if is_kwin
-        && tok.kind == TokenKind::Ident
-        && tok.text == "callDBus"
-        && tokens.get(idx + 1).is_some_and(|t| t.text == "(")
+    // Catch `Gio._promisify(..., 'read_line_async', ...)` string literals in GNOME bridge (`R1-H7`).
+    if is_gnome
+        && tok.kind == TokenKind::StringLit
+        && matches!(
+            tok.text.as_str(),
+            "read_line" | "read_line_utf8" | "read_line_async" | "read_line_utf8_async"
+        )
     {
         findings.push(SastFinding {
-            rule_id: "sast.bridge.kwin-calldbus",
+            rule_id: "sast.bridge.gnome-unbounded-readline",
             path: rel_path.to_path_buf(),
             line: tok.line,
-            message: "`callDBus` does not exist in KWin `declarativescript` QML (use `KWin.DBusCall`; TDD.md §8.3)".to_owned(),
+            message: "never promisify or invoke unbounded `Gio.DataInputStream.read_line*` in GNOME bridge (use bounded 64 KiB `read_bytes_async`; TDD.md §8.3)".to_owned(),
         });
+    }
+
+    if is_kwin {
+        if tok.kind == TokenKind::Ident
+            && tok.text == "callDBus"
+            && tokens.get(idx + 1).is_some_and(|t| t.text == "(")
+        {
+            findings.push(SastFinding {
+                rule_id: "sast.bridge.kwin-calldbus",
+                path: rel_path.to_path_buf(),
+                line: tok.line,
+                message: "`callDBus` does not exist in KWin `declarativescript` QML (use `KWin.DBusCall`; TDD.md §8.3)".to_owned(),
+            });
+        }
+        if tok.kind == TokenKind::Ident
+            && tok.text == "moveResize"
+            && tokens.get(idx + 1).is_some_and(|t| t.text == "(")
+        {
+            findings.push(SastFinding {
+                rule_id: "sast.bridge.kwin-banned-api",
+                path: rel_path.to_path_buf(),
+                line: tok.line,
+                message: "never call non-Q_INVOKABLE `window.moveResize(...)` in KWin Plasma 6 QML (assign `Qt.rect(...)` to `window.frameGeometry`; TDD.md §8.3)".to_owned(),
+            });
+        }
+        if tok.kind == TokenKind::Ident
+            && matches!(tok.text.as_str(), "clientList" | "activeClient")
+        {
+            findings.push(SastFinding {
+                rule_id: "sast.bridge.kwin-plasma5-api",
+                path: rel_path.to_path_buf(),
+                line: tok.line,
+                message: "banned Plasma 5 KWin API (`clientList`/`activeClient`); use Plasma 6 `windowList()`/`activeWindow` (TDD.md §8.3)".to_owned(),
+            });
+        }
+        if tok.kind == TokenKind::StringLit && tok.text.starts_with("/tmp/") {
+            findings.push(SastFinding {
+                rule_id: "sast.bridge.tmpdir-path",
+                path: rel_path.to_path_buf(),
+                line: tok.line,
+                message: "never hardcode `/tmp/` paths inside KWin bridge scripts".to_owned(),
+            });
+        }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn tokenize_js_like(source: &str) -> Vec<Token> {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -1956,6 +2200,39 @@ fn tokenize_js_like(source: &str) -> Vec<Token> {
                     break;
                 } else {
                     pos += 1;
+                }
+            }
+            continue;
+        }
+        // Skip JS regex literals (`/.../flags`) when `/` appears in expression-start position so
+        // quotes inside regexes (e.g. `/'/`) cannot desynchronize string scanning (`R1-H7`).
+        if byte == b'/'
+            && pos + 1 < len
+            && bytes[pos + 1] != b'/'
+            && bytes[pos + 1] != b'*'
+            && prev_token_allows_js_regex(tokens.last())
+        {
+            pos += 1;
+            let mut in_char_class = false;
+            while pos < len && bytes[pos] != b'\n' {
+                match bytes[pos] {
+                    b'\\' => pos = (pos + 2).min(len),
+                    b'[' => {
+                        in_char_class = true;
+                        pos += 1;
+                    }
+                    b']' => {
+                        in_char_class = false;
+                        pos += 1;
+                    }
+                    b'/' if !in_char_class => {
+                        pos += 1;
+                        while pos < len && bytes[pos].is_ascii_alphabetic() {
+                            pos += 1;
+                        }
+                        break;
+                    }
+                    _ => pos += 1,
                 }
             }
             continue;
@@ -2010,7 +2287,21 @@ fn tokenize_js_like(source: &str) -> Vec<Token> {
             }
             continue;
         }
-        if matches!(byte, b'(' | b')' | b'[' | b']' | b'.' | b'=') {
+        if matches!(
+            byte,
+            b'(' | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'.'
+                | b'='
+                | b','
+                | b':'
+                | b';'
+                | b'!'
+                | b'?'
+        ) {
             tokens.push(Token {
                 kind: TokenKind::Punct,
                 text: char::from(byte).to_string(),
@@ -2021,6 +2312,23 @@ fn tokenize_js_like(source: &str) -> Vec<Token> {
     }
 
     tokens
+}
+
+fn prev_token_allows_js_regex(prev: Option<&Token>) -> bool {
+    let Some(tok) = prev else {
+        return true;
+    };
+    match tok.kind {
+        TokenKind::Punct => matches!(
+            tok.text.as_str(),
+            "(" | "[" | "{" | "=" | "," | ":" | ";" | "!" | "?"
+        ),
+        TokenKind::Ident => matches!(
+            tok.text.as_str(),
+            "return" | "case" | "throw" | "typeof" | "void" | "delete" | "in" | "of" | "new"
+        ),
+        TokenKind::StringLit | TokenKind::NumberLit => false,
+    }
 }
 
 fn scan_workspace_workflows(workspace_root: &Path) -> Vec<SastFinding> {
@@ -3082,6 +3390,93 @@ jobs:
             vec![
                 "sast.gha.macos-notary-password-cli",
                 "sast.gha.macos-notary-password-cli",
+            ]
+        );
+    }
+
+    #[test]
+    fn sast_flags_wayland_proc_exe_kglobalaccel_0x4_and_bridge_anti_patterns() {
+        let bad_wayland_rs = r#"
+const KGLOBALACCEL_FLAGS_BAD: u32 = 0x4;
+pub fn bad_wayland(pid: u32) {
+    let _p = format!("/proc/{pid}/exe");
+    let _p2 = std::path::Path::new("/proc").join(pid.to_string()).join("cmdline");
+    let _ = proxy.call("setShortcutKeys", &(id, keys, 0x4u32));
+}
+"#;
+        let rust_ids: Vec<&str> = scan_rust_source(
+            Path::new("crates/aero-backend-linux-wayland/src/kde.rs"),
+            bad_wayland_rs,
+        )
+        .into_iter()
+        .map(|f| f.rule_id)
+        .collect();
+        assert_eq!(
+            rust_ids,
+            vec![
+                "sast.rust.kde-unsafe-kglobalaccel-flags",
+                "sast.rust.wayland-proc-exe-auth",
+                "sast.rust.wayland-proc-exe-auth",
+                "sast.rust.kde-unsafe-kglobalaccel-flags",
+            ]
+        );
+
+        // Regex containing a single quote `/'/` MUST NOT blind the JS scanner, and
+        // `Gio._promisify(..., 'read_line_async', ...)` MUST be caught (`R1-H7`)!
+        let bad_gnome_js = r#"
+const re = /'/g;
+Gio._promisify(Gio.DataInputStream.prototype, 'read_line_async', 'read_line_finish');
+async function read(s) { eval("x"); return s.read_line_utf8_async(0, null); }
+"#;
+        let gnome_ids: Vec<&str> =
+            scan_bridge_source(Path::new("bridges/gnome-shell/extension.js"), bad_gnome_js)
+                .into_iter()
+                .map(|f| f.rule_id)
+                .collect();
+        assert_eq!(
+            gnome_ids,
+            vec![
+                "sast.bridge.gnome-unbounded-readline",
+                "sast.bridge.eval",
+                "sast.bridge.gnome-unbounded-readline",
+            ]
+        );
+
+        let bad_kwin_meta = r#"{"X-Plasma-API":"javascript","KPackageStructure":"KWin/Script","KPlugin":{"Id":"wrong"}}"#;
+        let kwin_meta_ids: Vec<&str> = scan_bridge_source(
+            Path::new("bridges/kwin-plasma6/metadata.json"),
+            bad_kwin_meta,
+        )
+        .into_iter()
+        .map(|f| f.rule_id)
+        .collect();
+        assert_eq!(
+            kwin_meta_ids,
+            vec!["sast.bridge.kwin-metadata", "sast.bridge.kwin-metadata"]
+        );
+
+        let bad_kwin_qml = r#"
+Item {
+    function bad(win) {
+        win.moveResize(0, 0, 100, 100);
+        const xs = workspace.clientList();
+        const f = "/tmp/foo";
+    }
+}
+"#;
+        let kwin_ids: Vec<&str> = scan_bridge_source(
+            Path::new("bridges/kwin-plasma6/contents/ui/main.qml"),
+            bad_kwin_qml,
+        )
+        .into_iter()
+        .map(|f| f.rule_id)
+        .collect();
+        assert_eq!(
+            kwin_ids,
+            vec![
+                "sast.bridge.kwin-banned-api",
+                "sast.bridge.kwin-plasma5-api",
+                "sast.bridge.tmpdir-path",
             ]
         );
     }

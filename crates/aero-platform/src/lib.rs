@@ -576,6 +576,7 @@ mod tests {
                 unhide: true,
                 target_rect: r1,
                 is_floating: false,
+                is_native_fullscreen: false,
                 cross_dpi_move: false,
             }],
         );

@@ -1,0 +1,1260 @@
+// AeroGrid GNOME Shell 46-51 Wayland Bridge (`TDD.md §8.3`, `AGENTS.md §4`).
+//
+// Design laws strictly enforced here:
+// - Zero tree/layout/config logic: every command comes from `aerospaced` over local UDS NDJSON.
+// - Zero `Gio.DataInputStream.read_line*`: bounded 64 KiB `read_bytes_async` + 1 MiB cap (`R1-C3`).
+// - Zero `Main.wm._minimizeWindow` monkey-patching: uses `Main.wm.skipNextEffect(actor)`.
+// - Zero `global.context.get_backend()` calls: uses `getDefaultSeat(global, Clutter)` (`compat.js`).
+// - Synchronous `disable()` disconnecting ALL signals BEFORE restoring hidden windows (`R2-C1`).
+// - Exports `/org/aerospace_rs/GnomeBridge` (`RecoverWindows() -> u`) on GNOME Shell's own bus (`R2-C5`).
+
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
+import St from 'gi://St';
+
+import * as Config from 'resource:///org/gnome/shell/misc/config.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
+
+import {
+    extractGnomeMonitors,
+    extractGnomeWindowSnapshot,
+    getDefaultSeat,
+    normalizeModalKeyval,
+    safeUnmaximize,
+    toPlainRect,
+} from './compat.js';
+import {
+    BoundedNdjsonReader,
+    READ_CHUNK_BYTES,
+    encodeNdjsonLine,
+} from './protocol.js';
+
+// Top-level `Gio._promisify` only (never called inside `enable()`, `R1-L1`).
+Gio._promisify(Gio.SocketClient.prototype, 'connect_async', 'connect_finish');
+Gio._promisify(Gio.InputStream.prototype, 'read_bytes_async', 'read_bytes_finish');
+Gio._promisify(Gio.OutputStream.prototype, 'write_bytes_async', 'write_bytes_finish');
+
+const BRIDGE_DBUS_PATH = '/org/aerospace_rs/GnomeBridge';
+const BRIDGE_DBUS_XML = `
+<node>
+  <interface name="org.aerospace_rs.GnomeBridge">
+    <method name="RecoverWindows">
+      <arg type="u" direction="out" name="restored"/>
+    </method>
+  </interface>
+</node>`;
+
+const RECONNECT_BACKOFF_MS = [500, 1000, 2000, 3000];
+const DISCONNECT_RESTORE_MS = 3000;
+const FIRST_FRAME_FALLBACK_MS = 250;
+const MODAL_ESCAPE_FAILSAFE_MS = 500;
+
+export default class AeroGridGnomeBridge extends Extension {
+    enable() {
+        this._destroyed = false;
+        this._cancellable = new Gio.Cancellable();
+        this._connection = null;
+        this._inputStream = null;
+        this._outputStream = null;
+        this._writeQueue = [];
+        this._writing = false;
+        this._reader = new BoundedNdjsonReader();
+        this._reconnectAttempt = 0;
+
+        this._wmActive = true;
+        this._virtualPointer = null;
+
+        this._trackedWindows = new Map(); // windowId -> { win, signals: number[] }
+        this._hiddenByAerospace = new Set(); // windowId
+        this._pendingMinimizeOps = new Map(); // windowId -> count
+        this._firstFrameTimers = new Map(); // windowId -> sourceId
+        this._firstFrameSignals = new Map(); // windowId -> { actor, ffId }
+
+        this._grabbedActions = new Map(); // action -> { bindingId, name }
+        this._modalActive = false;
+        this._modalActor = null;
+        this._modalGrab = null;
+        this._modalBindings = [];
+        this._modalEscapeTimer = 0;
+
+        this._reconnectTimer = 0;
+        this._disconnectRestoreTimer = 0;
+
+        this._globalSignals = [];
+        this._indicator = null;
+        this._panelLabel = null;
+        this._dbusExport = null;
+
+        this._setupDbusRecovery();
+        this._setupPanelIndicator();
+        this._connectGlobalSignals();
+        this._adoptExistingWindows();
+        this._scheduleReconnect(0);
+    }
+
+    disable() {
+        // Strictly synchronous teardown (`AGENTS.md §4`, `R2-C1`):
+        // 1. Stop timers and cancel async I/O.
+        this._destroyed = true;
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
+        this._clearTimer('_reconnectTimer');
+        this._clearTimer('_disconnectRestoreTimer');
+        this._clearTimer('_modalEscapeTimer');
+        for (const srcId of this._firstFrameTimers.values()) {
+            GLib.Source.remove(srcId);
+        }
+        this._firstFrameTimers.clear();
+        for (const { actor, ffId } of this._firstFrameSignals.values()) {
+            try {
+                actor.disconnect(ffId);
+            } catch {
+                // Actor already disposed.
+            }
+        }
+        this._firstFrameSignals.clear();
+        this._virtualPointer = null;
+
+        // 2. Unexport D-Bus recovery object.
+        if (this._dbusExport) {
+            this._dbusExport.unexport();
+            this._dbusExport = null;
+        }
+
+        // 3. Release modal grab and all accelerators.
+        this._exitModalMode();
+        this._clearAllAccelerators();
+
+        // 4. Destroy panel indicator.
+        if (this._indicator) {
+            this._indicator.destroy();
+            this._indicator = null;
+        }
+        this._panelLabel = null;
+
+        // 5. Disconnect ALL signals strictly BEFORE un-minimizing hidden windows (`R2-C1`).
+        for (const { obj, id } of this._globalSignals) {
+            try {
+                obj.disconnect(id);
+            } catch {
+                // Object already disposed during shell shutdown.
+            }
+        }
+        this._globalSignals = [];
+
+        const trackedSnapshot = Array.from(this._trackedWindows.entries());
+        for (const [, entry] of trackedSnapshot) {
+            for (const sigId of entry.signals) {
+                try {
+                    entry.win.disconnect(sigId);
+                } catch {
+                    // Window already unmanaged.
+                }
+            }
+        }
+        this._trackedWindows.clear();
+
+        // 6. Synchronously restore every window hidden by AeroGrid so screen lock never strands windows.
+        for (const [winId, entry] of trackedSnapshot) {
+            if (this._hiddenByAerospace.has(winId) && entry.win.minimized) {
+                try {
+                    const actor = entry.win.get_compositor_private?.();
+                    if (actor) {
+                        Main.wm.skipNextEffect(actor);
+                    }
+                    entry.win.unminimize();
+                } catch {
+                    // Window disappeared concurrently.
+                }
+            }
+        }
+        this._hiddenByAerospace.clear();
+        this._pendingMinimizeOps.clear();
+
+        // 7. Close UDS socket.
+        this._closeSocket();
+    }
+
+    // --- D-Bus Recovery Interface on GNOME Shell's own bus (`R2-C5`, `R1-H5`) ---
+
+    _setupDbusRecovery() {
+        const impl = {
+            RecoverWindows: () => this._recoverAllHiddenSync(),
+        };
+        this._dbusExport = Gio.DBusExportedObject.wrapJSObject(BRIDGE_DBUS_XML, impl);
+        this._dbusExport.export(Gio.DBus.session, BRIDGE_DBUS_PATH);
+    }
+
+    _recoverAllHiddenSync() {
+        this._exitModalMode();
+        this._clearAllAccelerators();
+        let restored = 0;
+        for (const winId of Array.from(this._hiddenByAerospace)) {
+            const entry = this._trackedWindows.get(winId);
+            if (!entry) {
+                continue;
+            }
+            try {
+                if (entry.win.minimized) {
+                    const actor = entry.win.get_compositor_private?.();
+                    if (actor) {
+                        Main.wm.skipNextEffect(actor);
+                    }
+                    this._incPendingMinimize(winId);
+                    entry.win.unminimize();
+                    restored++;
+                }
+            } catch {
+                // Ignore windows destroyed concurrently.
+            }
+        }
+        this._hiddenByAerospace.clear();
+        return restored;
+    }
+
+    // --- Panel Tray Indicator (`PanelMenu.Button`, constructed in `enable()` only) ---
+
+    _setupPanelIndicator() {
+        this._indicator = new PanelMenu.Button(0.0, 'AeroGrid', false);
+        this._panelLabel = new St.Label({
+            text: '1',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._indicator.add_child(this._panelLabel);
+        this._rebuildTrayMenu({
+            active_workspace: '1',
+            active_mode: 'main',
+            enabled: true,
+            read_only: false,
+            workspaces: ['1'],
+        });
+        Main.panel.addToStatusArea('aerospace-rs', this._indicator);
+    }
+
+    _rebuildTrayMenu(state) {
+        if (!this._indicator) {
+            return;
+        }
+        const ws = state.active_workspace || '1';
+        const modeTag =
+            state.active_mode && state.active_mode !== 'main' ? ` [${state.active_mode}]` : '';
+        const offTag = state.enabled ? '' : ' (off)';
+        this._panelLabel.set_text(`${ws}${modeTag}${offTag}`);
+
+        this._indicator.menu.removeAll();
+        if (state.wal_warning) {
+            const walWarn = new PopupMenu.PopupMenuItem(`WAL Warning: ${state.wal_warning}`);
+            walWarn.setSensitive(false);
+            this._indicator.menu.addMenuItem(walWarn);
+        }
+        if (state.login_item_warning) {
+            const loginWarn = new PopupMenu.PopupMenuItem(
+                `Autostart Warning: ${state.login_item_warning}`
+            );
+            loginWarn.setSensitive(false);
+            this._indicator.menu.addMenuItem(loginWarn);
+        }
+        if (state.active_mode && state.active_mode !== 'main') {
+            const exitItem = new PopupMenu.PopupMenuItem(
+                `Exit '${state.active_mode}' -> main`
+            );
+            exitItem.connect('activate', () =>
+                this._send({ type: 'TrayAction', action: 'ExitModeToMain' })
+            );
+            this._indicator.menu.addMenuItem(exitItem);
+        }
+
+        const workspaces = Array.isArray(state.workspaces) ? state.workspaces : [];
+        for (const name of workspaces) {
+            const item = new PopupMenu.PopupMenuItem(
+                name === ws ? `• ${name}` : `  ${name}`
+            );
+            item.connect('activate', () =>
+                this._send({ type: 'TrayAction', action: 'SwitchWorkspace', workspace: name })
+            );
+            this._indicator.menu.addMenuItem(item);
+        }
+        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const toggleItem = new PopupMenu.PopupMenuItem(
+            state.enabled ? 'Disable AeroGrid' : 'Enable AeroGrid'
+        );
+        toggleItem.connect('activate', () =>
+            this._send({ type: 'TrayAction', action: 'ToggleEnable' })
+        );
+        this._indicator.menu.addMenuItem(toggleItem);
+
+        const reloadItem = new PopupMenu.PopupMenuItem('Reload Config');
+        reloadItem.connect('activate', () =>
+            this._send({ type: 'TrayAction', action: 'ReloadConfig' })
+        );
+        this._indicator.menu.addMenuItem(reloadItem);
+
+        const recoverItem = new PopupMenu.PopupMenuItem('Recover Windows');
+        recoverItem.connect('activate', () =>
+            this._send({ type: 'TrayAction', action: 'RecoverWindows' })
+        );
+        this._indicator.menu.addMenuItem(recoverItem);
+
+        const quitItem = new PopupMenu.PopupMenuItem('Quit AeroGrid');
+        quitItem.connect('activate', () =>
+            this._send({ type: 'TrayAction', action: 'Quit' })
+        );
+        this._indicator.menu.addMenuItem(quitItem);
+    }
+
+    // --- Global Compositor Signal Wiring ---
+
+    _connectSignal(obj, signal, handler) {
+        if (!obj || typeof obj.connect !== 'function') {
+            return;
+        }
+        const id = obj.connect(signal, handler);
+        this._globalSignals.push({ obj, id });
+    }
+
+    _connectGlobalSignals() {
+        this._connectSignal(global.display, 'window-created', (_disp, win) => {
+            this._onWindowCreated(win, true);
+        });
+        this._connectSignal(global.display, 'notify::focus-window', () => {
+            const win = global.display.focus_window;
+            const winId = win ? Number(win.get_id()) : null;
+            this._send({
+                type: 'WindowFocused',
+                window_id: winId,
+                explicit_user_click: false,
+            });
+        });
+        this._connectSignal(global.display, 'accelerator-activated', (_disp, action) => {
+            const info = this._grabbedActions.get(action);
+            if (info) {
+                this._send({ type: 'HotkeyTriggered', binding_id: info.bindingId });
+            }
+        });
+        this._connectSignal(global.display, 'grab-op-begin', (_disp, win, grabOp) => {
+            if (!win || !this._isInteractiveDragGrab(grabOp)) {
+                return;
+            }
+            this._send({ type: 'UserDragStarted', window_id: Number(win.get_id()) });
+        });
+        this._connectSignal(global.display, 'grab-op-end', (_disp, win, grabOp) => {
+            if (!win || !this._isInteractiveDragGrab(grabOp)) {
+                return;
+            }
+            const [px, py] = global.get_pointer();
+            this._send({
+                type: 'UserDragEnded',
+                window_id: Number(win.get_id()),
+                final_rect: toPlainRect(win.get_frame_rect()),
+                pointer: { x: Math.round(px), y: Math.round(py) },
+            });
+        });
+        this._connectSignal(Main.layoutManager, 'monitors-changed', () => {
+            this._send({
+                type: 'MonitorsChanged',
+                monitors: extractGnomeMonitors(global, Main.layoutManager),
+            });
+        });
+        this._connectSignal(global.workspace_manager, 'active-workspace-changed', () => {
+            if (!this._wmActive) {
+                return;
+            }
+            const activeIdx = global.workspace_manager.get_active_workspace_index();
+            if (activeIdx !== 0) {
+                const ws0 = global.workspace_manager.get_workspace_by_index(0);
+                if (ws0) {
+                    ws0.activate(global.get_current_time());
+                }
+            }
+        });
+    }
+
+    _isInteractiveDragGrab(grabOp) {
+        return (
+            grabOp === Meta.GrabOp.MOVING ||
+            grabOp === Meta.GrabOp.RESIZING_NW ||
+            grabOp === Meta.GrabOp.RESIZING_N ||
+            grabOp === Meta.GrabOp.RESIZING_NE ||
+            grabOp === Meta.GrabOp.RESIZING_E ||
+            grabOp === Meta.GrabOp.RESIZING_SE ||
+            grabOp === Meta.GrabOp.RESIZING_S ||
+            grabOp === Meta.GrabOp.RESIZING_SW ||
+            grabOp === Meta.GrabOp.RESIZING_W
+        );
+    }
+
+    _adoptExistingWindows() {
+        const actors = global.get_window_actors();
+        for (const actor of actors) {
+            const win = actor.get_meta_window?.();
+            if (win) {
+                this._onWindowCreated(win, false);
+            }
+        }
+    }
+
+    _onWindowCreated(win, isNewlyCreated) {
+        const winId = Number(win.get_id());
+        if (this._trackedWindows.has(winId)) {
+            return;
+        }
+        const signals = [];
+        const addSig = (sig, fn) => {
+            try {
+                signals.push(win.connect(sig, fn));
+            } catch {
+                // Signal unavailable on this GNOME Shell version.
+            }
+        };
+
+        addSig('unmanaged', () => this._onWindowUnmanaged(winId));
+        addSig('position-changed', () => this._emitGeometryObserved(win));
+        addSig('size-changed', () => this._emitGeometryObserved(win));
+        addSig('notify::title', () => {
+            this._send({
+                type: 'WindowTitleChanged',
+                window_id: winId,
+                title: win.get_title() || '',
+            });
+        });
+        addSig('notify::fullscreen', () => {
+            this._send({
+                type: 'WindowStateChanged',
+                window_id: winId,
+                is_native_fullscreen: Boolean(win.is_fullscreen()),
+            });
+        });
+        addSig('notify::minimized', () => this._onWindowMinimizedChanged(win, winId));
+        addSig('notify::shortcuts-inhibited', () => {
+            // Observe `notify::shortcuts-inhibited` on `Meta.Window` (`R1-H1`).
+            if (win.shortcuts_inhibited && this._modalActive) {
+                this._exitModalMode();
+            }
+        });
+
+        this._trackedWindows.set(winId, { win, signals });
+
+        if (!isNewlyCreated) {
+            // Existing windows at `enable()` are reported inside the initial `Hello` snapshot.
+            return;
+        }
+
+        // Wait for `first-frame` on newly created windows with a 250 ms fallback (`R1-M2`).
+        let emitted = false;
+        const emitCreated = () => {
+            if (emitted || this._destroyed || !this._trackedWindows.has(winId)) {
+                return;
+            }
+            emitted = true;
+            const timerId = this._firstFrameTimers.get(winId);
+            if (timerId) {
+                GLib.Source.remove(timerId);
+                this._firstFrameTimers.delete(winId);
+            }
+            const ffEntry = this._firstFrameSignals.get(winId);
+            if (ffEntry) {
+                this._firstFrameSignals.delete(winId);
+                try {
+                    ffEntry.actor.disconnect(ffEntry.ffId);
+                } catch {
+                    // Actor already disposed.
+                }
+            }
+            this._pinWindowToWorkspace0(win);
+            this._send({
+                type: 'WindowCreated',
+                window: extractGnomeWindowSnapshot(win, Meta),
+            });
+        };
+
+        const actor = win.get_compositor_private?.();
+        if (actor && typeof actor.connect === 'function') {
+            const ffId = actor.connect('first-frame', () => {
+                emitCreated();
+            });
+            this._firstFrameSignals.set(winId, { actor, ffId });
+        }
+        const fallbackId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT,
+            FIRST_FRAME_FALLBACK_MS,
+            () => {
+                this._firstFrameTimers.delete(winId);
+                emitCreated();
+                return GLib.SOURCE_REMOVE;
+            }
+        );
+        this._firstFrameTimers.set(winId, fallbackId);
+    }
+
+    _pinWindowToWorkspace0(win) {
+        if (!this._wmActive || win.is_on_all_workspaces?.()) {
+            return;
+        }
+        const ws0 = global.workspace_manager.get_workspace_by_index(0);
+        if (ws0 && win.get_workspace?.() !== ws0) {
+            try {
+                win.change_workspace(ws0);
+            } catch {
+                // Window unmanaged or sticky.
+            }
+        }
+    }
+
+    _onWindowUnmanaged(winId) {
+        const timerId = this._firstFrameTimers.get(winId);
+        if (timerId) {
+            GLib.Source.remove(timerId);
+            this._firstFrameTimers.delete(winId);
+        }
+        const ffEntry = this._firstFrameSignals.get(winId);
+        if (ffEntry) {
+            this._firstFrameSignals.delete(winId);
+            try {
+                ffEntry.actor.disconnect(ffEntry.ffId);
+            } catch {
+                // Actor already disposed.
+            }
+        }
+        const entry = this._trackedWindows.get(winId);
+        if (entry) {
+            for (const sigId of entry.signals) {
+                try {
+                    entry.win.disconnect(sigId);
+                } catch {
+                    // Already disconnected.
+                }
+            }
+            this._trackedWindows.delete(winId);
+        }
+        this._hiddenByAerospace.delete(winId);
+        this._pendingMinimizeOps.delete(winId);
+        this._send({ type: 'WindowDestroyed', window_id: winId });
+    }
+
+    _emitGeometryObserved(win) {
+        const [, , mods] = global.get_pointer();
+        const leftMouseDown = Boolean(mods & Clutter.ModifierType.BUTTON1_MASK);
+        this._send({
+            type: 'WindowGeometryObserved',
+            window_id: Number(win.get_id()),
+            rect: toPlainRect(win.get_frame_rect()),
+            left_mouse_down: leftMouseDown,
+        });
+    }
+
+    _incPendingMinimize(winId) {
+        this._pendingMinimizeOps.set(winId, (this._pendingMinimizeOps.get(winId) || 0) + 1);
+    }
+
+    _onWindowMinimizedChanged(win, winId) {
+        const pending = this._pendingMinimizeOps.get(winId) || 0;
+        if (pending > 0) {
+            if (pending === 1) {
+                this._pendingMinimizeOps.delete(winId);
+            } else {
+                this._pendingMinimizeOps.set(winId, pending - 1);
+            }
+            return;
+        }
+        if (this._hiddenByAerospace.has(winId)) {
+            if (!win.minimized) {
+                // External activation (e.g. clicking an icon in Dash/Overview) un-minimized a
+                // window on an inactive workspace (`R1-H2`).
+                this._hiddenByAerospace.delete(winId);
+                this._send({ type: 'ExternalActivateWindowRequested', window_id: winId });
+            }
+            return;
+        }
+        this._send({
+            type: 'WindowStateChanged',
+            window_id: winId,
+            is_minimized: Boolean(win.minimized),
+        });
+    }
+
+    // --- UDS Socket Client & Bounded 64 KiB Async Reader (`R1-C3`, `R1-C6`, `R1-M3`) ---
+
+    _resolveSocketPath() {
+        const runtimeDir = GLib.getenv('XDG_RUNTIME_DIR');
+        if (runtimeDir && runtimeDir.startsWith('/')) {
+            return GLib.build_filenamev([runtimeDir, 'aerospace-rs', 'gnome-bridge.sock']);
+        }
+        // Match Rust daemon's exact fallback chain (`TDD.md §8.3`, `R1-M3`):
+        // `$XDG_RUNTIME_DIR` -> `/run/user/<uid>` (if accessible) -> `$XDG_STATE_HOME` -> `$HOME/.local/state`.
+        try {
+            const runUser = GLib.get_user_runtime_dir();
+            if (runUser && runUser.startsWith('/run/user/') && GLib.file_test(runUser, GLib.FileTest.IS_DIR)) {
+                return GLib.build_filenamev([runUser, 'aerospace-rs', 'gnome-bridge.sock']);
+            }
+        } catch {
+            // Fall through to XDG_STATE_HOME.
+        }
+        const stateHome = GLib.getenv('XDG_STATE_HOME');
+        if (stateHome && stateHome.startsWith('/')) {
+            return GLib.build_filenamev([stateHome, 'aerospace-rs', 'gnome-bridge.sock']);
+        }
+        return GLib.build_filenamev([
+            GLib.get_home_dir(),
+            '.local',
+            'state',
+            'aerospace-rs',
+            'gnome-bridge.sock',
+        ]);
+    }
+
+    _scheduleReconnect(delayMs) {
+        if (this._destroyed || this._reconnectTimer !== 0) {
+            return;
+        }
+        this._reconnectTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
+            this._reconnectTimer = 0;
+            if (!this._destroyed) {
+                this._connectToDaemon().catch(() => {
+                    this._handleDisconnect(null);
+                });
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    async _connectToDaemon() {
+        const sockPath = this._resolveSocketPath();
+        const client = new Gio.SocketClient();
+        const addr = new Gio.UnixSocketAddress({ path: sockPath });
+        const conn = await client.connect_async(addr, this._cancellable);
+        if (this._destroyed) {
+            conn.close(null);
+            return;
+        }
+        this._closeSocket();
+        this._connection = conn;
+        this._inputStream = conn.get_input_stream();
+        this._outputStream = conn.get_output_stream();
+        this._reader.reset();
+        this._reconnectAttempt = 0;
+        this._clearTimer('_disconnectRestoreTimer');
+
+        // Emit authoritative `Hello` snapshot (`is_reconnect: true`) so Rust emits
+        // `BridgeReconnected` and replays bindings/tray (`R2-C1`, `R1-M7`).
+        const windows = [];
+        for (const entry of this._trackedWindows.values()) {
+            windows.push(extractGnomeWindowSnapshot(entry.win, Meta));
+        }
+        this._send({
+            type: 'Hello',
+            protocol_version: 1,
+            gnome_shell_version: Config.PACKAGE_VERSION,
+            monitors: extractGnomeMonitors(global, Main.layoutManager),
+            windows,
+            is_reconnect: true,
+        });
+
+        this._readLoop(conn).catch(() => {
+            this._handleDisconnect(conn);
+        });
+    }
+
+    async _readLoop(conn) {
+        const input = conn.get_input_stream();
+        while (!this._destroyed && this._connection === conn) {
+            const gbytes = await input.read_bytes_async(
+                READ_CHUNK_BYTES,
+                GLib.PRIORITY_DEFAULT,
+                this._cancellable
+            );
+            if (this._connection !== conn) {
+                return;
+            }
+            if (!gbytes || gbytes.get_size() === 0) {
+                break;
+            }
+            const chunk = gbytes.toArray();
+            const res = this._reader.pushChunk(chunk);
+            if (!res.ok) {
+                console.warn(`AeroGrid bridge framing error: ${res.error}`);
+                break;
+            }
+            for (const msg of res.messages) {
+                this._handleDaemonMessage(msg);
+            }
+        }
+        this._handleDisconnect(conn);
+    }
+
+    _handleDisconnect(expectedConn) {
+        if (this._destroyed) {
+            return;
+        }
+        // Ignore stale async errors from an older superseded connection (`R1-C6`).
+        if (expectedConn !== null && this._connection !== expectedConn) {
+            return;
+        }
+        this._closeSocket();
+        // Arm 3s auto-restore timer so a crashed `aerospaced` NEVER strands hidden windows (`TDD.md §8.3`).
+        if (
+            this._disconnectRestoreTimer === 0 &&
+            (this._hiddenByAerospace.size > 0 || this._modalActive || this._grabbedActions.size > 0)
+        ) {
+            this._disconnectRestoreTimer = GLib.timeout_add(
+                GLib.PRIORITY_DEFAULT,
+                DISCONNECT_RESTORE_MS,
+                () => {
+                    this._disconnectRestoreTimer = 0;
+                    if (!this._connection && !this._destroyed) {
+                        this._recoverAllHiddenSync();
+                    }
+                    return GLib.SOURCE_REMOVE;
+                }
+            );
+        }
+        const delay =
+            RECONNECT_BACKOFF_MS[Math.min(this._reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)];
+        this._reconnectAttempt++;
+        this._scheduleReconnect(delay);
+    }
+
+    _closeSocket() {
+        this._writeQueue = [];
+        this._writing = false;
+        this._reader.reset();
+        this._inputStream = null;
+        this._outputStream = null;
+        if (this._connection) {
+            try {
+                this._connection.close(null);
+            } catch {
+                // Already closed.
+            }
+            this._connection = null;
+        }
+    }
+
+    _send(msg) {
+        if (this._destroyed || !this._connection || !this._outputStream) {
+            return;
+        }
+        let bytes;
+        try {
+            bytes = encodeNdjsonLine(msg);
+        } catch (err) {
+            console.warn(`AeroGrid bridge outbound frame dropped: ${err.message}`);
+            return;
+        }
+        if (this._writeQueue.length >= 256) {
+            // Bounded outbound queue (`AGENTS.md §5.2`).
+            this._writeQueue.shift();
+        }
+        this._writeQueue.push(new GLib.Bytes(bytes));
+        if (!this._writing) {
+            const conn = this._connection;
+            this._drainWrites(conn).catch(() => {
+                this._handleDisconnect(conn);
+            });
+        }
+    }
+
+    async _drainWrites(conn) {
+        this._writing = true;
+        const output = conn.get_output_stream();
+        try {
+            while (!this._destroyed && this._connection === conn && this._writeQueue.length > 0) {
+                let remaining = this._writeQueue.shift();
+                // Handle short non-blocking writes without corrupting the NDJSON stream (`R1-C6`).
+                while (remaining.get_size() > 0) {
+                    if (this._destroyed || this._connection !== conn) {
+                        return;
+                    }
+                    const written = await output.write_bytes_async(
+                        remaining,
+                        GLib.PRIORITY_DEFAULT,
+                        this._cancellable
+                    );
+                    if (written <= 0) {
+                        throw new Error('short write returned 0 bytes');
+                    }
+                    const size = remaining.get_size();
+                    if (written >= size) {
+                        break;
+                    }
+                    remaining = remaining.get_bytes_section(written, size - written);
+                }
+            }
+        } finally {
+            if (this._connection === conn) {
+                this._writing = false;
+            }
+        }
+    }
+
+    // --- Daemon Command Handlers ---
+
+    _handleDaemonMessage(msg) {
+        switch (msg.type) {
+            case 'ShowAndMove':
+                this._cmdShowAndMove(msg.ops || []);
+                break;
+            case 'HideAndFocus':
+                this._cmdHideAndFocus(msg.hides || [], msg.focus || null);
+                break;
+            case 'WarpPointer':
+                this._cmdWarpPointer(msg.point);
+                break;
+            case 'SetBindings':
+                this._cmdSetBindings(msg);
+                break;
+            case 'CloseWindow':
+                this._cmdCloseWindow(msg.token, msg.window_id);
+                break;
+            case 'FetchTitles':
+                this._cmdFetchTitles(msg.token, msg.window_ids || []);
+                break;
+            case 'DumpDebugInfo':
+                this._cmdDumpDebugInfo(msg.token, msg.window_id);
+                break;
+            case 'QueryPointer': {
+                const [x, y] = global.get_pointer();
+                this._send({
+                    type: 'PointerPosition',
+                    token: msg.token,
+                    point: { x: Math.round(x), y: Math.round(y) },
+                });
+                break;
+            }
+            case 'SetNativeWindowState':
+                this._cmdSetNativeWindowState(msg);
+                break;
+            case 'UpdateRuntimeConfig':
+                this._wmActive = Boolean(msg.wm_active);
+                break;
+            case 'UpdateTrayState':
+                this._rebuildTrayMenu(msg.state || {});
+                break;
+            case 'RequestFullRefresh': {
+                const windows = [];
+                for (const entry of this._trackedWindows.values()) {
+                    windows.push(extractGnomeWindowSnapshot(entry.win, Meta));
+                }
+                // `is_reconnect: false` so Rust does NOT reset active bindings/modal grabs (`R1-M7`).
+                this._send({
+                    type: 'Hello',
+                    protocol_version: 1,
+                    gnome_shell_version: Config.PACKAGE_VERSION,
+                    monitors: extractGnomeMonitors(global, Main.layoutManager),
+                    windows,
+                    is_reconnect: false,
+                });
+                break;
+            }
+            case 'RestoreAll': {
+                const restored = this._recoverAllHiddenSync();
+                this._send({ type: 'RestoreSummary', token: msg.token, restored, failed: 0 });
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    _cmdShowAndMove(ops) {
+        for (const op of ops) {
+            const winId = Number(op.window_id);
+            const entry = this._trackedWindows.get(winId);
+            if (!entry) {
+                this._send({ type: 'WindowGone', window_id: winId, tx_gen: op.tx_gen });
+                continue;
+            }
+            const win = entry.win;
+            try {
+                if (op.unhide || this._hiddenByAerospace.has(winId)) {
+                    this._hiddenByAerospace.delete(winId);
+                    if (win.minimized) {
+                        const actor = win.get_compositor_private?.();
+                        if (actor) {
+                            Main.wm.skipNextEffect(actor);
+                        }
+                        this._incPendingMinimize(winId);
+                        win.unminimize();
+                    }
+                }
+                this._pinWindowToWorkspace0(win);
+                if (op.is_native_fullscreen) {
+                    // Fullscreen window unhide MUST NOT call `unmaximize` or `move_resize_frame` (`R2-H2`).
+                    this._send({
+                        type: 'FrameApplied',
+                        window_id: winId,
+                        tx_gen: op.tx_gen,
+                        observed_rect: toPlainRect(win.get_frame_rect()),
+                    });
+                    continue;
+                }
+                safeUnmaximize(win);
+                const r = op.target_rect;
+                win.move_resize_frame(false, r.x, r.y, r.width, r.height);
+                this._send({
+                    type: 'FrameApplied',
+                    window_id: winId,
+                    tx_gen: op.tx_gen,
+                    observed_rect: toPlainRect(win.get_frame_rect()),
+                });
+            } catch (err) {
+                console.warn(`AeroGrid ShowAndMove failed for window ${winId}: ${err.message}`);
+                this._send({ type: 'WindowGone', window_id: winId, tx_gen: op.tx_gen });
+            }
+        }
+    }
+
+    _cmdHideAndFocus(hides, focus) {
+        for (const h of hides) {
+            const winId = Number(h.window_id);
+            const entry = this._trackedWindows.get(winId);
+            if (!entry) {
+                this._send({ type: 'WindowGone', window_id: winId, tx_gen: h.tx_gen });
+                continue;
+            }
+            const win = entry.win;
+            this._hiddenByAerospace.add(winId);
+            if (!win.minimized) {
+                const actor = win.get_compositor_private?.();
+                if (actor) {
+                    Main.wm.skipNextEffect(actor);
+                }
+                this._incPendingMinimize(winId);
+                win.minimize();
+            }
+            this._send({ type: 'WindowHidden', window_id: winId, tx_gen: h.tx_gen });
+        }
+        if (focus) {
+            if (focus.window_id !== null && focus.window_id !== undefined) {
+                const entry = this._trackedWindows.get(Number(focus.window_id));
+                if (entry) {
+                    entry.win.activate(global.get_current_time());
+                }
+            }
+            this._send({
+                type: 'FocusApplied',
+                focus_gen: focus.focus_gen,
+                window_id: focus.window_id ?? null,
+            });
+        }
+    }
+
+    _cmdWarpPointer(point) {
+        if (!point) {
+            return;
+        }
+        try {
+            if (!this._virtualPointer) {
+                const seat = getDefaultSeat(global, Clutter);
+                if (!seat || typeof seat.create_virtual_device !== 'function') {
+                    return;
+                }
+                this._virtualPointer = seat.create_virtual_device(
+                    Clutter.InputDeviceType.POINTER_DEVICE
+                );
+            }
+            // Microsecond monotonic timestamp (`R1-L2`, cached device prevents leaks `R1-H6`).
+            this._virtualPointer.notify_absolute_motion(
+                GLib.get_monotonic_time(),
+                point.x,
+                point.y
+            );
+        } catch {
+            this._virtualPointer = null;
+        }
+    }
+
+    _cmdCloseWindow(token, windowId) {
+        const entry = this._trackedWindows.get(Number(windowId));
+        if (!entry) {
+            this._send({ type: 'CloseResult', token, closed: false, error: 'window not found' });
+            return;
+        }
+        try {
+            entry.win.delete(global.get_current_time());
+            this._send({ type: 'CloseResult', token, closed: true });
+        } catch (err) {
+            this._send({ type: 'CloseResult', token, closed: false, error: err.message });
+        }
+    }
+
+    _cmdFetchTitles(token, windowIds) {
+        const entries = [];
+        for (const id of windowIds) {
+            const entry = this._trackedWindows.get(Number(id));
+            entries.push({
+                window_id: Number(id),
+                title: entry ? entry.win.get_title() || '' : null,
+            });
+        }
+        this._send({ type: 'TitlesResult', token, entries });
+    }
+
+    _cmdDumpDebugInfo(token, windowId) {
+        const entry = this._trackedWindows.get(Number(windowId));
+        if (!entry) {
+            this._send({ type: 'DebugInfoResult', token, info: null, error: 'window not found' });
+            return;
+        }
+        const snap = extractGnomeWindowSnapshot(entry.win, Meta);
+        this._send({
+            type: 'DebugInfoResult',
+            token,
+            info: JSON.stringify(snap, null, 2),
+        });
+    }
+
+    _cmdSetNativeWindowState(msg) {
+        const entry = this._trackedWindows.get(Number(msg.window_id));
+        if (!entry) {
+            this._send({
+                type: 'NativeWindowStateResult',
+                token: msg.token,
+                changed: false,
+                active: false,
+                error: 'window not found',
+            });
+            return;
+        }
+        const win = entry.win;
+        if (msg.op === 'minimize') {
+            const wasMin = Boolean(win.minimized);
+            if (!wasMin) {
+                win.minimize();
+            }
+            this._send({
+                type: 'NativeWindowStateResult',
+                token: msg.token,
+                changed: !wasMin,
+                active: true,
+            });
+            return;
+        }
+        const wasFs = Boolean(win.is_fullscreen());
+        const wantFs = msg.fullscreen === null || msg.fullscreen === undefined ? !wasFs : Boolean(msg.fullscreen);
+        if (wantFs && !wasFs) {
+            win.make_fullscreen();
+        } else if (!wantFs && wasFs) {
+            win.unmake_fullscreen();
+        }
+        this._send({
+            type: 'NativeWindowStateResult',
+            token: msg.token,
+            changed: wantFs !== wasFs,
+            active: wantFs,
+        });
+    }
+
+    // --- Hotkey Accelerators & Modal Mode (`R1-H1`, `R1-M3`) ---
+
+    _clearAllAccelerators() {
+        for (const [action, info] of this._grabbedActions.entries()) {
+            try {
+                if (info.name) {
+                    Main.wm.allowKeybinding(info.name, Shell.ActionMode.NONE);
+                }
+                global.display.ungrab_accelerator(action);
+            } catch {
+                // Ignore stale grabs during teardown.
+            }
+        }
+        this._grabbedActions.clear();
+    }
+
+    _cmdSetBindings(msg) {
+        this._exitModalMode();
+        this._clearAllAccelerators();
+
+        const bindings = Array.isArray(msg.bindings) ? msg.bindings : [];
+        if (msg.use_modal_grab) {
+            const ok = this._enterModalMode(bindings);
+            this._send({
+                type: 'BindingsResult',
+                token: msg.token,
+                mode: msg.mode || '',
+                ok,
+                warnings: ok ? [] : ['Main.pushModal failed to acquire Clutter seat grab'],
+            });
+            return;
+        }
+
+        const warnings = [];
+        for (const b of bindings) {
+            if (!b.gtk_accelerator) {
+                warnings.push(`skipped binding '${b.raw_notation}': unsupported key`);
+                continue;
+            }
+            const flags = b.repeatable
+                ? Meta.KeyBindingFlags.NONE
+                : Meta.KeyBindingFlags.IGNORE_AUTOREPEAT;
+            const action = global.display.grab_accelerator(b.gtk_accelerator, flags);
+            if (action === Meta.KeyBindingAction.NONE) {
+                warnings.push(
+                    `failed to grab GNOME accelerator '${b.gtk_accelerator}' (${b.raw_notation}); may conflict with GNOME Shell shortcut`
+                );
+                continue;
+            }
+            const name = Meta.external_binding_name_for_action(action);
+            if (name) {
+                Main.wm.allowKeybinding(name, Shell.ActionMode.NORMAL);
+            }
+            this._grabbedActions.set(action, { bindingId: b.id, name });
+        }
+        this._send({
+            type: 'BindingsResult',
+            token: msg.token,
+            mode: msg.mode || '',
+            ok: true,
+            warnings,
+        });
+    }
+
+    _enterModalMode(bindings) {
+        this._modalBindings = bindings;
+        const actor = new St.Widget({
+            reactive: true,
+            x: 0,
+            y: 0,
+            width: global.stage.width,
+            height: global.stage.height,
+        });
+        Main.layoutManager.uiGroup.add_child(actor);
+        let grab = null;
+        try {
+            grab = Main.pushModal(actor, { actionMode: Shell.ActionMode.NORMAL });
+        } catch (err) {
+            console.warn(`AeroGrid Main.pushModal threw: ${err.message}`);
+            grab = null;
+        }
+        // Strictly verify Clutter seat keyboard grab succeeded so we NEVER strand a fullscreen
+        // reactive actor without keyboard input (`TDD.md §8.3`, `R1-C5`)!
+        const seatOk =
+            grab &&
+            (typeof grab.get_seat_state !== 'function' ||
+                (grab.get_seat_state() & Clutter.GrabState.KEYBOARD) !== 0);
+        if (!seatOk) {
+            if (grab) {
+                try {
+                    Main.popModal(grab);
+                } catch {
+                    // Already ungrabbed.
+                }
+            }
+            try {
+                Main.layoutManager.uiGroup.remove_child(actor);
+                actor.destroy();
+            } catch {
+                // Already destroyed.
+            }
+            this._modalBindings = [];
+            return false;
+        }
+        this._modalActive = true;
+        this._modalActor = actor;
+        this._modalGrab = grab;
+
+        actor.connect('button-press-event', () => {
+            this._exitModalMode();
+            this._send({ type: 'TrayAction', action: 'ExitModeToMain' });
+            return Clutter.EVENT_STOP;
+        });
+
+        actor.connect('key-press-event', (_a, event) => {
+            const rawKeyval = event.get_key_symbol();
+            const isRepeat = Boolean(event.get_flags() & Clutter.EventFlags.REPEAT);
+            // Strip NumLock (`MOD2_MASK`) and CapsLock (`LOCK_MASK`) (`R1-H1`).
+            const rawState = event.get_state();
+            const cleanMask =
+                rawState &
+                ~(Clutter.ModifierType.LOCK_MASK | Clutter.ModifierType.MOD2_MASK);
+            const wantShift = Boolean(cleanMask & Clutter.ModifierType.SHIFT_MASK);
+            const wantCtrl = Boolean(cleanMask & Clutter.ModifierType.CONTROL_MASK);
+            const wantAlt = Boolean(cleanMask & Clutter.ModifierType.MOD1_MASK);
+            const wantSuper = Boolean(cleanMask & Clutter.ModifierType.SUPER_MASK);
+            // Normalize shifted letters/punctuation & CapsLock to unshifted level-0 keyval (`R1-C7`).
+            const keyval = normalizeModalKeyval(rawKeyval, wantShift);
+
+            for (const b of this._modalBindings) {
+                if (
+                    b.gdk_keyval === keyval &&
+                    Boolean(b.shift) === wantShift &&
+                    Boolean(b.ctrl) === wantCtrl &&
+                    Boolean(b.alt) === wantAlt &&
+                    Boolean(b.super) === wantSuper
+                ) {
+                    if (!isRepeat || b.repeatable) {
+                        this._send({ type: 'HotkeyTriggered', binding_id: b.id });
+                    }
+                    if (keyval === Clutter.KEY_Escape) {
+                        this._armModalEscapeFailsafe();
+                    }
+                    return Clutter.EVENT_STOP;
+                }
+            }
+            if (keyval === Clutter.KEY_Escape) {
+                this._exitModalMode();
+                this._send({ type: 'TrayAction', action: 'ExitModeToMain' });
+                return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_STOP;
+        });
+
+        return true;
+    }
+
+    _armModalEscapeFailsafe() {
+        this._clearTimer('_modalEscapeTimer');
+        this._modalEscapeTimer = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT,
+            MODAL_ESCAPE_FAILSAFE_MS,
+            () => {
+                this._modalEscapeTimer = 0;
+                if (this._modalActive) {
+                    this._exitModalMode();
+                    // Notify Brain to re-grab `main` accelerators (`R1-M5`).
+                    this._send({ type: 'TrayAction', action: 'ExitModeToMain' });
+                }
+                return GLib.SOURCE_REMOVE;
+            }
+        );
+    }
+
+    _exitModalMode() {
+        this._clearTimer('_modalEscapeTimer');
+        this._modalActive = false;
+        this._modalBindings = [];
+        if (this._modalGrab) {
+            try {
+                Main.popModal(this._modalGrab);
+            } catch {
+                // Grab already released.
+            }
+            this._modalGrab = null;
+        }
+        if (this._modalActor) {
+            try {
+                Main.layoutManager.uiGroup.remove_child(this._modalActor);
+                this._modalActor.destroy();
+            } catch {
+                // Actor already destroyed.
+            }
+            this._modalActor = null;
+        }
+    }
+
+    _clearTimer(propName) {
+        const id = this[propName];
+        if (id && id !== 0) {
+            GLib.Source.remove(id);
+            this[propName] = 0;
+        }
+    }
+}

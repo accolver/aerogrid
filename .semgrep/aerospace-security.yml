@@ -129,6 +129,9 @@ rules:
         - "crates/aero-watchdog/src/**"
         - "crates/aero-cli/src/**"
         - "crates/aero-backend-macos/src/**"
+        - "crates/aero-backend-linux-common/src/**"
+        - "crates/aero-backend-linux-x11/src/**"
+        - "crates/aero-backend-linux-wayland/src/**"
     patterns:
       - pattern-not-inside: |
           #[cfg(test)]
@@ -570,3 +573,103 @@ rules:
       - metavariable-regex:
           metavariable: $SCRIPT
           regex: '(?is)\$\{\{[^}]*\b(github\.(head_ref|event\.(issue|pull_request|comment|review|review_comment|discussion|head_commit|commits|pages|workflow_run|inputs)\b)|inputs\.)'
+
+  - id: aerospace.rust.wayland-proc-exe-auth
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Never authenticate Wayland bridges via `/proc/<pid>/{exe,cmdline,comm}` (breaks NixOS wrappers).
+      Match fresh D-Bus `GetConnectionUnixProcessID` instead (AGENTS.md §4, TDD.md §8.3).
+    metadata:
+      category: security
+      cwe: "CWE-287: Improper Authentication"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/aero-backend-linux-wayland/src/**"
+        - "crates/aero-backend-linux-common/src/**"
+    pattern-either:
+      - pattern-regex: '"/proc/[^"]*/(?:exe|cmdline|comm)"'
+      - pattern-regex: '(?s)"/proc/?"[^;]{0,120}"(?:exe|cmdline|comm)"'
+
+  - id: aerospace.rust.kde-unsafe-kglobalaccel-flags
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Never pass flag `0x4` without `SetPresent (0x2)` to `org.kde.KGlobalAccel.setShortcutKeys`
+      (triggers `kwin_wayland` SIGABRT KDE Bug #524700; always pass `0x6` + 4-int sequence,
+      AGENTS.md §4).
+    metadata:
+      category: security
+      cwe: "CWE-617: Reachable Assertion"
+      confidence: HIGH
+    paths:
+      include:
+        - "crates/aero-backend-linux-wayland/src/**"
+    pattern-either:
+      - pattern-regex: '(?s)"setShortcutKeys"[^;]{0,240}\b(?:0x0?4(?:_?u32)?|4_?u32)\b'
+      - pattern-regex: 'KGLOBALACCEL_FLAGS[A-Z0-9_]*\s*(?::\s*u32\s*)?=\s*(?:0x0?4|4)(?:_?u32)?\b'
+
+  - id: aerospace.js.gnome-unbounded-readline
+    languages: [javascript]
+    severity: ERROR
+    message: >-
+      Never call or promisify unbounded `Gio.DataInputStream.read_line*` in `bridges/gnome-shell/`
+      (no line cap -> gnome-shell OOM). Use bounded 64 KiB `read_bytes_async` + 1 MiB cap (TDD.md §8.3).
+    metadata:
+      category: security
+      cwe: "CWE-400: Uncontrolled Resource Consumption"
+      confidence: HIGH
+    paths:
+      include:
+        - "bridges/gnome-shell/**"
+    pattern-either:
+      - pattern: $S.read_line(...)
+      - pattern: $S.read_line_utf8(...)
+      - pattern: $S.read_line_async(...)
+      - pattern: $S.read_line_utf8_async(...)
+      - pattern-regex: "['\"]read_line(?:_utf8)?(?:_async)?['\"]"
+
+  - id: aerospace.qml.kwin-banned-api
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Never call `callDBus(...)` or non-Q_INVOKABLE `moveResize(...)` in KWin Plasma 6 QML
+      (use `KWin.DBusCall` and `window.frameGeometry = Qt.rect(...)`; TDD.md §8.3).
+    metadata:
+      category: security
+      cwe: "CWE-617: Reachable Assertion"
+      confidence: HIGH
+    paths:
+      include:
+        - "bridges/kwin-plasma6/**"
+    pattern-regex: '\b(?:callDBus|moveResize)\s*\('
+
+  - id: aerospace.qml.kwin-plasma5-api
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Never call removed Plasma 5 KWin APIs (`clientList` / `activeClient`) inside Plasma 6 QML
+      (use `windowList()` / `activeWindow`; TDD.md §8.3).
+    metadata:
+      category: security
+      cwe: "CWE-477: Use of Obsolete Function"
+      confidence: HIGH
+    paths:
+      include:
+        - "bridges/kwin-plasma6/**"
+    pattern-regex: '\b(?:clientList|activeClient)\b'
+
+  - id: aerospace.bridge.tmpdir-path
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Never hardcode `/tmp/` paths inside compositor bridge scripts (symlink/race hazard; AGENTS.md §4).
+    metadata:
+      category: security
+      cwe: "CWE-377: Insecure Temporary File"
+      confidence: HIGH
+    paths:
+      include:
+        - "bridges/**"
+    pattern-regex: '["'\'']/tmp/'

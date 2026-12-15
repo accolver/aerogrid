@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+cd "$ROOT_DIR"
+
+echo "==> Checking GNOME Shell bridge JS syntax & unit tests"
+node --check bridges/gnome-shell/protocol.js
+node --check bridges/gnome-shell/compat.js
+node --check bridges/gnome-shell/extension.js
+node --test bridges/gnome-shell/test/protocol_and_compat.test.mjs
+
+if command -v eslint >/dev/null 2>&1; then
+    echo "==> Running eslint on bridges/gnome-shell"
+    eslint bridges/gnome-shell
+else
+    echo "==> eslint not installed; skipped"
+fi
+
+if command -v shexli >/dev/null 2>&1; then
+    echo "==> Running GNOME shexli on bridges/gnome-shell"
+    shexli bridges/gnome-shell
+else
+    echo "==> shexli not installed; skipped"
+fi
+
+if command -v qmllint >/dev/null 2>&1; then
+    echo "==> Running qmllint on bridges/kwin-plasma6/contents/ui/main.qml"
+    qmllint bridges/kwin-plasma6/contents/ui/main.qml
+elif command -v qmllint-qt6 >/dev/null 2>&1; then
+    echo "==> Running qmllint-qt6 on bridges/kwin-plasma6/contents/ui/main.qml"
+    qmllint-qt6 bridges/kwin-plasma6/contents/ui/main.qml
+else
+    echo "==> qmllint not installed; skipped"
+fi
+
+echo "==> Running live dbus-run-session Wayland integration tests"
+dbus-run-session -- cargo test -p aero-backend-linux-wayland --test dbus_integration -- --nocapture
+
+echo "==> Verifying zero forbidden dynamic library links on aerospaced"
+cargo build --locked --bin aerospaced
+if readelf -d target/debug/aerospaced | grep -E 'NEEDED.*(libxcb|libxkbcommon|libdbus-1|libpulse|libwayland-client)'; then
+    echo "ERROR: aerospaced unexpectedly links a forbidden C windowing/D-Bus/audio library!" >&2
+    exit 1
+fi
+echo "==> Linux Wayland headless E2E suite PASSED"

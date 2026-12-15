@@ -1,0 +1,16 @@
+{
+  "snapshot": {
+    "compositor": "gnome_mutter",
+    "app_id": "org.gnome.Nautilus",
+    "title": "Open File",
+    "window_type": "modal_dialog",
+    "is_transient": true,
+    "is_modal": true,
+    "is_attached_dialog": true,
+    "frame_width": 720,
+    "frame_height": 540
+  },
+  "expected_base_decision": "Float",
+  "expected_effective_decision": "Float",
+  "expected_canonical_app_id": "org.gnome.Nautilus"
+}

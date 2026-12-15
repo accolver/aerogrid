@@ -30,6 +30,10 @@ const REQUIRED_WORKSPACE_CRATES: &[&str] = &[
     "aero-classify",
     "aero-platform",
     "aero-ipc",
+    "aero-backend-linux-common",
+    "aero-backend-linux-x11",
+    "aero-backend-linux-wayland",
+    "aero-backend-macos",
     "aero-cli",
     "aero-watchdog",
     "aero-daemon",
@@ -365,6 +369,7 @@ fn run_verify_deps() -> Result<(), String> {
     violations.extend(verify_clippy_ban_configs(&metadata.workspace_root));
     violations.extend(verify_unsafe_safety_comments(&metadata.workspace_root));
     violations.extend(verify_linux_desktop_entry(&metadata.workspace_root));
+    violations.extend(verify_linux_systemd_unit(&metadata.workspace_root));
 
     if violations.is_empty() {
         println!(
@@ -425,7 +430,14 @@ fn allowed_workspace_normal_deps(crate_name: &str) -> Option<&'static [&'static 
             "aero-platform",
             "aero-classify",
             "aero-backend-linux-x11",
+            "aero-backend-linux-wayland",
             "aero-backend-macos",
+        ]),
+        "aero-backend-linux-common" => Some(&["aero-platform"]),
+        "aero-backend-linux-x11" | "aero-backend-linux-wayland" => Some(&[
+            "aero-platform",
+            "aero-classify",
+            "aero-backend-linux-common",
         ]),
         name if name.starts_with("aero-backend-") => Some(&["aero-platform", "aero-classify"]),
         _ => None,
@@ -534,18 +546,31 @@ fn verify_platform_forbidden_deps(
     edges: &BTreeMap<&str, Vec<(&str, bool)>>,
     violations: &mut Vec<String>,
 ) {
-    if crate_name == "aero-backend-linux-x11" || crate_name == "aero-daemon" {
-        const FORBIDDEN_X11_C_DEPS: &[&str] = &[
+    if matches!(
+        crate_name,
+        "aero-backend-linux-common"
+            | "aero-backend-linux-x11"
+            | "aero-backend-linux-wayland"
+            | "aero-daemon"
+    ) {
+        const FORBIDDEN_LINUX_C_DEPS: &[&str] = &[
             "xcb",
             "xkbcommon",
             "libloading",
             "dlopen2",
             "as-raw-xcb-connection",
+            "libdbus-sys",
+            "dbus",
+            "libpulse-sys",
+            "libpulse-binding",
+            "wayland-client",
+            "wayland-sys",
+            "ksni",
         ];
         for dep_name in collect_transitive(member_id, pkg_names, edges, false) {
-            if FORBIDDEN_X11_C_DEPS.contains(&dep_name) {
+            if FORBIDDEN_LINUX_C_DEPS.contains(&dep_name) {
                 violations.push(format!(
-                    "Linux X11 crate `{crate_name}` transitively depends on forbidden C-X11/dlopen crate `{dep_name}`"
+                    "Linux crate `{crate_name}` transitively depends on forbidden C-windowing/D-Bus/audio/Unlicense crate `{dep_name}`"
                 ));
             }
         }
@@ -665,7 +690,15 @@ fn verify_isolated_binary_tree_output(crate_name: &str, tree_stdout: &str) -> Ve
 }
 
 fn verify_pure_crate_targets_and_zero_unsafe(metadata: &CargoMetadata) -> Vec<String> {
-    const ZERO_UNSAFE_EXTRA_CRATES: &[&str] = &["aero-watchdog"];
+    const ZERO_UNSAFE_EXTRA_CRATES: &[&str] = &[
+        "aero-watchdog",
+        "aero-backend-linux-common",
+        "aero-backend-linux-x11",
+        "aero-backend-linux-wayland",
+        "aero-daemon",
+        "aero-cli",
+        "xtask",
+    ];
     let mut violations = Vec::new();
     let workspace_set: BTreeSet<&str> = metadata
         .workspace_members
@@ -944,6 +977,88 @@ fn extract_forbid_args(attr_tokens: &[Token], out: &mut BTreeSet<String>) {
     }
 }
 
+fn verify_linux_systemd_unit(workspace_root: &Path) -> Vec<String> {
+    let unit_path = workspace_root.join("packaging/linux/aerospace-rs.service");
+    match fs::read_to_string(&unit_path) {
+        Ok(content) => validate_systemd_user_unit(&content)
+            .into_iter()
+            .map(|msg| format!("{}: {msg}", unit_path.display()))
+            .collect(),
+        Err(err) => vec![format!(
+            "missing required Linux systemd user unit {}: {err}",
+            unit_path.display()
+        )],
+    }
+}
+
+/// Validates `packaging/linux/aerospace-rs.service` places `StartLimitIntervalSec` and
+/// `StartLimitBurst` strictly inside `[Unit]` (never `[Service]`, `v0.5.0 R2-H9`).
+fn validate_systemd_user_unit(content: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut section = String::new();
+    let mut has_unit_interval = false;
+    let mut has_unit_burst = false;
+    let mut has_exec_start = false;
+    let mut has_wanted_by = false;
+
+    for (idx, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            line.clone_into(&mut section);
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        let line_no = idx + 1;
+        match key {
+            "StartLimitIntervalSec" => {
+                if section != "[Unit]" {
+                    errors.push(format!(
+                        "line {line_no}: StartLimitIntervalSec must be in [Unit], found in {section}"
+                    ));
+                } else if !val.is_empty() {
+                    has_unit_interval = true;
+                }
+            }
+            "StartLimitBurst" => {
+                if section != "[Unit]" {
+                    errors.push(format!(
+                        "line {line_no}: StartLimitBurst must be in [Unit], found in {section}"
+                    ));
+                } else if !val.is_empty() {
+                    has_unit_burst = true;
+                }
+            }
+            "ExecStart" if section == "[Service]" && !val.is_empty() => {
+                has_exec_start = true;
+            }
+            "WantedBy" if section == "[Install]" && val == "graphical-session.target" => {
+                has_wanted_by = true;
+            }
+            _ => {}
+        }
+    }
+    if !has_unit_interval {
+        errors.push("missing StartLimitIntervalSec inside [Unit]".to_owned());
+    }
+    if !has_unit_burst {
+        errors.push("missing StartLimitBurst inside [Unit]".to_owned());
+    }
+    if !has_exec_start {
+        errors.push("missing ExecStart inside [Service]".to_owned());
+    }
+    if !has_wanted_by {
+        errors.push("missing WantedBy=graphical-session.target inside [Install]".to_owned());
+    }
+    errors
+}
+
 fn verify_linux_desktop_entry(workspace_root: &Path) -> Vec<String> {
     let desktop_path = workspace_root.join("packaging/linux/aerospace.desktop");
     match fs::read_to_string(&desktop_path) {
@@ -1117,6 +1232,7 @@ pub(crate) enum TokenKind {
     Ident,
     Punct,
     StringLit,
+    NumberLit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1326,6 +1442,22 @@ pub(crate) fn tokenize_rust(source: &str) -> Vec<Token> {
         // Char or byte char literal (avoid confusing lifetimes like `'a`)
         if let Some(next_pos) = try_skip_char_literal(bytes, pos) {
             pos = next_pos;
+            continue;
+        }
+        // Numeric literal (decimal, 0x..., 0b..., 0o... with optional underscores/type suffix)
+        if byte.is_ascii_digit() {
+            let start = pos;
+            pos += 1;
+            while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                pos += 1;
+            }
+            if let Ok(text) = std::str::from_utf8(&bytes[start..pos]) {
+                tokens.push(Token {
+                    kind: TokenKind::NumberLit,
+                    text: text.to_owned(),
+                    line,
+                });
+            }
             continue;
         }
         // Identifier

@@ -1419,6 +1419,7 @@ impl DaemonBrain {
                 bindings: Vec::new(),
             });
         let token = self.alloc_cmd_token();
+        self.latest_bindings_token = Some(token);
         self.backend
             .set_active_bindings_async(token, target_mode, Arc::new(keymap));
         CmdStepOutcome::Suspend {
@@ -1471,7 +1472,14 @@ impl DaemonBrain {
             // 3. Ungrab OS hotkeys & emit `ModeChanged { mode: None }`!
             self.active_mode = None;
             let tok = self.alloc_cmd_token();
-            self.pending_bg_rpc_tokens.insert(tok);
+            self.latest_bindings_token = Some(tok);
+            self.pending_bg_rpc_tokens.insert(
+                tok,
+                super::BgRpcKind::SetBindings {
+                    mode: String::new(),
+                    fallback_to_main: false,
+                },
+            );
             self.backend.set_active_bindings_async(
                 tok,
                 "",
@@ -1624,7 +1632,14 @@ impl DaemonBrain {
                             bindings: Vec::new(),
                         });
                     let tok = self.alloc_cmd_token();
-                    self.pending_bg_rpc_tokens.insert(tok);
+                    self.latest_bindings_token = Some(tok);
+                    self.pending_bg_rpc_tokens.insert(
+                        tok,
+                        super::BgRpcKind::SetBindings {
+                            mode: mode_name.clone(),
+                            fallback_to_main: mode_name != "main",
+                        },
+                    );
                     self.backend
                         .set_active_bindings_async(tok, mode_name, Arc::new(keymap));
                 }

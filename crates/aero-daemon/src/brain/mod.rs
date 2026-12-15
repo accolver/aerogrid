@@ -369,6 +369,18 @@ impl ActiveTransaction {
     }
 }
 
+/// Fire-and-forget background RPC classification so error handling never misattributes a
+/// hotkey/mode binding error as a `start-at-login` warning and can safely recover failed modal
+/// binding installs back to `"main"` (`TDD.md §8.3`, `R2-H4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BgRpcKind {
+    LoginItem,
+    SetBindings {
+        mode: String,
+        fallback_to_main: bool,
+    },
+}
+
 /// Core 2-Lane Brain Actor (`TDD.md §6.2–§6.4`).
 #[allow(clippy::struct_excessive_bools)]
 pub struct DaemonBrain {
@@ -424,8 +436,15 @@ pub struct DaemonBrain {
     pub(super) login_item_warning: Option<String>,
     /// Last synced `start-at-login` setting (prevents redundant `SMAppService` calls on reload).
     pub(super) start_at_login_synced: Option<bool>,
-    /// Fire-and-forget background RPC tokens (`start-at-login`, urgent mode escape) that never suspend Lane 2 (`H8`).
-    pub(super) pending_bg_rpc_tokens: BTreeSet<CommandToken>,
+    /// Fire-and-forget background RPC tokens (`start-at-login`, urgent mode escape, reload rebind)
+    /// that never suspend Lane 2 (`H8`, `R2-H4`).
+    pub(super) pending_bg_rpc_tokens: BTreeMap<CommandToken, BgRpcKind>,
+    /// Most recent `set_active_bindings_async` token issued (foreground or background) so late
+    /// errors from superseded binding calls cannot eject the user from a newer mode (`R2-M1`).
+    pub(super) latest_bindings_token: Option<CommandToken>,
+    /// Handles known to run under `XWayland` inside a Wayland compositor (widens logical-coord
+    /// tolerance by `+ceil(max_monitor_scale)`, `TDD.md §6.3 B`).
+    pub(super) xwayland_handles: BTreeSet<PlatformWindowHandle>,
     /// Pre-drag snapshot held while a window is in `GeometryState::UserManipulating` (`C1`, `H1`).
     pub(super) active_user_drag: Option<ActiveUserDrag>,
     /// Live left mouse button state tracked via `LeftMouseDown`/`LeftMouseUp` (`H4`).
@@ -553,7 +572,9 @@ impl DaemonBrain {
             wal_warning_active: None,
             login_item_warning: None,
             start_at_login_synced: None,
-            pending_bg_rpc_tokens: BTreeSet::new(),
+            pending_bg_rpc_tokens: BTreeMap::new(),
+            latest_bindings_token: None,
+            xwayland_handles: BTreeSet::new(),
             active_user_drag: None,
             left_mouse_down: false,
             last_left_mouse_down_at: None,
@@ -777,6 +798,7 @@ impl DaemonBrain {
                 // the updated setting for `enable on` (`H4`).
                 use_physical_preset: self.config.linux.use_physical_preset,
                 wm_active: self.enabled && !self.read_only_daemon,
+                kde_modal_overlay: self.config.linux.kde.modal_overlay,
             });
     }
 
@@ -876,7 +898,8 @@ impl DaemonBrain {
         }
         self.start_at_login_synced = Some(desired);
         let token = self.alloc_cmd_token();
-        self.pending_bg_rpc_tokens.insert(token);
+        self.pending_bg_rpc_tokens
+            .insert(token, BgRpcKind::LoginItem);
         self.backend.set_login_item_async(token, desired);
     }
 
@@ -1404,6 +1427,11 @@ impl DaemonBrain {
             PlatformEvent::ShutdownRequested => self.handle_shutdown_requested(),
             PlatformEvent::SessionLocked { at } => self.handle_session_locked(at),
             PlatformEvent::SessionUnlocked { at } => self.handle_session_unlocked(at),
+            PlatformEvent::BridgeReconnected {
+                monitors,
+                live_windows,
+                at,
+            } => self.handle_bridge_reconnected(monitors, live_windows, at),
             PlatformEvent::MonitorTopologyChanged { epoch, monitors } => {
                 self.handle_monitor_topology_changed(epoch, monitors);
             }
@@ -1532,6 +1560,160 @@ impl DaemonBrain {
         self.emit_layout_plan();
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn handle_bridge_reconnected(
+        &mut self,
+        monitors: Vec<MonitorInfo>,
+        live_windows: Vec<WindowCreationInfo>,
+        at: SimInstant,
+    ) {
+        self.advance_now(at);
+        self.abort_active_user_drag();
+        self.left_mouse_down = false;
+
+        let live_handles: BTreeSet<PlatformWindowHandle> =
+            live_windows.iter().map(|w| w.handle).collect();
+
+        // Reconnect snapshot is authoritative: clear lock freeze via 3-way reconciliation so
+        // `closed_windows_cache` restores surviving windows and prunes `Dead` tombstones (`R2-C1`).
+        self.unlock_prune_deadline = None;
+        self.lock_frozen_handles.clear();
+        self.world.unlock_and_prune_dead_tombstones(&live_handles);
+
+        if !monitors.is_empty() {
+            self.topology_epoch = self.topology_epoch.saturating_add(1);
+            self.world.settings = build_core_settings(&self.config, &monitors);
+            self.world.sync_monitors(monitors);
+        }
+
+        // Prune any windows that disappeared while the compositor bridge was disconnected
+        // (e.g., closed on another VT or crashed while locked).
+        let stale_handles: Vec<PlatformWindowHandle> = self
+            .world
+            .windows()
+            .values()
+            .filter_map(aero_core::WindowNode::platform_handle)
+            .filter(|h| !live_handles.contains(h))
+            .collect();
+        for stale in stale_handles {
+            self.remove_handle_bookkeeping(stale);
+            let _ = self.world.on_window_disappeared(stale);
+        }
+
+        // The compositor bridge restarted with empty hidden/echo tracking (e.g. GNOME `disable()`
+        // un-minimized all hidden windows). Clear local hidden/dispatch/echo/bg caches AND reset
+        // any stale `Manageability::Clamped` metadata on `WorldState` (`R2-H3`).
+        self.hidden_handles.clear();
+        self.last_dispatched_rects.clear();
+        self.last_dispatched_floating.clear();
+        self.last_dispatched_focus = None;
+        self.last_observed_native_focus = None;
+        self.bg_geometry.clear();
+        self.bg_titles.clear();
+        let clamped_windows: Vec<WindowKey> = self
+            .world
+            .windows()
+            .iter()
+            .filter_map(|(wk, w)| {
+                matches!(w.manageability, Manageability::Clamped { .. }).then_some(wk)
+            })
+            .collect();
+        for wk in clamped_windows {
+            self.world
+                .set_window_manageability(wk, Manageability::Managed);
+        }
+        self.geometry_fsm.clear_all();
+        self.focus_fsm.clear();
+        self.wal_seq = self.wal_seq.saturating_add(1);
+        let wal_monitors = self.wal_monitor_entries();
+        let now_ms = self.now.0 / 1_000;
+        if self.sync_plan_execution {
+            self.coordinator
+                .prune_all_hidden(self.wal_seq, wal_monitors, now_ms);
+        } else {
+            self.pending_coordinator_ops
+                .push_back(PendingCoordinatorOp::PruneAllHidden {
+                    wal_seq: self.wal_seq,
+                    monitors: wal_monitors,
+                    now_ms,
+                });
+        }
+
+        // Reconcile surviving windows and adopt any newly discovered windows.
+        let mut newly_created = Vec::new();
+        for info in live_windows {
+            if info.is_xwayland {
+                self.xwayland_handles.insert(info.handle);
+            } else {
+                self.xwayland_handles.remove(&info.handle);
+            }
+            if let Some(wk) = self.world.window_by_handle(info.handle) {
+                if !info.title.is_empty() && self.world.windows()[wk].title != info.title {
+                    self.world.set_window_title(wk, info.title.clone());
+                    self.world
+                        .set_window_title_hydration(wk, TitleHydrationState::Hydrated);
+                }
+                let cur_placement = self.world.windows()[wk].placement();
+                if info.is_native_fullscreen
+                    && !matches!(cur_placement, WindowPlacement::NativeFullscreen { .. })
+                {
+                    let cur_ws = self
+                        .world
+                        .window_workspace(wk)
+                        .unwrap_or(self.world.global_focus().workspace);
+                    let _ = self.world.set_window_placement(
+                        wk,
+                        WindowPlacement::NativeFullscreen {
+                            workspace: cur_ws,
+                            restore_to: restore_kind_for(cur_placement),
+                        },
+                        None,
+                        MruPolicy::PreservePosition,
+                    );
+                } else if !info.is_native_fullscreen
+                    && matches!(cur_placement, WindowPlacement::NativeFullscreen { .. })
+                {
+                    let cur_ws = self
+                        .world
+                        .window_workspace(wk)
+                        .unwrap_or(self.world.global_focus().workspace);
+                    let restored = restored_placement_for(&self.world, wk, cur_ws);
+                    let _ = self.world.set_window_placement(
+                        wk,
+                        restored,
+                        None,
+                        MruPolicy::PreservePosition,
+                    );
+                } else if !info.is_minimized
+                    && matches!(cur_placement, WindowPlacement::NativeMinimized { .. })
+                {
+                    // Reconcile windows unminimized while the bridge was disconnected (`R2-H3`).
+                    let cur_ws = self
+                        .world
+                        .window_workspace(wk)
+                        .unwrap_or(self.world.global_focus().workspace);
+                    let restored = restored_placement_for(&self.world, wk, cur_ws);
+                    let _ = self.world.set_window_placement(
+                        wk,
+                        restored,
+                        None,
+                        MruPolicy::PreservePosition,
+                    );
+                }
+            } else {
+                newly_created.push(info);
+            }
+        }
+        // Adopt all newly discovered windows BEFORE emitting a SINGLE batched layout plan (`R2-H3`)!
+        for info in newly_created {
+            self.handle_window_created_inner(info, at, false);
+        }
+
+        self.sync_runtime_backend_config();
+        self.emit_layout_plan();
+        self.publish_state_diff_events();
+    }
+
     fn handle_monitor_topology_changed(&mut self, epoch: u64, monitors: Vec<MonitorInfo>) {
         self.topology_epoch = self.topology_epoch.max(epoch).saturating_add(1);
         self.abort_active_user_drag();
@@ -1575,14 +1757,30 @@ impl DaemonBrain {
     }
 
     fn handle_window_created(&mut self, info: WindowCreationInfo, at: SimInstant) {
+        self.handle_window_created_inner(info, at, true);
+    }
+
+    fn handle_window_created_inner(
+        &mut self,
+        info: WindowCreationInfo,
+        at: SimInstant,
+        emit_immediately: bool,
+    ) {
         let handle = info.handle;
+        if info.is_xwayland {
+            self.xwayland_handles.insert(handle);
+        } else {
+            self.xwayland_handles.remove(&handle);
+        }
         if self.unmanageable_handles.contains_key(&handle) {
             return;
         }
         // Check lock-screen / proactive `closed_windows_cache` restoration first!
         if self.world.try_restore_from_closed_windows_cache(handle) {
-            self.emit_layout_plan();
-            self.publish_state_diff_events();
+            if emit_immediately {
+                self.emit_layout_plan();
+                self.publish_state_diff_events();
+            }
             return;
         }
         if self.world.window_by_handle(handle).is_some() {
@@ -1592,36 +1790,29 @@ impl DaemonBrain {
         let target_ws = self.world.global_focus().workspace;
         let root = self.world.workspaces()[target_ws].root_tiling();
         let next_override = self.next_window_layout_override.take();
-        let decision = match next_override {
-            Some(aero_cli_args::LayoutDescription::Floating) => WindowDecision::Float,
-            Some(
-                aero_cli_args::LayoutDescription::Tiling
-                | aero_cli_args::LayoutDescription::Tiles
-                | aero_cli_args::LayoutDescription::Accordion
-                | aero_cli_args::LayoutDescription::Horizontal
-                | aero_cli_args::LayoutDescription::Vertical
-                | aero_cli_args::LayoutDescription::HTiles
-                | aero_cli_args::LayoutDescription::VTiles
-                | aero_cli_args::LayoutDescription::HAccordion
-                | aero_cli_args::LayoutDescription::VAccordion,
-            ) => WindowDecision::Tile,
-            None => {
-                if info.is_floating_default {
-                    WindowDecision::Float
-                } else {
-                    WindowDecision::Tile
-                }
-            }
+        let decision = if matches!(
+            next_override,
+            Some(aero_cli_args::LayoutDescription::Floating)
+        ) || (next_override.is_none() && info.is_floating_default)
+        {
+            WindowDecision::Float
+        } else {
+            WindowDecision::Tile
+        };
+        // Preserve orthogonal `base_decision` (`Float` vs `Tile`) so fullscreen/minimized floating
+        // dialogs restore cleanly to `Floating` (`TDD.md §8.3`, `R2-H2`).
+        let restore_to = if matches!(decision, WindowDecision::Float) {
+            RestorePlacement::Floating
+        } else {
+            RestorePlacement::Tiling
         };
         let placement = if info.is_native_fullscreen {
             WindowPlacement::NativeFullscreen {
                 workspace: target_ws,
-                restore_to: RestorePlacement::Tiling,
+                restore_to,
             }
         } else if info.is_minimized {
-            WindowPlacement::NativeMinimized {
-                restore_to: RestorePlacement::Tiling,
-            }
+            WindowPlacement::NativeMinimized { restore_to }
         } else {
             match decision {
                 WindowDecision::Ignore => return,
@@ -1632,7 +1823,7 @@ impl DaemonBrain {
                 WindowDecision::Tile => WindowPlacement::Tiling { parent: root },
                 WindowDecision::Fullscreen => WindowPlacement::NativeFullscreen {
                     workspace: target_ws,
-                    restore_to: RestorePlacement::Tiling,
+                    restore_to,
                 },
             }
         };
@@ -1671,11 +1862,13 @@ impl DaemonBrain {
         if self.enabled && !self.read_only_daemon {
             self.enqueue_matching_window_detected_callbacks(wk, false);
         }
-        self.emit_layout_plan();
-        self.publish_state_diff_events();
+        if emit_immediately {
+            self.emit_layout_plan();
+            self.publish_state_diff_events();
+        }
     }
 
-    fn handle_window_destroyed(&mut self, handle: PlatformWindowHandle) {
+    fn remove_handle_bookkeeping(&mut self, handle: PlatformWindowHandle) {
         if self
             .active_user_drag
             .as_ref()
@@ -1686,6 +1879,7 @@ impl DaemonBrain {
         self.bg_geometry.remove(&handle);
         self.bg_titles.remove(&handle);
         self.hidden_handles.remove(&handle);
+        self.xwayland_handles.remove(&handle);
         self.last_dispatched_rects.remove(&handle);
         self.last_dispatched_floating.remove(&handle);
         self.unmanageable_handles.remove(&handle);
@@ -1696,12 +1890,17 @@ impl DaemonBrain {
             let wid = self.world.windows()[wk].id;
             self.fired_window_callbacks.remove(&wid);
         }
+    }
+
+    fn handle_window_destroyed(&mut self, handle: PlatformWindowHandle) {
+        self.remove_handle_bookkeeping(handle);
         if self.world.on_window_disappeared(handle) {
             self.emit_layout_plan();
             self.publish_state_diff_events();
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_window_remapped(
         &mut self,
         old_handle: PlatformWindowHandle,
@@ -1717,6 +1916,9 @@ impl DaemonBrain {
         let was_hidden = self.hidden_handles.remove(&old_handle);
         if was_hidden {
             self.hidden_handles.insert(new_handle);
+        }
+        if self.xwayland_handles.remove(&old_handle) {
+            self.xwayland_handles.insert(new_handle);
         }
         if let Some(rect) = self.last_dispatched_rects.remove(&old_handle) {
             self.last_dispatched_rects.insert(new_handle, rect);
@@ -2362,7 +2564,14 @@ impl DaemonBrain {
                 bindings: Vec::new(),
             });
         let token = self.alloc_cmd_token();
-        self.pending_bg_rpc_tokens.insert(token);
+        self.latest_bindings_token = Some(token);
+        self.pending_bg_rpc_tokens.insert(
+            token,
+            BgRpcKind::SetBindings {
+                mode: "main".to_owned(),
+                fallback_to_main: false,
+            },
+        );
         self.backend
             .set_active_bindings_async(token, "main", Arc::new(keymap));
         self.active_mode = Some("main".to_owned());
@@ -2392,7 +2601,13 @@ impl DaemonBrain {
             self.enabled = false;
             self.active_mode = None;
             let tok = self.alloc_cmd_token();
-            self.pending_bg_rpc_tokens.insert(tok);
+            self.pending_bg_rpc_tokens.insert(
+                tok,
+                BgRpcKind::SetBindings {
+                    mode: String::new(),
+                    fallback_to_main: false,
+                },
+            );
             self.backend.set_active_bindings_async(
                 tok,
                 "",
@@ -3331,8 +3546,8 @@ impl DaemonBrain {
         token: CommandToken,
         result: Result<RpcPayload, PlatformError>,
     ) {
-        if self.pending_bg_rpc_tokens.remove(&token) {
-            self.handle_background_rpc_result(result);
+        if let Some(bg_kind) = self.pending_bg_rpc_tokens.remove(&token) {
+            self.handle_background_rpc_result(token, bg_kind, result);
             return;
         }
         let Some(mut tx) = self.active_tx.take() else {
@@ -3815,6 +4030,10 @@ impl DaemonBrain {
     fn collect_layout_diff(&mut self, tx_gen: u64) -> LayoutDiffBatch {
         let hide_method = hide_method_for_profile(self.profile);
         let wm_manages_native_fs = self.native_fullscreen_is_wm_managed();
+        let async_configure = self
+            .backend
+            .capabilities()
+            .contains(BackendCapabilities::ASYNC_CONFIGURE);
         let mut diff = LayoutDiffBatch::default();
 
         let mut win_keys: Vec<WindowKey> = self.world.windows().keys().collect();
@@ -3836,19 +4055,22 @@ impl DaemonBrain {
             };
             let visible = self.world.is_workspace_visible(ws);
             let mon_info = &self.world.monitors()[self.world.workspaces()[ws].monitor()].info;
-            let tol = geometry_tolerance_px(mon_info.coord_space, mon_info.scale_factor, 0);
+            let tol = self.tolerance_for_handle(Some(handle));
 
             if visible {
-                let (target_rect, is_floating) = match win.placement() {
+                let (target_rect, is_floating, is_native_fullscreen) = match win.placement() {
                     WindowPlacement::Tiling { .. } => (
                         win.last_physical_rect.unwrap_or(win.last_restore_rect),
                         false,
+                        false,
                     ),
-                    WindowPlacement::Floating { .. } => {
-                        (win.floating_rect.unwrap_or(win.last_restore_rect), true)
-                    }
+                    WindowPlacement::Floating { .. } => (
+                        win.floating_rect.unwrap_or(win.last_restore_rect),
+                        true,
+                        false,
+                    ),
                     WindowPlacement::NativeFullscreen { .. } if wm_manages_native_fs => {
-                        (mon_info.rect, false)
+                        (mon_info.rect, false, true)
                     }
                     _ => continue,
                 };
@@ -3869,6 +4091,7 @@ impl DaemonBrain {
                         req_rect: target_rect,
                         prev_rect,
                         cross_dpi: false,
+                        async_configure,
                         tolerance: tol,
                         now: self.now,
                     })
@@ -3885,6 +4108,7 @@ impl DaemonBrain {
                         unhide: was_hidden,
                         target_rect,
                         is_floating,
+                        is_native_fullscreen,
                         cross_dpi_move: false,
                     });
                 }
@@ -3983,12 +4207,16 @@ impl DaemonBrain {
                         }
                         win.last_restore_rect
                     });
-            let is_floating = self.world.window_by_handle(handle).is_some_and(|wk| {
-                matches!(
-                    self.world.windows()[wk].placement(),
-                    WindowPlacement::Floating { .. }
-                )
-            });
+            let (is_floating, is_native_fullscreen) =
+                self.world
+                    .window_by_handle(handle)
+                    .map_or((false, false), |wk| {
+                        let p = self.world.windows()[wk].placement();
+                        (
+                            matches!(p, WindowPlacement::Floating { .. }),
+                            matches!(p, WindowPlacement::NativeFullscreen { .. }),
+                        )
+                    });
             self.hidden_handles.remove(&handle);
             self.geometry_fsm.remove_handle(handle);
             self.last_dispatched_rects.remove(&handle);
@@ -4000,6 +4228,7 @@ impl DaemonBrain {
                 unhide: true,
                 target_rect: restore_rect,
                 is_floating,
+                is_native_fullscreen,
                 cross_dpi_move: false,
             });
         }
@@ -4157,20 +4386,74 @@ impl DaemonBrain {
         self.sync_ewmh_desktops();
     }
 
-    fn handle_background_rpc_result(&mut self, result: Result<RpcPayload, PlatformError>) {
-        match result {
-            Ok(RpcPayload::LoginItemUpdated { .. }) => {
-                if self.login_item_warning.take().is_some() {
+    fn handle_background_rpc_result(
+        &mut self,
+        token: CommandToken,
+        kind: BgRpcKind,
+        result: Result<RpcPayload, PlatformError>,
+    ) {
+        match kind {
+            BgRpcKind::LoginItem => match result {
+                Ok(RpcPayload::LoginItemUpdated { .. }) => {
+                    if self.login_item_warning.take().is_some() {
+                        self.sync_tray_state();
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("start-at-login warning: {err}");
+                    eprintln!("WARN: {msg}");
+                    self.login_item_warning = Some(msg);
                     self.sync_tray_state();
                 }
-            }
-            Err(err) => {
-                let msg = format!("start-at-login warning: {err}");
-                eprintln!("WARN: {msg}");
-                self.login_item_warning = Some(msg);
-                self.sync_tray_state();
-            }
-            other => log_unmatched_rpc_result(&other),
+                other => log_unmatched_rpc_result(&other),
+            },
+            BgRpcKind::SetBindings {
+                mode,
+                fallback_to_main,
+            } => match result {
+                Ok(RpcPayload::BindingsApplied { warnings, .. }) => {
+                    for warning in warnings {
+                        eprintln!("WARN: hotkey binding warning (mode '{mode}'): {warning}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "WARN: background hotkey binding update failed (mode '{mode}'): {err}"
+                    );
+                    // Ignore stale failures from superseded binding updates (`R2-M1`)!
+                    if Some(token) == self.latest_bindings_token
+                        && fallback_to_main
+                        && self.enabled
+                        && !self.read_only_daemon
+                        && self.active_mode.as_deref() == Some(mode.as_str())
+                        && mode != "main"
+                        && self.config.modes.contains_key("main")
+                    {
+                        self.urgent_exit_mode_to_main();
+                    }
+                }
+                other => log_unmatched_rpc_result(&other),
+            },
+        }
+    }
+
+    fn max_monitor_scale_ceil(&self) -> i32 {
+        let max_scale = self
+            .world
+            .monitors()
+            .values()
+            .map(|m| {
+                if m.info.scale_factor.is_finite() && m.info.scale_factor > 0.0 {
+                    m.info.scale_factor.ceil().clamp(1.0, 16.0)
+                } else {
+                    1.0
+                }
+            })
+            .fold(1.0_f64, f64::max);
+        // Clamped to `[1.0, 16.0]`, so conversion is lossless.
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            max_scale as i32
         }
     }
 
@@ -4184,7 +4467,12 @@ impl DaemonBrain {
             return 2;
         };
         let mon = &self.world.monitors()[mk].info;
-        geometry_tolerance_px(mon.coord_space, mon.scale_factor, 0)
+        let extra_xwayland_pad = if handle.is_some_and(|h| self.xwayland_handles.contains(&h)) {
+            self.max_monitor_scale_ceil()
+        } else {
+            0
+        };
+        geometry_tolerance_px(mon.coord_space, mon.scale_factor, extra_xwayland_pad)
     }
 
     fn run_pure_read_bypass(&self, cmd: &CmdArgs, read_only: bool) -> ServerAnswer {

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! L3 Upstream Differential Oracle — Rust End-to-End Scenario Runner (`TDD.md §1.3, §12.1 L3`).
 //!
 //! Runs every scenario in `tests/differential/scenarios.json` through `AeroGrid`'s REAL production
@@ -197,6 +199,7 @@ fn seed_scenario_windows(
                 is_floating_default: w.floating.unwrap_or(false),
                 is_native_fullscreen: false,
                 is_minimized: false,
+                is_xwayland: false,
             },
             at: now,
         });

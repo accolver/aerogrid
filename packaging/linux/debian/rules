@@ -1,0 +1,18 @@
+#!/usr/bin/make -f
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --locked --release --bin aerospace --bin aerospaced
+
+override_dh_auto_install:
+	install -Dm755 target/release/aerospace debian/aerogrid/usr/bin/aerospace
+	install -Dm755 target/release/aerospaced debian/aerogrid/usr/bin/aerospaced
+	install -Dm644 packaging/linux/aerospace.desktop debian/aerogrid/usr/share/xsessions/aerospace.desktop
+	install -Dm644 packaging/linux/aerospace-rs.service debian/aerogrid/usr/lib/systemd/user/aerospace-rs.service
+	install -Dm644 bridges/gnome-shell/metadata.json debian/aerogrid/usr/share/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/metadata.json
+	install -Dm644 bridges/gnome-shell/compat.js debian/aerogrid/usr/share/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/compat.js
+	install -Dm644 bridges/gnome-shell/protocol.js debian/aerogrid/usr/share/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/protocol.js
+	install -Dm644 bridges/gnome-shell/extension.js debian/aerogrid/usr/share/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js
+	install -Dm644 bridges/kwin-plasma6/metadata.json debian/aerogrid/usr/share/kwin/scripts/aerospace-rs/metadata.json
+	install -Dm644 bridges/kwin-plasma6/contents/ui/main.qml debian/aerogrid/usr/share/kwin/scripts/aerospace-rs/contents/ui/main.qml

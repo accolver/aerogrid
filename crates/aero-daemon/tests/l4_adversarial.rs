@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! L4 Adversarial `MockPlatformBackend` + `SimClock` Fault-Injection Suite & Real Loopback
 //! Daemon E2E (`TDD.md §12.1 L4`, `AGENTS.md §2.2, §2.4`).
 //!
@@ -48,6 +50,7 @@ fn test_window(handle: u64, pid: u32, title: &str) -> WindowCreationInfo {
         is_floating_default: false,
         is_native_fullscreen: false,
         is_minimized: false,
+        is_xwayland: false,
     }
 }
 
@@ -1222,6 +1225,7 @@ fn make_switch_plan(
             unhide: true,
             target_rect: rect,
             is_floating: false,
+            is_native_fullscreen: false,
             cross_dpi_move: false,
         }],
         hides: vec![WindowHideOp {
@@ -2354,6 +2358,7 @@ async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_resto
                 is_floating_default: false,
                 is_native_fullscreen: false,
                 is_minimized: false,
+                is_xwayland: false,
             },
             at: SimInstant(1),
         })
@@ -3496,6 +3501,7 @@ fn pending_close_not_cleared_by_window_state_changed_and_expiry_reemits_plan() {
                 is_floating_default: false,
                 is_native_fullscreen: false,
                 is_minimized: false,
+                is_xwayland: false,
             },
             at: t,
         });
@@ -3721,6 +3727,7 @@ esc = 'mode main'
             focus_follows_mouse: true,
             use_physical_preset: false,
             wm_active: true,
+            kde_modal_overlay: false,
         })
     );
     let _ = brain.enqueue_after_startup_command();
@@ -3748,6 +3755,7 @@ esc = 'mode main'
                 is_floating_default: false,
                 is_native_fullscreen: false,
                 is_minimized: false,
+                is_xwayland: false,
             },
             at: t,
         });
@@ -5080,6 +5088,7 @@ persistent-workspaces = ['1', '2']
             unhide: false,
             target_rect: Rect::new(0, 0, 500, 800),
             is_floating: false,
+            is_native_fullscreen: false,
             cross_dpi_move: false,
         }],
         hides: Vec::new(),
@@ -6511,5 +6520,631 @@ fn v04_post_review_drag_hide_minimize_readonly_lock_and_minimized_floating() {
         rect2_before
     );
     ro_brain.world().assert_invariants(true, true);
+    brain.world().assert_invariants(true, true);
+}
+
+fn wayland_submit_and_drain(
+    brain: &mut DaemonBrain,
+    clock: &SimClock,
+    req_id: u64,
+    args: &[&str],
+) -> aero_ipc::ServerAnswer {
+    let t = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        req_id,
+        ClientRequest::new(
+            args.iter().map(|s| (*s).to_owned()).collect(),
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == req_id)
+        .map_or_else(|| panic!("expected reply for req {req_id}"), |r| r.answer)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn l4_wayland_bridge_reconnected_lock_unlock_prunes_closed_and_rehides_inactive_workspaces() {
+    let clock = SimClock::new(10_000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        BackendCapabilities::ASYNC_CONFIGURE
+            | BackendCapabilities::DYNAMIC_HOTKEY_RELOAD
+            | BackendCapabilities::WORKSPACE_CLEAN_UNMAP
+            | BackendCapabilities::NATIVE_FULLSCREEN
+            | BackendCapabilities::NATIVE_MINIMIZE
+            | BackendCapabilities::TRAY_ICON,
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let mon = MonitorInfo {
+        id: "gnome-mon-0".to_owned(),
+        name: "eDP-1".to_owned(),
+        is_primary: true,
+        rect: Rect::new(0, 0, 1920, 1080),
+        work_area: Rect::new(0, 32, 1920, 1048),
+        coord_space: CoordSpace::Logical,
+        scale_factor: 2.0,
+        tiling_height_inset: 0,
+    };
+    let parsed = parse_config_str(
+        "config-version = 2\npersistent-workspaces = ['1', '2']\n",
+        &ParseOptions {
+            active_profile: TargetProfile::LinuxGnome,
+            ..ParseOptions::default()
+        },
+    );
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::LinuxGnome,
+            config: parsed.active_config().clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![mon.clone()],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        coordinator,
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    let w1 = test_window(5001, 501, "Term1");
+    let w2 = test_window(5002, 502, "Editor2");
+    let w3 = test_window(5003, 503, "ClosedWhileLocked");
+    let w4 = test_window(5004, 504, "OpenedAfterUnlock");
+
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: w1.clone(),
+        at: t,
+    });
+    brain.drain_all(t);
+
+    // Switch to ws 2, add W2 and W3, then switch back to ws 1 so W2 & W3 are hidden via WaylandMinimize.
+    let _ = wayland_submit_and_drain(&mut brain, &clock, 1, &["workspace", "2"]);
+    for w in [&w2, &w3] {
+        let t = clock.advance_ms(5);
+        brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: w.clone(),
+            at: t,
+        });
+        brain.drain_all(t);
+    }
+    let _ = wayland_submit_and_drain(&mut brain, &clock, 2, &["workspace", "1"]);
+    assert!(brain.world().window_by_handle(w2.handle).is_some());
+    assert!(brain.world().window_by_handle(w3.handle).is_some());
+
+    // Lock screen (`SessionLocked`) -> GNOME `disable()` un-minimizes W2/W3 -> unlock `enable()`
+    // reconnects with `[W1, W2, W4]` (`W3` closed while locked, `W4` opened).
+    let t_lock = clock.advance_ms(50);
+    brain.push_platform_event(PlatformEvent::SessionLocked { at: t_lock });
+    brain.drain_all(t_lock);
+    let dispatches_before = backend.dispatches().len();
+
+    let t_recon = clock.advance_ms(200);
+    brain.push_platform_event(PlatformEvent::BridgeReconnected {
+        monitors: vec![mon],
+        live_windows: vec![w1.clone(), w2.clone(), w4.clone()],
+        at: t_recon,
+    });
+    brain.drain_all(t_recon);
+
+    // W3 MUST be pruned; W2 MUST remain on ws 2 AND be re-hidden with `WaylandMinimize`; W4 added on ws 1.
+    assert!(brain.world().window_by_handle(w3.handle).is_none());
+    let wk2 = brain
+        .world()
+        .window_by_handle(w2.handle)
+        .unwrap_or_else(|| panic!("W2 must survive BridgeReconnected"));
+    let ws2 = brain
+        .world()
+        .window_workspace(wk2)
+        .unwrap_or_else(|| panic!("W2 workspace"));
+    assert_eq!(brain.world().workspaces()[ws2].name.as_str(), "2");
+    assert!(brain.world().window_by_handle(w4.handle).is_some());
+
+    let rehid_w2 = backend.dispatches()[dispatches_before..].iter().any(|d| {
+        matches!(
+            d,
+            MockDispatch::HideAndFocus { hides, .. }
+                if hides.iter().any(|h| h.handle == w2.handle && h.method == HideMethod::WaylandMinimize)
+        )
+    });
+    assert!(
+        rehid_w2,
+        "BridgeReconnected MUST re-hide inactive workspace window W2 (`R2-C1`)"
+    );
+    brain.world().assert_invariants(true, true);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn l4_wayland_xwayland_logical_tolerance_and_500ms_async_configure_deadline() {
+    let clock = SimClock::new(0);
+    let backend = Arc::new(MockPlatformBackend::new(
+        BackendCapabilities::ASYNC_CONFIGURE | BackendCapabilities::WORKSPACE_CLEAN_UNMAP,
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let mon = MonitorInfo {
+        id: "gnome-hidpi".to_owned(),
+        name: "eDP-1".to_owned(),
+        is_primary: true,
+        rect: Rect::new(0, 0, 1920, 1080),
+        work_area: Rect::new(0, 0, 1920, 1080),
+        coord_space: CoordSpace::Logical,
+        scale_factor: 2.0,
+        tiling_height_inset: 0,
+    };
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::LinuxGnome,
+            config: parse_config_str(
+                "config-version = 2\n",
+                &ParseOptions {
+                    active_profile: TargetProfile::LinuxGnome,
+                    ..ParseOptions::default()
+                },
+            )
+            .active_config()
+            .clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![mon],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        coordinator,
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    // XWayland window on 2.0x logical monitor gets tolerance `2 + ceil(2.0) = 4px` (`R1-C6`).
+    let mut xw = test_window(6001, 601, "Steam");
+    xw.is_xwayland = true;
+    let t0 = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: xw.clone(),
+        at: t0,
+    });
+    brain.drain_all(t0);
+
+    // Verify 4px logical rounding offset is absorbed cleanly without tripping `Clamped`!
+    let dispatches = backend.dispatches();
+    let last_tx_gen = dispatches
+        .iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::ShowAndMove { ops, .. } => ops.first().map(|o| o.tx_gen),
+            _ => None,
+        })
+        .unwrap_or(1);
+    let t1 = clock.advance_ms(400);
+    // At +400ms (> 350ms default, < 500ms ASYNC_CONFIGURE deadline!), MUST NOT have retried yet!
+    brain.expire_deadlines(t1);
+    let show_count_at_400 = backend
+        .dispatches()
+        .iter()
+        .filter(|d| matches!(d, MockDispatch::ShowAndMove { .. }))
+        .count();
+    assert_eq!(
+        show_count_at_400, 1,
+        "ASYNC_CONFIGURE MUST widen settle deadline to 500ms (no premature retry at 400ms)"
+    );
+
+    // Deliver ApplyOutcome off by 4px (within XWayland tolerance `2 + 2 = 4px`) -> settles cleanly!
+    brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Applied {
+            handle: xw.handle,
+            tx_gen: last_tx_gen,
+            observed_rect: Rect::new(4, 0, 1916, 1080),
+        },
+        at: t1,
+    });
+    brain.drain_all(t1);
+    let t2 = clock.advance_ms(100);
+    brain.expire_deadlines(t2);
+    let wk = brain
+        .world()
+        .window_by_handle(xw.handle)
+        .unwrap_or_else(|| panic!("missing xw"));
+    assert_eq!(
+        brain.world().windows()[wk].manageability,
+        aero_core::Manageability::Managed,
+        "4px XWayland logical rounding MUST NOT trip Clamped"
+    );
+
+    // Upper-bound negative checks (`R2-M5`):
+    // 1. Native Wayland window (`is_xwayland = false`) has tolerance `2px`, so a `4px` offset
+    //    MUST NOT settle cleanly and MUST trigger a retry!
+    let mut native_w = test_window(6002, 602, "Ghostty");
+    native_w.is_xwayland = false;
+    let t3 = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: native_w.clone(),
+        at: t3,
+    });
+    brain.drain_all(t3);
+    let native_tx = backend
+        .dispatches()
+        .iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::ShowAndMove { ops, .. } => ops
+                .iter()
+                .find(|o| o.handle == native_w.handle)
+                .map(|o| (o.tx_gen, o.target_rect)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected native ShowAndMove"));
+    let shows_before_native_err = backend
+        .dispatches()
+        .iter()
+        .filter(|d| matches!(d, MockDispatch::ShowAndMove { .. }))
+        .count();
+    let t4 = clock.advance_ms(10);
+    brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Applied {
+            handle: native_w.handle,
+            tx_gen: native_tx.0,
+            observed_rect: Rect::new(
+                native_tx.1.x + 4,
+                native_tx.1.y,
+                native_tx.1.width - 4,
+                native_tx.1.height,
+            ),
+        },
+        at: t4,
+    });
+    brain.drain_all(t4);
+    let shows_after_native_err = backend
+        .dispatches()
+        .iter()
+        .filter(|d| matches!(d, MockDispatch::ShowAndMove { .. }))
+        .count();
+    assert!(
+        shows_after_native_err > shows_before_native_err,
+        "4px offset on native Wayland window (tolerance 2px) MUST trigger retry (`R2-M5`)"
+    );
+
+    // 2. Advancing past the `500 ms` `ASYNC_CONFIGURE` deadline without an ack MUST expire & retry!
+    let shows_before_500 = shows_after_native_err;
+    let t5 = clock.advance_ms(510);
+    brain.expire_deadlines(t5);
+    let shows_after_500 = backend
+        .dispatches()
+        .iter()
+        .filter(|d| matches!(d, MockDispatch::ShowAndMove { .. }))
+        .count();
+    assert!(
+        shows_after_500 > shows_before_500,
+        "reaching >= 500ms ASYNC_CONFIGURE deadline MUST trigger retry (`R2-M5`)"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn l4_wayland_bg_set_bindings_error_falls_back_to_main_and_preserves_login_item_warning() {
+    let clock = SimClock::new(1000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        BackendCapabilities::DYNAMIC_HOTKEY_RELOAD
+            | BackendCapabilities::ASYNC_CONFIGURE
+            | BackendCapabilities::LOGIN_ITEM
+            | BackendCapabilities::TRAY_ICON,
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let cfg_path = tmp.path().join("aerospace.toml");
+    let toml_text = r"
+config-version = 2
+[mode.main.binding]
+alt-s = 'mode service'
+[mode.service.binding]
+esc = 'mode main'
+[os.linux.kde]
+modal-overlay = true
+";
+    std::fs::write(&cfg_path, toml_text).unwrap_or_else(|e| panic!("write cfg: {e}"));
+
+    let parsed = parse_config_str(
+        toml_text,
+        &ParseOptions {
+            active_profile: TargetProfile::LinuxKde,
+            ..ParseOptions::default()
+        },
+    );
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::LinuxKde,
+            config: parsed.active_config().clone(),
+            explicit_config_path: Some(cfg_path.clone()),
+            config_path: Some(cfg_path),
+            initial_config_hash: None,
+            monitors: vec![test_monitor("mon-0", 0, 1920, 1080, 1.0)],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        coordinator,
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    // RuntimeBackendConfig MUST propagate `kde_modal_overlay = true`!
+    assert_eq!(
+        backend.last_runtime_config().map(|c| c.kde_modal_overlay),
+        Some(true)
+    );
+
+    // Enter `service` mode synchronously.
+    let t = clock.advance_ms(5);
+    brain.submit_ipc_request(
+        1,
+        ClientRequest::new(
+            vec!["mode".to_owned(), "service".to_owned()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        t,
+    );
+    brain.drain_all(t);
+    let mode_tok = backend
+        .dispatches()
+        .iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::SetActiveBindings { token, mode, .. } if mode == "service" => {
+                Some(*token)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected SetActiveBindings for service"));
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::RpcResult {
+        token: mode_tok,
+        result: Ok(RpcPayload::BindingsApplied {
+            mode: "service".to_owned(),
+            warnings: Vec::new(),
+        }),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(brain.active_mode(), Some("service"));
+
+    // Run `reload-config` while in `service` mode -> spawns background `SetActiveBindings(service)`.
+    let before_reload = backend.dispatches().len();
+    let ans = wayland_submit_and_drain(&mut brain, &clock, 2, &["reload-config"]);
+    assert_eq!(ans.exit_code, 0);
+    let bg_tok = backend.dispatches()[before_reload..]
+        .iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::SetActiveBindings { token, mode, .. } if mode == "service" => {
+                Some(*token)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected background SetActiveBindings for service"));
+
+    // Simulate modal grab failure on that background token -> MUST fall back to `"main"` AND MUST
+    // NOT misattribute the failure to `login_item_warning` (`R2-H4`)!
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::RpcResult {
+        token: bg_tok,
+        result: Err(PlatformError::OsError("modal focus denied".to_owned())),
+        at: t,
+    });
+    brain.drain_all(t);
+    assert_eq!(brain.active_mode(), Some("main"));
+    let tray_has_login_warn = backend.dispatches().iter().rev().find_map(|d| match d {
+        MockDispatch::TrayStateUpdated(s) => Some(s.login_item_warning.is_some()),
+        _ => None,
+    });
+    assert_eq!(
+        tray_has_login_warn,
+        Some(false),
+        "failed SetBindings MUST NOT set login_item_warning (`R2-H4`)"
+    );
+}
+
+#[test]
+fn l4_wayland_fullscreen_unhide_propagates_is_native_fullscreen_flag() {
+    let clock = SimClock::new(1000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        BackendCapabilities::ASYNC_CONFIGURE
+            | BackendCapabilities::NATIVE_FULLSCREEN
+            | BackendCapabilities::WORKSPACE_CLEAN_UNMAP,
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::LinuxGnome,
+            config: parse_config_str(
+                "config-version = 2\npersistent-workspaces = ['1', '2']\n",
+                &ParseOptions {
+                    active_profile: TargetProfile::LinuxGnome,
+                    ..ParseOptions::default()
+                },
+            )
+            .active_config()
+            .clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![test_monitor("mon-0", 0, 1920, 1080, 1.0)],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        coordinator,
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    let mut fs_win = test_window(7001, 701, "Game");
+    fs_win.is_native_fullscreen = true;
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: fs_win.clone(),
+        at: t,
+    });
+    brain.drain_all(t);
+
+    // Switch to ws 2 -> hides fullscreen window via WaylandMinimize.
+    let _ = wayland_submit_and_drain(&mut brain, &clock, 1, &["workspace", "2"]);
+    let before_unhide = backend.dispatches().len();
+
+    // Switch back to ws 1 -> unhides with `is_native_fullscreen == true` (`R2-H2`).
+    let _ = wayland_submit_and_drain(&mut brain, &clock, 2, &["workspace", "1"]);
+    let unhid_fs = backend.dispatches()[before_unhide..].iter().any(|d| {
+        matches!(
+            d,
+            MockDispatch::ShowAndMove { ops, .. }
+                if ops.iter().any(|o| o.handle == fs_win.handle && o.unhide && o.is_native_fullscreen)
+        )
+    });
+    assert!(
+        unhid_fs,
+        "Wayland fullscreen unhide MUST set is_native_fullscreen=true so bridge skips move_resize_frame"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn l4_wayland_fullscreen_floating_restores_float_bridge_reconnect_batches_and_stale_bindings_ignored()
+ {
+    let clock = SimClock::new(1000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        BackendCapabilities::DYNAMIC_HOTKEY_RELOAD
+            | BackendCapabilities::ASYNC_CONFIGURE
+            | BackendCapabilities::NATIVE_FULLSCREEN
+            | BackendCapabilities::NATIVE_MINIMIZE
+            | BackendCapabilities::WORKSPACE_CLEAN_UNMAP,
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let mon = test_monitor("mon-0", 0, 1920, 1080, 1.0);
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::LinuxGnome,
+            config: parse_config_str(
+                "config-version = 2\n[mode.main.binding]\nalt-s = 'mode service'\n[mode.service.binding]\nesc = 'mode main'\n",
+                &ParseOptions {
+                    active_profile: TargetProfile::LinuxGnome,
+                    ..ParseOptions::default()
+                },
+            )
+            .active_config()
+            .clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![mon.clone()],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        coordinator,
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    // 1. Fullscreen floating dialog (`is_floating_default = true && is_native_fullscreen = true`)
+    //    MUST restore to `Floating`, NOT `Tiling`, when exiting fullscreen (`R2-H2`)!
+    let mut fs_dialog = test_window(8001, 801, "DialogFS");
+    fs_dialog.is_floating_default = true;
+    fs_dialog.is_native_fullscreen = true;
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: fs_dialog.clone(),
+        at: t,
+    });
+    brain.drain_all(t);
+    let t = clock.advance_ms(5);
+    brain.push_platform_event(PlatformEvent::WindowStateChanged {
+        handle: fs_dialog.handle,
+        is_native_fullscreen: Some(false),
+        is_minimized: None,
+        is_app_hidden: None,
+        at: t,
+    });
+    brain.drain_all(t);
+    let wk_dlg = brain
+        .world()
+        .window_by_handle(fs_dialog.handle)
+        .unwrap_or_else(|| panic!("missing fs_dialog"));
+    assert!(
+        matches!(
+            brain.world().windows()[wk_dlg].placement(),
+            aero_core::WindowPlacement::Floating { .. }
+        ),
+        "fullscreen floating dialog exit MUST restore to Floating (`R2-H2`)"
+    );
+
+    // 2. `BridgeReconnected` with 3 brand-new windows MUST emit ONE single batched `ShowAndMove`
+    //    (not an N+1 storm!) (`R2-H3`)!
+    let before_recon = backend.dispatches().len();
+    let t = clock.advance_ms(20);
+    brain.push_platform_event(PlatformEvent::BridgeReconnected {
+        monitors: vec![mon],
+        live_windows: vec![
+            WindowCreationInfo {
+                is_native_fullscreen: false,
+                ..fs_dialog
+            },
+            test_window(8002, 802, "A"),
+            test_window(8003, 803, "B"),
+            test_window(8004, 804, "C"),
+        ],
+        at: t,
+    });
+    brain.drain_all(t);
+    let show_batches = backend.dispatches()[before_recon..]
+        .iter()
+        .filter(|d| matches!(d, MockDispatch::ShowAndMove { .. }))
+        .count();
+    assert_eq!(
+        show_batches, 1,
+        "BridgeReconnected with 3 new windows MUST emit exactly 1 batched ShowAndMove (`R2-H3`)"
+    );
     brain.world().assert_invariants(true, true);
 }

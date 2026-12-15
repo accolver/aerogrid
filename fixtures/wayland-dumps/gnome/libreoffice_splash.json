@@ -1,0 +1,13 @@
+{
+  "snapshot": {
+    "compositor": "gnome_mutter",
+    "app_id": "soffice.bin",
+    "title": "LibreOffice",
+    "window_type": "splash",
+    "frame_width": 440,
+    "frame_height": 180
+  },
+  "expected_base_decision": "Float",
+  "expected_effective_decision": "Float",
+  "expected_canonical_app_id": "soffice.bin"
+}

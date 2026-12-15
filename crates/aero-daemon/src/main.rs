@@ -18,7 +18,16 @@ enum RequestedBackend {
     Auto,
     Mock,
     X11,
+    Gnome,
+    Kde,
     MacOs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallBridgeFlag {
+    Auto,
+    Gnome,
+    Kde,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -33,6 +42,9 @@ struct DaemonCliFlags {
     display: Option<String>,
     parent_pid: Option<u32>,
     backend: RequestedBackend,
+    install_bridge: Option<InstallBridgeFlag>,
+    resolve_conflicts: bool,
+    dry_run: bool,
     read_only: bool,
     replace: bool,
     force: bool,
@@ -49,9 +61,22 @@ fn parse_backend_value(val: &str) -> Result<RequestedBackend, String> {
         "auto" => Ok(RequestedBackend::Auto),
         "mock" => Ok(RequestedBackend::Mock),
         "x11" => Ok(RequestedBackend::X11),
+        "gnome" => Ok(RequestedBackend::Gnome),
+        "kde" => Ok(RequestedBackend::Kde),
         "macos" => Ok(RequestedBackend::MacOs),
         other => Err(format!(
-            "unsupported --backend '{other}' (supported: auto, macos, x11, mock)"
+            "unsupported --backend '{other}' (supported: auto, macos, x11, gnome, kde, mock)"
+        )),
+    }
+}
+
+fn parse_install_bridge_value(val: &str) -> Result<InstallBridgeFlag, String> {
+    match val {
+        "auto" => Ok(InstallBridgeFlag::Auto),
+        "gnome" => Ok(InstallBridgeFlag::Gnome),
+        "kde" => Ok(InstallBridgeFlag::Kde),
+        other => Err(format!(
+            "unsupported --install-bridge '{other}' (supported: auto, gnome, kde)"
         )),
     }
 }
@@ -128,10 +153,19 @@ fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliFlags, String> {
             "--backend" => {
                 idx += 1;
                 let val = args.get(idx).ok_or_else(|| {
-                    "--backend requires one of: auto, macos, x11, mock".to_owned()
+                    "--backend requires one of: auto, macos, x11, gnome, kde, mock".to_owned()
                 })?;
                 flags.backend = parse_backend_value(val)?;
             }
+            "--install-bridge" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    "--install-bridge requires one of: auto, gnome, kde".to_owned()
+                })?;
+                flags.install_bridge = Some(parse_install_bridge_value(val)?);
+            }
+            "--resolve-conflicts" => flags.resolve_conflicts = true,
+            "--dry-run" => flags.dry_run = true,
             "--read-only" => flags.read_only = true,
             "--mock-backend" => flags.backend = RequestedBackend::Mock,
             "--replace" => flags.replace = true,
@@ -166,9 +200,10 @@ fn run_args(args: &[String]) -> u8 {
     if flags.help {
         println!(
             "aerospaced {} (IPC v{PROTOCOL_VERSION_V2})\n\
-             USAGE: aerospaced [--backend auto|macos|x11|mock] [--config-path <path>] [--socket <path>] \
+             USAGE: aerospaced [--backend auto|macos|x11|gnome|kde|mock] [--config-path <path>] [--socket <path>] \
              [--wal-path <path>] [--status-file <path>] [--display <d>] [--replace] [--force] [--read-only] \
-             [--mock-backend] [--recover-only] [--watchdog] [--no-watchdog] [--no-ax-prompt] [--compat-tmp-socket]",
+             [--mock-backend] [--recover-only] [--install-bridge auto|gnome|kde] [--resolve-conflicts] [--dry-run] \
+             [--watchdog] [--no-watchdog] [--no-ax-prompt] [--compat-tmp-socket]",
             env!("CARGO_PKG_VERSION")
         );
         return 0;
@@ -176,6 +211,9 @@ fn run_args(args: &[String]) -> u8 {
     if flags.version {
         println!("aerospaced {}", env!("CARGO_PKG_VERSION"));
         return 0;
+    }
+    if let Some(target) = flags.install_bridge {
+        return run_install_bridge(target, flags.resolve_conflicts, flags.dry_run);
     }
     if flags.watchdog {
         return run_watchdog(&flags);
@@ -186,13 +224,93 @@ fn run_args(args: &[String]) -> u8 {
     dispatch_runtime(flags)
 }
 
+fn run_install_bridge(target: InstallBridgeFlag, resolve_conflicts: bool, dry_run: bool) -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        use aero_backend_linux_wayland::WaylandBackendKind;
+        use aero_backend_linux_wayland::install_bridge::{
+            install_gnome_bridge, install_kde_bridge, resolve_xdg_data_home,
+        };
+
+        let resolved_kind = match target {
+            InstallBridgeFlag::Gnome => WaylandBackendKind::Gnome,
+            InstallBridgeFlag::Kde => WaylandBackendKind::Kde,
+            InstallBridgeFlag::Auto => {
+                if let Some(kind) = probe_wayland_compositor_sync() {
+                    kind
+                } else {
+                    eprintln!(
+                        "ERROR: could not detect a GNOME Shell or KDE Plasma 6 session on Session D-Bus \
+                         (pass `gnome` or `kde` explicitly)"
+                    );
+                    return 2;
+                }
+            }
+        };
+        let data_home = match resolve_xdg_data_home() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("ERROR: cannot resolve XDG_DATA_HOME: {err}");
+                return 2;
+            }
+        };
+        let report = match resolved_kind {
+            WaylandBackendKind::Gnome => {
+                install_gnome_bridge(&data_home, resolve_conflicts, dry_run)
+            }
+            WaylandBackendKind::Kde => install_kde_bridge(&data_home, resolve_conflicts, dry_run),
+        };
+        match report {
+            Ok(rep) => {
+                let verb = if rep.dry_run {
+                    "Would install"
+                } else {
+                    "Installed"
+                };
+                println!(
+                    "{verb} {:?} Wayland bridge to {} ({} files)",
+                    rep.target,
+                    rep.install_dir.display(),
+                    rep.files_written.len()
+                );
+                for note in rep.notes {
+                    println!("  {note}");
+                }
+                0
+            }
+            Err(err) => {
+                eprintln!("ERROR: install-bridge failed: {err}");
+                2
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, resolve_conflicts, dry_run);
+        eprintln!("ERROR: install-bridge is only applicable on Linux Wayland (GNOME/KDE)");
+        2
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnixRuntimeMode {
+    Mock,
+    #[cfg(target_os = "linux")]
+    X11,
+    #[cfg(target_os = "linux")]
+    Gnome,
+    #[cfg(target_os = "linux")]
+    Kde,
+}
+
 #[cfg_attr(not(unix), allow(clippy::needless_pass_by_value))]
 fn dispatch_runtime(flags: DaemonCliFlags) -> u8 {
     match flags.backend {
         RequestedBackend::Mock => {
             #[cfg(unix)]
             {
-                run_tokio_daemon(flags, false)
+                run_tokio_daemon(flags, UnixRuntimeMode::Mock)
             }
             #[cfg(not(unix))]
             {
@@ -202,8 +320,29 @@ fn dispatch_runtime(flags: DaemonCliFlags) -> u8 {
             }
         }
         RequestedBackend::X11 => run_x11_entry(flags),
+        RequestedBackend::Gnome => run_wayland_entry(flags, true),
+        RequestedBackend::Kde => run_wayland_entry(flags, false),
         RequestedBackend::MacOs => run_macos_entry(flags),
         RequestedBackend::Auto => run_auto_entry(flags),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(clippy::needless_pass_by_value))]
+fn run_wayland_entry(flags: DaemonCliFlags, is_gnome: bool) -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        let mode = if is_gnome {
+            UnixRuntimeMode::Gnome
+        } else {
+            UnixRuntimeMode::Kde
+        };
+        run_tokio_daemon(flags, mode)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (flags, is_gnome);
+        eprintln!("ERROR: Linux Wayland backends (gnome/kde) are only available on Linux hosts");
+        2
     }
 }
 
@@ -225,7 +364,7 @@ fn run_macos_entry(flags: DaemonCliFlags) -> u8 {
 fn run_x11_entry(flags: DaemonCliFlags) -> u8 {
     #[cfg(target_os = "linux")]
     {
-        run_tokio_daemon(flags, true)
+        run_tokio_daemon(flags, UnixRuntimeMode::X11)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -235,6 +374,15 @@ fn run_x11_entry(flags: DaemonCliFlags) -> u8 {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn probe_wayland_compositor_sync() -> Option<aero_backend_linux_wayland::WaylandBackendKind> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(aero_backend_linux_wayland::detect::detect_wayland_compositor())
+}
+
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "macos")),
     allow(clippy::needless_pass_by_value)
@@ -242,23 +390,35 @@ fn run_x11_entry(flags: DaemonCliFlags) -> u8 {
 fn run_auto_entry(flags: DaemonCliFlags) -> u8 {
     #[cfg(target_os = "linux")]
     {
-        // Explicit `--display` always selects X11; otherwise probe `WAYLAND_DISPLAY` strictly
-        // BEFORE `DISPLAY` so XWayland sessions never launch the X11 WM (`TDD.md §8.1`, `H2`).
+        // Auto-detection precedence (`TDD.md §8.3`, `R2-H6`):
+        // 1. Explicit `--display` always selects X11.
+        // 2. Bounded `<= 1 s` Session D-Bus probe (`org.gnome.Shell` -> GNOME, `org.kde.KWin` -> KDE).
+        // 3. `WAYLAND_DISPLAY` without GNOME/KDE -> explicit unsupported-compositor error (never launch X11 on XWayland!).
+        // 4. `DISPLAY` -> X11.
         if flags.display.is_some() {
-            return run_tokio_daemon(flags, true);
+            return run_tokio_daemon(flags, UnixRuntimeMode::X11);
+        }
+        if let Some(kind) = probe_wayland_compositor_sync() {
+            let mode = match kind {
+                aero_backend_linux_wayland::WaylandBackendKind::Gnome => UnixRuntimeMode::Gnome,
+                aero_backend_linux_wayland::WaylandBackendKind::Kde => UnixRuntimeMode::Kde,
+            };
+            return run_tokio_daemon(flags, mode);
         }
         if std::env::var("WAYLAND_DISPLAY").is_ok_and(|d| !d.is_empty()) {
             eprintln!(
-                "ERROR: Wayland session detected (WAYLAND_DISPLAY is set); GNOME/KDE Wayland \
-                 bridges land in v0.5.0 (pass --backend x11 --display :<n> for pure X11 or \
-                 --mock-backend for headless testing)"
+                "ERROR: Wayland session detected (WAYLAND_DISPLAY is set) but neither GNOME Shell \
+                 (org.gnome.Shell) nor KDE Plasma KWin (org.kde.KWin) owns the Session D-Bus \
+                 (pass --backend x11 --display :<n> for pure X11 or --mock-backend for headless testing)"
             );
             return 2;
         }
         if std::env::var("DISPLAY").is_ok_and(|d| !d.is_empty()) {
-            return run_tokio_daemon(flags, true);
+            return run_tokio_daemon(flags, UnixRuntimeMode::X11);
         }
-        eprintln!("ERROR: DISPLAY is not set (pass --display :<n> or --mock-backend)");
+        eprintln!(
+            "ERROR: neither Wayland (GNOME/KDE) nor DISPLAY is available (pass --display :<n> or --mock-backend)"
+        );
         2
     }
     #[cfg(target_os = "macos")]
@@ -374,6 +534,30 @@ fn check_and_acquire_recovery_lock(
 /// Routes EVERY exit path through [`finish_recover_only`] so `--status-file` always receives the
 /// real status and diagnostic message even on macOS `LaunchServices` `/usr/bin/open -g -n -W` launches.
 fn run_recover_only(flags: &DaemonCliFlags, holds_lock_exclusively: bool) -> u8 {
+    // On Linux Wayland (GNOME/KDE), recovery communicates directly with the compositor over D-Bus
+    // and MUST NOT require `recovery.json` to exist while still unconditionally enforcing Guard 2
+    // (`s.lock` + `s.sock`) (`TDD.md §10.2`, `R2-C5`).
+    #[cfg(target_os = "linux")]
+    {
+        use aero_backend_linux_wayland::WaylandBackendKind;
+
+        let wayland_target = match flags.backend {
+            RequestedBackend::Gnome => Some(WaylandBackendKind::Gnome),
+            RequestedBackend::Kde => Some(WaylandBackendKind::Kde),
+            RequestedBackend::X11 | RequestedBackend::Mock | RequestedBackend::MacOs => None,
+            RequestedBackend::Auto => {
+                if flags.display.is_some() {
+                    None
+                } else {
+                    probe_wayland_compositor_sync()
+                }
+            }
+        };
+        if let Some(kind) = wayland_target {
+            return run_wayland_recover_only(flags, holds_lock_exclusively, kind);
+        }
+    }
+
     let wal_path = match &flags.wal_path {
         Some(p) => p.clone(),
         None => match resolve_default_wal_path() {
@@ -630,8 +814,134 @@ fn run_watchdog(flags: &DaemonCliFlags) -> u8 {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
+fn run_wayland_recover_only(
+    flags: &DaemonCliFlags,
+    holds_lock_exclusively: bool,
+    kind: aero_backend_linux_wayland::WaylandBackendKind,
+) -> u8 {
+    use aero_backend_linux_wayland::WaylandBackendKind;
+    use aero_backend_linux_wayland::detect::{GNOME_SHELL_BUS_NAME, KDE_KWIN_BUS_NAME};
+    use aero_backend_linux_wayland::gnome::recover_gnome_via_dbus;
+    use aero_backend_linux_wayland::kde::recover_kde_via_kwin_scripting;
+    use aero_backend_linux_wayland::kglobalaccel::KGLOBALACCEL_BUS_NAME;
+
+    let _manual_lock_guard = match check_and_acquire_recovery_lock(
+        flags,
+        holds_lock_exclusively || flags.watchdog_holds_lock,
+        0,
+    ) {
+        RecoveryLockGuardResult::Proceed(guard) => guard,
+        RecoveryLockGuardResult::Refuse(reason) => {
+            let rep = RecoveryStatusReport::error(None, 0, 0, 0, 0, reason);
+            return finish_recover_only(flags, &rep);
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let rep = RecoveryStatusReport::error(
+                None,
+                0,
+                0,
+                0,
+                1,
+                format!("failed initializing Tokio runtime for Wayland recovery: {err}"),
+            );
+            return finish_recover_only(flags, &rep);
+        }
+    };
+
+    let wal_path = flags
+        .wal_path
+        .clone()
+        .or_else(|| resolve_default_wal_path().ok());
+
+    let rep = rt.block_on(async {
+        let conn = match zbus::Connection::session().await {
+            Ok(c) => c,
+            Err(err) => {
+                return RecoveryStatusReport::error(
+                    None,
+                    0,
+                    0,
+                    0,
+                    1,
+                    format!("cannot connect to Session D-Bus for Wayland recovery: {err}"),
+                );
+            }
+        };
+        match kind {
+            WaylandBackendKind::Gnome => {
+                match recover_gnome_via_dbus(&conn, GNOME_SHELL_BUS_NAME).await {
+                    Ok(restored) => {
+                        if let Some(ref wp) = wal_path {
+                            let _ = remove_wal_if_present(wp);
+                        }
+                        RecoveryStatusReport::ok(
+                            None,
+                            usize::try_from(restored).unwrap_or(usize::MAX),
+                            0,
+                            0,
+                            format!(
+                                "recover-only (gnome): restored {restored} hidden windows via org.gnome.Shell"
+                            ),
+                        )
+                    }
+                    Err(err) => RecoveryStatusReport::error(None, 0, 0, 0, 1, err),
+                }
+            }
+            WaylandBackendKind::Kde => {
+                let state_dir = match aero_ipc::unix_sec::resolve_private_state_dir() {
+                    Ok(d) => d,
+                    Err(err) => {
+                        return RecoveryStatusReport::error(
+                            None,
+                            0,
+                            0,
+                            0,
+                            1,
+                            format!("cannot resolve private state dir for KDE recovery: {err}"),
+                        );
+                    }
+                };
+                match recover_kde_via_kwin_scripting(
+                    &conn,
+                    KDE_KWIN_BUS_NAME,
+                    KGLOBALACCEL_BUS_NAME,
+                    &state_dir,
+                )
+                .await
+                {
+                    Ok((_script_id, cleaned_shortcuts)) => {
+                        if let Some(ref wp) = wal_path {
+                            let _ = remove_wal_if_present(wp);
+                        }
+                        RecoveryStatusReport::ok(
+                            None,
+                            0,
+                            0,
+                            0,
+                            format!(
+                                "recover-only (kde): executed KWin recovery script and cleaned {cleaned_shortcuts} KGlobalAccel shortcuts"
+                            ),
+                        )
+                    }
+                    Err(err) => RecoveryStatusReport::error(None, 0, 0, 0, 1, err),
+                }
+            }
+        }
+    });
+    finish_recover_only(flags, &rep)
+}
+
 #[cfg(unix)]
-fn run_tokio_daemon(flags: DaemonCliFlags, use_x11: bool) -> u8 {
+fn run_tokio_daemon(flags: DaemonCliFlags, mode: UnixRuntimeMode) -> u8 {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -642,12 +952,21 @@ fn run_tokio_daemon(flags: DaemonCliFlags, use_x11: bool) -> u8 {
             return 2;
         }
     };
-    #[cfg(target_os = "linux")]
-    if use_x11 {
-        return rt.block_on(async move { run_x11_daemon_async(flags).await });
+    match mode {
+        UnixRuntimeMode::Mock => rt.block_on(async move { run_mock_daemon_async(flags).await }),
+        #[cfg(target_os = "linux")]
+        UnixRuntimeMode::X11 => rt.block_on(async move { run_x11_daemon_async(flags).await }),
+        #[cfg(target_os = "linux")]
+        UnixRuntimeMode::Gnome => rt.block_on(async move {
+            run_wayland_daemon_async(flags, aero_backend_linux_wayland::WaylandBackendKind::Gnome)
+                .await
+        }),
+        #[cfg(target_os = "linux")]
+        UnixRuntimeMode::Kde => rt.block_on(async move {
+            run_wayland_daemon_async(flags, aero_backend_linux_wayland::WaylandBackendKind::Kde)
+                .await
+        }),
     }
-    let _ = use_x11;
-    rt.block_on(async move { run_mock_daemon_async(flags).await })
 }
 
 #[cfg(unix)]
@@ -1038,6 +1357,216 @@ async fn reconcile_leftover_wal_on_live_x11(
             let _ = remove_wal_if_present(wal_path);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
+async fn run_wayland_daemon_async(
+    flags: DaemonCliFlags,
+    kind: aero_backend_linux_wayland::WaylandBackendKind,
+) -> u8 {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use aero_backend_linux_wayland::WaylandBackendKind;
+    use aero_backend_linux_wayland::gnome::{GnomeBackend, GnomeBackendConfig};
+    use aero_backend_linux_wayland::kde::{KdeBackend, KdeBackendConfig};
+    use aero_config::TargetProfile;
+    use aero_daemon::{
+        BrainConfig, DaemonHandle, DiskWalWriter, PlanCoordinator, PlanCoordinatorConfig,
+    };
+    use aero_ipc::server::IpcServerConfig;
+    use aero_ipc::subscribe::SubscriberHub;
+    use aero_platform::{CoordSpace, MonitorInfo, PlatformBackend, Rect};
+
+    let profile = match kind {
+        WaylandBackendKind::Gnome => TargetProfile::LinuxGnome,
+        WaylandBackendKind::Kde => TargetProfile::LinuxKde,
+    };
+    let LoadedStartupConfig {
+        synthesized,
+        resolved_path: resolved_config_path,
+        content_hash: initial_config_hash,
+    } = match load_startup_config(flags.config_path.as_deref(), profile) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let hub = SubscriberHub::new();
+    let mut ipc_cfg = IpcServerConfig::new(socket_path.clone(), env!("CARGO_PKG_VERSION"));
+    ipc_cfg.require_session_token = synthesized.ipc.require_session_token;
+    ipc_cfg.compat_tmp_socket = flags.compat_tmp_socket;
+    ipc_cfg.read_only = flags.read_only;
+
+    if let Err(msg) = aero_ipc::validate_compat_tmp_socket_allowed(
+        ipc_cfg.compat_tmp_socket,
+        ipc_cfg.require_session_token,
+    ) {
+        eprintln!("ERROR: {msg}");
+        return 2;
+    }
+
+    // Acquire `s.lock` via `IpcServer::bind` STRICTLY BEFORE binding `gnome-bridge.sock` or
+    // claiming `org.aerospace_rs.KWinBridge` (`R2-C2`).
+    let server = match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub), false).await {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("ERROR: failed to bind IPC server: {err}");
+            return 2;
+        }
+    };
+
+    // Wayland uses compositor-side 3s auto-restore + `systemd` `RestartSec=5s` (NO X11 `--watchdog`, `R2-C5`).
+    install_aborting_panic_hook();
+
+    let dbus_conn = match zbus::Connection::session().await {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("ERROR: cannot connect to Session D-Bus for Wayland backend: {err}");
+            return 2;
+        }
+    };
+
+    let clock_origin = Instant::now();
+    let initial_keymap = synthesized
+        .keymaps
+        .iter()
+        .find(|k| k.mode == "main")
+        .cloned()
+        .unwrap_or_else(|| aero_platform::CompiledKeymap {
+            mode: "main".to_owned(),
+            bindings: Vec::new(),
+        });
+    // Use Tokio-safe `FifoPlatformEventSink` (NEVER `DeferredX11EventSink::blocking_send` from
+    // Tokio worker threads, which panics & `SIGABRT`s on the first causal event, `R2-C1`)!
+    let deferred_sink = aero_daemon::FifoPlatformEventSink::new();
+    let sink_for_worker = Arc::clone(&deferred_sink);
+    let event_sink: Arc<dyn Fn(aero_platform::PlatformEvent) + Send + Sync> =
+        Arc::new(move |ev| sink_for_worker.push(ev));
+
+    let backend: Arc<dyn PlatformBackend> = match kind {
+        WaylandBackendKind::Gnome => {
+            let Some(state_dir) = socket_path.parent().map(Path::to_path_buf) else {
+                eprintln!("ERROR: IPC socket path has no parent directory");
+                return 2;
+            };
+            let mut g_cfg = GnomeBackendConfig::new(state_dir, initial_keymap);
+            g_cfg.use_physical_preset = synthesized.linux.use_physical_preset;
+            g_cfg.read_only = flags.read_only;
+            g_cfg.clock_origin = Some(clock_origin);
+            match GnomeBackend::start(g_cfg, dbus_conn, event_sink) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("ERROR: failed starting GNOME Wayland backend: {err}");
+                    return 2;
+                }
+            }
+        }
+        WaylandBackendKind::Kde => {
+            let mut k_cfg = KdeBackendConfig::new(initial_keymap);
+            k_cfg.use_physical_preset = synthesized.linux.use_physical_preset;
+            k_cfg.kde_modal_overlay = synthesized.linux.kde.modal_overlay;
+            k_cfg.read_only = flags.read_only;
+            k_cfg.clock_origin = Some(clock_origin);
+            match KdeBackend::start(k_cfg, dbus_conn, event_sink).await {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("ERROR: failed starting KDE Plasma 6 Wayland backend: {err}");
+                    return 2;
+                }
+            }
+        }
+    };
+
+    // Bootstrap with a placeholder logical monitor until the compositor bridge sends `Hello` /
+    // `PollCommands` (`PlatformEvent::BridgeReconnected` immediately replaces it).
+    let bootstrap_monitors = vec![MonitorInfo {
+        id: "wayland-bootstrap-0".to_owned(),
+        name: "Wayland Display".to_owned(),
+        is_primary: true,
+        rect: Rect::new(0, 0, 1920, 1080),
+        work_area: Rect::new(0, 0, 1920, 1080),
+        coord_space: CoordSpace::Logical,
+        scale_factor: 1.0,
+        tiling_height_inset: 0,
+    }];
+
+    let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
+    let coordinator = Arc::new(PlanCoordinator::new(
+        Arc::clone(&backend),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let handle = DaemonHandle::spawn_with_clock_origin_and_options(
+        BrainConfig {
+            profile,
+            config: synthesized,
+            explicit_config_path: flags.config_path.clone(),
+            config_path: resolved_config_path,
+            initial_config_hash,
+            monitors: bootstrap_monitors,
+            read_only: flags.read_only,
+            server_version_and_hash: env!("CARGO_PKG_VERSION").to_owned(),
+            sync_plan_execution: false,
+        },
+        Arc::clone(&backend),
+        Arc::clone(&coordinator),
+        hub,
+        clock_origin,
+        true,
+    );
+    let handle_for_shutdown = handle.clone();
+    deferred_sink
+        .attach(
+            handle.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(move || handle_for_shutdown.request_shutdown()),
+        )
+        .await;
+
+    let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
+    let daemon_shutdown_rx = handle.subscribe_shutdown();
+    let handle_for_ipc = Arc::new(handle.clone());
+    let ipc_task = tokio::spawn(async move {
+        server
+            .serve_returning_guard(handle_for_ipc, server_shutdown_rx)
+            .await
+    });
+    handle.trigger_after_startup().await;
+
+    wait_for_termination_signal(daemon_shutdown_rx).await;
+    let _ = server_shutdown_tx.send(true);
+    let socket_guard = ipc_task.await.ok().and_then(Result::ok);
+
+    handle.stop_actor_without_restore().await;
+    coordinator.wait_in_flight_idle().await;
+    let recovery_entries = coordinator.current_recovery_entries();
+    let backend_for_restore = Arc::clone(&backend);
+    let summary = tokio::task::spawn_blocking(move || {
+        backend_for_restore
+            .restore_all_windows_blocking(&recovery_entries, Duration::from_millis(1500))
+    })
+    .await
+    .unwrap_or(aero_platform::RestoreSummary {
+        restored: 0,
+        failed: 1,
+    });
+    if summary.all_restored() {
+        let _ = remove_wal_if_present(&wal_path);
+    }
+    // Strictly shut down and drop `handle`, `coordinator`, and `backend` (off the Tokio worker via
+    // `spawn_blocking`!) BEFORE releasing `s.lock` (`socket_guard`) so a restarting `aerospaced`
+    // can never race `gnome-bridge.sock` unlink or KDE `NameAlreadyInUse` (`R2-H1`)!
+    drop(handle);
+    drop(coordinator);
+    drop(deferred_sink);
+    let _ = tokio::task::spawn_blocking(move || drop(backend)).await;
+    drop(socket_guard);
+    0
 }
 
 #[cfg(target_os = "linux")]

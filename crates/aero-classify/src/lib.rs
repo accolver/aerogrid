@@ -30,7 +30,7 @@ impl WindowDecision {
 }
 
 pub mod macos;
-pub mod wayland {}
+pub mod wayland;
 pub mod win32 {}
 pub mod x11;
 

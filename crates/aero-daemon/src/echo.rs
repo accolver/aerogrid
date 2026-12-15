@@ -22,6 +22,9 @@ pub const FFM_MIN_MOTION_PX: i32 = 2;
 
 /// Default per-window geometry settle deadline (`350 ms`).
 pub const APPLY_SETTLE_DEADLINE_US: u64 = 350_000;
+/// Widened settle deadline for `BackendCapabilities::ASYNC_CONFIGURE` backends (`500 ms` > Wayland
+/// reconciler's `250 ms` client-commit settle ceiling, `TDD.md §6.3 B`).
+pub const ASYNC_CONFIGURE_SETTLE_DEADLINE_US: u64 = 500_000;
 /// Widened settle deadline for cross-DPI monitor transitions (`600 ms`).
 pub const CROSS_DPI_SETTLE_DEADLINE_US: u64 = 600_000;
 /// Post-match quiet window before `Settling -> Idle` (`50 ms`).
@@ -39,7 +42,7 @@ pub fn geometry_tolerance_px(
     extra_xwayland_pad: i32,
 ) -> i32 {
     match coord_space {
-        CoordSpace::Logical => 2,
+        CoordSpace::Logical => 2_i32.saturating_add(extra_xwayland_pad.max(0)),
         CoordSpace::Physical => {
             let safe_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
                 scale_factor.ceil().clamp(1.0, 16.0)
@@ -308,6 +311,7 @@ pub enum GeometryState {
         worker_acked: bool,
         observed_matched: bool,
         settle_deadline: SimInstant,
+        retry_deadline_us: u64,
         mismatch_count: u8,
     },
     Settling {
@@ -374,6 +378,7 @@ pub struct SetFrameRequest {
     pub req_rect: Rect,
     pub prev_rect: Option<Rect>,
     pub cross_dpi: bool,
+    pub async_configure: bool,
     pub tolerance: i32,
     pub now: SimInstant,
 }
@@ -433,6 +438,8 @@ impl GeometryEchoFsm {
 
         let deadline_delta = if req.cross_dpi {
             CROSS_DPI_SETTLE_DEADLINE_US
+        } else if req.async_configure {
+            ASYNC_CONFIGURE_SETTLE_DEADLINE_US
         } else {
             APPLY_SETTLE_DEADLINE_US
         };
@@ -444,6 +451,7 @@ impl GeometryEchoFsm {
             worker_acked: false,
             observed_matched: false,
             settle_deadline: req.now.saturating_add_us(deadline_delta),
+            retry_deadline_us: deadline_delta,
             mismatch_count: carried_mismatch,
         };
         true
@@ -810,6 +818,11 @@ impl GeometryEchoFsm {
         let _ = self.windows.remove(&handle);
     }
 
+    /// Resets all per-window geometry echo state (e.g. on Wayland `BridgeReconnected`).
+    pub fn clear_all(&mut self) {
+        self.windows.clear();
+    }
+
     /// Sweeps `Applying.settle_deadline` and `Settling.quiet_until` against `now` (`TDD.md §6.3 B`).
     pub fn expire_deadlines(&mut self, now: SimInstant) -> GeometryDeadlineEffects {
         let mut effects = GeometryDeadlineEffects::default();
@@ -819,6 +832,7 @@ impl GeometryEchoFsm {
                     req_rect,
                     last_observed_rect,
                     settle_deadline,
+                    retry_deadline_us,
                     mismatch_count,
                     observed_matched,
                     worker_acked,
@@ -842,7 +856,7 @@ impl GeometryEchoFsm {
                             };
                             effects.newly_clamped.push((handle, min_size));
                         } else {
-                            *settle_deadline = now.saturating_add_us(APPLY_SETTLE_DEADLINE_US);
+                            *settle_deadline = now.saturating_add_us(*retry_deadline_us);
                             effects.retry_handles.push(handle);
                         }
                     }
@@ -927,6 +941,7 @@ mod tests {
             req_rect: new,
             prev_rect: Some(old),
             cross_dpi: false,
+            async_configure: false,
             tolerance: 2,
             now: SimInstant(0),
         }));
@@ -1040,6 +1055,7 @@ mod tests {
             req_rect: Rect::new(0, 0, 800, 600),
             prev_rect: None,
             cross_dpi: false,
+            async_configure: false,
             tolerance: 2,
             now: SimInstant(20_000),
         }));

@@ -1,0 +1,27 @@
+[package]
+name = "aero-backend-linux-wayland"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aero-backend-linux-common.workspace = true
+aero-classify.workspace = true
+aero-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-lite.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
+tokio.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

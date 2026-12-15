@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use aero_backend_linux_common::LinuxAuxWorker;
 use aero_classify::WindowDecision;
 use aero_classify::x11::{X11FocusModel, X11GtkFrameExtents, X11StrutPartial, X11WindowType};
 use aero_platform::{
@@ -139,9 +140,6 @@ enum X11Command {
     QueryPointer {
         token: CommandToken,
     },
-    AdjustVolume {
-        token: CommandToken,
-    },
     SetLoginItem {
         token: CommandToken,
         enabled: bool,
@@ -247,6 +245,7 @@ pub struct X11Backend {
     teardown_summary: Arc<Mutex<Option<RestoreSummary>>>,
     worker_done_rx: Mutex<Option<mpsc::Receiver<()>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    aux_worker: LinuxAuxWorker,
 }
 
 impl std::fmt::Debug for X11Backend {
@@ -324,6 +323,13 @@ impl X11Backend {
         let teardown_summary = Arc::new(Mutex::new(None));
         let (done_tx, done_rx) = mpsc::sync_channel(1);
 
+        let started_at = cfg.clock_origin.unwrap_or_else(Instant::now);
+        let aux_clock = Arc::new(move || {
+            let us = u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+            SimInstant(us)
+        });
+        let aux_worker = LinuxAuxWorker::spawn(Arc::clone(&event_sink), aux_clock);
+
         let worker_state = X11Worker {
             conn: Arc::clone(&conn),
             screen,
@@ -359,7 +365,7 @@ impl X11Backend {
             teardown_summary: Arc::clone(&teardown_summary),
             done_tx,
             event_sink,
-            started_at: cfg.clock_origin.unwrap_or_else(Instant::now),
+            started_at,
         };
 
         let handle = thread::Builder::new()
@@ -380,6 +386,7 @@ impl X11Backend {
             teardown_summary,
             worker_done_rx: Mutex::new(Some(done_rx)),
             worker: Mutex::new(Some(handle)),
+            aux_worker,
         });
 
         Ok(X11StartResult {
@@ -401,6 +408,7 @@ impl X11Backend {
             .union(BackendCapabilities::NATIVE_FULLSCREEN)
             .union(BackendCapabilities::NATIVE_MINIMIZE)
             .union(BackendCapabilities::WORKSPACE_CLEAN_UNMAP)
+            .union(BackendCapabilities::VOLUME_CONTROL)
     }
 
     /// Reconciles leftover `X11Unmap` WAL entries directly on `aero-x11-worker`'s WM connection
@@ -468,6 +476,7 @@ impl X11Backend {
                 }
             }
         }
+        self.aux_worker.stop();
         summary
     }
 
@@ -614,8 +623,8 @@ impl PlatformBackend for X11Backend {
         self.enqueue(X11Command::QueryPointer { token });
     }
 
-    fn adjust_volume_async(&self, token: CommandToken, _op: VolumeOp) {
-        self.enqueue(X11Command::AdjustVolume { token });
+    fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp) {
+        self.aux_worker.enqueue_volume(token, op);
     }
 
     fn set_login_item_async(&self, token: CommandToken, enabled: bool) {
@@ -820,6 +829,7 @@ fn register_inspected_window(
         is_floating_default: is_floating,
         is_native_fullscreen: info.classification.is_fullscreen,
         is_minimized: false,
+        is_xwayland: false,
     };
     (tracked, creation)
 }
@@ -1193,15 +1203,6 @@ impl X11Worker {
                 self.handle_dump_debug_info(token, handle);
             }
             X11Command::QueryPointer { token } => self.handle_query_pointer(token),
-            X11Command::AdjustVolume { token } => {
-                self.emit(PlatformEvent::RpcResult {
-                    token,
-                    result: Err(PlatformError::CapabilityUnsupported(
-                        "Linux PipeWire/PulseAudio volume control lands in v0.5.0".into(),
-                    )),
-                    at: self.now_sim(),
-                });
-            }
             X11Command::SetLoginItem { token, enabled } => {
                 // Standalone X11 uses `/usr/share/xsessions/aerospace.desktop` (`TDD.md §8.1`).
                 self.emit(PlatformEvent::RpcResult {

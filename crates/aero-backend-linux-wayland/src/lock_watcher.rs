@@ -1,0 +1,314 @@
+//! Multi-signal Linux screen-lock & sleep watcher (`TDD.md §8.3`, `R2-C1`).
+//!
+//! Subscribes on the Session D-Bus to:
+//! - `org.gnome.ScreenSaver` (`ActiveChanged(bool)`)
+//! - `org.freedesktop.ScreenSaver` (`ActiveChanged(bool)`)
+//!
+//! Also subscribes best-effort on the System D-Bus to:
+//! - `org.freedesktop.login1.Manager` (`PrepareForSleep(bool)`)
+//! - `org.freedesktop.login1.Session` (`PropertiesChanged` -> `LockedHint`)
+//!
+//! Deduplicates rapid duplicate lock/unlock transitions across sources so `DaemonBrain` receives
+//! clean `PlatformEvent::SessionLocked` / `PlatformEvent::SessionUnlocked` pairs.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use futures_lite::StreamExt;
+use tokio::task::JoinHandle;
+use zbus::message::Type as MessageType;
+use zbus::names::BusName;
+use zbus::zvariant::OwnedObjectPath;
+use zbus::{Connection, MatchRule, MessageStream, Proxy};
+
+use aero_platform::{PlatformEvent, SimInstant};
+
+/// Independent lock/sleep source bits tracked by [`LockStateEmitter`] (`R1-H1`).
+///
+/// `SessionUnlocked` only emits when EVERY active lock source transitions back to `false` so
+/// wake-from-sleep (`PrepareForSleep(false)`) cannot prematurely unlock Brain while the screen
+/// locker (`ScreenSaver` / `LockedHint`) is still active!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LockSource {
+    GnomeScreenSaver = 1 << 0,
+    FreedesktopScreenSaver = 1 << 1,
+    Login1LockedHint = 1 << 2,
+    Login1Sleep = 1 << 3,
+}
+
+/// Shared multi-source lock-state tracker emitting `SessionLocked` / `SessionUnlocked`.
+#[derive(Clone)]
+pub struct LockStateEmitter {
+    mask: Arc<AtomicU8>,
+    event_sink: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
+    clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync>,
+    on_unlock_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for LockStateEmitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockStateEmitter")
+            .field("mask", &self.mask.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl LockStateEmitter {
+    #[must_use]
+    pub fn new(
+        event_sink: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
+        clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync>,
+        on_unlock_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        Self {
+            mask: Arc::new(AtomicU8::new(0)),
+            event_sink,
+            clock_now,
+            on_unlock_hook,
+        }
+    }
+
+    /// Updates a specific lock/sleep source bit; emits `SessionLocked` on `0 -> non-zero` and
+    /// `SessionUnlocked` ONLY on `non-zero -> 0` (`R1-H1`).
+    pub fn set_source_locked(&self, source: LockSource, active: bool) {
+        let bit = source as u8;
+        let prev = if active {
+            self.mask.fetch_or(bit, Ordering::AcqRel)
+        } else {
+            self.mask.fetch_and(!bit, Ordering::AcqRel)
+        };
+        let next = if active { prev | bit } else { prev & !bit };
+        let was_locked = prev != 0;
+        let is_locked = next != 0;
+        if was_locked == is_locked {
+            return;
+        }
+        let at = (self.clock_now)();
+        if is_locked {
+            (self.event_sink)(PlatformEvent::SessionLocked { at });
+        } else {
+            if let Some(hook) = &self.on_unlock_hook {
+                hook();
+            }
+            (self.event_sink)(PlatformEvent::SessionUnlocked { at });
+        }
+    }
+
+    /// Returns `true` iff any lock or sleep source is currently active.
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        self.mask.load(Ordering::Acquire) != 0
+    }
+}
+
+/// Spawns session-bus (`org.gnome.ScreenSaver` + `org.freedesktop.ScreenSaver`) and best-effort
+/// system-bus (`org.freedesktop.login1`) lock/sleep watcher tasks on the current Tokio runtime.
+pub fn spawn_lock_watchers(
+    session_conn: Connection,
+    emitter: LockStateEmitter,
+    include_system_bus: bool,
+) -> Vec<JoinHandle<()>> {
+    let mut handles = Vec::new();
+
+    let session_emitter = emitter.clone();
+    handles.push(tokio::spawn(async move {
+        let _ = watch_session_screensaver(session_conn, session_emitter).await;
+    }));
+
+    if include_system_bus {
+        handles.push(tokio::spawn(async move {
+            if let Ok(sys_conn) = Connection::system().await {
+                let _ = watch_login1_system_bus(sys_conn, emitter).await;
+            }
+        }));
+    }
+
+    handles
+}
+
+/// Watches `org.gnome.ScreenSaver` and `org.freedesktop.ScreenSaver` `ActiveChanged(bool)` signals
+/// on `conn` until cancelled or disconnected.
+pub async fn watch_session_screensaver(
+    conn: Connection,
+    emitter: LockStateEmitter,
+) -> Result<(), zbus::Error> {
+    let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
+    for iface in ["org.gnome.ScreenSaver", "org.freedesktop.ScreenSaver"] {
+        if let Ok(rule) = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface(iface)
+            .and_then(|b| b.member("ActiveChanged"))
+            .map(zbus::match_rule::Builder::build)
+        {
+            let _ = dbus.add_match_rule(rule).await;
+        }
+    }
+
+    let mut stream = MessageStream::from(&conn);
+    while let Some(msg_res) = stream.next().await {
+        let Ok(msg) = msg_res else {
+            break;
+        };
+        let hdr = msg.header();
+        if hdr.message_type() != MessageType::Signal {
+            continue;
+        }
+        let iface = hdr.interface().map(zbus::names::InterfaceName::as_str);
+        let member = hdr.member().map(zbus::names::MemberName::as_str);
+        if member == Some("ActiveChanged") {
+            let source = match iface {
+                Some("org.gnome.ScreenSaver") => Some(LockSource::GnomeScreenSaver),
+                Some("org.freedesktop.ScreenSaver") => Some(LockSource::FreedesktopScreenSaver),
+                _ => None,
+            };
+            if let Some(src) = source {
+                if let Ok(active) = msg.body().deserialize::<bool>() {
+                    emitter.set_source_locked(src, active);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn subscribe_login1_rules(
+    conn: &Connection,
+    dbus: &zbus::fdo::DBusProxy<'_>,
+    login1_bus: &str,
+) -> (Option<OwnedObjectPath>, Option<String>) {
+    // Resolve our own session object path via `GetSessionByPID(getpid())` so other users'
+    // sessions or SSH TTYs NEVER toggle our Brain lock state (`R1-H1`)!
+    let my_session_path: Option<OwnedObjectPath> = match Proxy::new(
+        conn,
+        login1_bus,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .await
+    {
+        Ok(mgr) => mgr
+            .call("GetSessionByPID", &(std::process::id(),))
+            .await
+            .ok(),
+        Err(_) => None,
+    };
+
+    // Pin match rules strictly to `.sender("org.freedesktop.login1")` so unprivileged local users
+    // on the System D-Bus CANNOT spoof `PrepareForSleep` or `LockedHint` (`R1-H1`)!
+    if let Ok(rule) = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender(login1_bus)
+        .and_then(|b| b.interface("org.freedesktop.login1.Manager"))
+        .and_then(|b| b.member("PrepareForSleep"))
+        .map(zbus::match_rule::Builder::build)
+    {
+        let _ = dbus.add_match_rule(rule).await;
+    }
+    if let Some(ref session_path) = my_session_path {
+        if let Ok(rule) = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .sender(login1_bus)
+            .and_then(|b| b.path(session_path.as_str()))
+            .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+            .and_then(|b| b.member("PropertiesChanged"))
+            .and_then(|b| b.arg(0, "org.freedesktop.login1.Session"))
+            .map(zbus::match_rule::Builder::build)
+        {
+            let _ = dbus.add_match_rule(rule).await;
+        }
+    }
+    if let Ok(rule) = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender("org.freedesktop.DBus")
+        .and_then(|b| b.interface("org.freedesktop.DBus"))
+        .and_then(|b| b.member("NameOwnerChanged"))
+        .and_then(|b| b.arg(0, login1_bus))
+        .map(zbus::match_rule::Builder::build)
+    {
+        let _ = dbus.add_match_rule(rule).await;
+    }
+
+    let login1_owner = match BusName::try_from(login1_bus).ok() {
+        Some(bn) => dbus
+            .get_name_owner(bn.to_owned())
+            .await
+            .ok()
+            .map(|o| o.to_string()),
+        None => None,
+    };
+    (my_session_path, login1_owner)
+}
+
+async fn watch_login1_system_bus(
+    conn: Connection,
+    emitter: LockStateEmitter,
+) -> Result<(), zbus::Error> {
+    const LOGIN1_BUS: &str = "org.freedesktop.login1";
+    let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
+    let (my_session_path, mut login1_owner) =
+        subscribe_login1_rules(&conn, &dbus, LOGIN1_BUS).await;
+
+    let mut stream = MessageStream::from(&conn);
+    while let Some(msg_res) = stream.next().await {
+        let Ok(msg) = msg_res else {
+            break;
+        };
+        let hdr = msg.header();
+        if hdr.message_type() != MessageType::Signal {
+            continue;
+        }
+        let iface = hdr.interface().map(zbus::names::InterfaceName::as_str);
+        let member = hdr.member().map(zbus::names::MemberName::as_str);
+
+        if iface == Some("org.freedesktop.DBus") && member == Some("NameOwnerChanged") {
+            if let Ok((name, _old, new_owner)) =
+                msg.body().deserialize::<(String, String, String)>()
+            {
+                if name == LOGIN1_BUS {
+                    login1_owner = (!new_owner.is_empty()).then_some(new_owner);
+                }
+            }
+            continue;
+        }
+
+        // Reject any System D-Bus signal not emitted by `org.freedesktop.login1`'s live owner!
+        let sender = hdr.sender().map(zbus::names::UniqueName::as_str);
+        if sender.is_none() || sender != login1_owner.as_deref() {
+            continue;
+        }
+
+        match (iface, member) {
+            (Some("org.freedesktop.login1.Manager"), Some("PrepareForSleep")) => {
+                if let Ok(sleeping) = msg.body().deserialize::<bool>() {
+                    emitter.set_source_locked(LockSource::Login1Sleep, sleeping);
+                }
+            }
+            (Some("org.freedesktop.DBus.Properties"), Some("PropertiesChanged")) => {
+                let path_ok = my_session_path.as_ref().is_some_and(|sp| {
+                    hdr.path().map(zbus::zvariant::ObjectPath::as_str) == Some(sp.as_str())
+                });
+                if !path_ok {
+                    continue;
+                }
+                if let Ok((prop_iface, changed, _invalidated)) = msg.body().deserialize::<(
+                    String,
+                    HashMap<String, zbus::zvariant::OwnedValue>,
+                    Vec<String>,
+                )>() {
+                    if prop_iface == "org.freedesktop.login1.Session" {
+                        if let Some(val) = changed.get("LockedHint") {
+                            if let Ok(locked_hint) = bool::try_from(val) {
+                                emitter
+                                    .set_source_locked(LockSource::Login1LockedHint, locked_hint);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}

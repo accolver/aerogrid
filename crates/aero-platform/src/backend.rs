@@ -31,6 +31,7 @@ pub enum HideMethod {
 
 /// Phase 1–2 layout operation (unhide if needed, then move/resize to `target_rect`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WindowShowMoveOp {
     pub handle: PlatformWindowHandle,
     pub tx_gen: u64,
@@ -41,6 +42,10 @@ pub struct WindowShowMoveOp {
     /// `ConfigureRequest`s dynamically across `layout floating` / `layout tiling` transitions.
     #[serde(default)]
     pub is_floating: bool,
+    /// True when the window is currently in `WindowPlacement::NativeFullscreen` so Wayland/X11
+    /// backends unhide/raise it without calling `move_resize_frame` / `frameGeometry = ...`.
+    #[serde(default)]
+    pub is_native_fullscreen: bool,
     /// Set when the window crosses monitors with differing scale factors (raises settle window).
     pub cross_dpi_move: bool,
 }
@@ -124,6 +129,9 @@ pub struct RuntimeBackendConfig {
     /// interactive X11 `_NET_WM_MOVERESIZE` drags and direct unminimize fallback (`H1`, `H2`).
     #[serde(default)]
     pub wm_active: bool,
+    /// Effective Linux KDE `[os.linux.kde].modal-overlay` opt-in toggle (`TDD.md §6.1, §8.3`).
+    #[serde(default)]
+    pub kde_modal_overlay: bool,
 }
 
 /// Authoritative EWMH workspace/desktop snapshot pushed off-Brain for X11 pagers & bars
@@ -311,6 +319,7 @@ pub enum RpcPayload {
 
 /// Snapshot metadata reported when an OS window is discovered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WindowCreationInfo {
     pub handle: PlatformWindowHandle,
     pub pid: u32,
@@ -322,6 +331,10 @@ pub struct WindowCreationInfo {
     pub is_floating_default: bool,
     pub is_native_fullscreen: bool,
     pub is_minimized: bool,
+    /// True when the window is running under `XWayland` inside a Wayland compositor (widens
+    /// logical-coord geometry tolerance by `+ceil(max_monitor_scale)`, `TDD.md §6.3 B`).
+    #[serde(default)]
+    pub is_xwayland: bool,
 }
 
 /// Normalized platform events fed into the Brain actor's Causal & Coalesced queues (TDD.md §6.2).
@@ -332,6 +345,18 @@ pub enum PlatformEvent {
         at: SimInstant,
     },
     SessionUnlocked {
+        at: SimInstant,
+    },
+    /// Atomic Wayland bridge reconnect/unlock snapshot (`TDD.md §6.2, §8.3`).
+    ///
+    /// Emitted when a GNOME or KDE compositor bridge connects/reconnects (e.g., after GNOME
+    /// screen-lock `disable()` -> `enable()` or `KWin` script reload). Carries the authoritative
+    /// compositor monitor list and live managed windows so Brain diffs closed windows, inserts
+    /// newly opened windows, and clears `hidden_handles`/`GeometryEchoFsm` to re-hide inactive
+    /// workspaces cleanly without losing workspace assignments.
+    BridgeReconnected {
+        monitors: Vec<MonitorInfo>,
+        live_windows: Vec<WindowCreationInfo>,
         at: SimInstant,
     },
     MonitorTopologyChanged {

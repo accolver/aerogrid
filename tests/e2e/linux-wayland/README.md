@@ -1,0 +1,27 @@
+# Linux Wayland L5 Verification Harness (`GNOME 46–51` & `KDE Plasma 6`)
+
+This directory provides reproducible headless verification for `aero-backend-linux-wayland` and both compositor bridges (`bridges/gnome-shell/` and `bridges/kwin-plasma6/`):
+
+1. **Live `dbus-run-session` Integration Suite** (runs anywhere `dbus-daemon` is installed — including CI and lightweight Linux containers):
+   ```bash
+   dbus-run-session -- cargo test -p aero-backend-linux-wayland --test dbus_integration
+   ```
+   Exercises real `zbus` Session D-Bus connections:
+   - Bounded `<= 1 s` compositor auto-detection (`org.gnome.Shell` / `org.kde.KWin`).
+   - GNOME UDS bridge (`gnome-bridge.sock` `0700`/`0600` + `peer_cred` + fresh `GetConnectionUnixProcessID` PID auth + `Hello` -> `BridgeReconnected` + `ShowAndMove` / `HideAndFocus` + `org.gnome.Shell` `/org/aerospace_rs/GnomeBridge` `RecoverWindows()`).
+   - KDE `org.aerospace_rs.KWinBridge` (`PollCommands(s)->s` + `PushEventBatch(s)->b` + `&self` concurrent supersession + D-Bus PID rejection of unauthorized callers + `recover_kde_via_kwin_scripting`).
+   - KDE `org.kde.kglobalaccel` registrar asserting 4-int `[combo, 0, 0, 0]` arrays, flag `0x6`, bare-key refusal, conflict warning detection, and 3-step `getComponent -> shortcutNames -> serialized unregister -> cleanUp`.
+   - Direct pure-`zbus` `org.kde.StatusNotifierItem` (`IconPixmap` big-endian ARGB32, `NameOwnerChanged` watcher re-registration) + `com.canonical.dbusmenu` (`GetLayout` + `Event("clicked")` -> `TrayAction`).
+   - Session `org.gnome.ScreenSaver` & `org.freedesktop.ScreenSaver` `ActiveChanged(bool)` lock watcher deduplication.
+
+2. **GNOME Bridge Pure JS Unit & Syntax Tests**:
+   ```bash
+   node --check bridges/gnome-shell/protocol.js bridges/gnome-shell/compat.js bridges/gnome-shell/extension.js
+   node --test bridges/gnome-shell/test/protocol_and_compat.test.mjs
+   ```
+
+3. **Full Compositor Container (`Containerfile`)**:
+   ```bash
+   podman build -t aerogrid-wayland-e2e -f tests/e2e/linux-wayland/Containerfile .
+   podman run --rm aerogrid-wayland-e2e
+   ```

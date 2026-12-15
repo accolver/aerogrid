@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+aero-backend-linux-common.workspace = true
 aero-classify.workspace = true
 aero-platform.workspace = true
 smallvec.workspace = true
@@ -15,7 +16,7 @@ x11rb.workspace = true
 xkeysym.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.0", default-features = false, features = ["std", "event"] }
+rustix = { workspace = true, features = ["event"] }
 
 [lints]
 workspace = true

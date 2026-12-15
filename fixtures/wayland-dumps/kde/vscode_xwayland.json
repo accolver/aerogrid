@@ -1,0 +1,18 @@
+{
+  "snapshot": {
+    "compositor": "kde_kwin",
+    "app_id": "code",
+    "instance": "code",
+    "title": "Visual Studio Code",
+    "window_type": "normal",
+    "is_xwayland": true,
+    "is_normal_window": true,
+    "activities": [],
+    "current_activity": "activity-default-001",
+    "frame_width": 1200,
+    "frame_height": 900
+  },
+  "expected_base_decision": "Tile",
+  "expected_effective_decision": "Tile",
+  "expected_canonical_app_id": "code"
+}

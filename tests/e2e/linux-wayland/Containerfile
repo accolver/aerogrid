@@ -1,0 +1,15 @@
+FROM fedora:42
+
+RUN dnf -y install \
+    cargo rustc \
+    dbus-daemon \
+    nodejs \
+    gnome-shell \
+    kwin-wayland \
+    qt6-qtdeclarative \
+    && dnf clean all
+
+WORKDIR /workspace
+COPY . /workspace
+
+CMD ["bash", "tests/e2e/linux-wayland/run-headless-wayland-e2e.sh"]

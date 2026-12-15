@@ -1,0 +1,23 @@
+{
+  "snapshot": {
+    "compositor": "kde_kwin",
+    "app_id": "org.kde.konsole.desktop",
+    "instance": "konsole",
+    "title": "zsh \u2014 Konsole",
+    "window_type": "normal",
+    "is_normal_window": true,
+    "size_bounds": {
+      "min_width": 120,
+      "min_height": 80,
+      "max_width": 16777215,
+      "max_height": 16777215
+    },
+    "activities": [],
+    "current_activity": "activity-default-001",
+    "frame_width": 960,
+    "frame_height": 1040
+  },
+  "expected_base_decision": "Tile",
+  "expected_effective_decision": "Tile",
+  "expected_canonical_app_id": "org.kde.konsole"
+}

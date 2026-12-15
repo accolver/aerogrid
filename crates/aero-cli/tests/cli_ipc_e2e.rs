@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Real `aerospace` CLI binary <-> real loopback UDS `IpcServer` end-to-end integration tests
 //! (`TDD.md §5.1–§5.2`; `AGENTS.md §2.4` — exercises the real compiled binary over OS sockets).
 

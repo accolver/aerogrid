@@ -56,8 +56,7 @@ jobs:
         language:
           - rust
           - actions
-          # Add `javascript-typescript` in v0.5.0 when `bridges/gnome-shell/`
-          # and `bridges/kwin-plasma6/` JS files land.
+          - javascript-typescript
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

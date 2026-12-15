@@ -1,0 +1,17 @@
+{
+  "KPackageStructure": "KWin/Script",
+  "KPlugin": {
+    "Id": "aerospace-rs",
+    "Name": "AeroGrid Bridge",
+    "Description": "Thin KWin Plasma 6 bridge for the AeroGrid tiling window manager (aerospaced).",
+    "Version": "0.5.0",
+    "License": "MIT OR Apache-2.0",
+    "Authors": [
+      {
+        "Name": "AeroGrid Contributors"
+      }
+    ]
+  },
+  "X-Plasma-API": "declarativescript",
+  "X-Plasma-MainScript": "ui/main.qml"
+}

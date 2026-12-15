@@ -1,0 +1,1448 @@
+#![cfg(target_os = "linux")]
+#![forbid(unsafe_code)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+//! Live private `dbus-daemon` + `zbus` + UDS integration tests for `aero-backend-linux-wayland`
+//! (`TDD.md §8.3, §12.1 L4/L5`).
+//!
+//! Each test spawns its own isolated `dbus-daemon --session` bound to a private tempdir socket so
+//! every test runs concurrently, deterministically, and without touching the host desktop D-Bus.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aero_backend_linux_wayland::WaylandBackendKind;
+use aero_backend_linux_wayland::detect::detect_wayland_compositor_on_conn;
+use aero_backend_linux_wayland::gnome::{
+    GNOME_RECOVERY_DBUS_PATH, GnomeBackend, GnomeBackendConfig, recover_gnome_via_dbus,
+};
+use aero_backend_linux_wayland::kde::{
+    KWIN_BRIDGE_OBJECT_PATH, KdeBackend, KdeBackendConfig, recover_kde_via_kwin_scripting,
+};
+use aero_backend_linux_wayland::keymap::KGLOBALACCEL_FLAGS_SET_PRESENT_NO_AUTOLOADING;
+use aero_backend_linux_wayland::kglobalaccel::{
+    KGLOBALACCEL_COMPONENT, KGLOBALACCEL_PATH, KGlobalAccelKeySeqList, cleanup_aerospace_shortcuts,
+    register_mode_shortcuts, spawn_kglobalaccel_listener,
+};
+use aero_backend_linux_wayland::lock_watcher::{LockSource, LockStateEmitter, spawn_lock_watchers};
+use aero_backend_linux_wayland::protocol::{
+    DaemonToGnomeBridge, GnomeBridgeToDaemon, GnomeWindowWire, KWinBridgeEvent,
+    KWinEventBatchRequest, KWinPollRequest, KWinPollResponse, KWinWindowWire, WaylandMonitorWire,
+};
+use aero_backend_linux_wayland::sni_tray::{
+    DBUSMENU_OBJECT_PATH, DbusMenuNode, SNI_OBJECT_PATH, SniTrayHandle,
+};
+use aero_platform::{
+    ApplyOutcome, CompiledBinding, CompiledKeymap, FocusOp, HideMethod, KeyModifiers, LogicalKey,
+    PhysicalKey, PlatformBackend, PlatformEvent, PlatformWindowHandle, Rect, SimInstant,
+    TrayAction, TrayMenuState, WindowHideOp, WindowShowMoveOp,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use zbus::object_server::SignalEmitter;
+use zbus::zvariant::{ObjectPath, Value};
+use zbus::{Connection, Proxy, connection, interface};
+
+struct PrivateDbus {
+    _dir: tempfile::TempDir,
+    address: String,
+    child: Child,
+}
+
+impl PrivateDbus {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("session-bus.sock");
+        let address = format!("unix:path={}", sock.display());
+        let child = Command::new("dbus-daemon")
+            .args([
+                "--session",
+                "--nofork",
+                "--nopidfile",
+                &format!("--address={address}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("dbus-daemon must be installed to run live Wayland D-Bus tests");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !sock.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "dbus-daemon failed to bind {}",
+                sock.display()
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        Self {
+            _dir: dir,
+            address,
+            child,
+        }
+    }
+
+    async fn connect(&self) -> Connection {
+        connection::Builder::address(self.address.as_str())
+            .expect("valid D-Bus address")
+            .build()
+            .await
+            .expect("connect to private dbus-daemon")
+    }
+}
+
+impl Drop for PrivateDbus {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn sample_monitor() -> WaylandMonitorWire {
+    WaylandMonitorWire {
+        id: "mon-0".to_owned(),
+        name: "eDP-1".to_owned(),
+        is_primary: true,
+        rect: Rect::new(0, 0, 1920, 1080),
+        work_area: Rect::new(0, 32, 1920, 1048),
+        scale_factor: 2.0,
+    }
+}
+
+async fn wait_until<F>(timeout: Duration, mut pred: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while !pred() {
+        assert!(Instant::now() < deadline, "timed out waiting for condition");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn dbus_session_auto_detection_distinguishes_gnome_and_kde() {
+    let bus = PrivateDbus::start().await;
+    let probe_conn = bus.connect().await;
+
+    assert_eq!(
+        detect_wayland_compositor_on_conn(
+            &probe_conn,
+            "io.aerogrid.test.GnomeShell",
+            "io.aerogrid.test.KWin"
+        )
+        .await,
+        None
+    );
+
+    let kde_conn = bus.connect().await;
+    kde_conn
+        .request_name("io.aerogrid.test.KWin")
+        .await
+        .expect("claim test KWin name");
+    assert_eq!(
+        detect_wayland_compositor_on_conn(
+            &probe_conn,
+            "io.aerogrid.test.GnomeShell",
+            "io.aerogrid.test.KWin"
+        )
+        .await,
+        Some(WaylandBackendKind::Kde)
+    );
+
+    let gnome_conn = bus.connect().await;
+    gnome_conn
+        .request_name("io.aerogrid.test.GnomeShell")
+        .await
+        .expect("claim test GnomeShell name");
+    assert_eq!(
+        detect_wayland_compositor_on_conn(
+            &probe_conn,
+            "io.aerogrid.test.GnomeShell",
+            "io.aerogrid.test.KWin"
+        )
+        .await,
+        Some(WaylandBackendKind::Gnome)
+    );
+}
+
+struct MockGnomeRecovery {
+    calls: Arc<Mutex<u32>>,
+}
+
+#[interface(name = "org.aerospace_rs.GnomeBridge")]
+impl MockGnomeRecovery {
+    fn recover_windows(&self) -> u32 {
+        let mut g = self.calls.lock().unwrap();
+        *g += 1;
+        3
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
+    let bus = PrivateDbus::start().await;
+    let shell_bus_name = "io.aerogrid.test.MockGnomeShell";
+    let shell_conn = bus.connect().await;
+    let recover_calls = Arc::new(Mutex::new(0u32));
+    shell_conn
+        .object_server()
+        .at(
+            GNOME_RECOVERY_DBUS_PATH,
+            MockGnomeRecovery {
+                calls: Arc::clone(&recover_calls),
+            },
+        )
+        .await
+        .expect("export mock GnomeBridge recovery");
+    shell_conn
+        .request_name(shell_bus_name)
+        .await
+        .expect("claim mock GnomeShell name");
+
+    let daemon_conn = bus.connect().await;
+    let events: Arc<Mutex<Vec<PlatformEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_clone = Arc::clone(&events);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+
+    let mut cfg = GnomeBackendConfig::new(
+        state_dir,
+        CompiledKeymap {
+            mode: "main".to_owned(),
+            bindings: vec![CompiledBinding {
+                id: 1,
+                raw_notation: "alt-h".to_owned(),
+                modifiers: KeyModifiers::ALT,
+                logical_key: LogicalKey("h".to_owned()),
+                ansi_physical_key: PhysicalKey::H,
+                repeatable: true,
+            }],
+        },
+    );
+    cfg.expected_shell_bus_name = shell_bus_name.to_owned();
+    cfg.include_system_lock_bus = false;
+
+    let backend = GnomeBackend::start(
+        cfg,
+        daemon_conn.clone(),
+        Arc::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev);
+        }),
+    )
+    .expect("start GnomeBackend");
+
+    // Verify socket permissions are strictly 0600 (`R2-C2`).
+    let sock_mode = std::fs::metadata(backend.socket_path())
+        .expect("stat gnome-bridge.sock")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(sock_mode, 0o600, "gnome-bridge.sock MUST be 0600");
+
+    // Connect as the same PID that owns `shell_bus_name`.
+    let stream = UnixStream::connect(backend.socket_path())
+        .await
+        .expect("connect to gnome-bridge.sock");
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let hello = GnomeBridgeToDaemon::Hello {
+        protocol_version: 1,
+        gnome_shell_version: "50.0".to_owned(),
+        monitors: vec![sample_monitor()],
+        is_reconnect: true,
+        windows: vec![
+            GnomeWindowWire {
+                window_id: 101,
+                pid: 2001,
+                wm_class: "Alacritty".to_owned(),
+                wm_class_instance: "Alacritty".to_owned(),
+                gtk_application_id: None,
+                sandboxed_app_id: None,
+                title: "shell".to_owned(),
+                window_type: "normal".to_owned(),
+                is_transient: false,
+                is_attached_dialog: false,
+                is_skip_taskbar: false,
+                is_override_redirect: false,
+                allows_move: true,
+                allows_resize: true,
+                is_fullscreen: false,
+                is_minimized: false,
+                is_xwayland: false,
+                wm_role: None,
+                is_above: false,
+                min_width: None,
+                min_height: None,
+                max_width: None,
+                max_height: None,
+                frame: Rect::new(0, 32, 960, 1048),
+            },
+            GnomeWindowWire {
+                window_id: 102,
+                pid: 2002,
+                wm_class: "Steam".to_owned(),
+                wm_class_instance: "steam".to_owned(),
+                gtk_application_id: None,
+                sandboxed_app_id: None,
+                title: "Steam".to_owned(),
+                window_type: "normal".to_owned(),
+                is_transient: false,
+                is_attached_dialog: false,
+                is_skip_taskbar: false,
+                is_override_redirect: false,
+                allows_move: true,
+                allows_resize: true,
+                is_fullscreen: false,
+                is_minimized: false,
+                is_xwayland: true,
+                wm_role: None,
+                is_above: false,
+                min_width: None,
+                min_height: None,
+                max_width: None,
+                max_height: None,
+                frame: Rect::new(960, 32, 960, 1048),
+            },
+        ],
+    };
+    let mut hello_line = serde_json::to_vec(&hello).expect("encode hello");
+    hello_line.push(b'\n');
+    write_half
+        .write_all(&hello_line)
+        .await
+        .expect("write hello");
+
+    // Backend MUST emit `BridgeReconnected` with both windows & `is_xwayland` preserved (`R2-C1`).
+    wait_until(Duration::from_secs(2), || {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::BridgeReconnected { .. }))
+    })
+    .await;
+    {
+        let evs = events.lock().unwrap();
+        let recon = evs
+            .iter()
+            .find_map(|e| match e {
+                PlatformEvent::BridgeReconnected {
+                    monitors,
+                    live_windows,
+                    ..
+                } => Some((monitors, live_windows)),
+                _ => None,
+            })
+            .expect("BridgeReconnected");
+        assert_eq!(recon.0.len(), 1);
+        assert_eq!(recon.1.len(), 2);
+        assert!(!recon.1[0].is_xwayland);
+        assert!(recon.1[1].is_xwayland);
+    }
+
+    // Drain replayed `UpdateRuntimeConfig` + `SetBindings` frames from daemon -> bridge.
+    let mut replayed = Vec::new();
+    for _ in 0..2 {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("read replay timeout")
+            .expect("read replay");
+        let parsed: DaemonToGnomeBridge = serde_json::from_str(&line).expect("parse replay");
+        replayed.push(parsed);
+    }
+    assert!(matches!(
+        replayed[0],
+        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+    ));
+    assert!(matches!(
+        replayed[1],
+        DaemonToGnomeBridge::SetBindings { .. }
+    ));
+
+    // Dispatch `ShowAndMove` with `is_native_fullscreen: true` and `HideAndFocus`.
+    backend.dispatch_show_and_move(
+        1,
+        vec![WindowShowMoveOp {
+            handle: PlatformWindowHandle(101),
+            tx_gen: 9,
+            topology_epoch: 1,
+            unhide: true,
+            target_rect: Rect::new(0, 0, 1920, 1080),
+            is_floating: false,
+            is_native_fullscreen: true,
+            cross_dpi_move: false,
+        }],
+    );
+    let mut show_line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut show_line))
+        .await
+        .expect("read ShowAndMove timeout")
+        .expect("read ShowAndMove");
+    let show_msg: DaemonToGnomeBridge =
+        serde_json::from_str(&show_line).expect("parse ShowAndMove");
+    match show_msg {
+        DaemonToGnomeBridge::ShowAndMove { ops } => {
+            assert_eq!(ops.len(), 1);
+            assert!(ops[0].is_native_fullscreen);
+            assert!(ops[0].unhide);
+        }
+        other => panic!("expected ShowAndMove, got {other:?}"),
+    }
+
+    // Send `FrameApplied` back and assert `ApplyOutcome::Applied`.
+    let mut ack = serde_json::to_vec(&GnomeBridgeToDaemon::FrameApplied {
+        window_id: 101,
+        tx_gen: 9,
+        observed_rect: Rect::new(0, 0, 1920, 1080),
+    })
+    .unwrap();
+    ack.push(b'\n');
+    write_half.write_all(&ack).await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap().iter().any(|e| {
+            matches!(
+                e,
+                PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::Applied { tx_gen: 9, .. },
+                    ..
+                }
+            )
+        })
+    })
+    .await;
+
+    // Test `AsyncConfigureTracker` (`R1-C3`): non-fullscreen resize receives stale pre-configure
+    // `FrameApplied` (MUST be suppressed!) and settles immediately on matching `WindowGeometryObserved`.
+    backend.dispatch_show_and_move(
+        2,
+        vec![WindowShowMoveOp {
+            handle: PlatformWindowHandle(102),
+            tx_gen: 12,
+            topology_epoch: 1,
+            unhide: false,
+            target_rect: Rect::new(960, 32, 960, 1048),
+            is_floating: false,
+            is_native_fullscreen: false,
+            cross_dpi_move: false,
+        }],
+    );
+    let mut second_show_line = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        reader.read_line(&mut second_show_line),
+    )
+    .await
+    .expect("read ShowAndMove 2")
+    .expect("read ShowAndMove 2");
+    let mut stale_ack = serde_json::to_vec(&GnomeBridgeToDaemon::FrameApplied {
+        window_id: 102,
+        tx_gen: 12,
+        observed_rect: Rect::new(0, 0, 400, 400),
+    })
+    .unwrap();
+    stale_ack.push(b'\n');
+    write_half.write_all(&stale_ack).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::Applied { tx_gen: 12, .. },
+                ..
+            }
+        )),
+        "stale pre-configure FrameApplied MUST be suppressed by AsyncConfigureTracker (`R1-C3`)"
+    );
+    let mut commit_geom = serde_json::to_vec(&GnomeBridgeToDaemon::WindowGeometryObserved {
+        window_id: 102,
+        rect: Rect::new(960, 32, 960, 1048),
+        left_mouse_down: false,
+    })
+    .unwrap();
+    commit_geom.push(b'\n');
+    write_half.write_all(&commit_geom).await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap().iter().any(|e| {
+            matches!(
+                e,
+                PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::Applied {
+                        tx_gen: 12,
+                        observed_rect,
+                        ..
+                    },
+                    ..
+                } if *observed_rect == Rect::new(960, 32, 960, 1048)
+            )
+        })
+    })
+    .await;
+
+    // Negative cross-PID auth test (`R1-H8`): spawn a real subprocess (distinct PID != shell PID)
+    // trying to connect to `gnome-bridge.sock`; daemon MUST reject & close before accepting Hello!
+    let sock_for_child = backend.socket_path().to_string_lossy().into_owned();
+    let probe = tokio::task::spawn_blocking(move || {
+        Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.0)
+s.connect(sys.argv[1])
+try:
+    s.sendall(b'{"type":"Hello","protocol_version":1,"monitors":[],"windows":[]}\n')
+    data = s.recv(1024)
+    # Unauthorized peer MUST get immediate EOF (b"") with zero daemon replay frames!
+    sys.exit(0 if data == b"" else 1)
+except (BrokenPipeError, ConnectionResetError):
+    sys.exit(0)
+"#,
+                &sock_for_child,
+            ])
+            .status()
+            .expect("spawn python3 cross-PID auth probe")
+    })
+    .await
+    .expect("join python3 probe task");
+    assert!(
+        probe.success(),
+        "unauthorized different-PID peer MUST be rejected on gnome-bridge.sock (`R1-H8`)"
+    );
+
+    // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
+    drop(write_half);
+    drop(reader);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::WindowDestroyed { .. })),
+        "GNOME bridge EOF MUST NEVER emit WindowDestroyed"
+    );
+
+    // Direct D-Bus `recover_gnome_via_dbus` invokes `/org/aerospace_rs/GnomeBridge.RecoverWindows()`.
+    let restored = recover_gnome_via_dbus(&daemon_conn, shell_bus_name)
+        .await
+        .expect("recover_gnome_via_dbus");
+    assert_eq!(restored, 3);
+    assert_eq!(*recover_calls.lock().unwrap(), 1);
+
+    backend.shutdown();
+}
+
+struct MockKWinScripting {
+    loaded: Arc<Mutex<Vec<(String, String)>>>,
+    unloaded: Arc<Mutex<Vec<String>>>,
+}
+
+#[interface(name = "org.kde.kwin.Scripting")]
+impl MockKWinScripting {
+    #[zbus(name = "loadScript")]
+    fn load_script(&self, path: &str, name: &str) -> i32 {
+        assert!(
+            PathBuf::from(path).is_file(),
+            "recovery script must exist on disk when loadScript runs"
+        );
+        self.loaded
+            .lock()
+            .unwrap()
+            .push((path.to_owned(), name.to_owned()));
+        42
+    }
+
+    #[zbus(name = "unloadScript")]
+    fn unload_script(&self, name: &str) -> bool {
+        self.unloaded.lock().unwrap().push(name.to_owned());
+        true
+    }
+}
+
+struct MockKWinScriptObj {
+    ran: Arc<Mutex<u32>>,
+    stopped: Arc<Mutex<u32>>,
+}
+
+#[interface(name = "org.kde.kwin.Script")]
+impl MockKWinScriptObj {
+    #[zbus(name = "run")]
+    fn run(&self) {
+        *self.ran.lock().unwrap() += 1;
+    }
+
+    #[zbus(name = "stop")]
+    fn stop(&self) {
+        *self.stopped.lock().unwrap() += 1;
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
+    let bus = PrivateDbus::start().await;
+    let kwin_bus_name = "io.aerogrid.test.MockKWin";
+    let bridge_bus_name = "io.aerogrid.test.KWinBridge";
+    let kga_bus_name = "io.aerogrid.test.MockKGA";
+
+    let kwin_conn = bus.connect().await;
+    let loaded_scripts = Arc::new(Mutex::new(Vec::new()));
+    let unloaded_scripts = Arc::new(Mutex::new(Vec::new()));
+    let script_runs = Arc::new(Mutex::new(0u32));
+    let script_stops = Arc::new(Mutex::new(0u32));
+    kwin_conn
+        .object_server()
+        .at(
+            "/Scripting",
+            MockKWinScripting {
+                loaded: Arc::clone(&loaded_scripts),
+                unloaded: Arc::clone(&unloaded_scripts),
+            },
+        )
+        .await
+        .unwrap();
+    kwin_conn
+        .object_server()
+        .at(
+            "/Scripting/Script42",
+            MockKWinScriptObj {
+                ran: Arc::clone(&script_runs),
+                stopped: Arc::clone(&script_stops),
+            },
+        )
+        .await
+        .unwrap();
+    kwin_conn.request_name(kwin_bus_name).await.unwrap();
+    // Also export empty `MockKGlobalAccelRoot` on `kga_bus_name` so `recover_kde_via_kwin_scripting`
+    // succeeds strictly without swallowing cleanup errors (`R1-H4`)!
+    let kga_conn = bus.connect().await;
+    let recover_kga_state = Arc::new(Mutex::new(MockKgaState::default()));
+    kga_conn
+        .object_server()
+        .at(
+            KGLOBALACCEL_PATH,
+            MockKGlobalAccelRoot {
+                state: Arc::clone(&recover_kga_state),
+            },
+        )
+        .await
+        .unwrap();
+    kga_conn
+        .object_server()
+        .at(
+            "/component/aerospace_rs",
+            MockKGlobalAccelComponent {
+                state: Arc::clone(&recover_kga_state),
+            },
+        )
+        .await
+        .unwrap();
+    kga_conn.request_name(kga_bus_name).await.unwrap();
+
+    let daemon_conn = bus.connect().await;
+    let events: Arc<Mutex<Vec<PlatformEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_clone = Arc::clone(&events);
+
+    let mut cfg = KdeBackendConfig::new(CompiledKeymap::default());
+    cfg.bridge_bus_name = bridge_bus_name.to_owned();
+    cfg.kwin_bus_name = kwin_bus_name.to_owned();
+    cfg.kglobalaccel_bus_name = kga_bus_name.to_owned();
+    cfg.sni_watcher_bus_name = "io.aerogrid.test.NoWatcher".to_owned();
+    cfg.include_system_lock_bus = false;
+
+    let backend = KdeBackend::start_with_heartbeat(
+        cfg,
+        daemon_conn.clone(),
+        Arc::new(move |ev| ev_clone.lock().unwrap().push(ev)),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("start KdeBackend");
+
+    let proxy = Proxy::new(
+        &kwin_conn,
+        bridge_bus_name,
+        KWIN_BRIDGE_OBJECT_PATH,
+        "org.aerospace_rs.KWinBridge",
+    )
+    .await
+    .unwrap();
+
+    // 1. Initial `PollCommands(s)->s` carries monitors + 1 normal window + 1 `internal_window: true`
+    //    overlay (which MUST be dropped by `classify_kde_wire_window`!).
+    let init_req = KWinPollRequest {
+        bridge_id: "kwin-test-1".to_owned(),
+        daemon_epoch: 0,
+        last_ack_seq: 0,
+        monitors: Some(vec![sample_monitor()]),
+        windows: Some(vec![
+            KWinWindowWire {
+                internal_id: "{aaa-111}".to_owned(),
+                pid: 3001,
+                resource_class: "konsole".to_owned(),
+                resource_name: "konsole".to_owned(),
+                desktop_file_name: "org.kde.konsole.desktop".to_owned(),
+                title: "Konsole".to_owned(),
+                normal_window: true,
+                dialog: false,
+                utility: false,
+                popup_window: false,
+                special_window: false,
+                splash: false,
+                dock: false,
+                desktop_window: false,
+                notification: false,
+                osd: false,
+                skip_taskbar: false,
+                internal_window: false,
+                transient: false,
+                moveable: true,
+                resizeable: true,
+                full_screen: false,
+                minimized: false,
+                is_xwayland: false,
+                activities: Vec::new(),
+                current_activity: None,
+                wm_role: None,
+                is_above: false,
+                min_width: None,
+                min_height: None,
+                max_width: None,
+                max_height: None,
+                frame: Rect::new(0, 0, 800, 600),
+            },
+            KWinWindowWire {
+                internal_id: "{internal-modal}".to_owned(),
+                pid: 3000,
+                resource_class: "kwin".to_owned(),
+                resource_name: "modal".to_owned(),
+                desktop_file_name: String::new(),
+                title: String::new(),
+                normal_window: true,
+                dialog: false,
+                utility: false,
+                popup_window: false,
+                special_window: false,
+                splash: false,
+                dock: false,
+                desktop_window: false,
+                notification: false,
+                osd: false,
+                skip_taskbar: false,
+                internal_window: true,
+                transient: false,
+                moveable: true,
+                resizeable: true,
+                full_screen: false,
+                minimized: false,
+                is_xwayland: false,
+                activities: Vec::new(),
+                current_activity: None,
+                wm_role: None,
+                is_above: false,
+                min_width: None,
+                min_height: None,
+                max_width: None,
+                max_height: None,
+                frame: Rect::new(0, 0, 1, 1),
+            },
+        ]),
+    };
+    let resp_json: String = proxy
+        .call(
+            "PollCommands",
+            &(serde_json::to_string(&init_req).unwrap(),),
+        )
+        .await
+        .expect("initial PollCommands");
+    let resp: KWinPollResponse = serde_json::from_str(&resp_json).unwrap();
+    assert!(resp.daemon_epoch > 0);
+    assert!(!resp.commands.is_empty(), "must replay UpdateRuntimeConfig");
+
+    let live_handle = {
+        let evs = events.lock().unwrap();
+        let recon = evs
+            .iter()
+            .find_map(|e| match e {
+                PlatformEvent::BridgeReconnected { live_windows, .. } => Some(live_windows),
+                _ => None,
+            })
+            .expect("BridgeReconnected");
+        assert_eq!(recon.len(), 1, "internal_window MUST be filtered out");
+        assert_eq!(recon[0].app_id, "org.kde.konsole");
+        recon[0].handle
+    };
+
+    // 2. TRUE concurrent Poll 1 + Poll 2 `&self` non-stealing supersession + `last_ack_seq`
+    //    replay buffer verification (`R2-C3`, `R1-C4`, `R1-H8`)!
+    let poll_req_json = serde_json::to_string(&KWinPollRequest {
+        bridge_id: "kwin-test-1".to_owned(),
+        daemon_epoch: resp.daemon_epoch,
+        last_ack_seq: resp.seq,
+        monitors: None,
+        windows: None,
+    })
+    .unwrap();
+    let p1_proxy = proxy.clone();
+    let p1_json = poll_req_json.clone();
+    let poll1 = tokio::spawn(async move {
+        p1_proxy
+            .call::<_, _, String>("PollCommands", &(p1_json,))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Launch Poll 2 concurrently while Poll 1 is parked -> Poll 1 MUST immediately wake as
+    // `superseded: true` with ZERO commands (never stealing Poll 2's commands!)!
+    let p2_proxy = proxy.clone();
+    let p2_json = poll_req_json.clone();
+    let poll2 = tokio::spawn(async move {
+        p2_proxy
+            .call::<_, _, String>("PollCommands", &(p2_json,))
+            .await
+    });
+    let p1_res = tokio::time::timeout(Duration::from_millis(500), poll1)
+        .await
+        .expect("poll1 must wake immediately upon supersession by poll2")
+        .unwrap()
+        .expect("poll1 ok");
+    let p1_env: KWinPollResponse = serde_json::from_str(&p1_res).unwrap();
+    assert!(p1_env.superseded, "poll1 MUST report superseded=true");
+    assert!(
+        p1_env.commands.is_empty(),
+        "superseded poll1 MUST NOT steal queued commands"
+    );
+
+    // Dispatch `HideAndFocus` -> wakes parked Poll 2 immediately (well before 2s heartbeat)!
+    backend.dispatch_hide_and_focus(
+        1,
+        vec![WindowHideOp {
+            handle: live_handle,
+            tx_gen: 5,
+            topology_epoch: 1,
+            method: HideMethod::WaylandMinimize,
+            park_position: None,
+            restore_rect: Rect::new(0, 0, 800, 600),
+        }],
+        Some(FocusOp {
+            target: None,
+            focus_gen: 2,
+            raise: true,
+        }),
+    );
+    let p2_res = tokio::time::timeout(Duration::from_millis(500), poll2)
+        .await
+        .expect("poll2 must wake immediately on command push")
+        .unwrap()
+        .expect("poll2 ok");
+    let p2_env: KWinPollResponse = serde_json::from_str(&p2_res).unwrap();
+    assert!(!p2_env.superseded);
+    assert_eq!(p2_env.commands.len(), 1);
+    assert!(p2_env.seq > resp.seq);
+
+    // Simulate dropped D-Bus reply: re-polling with stale `last_ack_seq == resp.seq` MUST replay
+    // the exact unacked `HideAndFocus` command (`R1-C4`)!
+    let replay_json: String = proxy
+        .call("PollCommands", &(poll_req_json,))
+        .await
+        .expect("replay PollCommands");
+    let replay_env: KWinPollResponse = serde_json::from_str(&replay_json).unwrap();
+    assert_eq!(
+        replay_env.commands.len(),
+        1,
+        "unacked command MUST be replayed until acknowledged via last_ack_seq"
+    );
+
+    // Negative cross-PID D-Bus caller auth test (`R1-H8`): a different-PID child process calling
+    // `PollCommands` MUST be rejected with `AccessDenied`!
+    let bus_addr = bus.address.clone();
+    let dest_flag = format!("--dest={bridge_bus_name}");
+    let unauthorized_out = tokio::task::spawn_blocking(move || {
+        Command::new("dbus-send")
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
+            .args([
+                "--session",
+                "--print-reply",
+                &dest_flag,
+                KWIN_BRIDGE_OBJECT_PATH,
+                "org.aerospace_rs.KWinBridge.PollCommands",
+                "string:{\"bridge_id\":\"evil\"}",
+            ])
+            .output()
+    })
+    .await
+    .expect("join dbus-send auth probe task");
+    if let Ok(out) = unauthorized_out {
+        assert!(
+            !out.status.success(),
+            "different-PID caller MUST be rejected with AccessDenied"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("AccessDenied") || stderr.contains("rejected"),
+            "expected AccessDenied, got: {stderr}"
+        );
+    }
+
+    // 3. `PushEventBatch(s)->b` delivers `WindowHidden` & `FocusApplied` cleanly.
+    let batch = KWinEventBatchRequest {
+        bridge_id: "kwin-test-1".to_owned(),
+        daemon_epoch: resp.daemon_epoch,
+        events: vec![
+            KWinBridgeEvent::WindowHidden {
+                internal_id: "{aaa-111}".to_owned(),
+                tx_gen: 5,
+            },
+            KWinBridgeEvent::FocusApplied {
+                focus_gen: 2,
+                internal_id: None,
+            },
+        ],
+    };
+    let ok: bool = proxy
+        .call("PushEventBatch", &(serde_json::to_string(&batch).unwrap(),))
+        .await
+        .expect("PushEventBatch");
+    assert!(ok);
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::Hidden { tx_gen: 5, .. },
+            ..
+        }
+    )));
+
+    // 4. `recover_kde_via_kwin_scripting` creates exclusive 0600 script, runs & unloads it, and deletes temp file (`R2-C5`).
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("kde-recover-state");
+    let (script_id, _cleaned) =
+        recover_kde_via_kwin_scripting(&daemon_conn, kwin_bus_name, kga_bus_name, &state_dir)
+            .await
+            .expect("recover_kde_via_kwin_scripting");
+    assert_eq!(script_id, 42);
+    assert_eq!(*script_runs.lock().unwrap(), 1);
+    assert_eq!(*script_stops.lock().unwrap(), 1);
+    let loaded = loaded_scripts.lock().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert!(
+        !PathBuf::from(&loaded[0].0).exists(),
+        "temporary recovery script MUST be deleted after execution"
+    );
+    assert_eq!(unloaded_scripts.lock().unwrap().len(), 1);
+
+    backend.shutdown();
+}
+
+#[derive(Default)]
+struct MockKgaState {
+    registered_actions: Vec<String>,
+    set_calls: Vec<(String, KGlobalAccelKeySeqList, u32)>,
+    unregistered: Vec<(String, String)>,
+    cleanup_calls: u32,
+}
+
+struct MockKGlobalAccelRoot {
+    state: Arc<Mutex<MockKgaState>>,
+}
+
+#[interface(name = "org.kde.KGlobalAccel")]
+#[allow(clippy::unused_self, clippy::needless_pass_by_value)]
+impl MockKGlobalAccelRoot {
+    #[zbus(name = "getComponent")]
+    fn get_component(&self, component: &str) -> ObjectPath<'static> {
+        assert_eq!(component, KGLOBALACCEL_COMPONENT);
+        ObjectPath::from_static_str_unchecked("/component/aerospace_rs")
+    }
+
+    #[zbus(name = "doRegister")]
+    fn do_register(&self, action_id: Vec<String>) {
+        if let Some(unique) = action_id.get(1) {
+            self.state
+                .lock()
+                .unwrap()
+                .registered_actions
+                .push(unique.clone());
+        }
+    }
+
+    #[zbus(name = "setShortcutKeys")]
+    fn set_shortcut_keys(
+        &self,
+        action_id: Vec<String>,
+        keys: KGlobalAccelKeySeqList,
+        flags: u32,
+    ) -> KGlobalAccelKeySeqList {
+        let unique = action_id.get(1).cloned().unwrap_or_default();
+        self.state
+            .lock()
+            .unwrap()
+            .set_calls
+            .push((unique.clone(), keys.clone(), flags));
+        // Simulate a conflict on binding id 2 by returning an empty applied sequence!
+        if unique.ends_with("-id-2") {
+            Vec::new()
+        } else {
+            keys
+        }
+    }
+
+    #[zbus(name = "unregister")]
+    fn unregister(&self, component: &str, unique_name: &str) -> bool {
+        let mut st = self.state.lock().unwrap();
+        st.unregistered
+            .push((component.to_owned(), unique_name.to_owned()));
+        st.registered_actions.retain(|a| a != unique_name);
+        true
+    }
+}
+
+struct MockKGlobalAccelComponent {
+    state: Arc<Mutex<MockKgaState>>,
+}
+
+#[interface(name = "org.kde.kglobalaccel.Component")]
+impl MockKGlobalAccelComponent {
+    #[zbus(name = "shortcutNames")]
+    fn shortcut_names(&self) -> Vec<String> {
+        self.state.lock().unwrap().registered_actions.clone()
+    }
+
+    #[zbus(name = "cleanUp")]
+    fn clean_up(&self) -> bool {
+        let mut g = self.state.lock().unwrap();
+        g.cleanup_calls += 1;
+        g.registered_actions.clear();
+        true
+    }
+
+    #[zbus(signal, name = "globalShortcutPressed")]
+    async fn global_shortcut_pressed(
+        emitter: &SignalEmitter<'_>,
+        component_unique: &str,
+        action_unique: &str,
+        timestamp: i64,
+    ) -> zbus::Result<()>;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and_3step_cleanup() {
+    let bus = PrivateDbus::start().await;
+    let service = "io.aerogrid.test.KGlobalAccel";
+    let kga_state = Arc::new(Mutex::new(MockKgaState::default()));
+
+    let srv_conn = bus.connect().await;
+    srv_conn
+        .object_server()
+        .at(
+            KGLOBALACCEL_PATH,
+            MockKGlobalAccelRoot {
+                state: Arc::clone(&kga_state),
+            },
+        )
+        .await
+        .unwrap();
+    srv_conn
+        .object_server()
+        .at(
+            "/component/aerospace_rs",
+            MockKGlobalAccelComponent {
+                state: Arc::clone(&kga_state),
+            },
+        )
+        .await
+        .unwrap();
+    srv_conn.request_name(service).await.unwrap();
+
+    let client_conn = bus.connect().await;
+    let bindings = vec![
+        CompiledBinding {
+            id: 1,
+            raw_notation: "alt-h".to_owned(),
+            modifiers: KeyModifiers::ALT,
+            logical_key: LogicalKey("h".to_owned()),
+            ansi_physical_key: PhysicalKey::H,
+            repeatable: true,
+        },
+        CompiledBinding {
+            id: 2,
+            raw_notation: "super-1".to_owned(),
+            modifiers: KeyModifiers::SUPER,
+            logical_key: LogicalKey("1".to_owned()),
+            ansi_physical_key: PhysicalKey::Digit1,
+            repeatable: false,
+        },
+        CompiledBinding {
+            id: 3,
+            raw_notation: "j".to_owned(),
+            modifiers: KeyModifiers::empty(),
+            logical_key: LogicalKey("j".to_owned()),
+            ansi_physical_key: PhysicalKey::J,
+            repeatable: true,
+        },
+    ];
+
+    // 0. Assert exact D-Bus wire signature `a(ai)` matching real KDE Plasma 6 `kglobalacceld` (`R1-C1`)!
+    assert_eq!(
+        <KGlobalAccelKeySeqList as zbus::zvariant::Type>::SIGNATURE,
+        "a(ai)"
+    );
+
+    let report = register_mode_shortcuts(&client_conn, service, "main", &bindings, false, false)
+        .await
+        .expect("register_mode_shortcuts");
+
+    // 1. Bare `j` refused with warning; `super-1` conflicted & unregistered -> 2 warnings total, 1 registered (`R1-L4`).
+    assert_eq!(report.registered, 1);
+    assert_eq!(report.action_to_binding.len(), 1);
+    assert_eq!(report.warnings.len(), 2, "warnings: {:?}", report.warnings);
+    assert!(report.warnings.iter().any(|w| w.contains("bare key 'j'")));
+    assert!(report.warnings.iter().any(|w| w.contains("conflicted")));
+
+    // 2. EVERY `setShortcutKeys` call strictly passed `a(ai)` 4-int `[(combo, 0, 0, 0)]` AND flag `0x6`!
+    {
+        let st = kga_state.lock().unwrap();
+        assert_eq!(st.set_calls.len(), 2);
+        for (_, seqs, flags) in &st.set_calls {
+            assert_eq!(*flags, KGLOBALACCEL_FLAGS_SET_PRESENT_NO_AUTOLOADING);
+            assert_eq!(*flags, 0x6);
+            assert_eq!(seqs.len(), 1);
+            assert_eq!(seqs[0].0.len(), 4);
+            assert_eq!(&seqs[0].0[1..], &[0, 0, 0]);
+        }
+    }
+
+    // 3. `globalShortcutPressed(s, s, i64)` signal fires ONLY when sent by `service`'s live owner;
+    //    spoofed signals from an unrelated bus connection MUST be rejected (`R1-H2`)!
+    let action_map = Arc::new(Mutex::new(report.action_to_binding.clone()));
+    let fired = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let fired_clone = Arc::clone(&fired);
+    let listener = spawn_kglobalaccel_listener(
+        client_conn.clone(),
+        service.to_owned(),
+        action_map,
+        Arc::new(move |ev| {
+            if let PlatformEvent::HotkeyTriggered { binding_id, .. } = ev {
+                fired_clone.lock().unwrap().push(binding_id);
+            }
+        }),
+        Arc::new(|| SimInstant(42)),
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Spoofer connection emits `globalShortcutPressed` -> MUST be ignored!
+    let spoofer_conn = bus.connect().await;
+    spoofer_conn
+        .object_server()
+        .at(
+            "/component/aerospace_rs",
+            MockKGlobalAccelComponent {
+                state: Arc::new(Mutex::new(MockKgaState::default())),
+            },
+        )
+        .await
+        .unwrap();
+    let spoof_iface = spoofer_conn
+        .object_server()
+        .interface::<_, MockKGlobalAccelComponent>("/component/aerospace_rs")
+        .await
+        .unwrap();
+    MockKGlobalAccelComponent::global_shortcut_pressed(
+        spoof_iface.signal_emitter(),
+        KGLOBALACCEL_COMPONENT,
+        "mode-main-id-1",
+        111_i64,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        fired.lock().unwrap().is_empty(),
+        "spoofed globalShortcutPressed from non-owner connection MUST be ignored (`R1-H2`)"
+    );
+
+    let iface_ref = srv_conn
+        .object_server()
+        .interface::<_, MockKGlobalAccelComponent>("/component/aerospace_rs")
+        .await
+        .unwrap();
+    MockKGlobalAccelComponent::global_shortcut_pressed(
+        iface_ref.signal_emitter(),
+        KGLOBALACCEL_COMPONENT,
+        "mode-main-id-1",
+        987_654_321_i64,
+    )
+    .await
+    .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        fired.lock().unwrap().as_slice() == [1]
+    })
+    .await;
+    listener.abort();
+
+    // 4. 3-step cleanup unregisters remaining active action and calls `cleanUp()` (`R1-C2`).
+    let removed = cleanup_aerospace_shortcuts(&client_conn, service)
+        .await
+        .expect("cleanup");
+    assert_eq!(removed, 1);
+    let st = kga_state.lock().unwrap();
+    assert!(st.cleanup_calls >= 1);
+    assert!(st.unregistered.len() >= 2);
+}
+
+struct MockSniWatcher {
+    registered: Arc<Mutex<Vec<String>>>,
+}
+
+#[interface(name = "org.kde.StatusNotifierWatcher")]
+impl MockSniWatcher {
+    fn register_status_notifier_item(&self, service: &str) {
+        self.registered.lock().unwrap().push(service.to_owned());
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
+    let bus = PrivateDbus::start().await;
+    let watcher_name = "io.aerogrid.test.StatusNotifierWatcher";
+    let registered = Arc::new(Mutex::new(Vec::new()));
+
+    let watcher_conn = bus.connect().await;
+    watcher_conn
+        .object_server()
+        .at(
+            "/StatusNotifierWatcher",
+            MockSniWatcher {
+                registered: Arc::clone(&registered),
+            },
+        )
+        .await
+        .unwrap();
+    watcher_conn.request_name(watcher_name).await.unwrap();
+
+    let tray_conn = bus.connect().await;
+    let actions = Arc::new(Mutex::new(Vec::<TrayAction>::new()));
+    let actions_clone = Arc::clone(&actions);
+
+    let handle = SniTrayHandle::start(
+        tray_conn.clone(),
+        watcher_name.to_owned(),
+        Arc::new(move |ev| {
+            if let PlatformEvent::TrayAction { action, .. } = ev {
+                actions_clone.lock().unwrap().push(action);
+            }
+        }),
+        Arc::new(|| SimInstant(1)),
+    )
+    .await
+    .expect("start SniTrayHandle");
+
+    assert_eq!(registered.lock().unwrap().len(), 1);
+    handle
+        .update_state(TrayMenuState {
+            active_workspace: "2".to_owned(),
+            active_mode: Some("service".to_owned()),
+            enabled: true,
+            read_only: false,
+            workspaces: vec!["1".to_owned(), "2".to_owned()],
+            focused_monitor_id: Some("mon-0".to_owned()),
+            wal_warning: Some("disk full".to_owned()),
+            login_item_warning: None,
+        })
+        .await;
+
+    let tray_unique = tray_conn.unique_name().unwrap().as_str().to_owned();
+    let sni_proxy = Proxy::new(
+        &watcher_conn,
+        tray_unique.as_str(),
+        SNI_OBJECT_PATH,
+        "org.kde.StatusNotifierItem",
+    )
+    .await
+    .unwrap();
+    let title: String = sni_proxy.get_property("Title").await.unwrap();
+    assert!(title.contains("2 [service]"), "title={title}");
+    let pixmap: Vec<(i32, i32, Vec<u8>)> = sni_proxy.get_property("IconPixmap").await.unwrap();
+    assert_eq!(pixmap.len(), 1);
+    assert_eq!(pixmap[0].0, 16);
+    assert_eq!(pixmap[0].1, 16);
+    assert_eq!(pixmap[0].2.len(), 16 * 16 * 4);
+
+    let menu_proxy = Proxy::new(
+        &watcher_conn,
+        tray_unique.as_str(),
+        DBUSMENU_OBJECT_PATH,
+        "com.canonical.dbusmenu",
+    )
+    .await
+    .unwrap();
+    let (_rev, root_node): (u32, DbusMenuNode) = menu_proxy
+        .call("GetLayout", &(0i32, -1i32, Vec::<String>::new()))
+        .await
+        .unwrap();
+    assert_eq!(root_node.0, 0);
+    // WALWarning + ExitMode + 2 workspaces + Toggle + Reload + Recover + Quit = 8 items (`R1-M6`)
+    assert_eq!(root_node.2.len(), 8);
+
+    // `GetGroupProperties` MUST return real item properties (`R1-M6`)!
+    let group_props: Vec<(
+        i32,
+        std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+    )> = menu_proxy
+        .call(
+            "GetGroupProperties",
+            &(vec![1i32, 6i32], vec!["label".to_owned()]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(group_props.len(), 2);
+
+    // Simulate Plasma panel restart (`NameOwnerChanged`): releasing and re-acquiring
+    // `watcher_name` MUST trigger automatic re-registration (`R1-H8`)!
+    watcher_conn.release_name(watcher_name).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    watcher_conn.request_name(watcher_name).await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        registered.lock().unwrap().len() >= 2
+    })
+    .await;
+
+    // Click workspace "1" (id 100) and ExitModeToMain (id 1)
+    let _: () = menu_proxy
+        .call("Event", &(100i32, "clicked", Value::from(""), 0u32))
+        .await
+        .unwrap();
+    let _: () = menu_proxy
+        .call("Event", &(1i32, "clicked", Value::from(""), 0u32))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        actions.lock().unwrap().as_slice(),
+        &[
+            TrayAction::SwitchWorkspace("1".to_owned()),
+            TrayAction::ExitModeToMain
+        ]
+    );
+    drop(handle);
+}
+
+struct MockScreenSaver;
+
+#[interface(name = "org.gnome.ScreenSaver")]
+impl MockScreenSaver {
+    #[zbus(signal)]
+    async fn active_changed(emitter: &SignalEmitter<'_>, active: bool) -> zbus::Result<()>;
+}
+
+struct MockFreedesktopScreenSaver;
+
+#[interface(name = "org.freedesktop.ScreenSaver")]
+impl MockFreedesktopScreenSaver {
+    #[zbus(signal)]
+    async fn active_changed(emitter: &SignalEmitter<'_>, active: bool) -> zbus::Result<()>;
+}
+
+#[tokio::test]
+async fn lock_watcher_receives_screensaver_signals_and_deduplicates_across_interfaces() {
+    let bus = PrivateDbus::start().await;
+    let emitter_conn = bus.connect().await;
+    emitter_conn
+        .object_server()
+        .at("/org/gnome/ScreenSaver", MockScreenSaver)
+        .await
+        .unwrap();
+    emitter_conn
+        .object_server()
+        .at("/ScreenSaver", MockFreedesktopScreenSaver)
+        .await
+        .unwrap();
+
+    let watch_conn = bus.connect().await;
+    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let seen_clone = Arc::clone(&seen);
+    let emitter = LockStateEmitter::new(
+        Arc::new(move |ev| match ev {
+            PlatformEvent::SessionLocked { .. } => seen_clone.lock().unwrap().push(true),
+            PlatformEvent::SessionUnlocked { .. } => seen_clone.lock().unwrap().push(false),
+            _ => {}
+        }),
+        Arc::new(|| SimInstant(10)),
+        None,
+    );
+    let tasks = spawn_lock_watchers(watch_conn, emitter, false);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let gnome_ss = emitter_conn
+        .object_server()
+        .interface::<_, MockScreenSaver>("/org/gnome/ScreenSaver")
+        .await
+        .unwrap();
+    let fdo_ss = emitter_conn
+        .object_server()
+        .interface::<_, MockFreedesktopScreenSaver>("/ScreenSaver")
+        .await
+        .unwrap();
+
+    MockScreenSaver::active_changed(gnome_ss.signal_emitter(), true)
+        .await
+        .unwrap();
+    // Duplicate lock signal on `org.freedesktop.ScreenSaver` MUST NOT double-emit `SessionLocked`,
+    // AND unlocking only ONE source while another source remains locked MUST NOT prematurely emit
+    // `SessionUnlocked` (bitmask tracking, `R1-H1`)!
+    MockFreedesktopScreenSaver::active_changed(fdo_ss.signal_emitter(), true)
+        .await
+        .unwrap();
+    MockFreedesktopScreenSaver::active_changed(fdo_ss.signal_emitter(), false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[true],
+        "releasing only one lock source while GNOME ScreenSaver stays active MUST NOT unlock (`R1-H1`)"
+    );
+    MockScreenSaver::active_changed(gnome_ss.signal_emitter(), false)
+        .await
+        .unwrap();
+
+    wait_until(Duration::from_secs(2), || {
+        seen.lock().unwrap().as_slice() == [true, false]
+    })
+    .await;
+
+    // Direct bitmask check: suspend (`Login1Sleep`) wake-from-sleep MUST NOT unlock while locked!
+    let wake_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let wake_clone = Arc::clone(&wake_events);
+    let bit_emitter = LockStateEmitter::new(
+        Arc::new(move |ev| match ev {
+            PlatformEvent::SessionLocked { .. } => wake_clone.lock().unwrap().push(true),
+            PlatformEvent::SessionUnlocked { .. } => wake_clone.lock().unwrap().push(false),
+            _ => {}
+        }),
+        Arc::new(|| SimInstant(20)),
+        None,
+    );
+    bit_emitter.set_source_locked(LockSource::GnomeScreenSaver, true);
+    bit_emitter.set_source_locked(LockSource::Login1Sleep, true);
+    bit_emitter.set_source_locked(LockSource::Login1Sleep, false);
+    assert!(bit_emitter.is_locked());
+    assert_eq!(wake_events.lock().unwrap().as_slice(), &[true]);
+    bit_emitter.set_source_locked(LockSource::GnomeScreenSaver, false);
+    assert!(!bit_emitter.is_locked());
+    assert_eq!(wake_events.lock().unwrap().as_slice(), &[true, false]);
+
+    for t in tasks {
+        t.abort();
+    }
+}

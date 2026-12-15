@@ -1,0 +1,15 @@
+{
+  "snapshot": {
+    "compositor": "kde_kwin",
+    "app_id": "org.kde.plasmashell",
+    "title": "Volume",
+    "window_type": "osd",
+    "is_special_window": true,
+    "is_normal_window": false,
+    "frame_width": 260,
+    "frame_height": 72
+  },
+  "expected_base_decision": "Ignore",
+  "expected_effective_decision": "Ignore",
+  "expected_canonical_app_id": "org.kde.plasmashell"
+}

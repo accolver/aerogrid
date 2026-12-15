@@ -351,6 +351,7 @@ mod tests {
             unhide: true,
             target_rect: Rect::new(0, 25, 800, 600),
             is_floating: false,
+            is_native_fullscreen: false,
             cross_dpi_move: false,
         }
     }

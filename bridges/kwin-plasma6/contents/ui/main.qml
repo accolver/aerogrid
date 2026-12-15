@@ -1,0 +1,1044 @@
+// AeroGrid KDE Plasma 6 (6.0-6.6+) KWin Declarative Bridge (`TDD.md §8.3`, `AGENTS.md §4`).
+//
+// Hard invariants enforced here:
+// - Pure string-signature D-Bus RPCs (`PollCommands(s)->s`, `PushEventBatch(s)->b`, `R1-C1`).
+// - NEVER calls `window.moveResize(...)` (non-Q_INVOKABLE); clears `tile = null` + `setMaximize(false, false)`
+//   before assigning rounded `Qt.rect(...)` to `window.frameGeometry` (`R1-C7`).
+// - Filters `window.internalWindow === true` from managed windows (`R1-H8`).
+// - Saves & restores `{ skipTaskbar, skipSwitcher, skipPager }` per `internalId` (`R1-H8`).
+// - Serialized 3-step `org.kde.kglobalaccel` cleanup + window unminimize after >3s daemon loss (`R1-C2`, `R1-M6`).
+// - Guards `workspace.desktops.length > 0` and `!win.deleted && !win.minimized` inside `Qt.callLater()` (`R1-M4`).
+
+import QtQuick
+import QtQuick.Window
+import org.kde.kwin as KWin
+
+Item {
+    id: root
+
+    property string bridgeId: "kwin-" + Date.now() + "-" + Math.floor(Math.random() * 1000000)
+    // Strictly `double` (safe up to 2^53 - 1) so 41-bit Unix-ms `u64` epochs NEVER truncate to
+    // signed 32-bit `qint32` (`R1-C2`)!
+    property double daemonEpoch: 0
+    property double lastAckSeq: 0
+    property bool connected: false
+    property bool wmActive: true
+    property bool modalOverlayEnabled: false
+    property bool pollInFlight: false
+    property bool pushInFlight: false
+    property var inFlightBatch: []
+    property int pushFailCount: 0
+    property var pendingEvents: []
+    property var trackedWindows: ({})       // internalId -> KWin Window
+    property var hiddenSavedFlags: ({})     // internalId -> { skipTaskbar, skipSwitcher, skipPager }
+    property var pendingMinimizeOps: ({})   // internalId -> count of our own minimize/unminimize ops
+    property var modalBindings: []
+    property var preModalWindow: null
+    property double pendingModalToken: 0
+
+    // Serialized 3-step KGlobalAccel cleanup state (`R1-C2`, `R1-M6`)
+    property string cleanupComponentPath: ""
+    property var cleanupNamesQueue: []
+    property bool cleanupInFlight: false
+
+    // --- D-Bus Long-Poll (`PollCommands(s) -> s`) & Batched Events (`PushEventBatch(s) -> b`) ---
+
+    KWin.DBusCall {
+        id: pollCall
+        service: "org.aerospace_rs.KWinBridge"
+        path: "/org/aerospace_rs/KWinBridge"
+        dbusInterface: "org.aerospace_rs.KWinBridge"
+        method: "PollCommands"
+
+        onFinished: (replyArgs) => {
+            root.pollInFlight = false;
+            disconnectRestoreTimer.stop();
+            root.connected = true;
+
+            if (replyArgs && replyArgs.length > 0 && typeof replyArgs[0] === "string") {
+                try {
+                    const envelope = JSON.parse(replyArgs[0]);
+                    root.handlePollEnvelope(envelope);
+                } catch (err) {
+                    console.warn("AeroGrid KWin bridge failed to parse PollCommands JSON:", err);
+                }
+            }
+            Qt.callLater(root.startPoll);
+        }
+
+        onFailed: () => {
+            root.pollInFlight = false;
+            root.connected = false;
+            if (!disconnectRestoreTimer.running) {
+                disconnectRestoreTimer.start();
+            }
+            reconnectTimer.start();
+        }
+    }
+
+    KWin.DBusCall {
+        id: pushCall
+        service: "org.aerospace_rs.KWinBridge"
+        path: "/org/aerospace_rs/KWinBridge"
+        dbusInterface: "org.aerospace_rs.KWinBridge"
+        method: "PushEventBatch"
+
+        onFinished: () => {
+            root.pushInFlight = false;
+            root.inFlightBatch = [];
+            root.pushFailCount = 0;
+            if (root.pendingEvents.length > 0) {
+                Qt.callLater(root.flushEvents);
+            }
+        }
+
+        onFailed: () => {
+            root.pushInFlight = false;
+            // Re-queue failed batch while connected (bounded retry cap, `R1-M4`).
+            if (root.connected && root.inFlightBatch.length > 0 && root.pushFailCount < 3) {
+                root.pushFailCount++;
+                root.pendingEvents = root.inFlightBatch.concat(root.pendingEvents).slice(-2048);
+            }
+            root.inFlightBatch = [];
+            if (root.connected && root.pendingEvents.length > 0 && !eventBatchTimer.running) {
+                eventBatchTimer.start();
+            }
+        }
+    }
+
+    // --- Serialized 3-Step KGlobalAccel Disconnect Cleanup (`R1-C2`, `R1-M6`) ---
+
+    KWin.DBusCall {
+        id: cleanupGetCompCall
+        service: "org.kde.kglobalaccel"
+        path: "/kglobalaccel"
+        dbusInterface: "org.kde.KGlobalAccel"
+        method: "getComponent"
+
+        onFinished: (replyArgs) => {
+            if (replyArgs && replyArgs.length > 0 && replyArgs[0]) {
+                root.cleanupComponentPath = String(replyArgs[0]);
+                cleanupNamesCall.path = root.cleanupComponentPath;
+                cleanupNamesCall.arguments = [];
+                cleanupNamesCall.call();
+            } else {
+                root.cleanupInFlight = false;
+            }
+        }
+
+        onFailed: () => {
+            root.cleanupInFlight = false;
+        }
+    }
+
+    KWin.DBusCall {
+        id: cleanupNamesCall
+        service: "org.kde.kglobalaccel"
+        path: "/component/aerospace_rs"
+        dbusInterface: "org.kde.kglobalaccel.Component"
+        method: "shortcutNames"
+
+        onFinished: (replyArgs) => {
+            const names = (replyArgs && replyArgs.length > 0 && Array.isArray(replyArgs[0]))
+                ? replyArgs[0].slice()
+                : [];
+            root.cleanupNamesQueue = names;
+            root.pumpNextUnregister();
+        }
+
+        onFailed: () => {
+            root.cleanupInFlight = false;
+        }
+    }
+
+    KWin.DBusCall {
+        id: cleanupUnregCall
+        service: "org.kde.kglobalaccel"
+        path: "/kglobalaccel"
+        dbusInterface: "org.kde.KGlobalAccel"
+        method: "unregister"
+
+        onFinished: () => root.pumpNextUnregister()
+        onFailed: () => root.pumpNextUnregister()
+    }
+
+    KWin.DBusCall {
+        id: cleanupFinishCall
+        service: "org.kde.kglobalaccel"
+        path: "/component/aerospace_rs"
+        dbusInterface: "org.kde.kglobalaccel.Component"
+        method: "cleanUp"
+
+        onFinished: () => {
+            root.cleanupInFlight = false;
+        }
+        onFailed: () => {
+            root.cleanupInFlight = false;
+        }
+    }
+
+    Timer {
+        id: reconnectTimer
+        interval: 1000
+        repeat: false
+        onTriggered: root.startPoll()
+    }
+
+    Timer {
+        id: disconnectRestoreTimer
+        interval: 3000
+        repeat: false
+        onTriggered: {
+            if (!root.connected) {
+                root.restoreAllHiddenSync();
+                root.startKGlobalAccelCleanup();
+            }
+        }
+    }
+
+    Timer {
+        id: eventBatchTimer
+        interval: 8
+        repeat: false
+        onTriggered: root.flushEvents()
+    }
+
+    // Debounce monitor/workArea/dock strut geometry changes (`250 ms`, `R1-H3`).
+    Timer {
+        id: monitorDebounceTimer
+        interval: 250
+        repeat: false
+        onTriggered: {
+            root.queueEvent({
+                type: "MonitorsChanged",
+                monitors: root.snapshotMonitors()
+            });
+        }
+    }
+
+    Timer {
+        id: modalFocusTimer
+        interval: 250
+        repeat: false
+        onTriggered: {
+            if (root.pendingModalToken !== 0) {
+                const tok = root.pendingModalToken;
+                root.pendingModalToken = 0;
+                root.closeModalOverlay();
+                root.queueEvent({
+                    type: "ModalAck",
+                    token: tok,
+                    ok: false,
+                    error: "KDE modal overlay failed to acquire keyboard focus within 250ms"
+                });
+            }
+        }
+    }
+
+    // Opt-in frameless modal key-capture overlay (`[os.linux.kde] modal-overlay = true`, `R1-H8`)
+    Window {
+        id: modalOverlay
+        visible: false
+        width: 1
+        height: 1
+        x: 0
+        y: 0
+        opacity: 0.01
+        flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.BypassWindowManagerHint
+        color: "transparent"
+
+        onActiveChanged: {
+            if (visible && active && root.pendingModalToken !== 0) {
+                modalFocusTimer.stop();
+                const tok = root.pendingModalToken;
+                root.pendingModalToken = 0;
+                root.queueEvent({ type: "ModalAck", token: tok, ok: true });
+            } else if (visible && !active && root.pendingModalToken === 0) {
+                root.closeModalOverlay();
+                root.queueEvent({ type: "TrayAction", action: "ExitModeToMain" });
+            }
+        }
+
+        Item {
+            anchors.fill: parent
+            focus: true
+            Keys.onPressed: (event) => {
+                const isRepeat = Boolean(event.isAutoRepeat);
+                const mods = event.modifiers;
+                const wantShift = Boolean(mods & Qt.ShiftModifier);
+                const wantCtrl = Boolean(mods & Qt.ControlModifier);
+                const wantAlt = Boolean(mods & Qt.AltModifier);
+                const wantSuper = Boolean(mods & Qt.MetaModifier);
+                const wantKeypad = Boolean(mods & Qt.KeypadModifier);
+                const normalizedKey = root.normalizeModalQtKey(event.key, wantShift);
+
+                for (let i = 0; i < root.modalBindings.length; i++) {
+                    const b = root.modalBindings[i];
+                    if (
+                        b.qt_key === normalizedKey &&
+                        Boolean(b.shift) === wantShift &&
+                        Boolean(b.ctrl) === wantCtrl &&
+                        Boolean(b.alt) === wantAlt &&
+                        Boolean(b.super) === wantSuper &&
+                        Boolean(b.keypad) === wantKeypad
+                    ) {
+                        if (!isRepeat || b.repeatable) {
+                            root.queueEvent({ type: "HotkeyTriggered", binding_id: b.id });
+                        }
+                        event.accepted = true;
+                        return;
+                    }
+                }
+                if (event.key === Qt.Key_Escape) {
+                    root.closeModalOverlay();
+                    root.queueEvent({ type: "TrayAction", action: "ExitModeToMain" });
+                    event.accepted = true;
+                }
+            }
+        }
+    }
+
+    // --- KWin Workspace Signal Wiring ---
+
+    Connections {
+        target: KWin.Workspace
+
+        function onWindowAdded(win) {
+            root.trackWindow(win, true);
+        }
+
+        function onWindowRemoved(win) {
+            if (!win || !win.internalId) {
+                return;
+            }
+            const id = String(win.internalId);
+            delete root.trackedWindows[id];
+            delete root.hiddenSavedFlags[id];
+            delete root.pendingMinimizeOps[id];
+            if (win.dock) {
+                monitorDebounceTimer.restart();
+                return;
+            }
+            root.queueEvent({ type: "WindowDestroyed", internal_id: id });
+        }
+
+        function onWindowActivated(win) {
+            if (win && win.internalWindow) {
+                return;
+            }
+            root.queueEvent({
+                type: "WindowFocused",
+                internal_id: win && win.internalId ? String(win.internalId) : null
+            });
+        }
+
+        function onScreensChanged() {
+            monitorDebounceTimer.restart();
+        }
+
+        function onVirtualScreenGeometryChanged() {
+            monitorDebounceTimer.restart();
+        }
+
+        function onCurrentDesktopChanged() {
+            if (!root.wmActive) {
+                return;
+            }
+            const desktops = KWin.Workspace.desktops;
+            if (desktops && desktops.length > 0 && KWin.Workspace.currentDesktop !== desktops[0]) {
+                KWin.Workspace.currentDesktop = desktops[0];
+            }
+        }
+    }
+
+    Component.onCompleted: {
+        const existing = KWin.Workspace.windowList();
+        for (let i = 0; i < existing.length; i++) {
+            root.trackWindow(existing[i], false);
+        }
+        root.startPoll();
+    }
+
+    Component.onDestruction: {
+        root.closeModalOverlay();
+        root.restoreAllHiddenSync();
+    }
+
+    // --- Helpers ---
+
+    function roundRect(r) {
+        if (!r) {
+            return { x: 0, y: 0, width: 0, height: 0 };
+        }
+        return {
+            x: Math.round(Number(r.x) || 0),
+            y: Math.round(Number(r.y) || 0),
+            width: Math.max(0, Math.round(Number(r.width) || 0)),
+            height: Math.max(0, Math.round(Number(r.height) || 0))
+        };
+    }
+
+    function snapshotMonitors() {
+        const screens = KWin.Workspace.screens || [];
+        const desktops = KWin.Workspace.desktops || [];
+        const desktop0 = desktops.length > 0 ? desktops[0] : null;
+        const out = [];
+        for (let i = 0; i < screens.length; i++) {
+            const s = screens[i];
+            const rect = roundRect(s.geometry);
+            let workArea = rect;
+            if (desktop0) {
+                try {
+                    workArea = roundRect(
+                        KWin.Workspace.clientArea(KWin.Workspace.MaximizeArea, s, desktop0)
+                    );
+                } catch (_err) {
+                    workArea = rect;
+                }
+            }
+            const scale = Number(s.devicePixelRatio || 1.0);
+            out.push({
+                id: s.name ? "kde-" + String(s.name) : "kde-mon-" + i,
+                name: s.name ? String(s.name) : "screen-" + i,
+                is_primary: i === 0,
+                rect: rect,
+                work_area: workArea,
+                scale_factor: isFinite(scale) && scale > 0 ? scale : 1.0
+            });
+        }
+        return out;
+    }
+
+    function normalizeModalQtKey(key, shiftHeld) {
+        if (!shiftHeld) {
+            return key;
+        }
+        switch (key) {
+            case Qt.Key_Exclam: return Qt.Key_1;
+            case Qt.Key_At: return Qt.Key_2;
+            case Qt.Key_NumberSign: return Qt.Key_3;
+            case Qt.Key_Dollar: return Qt.Key_4;
+            case Qt.Key_Percent: return Qt.Key_5;
+            case Qt.Key_AsciiCircum: return Qt.Key_6;
+            case Qt.Key_Ampersand: return Qt.Key_7;
+            case Qt.Key_Asterisk: return Qt.Key_8;
+            case Qt.Key_ParenLeft: return Qt.Key_9;
+            case Qt.Key_ParenRight: return Qt.Key_0;
+            case Qt.Key_Underscore: return Qt.Key_Minus;
+            case Qt.Key_Plus: return Qt.Key_Equal;
+            case Qt.Key_BraceLeft: return Qt.Key_BracketLeft;
+            case Qt.Key_BraceRight: return Qt.Key_BracketRight;
+            case Qt.Key_Bar: return Qt.Key_Backslash;
+            case Qt.Key_Colon: return Qt.Key_Semicolon;
+            case Qt.Key_QuoteDbl: return Qt.Key_Apostrophe;
+            case Qt.Key_Less: return Qt.Key_Comma;
+            case Qt.Key_Greater: return Qt.Key_Period;
+            case Qt.Key_Question: return Qt.Key_Slash;
+            case Qt.Key_AsciiTilde: return Qt.Key_QuoteLeft;
+            default: return key;
+        }
+    }
+
+    function incPendingMinimize(id) {
+        root.pendingMinimizeOps[id] = (root.pendingMinimizeOps[id] || 0) + 1;
+    }
+
+    function snapshotWindow(win) {
+        const id = String(win.internalId);
+        const activities = Array.isArray(win.activities) ? win.activities.slice() : [];
+        const curAct = KWin.Workspace.currentActivity ? String(KWin.Workspace.currentActivity) : null;
+        // Detect XWayland safely on Plasma 6 (`win.x11Window` / `win.windowId > 0`, `R1-H3`).
+        const isXwayland = Boolean(
+            win.x11Window !== undefined
+                ? win.x11Window
+                : (win.x11Client !== undefined
+                    ? win.x11Client
+                    : (typeof win.windowId === "number" && win.windowId > 0))
+        );
+        const minSize = win.minSize;
+        const maxSize = win.maxSize;
+        return {
+            internal_id: id,
+            pid: Math.max(0, Number(win.pid || 0)),
+            resource_class: win.resourceClass ? String(win.resourceClass) : "",
+            resource_name: win.resourceName ? String(win.resourceName) : "",
+            desktop_file_name: win.desktopFileName ? String(win.desktopFileName) : "",
+            title: win.caption ? String(win.caption) : "",
+            normal_window: Boolean(win.normalWindow),
+            dialog: Boolean(win.dialog),
+            utility: Boolean(win.utility),
+            popup_window: Boolean(win.popupWindow),
+            special_window: Boolean(win.specialWindow),
+            splash: Boolean(win.splash),
+            dock: Boolean(win.dock),
+            desktop_window: Boolean(win.desktopWindow),
+            notification: Boolean(win.notification),
+            osd: Boolean(win.onScreenDisplay),
+            skip_taskbar: Boolean(win.skipTaskbar),
+            internal_window: Boolean(win.internalWindow),
+            transient: Boolean(win.transient),
+            moveable: Boolean(win.moveable),
+            resizeable: Boolean(win.resizeable),
+            full_screen: Boolean(win.fullScreen),
+            minimized: Boolean(win.minimized),
+            is_xwayland: isXwayland,
+            activities: activities,
+            current_activity: curAct,
+            wm_role: win.windowRole ? String(win.windowRole) : null,
+            is_above: Boolean(win.keepAbove),
+            min_width: minSize && minSize.width > 0 ? Math.round(minSize.width) : null,
+            min_height: minSize && minSize.height > 0 ? Math.round(minSize.height) : null,
+            max_width: maxSize && maxSize.width > 0 ? Math.round(maxSize.width) : null,
+            max_height: maxSize && maxSize.height > 0 ? Math.round(maxSize.height) : null,
+            frame: roundRect(win.frameGeometry)
+        };
+    }
+
+    function trackWindow(win, emitCreated) {
+        if (!win || !win.internalId || win.internalWindow) {
+            return;
+        }
+        const id = String(win.internalId);
+        if (root.trackedWindows[id]) {
+            return;
+        }
+        root.trackedWindows[id] = win;
+
+        // Dock windows trigger debounced monitor workArea updates instead of window geometry events (`R1-H3`).
+        if (win.dock) {
+            win.frameGeometryChanged.connect(() => {
+                if (!win.deleted) {
+                    monitorDebounceTimer.restart();
+                }
+            });
+            if (emitCreated) {
+                monitorDebounceTimer.restart();
+            }
+            return;
+        }
+
+        win.frameGeometryChanged.connect(() => {
+            if (win.deleted) {
+                return;
+            }
+            root.queueEvent({
+                type: "WindowGeometryObserved",
+                internal_id: id,
+                rect: root.roundRect(win.frameGeometry),
+                left_mouse_down: Boolean(win.move || win.resize)
+            });
+        });
+        win.captionChanged.connect(() => {
+            if (!win.deleted) {
+                root.queueEvent({
+                    type: "WindowTitleChanged",
+                    internal_id: id,
+                    title: win.caption ? String(win.caption) : ""
+                });
+            }
+        });
+        win.fullScreenChanged.connect(() => {
+            if (!win.deleted) {
+                root.queueEvent({
+                    type: "WindowStateChanged",
+                    internal_id: id,
+                    is_native_fullscreen: Boolean(win.fullScreen)
+                });
+            }
+        });
+        win.minimizedChanged.connect(() => {
+            if (win.deleted) {
+                return;
+            }
+            const pending = root.pendingMinimizeOps[id] || 0;
+            if (pending > 0) {
+                if (pending === 1) {
+                    delete root.pendingMinimizeOps[id];
+                } else {
+                    root.pendingMinimizeOps[id] = pending - 1;
+                }
+                return;
+            }
+            if (root.hiddenSavedFlags[id] && !win.minimized) {
+                root.restoreSkipFlags(win, id);
+                delete root.hiddenSavedFlags[id];
+                root.queueEvent({ type: "ExternalActivateWindowRequested", internal_id: id });
+                return;
+            }
+            if (!root.hiddenSavedFlags[id]) {
+                root.queueEvent({
+                    type: "WindowStateChanged",
+                    internal_id: id,
+                    is_minimized: Boolean(win.minimized)
+                });
+            }
+        });
+        win.interactiveMoveResizeStarted.connect(() => {
+            if (!win.deleted) {
+                root.queueEvent({ type: "UserDragStarted", internal_id: id });
+            }
+        });
+        win.interactiveMoveResizeFinished.connect(() => {
+            if (!win.deleted) {
+                root.queueEvent({
+                    type: "UserDragEnded",
+                    internal_id: id,
+                    final_rect: root.roundRect(win.frameGeometry)
+                });
+            }
+        });
+
+        if (emitCreated) {
+            root.pinWindowToDesktop0(win);
+            root.queueEvent({ type: "WindowCreated", window: root.snapshotWindow(win) });
+        }
+    }
+
+    function pinWindowToDesktop0(win) {
+        if (!root.wmActive || !win || win.deleted || win.onAllDesktops) {
+            return;
+        }
+        const desktops = KWin.Workspace.desktops;
+        if (desktops && desktops.length > 0) {
+            win.desktops = [desktops[0]];
+        }
+    }
+
+    function restoreSkipFlags(win, id) {
+        const saved = root.hiddenSavedFlags[id];
+        if (!saved || !win || win.deleted) {
+            return;
+        }
+        win.skipTaskbar = saved.skipTaskbar;
+        win.skipSwitcher = saved.skipSwitcher;
+        win.skipPager = saved.skipPager;
+    }
+
+    function restoreAllHiddenSync() {
+        const snapshot = root.hiddenSavedFlags;
+        // Clear `hiddenSavedFlags` strictly BEFORE mutating `win.minimized` and mark
+        // `pendingMinimizeOps` so synchronous `minimizedChanged` NEVER emits bogus
+        // `ExternalActivateWindowRequested` or `WindowStateChanged` storms (`R1-H3`)!
+        root.hiddenSavedFlags = ({});
+        const ids = Object.keys(snapshot);
+        let restored = 0;
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i];
+            const saved = snapshot[id];
+            const win = root.trackedWindows[id];
+            if (win && !win.deleted) {
+                if (saved) {
+                    win.skipTaskbar = saved.skipTaskbar;
+                    win.skipSwitcher = saved.skipSwitcher;
+                    win.skipPager = saved.skipPager;
+                }
+                if (win.minimized) {
+                    root.incPendingMinimize(id);
+                    win.minimized = false;
+                    restored++;
+                }
+            }
+        }
+        return restored;
+    }
+
+    function startKGlobalAccelCleanup() {
+        if (root.cleanupInFlight) {
+            return;
+        }
+        root.cleanupInFlight = true;
+        cleanupGetCompCall.arguments = ["aerospace-rs"];
+        cleanupGetCompCall.call();
+    }
+
+    function pumpNextUnregister() {
+        if (root.cleanupNamesQueue.length > 0) {
+            const nextName = root.cleanupNamesQueue.shift();
+            cleanupUnregCall.arguments = ["aerospace-rs", nextName];
+            cleanupUnregCall.call();
+        } else if (root.cleanupComponentPath) {
+            cleanupFinishCall.path = root.cleanupComponentPath;
+            cleanupFinishCall.arguments = [];
+            cleanupFinishCall.call();
+        } else {
+            root.cleanupInFlight = false;
+        }
+    }
+
+    function openModalOverlay(token, bindings) {
+        root.preModalWindow = KWin.Workspace.activeWindow;
+        root.modalBindings = Array.isArray(bindings) ? bindings : [];
+        root.pendingModalToken = token;
+        modalOverlay.visible = true;
+        modalOverlay.requestActivate();
+        modalFocusTimer.restart();
+    }
+
+    function closeModalOverlay() {
+        modalFocusTimer.stop();
+        // Never leak `pendingModalToken` if closed before focus arrives (`R1-M4`).
+        if (root.pendingModalToken !== 0) {
+            const tok = root.pendingModalToken;
+            root.pendingModalToken = 0;
+            root.queueEvent({
+                type: "ModalAck",
+                token: tok,
+                ok: false,
+                error: "KDE modal overlay closed before acquiring focus"
+            });
+        }
+        modalOverlay.visible = false;
+        root.modalBindings = [];
+        const prev = root.preModalWindow;
+        root.preModalWindow = null;
+        if (prev) {
+            Qt.callLater(() => {
+                if (prev && !prev.deleted && !prev.minimized) {
+                    KWin.Workspace.activeWindow = prev;
+                }
+            });
+        }
+    }
+
+    function startPoll() {
+        if (root.pollInFlight) {
+            return;
+        }
+        root.pollInFlight = true;
+        const req = {
+            bridge_id: root.bridgeId,
+            daemon_epoch: root.daemonEpoch,
+            last_ack_seq: root.lastAckSeq
+        };
+        if (!root.connected) {
+            req.monitors = root.snapshotMonitors();
+            const wins = [];
+            const ids = Object.keys(root.trackedWindows);
+            for (let i = 0; i < ids.length; i++) {
+                const w = root.trackedWindows[ids[i]];
+                if (w && !w.deleted && !w.internalWindow && !w.dock) {
+                    wins.push(root.snapshotWindow(w));
+                }
+            }
+            req.windows = wins;
+        }
+        pollCall.arguments = [JSON.stringify(req)];
+        pollCall.call();
+    }
+
+    function queueEvent(ev) {
+        if (root.pendingEvents.length >= 2048) {
+            root.pendingEvents.shift();
+        }
+        root.pendingEvents.push(ev);
+        if (!eventBatchTimer.running) {
+            eventBatchTimer.start();
+        }
+    }
+
+    function flushEvents() {
+        if (root.pushInFlight || root.pendingEvents.length === 0) {
+            return;
+        }
+        root.pushInFlight = true;
+        const batch = root.pendingEvents.splice(0, 256);
+        root.inFlightBatch = batch;
+        const payload = {
+            bridge_id: root.bridgeId,
+            daemon_epoch: root.daemonEpoch,
+            events: batch
+        };
+        pushCall.arguments = [JSON.stringify(payload)];
+        pushCall.call();
+    }
+
+    function sendFullSnapshot() {
+        const wins = [];
+        const ids = Object.keys(root.trackedWindows);
+        for (let i = 0; i < ids.length; i++) {
+            const w = root.trackedWindows[ids[i]];
+            if (w && !w.deleted && !w.internalWindow && !w.dock) {
+                wins.push(root.snapshotWindow(w));
+            }
+        }
+        root.queueEvent({
+            type: "FullSnapshot",
+            monitors: root.snapshotMonitors(),
+            windows: wins
+        });
+    }
+
+    function handlePollEnvelope(env) {
+        // Superseded poll response carries no commands and must not touch `lastAckSeq` (`R1-C4`).
+        if (env.superseded) {
+            return;
+        }
+        let needsSnapshot = Boolean(env.resync_required);
+        if (typeof env.daemon_epoch === "number") {
+            const epochChanged = root.daemonEpoch !== 0 && env.daemon_epoch !== root.daemonEpoch;
+            root.daemonEpoch = env.daemon_epoch;
+            if (epochChanged) {
+                root.lastAckSeq = 0;
+                needsSnapshot = true;
+            }
+        }
+        if (typeof env.seq === "number" && env.seq > root.lastAckSeq) {
+            root.lastAckSeq = env.seq;
+        }
+        if (needsSnapshot) {
+            root.sendFullSnapshot();
+        }
+        const cmds = Array.isArray(env.commands) ? env.commands : [];
+        for (let i = 0; i < cmds.length; i++) {
+            root.executeCommand(cmds[i]);
+        }
+        if (root.pendingEvents.length > 0) {
+            root.flushEvents();
+        }
+    }
+
+    function executeCommand(cmd) {
+        switch (cmd.type) {
+            case "ShowAndMove": {
+                const ops = Array.isArray(cmd.ops) ? cmd.ops : [];
+                for (let i = 0; i < ops.length; i++) {
+                    const op = ops[i];
+                    const win = root.trackedWindows[op.internal_id];
+                    if (!win || win.deleted) {
+                        root.queueEvent({
+                            type: "WindowGone",
+                            internal_id: op.internal_id,
+                            tx_gen: op.tx_gen
+                        });
+                        continue;
+                    }
+                    if (op.unhide || root.hiddenSavedFlags[op.internal_id]) {
+                        root.restoreSkipFlags(win, op.internal_id);
+                        delete root.hiddenSavedFlags[op.internal_id];
+                        if (win.minimized) {
+                            root.incPendingMinimize(op.internal_id);
+                            win.minimized = false;
+                        }
+                    }
+                    root.pinWindowToDesktop0(win);
+                    if (op.is_native_fullscreen) {
+                        // Never touch `frameGeometry` or `setMaximize` on fullscreen unhide (`R2-H2`).
+                        root.queueEvent({
+                            type: "FrameApplied",
+                            internal_id: op.internal_id,
+                            tx_gen: op.tx_gen,
+                            observed_rect: root.roundRect(win.frameGeometry)
+                        });
+                        continue;
+                    }
+                    const r = op.target_rect;
+                    if (win.moveable && win.resizeable) {
+                        // Clear KWin quick-tile AND maximize BEFORE writing `frameGeometry` (`R1-C7`).
+                        win.tile = null;
+                        win.setMaximize(false, false);
+                        win.frameGeometry = Qt.rect(
+                            Math.round(r.x),
+                            Math.round(r.y),
+                            Math.round(r.width),
+                            Math.round(r.height)
+                        );
+                    } else if (win.moveable) {
+                        // Reposition fixed-size floating windows while preserving current dimensions (`R1-M4`).
+                        const cur = win.frameGeometry;
+                        win.frameGeometry = Qt.rect(
+                            Math.round(r.x),
+                            Math.round(r.y),
+                            Math.round(cur.width),
+                            Math.round(cur.height)
+                        );
+                    }
+                    root.queueEvent({
+                        type: "FrameApplied",
+                        internal_id: op.internal_id,
+                        tx_gen: op.tx_gen,
+                        observed_rect: root.roundRect(win.frameGeometry)
+                    });
+                }
+                break;
+            }
+            case "HideAndFocus": {
+                const hides = Array.isArray(cmd.hides) ? cmd.hides : [];
+                for (let i = 0; i < hides.length; i++) {
+                    const h = hides[i];
+                    const win = root.trackedWindows[h.internal_id];
+                    if (!win || win.deleted) {
+                        root.queueEvent({
+                            type: "WindowGone",
+                            internal_id: h.internal_id,
+                            tx_gen: h.tx_gen
+                        });
+                        continue;
+                    }
+                    if (!root.hiddenSavedFlags[h.internal_id]) {
+                        root.hiddenSavedFlags[h.internal_id] = {
+                            skipTaskbar: Boolean(win.skipTaskbar),
+                            skipSwitcher: Boolean(win.skipSwitcher),
+                            skipPager: Boolean(win.skipPager)
+                        };
+                    }
+                    win.skipTaskbar = true;
+                    win.skipSwitcher = true;
+                    win.skipPager = true;
+                    if (!win.minimized) {
+                        root.incPendingMinimize(h.internal_id);
+                        win.minimized = true;
+                    }
+                    root.queueEvent({
+                        type: "WindowHidden",
+                        internal_id: h.internal_id,
+                        tx_gen: h.tx_gen
+                    });
+                }
+                if (cmd.focus) {
+                    const targetId = cmd.focus.internal_id;
+                    const focusGen = cmd.focus.focus_gen;
+                    // Defer focus transfer via `Qt.callLater()` so KWin's post-minimize focus pass
+                    // NEVER clobbers our target window (`TDD.md §8.3`, `R1-H3`).
+                    Qt.callLater(() => {
+                        if (targetId) {
+                            const targetWin = root.trackedWindows[targetId];
+                            if (targetWin && !targetWin.deleted && !targetWin.minimized) {
+                                KWin.Workspace.activeWindow = targetWin;
+                            }
+                        }
+                        root.queueEvent({
+                            type: "FocusApplied",
+                            focus_gen: focusGen,
+                            internal_id: targetId || null
+                        });
+                    });
+                }
+                break;
+            }
+            case "CloseWindow": {
+                const win = root.trackedWindows[cmd.internal_id];
+                if (!win || win.deleted) {
+                    root.queueEvent({
+                        type: "CloseResult",
+                        token: cmd.token,
+                        closed: false,
+                        error: "window not found"
+                    });
+                } else {
+                    win.closeWindow();
+                    root.queueEvent({ type: "CloseResult", token: cmd.token, closed: true });
+                }
+                break;
+            }
+            case "FetchTitles": {
+                const ids = Array.isArray(cmd.internal_ids) ? cmd.internal_ids : [];
+                const entries = [];
+                for (let i = 0; i < ids.length; i++) {
+                    const w = root.trackedWindows[ids[i]];
+                    entries.push({
+                        internal_id: ids[i],
+                        title: w && !w.deleted ? String(w.caption || "") : null
+                    });
+                }
+                root.queueEvent({ type: "TitlesResult", token: cmd.token, entries: entries });
+                break;
+            }
+            case "DumpDebugInfo": {
+                const w = root.trackedWindows[cmd.internal_id];
+                if (!w || w.deleted) {
+                    root.queueEvent({
+                        type: "DebugInfoResult",
+                        token: cmd.token,
+                        info: null,
+                        error: "window not found"
+                    });
+                } else {
+                    root.queueEvent({
+                        type: "DebugInfoResult",
+                        token: cmd.token,
+                        info: JSON.stringify(root.snapshotWindow(w), null, 2)
+                    });
+                }
+                break;
+            }
+            case "SetNativeWindowState": {
+                const w = root.trackedWindows[cmd.internal_id];
+                if (!w || w.deleted) {
+                    root.queueEvent({
+                        type: "NativeWindowStateResult",
+                        token: cmd.token,
+                        changed: false,
+                        active: false,
+                        error: "window not found"
+                    });
+                } else if (cmd.op === "minimize") {
+                    const wasMin = Boolean(w.minimized);
+                    if (!wasMin) {
+                        w.minimized = true;
+                    }
+                    root.queueEvent({
+                        type: "NativeWindowStateResult",
+                        token: cmd.token,
+                        changed: !wasMin,
+                        active: true
+                    });
+                } else {
+                    const wasFs = Boolean(w.fullScreen);
+                    const wantFs = cmd.fullscreen === null || cmd.fullscreen === undefined
+                        ? !wasFs
+                        : Boolean(cmd.fullscreen);
+                    w.fullScreen = wantFs;
+                    root.queueEvent({
+                        type: "NativeWindowStateResult",
+                        token: cmd.token,
+                        changed: wantFs !== wasFs,
+                        active: wantFs
+                    });
+                }
+                break;
+            }
+            case "UpdateRuntimeConfig": {
+                root.wmActive = Boolean(cmd.wm_active);
+                root.modalOverlayEnabled = Boolean(cmd.kde_modal_overlay);
+                if (!root.modalOverlayEnabled && modalOverlay.visible) {
+                    root.closeModalOverlay();
+                }
+                break;
+            }
+            case "EnterModalOverlay": {
+                if (root.modalOverlayEnabled) {
+                    root.openModalOverlay(cmd.token, cmd.bindings || []);
+                } else {
+                    root.queueEvent({
+                        type: "ModalAck",
+                        token: cmd.token,
+                        ok: false,
+                        error: "KDE modal overlay is disabled in config"
+                    });
+                }
+                break;
+            }
+            case "ExitModalOverlay": {
+                root.closeModalOverlay();
+                break;
+            }
+            case "RequestFullRefresh": {
+                root.sendFullSnapshot();
+                break;
+            }
+            case "RestoreAll": {
+                root.closeModalOverlay();
+                const restored = root.restoreAllHiddenSync();
+                root.queueEvent({
+                    type: "RestoreSummary",
+                    token: cmd.token,
+                    restored: restored,
+                    failed: 0
+                });
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}

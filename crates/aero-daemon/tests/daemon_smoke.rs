@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::process::Command;
 
 #[test]
@@ -568,4 +570,162 @@ fn verify_cli_recover_windows_handoff(sibling_cli: &std::path::Path, tmp_root: &
         0,
         "CLI must remove temporary status file after reading: {leftover:?}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn aerospaced_wayland_cli_install_bridge_autodetect_and_fifo_sink_on_tokio() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use aero_config::{ParseOptions, TargetProfile, parse_config_str};
+    use aero_daemon::{
+        BrainConfig, DaemonHandle, DiskWalWriter, FifoPlatformEventSink, HeadlessMockBackend,
+        PlanCoordinator, PlanCoordinatorConfig,
+    };
+    use aero_ipc::subscribe::SubscriberHub;
+    use aero_ipc::unix_sec::{SocketLockAttempt, try_acquire_socket_lock};
+    use aero_platform::{
+        BackendCapabilities, CoordSpace, MonitorInfo, PlatformEvent, Rect, SimInstant,
+    };
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_aerospaced"));
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let data_home = tmp.path().join("share");
+    assert!(std::fs::create_dir_all(&data_home).is_ok());
+
+    // 1. `--install-bridge gnome --dry-run --resolve-conflicts` exits 0 without touching disk!
+    let dry = Command::new(&bin)
+        .env("XDG_DATA_HOME", &data_home)
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .args([
+            "--install-bridge",
+            "gnome",
+            "--dry-run",
+            "--resolve-conflicts",
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("install-bridge dry-run: {e}"));
+    assert_eq!(dry.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("dry-run"));
+    assert!(!data_home.join("gnome-shell").exists());
+
+    // 2. `--backend auto` with `WAYLAND_DISPLAY` and no GNOME/KDE bus exits `2` with actionable error!
+    let wl_err = Command::new(&bin)
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/aero-test-bus",
+        )
+        .env_remove("DISPLAY")
+        .args(["--backend", "auto"])
+        .output()
+        .unwrap_or_else(|e| panic!("auto wayland detect: {e}"));
+    assert_eq!(wl_err.status.code(), Some(2));
+    let wl_stderr = String::from_utf8_lossy(&wl_err.stderr);
+    assert!(
+        wl_stderr.contains("Sway") || wl_stderr.contains("Wayland"),
+        "expected unsupported Wayland compositor guidance, got: {wl_stderr}"
+    );
+
+    // 3. `--recover-only --backend gnome` enforces Guard 2 (`s.lock`) even with absent `recovery.json`!
+    let state_dir = tmp.path().join("wl-state");
+    assert!(std::fs::create_dir_all(&state_dir).is_ok());
+    assert!(std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).is_ok());
+    let sock_path = state_dir.join("s.sock");
+    let wal_path = state_dir.join("recovery.json");
+    let status_path = state_dir.join("status.json");
+    let live_lock = match try_acquire_socket_lock(&sock_path) {
+        Ok(SocketLockAttempt::Acquired(g)) => g,
+        other => panic!("lock failed: {other:?}"),
+    };
+    let (code_rec, rep_rec) = run_recover_only_cmd(
+        &bin,
+        &wal_path,
+        &sock_path,
+        &status_path,
+        &["--backend", "gnome"],
+    );
+    assert_eq!(code_rec, Some(2));
+    assert!(!rep_rec.ok && rep_rec.message.contains("s.lock"));
+    drop(live_lock);
+
+    // 4. Regression test for `R2-C1`: pushing causal `PlatformEvent`s via `FifoPlatformEventSink`
+    //    directly from inside a multi-threaded Tokio worker MUST NEVER panic (`blocking_send`)!
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("tokio rt: {e}"));
+    rt.block_on(async {
+        let sink = FifoPlatformEventSink::new();
+        let backend = Arc::new(HeadlessMockBackend::new(
+            BackendCapabilities::ASYNC_CONFIGURE,
+        ));
+        let wal = Arc::new(DiskWalWriter::new(tmp.path().join("rt-wal.json")));
+        let coordinator = Arc::new(PlanCoordinator::new(
+            backend.clone(),
+            wal,
+            PlanCoordinatorConfig::default(),
+        ));
+        let parsed = parse_config_str(
+            "config-version = 2\n",
+            &ParseOptions {
+                active_profile: TargetProfile::LinuxGnome,
+                ..ParseOptions::default()
+            },
+        );
+        let mon = MonitorInfo {
+            id: "m0".to_owned(),
+            name: "eDP-1".to_owned(),
+            is_primary: true,
+            rect: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1080),
+            coord_space: CoordSpace::Logical,
+            scale_factor: 1.0,
+            tiling_height_inset: 0,
+        };
+        let handle = DaemonHandle::spawn_with_clock_origin_and_options(
+            BrainConfig {
+                profile: TargetProfile::LinuxGnome,
+                config: parsed.active_config().clone(),
+                explicit_config_path: None,
+                config_path: None,
+                initial_config_hash: None,
+                monitors: vec![mon.clone()],
+                read_only: false,
+                server_version_and_hash: "test".to_owned(),
+                sync_plan_execution: false,
+            },
+            backend,
+            coordinator,
+            SubscriberHub::new(),
+            Instant::now(),
+            true,
+        );
+        let h_shut = handle.clone();
+        sink.attach(
+            handle.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(move || h_shut.request_shutdown()),
+        )
+        .await;
+
+        // Push causal `BridgeReconnected` directly from a spawned Tokio worker task!
+        let sink_task = Arc::clone(&sink);
+        tokio::spawn(async move {
+            sink_task.push(PlatformEvent::BridgeReconnected {
+                monitors: vec![mon],
+                live_windows: Vec::new(),
+                at: SimInstant(10),
+            });
+        })
+        .await
+        .unwrap_or_else(|e| panic!("Tokio worker panicked pushing causal event: {e}"));
+
+        handle.stop_actor_without_restore().await;
+    });
 }

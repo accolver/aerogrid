@@ -1,0 +1,8 @@
+{
+  "uuid": "aerospace-rs@aerospace-rs.io",
+  "name": "AeroGrid Bridge",
+  "description": "Thin Wayland window-management bridge for the AeroGrid tiling window manager (aerospaced).",
+  "shell-version": ["46", "47", "48", "49", "50", "51"],
+  "version": 1,
+  "url": "https://github.com/accolver/aerogrid"
+}

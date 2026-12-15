@@ -1,0 +1,15 @@
+Source: aerogrid
+Section: x11
+Priority: optional
+Maintainer: AeroGrid Contributors <https://github.com/accolver/aerogrid>
+Build-Depends: debhelper-compat (= 13), cargo (>= 1.85), rustc (>= 1.85)
+Standards-Version: 4.7.0
+Homepage: https://github.com/accolver/aerogrid
+
+Package: aerogrid
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends: wireplumber | pulseaudio-utils
+Description: Cross-platform Rust tiling window manager mimicking AeroSpace
+ AeroGrid provides AeroSpace-compatible tiling window management, CLI, and
+ ~/.aerospace.toml across Linux X11, GNOME Shell 46-51 Wayland, and KDE Plasma 6.

@@ -968,6 +968,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 classification.native_state,
                 MacosNativeWindowState::NativeMinimized
             ),
+            is_xwayland: false,
         };
         (self.event_sink)(PlatformEvent::WindowCreated { info, at: now });
         if win.app_is_hidden {
@@ -2784,6 +2785,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn engine_enforces_topology_epoch_advancement_and_idempotent_wal_recovery() {
         let TestEngineHarness {
             driver,
@@ -2821,6 +2823,7 @@ mod tests {
                 unhide: false,
                 target_rect: Rect::new(0, 25, 960, 1054),
                 is_floating: false,
+                is_native_fullscreen: false,
                 cross_dpi_move: false,
             }],
         );
@@ -2843,6 +2846,7 @@ mod tests {
                 unhide: false,
                 target_rect: Rect::new(0, 25, 500, 500),
                 is_floating: false,
+                is_native_fullscreen: false,
                 cross_dpi_move: false,
             }],
         );
@@ -3074,6 +3078,7 @@ mod tests {
                 unhide: false,
                 target_rect: Rect::new(10, 35, 900, 700),
                 is_floating: false,
+                is_native_fullscreen: false,
                 cross_dpi_move: false,
             }],
         );
@@ -3096,6 +3101,7 @@ mod tests {
                 unhide: false,
                 target_rect: Rect::new(20, 40, 920, 720),
                 is_floating: false,
+                is_native_fullscreen: false,
                 cross_dpi_move: false,
             }],
         );
@@ -3484,6 +3490,7 @@ mod tests {
             focus_follows_mouse: false,
             use_physical_preset: false,
             wm_active: true,
+            kde_modal_overlay: false,
         });
         assert_eq!(
             driver
@@ -3551,6 +3558,7 @@ mod tests {
             focus_follows_mouse: false,
             use_physical_preset: false,
             wm_active: true,
+            kde_modal_overlay: false,
         });
         let _ = clock.advance_ms(1_000);
         engine.on_app_hidden_state_changed(pid, true);
@@ -3734,6 +3742,7 @@ mod tests {
                 unhide: false,
                 target_rect: tiled_frame,
                 is_floating: false,
+                is_native_fullscreen: false,
                 cross_dpi_move: false,
             }],
         );

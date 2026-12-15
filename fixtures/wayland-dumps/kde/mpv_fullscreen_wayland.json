@@ -1,0 +1,15 @@
+{
+  "snapshot": {
+    "compositor": "kde_kwin",
+    "app_id": "mpv",
+    "title": "Video \u2014 mpv",
+    "window_type": "normal",
+    "is_normal_window": true,
+    "is_fullscreen": true,
+    "frame_width": 1920,
+    "frame_height": 1080
+  },
+  "expected_base_decision": "Tile",
+  "expected_effective_decision": "Fullscreen",
+  "expected_canonical_app_id": "mpv"
+}

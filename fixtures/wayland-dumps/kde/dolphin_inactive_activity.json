@@ -1,0 +1,18 @@
+{
+  "snapshot": {
+    "compositor": "kde_kwin",
+    "app_id": "org.kde.dolphin",
+    "title": "Work \u2014 Dolphin",
+    "window_type": "normal",
+    "is_normal_window": true,
+    "activities": [
+      "activity-work-002"
+    ],
+    "current_activity": "activity-default-001",
+    "frame_width": 960,
+    "frame_height": 1040
+  },
+  "expected_base_decision": "Ignore",
+  "expected_effective_decision": "Ignore",
+  "expected_canonical_app_id": "org.kde.dolphin"
+}

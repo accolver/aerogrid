@@ -57,12 +57,10 @@ fn dispatch_command(args: &[String]) -> i32 {
     // Host operational commands execute locally without requiring a live daemon (`TDD.md §10.2`).
     match &cmd {
         CmdArgs::RecoverWindows => return run_local_recover_windows(),
-        CmdArgs::InstallBridge { target, .. } => {
-            eprintln!(
-                "ERROR: install-bridge ({target:?}) ships in v0.5.0 with Linux Wayland bridges"
-            );
-            return ExitCode::Error.as_i32();
-        }
+        CmdArgs::InstallBridge {
+            target,
+            resolve_conflicts,
+        } => return run_local_install_bridge(*target, *resolve_conflicts),
         _ => {}
     }
 
@@ -140,6 +138,44 @@ fn read_capped_stdin<R: BufRead>(
     Ok(out)
 }
 
+fn run_local_install_bridge(target: aero_cli_args::BridgeTarget, resolve_conflicts: bool) -> i32 {
+    let target_str = match target {
+        aero_cli_args::BridgeTarget::Gnome => "gnome",
+        aero_cli_args::BridgeTarget::Kde => "kde",
+    };
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    let daemon_bin = exe
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(|dir| {
+            dir.join(if cfg!(windows) {
+                "aerospaced.exe"
+            } else {
+                "aerospaced"
+            })
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("aerospaced"));
+
+    let mut cmd = Command::new(&daemon_bin);
+    cmd.args(["--install-bridge", target_str]);
+    if resolve_conflicts {
+        cmd.arg("--resolve-conflicts");
+    }
+    match cmd.status() {
+        Ok(status) => status.code().unwrap_or(ExitCode::Error.as_i32()),
+        Err(err) => {
+            eprintln!(
+                "ERROR: failed to launch '{}' --install-bridge {target_str}: {err}",
+                daemon_bin.display()
+            );
+            ExitCode::Error.as_i32()
+        }
+    }
+}
+
 fn run_local_recover_windows() -> i32 {
     #[cfg(unix)]
     {
@@ -147,7 +183,9 @@ fn run_local_recover_windows() -> i32 {
     }
     #[cfg(not(unix))]
     {
-        let exe = std::env::current_exe().ok();
+        let exe = std::env::current_exe()
+            .ok()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
         let target = aero_ipc::resolve_cli_recovery_launch(exe.as_deref(), None);
         let daemon_bin = match target {
             aero_ipc::RecoveryLaunchTarget::DaemonBinary(p)
@@ -237,19 +275,52 @@ fn emit_recovery_fallback(
 }
 
 #[cfg(unix)]
+fn build_recovery_command(
+    target: &aero_ipc::RecoveryLaunchTarget,
+    status_path: &std::path::Path,
+) -> Result<Command, i32> {
+    use std::process::Stdio;
+
+    use aero_ipc::RecoveryLaunchTarget;
+
+    let mut cmd = match target {
+        RecoveryLaunchTarget::MacOsAppBundle(bundle) => {
+            if !bundle.is_absolute() {
+                eprintln!(
+                    "ERROR: refusing non-absolute macOS app bundle path '{}'",
+                    bundle.display()
+                );
+                return Err(ExitCode::Error.as_i32());
+            }
+            let mut c = Command::new("/usr/bin/open");
+            c.args(["-g", "-n", "-W"])
+                .arg(bundle)
+                .args(["--args", "--recover-only", "--status-file"])
+                .arg(status_path);
+            c
+        }
+        RecoveryLaunchTarget::DaemonBinary(bin) => {
+            let mut c = Command::new(bin);
+            c.args(["--recover-only", "--status-file"]).arg(status_path);
+            c
+        }
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
+#[cfg(unix)]
 fn run_local_recover_windows_unix() -> i32 {
     use std::io::ErrorKind;
     use std::path::PathBuf;
-    use std::process::Stdio;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use aero_ipc::unix_sec::{
         read_private_file_0600_bounded, resolve_current_user_home_dir, resolve_private_state_dir,
     };
-    use aero_ipc::{
-        MAX_RECOVERY_STATUS_BYTES, RecoveryLaunchTarget, RecoveryStatusReport,
-        resolve_cli_recovery_launch,
-    };
+    use aero_ipc::{MAX_RECOVERY_STATUS_BYTES, RecoveryStatusReport, resolve_cli_recovery_launch};
 
     struct StatusFileGuard(PathBuf);
     impl Drop for StatusFileGuard {
@@ -272,39 +343,19 @@ fn run_local_recover_windows_unix() -> i32 {
     let _ = std::fs::remove_file(&status_path);
     let _guard = StatusFileGuard(status_path.clone());
 
-    let exe = std::env::current_exe().ok();
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty() && std::path::Path::new(v).is_absolute())
         .map(PathBuf::from)
         .or_else(|| resolve_current_user_home_dir().ok());
     let target = resolve_cli_recovery_launch(exe.as_deref(), home.as_deref());
 
-    let mut cmd = match &target {
-        RecoveryLaunchTarget::MacOsAppBundle(bundle) => {
-            if !bundle.is_absolute() {
-                eprintln!(
-                    "ERROR: refusing non-absolute macOS app bundle path '{}'",
-                    bundle.display()
-                );
-                return ExitCode::Error.as_i32();
-            }
-            let mut c = Command::new("/usr/bin/open");
-            c.args(["-g", "-n", "-W"])
-                .arg(bundle)
-                .args(["--args", "--recover-only", "--status-file"])
-                .arg(&status_path);
-            c
-        }
-        RecoveryLaunchTarget::DaemonBinary(bin) => {
-            let mut c = Command::new(bin);
-            c.args(["--recover-only", "--status-file"])
-                .arg(&status_path);
-            c
-        }
+    let mut cmd = match build_recovery_command(&target, &status_path) {
+        Ok(c) => c,
+        Err(code) => return code,
     };
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,

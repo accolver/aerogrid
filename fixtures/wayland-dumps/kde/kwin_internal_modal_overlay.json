@@ -1,0 +1,15 @@
+{
+  "snapshot": {
+    "compositor": "kde_kwin",
+    "app_id": "kwin_wayland",
+    "title": "AeroGrid Mode",
+    "window_type": "normal",
+    "is_internal_window": true,
+    "is_normal_window": true,
+    "frame_width": 320,
+    "frame_height": 48
+  },
+  "expected_base_decision": "Ignore",
+  "expected_effective_decision": "Ignore",
+  "expected_canonical_app_id": "kwin_wayland"
+}

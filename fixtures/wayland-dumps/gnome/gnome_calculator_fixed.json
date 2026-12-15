@@ -1,0 +1,20 @@
+{
+  "snapshot": {
+    "compositor": "gnome_mutter",
+    "app_id": "org.gnome.Calculator.desktop",
+    "title": "Calculator",
+    "window_type": "normal",
+    "allows_resize": false,
+    "size_bounds": {
+      "min_width": 360,
+      "min_height": 480,
+      "max_width": 360,
+      "max_height": 480
+    },
+    "frame_width": 360,
+    "frame_height": 480
+  },
+  "expected_base_decision": "Float",
+  "expected_effective_decision": "Float",
+  "expected_canonical_app_id": "org.gnome.Calculator"
+}

@@ -1,0 +1,53 @@
+# Maintainer: AeroGrid Contributors <https://github.com/accolver/aerogrid>
+pkgname=aerogrid
+pkgver=0.5.0
+pkgrel=1
+pkgdesc="Cross-platform Rust tiling window manager mimicking AeroSpace (X11 + GNOME/KDE Wayland)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/accolver/aerogrid"
+license=('MIT' 'Apache-2.0')
+depends=('gcc-libs' 'glibc')
+optdepends=(
+    'wireplumber: PipeWire volume control (wpctl)'
+    'libpulse: PulseAudio volume control fallback (pactl)'
+    'gnome-shell: GNOME 46-51 Wayland bridge support'
+    'kwin: KDE Plasma 6 Wayland bridge support'
+)
+makedepends=('cargo')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release --bin aerospace --bin aerospaced
+}
+
+package() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    install -Dm755 target/release/aerospace "${pkgdir}/usr/bin/aerospace"
+    install -Dm755 target/release/aerospaced "${pkgdir}/usr/bin/aerospaced"
+    install -Dm644 packaging/linux/aerospace.desktop "${pkgdir}/usr/share/xsessions/aerospace.desktop"
+    install -Dm644 packaging/linux/aerospace-rs.service "${pkgdir}/usr/lib/systemd/user/aerospace-rs.service"
+
+    # GNOME Shell 46-51 Wayland bridge
+    local gnome_dir="${pkgdir}/usr/share/gnome-shell/extensions/aerospace-rs@aerospace-rs.io"
+    install -Dm644 bridges/gnome-shell/metadata.json "${gnome_dir}/metadata.json"
+    install -Dm644 bridges/gnome-shell/compat.js "${gnome_dir}/compat.js"
+    install -Dm644 bridges/gnome-shell/protocol.js "${gnome_dir}/protocol.js"
+    install -Dm644 bridges/gnome-shell/extension.js "${gnome_dir}/extension.js"
+
+    # KDE Plasma 6 KWin Wayland bridge
+    local kwin_dir="${pkgdir}/usr/share/kwin/scripts/aerospace-rs"
+    install -Dm644 bridges/kwin-plasma6/metadata.json "${kwin_dir}/metadata.json"
+    install -Dm644 bridges/kwin-plasma6/contents/ui/main.qml "${kwin_dir}/contents/ui/main.qml"
+
+    install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

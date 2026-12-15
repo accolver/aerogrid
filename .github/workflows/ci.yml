@@ -34,9 +34,9 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Install Xvfb & xrandr (Linux L5 E2E)
+      - name: Install Xvfb, xrandr & dbus-run-session (Linux L5 E2E)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb x11-xserver-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb x11-xserver-utils dbus
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Clippy default features (-D warnings)
@@ -55,13 +55,20 @@ jobs:
         run: cargo test --locked --workspace --all-targets --all-features
       - name: Doc tests
         run: cargo test --locked --workspace --doc --all-features
-      - name: Linux binary dynamic-link audit (zero libxcb / libxkbcommon)
+      - name: GNOME Shell bridge JS syntax & unit tests
+        if: runner.os == 'Linux'
+        run: |
+          node --check bridges/gnome-shell/protocol.js
+          node --check bridges/gnome-shell/compat.js
+          node --check bridges/gnome-shell/extension.js
+          node --test bridges/gnome-shell/test/protocol_and_compat.test.mjs
+      - name: Linux binary dynamic-link audit (zero libxcb / libxkbcommon / libdbus-1 / libpulse / libwayland-client)
         if: runner.os == 'Linux'
         run: |
           cargo build --locked --bin aerospaced
           DYN="$(readelf -d target/debug/aerospaced)"
-          if printf '%s\n' "$DYN" | grep -E 'libxcb|libxkbcommon'; then
-            echo "ERROR: aerospaced must not dynamically link libxcb or libxkbcommon"
+          if printf '%s\n' "$DYN" | grep -E 'libxcb|libxkbcommon|libdbus-1|libpulse|libwayland-client'; then
+            echo "ERROR: aerospaced must not dynamically link libxcb, libxkbcommon, libdbus-1, libpulse, or libwayland-client"
             exit 1
           fi
       - name: macOS bundle staging, inside-out codesign & otool -L linking audit
