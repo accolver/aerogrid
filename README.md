@@ -219,6 +219,18 @@ A **5-layer verification pyramid** runs continuously in CI so platform backends 
 
 ## 8. Versioned Roadmap (`v0.1.0` → `v1.0.0`)
 
+### Outstanding validation work
+
+- [ ] **P0 macOS recovery:** Run the [authorized Aqua trials](MACOS_TODO.md) on the revised recovery candidate, starting with refused restoration. Repeat the baseline crash and everyday suites on that same build.
+- [ ] **P1 macOS:** Complete the [daily-driver checklist](MACOS_TODO.md), including mixed-DPI hotplug, physical shortcuts, real apps and release-build profiling.
+- [ ] **P1 Linux:** Extend Xvfb, GNOME 46 and KWin 6.3 coverage to interactive X11 and additional compositor versions. Test physical shortcuts, GTK and Qt apps, lock/unlock, suspend/resume and bridge restarts. Verify focus and window visibility independently after each transition.
+- [ ] **P1 Linux displays:** Exercise mixed-scale monitors, primary-display changes and unplug/reconnect with parked windows. Crash while a display is absent and verify all windows are reachable without moving visible controls.
+- [ ] **Release readiness:** Record tested revisions, session versions and sanitized results for 24-hour soaks, extended fuzzing and release performance against [TDD §12](TDD.md). Resolve P0/P1 findings before release sign-off.
+
+Windows work is paused. The cross-platform release gates below still apply.
+
+### Milestones
+
 Rollout strictly follows **macOS first → Linux second → Windows third**, while keeping the pure core, config parser, fuzzers, and mock verification suite compiling and green on all three OSes from `v0.1.0`.
 
 | Version | Milestone | Scope & Key Features | Release / Verification Gate |
