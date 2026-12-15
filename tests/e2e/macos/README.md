@@ -155,3 +155,9 @@ replays a private copy of the genuine journal via the signed recovery app.
 No replay may write a restore frame. The fixture checks exact frames and
 unchanged move and resize counters. The test resumes the child in a finally
 block. The terminated case tests dead processes. It does not force PID reuse.
+
+Before replay, a separate session makes only its new private journal directory
+read-only, verifies file creation fails, and requests another hide. Ten fresh
+AppKit observations must show the existing journal and both window frames
+unchanged. The harness restores permissions in a finally block and requires a
+newer two-entry journal and both parked frames after writes resume.

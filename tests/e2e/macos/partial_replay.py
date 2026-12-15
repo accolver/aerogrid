@@ -6,7 +6,76 @@ import signal
 import subprocess
 import sys
 
-from daily import Session, cancel, foreground, require, wait
+from daily import Session, at_corner, cancel, foreground, near, partition, require, wait
+
+
+def blocked_replace(s):
+    # Only the trial's new journal directory changes permissions. Reports,
+    # socket and configuration must stay writable throughout this check.
+    folder = s.work / "wal"
+    folder.mkdir(mode=0o700)
+    s.wal = folder / "recovery.json"
+    s.start()
+    manager, fixture = s.children
+    moved, left = s.tiles(2, 1)
+    s.cli("move-node-to-workspace", "--window-id", s.ids[moved], "--focus-follows-window", "2")
+
+    def covered(doc, ids):
+        return (doc["daemon_pid"] == manager.pid and len(doc["entries"]) == len(ids)
+                and {e["handle"] for e in doc["entries"]} == ids
+                and all(e["pid"] == fixture.pid and e["hide_method"] == "CornerPark"
+                        and at_corner(s.frames[e["handle"]], s.area, e["parked_corner_pos"],
+                                      s.records[e["handle"]]["titleBar"]) for e in doc["entries"]))
+
+    s.observe("one parked sibling", lambda:
+              near(s.frames[moved], partition(s.area, 1, 1)[0])
+              and covered(json.loads(s.wal.read_bytes()), {left}))
+    raw = s.wal.read_bytes()
+    first = json.loads(raw)
+    require(covered(first, {left}), "lost first record")
+    frames = s.frames.copy()
+    counts = {n: (w["moves"], w["resizes"]) for n, w in s.records.items()}
+
+    def preserved():
+        # Missing WAL is a failure even if a later sample sees it again.
+        try:
+            intact = s.wal.read_bytes() == raw
+        except OSError as error:
+            raise AssertionError("lost existing journal") from error
+        require(intact and s.frames == frames and all(
+            (w["moves"], w["resizes"]) == counts[n] for n, w in s.records.items()),
+            "blocked replacement changed journal or native windows")
+        return True
+
+    try:
+        folder.chmod(0o500)
+        try:
+            (folder / "probe").touch(exist_ok=False)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("directory remained writable")
+        s.cli("workspace", "3")
+        require(s.cli("list-workspaces", "--focused", "--format", "%{workspace}") == "3",
+                "workspace switch failed")
+        # Ten fresh 100 ms observations extend beyond the coordinator WAL timeout.
+        for _ in range(5):
+            s.observe("protected existing record and visible window", preserved)
+        s.cli("workspace", "2")
+        s.observe("original workspace visible", lambda: s.frames == frames)
+    finally:
+        folder.chmod(0o700)
+    s.cli("workspace", "3")
+
+    def replaced():
+        doc = json.loads(s.wal.read_bytes())
+        return (covered(doc, {left, moved}) and doc["wal_seq"] > first["wal_seq"]
+                and first["entries"][0] in doc["entries"])
+
+    s.observe("both windows covered after writes resume", replaced)
+    s.cli("workspace", "2")
+    s.observe("only the parked sibling remains journaled after return", lambda:
+              s.frames == frames and covered(json.loads(s.wal.read_bytes()), {left}))
 
 
 def trial(s):
@@ -111,8 +180,12 @@ def trial(s):
 if __name__ == "__main__":
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, cancel)
-    session = Session(*(Path(arg).resolve() for arg in sys.argv[1:]))
-    try:
-        trial(session)
-    finally:
-        session.shutdown()
+    work, binary, fixture = (Path(arg).resolve() for arg in sys.argv[1:])
+    for name, scenario in (("write", blocked_replace), ("replay", trial)):
+        folder = work / name
+        folder.mkdir(mode=0o700)
+        session = Session(folder, binary, fixture)
+        try:
+            scenario(session)
+        finally:
+            session.shutdown()
