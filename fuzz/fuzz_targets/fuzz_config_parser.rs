@@ -37,6 +37,7 @@ fuzz_target!(|data: &[u8]| {
                 work_area: Rect::new(0, 25, 1440, 875),
                 coord_space: CoordSpace::Logical,
                 scale_factor: 2.0,
+                appkit_screen_index: None,
                 tiling_height_inset: 1,
             },
             MonitorInfo {
@@ -47,6 +48,7 @@ fuzz_target!(|data: &[u8]| {
                 work_area: Rect::new(1440, 0, 2560, 1440),
                 coord_space: CoordSpace::Physical,
                 scale_factor: 1.5,
+                appkit_screen_index: None,
                 tiling_height_inset: 0,
             },
         ];

@@ -138,6 +138,7 @@ fn to_monitor_info(m: &ScenarioMonitor) -> MonitorInfo {
         coord_space: CoordSpace::Logical,
         scale_factor: 1.0,
         // Match macOS upstream `layoutRecursive.swift:12` (`height - 1`).
+        appkit_screen_index: None,
         tiling_height_inset: 1,
     }
 }
@@ -315,6 +316,7 @@ fn build_scenario_monitors(scenario: &OracleScenario) -> Vec<MonitorInfo> {
                     work_area: Rect::new(0, 0, 1920, 1080),
                     coord_space: CoordSpace::Logical,
                     scale_factor: 1.0,
+                    appkit_screen_index: None,
                     tiling_height_inset: 1,
                 }]
             },

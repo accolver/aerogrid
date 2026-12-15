@@ -84,6 +84,7 @@ mod tests {
             work_area: Rect::new(x, 0, w, h),
             coord_space,
             scale_factor: scale,
+            appkit_screen_index: None,
             tiling_height_inset: inset,
         }
     }

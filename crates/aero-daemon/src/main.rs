@@ -1491,6 +1491,7 @@ async fn run_wayland_daemon_async(
         work_area: Rect::new(0, 0, 1920, 1080),
         coord_space: CoordSpace::Logical,
         scale_factor: 1.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     }];
 
@@ -1906,6 +1907,7 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
             work_area: Rect::new(0, 0, 1920, 1080),
             coord_space: CoordSpace::Logical,
             scale_factor: 1.0,
+            appkit_screen_index: None,
             tiling_height_inset: 0,
         }],
         read_only: flags.read_only,

@@ -694,6 +694,7 @@ fn aerospaced_wayland_cli_install_bridge_autodetect_and_fifo_sink_on_tokio() {
             work_area: Rect::new(0, 0, 1920, 1080),
             coord_space: CoordSpace::Logical,
             scale_factor: 1.0,
+            appkit_screen_index: None,
             tiling_height_inset: 0,
         };
         let handle = DaemonHandle::spawn_with_clock_origin_and_options(

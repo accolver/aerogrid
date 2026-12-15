@@ -110,6 +110,9 @@ pub fn normalize_macos_monitors(raw: &[RawMacOsDisplay]) -> Vec<MonitorInfo> {
                 work_area,
                 coord_space: CoordSpace::Logical,
                 scale_factor: scale,
+                appkit_screen_index: u32::try_from(idx + 1)
+                    .ok()
+                    .and_then(std::num::NonZeroU32::new),
                 tiling_height_inset: 1,
             }
         })
@@ -294,6 +297,7 @@ mod tests {
             work_area,
             coord_space: CoordSpace::Logical,
             scale_factor: 2.0,
+            appkit_screen_index: None,
             tiling_height_inset: 1,
         }
     }

@@ -255,6 +255,7 @@ Runs on every workspace after every command and every refresh:
 
 1. **Unified Coordinate-Space Scaling (`aero-core` owns ALL scaling!):**
    - `MonitorInfo` carries `coord_space: CoordSpace::{Logical, Physical}`, `scale_factor: f64`, and `tiling_height_inset: u32` (`1` on macOS, `0` on Linux/Windows).
+   - Preserve the one-based `NSScreen.screens` index in `MonitorInfo.appkit_screen_index` before spatial sorting. Refresh it with every topology snapshot. Only `%{monitor-appkit-nsscreen-screens-id}` uses this value, falling back to spatial order when absent. Monitor selectors and `%{monitor-id}` retain spatial order.
    - `unit_scale = match monitor.coord_space { Logical => 1.0, Physical => monitor.scale_factor }`.
    - Every user-configured length (`gaps.{inner,outer}.*`, `accordion-padding`, `resize` units, `min_tile_px = round(32.0 * unit_scale)`, `5pt` mouse drag deadzone, and floating-window cross-monitor size transfers) scales uniformly by `unit_scale` inside `aero-core`.
    - Workspace physical tiling root starts at `work_area` minus scaled `outer_gaps`, subtracting `monitor.tiling_height_inset` **once** from root tiling physical height while leaving `virtual_rect`, `fullscreen`, `floating`, and `visible_rect` exact (`last_physical_rect == actual AX frame`).

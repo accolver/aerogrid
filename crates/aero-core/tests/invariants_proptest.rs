@@ -137,6 +137,7 @@ fn make_monitors(kind: u8) -> Vec<MonitorInfo> {
             work_area: Rect::new(0, 25, 1440, 875),
             coord_space: CoordSpace::Logical,
             scale_factor: 2.0,
+            appkit_screen_index: None,
             tiling_height_inset: 1,
         }],
         2 => vec![
@@ -148,6 +149,7 @@ fn make_monitors(kind: u8) -> Vec<MonitorInfo> {
                 work_area: Rect::new(-1920, 0, 1920, 1040),
                 coord_space: CoordSpace::Physical,
                 scale_factor: 1.0,
+                appkit_screen_index: None,
                 tiling_height_inset: 0,
             },
             MonitorInfo {
@@ -158,6 +160,7 @@ fn make_monitors(kind: u8) -> Vec<MonitorInfo> {
                 work_area: Rect::new(0, 0, 2560, 1400),
                 coord_space: CoordSpace::Physical,
                 scale_factor: 1.5,
+                appkit_screen_index: None,
                 tiling_height_inset: 0,
             },
         ],
@@ -171,6 +174,7 @@ fn make_monitors(kind: u8) -> Vec<MonitorInfo> {
                 work_area: Rect::new(0, -1080, 1920, 1080),
                 coord_space: CoordSpace::Logical,
                 scale_factor: 2.0,
+                appkit_screen_index: None,
                 tiling_height_inset: 1,
             },
             MonitorInfo {
@@ -181,6 +185,7 @@ fn make_monitors(kind: u8) -> Vec<MonitorInfo> {
                 work_area: Rect::new(0, 0, 1920, 1040),
                 coord_space: CoordSpace::Physical,
                 scale_factor: 1.25,
+                appkit_screen_index: None,
                 tiling_height_inset: 0,
             },
         ],

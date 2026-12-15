@@ -34,6 +34,7 @@ fn test_monitor(id: &str, x: i32, w: i32, h: i32, scale: f64) -> MonitorInfo {
         work_area: Rect::new(x, 0, w, h),
         coord_space: CoordSpace::Logical,
         scale_factor: scale,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     }
 }
@@ -1717,6 +1718,7 @@ async fn runtime_reload_config_dynamically_starts_and_stops_auto_reload_watcher(
                 work_area: Rect::new(0, 0, 1920, 1080),
                 coord_space: CoordSpace::Logical,
                 scale_factor: 1.0,
+                appkit_screen_index: None,
                 tiling_height_inset: 0,
             }],
             read_only: false,
@@ -2509,6 +2511,7 @@ async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_resto
                 work_area: Rect::new(0, 25, 1920, 1055),
                 coord_space: CoordSpace::Logical,
                 scale_factor: 2.0,
+                appkit_screen_index: None,
                 tiling_height_inset: 1,
             }],
             read_only: false,
@@ -5698,6 +5701,7 @@ fn v04_x11_native_fullscreen_hides_with_wal_and_preserves_background_fullscreen(
         work_area: Rect::new(0, 32, 1920, 1048),
         coord_space: CoordSpace::Physical,
         scale_factor: 1.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let mut brain = DaemonBrain::new(
@@ -5865,6 +5869,7 @@ fn v04_x11_ewmh_desktops_workarea_external_requests_and_minimized_targeting() {
         work_area: Rect::new(0, 28, 1920, 1052),
         coord_space: CoordSpace::Physical,
         scale_factor: 1.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let mut brain = DaemonBrain::new(
@@ -6027,6 +6032,7 @@ fn v04_x11_ewmh_desktops_workarea_external_requests_and_minimized_targeting() {
         work_area: Rect::new(1920, 0, 1920, 1080),
         coord_space: CoordSpace::Physical,
         scale_factor: 1.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let t = clock.advance_ms(1);
@@ -6224,6 +6230,7 @@ fn v04_x11_user_drag_pointer_swap_and_ungated_use_physical_preset_propagation() 
         work_area: Rect::new(0, 0, 1920, 1080),
         coord_space: CoordSpace::Physical,
         scale_factor: 1.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let mut brain = DaemonBrain::new(
@@ -6381,6 +6388,7 @@ fn v04_post_review_drag_hide_minimize_readonly_lock_and_minimized_floating() {
         work_area: Rect::new(0, 0, 1920, 1080),
         coord_space: CoordSpace::Physical,
         scale_factor: 1.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let mut brain = DaemonBrain::new(
@@ -6759,6 +6767,7 @@ fn l4_wayland_bridge_reconnected_lock_unlock_prunes_closed_and_rehides_inactive_
         work_area: Rect::new(0, 32, 1920, 1048),
         coord_space: CoordSpace::Logical,
         scale_factor: 2.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let parsed = parse_config_str(
@@ -6875,6 +6884,7 @@ fn l4_wayland_xwayland_logical_tolerance_and_500ms_async_configure_deadline() {
         work_area: Rect::new(0, 0, 1920, 1080),
         coord_space: CoordSpace::Logical,
         scale_factor: 2.0,
+        appkit_screen_index: None,
         tiling_height_inset: 0,
     };
     let mut brain = DaemonBrain::new(
@@ -7479,4 +7489,40 @@ fn mac_repeat_claims_only_live_resize_once_and_never_unlocks() {
     assert!(h.brain.world().is_lock_frozen());
     assert_eq!(widths(&h), [956, 964]);
     h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
+fn appkit_screen_index_survives_spatial_sort_and_refresh() {
+    use aero_backend_macos::{AppKitRect, RawMacOsDisplay, normalize_macos_monitors};
+    let screen = |cg_display_id, x| {
+        let frame = AppKitRect::new(x, 0.0, 1440.0, 900.0);
+        RawMacOsDisplay {
+            cg_display_id,
+            name: "Same Model".into(),
+            appkit_frame: frame,
+            appkit_visible_frame: frame,
+            backing_scale_factor: 2.0,
+        }
+    };
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let args = [
+        "list-monitors",
+        "--format",
+        "%{monitor-id}|%{monitor-appkit-nsscreen-screens-id}|%{monitor-is-main}",
+    ];
+    assert_eq!(h.run_ipc_sync(&args).stdout.trim(), "1|1|true");
+    let mut raw = [screen(88, 0.0), screen(42, -1440.0), screen(17, 1440.0)];
+    for (epoch, expected) in [
+        (1, "1|2|false\n2|1|true\n3|3|false"),
+        (2, "1|3|false\n2|1|true\n3|2|false"),
+    ] {
+        let monitors = normalize_macos_monitors(&raw);
+        h.brain
+            .push_platform_event(PlatformEvent::MonitorTopologyChanged { epoch, monitors });
+        h.brain.drain_all(h.clock.advance_ms(1));
+        let reply = h.run_ipc_sync(&args);
+        assert_eq!(reply.exit_code, 0);
+        assert_eq!(reply.stdout.trim(), expected);
+        raw.swap(1, 2);
+    }
 }
