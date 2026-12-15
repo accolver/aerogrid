@@ -3152,13 +3152,12 @@ impl X11Worker {
         }
 
         for win in to_remap {
-            if self
+            let attrs = self
                 .conn
                 .get_window_attributes(win)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_none()
-            {
+                .map_err(ReplyError::from)
+                .and_then(x11rb::cookie::Cookie::reply);
+            if crate::icccm::restore_map_state(attrs, &mut summary).is_none() {
                 continue;
             }
             set_wm_state(self.conn.as_ref(), &self.atoms, win, WM_STATE_NORMAL);

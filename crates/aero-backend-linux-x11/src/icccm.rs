@@ -1072,6 +1072,24 @@ pub fn format_x11_debug_info(info: &InspectedX11Window) -> String {
     )
 }
 
+pub(crate) fn restore_map_state(
+    reply: Result<x11rb::protocol::xproto::GetWindowAttributesReply, x11rb::errors::ReplyError>,
+    summary: &mut RestoreSummary,
+) -> Option<MapState> {
+    match reply {
+        Ok(attrs) => Some(attrs.map_state),
+        Err(x11rb::errors::ReplyError::X11Error(e))
+            if e.error_kind == x11rb::protocol::ErrorKind::Window =>
+        {
+            None
+        }
+        Err(_) => {
+            summary.failed += 1;
+            None
+        }
+    }
+}
+
 pub(crate) fn map_and_verify(conn: &RustConnection, win: Window) -> bool {
     conn.map_window(win).is_ok_and(|c| c.check().is_ok())
         && conn
@@ -1092,23 +1110,16 @@ pub(crate) fn needs_wal_restore(
     summary: &mut RestoreSummary,
 ) -> bool {
     use x11rb::errors::ReplyError;
-    let attrs = match conn
+    let attrs = conn
         .get_window_attributes(win)
         .map_err(ReplyError::from)
-        .and_then(x11rb::cookie::Cookie::reply)
-    {
-        Ok(attrs) => attrs,
-        Err(ReplyError::X11Error(e)) if e.error_kind == x11rb::protocol::ErrorKind::Window => {
-            return false;
-        }
-        Err(_) => {
-            summary.failed += 1;
-            return false;
-        }
+        .and_then(x11rb::cookie::Cookie::reply);
+    let Some(map_state) = restore_map_state(attrs, summary) else {
+        return false;
     };
     let state = read_u32_prop(conn, win, atoms.WM_STATE, atoms.WM_STATE);
     if state == Some(WM_STATE_WITHDRAWN)
-        || (attrs.map_state == MapState::VIEWABLE
+        || (map_state == MapState::VIEWABLE
             && state != Some(WM_STATE_ICONIC)
             && !read_net_wm_state(conn, win, atoms).hidden)
     {
@@ -1198,6 +1209,15 @@ pub const fn is_managed_decision(decision: WindowDecision) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_transport_loss_is_not_a_vanished_window() {
+        let mut summary = RestoreSummary::default();
+        let lost = x11rb::errors::ConnectionError::IoError(std::io::ErrorKind::BrokenPipe.into());
+        assert_eq!(restore_map_state(Err(lost.into()), &mut summary), None);
+        assert_eq!(summary.failed, 1);
+        assert!(!summary.all_restored());
+    }
 
     #[test]
     fn wm_class_preserves_empty_instance_slot() {
