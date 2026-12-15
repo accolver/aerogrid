@@ -105,3 +105,15 @@ only. Physical shortcuts and macOS Spaces require separate checks.
 A group failure is recorded before the next isolated group. A session change,
 unexpected process exit or failed cleanup stops the run. The log and private
 artifacts are retained on failure. The default crash scenario remains separate.
+
+## Stalled workspace return
+
+Run `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --stalled-unhide`
+in the same isolated environment. The harness verifies that truncated and
+checksum-invalid copies fail verification without modifying the live journal.
+It then stops one of two fixture processes, returns to workspace 1 and waits
+for the responsive pair to return and leave the journal. It kills the daemon,
+checks the stopped pair still has recovery records, resumes that fixture and
+requires all four original frames and journal cleanup. This measures the final
+state. A queued AX write may complete on resume, and frame samples cannot rule
+out transient movement between observations.
