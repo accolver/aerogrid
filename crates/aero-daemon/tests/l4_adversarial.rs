@@ -7332,3 +7332,73 @@ fn l4_wayland_fullscreen_floating_restores_float_bridge_reconnect_batches_and_st
     );
     brain.world().assert_invariants(true, true);
 }
+
+#[test]
+fn macos_fullscreen_exit_inserts_after_remaining_mru_tile() {
+    for interleave_float in [false, true] {
+        check_fullscreen_return(interleave_float);
+    }
+}
+
+fn check_fullscreen_return(interleave_float: bool) {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let ids = [1, 2, 3, 4].map(|handle| h.spawn_window(handle, 100, "Tile"));
+    let frames = |h: &L4Harness| {
+        let world = h.brain.world();
+        ids.map(|id| {
+            let Some(wk) = world.window_by_id(id) else {
+                panic!("missing tile")
+            };
+            world.windows()[wk].last_physical_rect
+        })
+    };
+    let mut focus = vec![ids[0], ids[1]];
+    if interleave_float {
+        let float = h.spawn_window(5, 101, "Float");
+        assert_eq!(
+            h.run_ipc_sync(&["layout", "--window-id", &float.0.to_string(), "floating"])
+                .exit_code,
+            0
+        );
+        focus.insert(1, float);
+    }
+    for id in focus {
+        assert_eq!(
+            h.run_ipc_sync(&["focus", "--window-id", &id.0.to_string()])
+                .exit_code,
+            0
+        );
+    }
+    let before = frames(&h);
+    assert!(before.iter().all(Option::is_some));
+    for fullscreen in [true, false, false] {
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowStateChanged {
+                handle: PlatformWindowHandle(2),
+                is_native_fullscreen: Some(fullscreen),
+                is_minimized: None,
+                is_app_hidden: None,
+                at,
+            });
+        h.brain.drain_all(at);
+        h.brain.world().assert_invariants(true, true);
+        let world = h.brain.world();
+        let Some(wk) = world.window_by_id(ids[1]) else {
+            panic!("missing fullscreen target")
+        };
+        if fullscreen {
+            assert!(matches!(
+                world.windows()[wk].placement(),
+                aero_core::WindowPlacement::NativeFullscreen { .. }
+            ));
+            assert_eq!(frames(&h)[1], None);
+        } else {
+            assert!(matches!(
+                world.windows()[wk].placement(),
+                aero_core::WindowPlacement::Tiling { .. }
+            ));
+            assert_eq!(frames(&h), before);
+        }
+    }
+}

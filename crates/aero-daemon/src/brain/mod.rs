@@ -28,7 +28,7 @@ use aero_cli_args::{
 use aero_config::{SynthesizedConfig, TargetProfile};
 use aero_core::{
     DragResizeSnapshot, DragSide, Manageability, MruPolicy, NewWindowSpec, Orientation,
-    RestorePlacement, TitleHydrationState, UnmanageableReason, WindowId, WindowKey,
+    RestorePlacement, TilingChild, TitleHydrationState, UnmanageableReason, WindowId, WindowKey,
     WindowPlacement, WorkspaceKey, WorldState,
 };
 use aero_ipc::subscribe::SubscriberHub;
@@ -1682,13 +1682,7 @@ impl DaemonBrain {
                         .world
                         .window_workspace(wk)
                         .unwrap_or(self.world.global_focus().workspace);
-                    let restored = restored_placement_for(&self.world, wk, cur_ws);
-                    let _ = self.world.set_window_placement(
-                        wk,
-                        restored,
-                        None,
-                        MruPolicy::PreservePosition,
-                    );
+                    self.restore_fullscreen(wk, cur_ws, MruPolicy::PreservePosition);
                 } else if !info.is_minimized
                     && matches!(cur_placement, WindowPlacement::NativeMinimized { .. })
                 {
@@ -2252,10 +2246,7 @@ impl DaemonBrain {
         {
             self.last_dispatched_rects.remove(&handle);
             self.last_dispatched_floating.remove(&handle);
-            let placement = restored_placement_for(&self.world, wk, cur_ws);
-            let _ = self
-                .world
-                .set_window_placement(wk, placement, None, MruPolicy::PromoteToFront);
+            self.restore_fullscreen(wk, cur_ws, MruPolicy::PromoteToFront);
         } else if is_minimized == Some(false)
             && matches!(cur_placement, WindowPlacement::NativeMinimized { .. })
         {
@@ -3848,6 +3839,27 @@ impl DaemonBrain {
         }
     }
 
+    fn restore_fullscreen(&mut self, wk: WindowKey, ws: WorkspaceKey, policy: MruPolicy) {
+        let placement = restored_placement_for(&self.world, wk, ws);
+        // AeroSpace a35cf19 MacWindow.swift:247 unbinds the fullscreen leaf
+        // before looking up the remaining MRU leaf. Never cache a parent across
+        // a Space transition: normalization can remove or reparent it.
+        let insertion = (self.profile == TargetProfile::MacOs
+            && matches!(placement, WindowPlacement::Tiling { .. }))
+        .then(|| fullscreen_insertion(&self.world, wk, ws))
+        .flatten();
+        if let Some((parent, index)) = insertion {
+            self.world.set_window_placement(
+                wk,
+                WindowPlacement::Tiling { parent },
+                Some(index),
+                policy,
+            );
+            return;
+        }
+        self.world.set_window_placement(wk, placement, None, policy);
+    }
+
     fn reconcile_native_window_placement(
         &mut self,
         window_key: WindowKey,
@@ -3935,9 +3947,12 @@ impl DaemonBrain {
             if clear_geo_fsm && !self.hidden_handles.contains(&live_handle) {
                 self.geometry_fsm.remove_handle(live_handle);
             }
-            let _ = self
-                .world
-                .set_window_placement(window_key, placement, None, mru);
+            if matches!(op, NativeWindowStateOp::SetFullscreen(_)) && !active {
+                self.restore_fullscreen(window_key, cur_ws, mru);
+            } else {
+                self.world
+                    .set_window_placement(window_key, placement, None, mru);
+            }
         }
         self.emit_layout_plan();
         self.publish_state_diff_events();
@@ -4635,6 +4650,41 @@ const fn restore_kind_for(placement: WindowPlacement) -> RestorePlacement {
         | WindowPlacement::NativeHiddenApp { restore_to, .. } => restore_to,
         WindowPlacement::Popup => RestorePlacement::Reclassify,
     }
+}
+
+fn fullscreen_insertion(
+    world: &WorldState,
+    returning: WindowKey,
+    ws: WorkspaceKey,
+) -> Option<(aero_core::ContainerKey, usize)> {
+    fn recent_leaf(world: &WorldState, parent: aero_core::ContainerKey) -> Option<TilingChild> {
+        world
+            .containers()
+            .get(parent)?
+            .mru_order()
+            .iter()
+            .find_map(|&child| match child {
+                TilingChild::Container(nested) => recent_leaf(world, nested),
+                TilingChild::Window(_) => Some(child),
+            })
+    }
+
+    let workspace = &world.workspaces()[ws];
+    // The returning tile promoted its branch before fullscreen. An older
+    // floating window in the flat history must not mask that branch. A
+    // newly focused float, however, has no tiling parent.
+    let recent = *workspace.mru_windows().first()?;
+    if recent != returning
+        && !matches!(
+            world.windows()[recent].placement(),
+            WindowPlacement::Tiling { .. }
+        )
+    {
+        return None;
+    }
+    let leaf = recent_leaf(world, workspace.root_tiling())?;
+    let (parent, index) = world.nearest_alive_tiling_parent(leaf)?;
+    Some((parent, index + 1))
 }
 
 fn restored_placement_for(world: &WorldState, wk: WindowKey, ws: WorkspaceKey) -> WindowPlacement {
