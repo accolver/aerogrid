@@ -1283,10 +1283,14 @@ fn register_main_thread_observers(
     let mouse_down_monitor = {
         let eng_ref = Arc::clone(engine);
         let height_ref = Arc::clone(primary_screen_height);
-        let block = RcBlock::new(move |_ev: NonNull<NSEvent>| {
+        let block = RcBlock::new(move |ev: NonNull<NSEvent>| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let pt = current_mouse_point_top_left(&height_ref);
-                eng_ref.on_left_mouse_down(pt);
+                // SAFETY: AppKit supplies a non-null event valid for this main-thread
+                // callback. Read its flags synchronously without retaining it or
+                // reentering the run loop; the callback catches Rust panics.
+                let flags = unsafe { ev.as_ref() }.modifierFlags();
+                eng_ref.on_left_mouse_down(pt, flags.contains(NSEventModifierFlags::Option));
             }));
         });
         NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &block)

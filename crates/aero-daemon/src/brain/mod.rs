@@ -112,6 +112,8 @@ pub enum PendingCoordinatorOp {
 #[derive(Debug, Clone)]
 pub(super) struct ActiveUserDrag {
     pub handle: PlatformWindowHandle,
+    pub native_start: Option<SimInstant>,
+    pub alt_move: bool,
     pub start_rect: Rect,
     pub last_observed_rect: Rect,
     pub h_snaps: Vec<DragResizeSnapshot>,
@@ -453,6 +455,8 @@ pub struct DaemonBrain {
     pub(super) left_mouse_down: bool,
     /// Monotonic timestamp of most recent `LeftMouseDown` for fast-click grace (`H4`).
     pub(super) last_left_mouse_down_at: Option<SimInstant>,
+    option_press: Option<Point>,
+    last_native_drag_end: Option<SimInstant>,
     /// Monotonic timestamp of most recent `LeftMouseUp` to mask late `bg_geometry` samples (`H1`).
     pub(super) last_left_mouse_up_at: Option<SimInstant>,
     /// Last tray menu snapshot pushed to backend (dirty-diff avoids redundant main-thread updates, `M3`).
@@ -581,6 +585,8 @@ impl DaemonBrain {
             active_user_drag: None,
             left_mouse_down: false,
             last_left_mouse_down_at: None,
+            option_press: None,
+            last_native_drag_end: None,
             last_left_mouse_up_at: None,
             last_tray_state: None,
             last_ewmh_desktops: None,
@@ -1482,23 +1488,40 @@ impl DaemonBrain {
                 self.advance_now(at);
                 self.handle_pointer_moved(point, hit, at);
             }
-            PlatformEvent::LeftMouseDown { point, at } => {
+            PlatformEvent::LeftMouseDown { point, alt, at } => {
                 self.advance_now(at);
-                self.handle_left_mouse_down(point, at);
+                self.handle_left_mouse_down(point, alt, at);
             }
             PlatformEvent::LeftMouseUp { point, at } => {
                 self.advance_now(at);
-                self.handle_left_mouse_up(point, at);
+                if self.last_left_mouse_down_at.is_none_or(|down| down <= at) {
+                    self.handle_left_mouse_up(point, at);
+                    self.option_press = None;
+                }
             }
             PlatformEvent::TrayAction { action, at } => {
                 self.advance_now(at);
                 self.handle_tray_action(action);
             }
-            PlatformEvent::UserDragStarted { handle, at } => {
+            PlatformEvent::UserDragStarted {
+                handle,
+                alt_move_start,
+                at,
+            } => {
                 self.advance_now(at);
-                // Capture pre-drag clamped rect BEFORE transitioning `GeometryEchoFsm` to `UserManipulating`.
-                self.begin_user_drag_tracking(handle, None);
-                self.geometry_fsm.on_user_drag_started(handle);
+                self.start_native_drag(handle, alt_move_start, at);
+            }
+            PlatformEvent::BridgeDragCancelled { at } => {
+                self.advance_now(at);
+                self.last_native_drag_end =
+                    Some(self.last_native_drag_end.map_or(at, |t| t.max(at)));
+                if self
+                    .active_user_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.native_start.is_some_and(|start| start <= at))
+                {
+                    self.abort_active_user_drag();
+                }
             }
             PlatformEvent::UserDragEnded {
                 handle,
@@ -1507,7 +1530,12 @@ impl DaemonBrain {
                 at,
             } => {
                 self.advance_now(at);
-                if self.geometry_fsm.on_user_drag_ended(handle, final_rect) {
+                self.last_native_drag_end =
+                    Some(self.last_native_drag_end.map_or(at, |t| t.max(at)));
+                if self.active_user_drag.as_ref().is_some_and(|drag| {
+                    drag.handle == handle && drag.native_start.is_some_and(|start| start <= at)
+                }) && self.geometry_fsm.on_user_drag_ended(handle, final_rect)
+                {
                     self.commit_user_drag(handle, final_rect, pointer);
                 }
             }
@@ -2108,6 +2136,7 @@ impl DaemonBrain {
         if !released.is_empty() {
             // Clear stale `left_mouse_down` if a prior `LeftMouseUp` was dropped (`H1`).
             self.left_mouse_down = false;
+            self.option_press = None;
         }
         for rel_h in released {
             if self
@@ -2377,7 +2406,17 @@ impl DaemonBrain {
         }
     }
 
-    fn handle_left_mouse_down(&mut self, point: Point, at: SimInstant) {
+    fn handle_left_mouse_down(&mut self, point: Point, alt: bool, at: SimInstant) {
+        if self.last_left_mouse_down_at.is_some_and(|last| last > at)
+            || self.last_left_mouse_up_at.is_some_and(|last| last > at)
+        {
+            return;
+        }
+        // A fresh press supersedes a gesture whose release was lost.
+        self.abort_active_user_drag();
+        self.option_press =
+            (alt && self.enabled && !self.read_only_daemon && !self.world.is_lock_frozen())
+                .then_some(point);
         self.last_pointer_pos = Some(point);
         self.left_mouse_down = true;
         self.last_left_mouse_down_at = Some(at);
@@ -2398,16 +2437,26 @@ impl DaemonBrain {
                 .window
                 .and_then(|wk| self.world.windows()[wk].platform_handle());
             if let Some(fh) = focused_handle {
-                if self.bg_geometry.get(&fh).is_some_and(|&(_, down, _)| down) {
+                if self
+                    .bg_geometry
+                    .get(&fh)
+                    .is_some_and(|&(_, down, observed)| {
+                        down && observed <= at
+                            && self
+                                .last_left_mouse_down_at
+                                .is_none_or(|press| observed >= press)
+                    })
+                {
                     if let Some((rect, _down, obs_at)) = self.bg_geometry.remove(&fh) {
                         self.advance_now(obs_at);
                         let tol = self.tolerance_for_handle(Some(fh));
+                        let baseline = self.geometry_fsm.clamped_observed_rect(fh);
                         if matches!(
                             self.geometry_fsm
                                 .on_geometry_observed(fh, rect, true, true, tol, obs_at),
                             GeometryObservationAction::EnterUserDrag
                         ) {
-                            self.begin_user_drag_tracking(fh, Some(rect));
+                            self.begin_user_drag_tracking(fh, Some(rect), baseline);
                         }
                     }
                 }
@@ -2416,10 +2465,21 @@ impl DaemonBrain {
 
         // Flush any queued `bg_geometry` for the actively dragged window first (`C1`).
         if let Some(drag_handle) = self.active_user_drag.as_ref().map(|d| d.handle) {
-            if let Some((rect, _down, obs_at)) = self.bg_geometry.remove(&drag_handle) {
+            if let Some((rect, _down, obs_at)) = self
+                .bg_geometry
+                .get(&drag_handle)
+                .copied()
+                .filter(|(_, _, obs)| *obs <= at)
+            {
+                self.bg_geometry.remove(&drag_handle);
                 self.advance_now(obs_at);
                 if let Some(drag) = self.active_user_drag.as_mut() {
-                    drag.last_observed_rect = rect;
+                    if self
+                        .last_left_mouse_down_at
+                        .is_none_or(|press| obs_at >= press)
+                    {
+                        drag.last_observed_rect = rect;
+                    }
                 }
             }
             let final_rect = self
@@ -2803,6 +2863,19 @@ impl DaemonBrain {
         for (handle, (rect, left_mouse_down, at)) in geom_items {
             did_work = true;
             self.advance_now(at);
+            // A compositor can report button-up geometry before its authoritative
+            // grab-end (including cancellation). Only that end can commit the move.
+            if self
+                .active_user_drag
+                .as_ref()
+                .is_some_and(|drag| drag.handle == handle && drag.native_start.is_some())
+                || (left_mouse_down && self.last_native_drag_end.is_some_and(|end| at <= end))
+                || self
+                    .last_left_mouse_down_at
+                    .is_some_and(|press| at < press && left_mouse_down)
+            {
+                continue;
+            }
             if !left_mouse_down {
                 // Recover from a dropped OS `LeftMouseUp` (`H1`).
                 self.left_mouse_down = false;
@@ -2824,6 +2897,7 @@ impl DaemonBrain {
                 .and_then(|wk| self.world.windows()[wk].platform_handle())
                 == Some(handle);
             let tol = self.tolerance_for_handle(Some(handle));
+            let baseline = self.geometry_fsm.clamped_observed_rect(handle);
             match self.geometry_fsm.on_geometry_observed(
                 handle,
                 rect,
@@ -2840,7 +2914,7 @@ impl DaemonBrain {
                     }
                 }
                 GeometryObservationAction::EnterUserDrag => {
-                    self.begin_user_drag_tracking(handle, Some(rect));
+                    self.begin_user_drag_tracking(handle, Some(rect), baseline);
                 }
                 GeometryObservationAction::CommitUserDrag { final_rect } => {
                     self.commit_user_drag(handle, final_rect, None);
@@ -2957,6 +3031,7 @@ impl DaemonBrain {
     }
 
     pub(super) fn abort_active_user_drag(&mut self) {
+        self.option_press = None;
         self.left_mouse_down = false;
         if let Some(drag) = self.active_user_drag.take() {
             if let Some(wk) = self.world.window_by_handle(drag.handle) {
@@ -2971,12 +3046,65 @@ impl DaemonBrain {
     fn abort_user_drag_for_handle(&mut self, handle: PlatformWindowHandle) {
         if self
             .active_user_drag
-            .take_if(|d| d.handle == handle)
-            .is_some()
+            .as_ref()
+            .is_some_and(|d| d.handle == handle)
         {
-            if let Some(wk) = self.world.window_by_handle(handle) {
-                self.world.set_window_user_manipulating(wk, false);
+            self.abort_active_user_drag();
+        }
+    }
+
+    fn can_drag(&self, wk: WindowKey) -> bool {
+        let win = &self.world.windows()[wk];
+        self.enabled
+            && !self.read_only_daemon
+            && !self.world.is_lock_frozen()
+            && !win.is_fullscreen
+            && win.is_focusable_inhabited()
+            && matches!(
+                win.placement(),
+                WindowPlacement::Tiling { .. } | WindowPlacement::Floating { .. }
+            )
+            && self
+                .world
+                .window_workspace(wk)
+                .is_some_and(|ws| self.world.is_workspace_visible(ws))
+    }
+
+    fn start_native_drag(
+        &mut self,
+        handle: PlatformWindowHandle,
+        alt_start: Option<Rect>,
+        at: SimInstant,
+    ) {
+        let Some(wk) = self.world.window_by_handle(handle) else {
+            return;
+        };
+        if self.last_native_drag_end.is_some_and(|end| at < end)
+            || !self.can_drag(wk)
+            || matches!(
+                self.geometry_fsm.state(handle),
+                Some(crate::echo::GeometryState::Hidden { .. })
+            )
+            || self
+                .active_user_drag
+                .as_ref()
+                .is_some_and(|d| d.native_start.is_some_and(|start| start >= at))
+        {
+            return;
+        }
+        self.abort_active_user_drag();
+        self.begin_user_drag_tracking(
+            handle,
+            None,
+            self.geometry_fsm.clamped_observed_rect(handle),
+        );
+        if let Some(drag) = &mut self.active_user_drag {
+            drag.native_start = Some(at);
+            if let Some(rect) = alt_start {
+                drag.start_rect = rect;
+                drag.alt_move = true;
             }
+            self.geometry_fsm.on_user_drag_started(handle);
         }
     }
 
@@ -2984,10 +3112,17 @@ impl DaemonBrain {
         &mut self,
         handle: PlatformWindowHandle,
         observed_rect: Option<Rect>,
+        clamped_rect: Option<Rect>,
     ) {
         let Some(wk) = self.world.window_by_handle(handle) else {
             return;
         };
+        if !self.can_drag(wk) {
+            let _ = self
+                .geometry_fsm
+                .finish_user_manipulating(handle, observed_rect.unwrap_or_default());
+            return;
+        }
         self.world.set_window_user_manipulating(wk, true);
         if self
             .active_user_drag
@@ -3000,7 +3135,6 @@ impl DaemonBrain {
             return;
         }
         let win = &self.world.windows()[wk];
-        let clamped_rect = self.geometry_fsm.clamped_observed_rect(handle);
         let start_rect = match win.placement() {
             WindowPlacement::Tiling { .. } => clamped_rect
                 .or(win.last_physical_rect)
@@ -3021,6 +3155,11 @@ impl DaemonBrain {
         };
         self.active_user_drag = Some(ActiveUserDrag {
             handle,
+            native_start: None,
+            alt_move: self
+                .option_press
+                .take()
+                .is_some_and(|p| start_rect.contains_point(p)),
             start_rect,
             last_observed_rect: observed_rect.unwrap_or(start_rect),
             h_snaps,
@@ -3041,7 +3180,7 @@ impl DaemonBrain {
         };
         self.world.set_window_user_manipulating(wk, false);
         // Never mutate tiling/floating layout when disabled or running in `--read-only` (`v0.4.0 H1`).
-        if !self.enabled || self.read_only_daemon {
+        if !self.can_drag(wk) {
             return;
         }
         match self.world.windows()[wk].placement() {
@@ -3132,6 +3271,25 @@ impl DaemonBrain {
         let dx = final_rect.x.saturating_sub(drag.start_rect.x).abs();
         let dy = final_rect.y.saturating_sub(drag.start_rect.y).abs();
         if dx >= thresh || dy >= thresh {
+            if drag.alt_move && !drag.skip_resize {
+                if let Some(workspace) = self.world.window_workspace(wk) {
+                    let target = monitor_at_point(&self.world, final_rect.center())
+                        .map_or(workspace, |mk| {
+                            self.world.monitors()[mk].visible_workspace()
+                        });
+                    self.world.reset_closed_windows_cache();
+                    if self.world.set_window_placement(
+                        wk,
+                        WindowPlacement::Floating { workspace },
+                        None,
+                        MruPolicy::PromoteToFront,
+                    ) {
+                        self.world
+                            .reparent_floating_window_from_user_drag(wk, target, final_rect);
+                    }
+                }
+                return;
+            }
             let pt = drop_point.unwrap_or_else(|| final_rect.center());
             if let Some(mk) = monitor_at_point(&self.world, pt) {
                 let target_ws = self.world.monitors()[mk].visible_workspace();

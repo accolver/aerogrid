@@ -73,6 +73,12 @@ Every intentional behavioral divergence from upstream `nikitabobko/AeroSpace` (`
 
 ---
 
+**Alt/Option move (intentional §1.3 divergence).** Ordinary moves still swap. While a native move is in progress the OS owns the frame (`UserManipulating`); the Brain commits a persistent float instead of swapping only after genuine displacement beyond the existing deadzone. Preserve the native final frame, choose the visible workspace at its center, invalidate closed-window state and reflow siblings through core mutators. No browser automation or global keyboard grab.
+
+Latch Option on the existing AppKit mouse-down event and consume it only for a focused move from that press, including same-batch mouse-up. Reject pre-press observations. For X11 use live MOD1 on a verified Button1 EWMH Move; GNOME reports the starting frame for MOD1 `MOVING` and `MOVING_UNCONSTRAINED` only. Authoritative brackets take precedence over background geometry; compare against the native start frame so cancellation returning to that frame cannot detach a tile. Missing metadata (including older GNOME bridges and Plasma QML) means ordinary drag. Never float on resize, click, stale/aborted session, hidden or fullscreen window, disabled or read-only daemon. See §3 and §6 for drag and echo semantics.
+
+Reject native starts older than the last completed grab. A GNOME reader that still owns its connection epoch on EOF emits `BridgeDragCancelled`; unwind manipulation without a synthetic drop, hiding or destroying windows. A newer grab must survive delayed cancellation of the previous stream.
+
 ## 2. Workspace & Crate Dependency Architecture
 
 ```mermaid

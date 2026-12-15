@@ -2537,6 +2537,11 @@ impl X11Worker {
                 });
                 self.emit(PlatformEvent::UserDragStarted {
                     handle: PlatformWindowHandle(u64::from(win)),
+                    alt_move_start: (direction == MoveResizeDirection::Move
+                        && initiating_button == 1
+                        && (u16::from(ptr.mask) & self.live_keymap.modifiers.alt) != 0
+                        && (u16::from(ptr.mask) & self.live_keymap.modifiers.level3_mod) == 0)
+                        .then_some(start_visible_rect),
                     at: self.now_sim(),
                 });
             }

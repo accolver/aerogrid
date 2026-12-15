@@ -191,6 +191,293 @@ impl L4Harness {
 }
 
 #[test]
+fn option_move_detaches_only_the_dragged_tile_after_real_motion() {
+    for (dx, dw, should_float) in [
+        (0, 0, false),
+        (4, 0, false),
+        (6, -80, false),
+        (5, 0, true),
+        (700, 0, true),
+    ] {
+        let mut h = L4Harness::new("config-version = 2", TargetProfile::MacOs, false);
+        h.spawn_window(1, 111, "Target");
+        h.spawn_window(2, 222, "Source");
+        let handle = PlatformWindowHandle(2);
+        let world = h.brain.world();
+        let source = world
+            .window_by_handle(handle)
+            .unwrap_or_else(|| panic!("source"));
+        let target = world
+            .window_by_handle(PlatformWindowHandle(1))
+            .unwrap_or_else(|| panic!("target"));
+        let start = world.windows()[source]
+            .last_physical_rect
+            .unwrap_or_else(|| panic!("frame"));
+        let at = h.clock.advance_ms(10);
+        let end = Rect::new(start.x - dx, start.y, start.width + dw, start.height);
+        h.brain.push_platform_event(PlatformEvent::WindowFocused {
+            handle: Some(handle),
+            explicit_user_click: true,
+            at,
+        });
+        h.brain.push_platform_event(PlatformEvent::LeftMouseDown {
+            point: Point::new(start.x + 20, 10),
+            alt: true,
+            at,
+        });
+        h.brain
+            .push_platform_event(PlatformEvent::WindowGeometryObserved {
+                handle,
+                rect: end,
+                left_mouse_down: true,
+                at,
+            });
+        h.brain.push_platform_event(PlatformEvent::LeftMouseUp {
+            point: Point::new(end.x + 20, 10),
+            at,
+        });
+        h.brain.drain_all(at);
+        let world = h.brain.world();
+        world.assert_invariants(true, true);
+        assert_eq!(
+            matches!(
+                world.windows()[source].placement(),
+                aero_core::WindowPlacement::Floating { .. }
+            ),
+            should_float,
+            "dx={dx} dw={dw}"
+        );
+        if should_float {
+            assert_eq!(world.windows()[source].floating_rect, Some(end));
+            assert_eq!(
+                world.windows()[target].last_physical_rect,
+                Some(Rect::new(0, 0, 1920, 1080))
+            );
+        }
+    }
+}
+
+#[test]
+fn drag_abort_and_late_down_geometry_do_not_leave_manipulation_active() {
+    for abort in [false, true] {
+        let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
+        h.spawn_window(1, 111, "Client");
+        let handle = PlatformWindowHandle(1);
+        let at = h.clock.advance_ms(10);
+        let start = Rect::new(0, 0, 1920, 1080);
+        h.brain.push_platform_event(PlatformEvent::UserDragStarted {
+            handle,
+            alt_move_start: Some(start),
+            at,
+        });
+        if abort {
+            h.brain
+                .push_platform_event(PlatformEvent::WindowStateChanged {
+                    handle,
+                    is_native_fullscreen: None,
+                    is_minimized: None,
+                    is_app_hidden: Some(true),
+                    at,
+                });
+        } else {
+            h.brain
+                .push_platform_event(PlatformEvent::WindowGeometryObserved {
+                    handle,
+                    rect: Rect::new(300, 0, 1920, 1080),
+                    left_mouse_down: true,
+                    at,
+                });
+        }
+        let at = h.clock.advance_ms(1);
+        h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+            handle,
+            final_rect: start,
+            pointer: None,
+            at,
+        });
+        h.brain.drain_all(at);
+        assert!(
+            !h.brain.geometry_fsm().has_any_user_manipulating(),
+            "abort={abort}"
+        );
+        h.brain.world().assert_invariants(true, true);
+    }
+}
+
+#[test]
+fn stale_native_start_cannot_reopen_a_completed_gesture() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
+    h.spawn_window(1, 111, "Client");
+    let handle = PlatformWindowHandle(1);
+    let start = Rect::new(0, 0, 1920, 1080);
+    let press = PlatformEvent::UserDragStarted {
+        handle,
+        alt_move_start: Some(start),
+        at: h.clock.advance_ms(1),
+    };
+    let at = h.clock.advance_ms(2);
+    h.brain.push_platform_event(press.clone());
+    h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+        handle,
+        final_rect: start,
+        pointer: None,
+        at,
+    });
+    h.brain.push_platform_event(press);
+    h.brain.drain_all(at);
+    assert!(!h.brain.geometry_fsm().has_any_user_manipulating());
+}
+
+#[test]
+fn bridge_disconnect_aborts_only_the_old_grab_and_mixed_scale_drop_keeps_focus() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 1,
+            monitors: vec![
+                test_monitor("m1", 0, 1920, 1080, 1.0),
+                test_monitor("m2", 1920, 1920, 1080, 2.0),
+            ],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    h.spawn_window(1, 111, "Client");
+    let handle = PlatformWindowHandle(1);
+    let start = Rect::new(0, 0, 1920, 1080);
+    let press = |at| PlatformEvent::UserDragStarted {
+        handle,
+        alt_move_start: Some(start),
+        at,
+    };
+    h.brain.push_platform_event(press(h.clock.advance_ms(1)));
+    let eof = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::BridgeDragCancelled { at: eof });
+    h.brain.drain_all(eof);
+    assert!(!h.brain.geometry_fsm().has_any_user_manipulating());
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(press(at));
+    h.brain
+        .push_platform_event(PlatformEvent::BridgeDragCancelled { at: eof });
+    let end = Rect::new(1920, 0, 1920, 1080);
+    h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+        handle,
+        final_rect: end,
+        pointer: None,
+        at,
+    });
+    h.brain.drain_all(at);
+    let world = h.brain.world();
+    let wk = world
+        .window_by_handle(handle)
+        .unwrap_or_else(|| panic!("client"));
+    assert_eq!(world.global_focus().window, Some(wk));
+    assert_eq!(world.windows()[wk].floating_rect, Some(end));
+    let ws = world.global_focus().workspace;
+    assert_eq!(
+        world.monitors()[world.workspaces()[ws].monitor()]
+            .info
+            .rect
+            .x,
+        1920
+    );
+    world.assert_invariants(true, true);
+}
+
+#[test]
+fn ordinary_press_after_dropped_option_release_does_not_float() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::MacOs, false);
+    h.spawn_window(1, 111, "Client");
+    let handle = PlatformWindowHandle(1);
+    for alt in [true, false] {
+        let at = h.clock.advance_ms(10);
+        h.brain.push_platform_event(PlatformEvent::LeftMouseDown {
+            point: Point::new(350, 10),
+            alt,
+            at,
+        });
+        h.brain
+            .push_platform_event(PlatformEvent::WindowGeometryObserved {
+                handle,
+                rect: Rect::new(if alt { 100 } else { 200 }, 0, 1920, 1080),
+                left_mouse_down: true,
+                at,
+            });
+        if !alt {
+            h.brain.push_platform_event(PlatformEvent::LeftMouseUp {
+                point: Point::new(550, 10),
+                at,
+            });
+        }
+        h.brain.drain_all(at);
+    }
+    let world = h.brain.world();
+    let wk = world
+        .window_by_handle(handle)
+        .unwrap_or_else(|| panic!("client"));
+    assert!(matches!(
+        world.windows()[wk].placement(),
+        aero_core::WindowPlacement::Tiling { .. }
+    ));
+    world.assert_invariants(true, true);
+}
+
+#[test]
+fn alt_move_waits_for_native_end_and_uses_native_cancel_frame() {
+    for cancelled in [true, false] {
+        let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxX11, false);
+        h.spawn_window(1, 111, "Target");
+        h.spawn_window(2, 222, "Source");
+        let handle = PlatformWindowHandle(2);
+        let source = h
+            .brain
+            .world()
+            .window_by_handle(handle)
+            .unwrap_or_else(|| panic!("source"));
+        let start = Rect::new(940, 0, 960, 1080);
+        let moved = Rect::new(200, 0, 960, 1080);
+        let at = h.clock.advance_ms(10);
+        h.brain.push_platform_event(PlatformEvent::UserDragStarted {
+            handle,
+            alt_move_start: Some(start),
+            at,
+        });
+        h.brain
+            .push_platform_event(PlatformEvent::WindowGeometryObserved {
+                handle,
+                rect: moved,
+                left_mouse_down: false,
+                at,
+            });
+        h.brain.drain_all(at);
+        assert!(h.brain.world().windows()[source].is_user_manipulating);
+        assert!(matches!(
+            h.brain.world().windows()[source].placement(),
+            aero_core::WindowPlacement::Tiling { .. }
+        ));
+        let at = h.clock.advance_ms(10);
+        h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+            handle,
+            final_rect: if cancelled { start } else { moved },
+            pointer: None,
+            at,
+        });
+        h.brain.drain_all(at);
+        let world = h.brain.world();
+        world.assert_invariants(true, true);
+        assert_eq!(
+            matches!(
+                world.windows()[source].placement(),
+                aero_core::WindowPlacement::Floating { .. }
+            ),
+            !cancelled
+        );
+        if !cancelled {
+            assert_eq!(world.windows()[source].floating_rect, Some(moved));
+        }
+    }
+}
+
+#[test]
 fn recovery_evidence_zero_identity_never_parks() {
     let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
     let mut info = test_window(10, 100, "Unknown");
@@ -3988,6 +4275,7 @@ esc = 'mode main'
     //    `h1` starts at width 500; user drags right edge +150px (`width = 650`) and releases mouse.
     let t = clock.advance_ms(20);
     brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        alt: false,
         point: Point::new(499, 400),
         at: t,
     });
@@ -4028,6 +4316,7 @@ esc = 'mode main'
     // 4. Same-workspace drag-to-swap (`C3`): drag `h1` titlebar onto `h2`'s tile center (`x=800`).
     let t = clock.advance_ms(20);
     brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        alt: false,
         point: Point::new(200, 10),
         at: t,
     });
@@ -4059,6 +4348,7 @@ esc = 'mode main'
     let m2_ws = brain.world().monitors()[brain.world().monitor_order()[1]].visible_workspace();
     let t = clock.advance_ms(20);
     brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        alt: false,
         point: Point::new(1500, 400),
         at: t,
     });
@@ -4981,6 +5271,7 @@ alt-1 = 'workspace 1'
     // by `LeftMouseUp` must commit immediately and NOT leave `UserManipulating` wedged!
     let t = clock.advance_ms(20);
     brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        alt: false,
         point: Point::new(500, 400),
         at: t,
     });
@@ -5043,6 +5334,7 @@ alt-1 = 'workspace 1'
     brain.drain_all(t);
     let t = clock.advance_ms(20);
     brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        alt: false,
         point: Point::new(620, 400),
         at: t,
     });
@@ -5098,6 +5390,7 @@ alt-1 = 'workspace 1'
     brain.drain_all(t);
     let t = clock.advance_ms(20);
     brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        alt: false,
         point: Point::new(250, 400),
         at: t,
     });
@@ -5135,6 +5428,7 @@ alt-1 = 'workspace 1'
     // `LeftMouseUp` does NOT corrupt weights of the mutated layout!
     let t = clock.advance_ms(20);
     brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        alt: false,
         point: Point::new(300, 400),
         at: t,
     });
@@ -6332,6 +6626,7 @@ fn v04_x11_user_drag_pointer_swap_and_ungated_use_physical_preset_propagation() 
 
     let t = clock.advance_ms(1);
     brain.push_platform_event(PlatformEvent::UserDragStarted {
+        alt_move_start: None,
         handle: h_left,
         at: t,
     });
@@ -6423,7 +6718,11 @@ fn v04_post_review_drag_hide_minimize_readonly_lock_and_minimized_floating() {
     // 1. C1: Workspace switch mid-drag MUST abort drag, hide `h_a`, and a late `UserDragEnded`
     //    MUST NOT clobber `GeometryState::Hidden` or mutate tiling!
     let t = clock.advance_ms(1);
-    brain.push_platform_event(PlatformEvent::UserDragStarted { handle: h_a, at: t });
+    brain.push_platform_event(PlatformEvent::UserDragStarted {
+        handle: h_a,
+        alt_move_start: Some(Rect::new(0, 0, 960, 1080)),
+        at: t,
+    });
     brain.drain_all(t);
     let t = clock.advance_ms(1);
     brain.submit_ipc_request(
@@ -6479,7 +6778,11 @@ fn v04_post_review_drag_hide_minimize_readonly_lock_and_minimized_floating() {
 
     // 2. C1: Minimize mid-drag MUST abort drag cleanly without stranding `h_a`.
     let t = clock.advance_ms(1);
-    brain.push_platform_event(PlatformEvent::UserDragStarted { handle: h_a, at: t });
+    brain.push_platform_event(PlatformEvent::UserDragStarted {
+        handle: h_a,
+        alt_move_start: None,
+        at: t,
+    });
     brain.drain_all(t);
     let t = clock.advance_ms(1);
     brain.push_platform_event(PlatformEvent::WindowStateChanged {
@@ -6694,7 +6997,11 @@ fn v04_post_review_drag_hide_minimize_readonly_lock_and_minimized_floating() {
     let rect1_before = ro_brain.world().windows()[ro_wk1].last_physical_rect;
     let rect2_before = ro_brain.world().windows()[ro_wk2].last_physical_rect;
     let t = clock.advance_ms(1);
-    ro_brain.push_platform_event(PlatformEvent::UserDragStarted { handle: ro1, at: t });
+    ro_brain.push_platform_event(PlatformEvent::UserDragStarted {
+        handle: ro1,
+        alt_move_start: Some(Rect::new(0, 0, 960, 1080)),
+        at: t,
+    });
     ro_brain.push_platform_event(PlatformEvent::UserDragEnded {
         handle: ro1,
         final_rect: Rect::new(1000, 0, 960, 1080),

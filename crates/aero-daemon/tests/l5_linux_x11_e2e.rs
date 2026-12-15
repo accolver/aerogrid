@@ -2133,6 +2133,17 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
     );
 
     // 4. `_NET_WM_MOVERESIZE_CANCEL` (11) cancels drag, ungrabs pointer, and restores geometry without swap (`C4`)!
+    let keymap = X11Keymap::load_live(&conn);
+    let Some(&(alt, _)) = keymap.keycodes_for_keysym(xkeysym::key::Alt_L).first() else {
+        panic!("Alt_L missing");
+    };
+    let input = |event, detail| {
+        assert!(
+            conn.xtest_fake_input(event, detail, 0, x11rb::NONE, 0, 0, 0)
+                .is_ok_and(|request| request.check().is_ok())
+        );
+    };
+    input(x11rb::protocol::xproto::KEY_PRESS_EVENT, alt);
     inject_xtest_motion(&conn, root, 300, 500);
     let _ = conn.xtest_fake_input(
         x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
@@ -2183,6 +2194,32 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
         })
         .await,
         "_NET_WM_MOVERESIZE_CANCEL must restore geometry without swapping: WinB={:?}, WinA={:?}",
+        read_geom(&conn, win_b),
+        read_geom(&conn, win_a)
+    );
+
+    // Alt is still held. Releasing it during the move must not turn the drop into a swap.
+    inject_xtest_motion(&conn, root, 300, 20);
+    input(x11rb::protocol::xproto::BUTTON_PRESS_EVENT, 1);
+    send_root_client_message(
+        &conn,
+        root,
+        win_b,
+        atoms._NET_WM_MOVERESIZE,
+        [300, 20, 8, 1, 1],
+    );
+    sync_x11_worker(&conn, &sock);
+    inject_xtest_motion(&conn, root, 1100, 20);
+    assert!(poll_until(Duration::from_secs(2), || read_geom(&conn, win_b).0 == 790).await);
+    input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, alt);
+    input(x11rb::protocol::xproto::BUTTON_RELEASE_EVENT, 1);
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            read_geom(&conn, win_b) == (790, -8, 980, 1100)
+                && read_geom(&conn, win_a) == (0, 0, 1920, 1080)
+        })
+        .await,
+        "Alt drop should preserve GTK frame and reflow the other tile: {:?} {:?}",
         read_geom(&conn, win_b),
         read_geom(&conn, win_a)
     );

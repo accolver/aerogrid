@@ -961,6 +961,7 @@ async fn run_gnome_client_reader(
     writer_task.abort();
     // Bridge EOF NEVER emits `WindowDestroyed` (`R2-C1`)!
     // Fail only pending in-flight RPC tokens so Brain transactions don't stall for 1.5s.
+    let disconnected_at = (r_clock)();
     let stale_rpcs: Vec<CommandToken> = {
         let mut g = match r_shared.lock() {
             Ok(guard) => guard,
@@ -972,9 +973,15 @@ async fn run_gnome_client_reader(
             g.pending_rpcs.clear();
             tokens
         } else {
-            Vec::new()
+            // A newer authenticated reader already owns the bridge.
+            return;
         }
     };
+    if r_epoch.load(Ordering::Acquire) == epoch {
+        (r_sink)(PlatformEvent::BridgeDragCancelled {
+            at: disconnected_at,
+        });
+    }
     for token in stale_rpcs {
         (r_sink)(PlatformEvent::RpcResult {
             token,
@@ -1185,8 +1192,12 @@ fn handle_gnome_incoming_msg(
                 at: now,
             });
         }
-        GnomeBridgeToDaemon::UserDragStarted { window_id } => {
+        GnomeBridgeToDaemon::UserDragStarted {
+            window_id,
+            alt_move_start,
+        } => {
             (sink)(PlatformEvent::UserDragStarted {
+                alt_move_start,
                 handle: PlatformWindowHandle(window_id),
                 at: now,
             });

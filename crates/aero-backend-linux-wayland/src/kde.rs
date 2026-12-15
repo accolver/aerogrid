@@ -1406,7 +1406,11 @@ fn reduce_kwin_event(
         }
         KWinBridgeEvent::UserDragStarted { internal_id } => {
             if let Some(handle) = g.handles.handle_for(&internal_id) {
-                out.push(PlatformEvent::UserDragStarted { handle, at: now });
+                out.push(PlatformEvent::UserDragStarted {
+                    handle,
+                    alt_move_start: None,
+                    at: now,
+                });
             }
         }
         KWinBridgeEvent::UserDragEnded {
