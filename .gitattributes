@@ -1,0 +1,2 @@
+# The differential oracle verifies the exact patch bytes on every OS.
+tests/differential/upstream-a35cf19.patch text eol=lf

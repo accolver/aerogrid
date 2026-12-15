@@ -93,8 +93,10 @@ jobs:
           fi
 
   l3-differential-oracle:
-    name: L3 Upstream Differential Oracle (macOS Swift 6.2 vs AeroGrid)
-    runs-on: macos-15
+    name: L3 Upstream Differential Oracle (macOS Swift 6.4.3 vs AeroGrid)
+    runs-on: macos-26
+    env:
+      SWIFT_VERSION: "6.4.3"
     permissions:
       contents: read
     steps:
@@ -112,30 +114,15 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Select Swift 6.2+ Xcode toolchain
+      - name: Install the compiler pinned by upstream AeroSpace
         run: |
-          SWIFT_RE='Swift version (6\.([2-9]|[1-9][0-9])|[7-9]\.|[1-9][0-9]+\.)'
-          if ! swift --version | grep -Eq "$SWIFT_RE"; then
-            FOUND=""
-            for xcode in $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -Vr); do
-              DEV="${xcode}/Contents/Developer"
-              if DEVELOPER_DIR="$DEV" xcrun swift --version 2>/dev/null | grep -Eq "$SWIFT_RE"; then
-                FOUND="$DEV"
-                break
-              fi
-            done
-            if [[ -n "$FOUND" ]]; then
-              echo "Selecting Xcode developer dir with Swift 6.2+: $FOUND"
-              sudo xcode-select -s "$FOUND"
-            fi
-          fi
-          swift --version
-          if ! swift --version | grep -Eq "$SWIFT_RE"; then
-            echo "ERROR: Swift 6.2+ is required to compile upstream AeroSpace a35cf19 for L3 oracle" >&2
-            exit 1
-          fi
+          test "$(cat .upstream-aerospace/.swift-version)" = "$SWIFT_VERSION"
+          brew install swiftly
+          swiftly init --skip-install --assume-yes
+          swiftly install "$SWIFT_VERSION" --assume-yes
+          swiftly run swift --version "+$SWIFT_VERSION" | grep -F "Swift version $SWIFT_VERSION "
       - name: Run L3 differential oracle (bidirectional allowlist enforcement)
-        run: cargo xtask diff-oracle --upstream-dir .upstream-aerospace
+        run: swiftly run cargo xtask diff-oracle --upstream-dir .upstream-aerospace "+$SWIFT_VERSION"
 
   msrv:
     name: MSRV (1.85.0)

@@ -672,4 +672,5 @@ rules:
     paths:
       include:
         - "bridges/**"
-    pattern-regex: '["'\'']/tmp/'
+    pattern-regex: |-
+      ["']/tmp/

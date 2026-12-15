@@ -81,19 +81,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Run Opengrep SAST scan
-        id: scan
-        uses: platform-sec/opengrep-action@4c19a88ebb98ab9fb77993cb6d16b078740fad1e # v2
-        with:
-          target: .
-          config: .semgrep/aerospace-security.yml
-          output-format: sarif
-          strict: true
+      - name: Run Opengrep 2.1.0 (Rust 2024 syntax support)
+        run: |
+          set -euo pipefail
+          scanner="${RUNNER_TEMP}/opengrep"
+          curl -fsSL -o "$scanner" https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_x86
+          printf '%s  %s\n' d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974 "$scanner" | sha256sum -c -
+          chmod 700 "$scanner"
+          "$scanner" scan --config .semgrep/aerospace-security.yml --strict --error --sarif . > "$RUNNER_TEMP/opengrep.sarif"
       - name: Upload Opengrep SARIF
-        if: always() && steps.scan.outputs.sarif-file != ''
+        if: success() || failure()
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
-          sarif_file: ${{ steps.scan.outputs.sarif-file }}
+          sarif_file: ${{ runner.temp }}/opengrep.sarif
           category: opengrep-aerospace
 
   secrets-and-workflows:

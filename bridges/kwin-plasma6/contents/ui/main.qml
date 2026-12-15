@@ -2,7 +2,7 @@
 //
 // Hard invariants enforced here:
 // - Pure string-signature D-Bus RPCs (`PollCommands(s)->s`, `PushEventBatch(s)->b`, `R1-C1`).
-// - NEVER calls `window.moveResize(...)` (non-Q_INVOKABLE); clears `tile = null` + `setMaximize(false, false)`
+// - Avoids the non-Q_INVOKABLE `window.moveResize` method; clears `tile = null` + `setMaximize(false, false)`
 //   before assigning rounded `Qt.rect(...)` to `window.frameGeometry` (`R1-C7`).
 // - Filters `window.internalWindow === true` from managed windows (`R1-H8`).
 // - Saves & restores `{ skipTaskbar, skipSwitcher, skipPager }` per `internalId` (`R1-H8`).
