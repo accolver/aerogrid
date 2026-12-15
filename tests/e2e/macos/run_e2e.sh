@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ $(uname -s) != Darwin || ${AEROGRID_DISPOSABLE_AQUA:-} != 1 ]]; then
-    echo 'Requires a disposable single-display macOS Aqua login (AEROGRID_DISPOSABLE_AQUA=1).' >&2
+    echo 'Requires a disposable macOS Aqua login (AEROGRID_DISPOSABLE_AQUA=1).' >&2
     echo 'AeroGrid will manage every eligible window in the session.' >&2
     exit 2
 fi
@@ -30,6 +30,12 @@ if (( $(printf %s "$AEROSPACE_SOCKET" | wc -c) > 103 )); then
     echo "Darwin socket path exceeds 103 bytes" >&2
     exit 2
 fi
+if [[ ${1:-} == --multi && $# == 1 ]]; then
+    bash tests/e2e/macos/build_fixture.sh "$work" --multi
+    python3 -B tests/e2e/macos/multi.py "$work" "$bin" \
+        "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" 2>&1 | tee "$work/test.log"
+    exit 0
+fi
 bash tests/e2e/macos/build_fixture.sh "$work"
 if [[ ${1:-} == --partial-replay ]]; then
     python3 -B tests/e2e/macos/partial_replay.py "$work" "$bin" \
@@ -56,7 +62,7 @@ elif [[ ${1:-} == --daily ]]; then
         "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" 2>&1 | tee "$work/test.log"
     exit 0
 elif (( $# )); then
-    echo 'Usage: run_e2e.sh [--daily|--stress|--refused-restore|--stalled-unhide|--lifecycle|--partial-replay]' >&2
+    echo 'Usage: run_e2e.sh [--multi|--daily|--stress|--refused-restore|--stalled-unhide|--lifecycle|--partial-replay]' >&2
     exit 2
 fi
 python3 tests/e2e/desktop.py "$work" "$bin/AeroSpaceRS" "$bin/aerospace" \

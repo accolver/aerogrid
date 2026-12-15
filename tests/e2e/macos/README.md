@@ -9,7 +9,7 @@ scenario needs an Accessibility-authorized Aqua session.
 ## Prerequisites
 
 1. **Dedicated disposable macOS 13+ Aqua login**, preferably a Tart VM, with
-   one display, no other window manager, and no unrelated application windows.
+   one display (three for `--multi`), no other window manager, and no unrelated application windows.
    Start the test over SSH as the logged-in GUI user to keep Terminal out of
    the layout. The daemon manages all eligible windows even with isolated IPC.
    Install Python 3, Rust and Xcode Command Line Tools.
@@ -180,3 +180,30 @@ the original tiled frames must stay exact. The panel must appear with its own
 native ID, matching process ID and floating layout. After dismissal only the
 original two tiles may remain. The check covers AppKit fixture behavior and
 does not establish compatibility with every application's custom dialogs.
+
+## Three physical displays
+
+Use the same isolated foreground login and authorized bundle. Arrange three
+extended displays in advance and keep them connected throughout the run.
+Start with the laptop on the left, then repeat with another screen on the
+left, one above and an external primary. Record the actual AppKit coordinates.
+Use a mix of Retina and 1× screens to check scaling.
+
+```bash
+AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi
+```
+
+The separate Swift fixture checks for three screens and an empty desktop.
+Three processes each open two windows. The harness compares CLI monitor
+numbers and main status with AppKit, moves a nested grid between all screens,
+then checks tiled pairs, native focus and independent workspace switches.
+It compares the exact journal, title bar, window size and visible width across
+all three full display frames. A clear upper edge is valid only when the
+source's lower corners are obstructed. Two independent SIGKILL trials leave
+four and six windows parked, respectively. Require exact restoration, unchanged
+visible controls, no journal and clean shutdown. A screen-index mismatch fails
+the overall run even if individual geometry groups pass.
+
+Preserve stdout privately for the AppKit snapshots and `PARKED` records.
+The harness retains the work directory on failure. This fixed-layout suite
+does not change system settings or exercise cable disconnection.

@@ -12,6 +12,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleVersion</key><string>1</string>
 </dict></plist>
 PLIST
-xcrun swiftc -parse-as-library "$(dirname "$0")/Fixture.swift" -o "$app/Contents/MacOS/AeroGridFixture"
+source_file=Fixture.swift
+if [[ ${2:-} == --multi ]]; then source_file=MultiFixture.swift; fi
+xcrun swiftc -parse-as-library "$(dirname "$0")/$source_file" -o "$app/Contents/MacOS/AeroGridFixture"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
