@@ -40,7 +40,8 @@ Requires a second display. Record logical frames, scale factors, primary display
 
 ## P1 · Interactive use and application lifecycle
 
-- [ ] Investigate the [Option–Shift–J timeout](MACOS_NATIVE_VALIDATION.md#sleep-keyboard-and-workspace-stress). Exercise physical shortcuts, modifiers, repeat, modal entry and exit, alternate keyboard layouts and registration conflicts. Verify `cmd-h = []` swallows the shortcut. CLI binding dispatch alone cannot establish this.
+- [x] [Built-in keyboard on b2f073e](MACOS_NATIVE_VALIDATION.md#built-in-keyboard-follow-up) verified focus, layout, modal entry and exit, Command–H suppression and one resize. Option–Shift–J also passed after restoring Raycast and Mouseless.
+- [ ] Check the intermittent shortcut failure after a fresh login, repeat behavior, alternate layouts and deliberate registration conflicts. The hold prompt produced only one resize event.
 - [ ] Load representative sanitized AeroSpace TOML files. Compare behavior with pinned upstream, including reload under key repeat and invalid configuration rollback.
 - [x] Native macOS fullscreen entry and exit with AppKit notifications, four original frames, focus and workspace membership verified twice on [the fixed build](MACOS_NATIVE_VALIDATION.md#fullscreen-candidate-results).
 - [x] One [sleep, lock, wake and unlock cycle](MACOS_NATIVE_VALIDATION.md#sleep-keyboard-and-workspace-stress) with visible and parked windows on b2f073e. Focus was checked after a click.

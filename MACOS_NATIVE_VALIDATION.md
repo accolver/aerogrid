@@ -24,7 +24,40 @@ same (1799,1137) origin with its new width. A control without sleep reproduced
 the change, restored both tiles on workspace 2 and drained the journal.
 The original combined script did not pass end to end.
 
-**Physical shortcuts BLOCKED.** The tester reported getting stuck at
+### Built-in keyboard follow-up
+
+**Physical shortcuts PASS for the tested sequence on b2f073e.** The tester
+used the built-in US keyboard. AeroSpace was absent. With permission, we
+temporarily quit Mouseless in the other login and Raycast in the test
+login. Both active keyboard handlers disappeared from the event tap list.
+The standalone AppKit field received J and Space in order and Carbon
+delivered Option–Shift–J.
+
+A fresh daemon with private bindings then emitted nine ordered
+`binding-triggered` events following the initial workspace snapshot.
+Option–Shift–J and K moved focus right and left in both AppKit and the CLI.
+Option–Shift–V stacked the two tiles vertically and B restored the exact
+side-by-side frames. Option–Shift–S entered service mode. Escape fired in
+service mode and returned to main. Command–H with `cmd-h = []` fired
+without an AppKit hide notification. Both tiles remained visible and
+the next J moved focus right. The two-second hold prompt for Option–Shift–R
+produced one event and one 16-point width increase. Balancing restored the
+tiles. The hold duration was not independently measured. Repeat is unverified.
+
+| Active keyboard utilities | Option–Shift–J outcome |
+|---|---|
+| Both temporarily stopped | PASS twice in the full sequence |
+| Test Raycast reopened | PASS once with a new daemon |
+| Mouseless also reopened | PASS once with a new daemon |
+
+Both utilities returned to their original accounts and both handlers were
+visible again. The other login's Raycast stayed open throughout. The last
+two checks each verified a main-mode binding event and matching rightward
+focus. All three sessions shut down cleanly. The initial failure did not
+recur after restarting the utilities. This does not establish which utility,
+if either, caused it. No configuration or daemon changes were made.
+
+**Earlier blocked attempts.** The tester reported getting stuck at
 Option–Shift–J. Rightward focus did not converge in 90 seconds. A separate
 `trigger-binding --mode main alt-shift-j` control moved native and CLI focus
 correctly. A second process registering the same Carbon shortcut does not
@@ -51,8 +84,7 @@ Option–Shift–J, Option–Shift–V, Control–Option–Command–Y and Optio
 All six ended with Skip. The subscriber received its initial workspace
 snapshot and zero binding events. The CLI control still moved focus and
 shutdown was clean. These observations do not isolate a daemon defect.
-Repeat with a confirmed directly attached keyboard, first verifying plain
-J and Space in an unbound control. Keep physical shortcut sign-off blocked.
+The built-in keyboard follow-up above supersedes this initial result.
 
 **Stress PASS.** Run
 `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --stress`
