@@ -8,6 +8,160 @@ const qml = readFileSync(new URL('../../../bridges/kwin-plasma6/contents/ui/main
 const push = qml.split('id: pushCall')[1].split('\n    }')[0];
 const poll = qml.split('id: pollCall')[1].split('\n    }')[0];
 
+function minimizeFixture() {
+    const events = [];
+    const root = {
+        trackedWindows: {}, windowSignals: {}, hiddenSavedFlags: {},
+        lifetime: {live: true}, pendingEvents: events,
+    };
+    for (const [, name, body] of qml.matchAll(/^    function (\w+)(\([^\n]*\) \{[\s\S]*?^    \})/gm)) {
+        root[name] = runInNewContext(`(function ${body})`, {root, KWin: {Workspace: {desktops: []}},
+            eventBatchTimer: {start() {}}});
+    }
+    function track(internalId) {
+        let minimized = false;
+        const win = {
+            internalId, skipPager: true, skipSwitcher: false, skipTaskbar: false, frameGeometry: {},
+            get minimized() { return minimized; },
+            set minimized(value) {
+                if (this.fail) throw Error('refused');
+                if (this.refuse || minimized === value) return;
+                minimized = value;
+                if (!this.delay) this.minimizedChanged.emit?.();
+                this.afterWrite?.(value);
+            },
+        };
+        for (const signal of ['frameGeometryChanged', 'captionChanged', 'fullScreenChanged',
+            'minimizedChanged', 'interactiveMoveResizeStarted', 'interactiveMoveResizeFinished']) {
+            win[signal] = {connect(fn) { this.emit = fn; }, disconnect() { delete this.emit; }};
+        }
+        root.trackWindow(win, false);
+        return win;
+    }
+    const hide = (...ids) => root.executeCommand({type: 'HideAndFocus',
+        hides: ids.map(internal_id => ({internal_id, tx_gen: 1}))});
+    const show = (...ids) => root.executeCommand({type: 'ShowAndMove',
+        ops: ids.map(internal_id => ({internal_id, tx_gen: 2, is_native_fullscreen: true}))});
+    const activations = () => events.filter(e => e.type === 'ExternalActivateWindowRequested')
+        .map(e => e.internal_id);
+    return {root, track, hide, show, events, activations};
+}
+
+test('KWin owned restore ignores duplicate signals without swallowing nested external activation', () => {
+    const {track, hide, show, events, activations} = minimizeFixture();
+    const a = track('a'), b = track('b');
+    hide('a', 'b');
+    a.afterWrite = () => {
+        a.minimizedChanged.emit();
+        b.minimized = false;
+    };
+    show('a', 'b');
+    assert.deepEqual(activations(), ['b']);
+    assert.equal(events.filter(e => e.type === 'FrameApplied').length, 2);
+    assert.equal(events.some(e => e.type === 'WindowStateChanged'), false);
+    for (const w of [a, b]) assert.deepEqual([w.skipTaskbar, w.skipSwitcher, w.skipPager], [false, false, true]);
+});
+
+test('KWin delayed hide notification cannot consume a later external unminimize', () => {
+    const {track, hide, show, events, activations} = minimizeFixture();
+    const a = track('a');
+    a.delay = true;
+    hide('a');
+    show('a');
+    hide('a');
+    a.delay = false;
+    a.minimized = false;
+    a.minimizedChanged.emit();
+    assert.deepEqual(activations(), ['a']);
+    assert.equal(events.some(e => e.type === 'WindowStateChanged'), false);
+    assert.equal(a.skipTaskbar, false);
+});
+
+test('KWin refused restore preserves ownership, retired listeners are unnecessary for recovery', () => {
+    const {root, track, hide, show, activations} = minimizeFixture();
+    const a = track('a');
+    hide('a');
+    a.refuse = true;
+    show('a');
+    assert.equal(a.minimized, true);
+    a.refuse = false;
+    a.fail = true;
+    show('a');
+    a.fail = false;
+    a.minimized = false;
+    assert.deepEqual(activations(), ['a']);
+    hide('a');
+    root.disconnectWindow('a');
+    assert.equal(root.restoreAllHiddenSync(), 1);
+    assert.equal(a.minimized, false);
+    assert.equal(a.skipTaskbar, false);
+});
+
+test('KWin nested user minimize during show or recovery survives subsequent restores', () => {
+    for (const [recovery, delay] of [[false, false], [true, false], [false, true], [true, true]]) {
+        const {root, track, hide, show, events} = minimizeFixture();
+        const a = track('a');
+        hide('a');
+        a.afterWrite = value => {
+            if (!value) {
+                a.delay = delay;
+                a.minimized = true;
+            }
+        };
+        if (recovery) root.restoreAllHiddenSync();
+        else show('a');
+        a.afterWrite = null;
+        if (delay) a.minimizedChanged.emit();
+        show('a');
+        root.restoreAllHiddenSync();
+        assert.equal(a.minimized, true);
+        assert.equal(a.skipTaskbar, false);
+        assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true]);
+    }
+});
+
+test('KWin teardown returns user access even when unminimize fails', () => {
+    for (const failure of ['refuse', 'fail']) {
+        const {root, track, hide} = minimizeFixture();
+        const a = track('a');
+        hide('a');
+        root.lifetime.live = false;
+        root.disconnectWindow('a');
+        a[failure] = true;
+        assert.equal(root.restoreAllHiddenSync(), 0);
+        assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true]);
+    }
+});
+
+test('KWin repeated hide cannot erase an outstanding external activation', () => {
+    const {track, hide, activations} = minimizeFixture();
+    const a = track('a');
+    hide('a');
+    a.delay = true;
+    a.minimized = false;
+    hide('a');
+    a.minimizedChanged.emit();
+    assert.deepEqual(activations(), ['a']);
+    assert.equal(a.minimized, false);
+});
+
+test('KWin external unminimize preceding show wins even with its notification deferred', () => {
+    const {root, track, hide, show, events, activations} = minimizeFixture();
+    const a = track('a');
+    hide('a');
+    a.delay = true;
+    a.minimized = false;
+    show('a');
+    a.delay = false;
+    a.minimized = true;
+    a.minimizedChanged.emit();
+    root.restoreAllHiddenSync();
+    assert.deepEqual(activations(), ['a']);
+    assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true]);
+    assert.equal(a.minimized, true);
+    assert.equal(a.skipTaskbar, false);
+});
+
 function fixture() {
     const sent = [];
     const root = {

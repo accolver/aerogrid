@@ -38,7 +38,6 @@ Item {
     property var windowSignals: ({})        // internalId -> registration and exact signal handlers
     readonly property var lifetime: ({ live: true })
     property var hiddenSavedFlags: ({})     // internalId -> { skipTaskbar, skipSwitcher, skipPager }
-    property var pendingMinimizeOps: ({})   // internalId -> count of our own minimize/unminimize ops
     property var modalBindings: []
     property var preModalWindow: null
     property double pendingModalToken: 0
@@ -346,7 +345,6 @@ Item {
             root.disconnectWindow(id);
             delete root.trackedWindows[id];
             delete root.hiddenSavedFlags[id];
-            delete root.pendingMinimizeOps[id];
             if (win.dock) {
                 monitorDebounceTimer.restart();
                 return;
@@ -480,8 +478,31 @@ Item {
         }
     }
 
-    function incPendingMinimize(id) {
-        root.pendingMinimizeOps[id] = (root.pendingMinimizeOps[id] || 0) + 1;
+    function setOwnedMinimized(win, id, value) {
+        // KWin can notify synchronously inside the setter. Record this edge
+        // on the listener itself, not in a churned UUID dictionary (#126).
+        // Destruction restores windows after disconnecting their listeners.
+        const registration = root.windowSignals[id];
+        const previous = registration && registration.expected;
+        if (registration) {
+            registration.minimized = value;
+            registration.expected = value;
+        }
+        try {
+            win.minimized = value;
+        } finally {
+            if (registration && registration.live && !win.deleted) {
+                const observed = registration.expected === null;
+                registration.expected = previous;
+                if (observed) {
+                    // A nested opposite edge may still be awaiting its signal.
+                    registration.observeMinimized();
+                } else {
+                    // No signal: read back a refused or deferred write.
+                    registration.minimized = Boolean(win.minimized);
+                }
+            }
+        }
     }
 
     function snapshotWindow(win) {
@@ -564,7 +585,10 @@ Item {
             return;
         }
         root.trackedWindows[id] = win;
-        const registration = { live: true, pairs: [], txGen: 0 };
+        const registration = {
+            live: true, pairs: [], txGen: 0,
+            minimized: Boolean(win.minimized), expected: null,
+        };
         root.windowSignals[id] = registration;
         function listen(signal, callback) {
             const handler = () => {
@@ -620,33 +644,31 @@ Item {
                 });
             }
         });
-        listen(win.minimizedChanged, () => {
+        registration.observeMinimized = () => {
             if (win.deleted) {
                 return;
             }
-            const pending = root.pendingMinimizeOps[id] || 0;
-            if (pending > 0) {
-                if (pending === 1) {
-                    delete root.pendingMinimizeOps[id];
-                } else {
-                    root.pendingMinimizeOps[id] = pending - 1;
+            // Delayed or duplicate notifications also read the current
+            // property. An opposite edge, even reentrantly, is external.
+            const minimized = Boolean(win.minimized);
+            if (registration.expected === minimized) {
+                registration.expected = null;
+            }
+            if (registration.minimized === minimized) {
+                return;
+            }
+            registration.minimized = minimized;
+            if (root.hiddenSavedFlags[id]) {
+                // A user re-minimize inside a restore takes ownership too.
+                root.releaseHide(win, id);
+                if (!minimized) {
+                    root.queueEvent({ type: "ExternalActivateWindowRequested", internal_id: id });
+                    return;
                 }
-                return;
             }
-            if (root.hiddenSavedFlags[id] && !win.minimized) {
-                root.restoreSkipFlags(win, id);
-                delete root.hiddenSavedFlags[id];
-                root.queueEvent({ type: "ExternalActivateWindowRequested", internal_id: id });
-                return;
-            }
-            if (!root.hiddenSavedFlags[id]) {
-                root.queueEvent({
-                    type: "WindowStateChanged",
-                    internal_id: id,
-                    is_minimized: Boolean(win.minimized)
-                });
-            }
-        });
+            root.queueEvent({ type: "WindowStateChanged", internal_id: id, is_minimized: minimized });
+        };
+        listen(win.minimizedChanged, registration.observeMinimized);
         let grab = 0;
         listen(win.interactiveMoveResizeStarted, () => {
             if (!win.deleted) {
@@ -682,55 +704,52 @@ Item {
         }
     }
 
-    function restoreSkipFlags(win, id) {
+    function releaseHide(win, id) {
         const saved = root.hiddenSavedFlags[id];
         if (!saved || !win || win.deleted) {
             return;
         }
+        delete root.hiddenSavedFlags[id];
         win.skipTaskbar = saved.skipTaskbar;
         win.skipSwitcher = saved.skipSwitcher;
         win.skipPager = saved.skipPager;
     }
 
-    function unminimizeOwned(win, id) {
-        root.incPendingMinimize(id);
+    function restoreOwned(win, id) {
+        // An external unminimize may precede delivery of its notification.
+        const registration = root.windowSignals[id];
+        if (registration && registration.observeMinimized) {
+            registration.observeMinimized();
+        }
+        if (!root.hiddenSavedFlags[id]) {
+            return false;
+        }
         try {
-            win.minimized = false;
+            if (win.minimized) {
+                root.setOwnedMinimized(win, id, false);
+            }
         } catch (err) {
             console.warn("AeroGrid unminimize failed", id, err);
         }
-        if (win.minimized) {
-            delete root.pendingMinimizeOps[id];
+        if (win.deleted || win.minimized) {
+            if (!root.lifetime.live) {
+                // No later retry after destruction. Keep manual restore accessible.
+                root.releaseHide(win, id);
+            }
             return false;
         }
+        root.releaseHide(win, id);
         return true;
     }
 
     function restoreAllHiddenSync() {
-        const snapshot = root.hiddenSavedFlags;
-        // Clear `hiddenSavedFlags` strictly BEFORE mutating `win.minimized` and mark
-        // `pendingMinimizeOps` so synchronous `minimizedChanged` NEVER emits bogus
-        // `ExternalActivateWindowRequested` or `WindowStateChanged` storms (`R1-H3`)!
-        root.hiddenSavedFlags = ({});
-        const ids = Object.keys(snapshot);
+        const ids = Object.keys(root.hiddenSavedFlags);
         let restored = 0;
         for (let i = 0; i < ids.length; i++) {
             const id = ids[i];
-            const saved = snapshot[id];
             const win = root.trackedWindows[id];
-            if (win && !win.deleted) {
-                if (saved) {
-                    win.skipTaskbar = saved.skipTaskbar;
-                    win.skipSwitcher = saved.skipSwitcher;
-                    win.skipPager = saved.skipPager;
-                }
-                if (win.minimized) {
-                    if (root.unminimizeOwned(win, id)) {
-                        restored++;
-                    } else {
-                        root.hiddenSavedFlags[id] = saved;
-                    }
-                }
+            if (win && !win.deleted && root.restoreOwned(win, id)) {
+                restored++;
             }
         }
         return restored;
@@ -956,11 +975,9 @@ Item {
                         continue;
                     }
                     if (root.hiddenSavedFlags[op.internal_id]) {
-                        if (win.minimized && !root.unminimizeOwned(win, op.internal_id)) {
+                        if (!root.restoreOwned(win, op.internal_id) && (win.deleted || win.minimized)) {
                             continue;
                         }
-                        root.restoreSkipFlags(win, op.internal_id);
-                        delete root.hiddenSavedFlags[op.internal_id];
                     }
                     root.pinWindowToDesktop0(win);
                     const registration = root.windowSignals[op.internal_id];
@@ -1024,6 +1041,11 @@ Item {
                         });
                         continue;
                     }
+                    if (root.hiddenSavedFlags[h.internal_id] && !win.minimized) {
+                        // An external restore raced a repeated hide.
+                        root.windowSignals[h.internal_id].observeMinimized();
+                        continue;
+                    }
                     if (!root.hiddenSavedFlags[h.internal_id]) {
                         if (win.minimized) {
                             // A native minimize won the race with this hide.
@@ -1045,14 +1067,11 @@ Item {
                     win.skipSwitcher = true;
                     win.skipPager = true;
                     if (!win.minimized) {
-                        root.incPendingMinimize(h.internal_id);
                         try {
-                            win.minimized = true;
+                            root.setOwnedMinimized(win, h.internal_id, true);
                         } finally {
                             if (!win.minimized) {
-                                root.restoreSkipFlags(win, h.internal_id);
-                                delete root.hiddenSavedFlags[h.internal_id];
-                                delete root.pendingMinimizeOps[h.internal_id];
+                                root.releaseHide(win, h.internal_id);
                             }
                         }
                         if (!win.minimized) {
