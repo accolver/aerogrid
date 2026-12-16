@@ -9,6 +9,8 @@ import re
 import secrets
 import select
 import signal
+import socket
+import struct
 import subprocess as sp
 import tempfile
 import time
@@ -54,6 +56,8 @@ def stop(child):
 
 def start(stack, *args, **kwargs):
     child = sp.Popen(args, start_new_session=True, **kwargs)
+    if child.stdout is not None:
+        stack.callback(child.stdout.close)
     stack.callback(stop, child)
     return child
 
@@ -65,6 +69,32 @@ def ready(child):
     if not value:
         raise RuntimeError("server startup failed")
     return value
+
+
+def check_rejection(x):
+    # python-xlib leaves its socket open when Display construction fails.
+    # Connect to the authenticated display's Unix peer without sending a cookie.
+    with socket.fromfd(x.fileno(), socket.AF_UNIX, socket.SOCK_STREAM) as authenticated:
+        peer = authenticated.getpeername()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(3)
+        probe.connect(peer)
+        # X11 little-endian setup, version 11.0, empty auth name and data.
+        probe.sendall(struct.pack("<cxHHHHxx", b"l", 11, 0, 0, 0))
+        with probe.makefile("rb") as reply:
+            header = reply.read(8)
+            if len(header) != 8:
+                raise RuntimeError("incomplete Xvfb setup reply")
+            status, size, major, minor, words = struct.unpack("<BBHHH", header)
+            if status == 1:
+                raise RuntimeError("Xvfb accepts unauthenticated clients")
+            if (status, major, minor, words) != (0, 11, 0, (size + 3) // 4):
+                raise RuntimeError("unexpected Xvfb setup reply")
+            reason = reply.read(words * 4)
+            if len(reason) != words * 4 or reason[:size].strip() not in (
+                    b"Authorization required, but no authorization protocol specified",
+                    b"No protocol specified"):
+                raise RuntimeError("expected Xvfb authorization rejection")
 
 
 def isolate(stack, home):
@@ -95,16 +125,7 @@ def isolate(stack, home):
     authorize(name)
     x = display.Display()
     stack.callback(x.close)
-    auth = os.environ["XAUTHORITY"]
-    os.environ["XAUTHORITY"] = os.devnull
-    try:
-        display.Display().close()
-    except error.DisplayConnectionError:
-        pass
-    else:
-        raise RuntimeError("Xvfb accepts unauthenticated clients")
-    finally:
-        os.environ["XAUTHORITY"] = auth
+    check_rejection(x)
     bus = start(stack, "dbus-daemon", "--session", "--nofork", "--print-address=1",
                 stdout=sp.PIPE)
     os.environ["DBUS_SESSION_BUS_ADDRESS"] = ready(bus)

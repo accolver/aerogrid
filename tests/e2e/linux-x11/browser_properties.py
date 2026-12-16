@@ -1,14 +1,76 @@
-"""#111: change an actual Xvfb property immediately after the first reply."""
+"""Private Xvfb isolation and property snapshot regressions (#111, #114)."""
 
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import socket
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from Xlib import X, error
 
+import browser
 from browser import isolate, property_snapshot
+
+
+class BrowserIsolation(unittest.TestCase):
+    def test_teardown(self):
+        for failure in (None, "Xvfb", "probe", "dbus-daemon"):
+            with self.subTest(failure=failure):
+                self.check_teardown(failure)
+
+    def check_teardown(self, failure):
+        # Retain real objects so implicit finalization cannot mask a leak.
+        sockets = []
+        peers = []
+        children = []
+        start = browser.start
+
+        class TrackedSocket(socket.socket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                sockets.append(self)
+
+            def connect(self, address):
+                super().connect(address)
+                peers.append(self.getpeername())
+                if failure == "probe" and len(peers) == 2:
+                    # EOF is not proof that the X server rejected credentials.
+                    self.shutdown(socket.SHUT_RD)
+
+        def launch(stack, command, *args, **kwargs):
+            if command == failure:
+                # A real EOF before the display number or bus address.
+                command, args = "/bin/false", ()
+            child = start(stack, command, *args, **kwargs)
+            children.append(child)
+            return child
+
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as scope:
+            scope.callback(os.chdir, Path.cwd())
+            scope.callback(os.environ.update, os.environ.copy())
+            scope.callback(os.environ.clear)
+            scope.enter_context(patch.object(socket, "socket", TrackedSocket))
+            scope.enter_context(patch.object(browser, "start", launch))
+            if failure == "probe":
+                scope.enter_context(self.assertRaisesRegex(RuntimeError, "incomplete Xvfb setup"))
+            elif failure:
+                scope.enter_context(self.assertRaisesRegex(RuntimeError, "server startup failed"))
+            with ExitStack() as resources:
+                x = isolate(resources, Path(directory))
+                x.sync()
+
+        self.assertEqual(len(children), 1 if failure in ("Xvfb", "probe") else 2)
+        if failure != "Xvfb":
+            self.assertEqual(len(peers), 2)
+            self.assertEqual(peers[0], peers[1])
+        with self.subTest(resource="sockets"):
+            self.assertEqual([sock.fileno() for sock in sockets], [-1] * len(sockets))
+        for child in children:
+            self.assertIsNotNone(child.returncode)
+            with self.subTest(resource=child.args[0]):
+                self.assertTrue(child.stdout.closed)
 
 
 class BrowserProperties(unittest.TestCase):
