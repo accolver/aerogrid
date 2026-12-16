@@ -274,7 +274,8 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 allows_move: true,
                 allows_resize: true,
                 is_fullscreen: false,
-                is_minimized: false,
+                is_minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 wm_role: None,
                 is_above: false,
@@ -300,7 +301,8 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 allows_move: true,
                 allows_resize: true,
                 is_fullscreen: false,
-                is_minimized: false,
+                is_minimized: true,
+                hidden_by_aerospace: Some(false),
                 is_xwayland: true,
                 wm_role: None,
                 is_above: false,
@@ -336,6 +338,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 PlatformEvent::BridgeReconnected {
                     monitors,
                     live_windows,
+                    minimize_ownership_known: true,
                     ..
                 } => Some((monitors, live_windows)),
                 _ => None,
@@ -345,6 +348,8 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
         assert_eq!(recon.1.len(), 2);
         assert!(!recon.1[0].is_xwayland);
         assert!(recon.1[1].is_xwayland);
+        assert!(!recon.1[0].is_minimized);
+        assert!(recon.1[1].is_minimized);
     }
 
     // Drain replayed `UpdateRuntimeConfig` + `SetBindings` frames from daemon -> bridge.
@@ -523,6 +528,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     {
         *is_reconnect = false;
         windows.truncate(1);
+        windows[0].hidden_by_aerospace = Some(false);
         monitors[0].work_area = work_area;
     }
     let mut line = serde_json::to_vec(&refresh).unwrap();
@@ -532,7 +538,8 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
         events.lock().unwrap().iter().any(|event| {
             matches!(event, PlatformEvent::BridgeReconnected { monitors, live_windows, .. }
                 if monitors.len() == 1 && monitors[0].work_area == work_area
-                && live_windows.len() == 1 && live_windows[0].handle == PlatformWindowHandle(101))
+                && live_windows.len() == 1 && live_windows[0].is_minimized
+                && live_windows[0].handle == PlatformWindowHandle(101))
         })
     })
     .await;
@@ -775,7 +782,8 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
                 moveable: true,
                 resizeable: true,
                 full_screen: false,
-                minimized: false,
+                minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 activities: Vec::new(),
                 current_activity: None,
@@ -810,7 +818,8 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
                 moveable: true,
                 resizeable: true,
                 full_screen: false,
-                minimized: false,
+                minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 activities: Vec::new(),
                 current_activity: None,
@@ -840,12 +849,17 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
         let recon = evs
             .iter()
             .find_map(|e| match e {
-                PlatformEvent::BridgeReconnected { live_windows, .. } => Some(live_windows),
+                PlatformEvent::BridgeReconnected {
+                    live_windows,
+                    minimize_ownership_known: true,
+                    ..
+                } => Some(live_windows),
                 _ => None,
             })
             .expect("BridgeReconnected");
         assert_eq!(recon.len(), 1, "internal_window MUST be filtered out");
         assert_eq!(recon[0].app_id, "org.kde.konsole");
+        assert!(!recon[0].is_minimized);
         recon[0].handle
     };
 
@@ -1010,6 +1024,22 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             outcome: ApplyOutcome::FocusApplied { focus_gen: 2, .. },
             ..
         }
+    )));
+    let mut windows = init_req.windows.clone().unwrap();
+    windows[0].hidden_by_aerospace = Some(false);
+    let refresh = KWinEventBatchRequest {
+        events: vec![KWinBridgeEvent::FullSnapshot {
+            monitors: vec![sample_monitor()],
+            windows,
+        }],
+        ..batch.clone()
+    };
+    assert!(push(&refresh).await);
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        PlatformEvent::BridgeReconnected { live_windows, minimize_ownership_known: true, .. }
+            if live_windows.len() == 1 && live_windows[0].handle == live_handle
+            && live_windows[0].is_minimized
     )));
     let mut replacement = init_req.clone();
     replacement.bridge_id.clone_from(&other.bridge_id);
