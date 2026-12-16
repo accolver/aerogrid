@@ -40,6 +40,328 @@ async fn minimize_incoming() {
 }
 
 #[tokio::test]
+async fn client_minimize_crash() {
+    minimize_crash(false).await;
+}
+
+#[tokio::test]
+async fn rpc_minimize_crash() {
+    minimize_crash(true).await;
+}
+
+fn normal(conn: &RustConnection, root: Window, atoms: &X11Atoms, name: &str) -> Window {
+    create_test_window(
+        conn,
+        root,
+        atoms,
+        name,
+        atoms._NET_WM_WINDOW_TYPE_NORMAL,
+        None,
+        None,
+    )
+}
+
+fn defer_map(conn: &RustConnection, root: Window, atoms: &X11Atoms, win: Window) {
+    // Force the original MapRequest through the worker's 4096-event scan
+    // limit. Its deferred retry must not overtake the second minimize.
+    assert!(conn.grab_server().is_ok_and(|c| c.check().is_ok()));
+    assert!(conn.map_window(win).is_ok());
+    let noise = ClientMessageEvent::new(
+        32,
+        win,
+        atoms.WM_PROTOCOLS,
+        ClientMessageData::from([0_u32; 5]),
+    );
+    for _ in 0..4097 {
+        assert!(
+            conn.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT, noise)
+                .is_ok()
+        );
+    }
+}
+
+#[tokio::test]
+async fn minimize_repeat_fullscreen_and_disabled_remap() {
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    wait_for_socket(&sock).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let win = normal(&conn, root, &atoms, "Client");
+    let focused = || {
+        read_input_focus(&conn) == win && read_net_active_window(&conn, root, &atoms) == Some(win)
+    };
+    assert!(poll_until(TIMEOUT, focused).await);
+    let marker = || read_cardinal_vec(&conn, win, atoms._AEROGRID_WINDOW_LIFETIME);
+    let iconic = || observed_visibility(&conn, &atoms, win) == Some(false);
+    for repeat in [false, true] {
+        let old = marker();
+        if repeat {
+            defer_map(&conn, root, &atoms, win);
+        }
+        send_root_client_message(
+            &conn,
+            root,
+            win,
+            atoms.WM_CHANGE_STATE,
+            [WM_STATE_ICONIC, 0, 0, 0, 0],
+        );
+        if repeat {
+            assert!(conn.ungrab_server().is_ok_and(|c| c.check().is_ok()));
+        }
+        assert!(
+            poll_until(TIMEOUT, || iconic()
+                && marker().is_some()
+                && marker() != old)
+            .await
+        );
+    }
+    let last = marker();
+    let other = normal(&conn, root, &atoms, "Other");
+    assert!(poll_until(TIMEOUT, || read_input_focus(&conn) == other).await);
+    send_root_client_message(
+        &conn,
+        root,
+        win,
+        atoms._NET_WM_STATE,
+        [1, atoms._NET_WM_STATE_FULLSCREEN, 0, 1, 0],
+    );
+    command(&sock, &["debug-windows"]);
+    assert!(iconic());
+    command(&sock, &["workspace", "2"]);
+    assert!(
+        poll_until(TIMEOUT, || observed_visibility(&conn, &atoms, other)
+            == Some(false))
+        .await
+    );
+    command(&sock, &["enable", "off"]);
+    assert!(
+        poll_until(TIMEOUT, || observed_visibility(&conn, &atoms, other)
+            == Some(true))
+        .await
+    );
+    // The disabled worker handles this request itself; the previous fullscreen
+    // request must not have consumed the minimize or produced a new epoch.
+    assert!(iconic());
+    assert!(conn.map_window(win).is_ok_and(|c| c.check().is_ok()));
+    assert!(
+        poll_until(TIMEOUT, || focused()
+            && observed_visibility(&conn, &atoms, win) == Some(true))
+        .await
+    );
+    assert_eq!(marker(), last);
+    assert!(conn.unmap_window(win).is_ok_and(|c| c.check().is_ok()));
+    assert!(poll_until(TIMEOUT, || managed(&conn, root, &atoms, &[other])).await);
+    assert!(conn.map_window(win).is_ok_and(|c| c.check().is_ok()));
+    assert!(
+        poll_until(TIMEOUT, || managed(&conn, root, &atoms, &[win, other])
+            && marker().is_some()
+            && marker() != last)
+        .await
+    );
+    daemon.send_sigterm();
+    assert!(poll_until(TIMEOUT, || daemon.try_wait().is_some_and(|s| s.success())).await);
+}
+
+// Make pruning impossible, then kill after native commit. Restart against
+// the actual pre-minimize journal, including a sibling that MUST be restored.
+async fn minimize_crash(rpc: bool) {
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sock = tmp.path().join("run/s.sock");
+    let state = tmp.path().join("state");
+    let saved = tmp.path().join("saved");
+    let wal = state.join("recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let spawn = || spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    let mut daemon = spawn();
+    wait_for_socket(&sock).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let left = normal(&conn, root, &atoms, "Left");
+    let right = normal(&conn, root, &atoms, "Right");
+    assert!(
+        poll_until(TIMEOUT, || split(&conn, left, right)
+            && read_input_focus(&conn) == right)
+        .await
+    );
+    let id = ipc_cmd(
+        &sock,
+        &["list-windows", "--focused", "--format", "%{window-id}"],
+    );
+    assert_eq!(id.exit_code, 0);
+    command(&sock, &["workspace", "2"]);
+    let hidden = |win| observed_visibility(&conn, &atoms, win) == Some(false);
+    assert!(
+        poll_until(TIMEOUT, || hidden(left)
+            && hidden(right)
+            && journal_matches_hidden(&wal, daemon.pid(), &[left, right]))
+        .await
+    );
+    let marker = || read_cardinal_vec(&conn, right, atoms._AEROGRID_WINDOW_LIFETIME);
+    let old = marker().unwrap_or_default();
+    assert_eq!(old.len(), 4);
+    assert!(std::fs::rename(&state, &saved).is_ok());
+    assert!(std::fs::write(&state, b"block WAL").is_ok());
+    if rpc {
+        command(
+            &sock,
+            &["macos-native-minimize", "--window-id", id.stdout.trim()],
+        );
+    } else {
+        send_root_client_message(
+            &conn,
+            root,
+            right,
+            atoms.WM_CHANGE_STATE,
+            [WM_STATE_ICONIC, 0, 0, 0, 0],
+        );
+    }
+    assert!(
+        poll_until(TIMEOUT, || marker()
+            .is_some_and(|m| m.len() == 4 && m != old && m != [0; 4]))
+        .await
+    );
+    assert!(daemon.child.kill().is_ok());
+    assert_eq!(daemon.child.wait().ok().and_then(|s| s.signal()), Some(9));
+    assert!(hidden(left) && hidden(right));
+    assert!(std::fs::remove_file(&state).is_ok());
+    assert!(std::fs::rename(&saved, &state).is_ok());
+    assert!(journal_matches_hidden(&wal, daemon.pid(), &[left, right]));
+    let mut next = spawn();
+    wait_for_socket(&sock).await;
+    let focused = |win| {
+        read_input_focus(&conn) == win && read_net_active_window(&conn, root, &atoms) == Some(win)
+    };
+    assert!(
+        poll_until(TIMEOUT, || hidden(right)
+            && observed_visibility(&conn, &atoms, left) == Some(true)
+            && read_geom(&conn, left) == (0, 0, 1920, 1080)
+            && focused(left)
+            && matches!(wal.try_exists(), Ok(false)))
+        .await
+    );
+    assert!(conn.map_window(right).is_ok_and(|c| c.check().is_ok()));
+    assert!(
+        poll_until(TIMEOUT, || split(&conn, left, right)
+            && focused(right)
+            && observed_visibility(&conn, &atoms, right) == Some(true))
+        .await
+    );
+    next.send_sigterm();
+    assert!(poll_until(TIMEOUT, || next.try_wait().is_some_and(|s| s.success())).await);
+}
+
+// Deliver a real Stage A batch only after the worker has committed the client's
+// minimize. The sibling's configure fences the stale operation without sleeps.
+#[tokio::test]
+async fn minimize_before_stale_batch() {
+    use aero_backend_linux_x11::{X11Backend, X11Config};
+    use aero_platform::{
+        FocusOp, HideMethod, PlatformBackend, Point, Rect, WindowHideOp, WindowShowMoveOp,
+    };
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let right = normal(&conn, root, &atoms, "Right");
+    let left = normal(&conn, root, &atoms, "Left");
+    assert_eq!(read_geom(&conn, left), (50, 50, 400, 300));
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let start = X11Backend::connect_and_start(
+        X11Config {
+            display: Some(xvfb.display.clone()),
+            ..X11Config::default()
+        },
+        std::sync::Arc::new(move |event| {
+            use aero_platform::{ApplyOutcome, PlatformEvent};
+            if matches!(
+                event,
+                PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::Hidden { .. } | ApplyOutcome::FocusApplied { .. },
+                    ..
+                }
+            ) {
+                let _ = tx.try_send(event);
+            }
+        }),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let mut ops = Vec::new();
+    let mut lifetimes = Vec::new();
+    for win in [right, left] {
+        let (info, lifetime) = start
+            .adopted_windows
+            .iter()
+            .find(|(info, _)| info.handle.0 == u64::from(win))
+            .unwrap_or_else(|| panic!("missing {win}"));
+        lifetimes.push((info.handle, *lifetime));
+        ops.push(WindowShowMoveOp {
+            handle: info.handle,
+            tx_gen: 2,
+            topology_epoch: 1,
+            unhide: true,
+            target_rect: Rect::new(0, 0, 1920, 1080),
+            is_floating: false,
+            is_native_fullscreen: false,
+            cross_dpi_move: false,
+        });
+    }
+    send_root_client_message(
+        &conn,
+        root,
+        right,
+        atoms.WM_CHANGE_STATE,
+        [WM_STATE_ICONIC, 0, 0, 0, 0],
+    );
+    let iconic = || observed_visibility(&conn, &atoms, right) == Some(false);
+    assert!(poll_until(TIMEOUT, iconic).await);
+    let (handle, old) = lifetimes[0];
+    start
+        .backend
+        .dispatch_show_with_lifetimes(2, ops, lifetimes);
+    assert!(poll_until(TIMEOUT, || read_geom(&conn, left) == (0, 0, 1920, 1080)).await);
+    assert!(iconic(), "stale Stage A resurrected the minimized client");
+    assert_eq!(read_geom(&conn, right), (50, 50, 400, 300));
+    start.backend.dispatch_hide_with_focus_lifetime(
+        2,
+        vec![WindowHideOp {
+            handle,
+            tx_gen: 2,
+            topology_epoch: 1,
+            method: HideMethod::X11UnmapMarked(old),
+            park_position: None,
+            resize_park: None,
+            restore_rect: Rect::new(50, 50, 400, 300),
+        }],
+        Some(FocusOp {
+            target: Some(handle),
+            focus_gen: 2,
+            raise: true,
+        }),
+        Some(old),
+    );
+    start.backend.dispatch_warp_pointer(2, Point::new(123, 456));
+    assert!(poll_until(TIMEOUT, || pointer(&conn, root) == Some((123, 456))).await);
+    assert!(iconic());
+    assert_ne!(read_input_focus(&conn), right);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    let _ = start.backend.shutdown_and_join(TIMEOUT);
+}
+
+#[tokio::test]
 async fn disable() {
     exercise(Successor::Disable).await;
 }
