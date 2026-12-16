@@ -1,0 +1,115 @@
+# Linux native validation
+
+Release status: **blocked**. See [Linux release gates](LINUX_TODO.md).
+All local desktops below are disposable. Never use these commands to replace
+an active user's WM. No physical display or session settings were changed.
+
+## Baseline `561cf3ec8a0f84a90ffe12429ce914107eefcdd2`
+
+Debian 13 (trixie), Linux 6.18.54-Unraid x86_64, Rust/Cargo 1.100.1.
+No desktop session, DISPLAY, Wayland socket, physical monitor or scaling
+configuration. Xvfb RANDR/XTEST: 1920×1080 and dual virtual 1920×1080,
+integer coordinates. Private D-Bus available. No GNOME Shell, KWin,
+Docker, Podman, QEMU or /dev/kvm. Hosted [CI](https://github.com/accolver/aerogrid/actions/runs/49731251845)
+and [desktop validation](https://github.com/accolver/aerogrid/actions/runs/49731251791) passed.
+
+| Command / scenario | Result |
+|---|---|
+| `cargo xtask check` | PASS |
+| `cargo xtask security` | PASS built-ins, cargo-deny and Opengrep. cargo-audit, Gitleaks and zizmor unavailable locally; [hosted security](https://github.com/accolver/aerogrid/actions/runs/49731251842) passed |
+| `cargo machete` | PASS |
+| `cargo test --locked -p aero-daemon --test l5_linux_x11_e2e` | PASS 13/13 |
+| `dbus-run-session -- cargo test -p aero-backend-linux-wayland --test dbus_integration` | PASS 6/6 transport tests |
+| `bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh` | PASS JS, bus, link checks; ESLint, shexli, qmllint unavailable locally |
+| `bash tests/e2e/linux-wayland/run-compositor.sh gnome` / `kde` | BLOCKED locally; use hosted virtual compositors |
+| CPU contention, debug X11 binary, `taskset -c 0` with five concurrent `workspace_churn ewmh_desktops_workarea` pairs | PASS 40/40 pairs; no spontaneous recurrence |
+
+## Transient publication failure
+
+The [Ubuntu failure](https://github.com/accolver/aerogrid/actions/runs/49705462021/job/153112865727)
+did not record the precise cause. The following is a confirmed route to
+similar symptoms, not proof of a hosted timeout.
+
+* FAIL before fix: `x11_transient_wal_failure_retries_once_without_another_command`
+  emitted zero replacement plans. `x11_fullscreen_recovers_after_first_wal_write_collision`
+  reserved the first temporary filename in a private 0700 directory. After
+  three seconds the real client was still `VIEWABLE` and the WAL absent.
+  The failed write correctly prevented the unmap; no uncovered hidden client
+  was observed in this reproduction.
+* X11-only change in the shared Brain: a current async failure permits one
+  fresh solve after 100 ms. A new WAL commit is mandatory. Keep the warning
+  and uncertain ownership. No change to other backends' retry behavior,
+  wire protocol, file schema or coordinator deadline.
+* `x11_warp_only_replacement_must_not_lose_unhide` passed even before
+  the fix: the existing carry-forward preserved unchanged targets. Check
+  native remapping, fullscreen dimensions, hidden atoms and exact journal
+  membership separately in the Xvfb suite.
+
+## [PR #66](https://github.com/accolver/aerogrid/pull/66) `3060b2663d79da9829812d6276e095fbed96622b`
+
+PASS `cargo xtask check`, `cargo xtask security`, `cargo machete` and
+`cargo test --release --locked -p aero-daemon --test l5_linux_x11_e2e` (14/14).
+Independent design review required a bounded budget and preserving uncertain
+ownership. Implementation review found that expiry during lock could lose a
+retry. Reproduced with `x11_failed_rehide_after_cancelled_show_retains_restore_ownership`,
+fixed and re-reviewed. Persistent-failure and supersession assertions extend
+beyond the focus deadline. No remaining high findings for this change.
+
+Run the release test executable from Cargo's `--message-format=json`
+`executable` field with `taskset -c 0,1` and the four filters below, 50
+invocations with four concurrent processes. An initial launcher parsed
+stderr incorrectly; its empty runs are excluded. Verified four passes per
+invocation on the corrected post-review run.
+
+| Filter | Result |
+|---|---|
+| `workspace_churn` | PASS 50/50 post-churn SIGKILL |
+| `crash_before_remap` | PASS 50/50 SIGKILL with server grab after union publication |
+| `fullscreen_recovers` | PASS 50/50 collision trials, four hide/restore pairs each |
+| `ewmh_desktops_workarea` | PASS 50/50 pager, fullscreen and minimize |
+
+100/100 forced crashes across two points, with native frames, visibility,
+control notifications and journal cleanup checked. Other points remain open.
+Hosted [push](https://github.com/accolver/aerogrid/actions/runs/49738872760)
+and [PR](https://github.com/accolver/aerogrid/actions/runs/49738903955)
+job logs confirmed original GTK frames after SIGKILL: **GNOME Shell 46.0
+2/2; KWin 6.3.6 4/4** (new and existing clients). These are headless native
+checks, not physical gesture, lock or hotplug evidence.
+
+### Private staging and empty-session performance
+
+PASS `cargo build --release --locked --bin aerospaced --bin aerospace`,
+`make -f packaging/linux/debian/rules override_dh_auto_install` from an
+empty temporary directory with source `packaging`, `bridges` and `target`
+linked in. Private HOME, XDG paths and `dbus-run-session`; staged CLI
+reported 0.1.0. `aerospace install-bridge gnome` and `aerospace
+install-bridge kde` each ran twice. Six files matched the staged package
+byte for byte. `aerospace config --config-path` selected the test dotfile
+with `cmd-h=[]` and Alt workspace bindings. SIGTERM exit 0, staging
+removed, dotfile unchanged. NOT TESTED: package transactions, actual
+service activation, rollback across versions. `dh`, `rpmbuild`, `makepkg`
+are absent locally.
+
+300 fresh processes per query on an empty 1920×1080 Xvfb, untimed workspace
+returns. CLI p50/p95/p99 ms: `list-modes --current` 0.492/0.553/0.595;
+`workspace 2` 0.501/0.584/0.608 (PASS p95 <5 ms). Native convergence is
+separate. Idle over 60 s: 5592 KiB private, 16 descriptors, 15 tasks
+unchanged; **FAIL CPU 0.133%** vs <0.1%. Not the 50-window memory gate.
+
+### Native layout follow-up `0a42e02`
+
+PASS `cargo test -p aero-daemon --test l5_linux_x11_e2e x11_populated`
+and the release suite. Two X11 clients returned exactly to 960×1080
+after a live gap reset. With left/right/top/bottom 10/30/16/24 and
+horizontal/vertical inner gaps 12/20, horizontal tiles were 934×1040 and
+vertical tiles 1880×510. Invalid TOML returned exit 2 and a TOML diagnostic;
+a new horizontal solve retained the prior gaps. Independent review led to
+the explicit error code and diagnostic checks.
+
+## Historical endurance
+
+`2b19690` (older than baseline), `AEROGRID_X11_SOAK_SECONDS=86400 cargo test
+--release --locked -p aero-daemon --test l5_linux_x11_e2e workspace_churn --
+--nocapture`: stopped by operator, **incomplete**. Last sample 27,127.79 s,
+1,268,386 switches, private KiB 4700 → 3468 (peak 5700), 16 descriptors,
+16 → 17 tasks. Final crash assertions not reached.
