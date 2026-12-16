@@ -203,6 +203,8 @@ struct TrackedWindow {
     /// Keep the Brain identity for teardown if a partial handoff forces
     /// the native identity to the never-valid zero sentinel.
     quarantined_from: Option<[u32; 4]>,
+    last_hide: Option<(u64, &'static str)>,
+    last_verified_show: Option<u64>,
     window: Window,
     identity: (u32, u64),
     is_floating: bool,
@@ -1070,6 +1072,8 @@ fn register_inspected_window(
     let tracked = TrackedWindow {
         lifetime,
         quarantined_from: None,
+        last_hide: None,
+        last_verified_show: None,
         window: info.window,
         identity: (info.pid, process_start_time),
         is_floating,
@@ -1601,6 +1605,7 @@ impl X11Worker {
                             .is_some_and(|a| a.map_state == MapState::VIEWABLE);
                     drop(guard);
                     if verified {
+                        tracked.last_verified_show = Some(op.tx_gen);
                         self.emit(PlatformEvent::X11Viewable {
                             lifetime: Some(lifetime),
                             handle: op.handle,
@@ -1687,6 +1692,7 @@ impl X11Worker {
             tracked.last_observed_visible_rect = op.target_rect;
             drop(guard);
             if needs_remap {
+                tracked.last_verified_show = Some(op.tx_gen);
                 let (pid, start) = tracked.identity;
                 self.emit(PlatformEvent::X11Viewable {
                     lifetime: Some(lifetime),
@@ -1773,65 +1779,7 @@ impl X11Worker {
         }
 
         for hide in hides {
-            let Some(win) = handle_to_x11_window(hide.handle) else {
-                continue;
-            };
-            let HideMethod::X11UnmapMarked(expected) = hide.method else {
-                continue;
-            };
-            if self
-                .tracked
-                .get(&win)
-                .is_none_or(|t| t.lifetime != expected)
-            {
-                continue;
-            }
-            let conn = Arc::clone(&self.conn);
-            let Some(guard) = WindowGrab::verified(&conn, &self.atoms, win, expected) else {
-                continue;
-            };
-            if self.active_drag.as_ref().is_some_and(|d| d.window == win) {
-                self.cancel_active_drag(false, false);
-            }
-            let Some(tracked) = self.tracked.get_mut(&win) else {
-                continue;
-            };
-            if !tracked.is_hidden {
-                let was_minimized = tracked.is_minimized;
-                if set_visibility(&conn, &self.atoms, win, true).is_none() {
-                    continue;
-                }
-                // Only call `unmap_window` + push `ignore_unmap_seqs` if window is currently mapped
-                // (`!was_minimized`), preventing orphaned seqs on already-unmapped windows (`C2`).
-                if !was_minimized {
-                    if let Ok(cookie) = self.conn.unmap_window(win) {
-                        let unmap_seq = cookie.sequence_number();
-                        if cookie.check().is_err() {
-                            continue;
-                        }
-                        tracked.ignore_unmap_seqs.push_back(unmap_seq);
-                        self.pending_ops.insert(
-                            unmap_seq,
-                            PendingX11Op::Hide {
-                                handle: hide.handle,
-                                tx_gen: hide.tx_gen,
-                            },
-                        );
-                    } else {
-                        continue;
-                    }
-                }
-                tracked.is_hidden = true;
-                tracked.is_minimized = false;
-            }
-            drop(guard);
-            self.emit(PlatformEvent::ApplyOutcome {
-                outcome: ApplyOutcome::Hidden {
-                    handle: hide.handle,
-                    tx_gen: hide.tx_gen,
-                },
-                at: now,
-            });
+            self.apply_hide(&hide, now);
         }
 
         if let Some(focus_op) = immediate_focus {
@@ -1844,6 +1792,81 @@ impl X11Worker {
             });
         }
         let _ = self.conn.flush();
+    }
+
+    fn apply_hide(&mut self, hide: &WindowHideOp, now: SimInstant) {
+        let Some(win) = handle_to_x11_window(hide.handle) else {
+            return;
+        };
+        let HideMethod::X11UnmapMarked(expected) = hide.method else {
+            return;
+        };
+        let Some(target) = self
+            .tracked
+            .get_mut(&win)
+            .filter(|t| t.lifetime == expected)
+        else {
+            return;
+        };
+        target.last_hide = Some((hide.tx_gen, "unverified"));
+        let conn = Arc::clone(&self.conn);
+        let Some(guard) = WindowGrab::verified(&conn, &self.atoms, win, expected) else {
+            return;
+        };
+        if self.active_drag.as_ref().is_some_and(|d| d.window == win) {
+            self.cancel_active_drag(false, false);
+        }
+        let Some(tracked) = self.tracked.get_mut(&win) else {
+            return;
+        };
+        if tracked.is_hidden {
+            tracked.last_hide = Some((hide.tx_gen, "already-hidden"));
+        } else {
+            let was_minimized = tracked.is_minimized;
+            tracked.last_hide = Some((hide.tx_gen, "property-failed"));
+            if set_visibility(&conn, &self.atoms, win, true).is_none() {
+                return;
+            }
+            // Only call `unmap_window` + push `ignore_unmap_seqs` if window is currently mapped
+            // (`!was_minimized`), preventing orphaned seqs on already-unmapped windows (`C2`).
+            if !was_minimized {
+                tracked.last_hide = Some((hide.tx_gen, "unmap-failed"));
+                if let Ok(cookie) = self.conn.unmap_window(win) {
+                    let unmap_seq = cookie.sequence_number();
+                    if cookie.check().is_err() {
+                        return;
+                    }
+                    tracked.ignore_unmap_seqs.push_back(unmap_seq);
+                    self.pending_ops.insert(
+                        unmap_seq,
+                        PendingX11Op::Hide {
+                            handle: hide.handle,
+                            tx_gen: hide.tx_gen,
+                        },
+                    );
+                } else {
+                    return;
+                }
+            }
+            tracked.last_hide = Some((
+                hide.tx_gen,
+                if was_minimized {
+                    "minimized"
+                } else {
+                    "unmapped"
+                },
+            ));
+            tracked.is_hidden = true;
+            tracked.is_minimized = false;
+        }
+        drop(guard);
+        self.emit(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::Hidden {
+                handle: hide.handle,
+                tx_gen: hide.tx_gen,
+            },
+            at: now,
+        });
     }
 
     fn clear_pending_globally_active(&mut self, target: Option<PlatformWindowHandle>) {
@@ -2021,7 +2044,19 @@ impl X11Worker {
         let res = match handle_to_x11_window(handle)
             .and_then(|win| inspect_window(self.conn.as_ref(), &self.screen, &self.atoms, win).ok())
         {
-            Some(info) => Ok(RpcPayload::WindowDebugInfo(format_x11_debug_info(&info))),
+            Some(info) => {
+                use std::fmt::Write;
+                let mut out = format_x11_debug_info(&info);
+                if let Some(t) = self.tracked.get(&info.window) {
+                    let (generation, result) = t.last_hide.unwrap_or((0, "none"));
+                    let _ = write!(
+                        out,
+                        "\nx11_worker: hide_gen={generation} hide_result={result} verified_show={:?}",
+                        t.last_verified_show
+                    );
+                }
+                Ok(RpcPayload::WindowDebugInfo(out))
+            }
             None => Err(PlatformError::WindowGone),
         };
         self.emit(PlatformEvent::RpcResult {
