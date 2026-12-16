@@ -2,6 +2,10 @@
 %:
 	dh $@
 
+# Cargo verifies the original manifests, including vendor/*/Cargo.toml.orig.
+override_dh_clean:
+	dh_clean -Xvendor/
+
 override_dh_auto_build:
 	cargo build --locked --release --bin aerospace --bin aerospaced
 
