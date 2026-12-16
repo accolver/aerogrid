@@ -1034,6 +1034,77 @@ async fn x11_replay_requires_identity_and_actual_mapping() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x11_populated_gap_reload_and_invalid_config_rollback() {
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    wait_for_socket(&sock).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let windows = ["First", "Second"].map(|name| {
+        create_test_window(
+            &conn,
+            root,
+            &atoms,
+            name,
+            atoms._NET_WM_WINDOW_TYPE_NORMAL,
+            None,
+            None,
+        )
+    });
+    let frames = || windows.map(|w| read_geom(&conn, w));
+    let visible = || {
+        windows
+            .iter()
+            .all(|&w| observed_visibility(&conn, &atoms, w) == Some(true))
+    };
+    let timeout = Duration::from_secs(3);
+    let default = [(0, 0, 960, 1080), (960, 0, 960, 1080)];
+    assert!(poll_until(timeout, || visible() && frames() == default).await);
+    let reload = |text| {
+        assert!(std::fs::write(&cfg, text).is_ok());
+        ipc_cmd(&sock, &["reload-config"])
+    };
+    let answer = reload(
+        "config-version = 2\n[gaps]\ninner.horizontal = 12\ninner.vertical = 20\nouter.left = 10\nouter.right = 30\nouter.top = 16\nouter.bottom = 24\n",
+    );
+    assert_eq!(answer.exit_code, 0, "{}", answer.stderr);
+    let horizontal = [(10, 16, 934, 1040), (956, 16, 934, 1040)];
+    assert!(
+        poll_until(timeout, || visible() && frames() == horizontal).await,
+        "{:?}",
+        frames()
+    );
+    assert_eq!(ipc_cmd(&sock, &["layout", "v_tiles"]).exit_code, 0);
+    let vertical = [(10, 16, 1880, 510), (10, 546, 1880, 510)];
+    assert!(
+        poll_until(timeout, || visible() && frames() == vertical).await,
+        "{:?}",
+        frames()
+    );
+    let rejected = reload("[gaps]\ninner.horizontal = [");
+    assert_eq!(rejected.exit_code, 2);
+    assert!(rejected.stdout.contains("TOML"), "{}", rejected.stdout);
+    // Force a new solve so stale on-screen geometry cannot conceal a bad rollback.
+    assert_eq!(ipc_cmd(&sock, &["layout", "h_tiles"]).exit_code, 0);
+    assert!(
+        poll_until(timeout, || visible() && frames() == horizontal).await,
+        "{:?}",
+        frames()
+    );
+    assert_eq!(reload("config-version = 2\n").exit_code, 0);
+    assert!(poll_until(timeout, || visible() && frames() == default).await);
+    daemon.send_sigterm();
+    assert!(poll_until(timeout, || daemon.try_wait().is_some_and(|s| s.success())).await);
+    assert!(visible());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn x11_fullscreen_recovers_after_first_wal_write_collision() {
     use std::os::unix::fs::DirBuilderExt;
     let xvfb = XvfbSession::start(1920, 1080).await;
