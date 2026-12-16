@@ -65,6 +65,66 @@ def tiled(windows, area):
     )
 
 
+def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
+    """Capture independent evidence before closing the fixture and pruning the WAL."""
+    def sample(name, read):
+        try:
+            return read(json.loads((work / name).read_text()))
+        except FileNotFoundError:
+            return "missing"
+        except (KeyError, TypeError, ValueError, OSError):
+            return "unreadable"
+
+    def native(data):
+        return {
+            "seq": int(data["seq"]),
+            "windows": [
+                {"id": int(w["id"]), "frame": list(map(int, w["frame"])),
+                 "minimized": w["minimized"] is True, "focused": w["focused"] is True}
+                for w in data["windows"] if w["pid"] == fixture_pid
+            ],
+        }
+
+    def journal(data):
+        return {
+            "wal_seq": int(data["wal_seq"]), "same_daemon": data["daemon_pid"] == daemon_pid,
+            "total_entries": len(data["entries"]),
+            "entries": [
+                {"handle": int(e["handle"]), "wayland_minimize": e["hide_method"] == "WaylandMinimize"}
+                for e in data["entries"] if e["pid"] == fixture_pid
+            ],
+        }
+
+    def capture():
+        return {"native": sample("frames.json", native), "journal": sample("recovery.json", journal)}
+
+    # Even a read-only CLI request can trigger a new layout transaction. Keep
+    # the failing observation separate and never use the queries as a probe.
+    evidence = {key: int(value) for key, value in checkpoints.items()}
+    evidence.update(capture())
+
+    def inspect(*args):
+        return subprocess.check_output([cli, *args], timeout=1, text=True,
+                                       stderr=subprocess.DEVNULL).strip()
+
+    try:
+        rows = inspect("list-windows", "--monitor", "all", "--pid", str(fixture_pid), "--format",
+                       "%{window-id-native}|%{workspace}|%{window-layout}")
+        layouts = {"h_tiles", "v_tiles", "h_accordion", "v_accordion", "floating",
+                   "fullscreen", "minimized", "hidden", "popup"}
+        evidence["logical"] = [
+            {"id": int(handle), "workspace": ws if ws in ("1", "2") else "other",
+             "layout": layout if layout in layouts else "other"}
+            for handle, ws, layout in (row.split("|") for row in rows.splitlines())
+        ]
+        focused = inspect("list-workspaces", "--focused", "--format", "%{workspace}")
+        evidence["focused_workspace"] = focused if focused in ("1", "2") else "other"
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        evidence["cli_error"] = type(error).__name__
+    evidence["after_queries"] = capture()
+    (work / "failure.json").write_text(json.dumps(evidence))
+
+
 def run(work, daemon, cli, fixture_cmd):
     mac = sys.platform == "darwin"
     if mac and os.environ.get("AEROGRID_DISPOSABLE_AQUA") != "1":
@@ -106,6 +166,8 @@ outer.bottom = 8
     args = [daemon, "--config-path", cfg, "--socket", socket, "--wal-path", wal]
     args += ["--backend", "macos", "--no-ax-prompt"] if mac else ["--backend", "kde" if kde else "gnome"]
     children = []
+    fixture = None
+    checkpoints = {}
     try:
         if mac:
             from macos.launch import AquaDaemon
@@ -171,6 +233,7 @@ outer.bottom = 8
             return data if {w["handle"] for w in data["windows"]} == set(ids.values()) else None
 
         before = wait("two native IDs adopted and tiled with 8px gaps", adopted, children)
+        checkpoints["before_seq"] = before["seq"]
         refresh = not mac and not kde and os.environ.get("AEROGRID_MINIMIZE_REFRESH") == "1"
         if refresh:
             first, second = before["windows"]
@@ -298,6 +361,7 @@ outer.bottom = 8
             return data
 
         parked = wait("journal and native hide evidence for both windows", hidden, children)
+        checkpoints["first_hide_seq"] = parked["seq"]
         if refresh:
             wait("same-stream refresh of owned hides",
                  lambda: "AG-REFRESH-HIDDEN" in (work / "shell.log").read_text(errors="replace"), children)
@@ -344,6 +408,7 @@ outer.bottom = 8
                 set_bridge(False)
                 shown = wait("disable restores hidden frames", lambda: visible(False), children)
                 visible_seq = json.loads(wal.read_text())["wal_seq"]
+                checkpoints.update(shown_seq=shown["seq"], after_wal_seq=visible_seq)
                 set_bridge(True)
                 parked = wait("same daemon re-hides after bridge reload", rehidden, children)
 
@@ -357,6 +422,7 @@ outer.bottom = 8
                 return None
 
             visible_seq = wait("visible tiles pruned from journal", pruned, children)
+            checkpoints.update(shown_seq=shown["seq"], after_wal_seq=visible_seq)
             switch("2")
             parked = wait("fresh journal and native re-hide", rehidden, children)
         (work / "hidden.json").write_text(json.dumps(parked))
@@ -393,6 +459,13 @@ outer.bottom = 8
             after_exit = wait("Mutter reports two logical displays", lambda: (
                 data if (data := snapshot()) and len(data["outputs"]) == 2 else None), children)
             wait("same recovered frames after re-enabling 2x output", restored, children)
+    except Exception:
+        if not mac and not kde and fixture is not None:
+            try:
+                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints)
+            except Exception as error:
+                print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
+        raise
     finally:
         for child in reversed(children):
             close(child)
