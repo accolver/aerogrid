@@ -510,6 +510,43 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     })
     .await;
 
+    // Overflow recovery (#86): the same authenticated stream publishes the
+    // surviving window and changed strut without replaying reconnect commands.
+    let mut refresh = hello;
+    let work_area = Rect::new(0, 48, 1920, 1032);
+    if let GnomeBridgeToDaemon::Hello {
+        monitors,
+        windows,
+        is_reconnect,
+        ..
+    } = &mut refresh
+    {
+        *is_reconnect = false;
+        windows.truncate(1);
+        monitors[0].work_area = work_area;
+    }
+    let mut line = serde_json::to_vec(&refresh).unwrap();
+    line.push(b'\n');
+    write_half.write_all(&line).await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap().iter().any(|event| {
+            matches!(event, PlatformEvent::BridgeReconnected { monitors, live_windows, .. }
+                if monitors.len() == 1 && monitors[0].work_area == work_area
+                && live_windows.len() == 1 && live_windows[0].handle == PlatformWindowHandle(101))
+        })
+    })
+    .await;
+    backend.request_full_refresh(86);
+    let mut next_command = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut next_command))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&next_command).unwrap(),
+        DaemonToGnomeBridge::RequestFullRefresh { epoch: 86 }
+    ));
+
     // Negative cross-PID auth test (`R1-H8`): spawn a real subprocess (distinct PID != shell PID)
     // trying to connect to `gnome-bridge.sock`; daemon MUST reject & close before accepting Hello!
     let sock_for_child = backend.socket_path().to_string_lossy().into_owned();

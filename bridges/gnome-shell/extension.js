@@ -52,6 +52,7 @@ const BRIDGE_DBUS_XML = `
 
 const RECONNECT_BACKOFF_MS = [500, 1000, 2000, 3000];
 const DISCONNECT_RESTORE_MS = 3000;
+const MAX_WAITING_FRAMES = 256;
 const FIRST_FRAME_FALLBACK_MS = 250;
 const MODAL_ESCAPE_FAILSAFE_MS = 500;
 
@@ -63,6 +64,8 @@ export default class AeroGridGnomeBridge extends Extension {
         this._inputStream = null;
         this._outputStream = null;
         this._writeQueue = [];
+        this._refreshPending = false;
+        this._resumeReader = null;
         this._writing = false;
         this._reader = new BoundedNdjsonReader();
         this._reconnectAttempt = 0;
@@ -663,29 +666,30 @@ export default class AeroGridGnomeBridge extends Extension {
         this._inputStream = conn.get_input_stream();
         this._outputStream = conn.get_output_stream();
         this._reader.reset();
+        this._send(this._snapshot(true));
         this._reconnectAttempt = 0;
         this._clearDisconnectTimer();
 
-        // Emit authoritative `Hello` snapshot (`is_reconnect: true`) so Rust emits
-        // `BridgeReconnected` and replays bindings/tray (`R2-C1`, `R1-M7`).
+        this._readLoop(conn).catch(() => {
+            this._handleDisconnect(conn);
+        });
+    }
+
+    _snapshot(isReconnect) {
         const windows = [];
         for (const entry of this._trackedWindows.values()) {
             windows.push(extractGnomeWindowSnapshot(entry.win, Meta));
         }
         const monitors = extractGnomeMonitors(global, Main.layoutManager);
         this._monitorSignature = JSON.stringify(monitors);
-        this._send({
+        return {
             type: 'Hello',
             protocol_version: 1,
             gnome_shell_version: Config.PACKAGE_VERSION,
             monitors,
             windows,
-            is_reconnect: true,
-        });
-
-        this._readLoop(conn).catch(() => {
-            this._handleDisconnect(conn);
-        });
+            is_reconnect: isReconnect,
+        };
     }
 
     async _readLoop(conn) {
@@ -709,6 +713,16 @@ export default class AeroGridGnomeBridge extends Extension {
                 break;
             }
             for (const msg of res.messages) {
+                // Each synchronous command produces at most one token reply.
+                // Reserve the last slot for an asynchronous modal exit.
+                // Once dirty, fence new commands behind the authoritative
+                // snapshot so a continuous RPC stream cannot starve recovery.
+                while (this._refreshPending || this._writeQueue.length >= MAX_WAITING_FRAMES - 1) {
+                    await new Promise(resolve => { this._resumeReader = resolve; });
+                    if (this._destroyed || this._connection !== conn) {
+                        return;
+                    }
+                }
                 this._handleDaemonMessage(msg);
             }
         }
@@ -749,6 +763,9 @@ export default class AeroGridGnomeBridge extends Extension {
 
     _closeSocket() {
         this._writeQueue = [];
+        this._refreshPending = false;
+        this._resumeReader?.();
+        this._resumeReader = null;
         this._writing = false;
         this._reader.reset();
         this._inputStream = null;
@@ -767,20 +784,28 @@ export default class AeroGridGnomeBridge extends Extension {
         if (this._destroyed || !this._connection || !this._outputStream) {
             return;
         }
+        const exit = msg.type === 'TrayAction' && msg.action === 'ExitModeToMain';
+        const control = exit || msg.token !== undefined;
+        if (!this._refreshPending && this._writeQueue.length >= MAX_WAITING_FRAMES) {
+            // Never replace the line already being written. Discard stale deltas
+            // and actions, keeping RPC replies and modal exits in causal order.
+            this._writeQueue = this._writeQueue.filter(frame => frame.control);
+            this._refreshPending = true;
+        }
+        if (this._refreshPending && (!control || (exit && this._writeQueue.at(-1)?.exit))) {
+            return;
+        }
         let bytes;
         try {
             bytes = encodeNdjsonLine(msg);
         } catch (err) {
+            if (msg.type === 'Hello') {
+                throw err;
+            }
             console.warn(`AeroGrid bridge outbound frame dropped: ${err.message}`);
             return;
         }
-        if (this._writeQueue.length >= 256) {
-            // Bounded outbound queue (`AGENTS.md §5.2`).
-            this._writeQueue.shift();
-            // The evicted frame may have carried the latest monitor snapshot.
-            this._monitorSignature = null;
-        }
-        this._writeQueue.push(new GLib.Bytes(bytes));
+        this._writeQueue.push({ bytes: new GLib.Bytes(bytes), control, exit });
         if (!this._writing) {
             const conn = this._connection;
             this._drainWrites(conn).catch(() => {
@@ -793,8 +818,21 @@ export default class AeroGridGnomeBridge extends Extension {
         this._writing = true;
         const output = conn.get_output_stream();
         try {
-            while (!this._destroyed && this._connection === conn && this._writeQueue.length > 0) {
-                let remaining = this._writeQueue.shift();
+            while (!this._destroyed && this._connection === conn) {
+                if (!this._writeQueue.length) {
+                    if (!this._refreshPending) {
+                        break;
+                    }
+                    // Sample at drain time, even if no further signal arrives.
+                    // A same-stream Hello cancels drag without replaying bindings.
+                    this._refreshPending = false;
+                    this._send(this._snapshot(false));
+                }
+                let remaining = this._writeQueue.shift().bytes;
+                if (!this._refreshPending) {
+                    this._resumeReader?.();
+                    this._resumeReader = null;
+                }
                 // Handle short non-blocking writes without corrupting the NDJSON stream (`R1-C6`).
                 while (remaining.get_size() > 0) {
                     if (this._destroyed || this._connection !== conn) {
@@ -812,7 +850,7 @@ export default class AeroGridGnomeBridge extends Extension {
                     if (written >= size) {
                         break;
                     }
-                    remaining = remaining.get_bytes_section(written, size - written);
+                    remaining = remaining.new_from_bytes(written, size - written);
                 }
             }
         } finally {
@@ -866,21 +904,7 @@ export default class AeroGridGnomeBridge extends Extension {
                 this._rebuildTrayMenu(msg.state || {});
                 break;
             case 'RequestFullRefresh': {
-                const windows = [];
-                for (const entry of this._trackedWindows.values()) {
-                    windows.push(extractGnomeWindowSnapshot(entry.win, Meta));
-                }
-                // `is_reconnect: false` so Rust does NOT reset active bindings/modal grabs (`R1-M7`).
-                const monitors = extractGnomeMonitors(global, Main.layoutManager);
-                this._monitorSignature = JSON.stringify(monitors);
-                this._send({
-                    type: 'Hello',
-                    protocol_version: 1,
-                    gnome_shell_version: Config.PACKAGE_VERSION,
-                    monitors,
-                    windows,
-                    is_reconnect: false,
-                });
+                this._send(this._snapshot(false));
                 break;
             }
             case 'RestoreAll': {
