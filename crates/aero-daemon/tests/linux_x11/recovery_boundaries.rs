@@ -64,9 +64,12 @@ impl Relay {
                     continue;
                 }
                 let mut server = UnixStream::connect(&upstream).await?;
-                if !std::mem::take(&mut replay)
-                    && let Some((signal, release)) = gate.take()
-                {
+                let connection_gate = if std::mem::take(&mut replay) {
+                    None
+                } else {
+                    gate.take()
+                };
+                if let Some((signal, release)) = connection_gate {
                     let (mut input, mut output) = client.split();
                     let (mut replies, mut requests) = server.split();
                     tokio::select! {
