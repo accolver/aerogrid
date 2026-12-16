@@ -153,6 +153,18 @@ document.title = 'merge-' + crypto.getRandomValues(new Uint32Array(4)).join('-')
     return start(stack, args.binary, *flags, page.as_uri())
 
 
+def property_snapshot(window, atom):
+    # GetProperty lengths are in 32-bit units, even for 8-bit titles.
+    # A second request could read a different value or start past its end.
+    reply = window.get_property(atom, X.AnyPropertyType, 0, 65536 // 4)
+    if reply is None:
+        return []
+    if reply.bytes_after:
+        raise RuntimeError(f"oversized property XID={window.id} atom={atom} "
+                           f"bytes_after={reply.bytes_after}")
+    return list(reply.value)
+
+
 def exercise(stack, args, home, x):
     cfg = home / ".aerospace.toml"
     cfg.write_text("""config-version = 2
@@ -170,8 +182,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
     atom = x.intern_atom
 
     def prop(w, key):
-        p = w.get_full_property(atom(key), X.AnyPropertyType)
-        return list(p.value) if p else []
+        return property_snapshot(w, atom(key))
 
     def clients():
         return [x.create_resource_object("window", i) for i in prop(root, "_NET_CLIENT_LIST")]

@@ -9,6 +9,7 @@ tab strip at 1×; the drag coordinates target the second horizontal tab.
 
 ```sh
 cargo build --locked --bin aerospaced --bin aerospace
+python3 -B tests/e2e/linux-x11/browser_properties.py
 python3 tests/e2e/linux-x11/browser.py firefox /usr/lib/firefox-esr/firefox-esr target/debug/aerospaced
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --adoption-only
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced
@@ -23,6 +24,22 @@ It passes Ubuntu's preinstalled **Google Chrome** executable to the harness's
 Record the logged revision, Chrome version and successful job URL in #85;
 the final control-window assertions run after the watchdog message.
 This exercises the Chromium engine, not Debian Chromium packaging.
+
+### Property snapshot regression (#111)
+
+On `0ba57be` [Chrome restored the multi-tab split](https://github.com/accolver/aerogrid/actions/runs/49854054531/job/153620884198)
+then failed reading `_NET_WM_NAME` during Ctrl+PageUp. On private Xvfb,
+replacing a 96-byte title with five bytes after the first reply reproduced
+the same `GetProperty` error (opcode 20, `BadValue` code 2, offset 10 words,
+reported by python-xlib as `BadRRModeError`). The old second request began
+past the end of the replacement.
+
+`browser_properties.py` forces that change between real server reads.
+Each read must return a complete title at offset zero, first the original
+then the replacement. All browser harness properties, including root client
+lists and lifetime markers, share a single-request 64 KiB limit. The test
+checks the exact boundary, explicit rejection of one excess byte, missing
+properties, 32-bit values and propagation of `BadWindow`.
 
 **Hosted baseline:** [run 49836545338](https://github.com/accolver/aerogrid/actions/runs/49836545338)
 passed on Ubuntu 24.04 with Google Chrome 158.0.8127.88 at
