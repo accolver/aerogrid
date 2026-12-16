@@ -372,13 +372,8 @@ impl PlatformBackend for GnomeBackend {
             ops.into_iter()
                 .map(|op| {
                     if !op.is_native_fullscreen {
-                        g.configure_tracker.arm(
-                            op.handle,
-                            op.tx_gen,
-                            op.target_rect,
-                            op.target_rect,
-                            now,
-                        );
+                        g.configure_tracker
+                            .arm(op.handle, op.tx_gen, op.target_rect, None, now);
                         armed_any = true;
                     }
                     GnomeShowMoveWire {

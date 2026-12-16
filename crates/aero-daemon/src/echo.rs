@@ -367,6 +367,7 @@ pub enum GeometryObservationAction {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GeometryDeadlineEffects {
     pub retry_handles: Vec<PlatformWindowHandle>,
+    pub exhausted_unobserved: Vec<PlatformWindowHandle>,
     pub newly_clamped: Vec<(PlatformWindowHandle, Size)>,
     pub settled_to_idle: Vec<PlatformWindowHandle>,
 }
@@ -874,6 +875,14 @@ impl GeometryEchoFsm {
 
     /// Sweeps `Applying.settle_deadline` and `Settling.quiet_until` against `now` (`TDD.md §6.3 B`).
     pub fn expire_deadlines(&mut self, now: SimInstant) -> GeometryDeadlineEffects {
+        self.expire_configures(now, false)
+    }
+
+    pub(crate) fn expire_configures(
+        &mut self,
+        now: SimInstant,
+        async_gnome: bool,
+    ) -> GeometryDeadlineEffects {
         let mut effects = GeometryDeadlineEffects::default();
         for (&handle, entry) in &mut self.windows {
             match &mut entry.state {
@@ -888,7 +897,6 @@ impl GeometryEchoFsm {
                     ..
                 } if now >= *settle_deadline => {
                     let req = *req_rect;
-                    let obs = last_observed_rect.unwrap_or(req);
                     if *observed_matched && *worker_acked {
                         entry.state = GeometryState::Idle {
                             last_expected_rect: Some(req),
@@ -897,6 +905,14 @@ impl GeometryEchoFsm {
                     } else {
                         *mismatch_count = mismatch_count.saturating_add(1);
                         if *mismatch_count >= CLAMP_MISMATCH_THRESHOLD {
+                            if async_gnome && last_observed_rect.is_none() {
+                                entry.state = GeometryState::Idle {
+                                    last_expected_rect: None,
+                                };
+                                effects.exhausted_unobserved.push(handle);
+                                continue;
+                            }
+                            let obs = last_observed_rect.unwrap_or(req);
                             let min_size = Size::new(obs.width.max(1), obs.height.max(1));
                             entry.state = GeometryState::Clamped {
                                 last_req_rect: req,
