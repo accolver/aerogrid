@@ -176,6 +176,7 @@ impl DaemonHandle {
         match event {
             PlatformEvent::PointerMoved { .. }
             | PlatformEvent::WindowGeometryObserved { .. }
+            | PlatformEvent::ConfigureGeometryObserved { .. }
             | PlatformEvent::ExternalDesktopSwitchRequested { .. }
             | PlatformEvent::ExternalMoveWindowToDesktopRequested { .. }
             | PlatformEvent::ExternalCloseWindowRequested { .. }
@@ -1128,6 +1129,7 @@ impl FifoPlatformEventSink {
             ev,
             PlatformEvent::PointerMoved { .. }
                 | PlatformEvent::WindowGeometryObserved { .. }
+                | PlatformEvent::ConfigureGeometryObserved { .. }
                 | PlatformEvent::HotkeyRepeat { .. }
         )
     }

@@ -34,6 +34,43 @@ function fixture() {
     return {root, sent, pollCall, eventBatchTimer, context};
 }
 
+test('buffered geometry retains its capture generation across two moves and resets at handshake', () => {
+    const {root, context} = fixture();
+    root.windowSignals = {};
+    root.hiddenSavedFlags = {};
+    root.pendingEvents = [];
+    root.roundRect = r => r;
+    root.pinWindowToDesktop0 = () => {};
+    root.snapshotWindow = () => ({});
+    context.Qt.rect = (x, y, width, height) => ({x, y, width, height});
+    const win = {internalId: 'a', moveable: true, resizeable: true,
+        setMaximize() { this.frameGeometryChanged.emit(); },
+        get frameGeometry() { return this.frame; },
+        set frameGeometry(r) { this.frame = r; this.frameGeometryChanged.emit(); }};
+    for (const name of ['frameGeometryChanged', 'captionChanged', 'fullScreenChanged', 'minimizedChanged',
+        'interactiveMoveResizeStarted', 'interactiveMoveResizeFinished']) {
+        win[name] = {connect(fn) { this.emit = fn; }};
+    }
+    const track = qml.match(/function trackWindow\([^)]*\) \{[\s\S]*?\n    \}/)[0];
+    runInNewContext(`(${track})`, context)(win, false);
+    win.frameGeometry = {x: 0, y: 0, width: 800, height: 600};
+    for (const tx_gen of [7, 8]) {
+        root.executeCommand({type: 'ShowAndMove', ops: [{internal_id:'a', tx_gen, target_rect:win.frame}]});
+    }
+    const tags = () => Array.from(root.pendingEvents).filter(e => e.type === 'WindowGeometryObserved').map(e => e.tx_gen);
+    assert.deepEqual(tags(), [0, 0, 7, 7, 8]);
+    // In-band resync can replay only a sibling's commands. The unaffected
+    // registration must retain its generation until a real handshake.
+    const snapshot = qml.match(/function sendFullSnapshot\([^)]*\) \{[\s\S]*?\n    \}/)[0];
+    runInNewContext(`(${snapshot})`, context)();
+    win.frameGeometryChanged.emit();
+    assert.equal(tags().at(-1), 8);
+    root.connected = false;
+    root.startPoll();
+    win.frameGeometryChanged.emit();
+    assert.deepEqual(tags(), [0]);
+});
+
 test('only a valid poll reply releases events behind the snapshot floor', () => {
     const valid = {daemon_epoch: 7, seq: 2, commands: [], superseded: false, resync_required: false};
     for (const reply of [[], ['{'], ['null'], ['{}'], [JSON.stringify({...valid, seq: -1})],

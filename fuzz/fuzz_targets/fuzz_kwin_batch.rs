@@ -15,5 +15,9 @@ fuzz_target!(|raw: &str| {
         if let Ok(req) = parse_kwin_poll_request(&poll) {
             assert!(matches!(req.batch_floor, Some(0..=9_007_199_254_740_991)));
         }
+        let geometry = format!(
+            r#"{{"bridge_id":"b","events":[{{"type":"WindowGeometryObserved","internal_id":"a","rect":{{"x":0,"y":0,"width":1,"height":1}},"tx_gen":{raw}}}]}}"#
+        );
+        let _ = parse_kwin_event_batch(&geometry);
     }
 });

@@ -289,7 +289,7 @@ fn parse_gnome_window_type(raw: &str) -> WaylandWindowType {
 pub struct PendingConfigure {
     pub tx_gen: u64,
     pub target_rect: Rect,
-    pub last_observed_rect: Rect,
+    pub last_observed_rect: Option<Rect>,
     pub deadline: SimInstant,
 }
 
@@ -312,7 +312,7 @@ impl AsyncConfigureTracker {
         handle: PlatformWindowHandle,
         tx_gen: u64,
         target_rect: Rect,
-        initial_observed: Rect,
+        initial_observed: impl Into<Option<Rect>>,
         now: SimInstant,
     ) {
         self.in_flight.insert(
@@ -320,7 +320,7 @@ impl AsyncConfigureTracker {
             PendingConfigure {
                 tx_gen,
                 target_rect,
-                last_observed_rect: initial_observed,
+                last_observed_rect: initial_observed.into(),
                 deadline: now.saturating_add_us(ASYNC_CONFIGURE_SETTLE_US),
             },
         );
@@ -334,7 +334,7 @@ impl AsyncConfigureTracker {
         tolerance: i32,
     ) -> Option<(u64, Rect)> {
         let entry = self.in_flight.get_mut(&handle)?;
-        entry.last_observed_rect = observed;
+        entry.last_observed_rect = Some(observed);
         let tol_u = tolerance.unsigned_abs();
         let converged = entry.target_rect.x.abs_diff(observed.x) <= tol_u
             && entry.target_rect.y.abs_diff(observed.y) <= tol_u
@@ -348,7 +348,7 @@ impl AsyncConfigureTracker {
         }
     }
 
-    /// Expires entries past their `250 ms` commit settle ceiling so Brain receives timely outcomes.
+    /// Always disarm at 250 ms. Silence leaves Brain's own deadline in charge.
     pub fn expire(&mut self, now: SimInstant) -> Vec<(PlatformWindowHandle, u64, Rect)> {
         let expired: Vec<PlatformWindowHandle> = self
             .in_flight
@@ -358,7 +358,9 @@ impl AsyncConfigureTracker {
         let mut out = Vec::with_capacity(expired.len());
         for h in expired {
             if let Some(p) = self.in_flight.remove(&h) {
-                out.push((h, p.tx_gen, p.last_observed_rect));
+                if let Some(rect) = p.last_observed_rect {
+                    out.push((h, p.tx_gen, rect));
+                }
             }
         }
         out
@@ -378,6 +380,14 @@ impl AsyncConfigureTracker {
         {
             self.remove(handle);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_snapshot(&mut self, live: impl Fn(PlatformWindowHandle) -> bool) {
+        self.in_flight.retain(|&handle, pending| {
+            pending.last_observed_rect = None;
+            live(handle)
+        });
     }
 
     pub fn clear(&mut self) {
@@ -529,6 +539,21 @@ mod tests {
             tracker.expire(SimInstant(250_000)),
             vec![(PlatformWindowHandle(12), 12, observed)]
         );
+    }
+
+    #[test]
+    fn silent_successor_expires_without_inheriting_a_readback() {
+        let mut tracker = AsyncConfigureTracker::new();
+        let h = PlatformWindowHandle(1);
+        let target = Rect::new(0, 0, 960, 1080);
+        tracker.arm(h, 10, target, None, SimInstant(0));
+        assert_eq!(tracker.observe(h, Rect::new(0, 0, 800, 600), 2), None);
+        tracker.arm(h, 11, target, None, SimInstant(100));
+        tracker.remove_through(h, 10);
+        assert_eq!(tracker.expire(SimInstant(250_000)), []);
+        assert!(tracker.is_armed_for(h, 11));
+        assert_eq!(tracker.expire(SimInstant(250_100)), []);
+        assert_eq!(tracker.next_deadline_us(), None);
     }
 
     #[test]
