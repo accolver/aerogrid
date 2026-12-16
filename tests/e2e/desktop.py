@@ -375,6 +375,20 @@ outer.bottom = 8
             wait("both owned hides return after refresh", adopted, children)
             query("workspace", "2")
             parked = wait("both tiles hidden again", hidden, children)
+            query("enable", "off")
+            wait("same-stream Hello during disable",
+                 lambda: "AG-DISABLE-REFRESH" in (work / "shell.log").read_text(errors="replace"), children)
+
+            def disabled_restored():
+                data = snapshot()
+                return (data and data["seq"] > parked["seq"] and len(data["windows"]) == 2
+                        and all(not w["minimized"] and w["frame"] == original.get(w["id"])
+                                for w in data["windows"])
+                        and not json.loads(wal.read_text())["entries"])
+
+            wait("disable refresh restores both frames and prunes WAL", disabled_restored, children)
+            query("enable", "on")
+            parked = wait("re-enable hides both tiles under fresh WAL", hidden, children)
         if not mac:
             def switch(name):
                 offset = events.stat().st_size

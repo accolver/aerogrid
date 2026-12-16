@@ -43,7 +43,10 @@ This directory provides reproducible headless verification for `aero-backend-lin
    extension copy only. The observer minimizes and restores a real fixture.
    Each lost delta is replaced by a same-stream Hello. Check the peer's
    expanded frame, the restored split, and both workspace-owned hides across
-   a third Hello before the normal reload and crash recovery checks (#89).
+   a third Hello (#89). The installed test copy also sends a Hello on
+   `enable off` with both hides owned. Check both original frames and the
+   empty journal before re-enabling, re-hiding and testing crash recovery
+   (#108). The L4 test holds Stage A to force the cancellation ordering.
 
    On GNOME failure after fixture launch, inspect `failure.json` in the private
    runtime directory or the uploaded diagnostics. Unlike `frames.json`, this

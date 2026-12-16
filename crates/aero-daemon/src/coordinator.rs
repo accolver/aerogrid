@@ -348,15 +348,34 @@ impl PlanCoordinator {
         wal_seq: u64,
         monitors: Vec<WalMonitorEntry>,
         now_ms: u64,
+        retain_gnome: Option<std::collections::BTreeSet<PlatformWindowHandle>>,
     ) {
         let _stage_guard = self.stage_lock.lock().await;
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
         let this = Arc::clone(&self);
-        let _ =
-            tokio::task::spawn_blocking(move || this.prune_all_hidden(wal_seq, monitors, now_ms))
-                .await;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(keep) = retain_gnome {
+                let Ok(entries) = this.hidden_entries.lock() else {
+                    return;
+                };
+                let retire: Vec<_> = entries
+                    .iter()
+                    .filter_map(|(&h, t)| {
+                        (t.entry.hide_method == HideMethod::WaylandMinimize
+                            && t.park_seq < wal_seq
+                            && !keep.contains(&h))
+                        .then_some(h)
+                    })
+                    .collect();
+                drop(entries);
+                this.prune_handles_and_write(&retire, wal_seq, monitors, now_ms);
+            } else {
+                this.prune_all_hidden(wal_seq, monitors, now_ms);
+            }
+        })
+        .await;
     }
 
     fn stage_shows(&self, plan: &mut DesiredLayoutPlan) -> Vec<PlatformWindowHandle> {
@@ -707,6 +726,7 @@ impl PlanCoordinator {
         now_ms: u64,
     ) -> Vec<ApplyOutcome> {
         self.execute_packet_async(crate::DispatchedPlanPacket {
+            disable_epoch: None,
             plan,
             monitors,
             now_ms,
@@ -728,6 +748,22 @@ impl PlanCoordinator {
                 op.unhide || guard.move_required
             });
         }
+    }
+
+    fn dispatch_stage_a(&self, plan: &mut DesiredLayoutPlan, disable_epoch: Option<u64>) -> bool {
+        let ops = std::mem::take(&mut plan.show_and_move);
+        if let Some(epoch) = disable_epoch {
+            return self.latest_plan_id.load(Ordering::Acquire) == plan.plan_id
+                && self
+                    .backend
+                    .dispatch_gnome_restore(epoch, plan.plan_id, ops);
+        }
+        self.backend.dispatch_show_with_lifetimes(
+            plan.plan_id,
+            ops,
+            std::mem::take(&mut plan.x11_show_lifetimes),
+        );
+        true
     }
 
     pub async fn execute_packet_async(
@@ -783,12 +819,8 @@ impl PlanCoordinator {
             None
         };
 
-        if has_shows {
-            self.backend.dispatch_show_with_lifetimes(
-                plan.plan_id,
-                plan.show_and_move,
-                plan.x11_show_lifetimes,
-            );
+        if has_shows && !self.dispatch_stage_a(&mut plan, packet.disable_epoch) {
+            return outcomes;
         }
 
         if has_shows

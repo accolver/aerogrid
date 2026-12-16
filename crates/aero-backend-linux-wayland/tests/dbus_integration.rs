@@ -336,11 +336,12 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
             .iter()
             .find_map(|e| match e {
                 PlatformEvent::BridgeReconnected {
+                    gnome: Some(snapshot),
                     monitors,
                     live_windows,
                     minimize_ownership_known: true,
                     ..
-                } => Some((monitors, live_windows)),
+                } => Some((monitors, live_windows, snapshot)),
                 _ => None,
             })
             .expect("BridgeReconnected");
@@ -350,6 +351,9 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
         assert!(recon.1[1].is_xwayland);
         assert!(!recon.1[0].is_minimized);
         assert!(recon.1[1].is_minimized);
+        assert_eq!(recon.2.owned, [PlatformWindowHandle(101)].into());
+        assert!(recon.2.ambiguous.is_empty());
+        assert_eq!(recon.2.epoch, 1);
     }
 
     // Drain replayed `UpdateRuntimeConfig` + `SetBindings` frames from daemon -> bridge.
@@ -536,8 +540,9 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     write_half.write_all(&line).await.unwrap();
     wait_until(Duration::from_secs(2), || {
         events.lock().unwrap().iter().any(|event| {
-            matches!(event, PlatformEvent::BridgeReconnected { monitors, live_windows, .. }
-                if monitors.len() == 1 && monitors[0].work_area == work_area
+            matches!(event, PlatformEvent::BridgeReconnected { gnome: Some(snapshot), monitors, live_windows, .. }
+                if snapshot.epoch == 1 && snapshot.owned.is_empty()
+                && monitors.len() == 1 && monitors[0].work_area == work_area
                 && live_windows.len() == 1 && live_windows[0].is_minimized
                 && live_windows[0].handle == PlatformWindowHandle(101))
         })

@@ -358,6 +358,34 @@ impl PlatformBackend for GnomeBackend {
         let _ = self.send_to_bridge(DaemonToGnomeBridge::ShowAndMove { ops: wire_ops });
     }
 
+    fn dispatch_gnome_restore(
+        &self,
+        epoch: u64,
+        _plan_id: u64,
+        ops: Vec<WindowShowMoveOp>,
+    ) -> bool {
+        // Disabled restores do not participate in layout configure tracking.
+        let ops = ops
+            .into_iter()
+            .map(|op| GnomeShowMoveWire {
+                window_id: op.handle.0,
+                tx_gen: op.tx_gen,
+                unhide: true,
+                target_rect: op.target_rect,
+                is_floating: op.is_floating,
+                is_native_fullscreen: op.is_native_fullscreen,
+            })
+            .collect();
+        self.shared.lock().is_ok_and(|g| {
+            g.outbound.as_ref().is_some_and(|(current, tx)| {
+                *current == epoch
+                    && tx
+                        .try_send(DaemonToGnomeBridge::ShowAndMove { ops })
+                        .is_ok()
+            })
+        })
+    }
+
     fn dispatch_hide_and_focus(
         &self,
         _plan_id: u64,
@@ -809,20 +837,20 @@ async fn run_gnome_accept_loop(
             continue;
         }
 
-        let epoch = conn_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let (out_tx, mut out_rx) =
             tokio_mpsc::channel::<DaemonToGnomeBridge>(MAX_OUTBOUND_BRIDGE_MSGS);
         // Fail any orphaned RPCs from the superseded connection immediately (`R1-H6`).
-        let superseded_rpcs: Vec<CommandToken> = {
+        let (epoch, superseded_rpcs): (_, Vec<CommandToken>) = {
             let mut g = match shared.lock() {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
+            let epoch = conn_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             g.outbound = Some((epoch, out_tx.clone()));
             g.configure_tracker.clear();
             let tokens = g.pending_rpcs.values().copied().collect();
             g.pending_rpcs.clear();
-            tokens
+            (epoch, tokens)
         };
         for token in superseded_rpcs {
             (event_sink)(PlatformEvent::RpcResult {
@@ -1024,12 +1052,36 @@ fn handle_gnome_incoming_msg(
                 .iter()
                 .filter_map(classify_gnome_wire_window)
                 .collect();
+            let mut snapshot = aero_platform::backend::GnomeSnapshot {
+                epoch,
+                owned: BTreeSet::new(),
+                ambiguous: BTreeSet::new(),
+            };
+            let mut seen = BTreeSet::new();
+            for w in &windows {
+                let handle = PlatformWindowHandle(w.window_id);
+                if !seen.insert(handle)
+                    || w.hidden_by_aerospace.is_none()
+                    || (!w.is_minimized && w.hidden_by_aerospace == Some(true))
+                {
+                    snapshot.ambiguous.insert(handle);
+                    snapshot.owned.remove(&handle);
+                } else if w.is_minimized && w.hidden_by_aerospace == Some(true) {
+                    snapshot.owned.insert(handle);
+                }
+            }
             // Update XWayland handle & scale tracking and clear in-flight configure expectations.
             let replay = {
                 let mut g = match shared.lock() {
                     Ok(guard) => guard,
                     Err(p) => p.into_inner(),
                 };
+                if g.outbound
+                    .as_ref()
+                    .is_none_or(|(current, _)| *current != epoch)
+                {
+                    return;
+                }
                 g.configure_tracker.clear();
                 g.max_scale_ceil = max_scale_ceil;
                 g.xwayland_handles.clear();
@@ -1047,6 +1099,7 @@ fn handle_gnome_incoming_msg(
                 }
             };
             (sink)(PlatformEvent::BridgeReconnected {
+                gnome: Some(Box::new(snapshot)),
                 monitors: mon_infos,
                 live_windows,
                 minimize_ownership_known: windows.iter().all(|w| w.hidden_by_aerospace.is_some()),

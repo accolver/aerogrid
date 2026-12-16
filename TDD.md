@@ -584,6 +584,10 @@ writers under the rename mutex before the final journal read and lock release.
 
      Carry conditional GNOME show metadata with the queued packet. Under the coordinator's stage lock, recheck lifetime-matched ownership after any previous Stage A prune. Drop a redundant unhide, preserving an independently required move without its unhide flag.
 
+     **Disabled GNOME refresh (#108):** A same-stream Hello can supersede an enqueued disable show before Stage A. Carry the authenticated connection epoch and explicit, unique minimized-and-owned handles in the internal snapshot event. Preserve pending disable responsibility across refresh; validate prior model, incoming PID/start and committed ownership. Fence before compensation, retain unresolved entries through serialized selective pruning, and renew only proven current shows. Do not restore an ambiguous legacy, replaced, or user-minimized client. Suspend across lock and resume after unlock refresh or grace; re-enable fences stale compensation and returns to normal layout/WAL gates.
+
+     `PlatformBackend::dispatch_gnome_restore` fails closed by default. GNOME compares the epoch and enqueues the restore-only batch under the same sender lock. A failed enqueue retains recovery authority without scheduling retries. Success is queue admission, not native acknowledgement; a subsequent refused native restore remains subject to the extension's own recovery (§8.3).
+
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 
 For X11, match native viewability by marker as well as topology, transaction

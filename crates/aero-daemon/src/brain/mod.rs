@@ -103,6 +103,7 @@ pub enum PendingCoordinatorOp {
         op: NativeWindowStateOp,
     },
     PruneAllHidden {
+        retain_gnome: Option<BTreeSet<PlatformWindowHandle>>,
         wal_seq: u64,
         monitors: Vec<WalMonitorEntry>,
         now_ms: u64,
@@ -166,6 +167,7 @@ pub(crate) struct GnomeShowGuard {
 /// Outbound plan queued for async Tokio `PlanCoordinator::execute_packet_async`.
 #[derive(Debug, Clone)]
 pub struct DispatchedPlanPacket {
+    pub(crate) disable_epoch: Option<u64>,
     pub(crate) gnome_shows: BTreeMap<PlatformWindowHandle, GnomeShowGuard>,
     pub plan: DesiredLayoutPlan,
     pub monitors: Vec<WalMonitorEntry>,
@@ -410,6 +412,11 @@ enum PendingGnomeHide {
 
 #[derive(Default)]
 struct GnomeHideRetries {
+    epoch: Option<u64>,
+    disable_origin: Option<u64>,
+    /// Committed disable restorations. False retains uncertain ownership
+    /// for recovery but cannot authorize a show.
+    disabled: BTreeMap<PlatformWindowHandle, bool>,
     /// Independent of storage failures: even a spent retry can be superseded
     /// before Stage B. Only an interrupted packet needs a standalone solve.
     pending: BTreeMap<PlatformWindowHandle, PendingGnomeHide>,
@@ -1320,7 +1327,7 @@ impl DaemonBrain {
                     .collect();
                 self.world.unlock_and_prune_dead_tombstones(&live);
                 self.lock_frozen_handles.clear();
-                self.emit_layout_plan();
+                self.resume_after_refresh();
                 self.sync_ewmh_desktops();
             }
         }
@@ -1508,6 +1515,11 @@ impl DaemonBrain {
     }
 
     fn auto_unlock_on_live_activity(&mut self) {
+        // A no-op IPC command is not an authoritative unlock snapshot. The
+        // grace deadline is also the fallback trigger for deferred restores.
+        if !self.enabled && !self.gnome_retries.disabled.is_empty() {
+            return;
+        }
         if self.world.is_lock_frozen() || self.unlock_prune_deadline.is_some() {
             let live: BTreeSet<PlatformWindowHandle> = self
                 .world
@@ -1572,12 +1584,14 @@ impl DaemonBrain {
             PlatformEvent::SessionLocked { at } => self.handle_session_locked(at),
             PlatformEvent::SessionUnlocked { at } => self.handle_session_unlocked(at),
             PlatformEvent::BridgeReconnected {
+                gnome,
                 monitors,
                 live_windows,
                 minimize_ownership_known,
                 at,
             } => {
                 self.handle_bridge_reconnected(
+                    gnome.as_deref(),
                     monitors,
                     live_windows,
                     minimize_ownership_known,
@@ -1812,6 +1826,9 @@ impl DaemonBrain {
         self.gnome_retries.locked = self.async_gnome();
         if self.gnome_retries.locked {
             self.interrupt_gnome_hides(None);
+            if !self.gnome_retries.disabled.is_empty() {
+                self.fence_gnome_hides();
+            }
         }
         self.abort_active_user_drag();
         self.left_mouse_down = false;
@@ -1834,14 +1851,71 @@ impl DaemonBrain {
         self.emit_layout_plan();
     }
 
+    fn reconcile_disable_snapshot(
+        &mut self,
+        snapshot: &aero_platform::backend::GnomeSnapshot,
+        live: &[WindowCreationInfo],
+    ) {
+        let same_stream = self.gnome_retries.disable_origin == Some(snapshot.epoch);
+        self.gnome_retries.epoch = Some(snapshot.epoch);
+        if self.gnome_retries.disabled.is_empty() {
+            return;
+        }
+        let mut pending = BTreeMap::new();
+        for w in live {
+            let h = w.handle;
+            if !self.gnome_retries.disabled.contains_key(&h)
+                || !self
+                    .coordinator
+                    .tracks_wayland_hide(h, w.pid, w.process_start_time)
+            {
+                continue;
+            }
+            let Some(wk) = self.world.window_by_handle(h) else {
+                continue;
+            };
+            let win = &self.world.windows()[wk];
+            if (win.pid, win.process_start_time) != (w.pid, w.process_start_time)
+                || matches!(win.placement(), WindowPlacement::NativeMinimized { .. })
+                || (w.is_minimized && !snapshot.ambiguous.contains(&h))
+            {
+                continue;
+            }
+            // A visible sample may predate a queued hide. Neither that nor
+            // legacy/contradictory metadata authorizes a compensating show.
+            let owned = snapshot.owned.contains(&h) && !snapshot.ambiguous.contains(&h);
+            if same_stream || owned || snapshot.ambiguous.contains(&h) {
+                pending.insert(
+                    h,
+                    same_stream && owned && !win.is_pending_native_transition(),
+                );
+            }
+        }
+        self.gnome_retries.disabled = pending;
+    }
+
     #[allow(clippy::too_many_lines)]
     fn handle_bridge_reconnected(
         &mut self,
+        gnome: Option<&aero_platform::backend::GnomeSnapshot>,
         monitors: Vec<MonitorInfo>,
         live_windows: Vec<WindowCreationInfo>,
         minimize_ownership_known: bool,
         at: SimInstant,
     ) {
+        if self.async_gnome() {
+            if let Some(snapshot) = gnome {
+                if self
+                    .gnome_retries
+                    .epoch
+                    .is_some_and(|epoch| snapshot.epoch < epoch)
+                {
+                    return;
+                }
+                self.reconcile_disable_snapshot(snapshot, &live_windows);
+            }
+            self.fence_gnome_hides();
+        }
         self.advance_now(at);
         self.abort_active_user_drag();
         self.left_mouse_down = false;
@@ -1886,9 +1960,6 @@ impl DaemonBrain {
         self.gnome_retries.deadlines.clear();
         self.gnome_retries.restore.clear();
         self.gnome_retries.resume_shows = false;
-        if self.async_gnome() {
-            self.fence_gnome_hides();
-        }
         self.pending_x11_shows.clear();
         self.last_dispatched_rects.clear();
         self.last_dispatched_floating.clear();
@@ -1919,6 +1990,8 @@ impl DaemonBrain {
         } else {
             self.pending_coordinator_ops
                 .push_back(PendingCoordinatorOp::PruneAllHidden {
+                    retain_gnome: (self.async_gnome() && !self.enabled)
+                        .then(|| self.gnome_retries.disabled.keys().copied().collect()),
                     wal_seq: self.wal_seq,
                     monitors: wal_monitors,
                     now_ms,
@@ -2012,8 +2085,28 @@ impl DaemonBrain {
         }
 
         self.sync_runtime_backend_config();
-        self.emit_layout_plan();
+        self.resume_after_refresh();
         self.publish_state_diff_events();
+    }
+
+    fn resume_after_refresh(&mut self) {
+        if !self.enabled && self.async_gnome() && !self.gnome_retry_frozen() {
+            self.dispatch_disable_handles(self.gnome_disable_handles());
+        } else {
+            self.emit_layout_plan();
+        }
+    }
+
+    fn cancel_gnome_disable(&mut self) {
+        self.gnome_retries.disable_origin = None;
+        if !self.gnome_retries.disabled.is_empty() {
+            self.fence_gnome_hides();
+            for (h, authorized) in std::mem::take(&mut self.gnome_retries.disabled) {
+                if authorized && self.tracks_gnome_hide(h) {
+                    self.gnome_retries.restore.insert(h, self.tx_gen);
+                }
+            }
+        }
     }
 
     fn handle_monitor_topology_changed(&mut self, epoch: u64, monitors: Vec<MonitorInfo>) {
@@ -2215,12 +2308,30 @@ impl DaemonBrain {
     }
 
     fn forget_non_corner(&mut self, handle: PlatformWindowHandle) {
+        let retiring = self.gnome_retries.disabled.contains_key(&handle);
         self.forget_gnome_intent(handle);
         self.x11_wal_retries.remove(&handle);
         self.mac_parks.remove(&handle);
         self.pending_x11_hides.remove(&handle);
         self.pending_x11_shows.remove(&handle);
-        if !matches!(self.profile, TargetProfile::MacOs | TargetProfile::LinuxX11) {
+        if retiring {
+            // Fence the whole packet and retire this client in FIFO order.
+            // Removing it in memory first could leave a stale last WAL entry.
+            self.fence_gnome_hides();
+            self.wal_seq = self.wal_seq.saturating_add(1);
+            self.pending_coordinator_ops
+                .push_back(PendingCoordinatorOp::PruneAllHidden {
+                    retain_gnome: Some(self.gnome_retries.disabled.keys().copied().collect()),
+                    wal_seq: self.wal_seq,
+                    monitors: self.wal_monitor_entries(),
+                    now_ms: self.now.0 / 1000,
+                });
+            self.resume_after_refresh();
+        } else if (self.enabled || !self.async_gnome())
+            && !matches!(self.profile, TargetProfile::MacOs | TargetProfile::LinuxX11)
+        {
+            // Disabled GNOME snapshot cleanup instead lets the serialized
+            // selective prune retire missing clients from memory and disk.
             self.coordinator.forget_handle(handle);
         }
     }
@@ -2565,7 +2676,9 @@ impl DaemonBrain {
             self.pending_x11_shows.remove(&handle);
             if !matches!(cur_placement, WindowPlacement::NativeMinimized { .. }) {
                 self.abort_user_drag_for_handle(handle);
-                if self.hidden_handles.remove(&handle) {
+                if self.hidden_handles.remove(&handle)
+                    || self.gnome_retries.disabled.contains_key(&handle)
+                {
                     self.forget_non_corner(handle);
                 }
                 self.last_dispatched_rects.remove(&handle);
@@ -3156,6 +3269,7 @@ impl DaemonBrain {
 
     fn forget_gnome_intent(&mut self, handle: PlatformWindowHandle) {
         if self.async_gnome() {
+            self.gnome_retries.disabled.remove(&handle);
             self.interrupt_gnome_hides(Some(handle));
             self.handle_last_plan_id.remove(&handle);
             self.gnome_retries.restore.remove(&handle);
@@ -5228,11 +5342,60 @@ impl DaemonBrain {
 
     pub(super) fn emit_enable_off_unhide_plan(&mut self) {
         self.x11_wal_retries.clear();
+        let handles = self.take_disable_restore_handles();
+        if self.async_gnome() && !self.enabled {
+            if self.gnome_retries.disabled.is_empty() {
+                self.gnome_retries.disable_origin = self.gnome_retries.epoch;
+            }
+            self.gnome_retries
+                .disabled
+                .extend(handles.iter().map(|&h| (h, true)));
+            if self.gnome_retry_frozen() {
+                return;
+            }
+            self.dispatch_disable_handles(self.gnome_disable_handles());
+        } else {
+            self.dispatch_disable_handles(handles);
+        }
+    }
+
+    fn gnome_disable_handles(&self) -> BTreeSet<PlatformWindowHandle> {
+        self.gnome_retries
+            .disabled
+            .iter()
+            .filter_map(|(&h, &authorized)| {
+                (authorized
+                    && self.tracks_gnome_hide(h)
+                    && self.world.window_by_handle(h).is_some_and(|wk| {
+                        let w = &self.world.windows()[wk];
+                        !w.is_pending_native_transition()
+                            && !matches!(w.placement(), WindowPlacement::NativeMinimized { .. })
+                    }))
+                .then_some(h)
+            })
+            .collect()
+    }
+
+    fn dispatch_disable_handles(&mut self, handles: BTreeSet<PlatformWindowHandle>) {
+        let mut guards = BTreeMap::new();
         self.tx_gen = self.tx_gen.saturating_add(1);
         let tx_gen = self.tx_gen;
         let mut show_and_move = Vec::new();
-        let handles = self.take_disable_restore_handles();
         for handle in handles {
+            if self.async_gnome() && !self.enabled {
+                let Some(wk) = self.world.window_by_handle(handle) else {
+                    continue;
+                };
+                let w = &self.world.windows()[wk];
+                guards.insert(
+                    handle,
+                    GnomeShowGuard {
+                        pid: w.pid,
+                        start: w.process_start_time,
+                        move_required: false,
+                    },
+                );
+            }
             let restore_rect =
                 self.world
                     .window_by_handle(handle)
@@ -5274,6 +5437,9 @@ impl DaemonBrain {
             });
         }
         if show_and_move.is_empty() {
+            if self.async_gnome() && !self.enabled {
+                return;
+            }
             self.wal_seq = self.wal_seq.saturating_add(1);
             let monitors = self.wal_monitor_entries();
             let now_ms = self.now.0 / 1_000;
@@ -5284,6 +5450,7 @@ impl DaemonBrain {
                 // Off-Brain serialized WAL prune (zero disk I/O on Brain actor thread, `M1`).
                 self.pending_coordinator_ops
                     .push_back(PendingCoordinatorOp::PruneAllHidden {
+                        retain_gnome: None,
                         wal_seq: self.wal_seq,
                         monitors,
                         now_ms,
@@ -5304,7 +5471,7 @@ impl DaemonBrain {
                 warp_pointer: None,
                 suppress_focus_from_hiding: SmallVec::new(),
             };
-            self.dispatch_built_plan(plan, BTreeMap::new());
+            self.dispatch_built_plan(plan, guards);
         }
     }
 
@@ -5429,6 +5596,7 @@ impl DaemonBrain {
             self.pending_coordinator_ops
                 .push_back(PendingCoordinatorOp::ExecutePlan(Box::new(
                     DispatchedPlanPacket {
+                        disable_epoch: self.gnome_retries.disable_origin,
                         gnome_shows,
                         plan,
                         monitors,
