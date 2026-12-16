@@ -111,6 +111,7 @@ struct KWinBridgeState {
     /// Highest sequence evicted due to bounded replay-buffer overflow (`R1-C4`).
     dropped_through_seq: u64,
     active_bridge_id: Option<String>,
+    retired_bridge_ids: BTreeSet<String>,
     /// Bounded 256-entry `(seq, command)` replay buffer retained until acknowledged via
     /// `KWinPollRequest.last_ack_seq` (`TDD.md §8.3`, `R1-C4`).
     replay_buffer: VecDeque<(u64, KWinCommand)>,
@@ -125,6 +126,17 @@ struct KWinBridgeState {
 }
 
 impl KWinBridgeState {
+    fn superseded_poll(&self) -> fdo::Result<String> {
+        serde_json::to_string(&KWinPollResponse {
+            daemon_epoch: self.daemon_epoch,
+            seq: self.next_seq,
+            superseded: true,
+            resync_required: false,
+            commands: Vec::new(),
+        })
+        .map_err(|err| fdo::Error::Failed(format!("serialize poll response: {err}")))
+    }
+
     fn tolerance_for(&self, handle: PlatformWindowHandle) -> i32 {
         let base = 2i32;
         if self.xwayland_handles.contains(&handle) {
@@ -180,6 +192,8 @@ impl KWinBridgeState {
 }
 
 struct KWinBridgeIface {
+    /// Order snapshot and event publication without holding bridge state in the sink.
+    publication: AsyncMutex<()>,
     dbus_conn: Connection,
     kwin_bus_name: String,
     kglobalaccel_bus_name: String,
@@ -205,23 +219,47 @@ impl KWinBridgeIface {
     ) -> fdo::Result<String> {
         verify_kwin_caller(&self.dbus_conn, &hdr, &self.kwin_bus_name).await?;
         let req = parse_kwin_poll_request(request_json).map_err(fdo::Error::InvalidArgs)?;
+        let publication = self.publication.lock().await;
 
         let (immediate_env, reconnect_event, stale_rpcs, kga_replay, maybe_rx, effective_ack) = {
             let mut g = match self.state.lock() {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
-            let is_new_bridge = g.active_bridge_id.as_deref() != Some(req.bridge_id.as_str())
-                || req.monitors.is_some()
-                || req.windows.is_some();
+            let snapshot = req.monitors.is_some() && req.windows.is_some();
+            if req.bridge_id.is_empty() || req.bridge_id.len() > 128 {
+                return Err(fdo::Error::InvalidArgs("invalid bridge ID".into()));
+            }
+            if g.retired_bridge_ids.contains(&req.bridge_id) {
+                return g.superseded_poll();
+            }
+            if !snapshot {
+                if g.active_bridge_id.is_none() || req.daemon_epoch != g.daemon_epoch {
+                    // The script's failure callback reconnects with a full snapshot.
+                    return Err(fdo::Error::Failed("KWin snapshot required".into()));
+                }
+                if g.active_bridge_id.as_deref() != Some(req.bridge_id.as_str()) {
+                    return g.superseded_poll();
+                }
+            }
 
             let mut recon_ev = None;
             let mut stale = Vec::new();
             let mut kga_to_replay: Option<(String, Arc<CompiledKeymap>, bool)> = None;
             let mut ack_seq = req.last_ack_seq;
 
-            if is_new_bridge {
-                g.active_bridge_id = Some(req.bridge_id);
+            if snapshot {
+                if g.active_bridge_id.as_ref() != Some(&req.bridge_id) {
+                    // Never evict a tombstone and permit an old handshake to take over.
+                    if g.retired_bridge_ids.len() >= 4096 {
+                        return Err(fdo::Error::LimitsExceeded(
+                            "bridge replacement limit".into(),
+                        ));
+                    }
+                    if let Some(old) = g.active_bridge_id.replace(req.bridge_id.clone()) {
+                        g.retired_bridge_ids.insert(old);
+                    }
+                }
                 g.configure_tracker.clear();
                 g.replay_buffer.clear();
                 g.dropped_through_seq = 0;
@@ -359,6 +397,7 @@ impl KWinBridgeIface {
             });
         }
 
+        drop(publication);
         if let Some(env) = immediate_env {
             return serde_json::to_string(&env)
                 .map_err(|err| fdo::Error::Failed(format!("serialize poll response: {err}")));
@@ -368,23 +407,11 @@ impl KWinBridgeIface {
             match tokio::time::timeout(self.poll_heartbeat, rx).await {
                 Ok(Ok(WaitWake::Superseded) | Err(_)) => {
                     // Superseded by a newer PollCommands: return empty WITHOUT draining (`R1-C4`)!
-                    let (daemon_epoch, seq) = {
-                        let g = match self.state.lock() {
-                            Ok(guard) => guard,
-                            Err(p) => p.into_inner(),
-                        };
-                        (g.daemon_epoch, g.next_seq)
-                    };
-                    let env = KWinPollResponse {
-                        daemon_epoch,
-                        seq,
-                        superseded: true,
-                        resync_required: false,
-                        commands: Vec::new(),
-                    };
-                    return serde_json::to_string(&env).map_err(|err| {
-                        fdo::Error::Failed(format!("serialize poll response: {err}"))
-                    });
+                    return self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .superseded_poll();
                 }
                 Ok(Ok(WaitWake::NewCommands)) | Err(_) => {}
             }
@@ -395,6 +422,11 @@ impl KWinBridgeIface {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
+            // A waiter can wake for commands just before a replacement takes
+            // over. Never let its old acknowledgement prune the new buffer.
+            if g.active_bridge_id.as_deref() != Some(req.bridge_id.as_str()) {
+                return g.superseded_poll();
+            }
             g.snapshot_unacked(effective_ack)
         };
         serde_json::to_string(&env)
@@ -410,11 +442,17 @@ impl KWinBridgeIface {
         verify_kwin_caller(&self.dbus_conn, &hdr, &self.kwin_bus_name).await?;
         let batch = parse_kwin_event_batch(batch_json).map_err(fdo::Error::InvalidArgs)?;
 
+        let _publication = self.publication.lock().await;
         let events_to_emit = {
             let mut g = match self.state.lock() {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
+            if batch.daemon_epoch != g.daemon_epoch
+                || g.active_bridge_id.as_deref() != Some(batch.bridge_id.as_str())
+            {
+                return Ok(false);
+            }
             let now = (self.clock_now)();
             let mut out = Vec::with_capacity(batch.events.len());
             for ev in batch.events {
@@ -518,6 +556,7 @@ impl KdeBackend {
             next_seq: 0,
             dropped_through_seq: 0,
             active_bridge_id: None,
+            retired_bridge_ids: BTreeSet::new(),
             replay_buffer: VecDeque::new(),
             waiter: None,
             handles: KWinHandleBijection::new(),
@@ -534,6 +573,7 @@ impl KdeBackend {
         let kga_gen = Arc::new(AtomicU64::new(0));
 
         let iface = KWinBridgeIface {
+            publication: AsyncMutex::new(()),
             dbus_conn: dbus_conn.clone(),
             kwin_bus_name: cfg.kwin_bus_name.clone(),
             kglobalaccel_bus_name: cfg.kglobalaccel_bus_name.clone(),

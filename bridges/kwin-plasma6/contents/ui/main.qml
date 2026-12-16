@@ -58,6 +58,11 @@ Item {
             if (replyArgs && replyArgs.length > 0 && typeof replyArgs[0] === "string") {
                 try {
                     const envelope = JSON.parse(replyArgs[0]);
+                    if (envelope.superseded) {
+                        root.connected = false;
+                        reconnectTimer.start();
+                        return;
+                    }
                     root.handlePollEnvelope(envelope);
                 } catch (err) {
                     console.warn("AeroGrid KWin bridge failed to parse PollCommands JSON:", err);
@@ -738,7 +743,8 @@ Item {
     }
 
     function flushEvents() {
-        if (root.pushInFlight || root.pendingEvents.length === 0) {
+        if (!root.connected || root.daemonEpoch === 0 ||
+                root.pushInFlight || root.pendingEvents.length === 0) {
             return;
         }
         root.pushInFlight = true;
@@ -779,6 +785,14 @@ Item {
             const epochChanged = root.daemonEpoch !== 0 && env.daemon_epoch !== root.daemonEpoch;
             root.daemonEpoch = env.daemon_epoch;
             if (epochChanged) {
+                root.pendingModalToken = 0;
+                root.preModalWindow = null;
+                root.closeModalOverlay();
+                // The old call still owns pushInFlight until its callback.
+                // Neither queued events nor a failed call may cross epochs.
+                root.pendingEvents = [];
+                root.inFlightBatch = [];
+                root.pushFailCount = 0;
                 root.lastAckSeq = 0;
                 needsSnapshot = true;
             }
