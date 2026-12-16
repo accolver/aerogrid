@@ -10,6 +10,7 @@ tab strip at 1×; the drag coordinates target the second horizontal tab.
 ```sh
 cargo build --locked --bin aerospaced --bin aerospace
 python3 tests/e2e/linux-x11/browser.py firefox /usr/lib/firefox-esr/firefox-esr target/debug/aerospaced
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --adoption-only
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source multi
 ```
@@ -99,6 +100,36 @@ Firefox ESR 153.5.1 passed both modes locally. In separate disposable copies:
   Changing the title suffix on page hide preserved the token but failed
   exact title matching. Both failed before dragging.
 - Reusing a constant document token failed before the second drag.
+
+### Cold adoption and pointer targeting (#102)
+
+At `e6da3ba` in [run 49851761012](https://github.com/accolver/aerogrid/actions/runs/49851761012),
+Chrome took about 9.2 s to map A. The first multi-mode click left A on
+its original title with native and EWMH focus and the exact two-tile split.
+The subsequent single-mode run passed through recovery. This does not
+establish a startup race, overlay or title change.
+
+The first hosted browser session now runs `--adoption-only` under the real
+WM. A local page changes its loading title after two animation callbacks.
+The sole managed window must have the launched PID, stable lifetime, ready
+title, focus and exact 1920×1080 frame. Ctrl+W must yield exit status zero,
+an empty managed list and no visible InputOutput root children, including
+override-redirect popups. The WM's InputOnly focus window is allowed.
+
+Both merge modes then run once each, even after an earlier failure. All
+three steps are required and use separate displays, buses, homes, profiles
+and WM processes. Host caches may now be warm; these merges do not verify
+cold tab selection. To reproduce the original ordering, run multi first
+on a fresh runner without the adoption step.
+
+Before each press the pointer's root child must be the expected XID.
+Bounds and override-redirect status help identify overlays, but cannot
+prove browser-internal hit testing or event delivery. The title and
+neighbor checks still decide selection. On Firefox ESR, a 20×20
+override-redirect window at `(372,11)` reproduced the old first-title
+timeout. The new guard rejected it before pressing. Adoption and both
+merge modes passed locally; withholding the ready title or leaving a
+visible popup after exit failed adoption.
 
 ## Separate merge-back cycle (#29)
 

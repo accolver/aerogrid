@@ -115,6 +115,10 @@ def launch(stack, args, profile):
     profile.mkdir()
     page = profile / "blank.html"
     content = f"<!doctype html><title>{profile.name}</title>"
+    if profile.name == "cold":
+        content = """<!doctype html><title>loading</title><script>
+requestAnimationFrame(() => requestAnimationFrame(() => document.title = 'fixture-rendered'));
+</script>"""
     if profile.name == "blank-A":
         content += """<script>
 addEventListener('keydown', e => {
@@ -223,6 +227,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
         x.sync()
 
     def open_window(label):
+        started = time.monotonic()
         child = launch(stack, args, home / label)
 
         def running():
@@ -235,11 +240,44 @@ alt-shift-2 = 'move-node-to-workspace 2'
             return prop(w, "_NET_WM_PID") == [child.pid]
 
         wait(f"{label} first managed client", lambda: running() and discover(owned), timeout=45)
+        print("launch to adoption seconds", round(time.monotonic() - started, 3))
+        ready_title = b"fixture-rendered" if label == "cold" else label.encode()
         return child, wait(label, lambda: running() and discover(
-            lambda w: owned(w) and label.encode() in bytes(prop(w, "_NET_WM_NAME")) and focused(w)))
+            lambda w: owned(w) and ready_title in bytes(prop(w, "_NET_WM_NAME")) and focused(w)))
 
     full = (0, 0, 1920, 1080)
     wait("WM ready", lambda: prop(root, "_NET_SUPPORTING_WM_CHECK"))
+    if args.adoption_only:
+        child, window = open_window("cold")
+
+        def adopted():
+            lifetime = prop(window, "_AEROGRID_WINDOW_LIFETIME")
+            return (child.poll() is None and clients() == [window] and focused(window)
+                    and prop(window, "_NET_WM_PID") == [child.pid] and frame(window) == full
+                    and b"fixture-rendered" in bytes(prop(window, "_NET_WM_NAME"))
+                    and len(lifetime) == 4 and lifetime)
+
+        wait("cold rendered, focused and full", adopted, samples=4)
+        key("Control_L", "w")
+        if child.wait(timeout=12) != 0:
+            raise RuntimeError(f"cold browser exit: {child.returncode}")
+
+        def cleared():
+            if daemon.poll() is not None or clients():
+                return False
+            for w in root.query_tree().children:
+                try:
+                    attrs = w.get_attributes()
+                except error.BadWindow:
+                    return False
+                # The WM keeps an InputOnly focus window on an empty desktop.
+                if attrs.win_class != X.InputOnly and attrs.map_state == X.IsViewable:
+                    return False
+            return True
+
+        wait("cold browser exited, desktop clear", cleared, samples=4)
+        return
+
     first, a = open_window("blank-A")
     wait("A full", lambda: frame(a) == full)
     second, b = open_window("blank-B")
@@ -266,12 +304,22 @@ alt-shift-2 = 'move-node-to-workspace 2'
         return (sorted(w.id for w in clients()) == sorted((a.id, b.id))
                 and same_clients() and split() and visible(b) and focused(a))
 
-    def pointer_at(px, py, held=False):
+    def pointer_at(px, py, held=False, *, target=None):
         pointer = root.query_pointer()
         if ((pointer.root_x, pointer.root_y) != (px, py)
                 or pointer.mask != (X.Button1Mask if held else 0)):
             raise RuntimeError(f"unexpected pointer: {pointer.root_x},{pointer.root_y} "
                                f"mask={pointer.mask}")
+        if target is not None:
+            child = pointer.child
+            if child:
+                try:
+                    print("pointer child", child.id, "expected", target.id, "bounds", raw(child),
+                          "override", bool(child.get_attributes().override_redirect))
+                except (error.BadWindow, error.BadDrawable):
+                    print("vanished pointer child", child.id)
+            if child != target:
+                raise RuntimeError("unexpected pointer child before press")
 
     def document_token(name):
         match = re.search(rb"\bmerge-(?:[0-9]{1,10}-){3}[0-9]{1,10}\b", name)
@@ -308,7 +356,9 @@ alt-shift-2 = 'move-node-to-workspace 2'
         py = top + 21
         print("second tab candidate", px, py)
         xtest.fake_input(x, X.MotionNotify, x=px, y=py)
-        pointer_at(px, py)
+        if not original_pair() or title(a) != first_title:
+            raise RuntimeError("original pair changed before click")
+        pointer_at(px, py, target=a)
         xtest.fake_input(x, X.ButtonPress, 1)
         xtest.fake_input(x, X.ButtonRelease, 1, time=40)
         pointer_at(px, py)
@@ -347,7 +397,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
 
     def drag_tab(px, py, new_title):
         # Cross the horizontal drag threshold, then pull down off the strip.
-        pointer_at(px, py)
+        pointer_at(px, py, target=a)
         xtest.fake_input(x, X.ButtonPress, 1, time=80)
         try:
             pointer_at(px, py, held=True)
@@ -475,7 +525,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
         spare = wait("source spare tab", lambda: focused(tab) and (name := title(tab))
                      and name != nonce and name, samples=6)
         xtest.fake_input(x, X.MotionNotify, x=sx, y=sy)
-        pointer_at(sx, sy)
+        pointer_at(sx, sy, target=tab)
         xtest.fake_input(x, X.ButtonPress, 1)
         xtest.fake_input(x, X.ButtonRelease, 1, time=40)
         wait("source click selected merge document", lambda: focused(tab) and title(tab) == nonce,
@@ -499,7 +549,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
         for _ in range(x.pending_events()):
             x.next_event()
         xtest.fake_input(x, X.MotionNotify, x=sx, y=sy)
-        pointer_at(sx, sy)
+        pointer_at(sx, sy, target=tab)
         xtest.fake_input(x, X.ButtonPress, 1, time=80)
         try:
             pointer_at(sx, sy, held=True)
@@ -626,7 +676,9 @@ if __name__ == "__main__":
     parser.add_argument("browser", choices=("firefox", "chromium"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("daemon", type=Path)
-    parser.add_argument("--merge-source", choices=("single", "multi"), default="single")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--adoption-only", action="store_true")
+    scenario.add_argument("--merge-source", choices=("single", "multi"), default="single")
     options = parser.parse_args()
     options.binary = options.binary.absolute()
     options.daemon = options.daemon.absolute()

@@ -35,7 +35,13 @@ jobs:
           toolchain: stable
       - id: build
         run: cargo build --locked --bin aerospaced
+      - name: Cold browser adoption, rendering and clean exit
+        timeout-minutes: 2
+        run: |
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
+            /opt/google/chrome/chrome target/debug/aerospaced --adoption-only
       - name: Multi-tab source merge and browser lifecycle
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
