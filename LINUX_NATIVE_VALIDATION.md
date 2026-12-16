@@ -16,6 +16,9 @@ These checks used separate PR heads, not a single release artifact.
   and passed the [MSRV check](https://github.com/accolver/aerogrid/actions/runs/49836971443/job/153559904572).
   [Combined integration](https://github.com/accolver/aerogrid/pull/84#issuecomment-7776335315)
   passed 39/39 release tests including reversal and click-focus coverage.
+  A later [minimize race](https://github.com/accolver/aerogrid/issues/136)
+  did not recur in 32 ordinary reruns. A deterministic Xvfb test used a sibling
+  configure to confirm that a stale show restored a client after minimize.
 - **Wayland:** [GNOME 48 at `b4e09e6`](https://github.com/accolver/aerogrid/actions/runs/49835575202/job/153554976141)
   passed 1× → 2× → 1× primary changes, removal of an occupied virtual output,
   an outstanding client configure and crash recovery. GNOME 46 and KWin
@@ -42,12 +45,19 @@ These checks used separate PR heads, not a single release artifact.
   Before queries, artifact `17030911008` showed both clients visible at
   native sequence 167 despite two matching entries and WAL sequence 4 → 6.
   This revision included both fixes but lacked the newer disable/reconnect work.
+  [Instrumented runs at `abe0570`](https://github.com/accolver/aerogrid/actions/runs/49869743345)
+  passed. No failing trace yet distinguishes a missing hide from a later show.
 - **Recovery integration:** [Tree `e4b1892`](https://github.com/accolver/aerogrid/pull/116#issuecomment-7779516894)
   passed 39 release X11 and six private Wayland transport tests. Adding
   [GNOME move-failure handling](https://github.com/accolver/aerogrid/pull/121#issuecomment-7779820207)
   produced local tree `a64122b`, which passed GNOME 46/48 GTK and Qt
   lifecycle, disable refresh, WAL collision and SIGKILL tests. These runs
   did not cover delayed hides after a visible snapshot or rapid reconnect.
+  [Follow-up `e005b95`](https://github.com/accolver/aerogrid/pull/116#issuecomment-7781502678)
+  covered both cases on private GNOME 46/48 GTK and Qt, including collision
+  and SIGKILL recovery. All six hosted Wayland jobs passed. A separate
+  [rejected re-hide](https://github.com/accolver/aerogrid/issues/138) still
+  discarded valid replies from an earlier show in the combined test.
 - **Plasma:** [KWin 6.3.6 at `3b0c42f`](https://github.com/accolver/aerogrid/pull/100#issuecomment-7777809759)
   passed eight script replacements and four SIGKILL recoveries across two
   hosted jobs. Unhiding pruned the previous journal generation; the next
@@ -56,6 +66,11 @@ These checks used separate PR heads, not a single release artifact.
   KWin 6.6.7 at `c136747` passed both adoption modes, eight script replacements
   and four SIGKILL recoveries across the [branch](https://github.com/accolver/aerogrid/actions/runs/49857360308)
   and [PR](https://github.com/accolver/aerogrid/actions/runs/49857398374) workflows.
+  [KWin 6.3.6 Qt at `d733bfa`](https://github.com/accolver/aerogrid/issues/134)
+  left both clients visible in samples 18–168 after restoration. No final
+  journal was captured. The timeout did not recur in 19 private lifecycles
+  or either hosted KWin job at `9e2f734`; an induced failure verified capture
+  before CLI queries.
 - **Two-window release benchmark:** [408 transitions at `79ef5e2`](https://github.com/accolver/aerogrid/issues/32#issuecomment-7779116624)
   included warmups. Worst-direction CLI p95 was 1.369 ms on GNOME 48.7
   and 1.744 ms on KWin 6.3.6. Peak sampled private memory was 8,204 and
@@ -65,6 +80,11 @@ These checks used separate PR heads, not a single release artifact.
   at their initial size. [KWin restored all frames but lost focus](https://github.com/accolver/aerogrid/issues/126#issuecomment-7780491535)
   on the second return even with all documents mapped before daemon startup.
   Neither failed trial qualifies for latency reporting.
+  After [first-frame admission at `21bb065`](https://github.com/accolver/aerogrid/issues/32#issuecomment-7781595802),
+  concurrent launch on GNOME 48.7 tiled all 50 windows across 15 GTK processes
+  with stable focus. CLI p95 was 1.323 ms entering workspace 2 and 1.385 ms
+  returning to workspace 1 (100 timed switches each). The 100 ms observer
+  samples provide upper bounds only.
 - **Applications:** [#87](https://github.com/accolver/aerogrid/pull/87) ran
   Firefox ESR four times on private Xvfb, including tab detachment. Hosted
   [Google Chrome 158](https://github.com/accolver/aerogrid/actions/runs/49836545338)
