@@ -94,6 +94,23 @@ This directory provides reproducible headless verification for `aero-backend-lin
    scenario maps both windows before enabling the bridge via KWin reconfigure,
    exercising startup enumeration separately from `windowAdded`.
 
+   For [#134](https://github.com/accolver/aerogrid/issues/134), repeat the Qt
+   command in fresh sessions without adding delays or extra CLI queries.
+   If a lifecycle assertion fails after fixture launch, `failure.json` is
+   published in the private runtime directory before diagnostic CLI requests.
+   The runner copies it to the mounted diagnostics directory on failure.
+   Inspect `last_rehide_probe` first when present: these are the native and
+   journal observations from the actual re-hide check. Compare `native.seq`
+   to `shown_seq` and `journal.wal_seq` to `after_wal_seq`. Both must advance.
+   Check the original UUIDs and adopted handles (`null` for an unknown UUID),
+   minimize state, taskbar/switcher/pager flags, same-daemon ownership and
+   both fixture journal handles. Top-level `native` and `journal` are separate
+   failure-time samples. `logical`, `focused_workspace` and `after_queries`
+   are later diagnostics only: even read-only requests may trigger layout.
+   Sources and CLI responses are limited to 64 KiB each, with a one-second
+   deadline per CLI request. Run the offline checks with
+   `python3 -B tests/e2e/test_kwin_failure.py`.
+
 5. **Protocol suite in a container (`Containerfile`)**:
    ```bash
    podman build -t aerogrid-wayland-e2e -f tests/e2e/linux-wayland/Containerfile .

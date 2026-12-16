@@ -168,7 +168,13 @@ outer.bottom = 8
     children = []
     fixture = None
     checkpoints = {}
+    last_rehide_probe = None
+    budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
     try:
+        if budget in ("loaded", "loaded-live"):
+            from wayland_budgets import adopt, launch, measure
+            if budget == "loaded":
+                clients, identities = launch(work, fixture_cmd, children, kde, wait)
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
@@ -212,6 +218,12 @@ outer.bottom = 8
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
             raise RuntimeError("unexpected active mode or config path")
         query("workspace", "1")
+        if budget in ("loaded", "loaded-live"):
+            if budget == "loaded-live":
+                clients, identities = launch(work, fixture_cmd, children, kde, wait)
+            before = adopt(work, identities, children, query, kde, wait)
+            measure(work, manager, clients, cli, query, before, kde, checkpoints)
+            return
         if not existing:
             fixture = subprocess.Popen(fixture_cmd)
             children.append(fixture)
@@ -270,6 +282,10 @@ outer.bottom = 8
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
             raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
+        if budget == "1":
+            from wayland_budgets import measure
+            measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
+            return
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
             subscriber = subprocess.Popen([cli, "subscribe", "focused-workspace-changed"], stdout=out)
@@ -341,8 +357,12 @@ outer.bottom = 8
         wait("workspace change event", lambda: observed("2"), children)
 
         def hidden(after_seq=None):
+            nonlocal last_rehide_probe
             data = snapshot()
             journal = json.loads(wal.read_text())
+            if kde and after_seq is not None:
+                # Retain the actual probe without another CLI, log or WAL read.
+                last_rehide_probe = data, journal
             if not data or data["seq"] <= before["seq"] or journal["daemon_pid"] != manager.pid:
                 return None
             if after_seq is not None and journal["wal_seq"] <= after_seq:
@@ -448,6 +468,20 @@ outer.bottom = 8
                 data if (data := snapshot()) and len(data["outputs"]) == 2 else None), children)
             wait("same recovered frames after re-enabling 2x output", restored, children)
     except Exception:
+        if budget in ("1", "loaded", "loaded-live"):
+            # Preserve evidence before fixture teardown prunes the journal.
+            (work / "budget-checkpoints.json").write_text(json.dumps(checkpoints))
+            if wal.exists():
+                (work / "budget-journal.json").write_bytes(wal.read_bytes())
+            # KWin already retains every report in shell.log.
+            if report.exists():
+                (work / "budget-native.json").write_bytes(report.read_bytes())
+        if kde and fixture is not None:
+            try:
+                from kwin_failure import save_kwin_failure
+                save_kwin_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_rehide_probe)
+            except Exception as error:
+                print("KWin failure capture unavailable:", type(error).__name__, file=sys.stderr)
         if not mac and not kde and fixture is not None:
             try:
                 save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints)
