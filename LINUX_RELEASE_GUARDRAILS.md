@@ -44,7 +44,9 @@ and offline Cargo. `cargo xtask security` invokes cargo-deny without
 | `node --test bridges/gnome-shell/test/protocol_and_compat.test.mjs` | PASS 9/9, including bounded framing, UTF-8 and compatibility checks. |
 | `/tmp/opencode/aero-lint/node_modules/.bin/eslint --config tests/e2e/linux-wayland/eslint.config.mjs bridges/gnome-shell` | PASS, exit 0. |
 
-Before release, attach current hosted `security.yml` results to #37,
-including fresh advisory checks, CodeQL, Gitleaks and zizmor. `cargo-audit`,
+[Hosted security.yml on `2c2512c`](https://github.com/accolver/aerogrid/actions/runs/49816829111)
+passed all six jobs: RustSec and built-in checks, Opengrep, CodeQL
+(Rust, JavaScript/TypeScript and Actions), Gitleaks and zizmor. This is
+baseline evidence; repeat it on the release candidate. `cargo-audit`,
 Gitleaks and zizmor were unavailable locally. Independent review found no
 issues with the WAL assertions or the scope of the test evidence.
