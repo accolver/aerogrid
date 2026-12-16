@@ -5,7 +5,7 @@ Summary:        Cross-platform Rust tiling window manager mimicking AeroSpace
 
 License:        MIT OR Apache-2.0
 URL:            https://github.com/accolver/aerogrid
-Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
+Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
 
 BuildRequires:  cargo >= 1.85
 BuildRequires:  rust >= 1.85
