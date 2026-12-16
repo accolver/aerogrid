@@ -16,10 +16,15 @@ from Xlib import X, XK, display, error
 from Xlib.ext import xtest
 
 
-def wait(label, probe):
+def wait(label, probe, *, samples=1):
     deadline = time.monotonic() + 12
+    previous = None
+    count = 0
     while time.monotonic() < deadline:
-        if result := probe():
+        result = probe()
+        count = count + 1 if result and result == previous else 1
+        previous = result
+        if result and count >= samples:
             print(label, flush=True)
             return result
         time.sleep(0.05)
@@ -184,7 +189,11 @@ alt-shift-2 = 'move-node-to-workspace 2'
         while f not in (root, X.NONE, X.PointerRoot):
             if f == w:
                 return prop(root, "_NET_ACTIVE_WINDOW") == [w.id] and visible(w)
-            f = f.query_tree().parent
+            try:
+                f = f.query_tree().parent
+            except error.BadWindow:
+                # Focus can still point into a closing tab during Ctrl+W.
+                return False
         return False
 
     def key(*names):
@@ -229,34 +238,75 @@ alt-shift-2 = 'move-node-to-workspace 2'
     key("Alt_L", "h")
     wait("focus A", lambda: focused(a))
 
-    def tabs(detach=False):
-        key("Control_L", "t")
-        wait("new tab", lambda: focused(a) and (title := bytes(prop(a, "_NET_WM_NAME")))
-             and b"blank-A" not in title)
-        if detach:
-            # Firefox ESR, fresh default horizontal tab strip at 1x. XTEST
-            # timestamps pace the pointer gesture; verify the actual new XID.
-            xtest.fake_input(x, X.MotionNotify, x=350, y=21)
-            xtest.fake_input(x, X.ButtonPress, 1, time=80)
+    def title(w):
+        return bytes(prop(w, "_NET_WM_NAME"))
+
+    def drag_tab(new_title):
+        # Default horizontal strip at 1x. Pace real XTEST motion down inside
+        # A so the drop is outside both tab strips, not over another browser.
+        left, top, _, _ = frame(a)
+        xtest.fake_input(x, X.MotionNotify, x=left + 350, y=top + 21)
+        xtest.fake_input(x, X.ButtonPress, 1, time=80)
+        try:
             for y in range(21, 600, 8):
-                xtest.fake_input(x, X.MotionNotify, x=350 + y // 2, y=y, time=16)
+                xtest.fake_input(x, X.MotionNotify, x=left + 350 + y // 2, y=top + y, time=16)
+        finally:
             xtest.fake_input(x, X.ButtonRelease, 1)
             x.sync()
 
-            def detached(w):
-                return (w not in (a, b) and focused(w)
-                        and prop(w, "_NET_WM_PID") == [first.pid])
+        def detached():
+            windows = clients()
+            if len(windows) != 3 or a not in windows or b not in windows:
+                return None
+            tab = next(w for w in windows if w not in (a, b))
+            if not (same_clients() and visible(a) and visible(b) and b"blank-A" in title(a)):
+                return None
+            try:
+                token = prop(tab, "_AEROGRID_WINDOW_LIFETIME")
+                if (len(token) == 4 and token not in (marker, control)
+                        and prop(tab, "_NET_WM_PID") == [first.pid] and title(tab) == new_title
+                        and sorted(map(frame, windows)) == [(i * 640, 0, 640, 1080) for i in range(3)]
+                        and focused(tab)):
+                    return tab, token
+            except (error.BadWindow, error.BadDrawable):
+                # A temporary drag surface can disappear during discovery.
+                return None
+            return None
 
-            tab = wait("detached tab", lambda: b"blank-A" in bytes(prop(a, "_NET_WM_NAME"))
-                       and discover(detached))
-            wait("three tiles", lambda: sorted(map(frame, (a, b, tab))) ==
-                 [(i * 640, 0, 640, 1080) for i in range(3)])
+        try:
+            tab, token = wait("detached tab: focused, three 640x1080 tiles", detached, samples=3)
+        except RuntimeError:
+            for w in clients():
+                try:
+                    print("drag client", w.id, frame(w), "focused", focused(w),
+                          "new title", title(w) == new_title, "A title", b"blank-A" in title(w),
+                          "lifetime", prop(w, "_AEROGRID_WINDOW_LIFETIME"))
+                except (error.BadWindow, error.BadDrawable):
+                    print("vanished drag client", w.id)
+            raise
+        print("detached XID", tab.id, "frames", sorted(map(frame, (a, b, tab))))
+        if detached() != (tab, token):
+            raise RuntimeError("detached client changed before close")
+
+    def tabs(detach=False):
+        def original_pair():
+            return (sorted(w.id for w in clients()) == sorted((a.id, b.id))
+                    and same_clients() and split() and visible(b) and focused(a))
+
+        key("Control_L", "t")
+        if detach:
+            drag_tab(wait("new tab ready for drag", lambda: original_pair()
+                          and (name := title(a)) and b"blank-A" not in name and name, samples=6))
+        else:
+            wait("new tab", lambda: focused(a) and (name := title(a)) and b"blank-A" not in name)
         key("Control_L", "w")
         if detach:
-            wait("detached window closed", lambda: tab not in clients() and split())
-        wait("original tab", lambda: focused(a) and b"blank-A" in bytes(prop(a, "_NET_WM_NAME")))
+            wait("detached window closed", lambda: original_pair() and b"blank-A" in title(a))
+        wait("original tab", lambda: focused(a) and b"blank-A" in title(a))
 
-    tabs(detach=args.browser == "firefox")
+    if args.browser == "chromium":
+        tabs()
+    tabs(detach=True)
     key("Control_L", "o")
     dialog = wait("file chooser", lambda: split() and discover(
         lambda w: prop(w, "WM_TRANSIENT_FOR") == [a.id] and focused(w)))

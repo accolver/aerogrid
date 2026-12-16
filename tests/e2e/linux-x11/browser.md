@@ -5,7 +5,7 @@ GTK, fonts and a working sandbox-capable browser. Pass the actual executable,
 not a launcher that forks and exits. The harness creates its own authenticated
 display, session bus, HOME, runtime directory and profiles. Its only pages
 are local title-only HTML files and blank new tabs. Use the default horizontal
-Firefox tab strip at 1×; the drag coordinates target that layout.
+tab strip at 1×; the drag coordinates target the second horizontal tab.
 
 ```sh
 cargo build --locked --bin aerospaced --bin aerospace
@@ -21,7 +21,19 @@ It passes Ubuntu's preinstalled **Google Chrome** executable to the harness's
 new tab. The job fails if Chrome cannot start with its normal sandbox.
 Record the logged revision, Chrome version and successful job URL in #85;
 the final control-window assertions run after the watchdog message.
-This exercises the Chromium engine, not Debian Chromium packaging or tab dragging.
+This exercises the Chromium engine, not Debian Chromium packaging.
+
+**Hosted baseline:** [run 49836545338](https://github.com/accolver/aerogrid/actions/runs/49836545338)
+passed on Ubuntu 24.04 with Google Chrome 158.0.8127.88 at
+`48c21a15b2737651d87c5b4a8d7cbe81adf89339`. It covered tab open/close,
+the focused chooser `(0,0,1124,822)`, focus during a stopped UI process,
+workspace remaps and watchdog restoration. It predates Chrome tab detachment.
+
+The additional XTEST drag must produce a focused third XID from A's process
+with the new tab's title and a distinct lifetime. Three consecutive observations
+must agree on that client, the restored title of A and three 640×1080 tiles.
+Ctrl+W must restore the original pair, split and focus on A. Record the
+extended hosted result separately from the baseline.
 
 ## Observations, 2026-12-16
 
@@ -60,5 +72,4 @@ active window. Frames below are root-relative with GTK shadow extents removed.
 sandbox!” Unprivileged user namespaces were unavailable and a user extraction
 cannot supply a root-owned setuid helper. Rerun on a sandbox-capable host
 ([#85](https://github.com/accolver/aerogrid/issues/85)).
-The Chromium path tests tab open/close only. Physical desktops, hardware
-shortcuts, Chromium tab dragging and IDE coverage remain open in #29.
+Physical desktops, hardware shortcuts and IDE coverage remain open in #29.
