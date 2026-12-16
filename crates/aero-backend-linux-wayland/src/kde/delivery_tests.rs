@@ -92,6 +92,85 @@ async fn replace_awake(id: &str, future_ack: bool) {
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+async fn unseen_ack(count: u64) {
+    let bus = PrivateDbus::start().await;
+    let (backend, proxy) = start(&bus, Arc::new(|_| {})).await;
+    let iface = backend
+        .dbus_conn
+        .object_server()
+        .interface::<_, KWinBridgeIface>(KWIN_BRIDGE_OBJECT_PATH)
+        .await
+        .unwrap();
+    let gates = &iface.get().await.gates;
+    let first = poll(proxy.clone(), snapshot("first")).await;
+    for epoch in 1..=count {
+        backend.request_full_refresh(epoch);
+    }
+    let mut req = KWinPollRequest {
+        bridge_id: "first".into(),
+        daemon_epoch: first.daemon_epoch,
+        last_ack_seq: first.seq + count,
+        monitors: None,
+        windows: None,
+    };
+    // Even an exact guess at the queue head cannot acknowledge an unseen reply.
+    let reply = tokio::select! {
+        reply = poll(proxy.clone(), req.clone()) => reply,
+        () = gates.parked.notified() => panic!("unseen commands were pruned before delivery"),
+    };
+    assert!(!reply.superseded);
+    assert_eq!(reply.seq, first.seq + count);
+    assert_eq!(reply.resync_required, count > 256);
+    let expected: Vec<_> = (count.saturating_sub(256) + 1..=count)
+        .map(|epoch| KWinCommand::RequestFullRefresh { epoch })
+        .collect();
+    assert_eq!(reply.commands, expected);
+
+    // Lost reply: repeat the last valid ACK. Then acknowledge the replay.
+    req.last_ack_seq = first.seq;
+    assert_eq!(poll(proxy.clone(), req.clone()).await, reply);
+    req.last_ack_seq = reply.seq;
+    let waiting = tokio::spawn(poll(proxy.clone(), req.clone()));
+    gates.parked.notified().await;
+    backend.request_full_refresh(500);
+    let delayed = waiting.await.unwrap();
+    assert!(!delayed.resync_required);
+    assert_eq!(
+        delayed.commands,
+        [KWinCommand::RequestFullRefresh { epoch: 500 }]
+    );
+    req.last_ack_seq = delayed.seq;
+    backend.request_full_refresh(501);
+    assert_eq!(
+        poll(proxy.clone(), req.clone()).await.commands,
+        [KWinCommand::RequestFullRefresh { epoch: 501 }]
+    );
+
+    let reconnect = poll(proxy.clone(), snapshot("first")).await;
+    assert!(matches!(
+        reconnect.commands.as_slice(),
+        [KWinCommand::UpdateRuntimeConfig { .. }]
+    ));
+    backend.request_full_refresh(502);
+    req.last_ack_seq = u64::MAX;
+    let current = poll(proxy, req).await;
+    assert_eq!(current.seq, reconnect.seq + 1);
+    assert_eq!(
+        current.commands,
+        [KWinCommand::RequestFullRefresh { epoch: 502 }]
+    );
+}
+
+#[tokio::test]
+async fn unseen_ack_preserves_queued_refresh() {
+    tokio::time::timeout(LIMIT, unseen_ack(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn unseen_ack_preserves_overflow_resync_and_suffix() {
+    tokio::time::timeout(LIMIT, unseen_ack(257)).await.unwrap();
+}
+
 #[tokio::test]
 async fn future_ack_cannot_consume_commands_created_after_admission() {
     tokio::time::timeout(LIMIT, async {

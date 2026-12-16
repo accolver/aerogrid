@@ -108,6 +108,8 @@ enum WaitWake {
 struct KWinBridgeState {
     daemon_epoch: u64,
     next_seq: u64,
+    /// Highest sequence included in a non-superseded reply for this script.
+    offered_through_seq: u64,
     /// Highest sequence evicted due to bounded replay-buffer overflow (`R1-C4`).
     dropped_through_seq: u64,
     active_bridge_id: Option<String>,
@@ -182,6 +184,11 @@ impl KWinBridgeState {
             .filter(|(seq, _)| *seq > last_ack_seq)
             .map(|(_, cmd)| cmd.clone())
             .collect();
+        // A parked poll has no new offer until it wakes. Overflow replies
+        // offer the retained suffix and its resync marker together.
+        if resync_required || !commands.is_empty() {
+            self.offered_through_seq = self.next_seq;
+        }
         KWinPollResponse {
             daemon_epoch: self.daemon_epoch,
             seq: self.next_seq,
@@ -261,8 +268,9 @@ impl KWinBridgeIface {
             let mut recon_ev = None;
             let mut stale = Vec::new();
             let mut kga_to_replay: Option<(String, Arc<CompiledKeymap>, bool)> = None;
-            // A parked poll cannot acknowledge commands created after admission.
-            let mut ack_seq = req.last_ack_seq.min(g.next_seq);
+            // Freeze the ACK at admission. A guessed queue head must not
+            // consume unseen commands, even if a poll later wakes for more.
+            let mut ack_seq = req.last_ack_seq.min(g.offered_through_seq);
 
             if snapshot {
                 if g.active_bridge_id.as_ref() != Some(&req.bridge_id) {
@@ -279,6 +287,7 @@ impl KWinBridgeIface {
                 g.configure_tracker.clear();
                 g.replay_buffer.clear();
                 g.dropped_through_seq = 0;
+                g.offered_through_seq = 0;
                 ack_seq = g.next_seq;
                 stale = g.pending_rpcs.values().map(|(tok, _)| *tok).collect();
                 g.pending_rpcs.clear();
@@ -596,6 +605,7 @@ impl KdeBackend {
         let state = Arc::new(Mutex::new(KWinBridgeState {
             daemon_epoch,
             next_seq: 0,
+            offered_through_seq: 0,
             dropped_through_seq: 0,
             active_bridge_id: None,
             retired_bridge_ids: BTreeSet::new(),

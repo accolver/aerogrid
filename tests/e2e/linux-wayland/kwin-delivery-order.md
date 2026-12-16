@@ -34,3 +34,13 @@ The local isolated `run-compositor.sh kde` stopped before adoption because
 This covers transport ordering. The wire identity for batches remains the
 script ID and daemon epoch. Native KWin adoption and crash restoration require
 the two `run-compositor.sh kde` scenarios described in [README](README.md).
+
+## Unseen acknowledgements (#71)
+
+On `c90504f`, both `unseen_ack` cases parked after discarding every unseen
+command: a single refresh and a 257-refresh overflow. With the offered-sequence
+cap, the same commands above passed 6/6 ordering and 6/6 integration tests.
+The overflow reply required resync and exactly refreshes 2–257. Both cases
+also checked lost-reply replay, acknowledgement after a delayed reply, and a
+same-ID snapshot followed by a new refresh. An offer means the service has
+prepared the reply, not that D-Bus has confirmed receipt.
