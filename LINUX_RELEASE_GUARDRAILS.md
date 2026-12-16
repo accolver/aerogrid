@@ -22,9 +22,37 @@ dependency isolation and built-in SAST passed. The test summaries totalled
 | WAL permissions | `disk_wal_atomic_roundtrip_and_blake3_tamper_detection` checks effective UID ownership and `0700` directory / `0600` published `recovery.json`, verified round-trip and checksum failure. Companion disk tests reject a `0755` directory and symlink read and preserve files on exclusive-create failure. These tests do not establish restoration after desktop crashes. |
 | Wayland bridges | `dbus_integration` exercises GNOME socket mode and PID checks, reconnect and recovery; KWin polling, event batches and scripting recovery; KGlobalAccel owner filtering, four-int sequences, flags and cleanup. The KWin different-PID assertion is conditional on launching `dbus-send`; the binary was present. The GNOME fixture uses a test bus name, so it does not cover production self-PID rejection. These fixtures do not run a compositor. |
 
+## Cross-UID acceptance (follow-up on `4528abd`)
+
+Run `bash tests/e2e/linux-ipc/cross-uid.sh` on a disposable Ubuntu 24.04
+Docker runner (`security.yml` → **Linux mutual SO_PEERCRED** on PRs, main,
+Monday schedule and manual dispatch). Only the test binary is mounted,
+read-only. The networkless container drops all capabilities and runs as
+UIDs 20001 and 20002 with shared GID 20001. A standalone `0660` socket
+on a `0750` tmpfs lets both UIDs connect. No daemon socket, host account
+or real session token is involved.
+
+* The owner first completes a same-UID v2 `list-monitors` RPC with a
+  synthetic token on that listener.
+* A foreign `IpcClient` must report `PeerAuth(PermissionDenied)` with
+  expected UID 20002 and actual 20001. The passive owner observes EOF
+  without a single version, token or command byte.
+* A separate foreign stream stays silent. The owner calls the production
+  `handle_connection` on the accepted stream because the outer accept loop
+  discards errors. It must return the reciprocal UID mismatch with no extra
+  dispatch. Both accepts check kernel credentials. Filesystem refusal,
+  timeout, generic disconnect or a missing test fails the job.
+
+Local Linux: `cargo test --locked -p aero-ipc --lib --features server --
+--exact server::peer_identity::mutual_uid` passed the same-UID control.
+The script built and located the binary but Docker was unavailable. Require
+both `owner:` and `foreign:` success lines and a green hosted job on the
+candidate before recording cross-UID acceptance in #37. This covers Linux
+Unix IPC, not other OS transports or the daemon startup path.
+
 ## CI and supply chain
 
-Local inspection of `.github/workflows/*.yml` found full 40-hex revisions on
+Baseline inspection before the cross-UID job found full 40-hex revisions on
 all 33 `uses:` references (15 CI, 6 desktop, 12 security). `security.yml`
 defaults to `permissions: {}`, sets job permissions, disables checkout
 credential persistence and checks SHA-256 before running downloaded scanners.
