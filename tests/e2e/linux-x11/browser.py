@@ -241,15 +241,77 @@ alt-shift-2 = 'move-node-to-workspace 2'
     def title(w):
         return bytes(prop(w, "_NET_WM_NAME"))
 
-    def drag_tab(new_title):
-        # Default horizontal strip at 1x. Pace real XTEST motion down inside
-        # A so the drop is outside both tab strips, not over another browser.
+    def original_pair():
+        return (sorted(w.id for w in clients()) == sorted((a.id, b.id))
+                and same_clients() and split() and visible(b) and focused(a))
+
+    def pointer_at(px, py, held=False):
+        pointer = root.query_pointer()
+        if ((pointer.root_x, pointer.root_y) != (px, py)
+                or pointer.mask != (X.Button1Mask if held else 0)):
+            raise RuntimeError(f"unexpected pointer: {pointer.root_x},{pointer.root_y} "
+                               f"mask={pointer.mask}")
+
+    def select_drag_target(new_title):
+        # Compare only the blank fixture's tab strip in our private 24-bit
+        # Xvfb. Never save pixels. Active/inactive tab fills swap on selection.
         left, top, _, _ = frame(a)
-        xtest.fake_input(x, X.MotionNotify, x=left + 350, y=top + 21)
+
+        def strip():
+            return root.get_image(left, top + 5, 640, 32, X.ZPixmap, 0xffffff).data
+
+        second = wait("second tab painted", strip, samples=3)
+        # Firefox on Linux uses Alt+1, which the WM owns in this fixture.
+        key("Control_L", "1" if args.browser == "chromium" else "Page_Up")
+        wait("first tab selected", lambda: original_pair() and b"blank-A" in title(a), samples=4)
+        first_strip = wait("first tab painted", strip, samples=3)
+        # Prefer columns with a broad fill change over individual icon/text
+        # pixels. The upper quartile lands inside the second of two tabs.
+        columns = [col for col in range(640) if sum(
+            second[i:i+4] != first_strip[i:i+4]
+            for i in range(4 * col, len(second), 640 * 4)) >= 12]
+        if len(columns) < 100:
+            raise RuntimeError(f"indistinct tab strip: {len(columns)} changed columns")
+        center = columns[3 * len(columns) // 4]
+        px, py = left + center, top + 21
+        print("tab strip changed columns", len(columns), "span", columns[0], columns[-1],
+              "click", px, py)
+        xtest.fake_input(x, X.MotionNotify, x=px, y=py)
+        pointer_at(px, py)
+        xtest.fake_input(x, X.ButtonPress, 1)
+        xtest.fake_input(x, X.ButtonRelease, 1, time=40)
+        pointer_at(px, py)
+        wait("click selected second tab", lambda: original_pair() and title(a) == new_title,
+             samples=4)
+        # A click on '+' could create a third tab with the same generic title.
+        # Its immediate predecessor would be another new tab, not blank-A.
+        key("Control_L", "Page_Up")
+        wait("previous tab is blank-A", lambda: original_pair() and b"blank-A" in title(a),
+             samples=4)
+        key("Control_L", "Page_Down")
+        # Require a stable selection through the double-click interval before
+        # pressing again at the exact point proven by the click.
+        wait("second tab settled", lambda: original_pair() and title(a) == new_title,
+             samples=20)
+        return px, py
+
+    def drag_tab(new_title):
+        px, py = select_drag_target(new_title)
+        # Cross the horizontal drag threshold, then pull down off the strip.
+        pointer_at(px, py)
         xtest.fake_input(x, X.ButtonPress, 1, time=80)
         try:
-            for y in range(21, 600, 8):
-                xtest.fake_input(x, X.MotionNotify, x=left + 350 + y // 2, y=top + y, time=16)
+            pointer_at(px, py, held=True)
+            for dx in range(4, 25, 4):
+                xtest.fake_input(x, X.MotionNotify, x=px + dx, y=py, time=20)
+            px += 24
+            pointer_at(px, py, held=True)
+            for dy in range(8, 577, 8):
+                xtest.fake_input(x, X.MotionNotify, x=px, y=py + dy, time=16)
+                if dy in (96, 288, 576):
+                    pointer_at(px, py + dy, held=True)
+                    print("drag held", px, py + dy, "A original", b"blank-A" in title(a),
+                          "clients", [w.id for w in clients()])
         finally:
             xtest.fake_input(x, X.ButtonRelease, 1)
             x.sync()
@@ -289,10 +351,6 @@ alt-shift-2 = 'move-node-to-workspace 2'
             raise RuntimeError("detached client changed before close")
 
     def tabs(detach=False):
-        def original_pair():
-            return (sorted(w.id for w in clients()) == sorted((a.id, b.id))
-                    and same_clients() and split() and visible(b) and focused(a))
-
         key("Control_L", "t")
         if detach:
             drag_tab(wait("new tab ready for drag", lambda: original_pair()

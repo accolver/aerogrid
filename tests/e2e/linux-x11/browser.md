@@ -35,6 +35,16 @@ must agree on that client, the restored title of A and three 640×1080 tiles.
 Ctrl+W must restore the original pair, split and focus on A. Record the
 extended hosted result separately from the baseline.
 
+**First Chrome drag attempt:** [job 153564375443](https://github.com/accolver/aerogrid/actions/runs/49838224330/job/153564375443)
+at `c4bb335` timed out with the original pair still tiled and A focused on
+the new tab. That run did not establish whether the fixed point hit the tab
+or a detachment was canceled. The revised harness compares two 640×32 strips
+in memory on the private display, switches back to A's first tab, and requires
+a pointer click to reselect the new tab by title. It starts the drag with
+horizontal motion, then logs the pointer, title match and managed XIDs while
+held. Some browsers only map the new client on release; the three-window
+checks run after release. No screenshots or raw titles are retained.
+
 ## Observations, 2026-12-16
 
 Daemon revision `2c2512c44186cb22370fc915bf496c87fa534e90`, Debian 13 amd64,
