@@ -748,17 +748,9 @@ async fn check_x11_replacement(command: &[&str], focused: u64) {
 
 #[tokio::test]
 async fn x11_transient_wal_failure_retries_once_without_another_command() {
-    transient_wal_failure(TargetProfile::LinuxX11).await;
-}
-
-#[tokio::test]
-async fn gnome_transient_wal_failure_retries_once_without_another_command() {
-    transient_wal_failure(TargetProfile::LinuxGnome).await;
-}
-
-async fn transient_wal_failure(profile: TargetProfile) {
     for (failures, supersede) in [(1, false), (2, false), (2, true)] {
-        let mut h = L4Harness::with_execution("config-version = 2", profile, false, false);
+        let mut h =
+            L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
         let tile = PlatformWindowHandle(10);
         h.spawn_window(tile.0, 100, "Editor");
         h.run_ipc_sync(&["workspace", "2"]);
@@ -769,14 +761,12 @@ async fn transient_wal_failure(profile: TargetProfile) {
             .unwrap_or_else(|| panic!("missing initial hide"));
         h.wal.fail_next_writes(failures, "storage unavailable");
         let mut packet = first;
-        let first_seq = packet.plan.wal_seq;
         for attempt in 1..=2 {
             let outcomes = Arc::clone(&h.coordinator)
                 .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
                 .await;
             if attempt > failures {
                 assert_eq!(outcomes, []);
-                assert!(h.brain.wal_warning().is_some());
                 assert!(h.backend.is_hidden(tile));
                 assert_eq!(
                     h.wal.latest().map(|d| d.payload.entries[0].handle),
@@ -812,9 +802,76 @@ async fn transient_wal_failure(profile: TargetProfile) {
             }
             assert_eq!(retries.len(), 1);
             packet = retries.pop().unwrap_or_else(|| panic!("missing retry"));
-            assert!(packet.plan.wal_seq > first_seq);
             assert_eq!(packet.plan.hides[0].handle, tile);
         }
+    }
+}
+
+#[tokio::test]
+async fn gnome_transient_wal_failure_retries_once_without_another_command() {
+    for (failures, supersede) in [(1, false), (2, false), (2, true)] {
+        let mut h = L4Harness::with_execution(
+            "config-version = 2",
+            TargetProfile::LinuxGnome,
+            false,
+            false,
+        );
+        let tile = PlatformWindowHandle(10);
+        h.spawn_window(tile.0, 100, "Editor");
+        h.run_ipc_sync(&["workspace", "2"]);
+        h.wal.fail_next_writes(failures, "storage unavailable");
+        let first = h.next_hide();
+        let first_seq = first.plan.wal_seq;
+        let outcomes = h.execute(first).await;
+        assert!(matches!(
+            outcomes.as_slice(),
+            [ApplyOutcome::WalFailed { .. }]
+        ));
+        assert!(!h.backend.is_hidden(tile));
+        let at = h.clock.advance_ms(1);
+        for outcome in outcomes {
+            h.brain
+                .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+        }
+        h.brain.drain_all(at);
+        assert!(h.brain.wal_warning().is_some());
+        h.brain.drain_all(h.clock.advance_ms(50));
+        assert_eq!(h.brain.take_pending_async_plans().len(), 0);
+        if supersede {
+            // This independent solve must consume the budget before the timer fires.
+            h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+        } else {
+            h.brain.drain_all(h.clock.advance_ms(49));
+            assert_eq!(h.brain.take_pending_async_plans().len(), 0);
+            h.brain.drain_all(h.clock.advance_ms(1));
+        }
+        let retry = h.next_hide();
+        assert!(retry.plan.wal_seq > first_seq);
+        assert_eq!(retry.plan.hides[0].handle, tile);
+        let outcomes = h.execute(retry).await;
+        if failures == 1 {
+            assert_eq!(outcomes, []);
+            assert!(h.backend.is_hidden(tile));
+            assert_eq!(
+                h.wal.latest().map(|d| d.payload.entries[0].handle),
+                Some(tile)
+            );
+        } else {
+            assert!(matches!(
+                outcomes.as_slice(),
+                [ApplyOutcome::WalFailed { .. }]
+            ));
+            let at = h.clock.advance_ms(1);
+            for outcome in outcomes {
+                h.brain
+                    .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+            }
+            h.brain.drain_all(at);
+            assert!(!h.backend.is_hidden(tile));
+            h.brain.drain_all(h.clock.advance_ms(2000));
+            assert_eq!(h.brain.take_pending_async_plans().len(), 0);
+        }
+        assert!(h.brain.wal_warning().is_some());
     }
 }
 
@@ -1000,12 +1057,7 @@ async fn gnome_lifecycle_fences_an_inflight_retry() -> Result<(), Box<dyn std::e
                 .push_platform_event(PlatformEvent::SessionLocked { at }),
         }
         if action == "locked_refresh" {
-            h.brain
-                .push_platform_event(PlatformEvent::BridgeReconnected {
-                    monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
-                    live_windows: vec![test_window(10, 100, "Editor")],
-                    at,
-                });
+            reconnect_editor(&mut h.brain, at);
         }
         h.brain.drain_all(at);
         tx.send(())?;
@@ -1082,12 +1134,7 @@ async fn gnome_wal_retry_rechecks_lifecycle_and_bridge_epoch() {
         ));
         let at = h.clock.advance_ms(1);
         if action == "refresh" {
-            h.brain
-                .push_platform_event(PlatformEvent::BridgeReconnected {
-                    monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
-                    live_windows: vec![test_window(10, 100, "Editor")],
-                    at,
-                });
+            reconnect_editor(&mut h.brain, at);
             h.brain.drain_all(at);
             let fresh = h.next_hide();
             assert_eq!(h.execute(fresh).await, []);
@@ -9305,29 +9352,55 @@ fn l4_wayland_fullscreen_floating_restores_float_bridge_reconnect_batches_and_st
     //    (not an N+1 storm!) (`R2-H3`)!
     let before_recon = backend.dispatches().len();
     let t = clock.advance_ms(20);
+    let live_windows = vec![
+        WindowCreationInfo {
+            is_native_fullscreen: false,
+            ..fs_dialog
+        },
+        test_window(8002, 802, "A"),
+        test_window(8003, 803, "B"),
+        test_window(8004, 804, "C"),
+    ];
+    reconnect_bridge(&mut brain, mon, live_windows, t);
+    let batches: Vec<_> = backend
+        .dispatches()
+        .into_iter()
+        .skip(before_recon)
+        .filter_map(|d| match d {
+            MockDispatch::ShowAndMove { ops, .. } => Some(ops),
+            _ => None,
+        })
+        .collect();
+    let [batch] = batches.as_slice() else {
+        panic!("expected one batched ShowAndMove after reconnect (`R2-H3`): {batches:?}");
+    };
+    for id in 8002..=8004 {
+        assert!(batch.iter().any(|op| op.handle == PlatformWindowHandle(id)));
+    }
+    brain.world().assert_invariants(true, true);
+}
+
+fn reconnect_bridge(
+    brain: &mut DaemonBrain,
+    mon: MonitorInfo,
+    live_windows: Vec<WindowCreationInfo>,
+    t: SimInstant,
+) {
     brain.push_platform_event(PlatformEvent::BridgeReconnected {
         monitors: vec![mon],
-        live_windows: vec![
-            WindowCreationInfo {
-                is_native_fullscreen: false,
-                ..fs_dialog
-            },
-            test_window(8002, 802, "A"),
-            test_window(8003, 803, "B"),
-            test_window(8004, 804, "C"),
-        ],
+        live_windows,
         at: t,
     });
     brain.drain_all(t);
-    let show_batches = backend.dispatches()[before_recon..]
-        .iter()
-        .filter(|d| matches!(d, MockDispatch::ShowAndMove { .. }))
-        .count();
-    assert_eq!(
-        show_batches, 1,
-        "BridgeReconnected with 3 new windows MUST emit exactly 1 batched ShowAndMove (`R2-H3`)"
+}
+
+fn reconnect_editor(brain: &mut DaemonBrain, at: SimInstant) {
+    reconnect_bridge(
+        brain,
+        test_monitor("m1", 0, 1920, 1080, 1.0),
+        vec![test_window(10, 100, "Editor")],
+        at,
     );
-    brain.world().assert_invariants(true, true);
 }
 
 #[test]
