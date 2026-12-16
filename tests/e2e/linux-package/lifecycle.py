@@ -1,0 +1,253 @@
+"""Unprivileged Debian package transactions against two built source trees."""
+
+import fcntl
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+
+
+CURRENT = Path(__file__).resolve().parents[3]
+BRIDGES = {
+    Path("gnome-shell/extensions/aerospace-rs@aerospace-rs.io") / name:
+    Path("bridges/gnome-shell") / name
+    for name in ("metadata.json", "extension.js", "compat.js", "protocol.js")
+}
+BRIDGES.update({
+    Path("kwin/scripts/aerospace-rs") / name: Path("bridges/kwin-plasma6") / name
+    for name in ("metadata.json", "contents/ui/main.qml")
+})
+PAYLOAD = {
+    Path("bin/aerospace"): Path("target/release/aerospace"),
+    Path("bin/aerospaced"): Path("target/release/aerospaced"),
+    Path("lib/systemd/user/aerospace-rs.service"): Path("packaging/linux/aerospace-rs.service"),
+    Path("share/xsessions/aerospace.desktop"): Path("packaging/linux/aerospace.desktop"),
+    **{Path("share") / name: src for name, src in BRIDGES.items()},
+}
+CONFIG = b"""config-version = 2
+[mode.main.binding]
+cmd-h = []
+alt-minus = 'resize smart -50'
+alt-equal = 'resize smart +50'
+alt-shift-s = 'mode service'
+[mode.service.binding]
+esc = ['reload-config', 'mode main']
+"""
+
+
+def run(*args, **kwargs):
+    return sp.run(args, check=True, text=True, stdout=sp.PIPE, timeout=60, **kwargs).stdout.strip()
+
+
+def check(condition, detail):
+    if not condition:
+        raise RuntimeError(detail)
+
+
+def package(source, work, version):
+    build = work / version
+    build.mkdir()
+    for name in ("packaging", "bridges", "target"):
+        (build / name).symlink_to(source / name)
+    shutil.copytree(source / "packaging/linux/debian", build / "debian")
+    # The repository ships control and rules, but no Debian changelog.
+    (build / "debian/changelog").write_text(
+        f"aerogrid ({version}) unstable; urgency=medium\n\n"
+        "  * Local lifecycle fixture.\n\n"
+        " -- Fixture <test@example.invalid>  Thu, 01 Jan 2026 00:00:00 +0000\n"
+    )
+    run("make", "-f", "debian/rules", "override_dh_auto_install", cwd=build)
+    stage = build / "debian/aerogrid"
+    (stage / "DEBIAN").mkdir()
+    run("dpkg-shlibdeps", "debian/aerogrid/usr/bin/aerospace",
+        "debian/aerogrid/usr/bin/aerospaced", cwd=build)
+    run("dpkg-gencontrol", "-Pdebian/aerogrid", "-Vmisc:Depends=", cwd=build)
+    deb = build / "aerogrid.deb"
+    run("dpkg-deb", "--root-owner-group", "-Zgzip", "--build", stage, deb)
+    depends = run("dpkg-deb", "-f", deb, "Depends")
+    check("libc6" in depends, depends)
+    print(version, depends, flush=True)
+    return deb
+
+
+@contextmanager
+def process(*args, exits=(0,)):
+    child = sp.Popen(args, start_new_session=True, stdout=sp.PIPE)
+    clean = False
+    try:
+        yield child
+        check(child.poll() is None, args)
+        child.terminate()
+        code = child.wait(timeout=8)
+        check(code in exits, f"{args} exited {code}")
+        try:
+            os.killpg(child.pid, 0)
+        except ProcessLookupError:
+            clean = True
+            return
+        raise RuntimeError(f"surviving child of {args}")
+    finally:
+        if not clean:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        child.wait(timeout=5)
+        child.stdout.close()
+
+
+def ready_line(child):
+    check(select.select([child.stdout], [], [], 10)[0], child.args)
+    line = os.read(child.stdout.fileno(), 4096)
+    check(line.endswith(b"\n"), line)
+    return line.decode().strip()
+
+
+def xauthority(path):
+    # FamilyWild, empty address/display: -displayfd picks a free number later.
+    fields = (b"", b"", b"MIT-MAGIC-COOKIE-1", os.urandom(16))
+    path.write_bytes(b"\xff\xff" + b"".join(struct.pack(">H", len(s)) + s for s in fields))
+    path.chmod(0o600)
+    os.environ["XAUTHORITY"] = str(path)
+
+
+def session(usr, home, source):
+    cli = usr / "bin/aerospace"
+    print(run(cli, "--version"), flush=True)
+    for _ in range(2):
+        for target in ("gnome", "kde"):
+            run(cli, "install-bridge", target)
+        verify_bridges(home, source)
+
+    with process(usr / "bin/aerospaced", "--backend", "x11",
+                 "--socket", os.environ["AEROSPACE_SOCKET"]) as daemon:
+        deadline = time.monotonic() + 10
+        while True:
+            check(daemon.poll() is None, "daemon exited before IPC readiness")
+            result = sp.run([cli, "config", "--config-path"], capture_output=True,
+                            text=True, timeout=2)
+            if result.returncode == 0:
+                break
+            check(time.monotonic() < deadline, result.stderr)
+        check(result.stdout.strip() == str(home / ".aerospace.toml"), result.stdout)
+        run(cli, "reload-config")
+        for mode, key, expected in (("main", "cmd-h", "main"),
+                                    ("main", "alt-shift-s", "service"),
+                                    ("service", "esc", "main")):
+            run(cli, "trigger-binding", "--mode", mode, key)
+            check(run(cli, "list-modes", "--current") == expected, key)
+    with Path(os.environ["AEROSPACE_SOCKET"]).with_name("s.lock").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def verify_bridges(home, source):
+    data = home / ".local/share"
+    installed = {
+        path.relative_to(data)
+        for tree in ("gnome-shell/extensions/aerospace-rs@aerospace-rs.io",
+                     "kwin/scripts/aerospace-rs")
+        for path in (data / tree).rglob("*")
+        if path.is_symlink() or not path.is_dir()
+    }
+    check(installed == BRIDGES.keys(), installed ^ BRIDGES.keys())
+    for name, src in BRIDGES.items():
+        path = data / name
+        check(not path.is_symlink() and path.read_bytes() == (source / src).read_bytes(), path)
+
+
+def lifecycle(work, old):
+    for src in BRIDGES.values():
+        if src.suffix == ".qml" or src.name == "extension.js":
+            check((old / src).read_bytes() != (CURRENT / src).read_bytes(), src)
+    root = work / "root"
+    usr = root / "usr"
+    db = root / "var/lib/dpkg"
+    db.mkdir(parents=True)
+    # Only dependency records, never copy host triggers or maintainer scripts.
+    (db / "info").mkdir()
+    arch = run("dpkg", "--print-architecture")
+    dependencies = (f"libc6:{arch}", f"libgcc-s1:{arch}")
+    (db / "status").write_text(run("dpkg-query", "-s", *dependencies) + "\n")
+    for binary in dependencies:
+        (db / "info" / f"{binary}.list").write_text("/.\n")
+    dpkg = ["dpkg", f"--root={root}", f"--log={work}/dpkg.log",
+            "--force-not-root", "--no-triggers"]
+    query = ["dpkg-query", f"--admindir={db}", "-W", "-f=${Status} ${Version}"]
+    home = root / "home/migrating"
+    home.mkdir(parents=True, mode=0o700)
+    runtime = work / "run"
+    runtime.mkdir(mode=0o700)
+    os.environ.clear()
+    os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", HOME=str(home),
+                      XDG_RUNTIME_DIR=str(runtime), XDG_STATE_HOME=str(home / ".local/state"),
+                      DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/no-system-bus",
+                      AEROSPACE_SOCKET=str(runtime / "s.sock"), LC_ALL="C", TMPDIR=str(work))
+    versions = {"0.1.0-1": old, "0.1.0-2": CURRENT}
+    packages = {v: package(src, work, v) for v, src in versions.items()}
+    xauthority(runtime / "Xauthority")
+    with process("dbus-daemon", "--session", "--nofork", "--print-address=1",
+                 exits=(0, -signal.SIGTERM)) as bus, \
+            process("Xvfb", "-displayfd", "1", "-noreset", "-nolisten", "tcp",
+                    "-auth", os.environ["XAUTHORITY"]) as xvfb:
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = ready_line(bus)
+        os.environ["DISPLAY"] = f":{int(ready_line(xvfb))}"
+        for profile, sequence, action in (
+            (home, ("0.1.0-1", "0.1.0-2", "0.1.0-1"), "--remove"),
+            (root / "home/fresh", ("0.1.0-2",), "--purge"),
+        ):
+            profile.mkdir(mode=0o700, exist_ok=True)
+            os.environ.update(HOME=str(profile), XDG_STATE_HOME=str(profile / ".local/state"),
+                              AEROSPACE_SOCKET=str(runtime / profile.name / "s.sock"))
+            config = profile / ".aerospace.toml"
+            config.write_bytes(CONFIG)
+            previous = None
+            for version in sequence:
+                source = versions[version]
+                print(run(*dpkg, "--install", packages[version]), flush=True)
+                check(run(*query, "aerogrid") == f"install ok installed {version}", version)
+                verify_payload(usr, source)
+                if previous:
+                    verify_bridges(profile, previous)
+                session(usr, profile, source)
+                check(config.read_bytes() == CONFIG, config)
+                previous = source
+            print(run(*dpkg, action, "aerogrid"))
+            check(not any(p.is_file() or p.is_symlink() for p in usr.rglob("*")), usr)
+            check(config.read_bytes() == CONFIG, config)
+            verify_bridges(profile, previous)
+    check(run(*query) == run(*query, *dependencies), "unexpected package records")
+
+
+def verify_payload(usr, source):
+    for name, src in PAYLOAD.items():
+        path = usr / name
+        mode = 0o755 if name.parts[0] == "bin" else 0o644
+        check(path.lstat().st_mode == 0o100000 | mode, path)
+        check(path.read_bytes() == (source / src).read_bytes(), path)
+    links = run("readelf", "-d", usr / "bin/aerospaced")
+    check("libxcb" not in links and "libxkbcommon" not in links, links)
+    unit = (usr / "lib/systemd/user/aerospace-rs.service").read_text().splitlines()
+    desktop = (usr / "share/xsessions/aerospace.desktop").read_text().splitlines()
+    check("ExecStart=/usr/bin/aerospaced" in unit, unit)
+    check("Exec=aerospaced --backend x11" in desktop, desktop)
+
+
+def interrupt(signum, _frame):
+    # Unwind the process groups and temporary root on runner cancellation.
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    check(os.geteuid() != 0, "run as an unprivileged user")
+    signal.signal(signal.SIGTERM, interrupt)
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        lifecycle(Path(tmp), Path(sys.argv[1]).resolve(strict=True))
+    print("PASS Debian install, upgrade, rollback, remove and purge")
