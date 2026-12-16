@@ -252,6 +252,10 @@ A **5-layer verification pyramid** runs continuously in CI so platform backends 
 
 Linux issues: [displays](https://github.com/accolver/aerogrid/issues/28) · [real apps](https://github.com/accolver/aerogrid/issues/29) · [session lifecycle](https://github.com/accolver/aerogrid/issues/30) · [compositor versions](https://github.com/accolver/aerogrid/issues/31) · [performance](https://github.com/accolver/aerogrid/issues/32) · [soak](https://github.com/accolver/aerogrid/issues/33) · [packages](https://github.com/accolver/aerogrid/issues/34) · [interrupted recovery](https://github.com/accolver/aerogrid/issues/35).
 
+See the [operator test plan](MANUAL_VALIDATION.md) for physical display, browser, session and migration checks.
+
+**X11 recovery:** If startup exits with an unresolved journal, preserve the file and check that the original X server and client processes are available. Retry `aerospaced --recover-only` on the original display before restarting. The daemon refuses to overwrite unresolved records. Windows missing `_NET_WM_PID` and same-process XID reuse remain [a release blocker](https://github.com/accolver/aerogrid/issues/46).
+
 **X11 endurance run.** On a dedicated Linux host with Xvfb and `/proc` available, run:
 
 ```sh

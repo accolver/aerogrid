@@ -13,6 +13,7 @@ const MAX_SECRET_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
 const REQUIRED_SEMGREP_RULE_IDS: &[&str] = &[
+    "aerospace.rust.journal-path-log",
     "aerospace.rust.command-shell-injection",
     "aerospace.rust.banned-windows-apis",
     "aerospace.rust.banned-macos-apis",
@@ -477,6 +478,28 @@ pub fn scan_rust_source(rel_path: &Path, source: &str) -> Vec<SastFinding> {
     };
 
     for (idx, tok) in tokens.iter().enumerate() {
+        if rel_str.starts_with("crates/aero-daemon/src/")
+            && !ctx.is_in_test_code(idx)
+            && matches!(tok.text.as_str(), "eprintln" | "println" | "format")
+            && tokens.get(idx + 1).is_some_and(|t| t.text == "!")
+            && tokens.get(idx + 2).is_some_and(|t| t.text == "(")
+            && tokens.get(idx + 3).is_some_and(|t| {
+                let message = t.text.to_ascii_lowercase();
+                if tok.text == "format" {
+                    message.starts_with("recover-only:")
+                } else {
+                    message.contains("journal") || message.contains("wal")
+                }
+            })
+            && call_args_contain_ident(&tokens, idx + 2, "display")
+        {
+            findings.push(SastFinding {
+                rule_id: "sast.rust.journal-path-log",
+                path: rel_path.to_path_buf(),
+                line: tok.line,
+                message: "omit private filesystem paths from recovery logs".to_owned(),
+            });
+        }
         check_banned_rust_token(&ctx, idx, tok, &mut findings);
         check_rust_security_patterns(&ctx, idx, tok, &mut findings);
     }
@@ -2960,6 +2983,28 @@ fn collect_files_by_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_diagnostics_omit_private_paths() {
+        let path = Path::new("crates/aero-daemon/src/main.rs");
+        let findings = scan_rust_source(
+            path,
+            r#"
+            eprintln!("ERROR: unresolved X11 recovery journal at {}",
+                path.display());
+            eprintln!("WAL error: {}", wal_path.display());
+            format!("recover-only: no WAL found at {}", wal_path.display());
+            eprintln!("ERROR: unresolved X11 recovery journal");
+        "#,
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.rule_id == "sast.rust.journal-path-log")
+                .count(),
+            3
+        );
+    }
 
     #[test]
     fn rust_sast_blocks_adversarial_bypasses_and_avoids_false_positives() {

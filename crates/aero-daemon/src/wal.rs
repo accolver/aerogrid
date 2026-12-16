@@ -310,19 +310,17 @@ impl DiskWalWriter {
             .unwrap_or("recovery.json");
         let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
-        let write_result = (|| -> io::Result<()> {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp_path)?;
-            file.write_all(&bytes)?;
-            file.flush()?;
-            Ok(())
-        })();
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        // Only clean up a temporary file we successfully created.
+        let mut file = opts.open(&tmp_path)?;
+        let write_result = file.write_all(&bytes).and_then(|()| file.flush());
+        drop(file);
 
         if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp_path);
@@ -517,6 +515,67 @@ mod tests {
                 taskbar_removed: false,
             }],
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn disk_wal_exhaustion_and_retry() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let Some(volume) = std::env::var_os("AEROGRID_TEST_VOLUME") else {
+            return Ok(());
+        };
+        let root = fs::canonicalize(volume)?;
+        assert_ne!(root.metadata()?.dev(), root.join("..").metadata()?.dev());
+        let tmp = tempfile::tempdir_in(root)?;
+        let path = tmp.path().join("state/recovery.json");
+        let writer = DiskWalWriter::new(path.clone());
+        let seal = |p| WalDocument::seal(p).unwrap_or_else(|e| panic!("{e}"));
+        let original = seal(sample_payload(1));
+        writer.write_wal(&original)?;
+        let bytes = fs::read(&path)?;
+        let mut large = sample_payload(2);
+        large.monitors[0].display_id = "x".repeat(8 * 1024 * 1024);
+        let result = writer.write_wal(&seal(large));
+        assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::StorageFull));
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(original));
+        assert_eq!(fs::read_dir(tmp.path().join("state"))?.count(), 1);
+        let next = seal(sample_payload(3));
+        writer.write_wal(&next)?;
+        assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(next));
+        println!("verified ENOSPC, journal preservation and retry");
+        Ok(())
+    }
+
+    #[test]
+    fn disk_wal_failed_exclusive_create_preserves_both_files() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = tmp.path().join("state/recovery.json");
+        let writer = DiskWalWriter::new(path.clone());
+        let original = WalDocument::seal(sample_payload(1)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(writer.write_wal(&original).is_ok());
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{e}"));
+        let collision = path.with_file_name(format!(".recovery.json.tmp.{}.2", std::process::id()));
+        assert!(fs::write(&collision, b"other writer").is_ok());
+        let mut payload = sample_payload(2);
+        payload.entries.clear();
+        let next = WalDocument::seal(payload).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            writer
+                .prune_wal(&next)
+                .is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read(&path).ok(), Some(bytes));
+        assert_eq!(
+            fs::read(&collision).ok().as_deref(),
+            Some(&b"other writer"[..])
+        );
+        assert!(writer.prune_wal(&next).is_ok());
+        assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(next));
+        assert_eq!(
+            fs::read(&collision).ok().as_deref(),
+            Some(&b"other writer"[..])
+        );
     }
 
     #[test]

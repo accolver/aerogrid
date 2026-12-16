@@ -338,6 +338,7 @@ fn aerospaced_recover_only_enforces_lock_authority_0600_status_and_watchdog_hand
     let (code1, rep1) = run_recover_only_cmd(&bin, &wal_path, &sock_path, &status_path, &[]);
     assert_eq!(code1, Some(0));
     assert!(rep1.ok && rep1.exit_code == 0 && rep1.message.contains("no WAL found"));
+    assert!(!rep1.message.contains(state_dir.to_string_lossy().as_ref()));
 
     // 2. Live daemon holding `s.lock` -> manual `--recover-only` refuses with exit 2 + `0600` error JSON (`C2`, `C5`)!
     let live_doc = WalDocument::seal(WalPayload {

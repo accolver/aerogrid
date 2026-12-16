@@ -577,13 +577,8 @@ fn run_recover_only(flags: &DaemonCliFlags, holds_lock_exclusively: bool) -> u8 
     };
     let doc = match read_and_verify_wal(&wal_path) {
         Ok(None) => {
-            let rep = RecoveryStatusReport::ok(
-                None,
-                0,
-                0,
-                0,
-                format!("recover-only: no WAL found at {}", wal_path.display()),
-            );
+            let rep =
+                RecoveryStatusReport::ok(None, 0, 0, 0, "recover-only: no WAL found".to_owned());
             return finish_recover_only(flags, &rep);
         }
         Ok(Some(doc)) => doc,
@@ -1305,7 +1300,7 @@ fn install_aborting_panic_hook() {
 /// Layer-4 startup WAL sweep (strictly AFTER acquiring `s.lock`!): verify boot ID before restoring
 /// any stranded windows from an unrecovered prior crash, then remove the consumed WAL (`C2`).
 #[cfg(target_os = "linux")]
-fn run_startup_wal_sweep(wal_path: &std::path::Path, display: Option<&str>) {
+fn run_startup_wal_sweep(wal_path: &std::path::Path, display: Option<&str>) -> bool {
     if let Ok(Some(stale_wal)) = read_and_verify_wal(wal_path) {
         let live_boot = current_os_boot_id();
         if stale_wal.payload.os_boot_id == live_boot
@@ -1322,6 +1317,19 @@ fn run_startup_wal_sweep(wal_path: &std::path::Path, display: Option<&str>) {
             let _ = remove_wal_if_present(wal_path);
         }
     }
+    x11_journal_cleared(wal_path)
+}
+
+#[cfg(target_os = "linux")]
+fn x11_journal_cleared(path: &std::path::Path) -> bool {
+    if matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return true;
+    }
+    eprintln!(
+        "ERROR: unresolved X11 recovery journal; retry --recover-only on the original display"
+    );
+    false
 }
 
 /// Reconciles any leftover WAL entries through our already-connected `X11Backend` worker after
@@ -1629,7 +1637,9 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
         //   evicting the existing WM!
         match aero_ipc::server::IpcServer::bind(ipc_cfg.clone(), Arc::clone(&hub)) {
             Ok(server) => {
-                run_startup_wal_sweep(&wal_path, flags.display.as_deref());
+                if !run_startup_wal_sweep(&wal_path, flags.display.as_deref()) {
+                    return 2;
+                }
                 let watchdog = if flags.no_watchdog {
                     None
                 } else {
@@ -1686,6 +1696,14 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
                     }
                 };
                 reconcile_leftover_wal_on_live_x11(&wal_path, &started.backend).await;
+                if !x11_journal_cleared(&wal_path) {
+                    let backend = Arc::clone(&started.backend);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        backend.shutdown_and_join(std::time::Duration::from_millis(1500))
+                    })
+                    .await;
+                    return 2;
+                }
                 let watchdog = if flags.no_watchdog {
                     None
                 } else {
@@ -1710,7 +1728,9 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
                     return 2;
                 }
             };
-        run_startup_wal_sweep(&wal_path, flags.display.as_deref());
+        if !run_startup_wal_sweep(&wal_path, flags.display.as_deref()) {
+            return 2;
+        }
 
         let watchdog = if flags.no_watchdog {
             None
