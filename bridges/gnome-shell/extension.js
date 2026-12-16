@@ -73,7 +73,7 @@ export default class AeroGridGnomeBridge extends Extension {
         this._wmActive = true;
         this._virtualPointer = null;
 
-        this._trackedWindows = new Map(); // windowId -> { win, signals: number[] }
+        this._trackedWindows = new Map(); // windowId -> { win, signals, pending }
         this._hiddenByAerospace = new Set(); // windowId
         this._pendingMinimizeOps = new Map(); // windowId -> count
         this._firstFrameTimers = new Map(); // windowId -> sourceId
@@ -453,17 +453,53 @@ export default class AeroGridGnomeBridge extends Extension {
             return;
         }
         const signals = [];
+        const entry = { win, signals, pending: true };
+        const current = () => !this._destroyed && this._trackedWindows.get(winId) === entry;
+        const usable = () => {
+            const rect = win.get_frame_rect();
+            return rect.width > 0 && rect.height > 0;
+        };
+        const minimized = () => win.minimized || this._hiddenByAerospace.has(winId);
+        let settled = false;
+        let publishing = false;
+        const admit = () => {
+            if (!current() || !entry.pending || (!minimized() && !(settled && usable()))) {
+                return;
+            }
+            // Pinning can synchronously emit geometry. A dropped/offline creation
+            // must already be visible to the next authoritative Hello.
+            entry.pending = false;
+            publishing = true;
+            try {
+                this._clearFirstFrame(winId);
+                this._pinWindowToWorkspace0(win);
+                if (current()) {
+                    this._send({
+                        type: 'WindowCreated',
+                        window: extractGnomeWindowSnapshot(win, Meta),
+                    });
+                }
+            } finally {
+                publishing = false;
+            }
+        };
         const addSig = (sig, fn) => {
             try {
-                signals.push(win.connect(sig, fn));
+                signals.push(win.connect(sig, () => {
+                    if (current()) fn();
+                }));
             } catch {
                 // Signal unavailable on this GNOME Shell version.
             }
         };
 
         addSig('unmanaged', () => this._onWindowUnmanaged(winId));
-        addSig('position-changed', () => this._emitGeometryObserved(win));
-        addSig('size-changed', () => this._emitGeometryObserved(win));
+        const geometry = () => {
+            if (entry.pending) admit();
+            else if (!publishing) this._emitGeometryObserved(win);
+        };
+        addSig('position-changed', geometry);
+        addSig('size-changed', geometry);
         addSig('notify::title', () => {
             this._send({
                 type: 'WindowTitleChanged',
@@ -478,7 +514,10 @@ export default class AeroGridGnomeBridge extends Extension {
                 is_native_fullscreen: Boolean(win.is_fullscreen()),
             });
         });
-        addSig('notify::minimized', () => this._onWindowMinimizedChanged(win, winId));
+        addSig('notify::minimized', () => {
+            if (entry.pending) admit();
+            else this._onWindowMinimizedChanged(win, winId);
+        });
         addSig('notify::shortcuts-inhibited', () => {
             // Observe `notify::shortcuts-inhibited` on `Meta.Window` (`R1-H1`).
             if (win.shortcuts_inhibited && this._modalActive) {
@@ -486,54 +525,40 @@ export default class AeroGridGnomeBridge extends Extension {
             }
         });
 
-        this._trackedWindows.set(winId, { win, signals });
+        this._trackedWindows.set(winId, entry);
 
-        if (!isNewlyCreated) {
-            // Existing windows at `enable()` are reported inside the initial `Hello` snapshot.
+        if (!isNewlyCreated && (minimized() || usable())) {
+            entry.pending = false;
+            return;
+        }
+        if (minimized()) {
+            admit();
             return;
         }
 
-        // Wait for `first-frame` on newly created windows with a 250 ms fallback (`R1-M2`).
-        let emitted = false;
-        const emitCreated = () => {
-            if (emitted || this._destroyed || !this._trackedWindows.has(winId)) {
-                return;
-            }
-            emitted = true;
-            const timerId = this._firstFrameTimers.get(winId);
-            if (timerId) {
-                GLib.Source.remove(timerId);
-                this._firstFrameTimers.delete(winId);
-            }
-            const ffEntry = this._firstFrameSignals.get(winId);
-            if (ffEntry) {
-                this._firstFrameSignals.delete(winId);
-                try {
-                    ffEntry.actor.disconnect(ffEntry.ffId);
-                } catch {
-                    // Actor already disposed.
-                }
-            }
-            this._pinWindowToWorkspace0(win);
-            this._send({
-                type: 'WindowCreated',
-                window: extractGnomeWindowSnapshot(win, Meta),
-            });
-        };
-
+        // The fallback substitutes for a missing first-frame signal, not for
+        // actual geometry. Size/position notifications finish a late map.
         const actor = win.get_compositor_private?.();
         if (actor && typeof actor.connect === 'function') {
-            const ffId = actor.connect('first-frame', () => {
-                emitCreated();
-            });
-            this._firstFrameSignals.set(winId, { actor, ffId });
+            try {
+                const ffId = actor.connect('first-frame', () => {
+                    settled = true;
+                    admit();
+                });
+                this._firstFrameSignals.set(winId, { actor, ffId });
+            } catch {
+                // A missing actor signal must not prevent arming the fallback.
+            }
         }
         const fallbackId = GLib.timeout_add(
             GLib.PRIORITY_DEFAULT,
             FIRST_FRAME_FALLBACK_MS,
             () => {
-                this._firstFrameTimers.delete(winId);
-                emitCreated();
+                if (current() && entry.pending) {
+                    this._firstFrameTimers.delete(winId);
+                    settled = true;
+                    admit();
+                }
                 return GLib.SOURCE_REMOVE;
             }
         );
@@ -554,7 +579,7 @@ export default class AeroGridGnomeBridge extends Extension {
         }
     }
 
-    _onWindowUnmanaged(winId) {
+    _clearFirstFrame(winId) {
         const timerId = this._firstFrameTimers.get(winId);
         if (timerId) {
             GLib.Source.remove(timerId);
@@ -569,6 +594,10 @@ export default class AeroGridGnomeBridge extends Extension {
                 // Actor already disposed.
             }
         }
+    }
+
+    _onWindowUnmanaged(winId) {
+        this._clearFirstFrame(winId);
         const entry = this._trackedWindows.get(winId);
         if (entry) {
             for (const sigId of entry.signals) {
@@ -697,6 +726,7 @@ export default class AeroGridGnomeBridge extends Extension {
     _snapshot(isReconnect) {
         const windows = [];
         for (const [winId, entry] of this._trackedWindows) {
+            if (entry.pending) continue;
             const snapshot = extractGnomeWindowSnapshot(entry.win, Meta);
             snapshot.hidden_by_aerospace = this._hiddenByAerospace.has(winId);
             windows.push(snapshot);
