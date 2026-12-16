@@ -1537,7 +1537,7 @@ impl DaemonBrain {
     fn auto_unlock_on_live_activity(&mut self) {
         // A no-op IPC command is not an authoritative unlock snapshot. The
         // grace deadline is also the fallback trigger for deferred restores.
-        if !self.enabled && !self.gnome_retries.obligations.is_empty() {
+        if self.async_gnome() {
             return;
         }
         if self.world.is_lock_frozen() || self.unlock_prune_deadline.is_some() {
@@ -1850,14 +1850,42 @@ impl DaemonBrain {
         self.fence_gnome_hides();
     }
 
+    fn reset_dispatch_state(&mut self) {
+        self.last_dispatched_rects.clear();
+        self.last_dispatched_floating.clear();
+        self.last_dispatched_focus = None;
+        self.last_observed_native_focus = None;
+        self.bg_geometry.clear();
+        let clamped_windows: Vec<WindowKey> = self
+            .world
+            .windows()
+            .iter()
+            .filter_map(|(wk, w)| {
+                matches!(w.manageability, Manageability::Clamped { .. }).then_some(wk)
+            })
+            .collect();
+        for wk in clamped_windows {
+            self.world
+                .set_window_manageability(wk, Manageability::Managed);
+        }
+        self.geometry_fsm.clear_all();
+        self.focus_fsm.clear();
+    }
+
     fn handle_session_locked(&mut self, at: SimInstant) {
         self.advance_now(at);
         self.gnome_retries.locked = self.async_gnome();
         if self.gnome_retries.locked {
-            self.interrupt_gnome_hides(None);
-            if !self.gnome_retries.obligations.is_empty() {
+            self.unlock_prune_deadline = None;
+            if self.gnome_retries.pending.is_empty() {
+                // A show-only packet can still be waiting at admission.
                 self.fence_gnome_hides();
+            } else {
+                self.interrupt_gnome_hides(None);
             }
+            // No feedback is required during lock. Re-solve even a previously
+            // clamped, undelivered restore if unlock gets no fresh snapshot.
+            self.reset_dispatch_state();
         }
         self.abort_active_user_drag();
         self.left_mouse_down = false;
@@ -2011,9 +2039,11 @@ impl DaemonBrain {
 
         // Reconnect snapshot is authoritative: clear lock freeze via 3-way reconciliation so
         // `closed_windows_cache` restores surviving windows and prunes `Dead` tombstones (`R2-C1`).
-        self.unlock_prune_deadline = None;
-        self.lock_frozen_handles.clear();
-        self.world.unlock_and_prune_dead_tombstones(&live_handles);
+        if !self.gnome_retries.locked {
+            self.unlock_prune_deadline = None;
+            self.lock_frozen_handles.clear();
+            self.world.unlock_and_prune_dead_tombstones(&live_handles);
+        }
 
         if !monitors.is_empty() {
             self.topology_epoch = self.topology_epoch.saturating_add(1);
@@ -2045,28 +2075,19 @@ impl DaemonBrain {
         self.gnome_retries.pending.clear();
         self.gnome_retries.deadlines.clear();
         self.gnome_retries.restore.clear();
+        if self.enabled {
+            // Hello invalidated the old show generation. Carry only fresh
+            // positive ownership into the first visible solve after thaw.
+            for (&handle, &evidence) in &self.gnome_retries.obligations {
+                if evidence == GnomeRestore::Owned {
+                    self.gnome_retries.restore.insert(handle, self.tx_gen);
+                }
+            }
+        }
         self.gnome_retries.resume_shows = false;
         self.pending_x11_shows.clear();
-        self.last_dispatched_rects.clear();
-        self.last_dispatched_floating.clear();
-        self.last_dispatched_focus = None;
-        self.last_observed_native_focus = None;
-        self.bg_geometry.clear();
+        self.reset_dispatch_state();
         self.bg_titles.clear();
-        let clamped_windows: Vec<WindowKey> = self
-            .world
-            .windows()
-            .iter()
-            .filter_map(|(wk, w)| {
-                matches!(w.manageability, Manageability::Clamped { .. }).then_some(wk)
-            })
-            .collect();
-        for wk in clamped_windows {
-            self.world
-                .set_window_manageability(wk, Manageability::Managed);
-        }
-        self.geometry_fsm.clear_all();
-        self.focus_fsm.clear();
         self.wal_seq = self.wal_seq.saturating_add(1);
         let wal_monitors = self.wal_monitor_entries();
         let now_ms = self.now.0 / 1_000;
@@ -2400,19 +2421,35 @@ impl DaemonBrain {
 
     fn forget_non_corner(&mut self, handle: PlatformWindowHandle) {
         let retiring = !self.enabled && self.gnome_retries.obligations.contains_key(&handle);
+        let frozen = self.enabled
+            && self.async_gnome()
+            && self.gnome_retry_frozen()
+            && self.tracks_gnome_hide(handle);
         self.forget_gnome_intent(handle);
         self.x11_wal_retries.remove(&handle);
         self.mac_parks.remove(&handle);
         self.pending_x11_hides.remove(&handle);
         self.pending_x11_shows.remove(&handle);
-        if retiring {
+        if retiring || frozen {
             // Fence the whole packet and retire this client in FIFO order.
             // Removing it in memory first could leave a stale last WAL entry.
             self.fence_gnome_hides();
+            let keep = if frozen {
+                // Enabled sessions may own siblings outside the most recent
+                // snapshot. Lock already fenced Stage B; retire only this ID.
+                self.coordinator
+                    .current_recovery_entries()
+                    .into_iter()
+                    .map(|entry| entry.handle)
+                    .filter(|&h| h != handle)
+                    .collect()
+            } else {
+                self.gnome_retries.obligations.keys().copied().collect()
+            };
             self.wal_seq = self.wal_seq.saturating_add(1);
             self.pending_coordinator_ops
                 .push_back(PendingCoordinatorOp::PruneAllHidden {
-                    retain_gnome: Some(self.gnome_retries.obligations.keys().copied().collect()),
+                    retain_gnome: Some(keep),
                     wal_seq: self.wal_seq,
                     monitors: self.wal_monitor_entries(),
                     now_ms: self.now.0 / 1000,
@@ -2778,6 +2815,7 @@ impl DaemonBrain {
                 self.abort_user_drag_for_handle(handle);
                 if self.hidden_handles.remove(&handle)
                     || self.gnome_retries.obligations.contains_key(&handle)
+                    || self.gnome_retries.restore.contains_key(&handle)
                 {
                     self.forget_non_corner(handle);
                 }
@@ -4851,7 +4889,7 @@ impl DaemonBrain {
     }
 
     fn emit_layout_plan_inner(&mut self, retry_hide: bool) {
-        if !self.enabled {
+        if !self.enabled || (self.async_gnome() && self.gnome_retry_frozen()) {
             return;
         }
         self.world.refresh_model();
@@ -5450,6 +5488,11 @@ impl DaemonBrain {
     }
 
     pub(super) fn emit_enable_off_unhide_plan(&mut self) {
+        // Enabled tray recovery must not consume hidden intent during lock.
+        // Disabled compensation still collects obligations for unlock.
+        if self.enabled && self.async_gnome() && self.gnome_retry_frozen() {
+            return;
+        }
         self.x11_wal_retries.clear();
         let handles = self.take_disable_restore_handles();
         if self.async_gnome() && !self.enabled {

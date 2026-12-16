@@ -1422,8 +1422,13 @@ async fn gnome_silent_owned_show_cannot_cross_fresh_hide() {
 
 #[tokio::test]
 async fn gnome_disable_race_fence_at_admission() -> Result<(), Box<dyn std::error::Error>> {
-    for action in ["lock", "enable", "prior"] {
-        let mut h = queued_gnome_disable().await;
+    for action in ["lock", "enable", "prior", "enabled_lock"] {
+        let mut h = hidden_gnome_tiles().await;
+        if action == "enabled_lock" {
+            h.run_ipc_sync(&["workspace", "1"]);
+        } else {
+            h.run_ipc_sync(&["enable", "off"]);
+        }
         let prior = if action == "prior" {
             for p in h.brain.take_pending_async_plans() {
                 assert_eq!(h.execute(p).await, []);
@@ -1487,6 +1492,138 @@ async fn gnome_disable_race_fence_at_admission() -> Result<(), Box<dyn std::erro
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn gnome_enabled_lock_retires_last_native_minimize() {
+    let mut h = hidden_gnome_tiles().await;
+    h.run_ipc_sync(&["workspace", "1"]);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionLocked { at });
+    for id in [10, 20] {
+        h.brain
+            .push_platform_event(PlatformEvent::WindowStateChanged {
+                handle: PlatformWindowHandle(id),
+                is_native_fullscreen: None,
+                is_minimized: Some(true),
+                is_app_hidden: None,
+                at,
+            });
+    }
+    h.brain.drain_all(at);
+    h.run_disable_queue().await;
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    assert_eq!(h.wal.latest().map(|doc| doc.payload.entries.len()), Some(0));
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionUnlocked { at });
+    h.brain.drain_all(at);
+    h.brain.drain_all(h.clock.advance_ms(1501));
+    h.run_disable_queue().await;
+    assert!(
+        [10, 20]
+            .iter()
+            .all(|id| h.backend.is_hidden(PlatformWindowHandle(*id)))
+    );
+}
+
+#[tokio::test]
+async fn gnome_enabled_lock_fences_shows_until_authoritative_resume() {
+    for scenario in ["queued", "rejected", "hello", "relock", "user", "tray"] {
+        let mut h = hidden_gnome_tiles().await;
+        h.run_ipc_sync(&["workspace", "1"]);
+        if scenario == "rejected" {
+            h.backend.set_gnome_epoch(2);
+            for _ in 0..2 {
+                for p in h.brain.take_pending_async_plans() {
+                    assert_eq!(h.execute(p).await, []);
+                }
+                h.brain.expire_deadlines(h.clock.advance_ms(501));
+            }
+            h.backend.set_gnome_epoch(1);
+        }
+        let before = h.backend.dispatches().len();
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::SessionLocked { at });
+        h.brain.drain_all(at);
+        if scenario == "hello" {
+            disable_snapshot(&mut h, 2, "owned");
+            assert!(h.brain.world().is_lock_frozen());
+        } else if scenario == "tray" {
+            h.brain.push_platform_event(PlatformEvent::TrayAction {
+                action: aero_platform::backend::TrayAction::RecoverWindows,
+                at,
+            });
+        } else if scenario == "user" {
+            h.brain
+                .push_platform_event(PlatformEvent::WindowStateChanged {
+                    handle: PlatformWindowHandle(20),
+                    is_native_fullscreen: None,
+                    is_minimized: Some(true),
+                    is_app_hidden: None,
+                    at,
+                });
+        }
+        h.brain.drain_all(h.clock.advance_ms(2500));
+        h.run_disable_queue().await;
+        assert!(h.backend.is_hidden(PlatformWindowHandle(10)), "{scenario}");
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::SessionUnlocked { at });
+        h.brain.drain_all(at);
+        h.run_ipc_sync(&["list-windows", "--all"]);
+        h.brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+            binding_id: 999,
+            at,
+        });
+        h.brain.push_platform_event(PlatformEvent::WindowFocused {
+            handle: Some(PlatformWindowHandle(10)),
+            explicit_user_click: true,
+            at,
+        });
+        h.brain.drain_all(h.clock.advance_ms(1000));
+        if scenario == "relock" {
+            let at = h.clock.advance_ms(1);
+            h.brain
+                .push_platform_event(PlatformEvent::SessionLocked { at });
+            h.brain.drain_all(h.clock.advance_ms(2000));
+            let at = h.clock.advance_ms(1);
+            h.brain
+                .push_platform_event(PlatformEvent::SessionUnlocked { at });
+            h.brain.drain_all(at);
+        }
+        h.run_disable_queue().await;
+        assert!(
+            !h.backend.dispatches()[before..]
+                .iter()
+                .any(|d| matches!(d, MockDispatch::ShowAndMove { .. })),
+            "{scenario}"
+        );
+        assert!(
+            h.coordinator
+                .current_recovery_entries()
+                .iter()
+                .any(|e| e.handle == PlatformWindowHandle(10))
+        );
+        if scenario == "hello" {
+            disable_snapshot(&mut h, 2, "owned");
+        } else {
+            h.brain.drain_all(h.clock.advance_ms(1501));
+        }
+        h.run_disable_queue().await;
+        assert!(!h.backend.is_hidden(PlatformWindowHandle(10)), "{scenario}");
+        assert_eq!(
+            h.backend.is_hidden(PlatformWindowHandle(20)),
+            scenario == "user"
+        );
+        assert_eq!(
+            h.wal.latest().map(|doc| doc.payload.entries.len()),
+            Some(0),
+            "{scenario}"
+        );
+    }
 }
 
 #[tokio::test]
