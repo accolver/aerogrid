@@ -415,6 +415,52 @@ impl GnomeBackend {
         tx.is_some_and(|sender| sender.try_send(msg).is_ok())
     }
 
+    fn submit_bindings(
+        &self,
+        token: CommandToken,
+        mode: &str,
+        keymap: Arc<CompiledKeymap>,
+        foreground: bool,
+    ) {
+        if token.0 == 0 || token.0 >= PROBE_TOKEN_BASE {
+            self.fail_rpc_disconnected(token);
+            return;
+        }
+        let connected = {
+            let mut g = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prior = g.cache.active_bindings.replace((mode.to_owned(), keymap));
+            if g.enqueue_bindings(token.0) {
+                g.binding_replay.pending = None;
+                g.pending_rpcs.insert(token.0, token);
+                return;
+            }
+            if foreground && g.outbound.is_some() {
+                // The command failed before admission. Brain retains its old
+                // mode; don't resurrect the rejected map on reconnect.
+                g.cache.active_bindings = prior;
+            }
+            g.outbound.is_some()
+        };
+        if connected {
+            self.fail_rpc_disconnected(token);
+        } else {
+            (self.event_sink)(PlatformEvent::RpcResult {
+                token,
+                result: Ok(RpcPayload::BindingsApplied {
+                    mode: mode.to_owned(),
+                    warnings: vec![
+                        "GNOME Shell bridge not connected yet; keymap cached for reconnect"
+                            .to_owned(),
+                    ],
+                }),
+                at: (self.clock_now)(),
+            });
+        }
+    }
+
     fn fail_rpc_disconnected(&self, token: CommandToken) {
         (self.event_sink)(PlatformEvent::RpcResult {
             token,
@@ -568,39 +614,16 @@ impl PlatformBackend for GnomeBackend {
         mode: &str,
         keymap: Arc<CompiledKeymap>,
     ) {
-        if token.0 == 0 || token.0 >= PROBE_TOKEN_BASE {
-            self.fail_rpc_disconnected(token);
-            return;
-        }
-        let connected = {
-            let mut g = match self.shared.lock() {
-                Ok(guard) => guard,
-                Err(p) => p.into_inner(),
-            };
-            g.cache.active_bindings = Some((mode.to_owned(), keymap));
-            if g.enqueue_bindings(token.0) {
-                g.binding_replay.pending = None;
-                g.pending_rpcs.insert(token.0, token);
-                return;
-            }
-            g.outbound.is_some()
-        };
+        self.submit_bindings(token, mode, keymap, false);
+    }
 
-        if connected {
-            self.fail_rpc_disconnected(token);
-        } else {
-            (self.event_sink)(PlatformEvent::RpcResult {
-                token,
-                result: Ok(RpcPayload::BindingsApplied {
-                    mode: mode.to_owned(),
-                    warnings: vec![
-                        "GNOME Shell bridge not connected yet; keymap cached for reconnect"
-                            .to_owned(),
-                    ],
-                }),
-                at: (self.clock_now)(),
-            });
-        }
+    fn set_foreground_bindings_async(
+        &self,
+        token: CommandToken,
+        mode: &str,
+        keymap: Arc<CompiledKeymap>,
+    ) {
+        self.submit_bindings(token, mode, keymap, true);
     }
 
     fn request_full_refresh(&self, epoch: u64) {

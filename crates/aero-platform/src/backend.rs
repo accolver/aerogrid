@@ -680,6 +680,16 @@ pub trait PlatformBackend: Send + Sync {
         mode: &str,
         keymap: Arc<CompiledKeymap>,
     );
+    /// A command awaits this registration before committing the mode. Background
+    /// registrations instead describe an already desired state.
+    fn set_foreground_bindings_async(
+        &self,
+        token: CommandToken,
+        mode: &str,
+        keymap: Arc<CompiledKeymap>,
+    ) {
+        self.set_active_bindings_async(token, mode, keymap);
+    }
     fn request_full_refresh(&self, epoch: u64);
     fn close_window_async(
         &self,

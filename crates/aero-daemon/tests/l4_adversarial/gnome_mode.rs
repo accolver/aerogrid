@@ -4,6 +4,7 @@ use super::{
     TargetProfile, connected_gnome, parse_config_str, test_monitor,
 };
 use aero_backend_linux_wayland::protocol::{DaemonToGnomeBridge as Command, GnomeBridgeToDaemon};
+use aero_platform::PlatformBackend;
 use tokio::io::AsyncWriteExt;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -20,7 +21,7 @@ impl Session {
         let clock = SimClock::new(10_000);
         let profile = TargetProfile::LinuxGnome;
         let parsed = parse_config_str(
-            "config-version = 2\n[mode.main.binding]\nalt-s = 'mode first'\n[mode.first.binding]\nh = 'mode second'\n[mode.second.binding]\nh = 'mode main'",
+            "config-version = 2\n[mode.main.binding]\nalt-s = 'mode first'\n[mode.first.binding]\nh = 'mode second'\n[mode.second.binding]\nj = 'mode main'",
             &ParseOptions {
                 active_profile: profile,
                 ..ParseOptions::default()
@@ -73,10 +74,17 @@ impl Session {
                     token,
                     mode,
                     use_modal_grab,
-                    ..
+                    bindings,
                 } => {
                     assert_eq!(mode, expected);
                     assert_eq!(use_modal_grab, mode != "main");
+                    let expected_key = match expected {
+                        "first" => "h",
+                        "second" => "j",
+                        _ => "alt-s",
+                    };
+                    assert_eq!(bindings.len(), 1);
+                    assert_eq!(bindings[0].raw_notation, expected_key);
                     let reply = GnomeBridgeToDaemon::BindingsResult {
                         token,
                         mode,
@@ -87,6 +95,12 @@ impl Session {
                         .write
                         .write_all(format!("{}\n", serde_json::to_string(&reply)?).as_bytes())
                         .await?;
+                    if ok && (token == 0 || token >= 1 << 52) {
+                        // Successful replay emits no RPC. Fence it with the next wire event.
+                        self.peer.write.write_all(
+                            b"{\"type\":\"WindowTitleChanged\",\"window_id\":7,\"title\":\"ready\"}\n",
+                        ).await?;
+                    }
                     return self.event().await;
                 }
                 other => panic!("unexpected command: {other:?}"),
@@ -132,6 +146,34 @@ impl Session {
         self.reduce(ack);
         Ok(())
     }
+
+    async fn saturate(&mut self) -> Result<()> {
+        // Drain prior tray/config work to a wire barrier before filling every
+        // slot without yielding on this single-thread runtime.
+        self.peer.backend.request_full_refresh(0);
+        loop {
+            let line = self.peer.lines.next_line().await?.ok_or("EOF")?;
+            match serde_json::from_str(&line)? {
+                Command::UpdateRuntimeConfig { .. } | Command::UpdateTrayState { .. } => {}
+                Command::RequestFullRefresh { epoch: 0 } => break,
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        for epoch in 1..=256 {
+            self.peer.backend.request_full_refresh(epoch);
+        }
+        Ok(())
+    }
+
+    async fn drain_pressure(&mut self) -> Result<()> {
+        for i in 1..=256 {
+            let line = self.peer.lines.next_line().await?.ok_or("EOF")?;
+            assert!(
+                matches!(serde_json::from_str(&line)?, Command::RequestFullRefresh { epoch } if epoch == i)
+            );
+        }
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -157,6 +199,66 @@ async fn queued_replay_failure_cannot_exit_a_new_mode() -> Result<()> {
         let explicit = s.event().await?;
         s.reduce(explicit);
         s.expect_main().await
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn rejected_foreground_preserves_committed_map_but_background_exit_is_desired() -> Result<()>
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut s = Session::new().await?;
+        s.enter("first").await?;
+        s.saturate().await?;
+        s.submit("second");
+        let rejection = s.event().await?;
+        s.reduce(rejection);
+        assert_eq!(s.brain.take_completed_ipc()[0].answer.exit_code, 2);
+        assert_eq!(s.brain.active_mode(), Some("first"));
+        s.drain_pressure().await?;
+        let rollback = s.failed_replay("first").await?;
+
+        // Another rejected foreground command cannot revoke that rollback.
+        s.saturate().await?;
+        s.submit("second");
+        let rejection = s.event().await?;
+        s.reduce(rejection);
+        assert_eq!(s.brain.take_completed_ipc()[0].answer.exit_code, 2);
+        s.drain_pressure().await?;
+        s.saturate().await?;
+        s.reduce(rollback);
+        assert_eq!(s.brain.active_mode(), Some("main"));
+        let rejected_background = s.event().await?;
+        assert!(matches!(
+            rejected_background,
+            PlatformEvent::RpcResult { result: Err(_), .. }
+        ));
+        s.reduce(rejected_background);
+        s.drain_pressure().await?;
+
+        // Replace the stream and inspect the actual desired background map.
+        let stream = tokio::net::UnixStream::connect(s.peer.backend.socket_path()).await?;
+        let (read, write) = stream.into_split();
+        s.peer.write = write;
+        s.peer.lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(read));
+        assert!(matches!(
+            s.event().await?,
+            PlatformEvent::BridgeDragCancelled { .. }
+        ));
+        s.peer
+            .write
+            .write_all(b"{\"type\":\"Hello\",\"protocol_version\":1}\n")
+            .await?;
+        assert!(matches!(
+            s.event().await?,
+            PlatformEvent::BridgeReconnected { .. }
+        ));
+        assert!(matches!(
+            s.bindings("main", true).await?,
+            PlatformEvent::WindowTitleChanged { .. }
+        ));
+        assert_eq!(s.brain.active_mode(), Some("main"));
+        Ok(())
     })
     .await?
 }
