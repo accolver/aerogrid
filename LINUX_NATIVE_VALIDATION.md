@@ -167,6 +167,21 @@ The `ce570d2` 24-hour campaign started with `AEROGRID_X11_SOAK_SECONDS=86400
 cargo test --release --locked -p aero-daemon --test l5_linux_x11_e2e
 workspace_churn -- --nocapture`. No completed result yet.
 
+### Same-socket takeover interruption `1ebe806`
+
+PASS `cargo test -p aero-daemon --test l5_linux_x11_e2e same_socket_replace`
+(2/2), `cargo xtask check`, `cargo xtask security`, `cargo machete`,
+and the release Xvfb suite (17/17). PASS 100/100 invocations of
+`taskset -c 0,1 <release-test-executable> x11_crash_during_same_socket_replace`
+with four concurrent processes. The initial launcher lacked `/bin/kill`;
+the final test uses Linux-only dev dependency `rustix` to stop the private
+outgoing daemon. Confirmed stopped state, new selection owner, old journal
+and hidden client before SIGKILL. Verified adoption, exact restored frame,
+selection/EWMH agreement, journal removal, untouched unmanaged control and
+clean successor shutdown. The watchdog and successor may race for the lock;
+this proves convergence without attributing replay to either. Independent
+review found no high issues.
+
 ## Historical endurance
 
 `2b19690` (older than baseline), `AEROGRID_X11_SOAK_SECONDS=86400 cargo test
