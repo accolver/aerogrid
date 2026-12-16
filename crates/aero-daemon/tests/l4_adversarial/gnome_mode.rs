@@ -13,6 +13,7 @@ struct Session {
     peer: PrivateGnome,
     clock: SimClock,
     brain: DaemonBrain,
+    hub: Arc<SubscriberHub>,
 }
 
 impl Session {
@@ -28,6 +29,7 @@ impl Session {
             },
         );
         assert_eq!(parsed.errors, []);
+        let hub = SubscriberHub::new();
         let brain = DaemonBrain::new(
             BrainConfig {
                 profile,
@@ -46,10 +48,15 @@ impl Session {
                 Arc::new(FaultWalWriter::new()),
                 PlanCoordinatorConfig::default(),
             )),
-            SubscriberHub::new(),
+            Arc::clone(&hub),
             clock.now(),
         );
-        Ok(Self { peer, clock, brain })
+        Ok(Self {
+            peer,
+            clock,
+            brain,
+            hub,
+        })
     }
 
     fn reduce(&mut self, event: PlatformEvent) {
@@ -147,6 +154,16 @@ impl Session {
         Ok(())
     }
 
+    async fn user_exit(&mut self) -> Result<()> {
+        self.peer
+            .write
+            .write_all(b"{\"type\":\"TrayAction\",\"action\":\"ExitModeToMain\"}\n")
+            .await?;
+        let explicit = self.event().await?;
+        self.reduce(explicit);
+        Ok(())
+    }
+
     async fn saturate(&mut self) -> Result<()> {
         // Drain prior tray/config work to a wire barrier before filling every
         // slot without yielding on this single-thread runtime.
@@ -192,13 +209,42 @@ async fn queued_replay_failure_cannot_exit_a_new_mode() -> Result<()> {
         s.enter("first").await?;
         s.reduce(current);
         assert_eq!(s.brain.active_mode(), Some("first"));
-        s.peer
-            .write
-            .write_all(b"{\"type\":\"TrayAction\",\"action\":\"ExitModeToMain\"}\n")
-            .await?;
-        let explicit = s.event().await?;
-        s.reduce(explicit);
+        s.user_exit().await?;
         s.expect_main().await
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn urgent_exit_fences_suspended_foreground_success() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for from_main in [false, true] {
+            let mut s = Session::new().await?;
+            if !from_main {
+                s.enter("first").await?;
+            }
+            let events =
+                s.hub
+                    .register(&[aero_cli_args::ServerEventType::ModeChanged], 2, vec![])?;
+            s.submit("second");
+            let held = s.bindings("second", true).await?;
+            s.user_exit().await?;
+            assert_eq!(s.brain.active_mode(), Some("main"));
+            s.reduce(held);
+            assert_eq!(s.brain.active_mode(), Some("main"), "from_main={from_main}");
+            assert_eq!(s.brain.take_completed_ipc()[0].answer.exit_code, 2);
+            s.expect_main().await?;
+            events.queue().close();
+            let expected = if from_main {
+                vec![]
+            } else {
+                vec![aero_ipc::ServerEvent::ModeChanged {
+                    mode: Some("main".into()),
+                }]
+            };
+            assert_eq!(events.queue().next_batch().await, expected);
+        }
+        Ok(())
     })
     .await?
 }

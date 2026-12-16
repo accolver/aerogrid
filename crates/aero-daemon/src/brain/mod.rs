@@ -3229,11 +3229,18 @@ impl DaemonBrain {
     }
 
     fn urgent_exit_mode_to_main(&mut self) {
-        if !self.enabled
-            || self.read_only_daemon
-            || self.active_mode.as_deref() == Some("main")
-            || !self.config.modes.contains_key("main")
-        {
+        if !self.enabled || self.read_only_daemon || !self.config.modes.contains_key("main") {
+            return;
+        }
+        let already_main = self.active_mode.as_deref() == Some("main");
+        // A pending grab may already be active in Shell while Brain still
+        // reports main. Reassert main once, without a duplicate mode event.
+        let pending_modal = self.profile == TargetProfile::LinuxGnome
+            && self.active_tx.as_ref().and_then(|tx| tx.suspended.as_ref()).is_some_and(|rpc| {
+                self.latest_bindings_token == Some(rpc.token)
+                    && matches!(&rpc.kind, PendingRpcKind::SetActiveMode { target_mode } if target_mode != "main")
+            });
+        if already_main && !pending_modal {
             return;
         }
         // Urgent escape hatch: bypasses any suspended Lane-2 RPC (`H8`, `TDD.md §7.3.4`).
@@ -3258,6 +3265,9 @@ impl DaemonBrain {
         );
         self.backend
             .set_active_bindings_async(token, "main", Arc::new(keymap));
+        if already_main {
+            return;
+        }
         self.active_mode = Some("main".to_owned());
         self.hub.publish(&ServerEvent::ModeChanged {
             mode: Some("main".to_owned()),
@@ -4531,6 +4541,15 @@ impl DaemonBrain {
             return;
         }
 
+        let result = if self.profile == TargetProfile::LinuxGnome
+            && matches!(rpc.kind, PendingRpcKind::SetActiveMode { .. })
+            && result.is_ok()
+            && self.latest_bindings_token != Some(token)
+        {
+            Err(PlatformError::OsError("Mode command superseded".into()))
+        } else {
+            result
+        };
         self.apply_rpc_payload(&mut tx, rpc.kind, result);
         self.active_tx = Some(tx);
     }
