@@ -811,7 +811,14 @@ impl PlanCoordinator {
                     return true;
                 };
                 op.unhide = self.tracks_wayland_hide(op.handle, guard.pid, guard.start);
-                op.unhide || guard.move_required
+                // Admission retains the WAL, so ownership alone no longer
+                // means an unchanged conditional show still needs sending.
+                guard.move_required
+                    || (op.unhide
+                        && (packet.restore_only
+                            || !packet.gnome_epoch.is_some_and(|epoch| {
+                                self.awaits_show(op.handle, (op.tx_gen, epoch))
+                            })))
             });
         }
     }

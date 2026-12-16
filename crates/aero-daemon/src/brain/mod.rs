@@ -5219,7 +5219,13 @@ impl DaemonBrain {
                         op.tx_gen = generation;
                         if resume_shows {
                             diff.show_and_move.push(op);
-                        } else {
+                        } else if matches!(
+                            self.geometry_fsm.state(handle),
+                            Some(crate::echo::GeometryState::Applying { expected_gen, .. })
+                                if *expected_gen == generation
+                        ) {
+                            // Supersession may carry an in-flight show. Focus
+                            // and sibling retries cannot revive expired work.
                             diff.retry_shows.push((None, op));
                         }
                     } else if !changed {

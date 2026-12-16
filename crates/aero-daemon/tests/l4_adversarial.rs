@@ -1300,6 +1300,127 @@ async fn queued_gnome_disable() -> L4Harness {
 }
 
 #[tokio::test]
+async fn gnome_silent_owned_show_carries_only_until_admitted() {
+    for admitted in [true, false] {
+        let mut h = hidden_gnome_tiles().await;
+        h.run_ipc_sync(&["workspace", "1"]);
+        let original = h.brain.take_pending_async_plans();
+        assert_eq!(original.len(), 1);
+        let generation = original[0].plan.show_and_move[0].tx_gen;
+        if admitted {
+            for p in original {
+                assert_eq!(h.execute(p).await, []);
+            }
+        }
+        let before = h.backend.dispatches().len();
+        h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+        let packets = h.brain.take_pending_async_plans();
+        assert!(packets.iter().any(|p| p.plan.warp_pointer.is_some()));
+        for p in packets {
+            assert_eq!(h.execute(p).await, []);
+        }
+        let shows = h.backend.dispatches()[before..]
+            .iter()
+            .filter(|d| matches!(d, MockDispatch::ShowAndMove { .. }))
+            .count();
+        assert_eq!(shows, usize::from(!admitted));
+        assert_eq!(h.last_unhide().tx_gen, generation);
+        assert_eq!(h.coordinator.current_recovery_entries().len(), 2);
+        h.report_gnome_frame(&h.last_unhide(), 1);
+        h.run_disable_queue().await;
+        assert_eq!(h.wal.latest().map(|doc| doc.payload.entries.len()), Some(1));
+    }
+}
+
+#[tokio::test]
+async fn gnome_silent_owned_show_stops_at_geometry_budget() {
+    for reject in [false, true] {
+        let mut h = hidden_gnome_tiles().await;
+        if reject {
+            h.backend.set_gnome_epoch(2);
+        }
+        h.run_ipc_sync(&["workspace", "1"]);
+        for _ in 0..2 {
+            let packets = h.brain.take_pending_async_plans();
+            assert_eq!(packets.len(), 1);
+            for p in packets {
+                assert_eq!(h.execute(p).await, []);
+            }
+            h.brain.expire_deadlines(h.clock.advance_ms(501));
+        }
+        assert_eq!(h.backend.is_hidden(PlatformWindowHandle(10)), reject);
+        let before = h.backend.dispatches().len();
+        // The focus hard deadline keeps firing without native focus evidence.
+        // It must not renew exhausted geometry, even after a refused enqueue.
+        h.backend.set_gnome_epoch(1);
+        for _ in 0..5 {
+            h.brain.drain_all(h.clock.advance_ms(1201));
+            let packets = h.brain.take_pending_async_plans();
+            assert!(packets.iter().any(|p| p.plan.focus.is_some()));
+            for p in packets {
+                assert_eq!(h.execute(p).await, []);
+            }
+        }
+        let repeated = h.backend.dispatches()[before..]
+            .iter()
+            .filter(|d| matches!(d, MockDispatch::ShowAndMove { .. }))
+            .count();
+        assert_eq!(repeated, 0, "repeated exhausted show, rejected={reject}");
+        assert_eq!(h.wal.latest().map(|doc| doc.payload.entries.len()), Some(2));
+        h.run_ipc_sync(&["enable", "off"]);
+        h.run_disable_queue().await;
+        assert_eq!(h.wal.latest().map(|doc| doc.payload.entries.len()), Some(0));
+    }
+}
+
+#[tokio::test]
+async fn gnome_silent_owned_show_cannot_cross_fresh_hide() {
+    for late in [false, true] {
+        let mut h = hidden_gnome_tiles().await;
+        h.run_ipc_sync(&["workspace", "1"]);
+        for p in h.brain.take_pending_async_plans() {
+            assert_eq!(h.execute(p).await, []);
+        }
+        let old = h.last_unhide();
+        h.brain.drain_all(h.clock.advance_ms(501));
+        let mut retry = h.brain.take_pending_async_plans();
+        assert!(
+            retry
+                .iter()
+                .any(|p| p.plan.show_and_move.iter().any(|op| op.unhide))
+        );
+        if !late {
+            for p in retry.drain(..) {
+                assert_eq!(h.execute(p).await, []);
+            }
+        }
+        h.run_ipc_sync(&["workspace", "2"]);
+        let hide = h.next_hide();
+        let seq = hide.plan.wal_seq;
+        assert_eq!(h.execute(hide).await, []);
+        for p in retry {
+            assert_eq!(h.execute(p).await, []);
+        }
+        h.report_gnome_frame(&old, 1);
+        for _ in 0..4 {
+            h.brain.drain_all(h.clock.advance_ms(1201));
+            h.run_disable_queue().await;
+        }
+        assert!(
+            [10, 20]
+                .iter()
+                .all(|id| h.backend.is_hidden(PlatformWindowHandle(*id)))
+        );
+        assert_eq!(
+            h.wal
+                .latest()
+                .map(|doc| (doc.payload.wal_seq, doc.payload.entries.len())),
+            Some((seq, 2))
+        );
+    }
+}
+
+#[tokio::test]
 async fn gnome_disable_race_fence_at_admission() -> Result<(), Box<dyn std::error::Error>> {
     for action in ["lock", "enable", "prior"] {
         let mut h = queued_gnome_disable().await;
