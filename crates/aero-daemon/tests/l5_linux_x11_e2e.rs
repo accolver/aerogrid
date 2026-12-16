@@ -8,6 +8,9 @@
 //! processes (with Layer-2 `--watchdog`), real `x11rb` client windows, and real `XTEST`
 //! keystrokes — zero mocks, zero `std::thread::sleep`.
 
+#[path = "linux_x11/recovery_boundaries.rs"]
+mod recovery_boundaries;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -28,9 +31,6 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
-
-#[path = "linux_x11/recovery_boundaries.rs"]
-mod recovery_boundaries;
 
 struct ChildGuard {
     child: Child,
