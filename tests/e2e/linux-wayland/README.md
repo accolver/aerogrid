@@ -20,31 +20,35 @@ This directory provides reproducible headless verification for `aero-backend-lin
    node --test bridges/gnome-shell/test/protocol_and_compat.test.mjs
    ```
 
-3. **Live GNOME Shell** (Ubuntu 24.04 in `.github/workflows/desktop.yml`):
+3. **Live GNOME Shell** (Ubuntu 24.04 and Debian 13 in `.github/workflows/desktop.yml`):
    ```bash
    cargo build --locked --bin aerospaced --bin aerospace
    bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_MIXED=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    ```
    Requires GNOME Shell, Mesa software rendering, D-Bus, Python GI and GTK 3.
+   The Qt run requires `python3-pyqt6` and `qt6-wayland` on either compositor.
    The runner starts its own headless Shell, user data directories and session
    bus. It installs the production bridge using the daemon installer. A second,
-   test-only extension reports actual Mutter frames and minimized state for
-   two native GTK clients. The test checks CLI adoption, tiling, workspace
-   events, journal entries and automatic restoration after daemon `SIGKILL`.
+   test-only extension reports Mutter frames, focus and minimized state.
+   Each invocation creates two native top levels in one fixture process.
    Missing prerequisites or a bridge that fails to load fail the test.
 
 4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):
    ```bash
    cargo build --locked --bin aerospaced --bin aerospace
    bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    ```
-   Use `Containerfile.kwin` and the read-only mounts in
-   [desktop.yml](../../../.github/workflows/desktop.yml) on hosts without Plasma 6.
+   Use `Containerfile.desktop` (`--target kde` or `--target gnome48`) and the
+   read-only mounts in [desktop.yml](../../../.github/workflows/desktop.yml)
+   on hosts without these compositors.
    An independent QML observer records KWin UUIDs, geometry, minimized state
    and taskbar/switcher/pager flags. The test matches the daemon's integer
    handles by fixture PID and distinct caption, then checks that the same
-   UUIDs regain their original frames and flags after daemon death. The second
+   UUIDs regain their original frames and flags after daemon death. The `existing`
    scenario maps both windows before enabling the bridge via KWin reconfigure,
    exercising startup enumeration separately from `windowAdded`.
 
@@ -53,3 +57,46 @@ This directory provides reproducible headless verification for `aero-backend-lin
    podman build -t aerogrid-wayland-e2e -f tests/e2e/linux-wayland/Containerfile .
    podman run --rm aerogrid-wayland-e2e
    ```
+
+## Native lifecycle evidence
+
+The two native clients must tile with 8 logical pixel gaps. The runner transfers
+focus to the other tile and compares the CLI's native handle with Mutter's
+focus window or KWin's active UUID. It checks a fresh subscription event on
+each workspace switch, both minimized windows against their WAL entries, and
+the original frames, focus and flags on return. A second hide must advance
+the WAL sequence before `SIGKILL`. Only the compositor observer can establish
+that both original windows recovered after the daemon exited.
+
+On GNOME the runner also disables the production extension while windows are
+hidden, verifies its D-Bus interface disappears and both frames return, then
+enables it and requires the same daemon to hide the pair again. The test
+observer remains enabled. This exercises bridge reload, not screen lock.
+
+The Debian GNOME GTK job requests 1280×800 at 1× and 2560×1600 at 2×.
+It uses temporary Mutter configurations addressed to the verified private
+Shell process. The pair stays on the primary while the second output is
+enabled and disabled. Recovery runs with that output disabled, followed by
+re-enabling it after daemon death. Disabling a logical output does not test
+physical connector removal, daemon layout on the 2× panel or migration of
+windows from a removed panel.
+
+### Local matrix (Linux x86-64, production binaries built from `2c2512c`)
+
+Debian 13 packages unpacked in an isolated worktree, software rendering,
+private D-Bus and fresh compositor per run. These are local runs of the
+commands above, not hosted workflow results.
+
+| Compositor | GTK 3.24.49 | Qt 6.8.2 | Additional evidence |
+| --- | --- | --- | --- |
+| GNOME Shell / Mutter 48.7 | Pass | Pass | Both reloaded the bridge; GTK also passed the mixed-output scenario. Observed controls `(8,40,628,752)` and `(644,40,628,752)` on the 1× primary. |
+| KWin 6.3.6 | Pass | Pass | GTK startup enumeration also passed. Both original UUIDs and the seeded `skipPager` flag survived restoration. |
+| GNOME Shell 46 | Hosted job configured | Hosted job configured | Ubuntu 24.04 was not run locally. |
+
+The mixed-output run observed logical positions `(0,0)` and `(1280,0)`
+at 1× and 2× respectively. Other compositor releases, primary reassignment,
+physical hotplug, screen lock, suspend and browser/IDE interactions remain
+separate validation tasks ([#28](https://github.com/accolver/aerogrid/issues/28),
+[#29](https://github.com/accolver/aerogrid/issues/29),
+[#30](https://github.com/accolver/aerogrid/issues/30),
+[#31](https://github.com/accolver/aerogrid/issues/31)).

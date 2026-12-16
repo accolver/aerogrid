@@ -22,9 +22,11 @@ export default class Observer extends Extension {
                     id: w.get_id(),
                     frame: rect(w.get_frame_rect()),
                     minimized: w.minimized,
+                    focused: global.display.focus_window === w,
                 }));
-            const area = rect(ws.get_work_area_for_monitor(0));
-            GLib.file_set_contents(path, JSON.stringify({seq: ++seq, area, windows}));
+            const area = rect(ws.get_work_area_for_monitor(Main.layoutManager.primaryIndex));
+            const outputs = Main.layoutManager.monitors.map(rect);
+            GLib.file_set_contents(path, JSON.stringify({seq: ++seq, area, windows, outputs}));
             return GLib.SOURCE_CONTINUE;
         });
     }

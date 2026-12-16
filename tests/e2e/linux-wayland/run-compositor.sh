@@ -8,6 +8,11 @@ case "${1:-}" in
     kde) export XDG_CURRENT_DESKTOP=KDE ;;
     *) echo "Usage: $0 gnome|kde" >&2; exit 2 ;;
 esac
+case "${AEROGRID_TOOLKIT:-gtk}" in
+    gtk) fixture=fixture.py ;;
+    qt) fixture=qt_fixture.py ;;
+    *) echo "AEROGRID_TOOLKIT must be gtk or qt" >&2; exit 2 ;;
+esac
 if [[ $# == 1 ]]; then
     work=$(mktemp -d /tmp/aerogrid-test.XXXXXXXX)
     export HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_DATA_HOME="$work/data"
@@ -23,14 +28,18 @@ if [[ $# == 1 ]]; then
         grep -v 'AG-FRAMES:' "$work/run/shell.log" | uniq | tail -100 >&2 || true
         tail -2 "$work/run/shell.log" >&2 || true
         if [[ -s $work/run/frames.json ]]; then cat "$work/run/frames.json" >&2; fi
-        if [[ -d /diagnostics ]]; then
-            find "$work/run" -maxdepth 1 -type f -exec cp '{}' /diagnostics/ \;
+        diagnostics=${AEROGRID_DIAGNOSTICS:-/diagnostics}
+        if [[ -d $diagnostics ]]; then
+            find "$work/run" -maxdepth 1 -type f -exec cp '{}' "$diagnostics/" \;
         fi
         exit 1
     fi
     exit
 fi
 [[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
+# Shell opens a system-bus connection even in headless mode. Route it to the
+# disposable bus, never to the host's login manager or power services.
+export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
 bin="$PWD/target/debug"
 export AEROSPACE_SOCKET="$XDG_RUNTIME_DIR/aerospace-rs/s.sock"
 "$bin/aerospaced" --install-bridge "$1"
@@ -41,10 +50,15 @@ cp tests/e2e/linux-wayland/observer.js "$observer/extension.js"
 cat > "$observer/metadata.json" <<'EOF'
 {"uuid":"observer@aerogrid.test","name":"AeroGrid test observer","description":"Observe fixture frames","shell-version":["46","47","48","49","50","51"]}
 EOF
-gsettings set org.gnome.shell enabled-extensions "['aerospace-rs@aerospace-rs.io', 'observer@aerogrid.test']"
+gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
 gsettings set org.gnome.desktop.interface enable-animations false
+outputs=(--virtual-monitor 1280x800)
+if [[ ${AEROGRID_MIXED:-0} == 1 ]]; then
+    gsettings set org.gnome.mutter experimental-features "['scale-monitor-framebuffer']"
+    outputs+=(--virtual-monitor 2560x1600)
+fi
 gnome-shell --version
-gnome-shell --wayland --headless --virtual-monitor 1280x800 --wayland-display aerogrid-test \
+gnome-shell --wayland --no-x11 --headless "${outputs[@]}" --wayland-display aerogrid-test \
     >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
 else
     observer="$XDG_DATA_HOME/kwin/scripts/ag-observer"
@@ -93,5 +107,5 @@ for ((i=0; i<200; i++)); do
     sleep 0.1
 done
 [[ ${exec_ready:-0} == 1 ]] || { echo 'Shell extensions did not become ready' >&2; exit 1; }
-/usr/bin/python3 tests/e2e/desktop.py "$XDG_RUNTIME_DIR" "$bin/aerospaced" "$bin/aerospace" \
-    /usr/bin/python3 tests/e2e/linux-wayland/fixture.py
+AEROGRID_SHELL_PID=$shell_pid /usr/bin/python3 -B tests/e2e/desktop.py "$XDG_RUNTIME_DIR" "$bin/aerospaced" "$bin/aerospace" \
+    /usr/bin/python3 "tests/e2e/linux-wayland/$fixture"
