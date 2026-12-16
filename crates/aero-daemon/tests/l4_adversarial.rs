@@ -3278,10 +3278,68 @@ fn geometry_clamp_circuit_breaker_suppresses_loops_and_clears_on_hide_show_and_b
     ));
 }
 
+// Cancellation can drop this fixture immediately before the test runtime exits.
+// Tokio's kill_on_drop alone does not wait for the private bus to be reaped.
+#[cfg(target_os = "linux")]
+struct PrivateBus(tokio::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for PrivateBus {
+    fn drop(&mut self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let _ = self.0.start_kill();
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::yield_now(),
+                result => {
+                    if std::thread::panicking() {
+                        use std::io::Write as _;
+                        let _ =
+                            writeln!(std::io::stderr(), "private bus cleanup failed: {result:?}");
+                        return;
+                    }
+                    panic!("private bus cleanup failed: {result:?}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn private_gnome_reaps_bus_before_runtime_shutdown() -> Result<(), Box<dyn std::error::Error>>
+{
+    for cancel in [false, true] {
+        let fixture = private_gnome().await?;
+        let PrivateBus(child) = &fixture.0;
+        let pid = child.id().ok_or("private bus exited during setup")?;
+        let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+        assert!(proc.try_exists()?);
+        if cancel {
+            tokio::select! {
+                biased;
+                () = async move {
+                    let _fixture = fixture;
+                    std::future::pending::<()>().await;
+                } => unreachable!(),
+                () = std::future::ready(()) => {}
+            }
+        } else {
+            drop(fixture);
+        }
+        assert!(
+            !proc.try_exists()?,
+            "unreaped private bus {pid}, cancel={cancel}"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 async fn private_gnome() -> Result<
     (
-        tokio::process::Child,
+        PrivateBus,
         tempfile::TempDir,
         Arc<aero_backend_linux_wayland::gnome::GnomeBackend>,
         tokio::sync::mpsc::Receiver<PlatformEvent>,
@@ -3293,15 +3351,17 @@ async fn private_gnome() -> Result<
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let wait = Duration::from_secs(3);
-    let mut bus = tokio::process::Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address=1"])
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut bus = PrivateBus(
+        tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?,
+    );
     let mut address = String::new();
     tokio::time::timeout(
         wait,
-        BufReader::new(bus.stdout.take().ok_or("no bus stdout")?).read_line(&mut address),
+        BufReader::new(bus.0.stdout.take().ok_or("no bus stdout")?).read_line(&mut address),
     )
     .await??;
     let conn = zbus::connection::Builder::address(address.trim())?
@@ -3884,7 +3944,7 @@ async fn gnome_delayed_gone() -> Result<(), Box<dyn std::error::Error>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let wait = Duration::from_secs(3);
-    let (mut bus, _dir, backend, mut events) = private_gnome().await?;
+    let (_bus, _dir, backend, mut events) = private_gnome().await?;
     let mut socket = tokio::net::UnixStream::connect(backend.socket_path()).await?;
     gnome_hello(&mut socket, &mut events, 1, None).await?;
     let (read, mut write) = socket.into_split();
@@ -4114,7 +4174,6 @@ async fn gnome_delayed_gone() -> Result<(), Box<dyn std::error::Error>> {
             .window_by_handle(PlatformWindowHandle(101))
             .is_some()
     );
-    bus.kill().await?;
     Ok(())
 }
 
