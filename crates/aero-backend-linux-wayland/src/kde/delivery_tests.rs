@@ -205,21 +205,15 @@ async fn lost_batch_reply_does_not_reconcile_a_drag_twice() {
         let mut next = begin;
         next["gesture_id"] = json!(2);
         assert!(push(3, json!([next])).await);
-        // A real new snapshot removes the dragged window. Its late end cannot drop.
-        assert!(
-            push(
-                4,
-                json!([{"type":"FullSnapshot","monitors":[],"windows":[]}])
-            )
-            .await
-        );
+        // A fresh snapshot cancels the gesture even if the window survives.
+        assert!(push(4, json!([snapshot])).await);
         let mut late = end;
         late["gesture_id"] = json!(2);
         assert!(push(5, json!([late])).await);
         assert!(matches!(&events.lock().unwrap()[4..], [
             PlatformEvent::UserDragStarted { .. },
             PlatformEvent::BridgeReconnected { live_windows, .. }
-        ] if live_windows.is_empty()));
+        ] if live_windows.len() == 1));
     })
     .await
     .unwrap();

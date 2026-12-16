@@ -51,17 +51,14 @@ On `d8c17e2`, replaying the same numbered snapshot, drag start and hotkey
 over the private bus published all three twice. A script could also fall
 back to unnumbered delivery after opting in. With the sequence fence,
 both calls return success but only one snapshot, start and hotkey reach
-the sink, followed by one matching drop. A later snapshot removing the
+the sink, followed by one matching drop. A later snapshot retaining the
 window prevents delivery of its late drop. Reconnect tests cover stale
 floors, delayed calls, downgrade rejection and fresh script IDs.
 
-Combined check: in an isolated build copy, overlay the Wayland Rust gesture
-changes from `9ef28f8` (#43), keeping the gesture reset inside ID replacement
-and reconciliation after floor validation. In `lost_batch_reply_does_not_reconcile_a_drag_twice`,
-send the original live-window snapshot at sequence 4 instead of an empty one
-and require one live window in the final reconnect. All 8 delivery tests
-passed, including suppression of the late end with the window still present.
-The standalone branch tests window removal because it predates #43.
+The combined regression with `9ef28f8` (#43) keeps the gesture reset inside
+ID replacement and reconciliation after floor validation. Sequence 4 sends
+the original live-window snapshot again, so the late end must be suppressed
+by gesture cancellation rather than a missing handle.
 
 `node --test tests/e2e/linux-wayland/kwin-retry.test.mjs` executes the QML
 JavaScript against a captured D-Bus call boundary. The headless suite runs

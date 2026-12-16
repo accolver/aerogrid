@@ -160,11 +160,13 @@ pub enum GnomeBridgeToDaemon {
     },
     UserDragStarted {
         window_id: u64,
+        gesture_id: Option<u64>,
         #[serde(default)]
         alt_move_start: Option<Rect>,
     },
     UserDragEnded {
         window_id: u64,
+        gesture_id: Option<u64>,
         final_rect: Rect,
         #[serde(default)]
         pointer: Option<Point>,
@@ -524,9 +526,11 @@ pub enum KWinBridgeEvent {
     },
     UserDragStarted {
         internal_id: String,
+        gesture_id: Option<u64>,
     },
     UserDragEnded {
         internal_id: String,
+        gesture_id: Option<u64>,
         final_rect: Rect,
     },
     HotkeyTriggered {
