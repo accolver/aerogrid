@@ -70,3 +70,21 @@ focus, logical workspace, and a same-daemon journal with exactly the original
   not establish zero CPU use. The smoke thresholds are `<0.1%` idle and
   `<15,000,000` bytes per memory metric. The two-window run alone cannot
   establish the loaded budget in TDD §12.2.
+
+## Recorded loaded run
+
+[Evidence for 18552be](https://github.com/accolver/aerogrid/issues/32#issuecomment-7780693071)
+on a shared Linux 6.18.54 host using Debian 13 compositor packages:
+
+- GNOME Shell 48.7 passed 204 transitions. CLI p95 was 1.505 ms to workspace
+  2 and 1.524 ms back. Sampled native upper bounds were 83.908 and 90.374 ms
+  p95. Peak sampled private/PSS/RSS was 8836/8870/11080 KiB.
+- KWin 6.3.6 failed on the second return: all frames and flags were restored
+  and the journal was empty, but focus moved from the rightmost document to
+  another window ([#126](https://github.com/accolver/aerogrid/issues/126)).
+  No valid latency percentile. Private/PSS/RSS was 9368/9395/11624 KiB
+  before idle and 8476/8514/10860 KiB after.
+
+Both recorded zero CPU ticks over 60 seconds at 100 Hz. These are individual
+runs, not release sign-off. Post-connect startup remains a separate failure
+on GNOME ([#127](https://github.com/accolver/aerogrid/issues/127)).
