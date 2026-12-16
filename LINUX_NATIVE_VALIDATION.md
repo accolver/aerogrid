@@ -4,6 +4,33 @@ Release status: **blocked**. See [Linux release gates](LINUX_TODO.md).
 All local desktops below are disposable. Never use these commands to replace
 an active user's WM. No physical display or session settings were changed.
 
+## X11 delayed acknowledgement `2c2512c` → `b949395` (#48, #50)
+
+`cargo test -p aero-daemon --test l4_adversarial x11_late_wal_ack`
+failed before the fix: a real exclusive-create collision aborted the first
+hide, and the retry atomically published sequence 2 before its acknowledgement
+timed out. The journal named the outgoing tile, but the backend still showed
+it and no new plan arrived. With the change, the tile stays visible through
+499 ms and only a separately authorized sequence 3 hides it. This demonstrates
+one mechanism for the observed mismatch, not the cause of the hosted runs.
+
+On Linux the focused `x11_` L4 suite passed 21/21, including an injected
+writer panic and a fresh pointer-warp plan after automatic retry exhaustion.
+Both isolated Xvfb cases
+(`fullscreen_recovers` and `workspace_churn`) passed. Failure reports now
+include the worker's last hide disposition and verified show generation,
+pending Brain state, and the most recent coordinator failure class. Compare
+plan IDs before attributing a global WAL failure to a particular client.
+
+`cargo xtask check`, `cargo xtask security` (cargo-deny and Opengrep),
+`cargo machete`, and `cargo build --release --locked --bin aerospaced --bin aerospace`
+passed. `cargo test --release --locked -p aero-daemon --test l5_linux_x11_e2e`
+passed 27/27. With the same release test executable, four concurrent runners
+on CPUs 0 and 1 each used `--test-threads=2 fullscreen_recovers workspace_churn`.
+All 100 pairs passed, including 100 churn SIGKILL/watchdog restorations.
+Independent follow-up review confirmed that exhausted automatic retries
+do not prevent an independently required plan from reconciling a hide.
+
 ## Baseline `561cf3ec8a0f84a90ffe12429ce914107eefcdd2`
 
 Debian 13 (trixie), Linux 6.18.54-Unraid x86_64, Rust/Cargo 1.100.1.
