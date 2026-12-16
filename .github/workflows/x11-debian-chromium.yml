@@ -32,6 +32,11 @@ jobs:
             --include=fonts-liberation,adwaita-icon-theme,shared-mime-info,gsettings-desktop-schemas \
             trixie "$root" "$debian https://deb.debian.org/debian trixie main" \
             "$debian https://deb.debian.org/debian-security trixie-security main"
+          # mmdebstrap leaves a zero-byte first-boot sentinel. --ensure
+          # creates a missing ID but rejects an existing empty file.
+          if [[ -f "$root/etc/machine-id" && ! -s "$root/etc/machine-id" ]]; then
+            sudo chroot "$root" unlink /etc/machine-id
+          fi
           sudo chroot "$root" dbus-uuidgen --ensure=/etc/machine-id
           sudo chroot "$root" groupadd -g 50001 browser
           sudo chroot "$root" useradd -m -g browser -u 50001 browser
