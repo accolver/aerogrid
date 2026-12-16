@@ -369,6 +369,7 @@ impl AsyncConfigureTracker {
     }
 
     /// Retire only expectations superseded by this acknowledgement.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn remove_through(&mut self, handle: PlatformWindowHandle, tx_gen: u64) {
         if self
             .in_flight
