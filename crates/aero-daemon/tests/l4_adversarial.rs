@@ -2442,6 +2442,248 @@ async fn private_gnome() -> Result<
 }
 
 #[cfg(target_os = "linux")]
+mod gnome_probe_backpressure {
+    use super::{
+        ApplyOutcome, CommandToken, PlatformError, PlatformEvent, PlatformWindowHandle, Point,
+        Rect, RpcPayload, private_gnome,
+    };
+    use aero_backend_linux_wayland::gnome::GnomeBackend;
+    use aero_backend_linux_wayland::protocol::{
+        DaemonToGnomeBridge as Command, GnomeBridgeToDaemon, MAX_BRIDGE_FRAME_BYTES,
+    };
+    use aero_platform::{PlatformBackend, TrayMenuState, WindowShowMoveOp};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    use tokio::sync::mpsc::Receiver;
+    use tokio::time::{Duration, advance, pause, resume, timeout};
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    // Allow ten seconds each for virtual advances and real I/O.
+    const WAIT: Duration = Duration::from_secs(20);
+    const GONE: &[u8] = b"{\"type\":\"WindowGone\",\"window_id\":7,\"tx_gen\":1}\n";
+    const MARK: &[u8] = b"{\"type\":\"WindowTitleChanged\",\"window_id\":8,\"title\":\"ready\"}\n";
+    const FRAMES: usize = 4;
+
+    async fn barrier(peer: &mut UnixStream, events: &mut Receiver<PlatformEvent>) -> Result<()> {
+        peer.write_all(MARK).await?;
+        assert!(matches!(
+            events.recv().await,
+            Some(PlatformEvent::WindowTitleChanged { .. })
+        ));
+        Ok(())
+    }
+
+    async fn blocked(
+        backend: &GnomeBackend,
+        events: &mut Receiver<PlatformEvent>,
+    ) -> Result<(UnixStream, Vec<u8>)> {
+        let mut peer = UnixStream::connect(backend.socket_path()).await?;
+        barrier(&mut peer, events).await?;
+        // AF_UNIX stream pressure is governed by the sender's buffer, not
+        // SO_RCVBUF. Allow several large, individually legal frames for hosts
+        // with larger defaults. Verify an actual short write in both tests.
+        let state = TrayMenuState {
+            active_workspace: "x".repeat(768 * 1024),
+            ..Default::default()
+        };
+        let mut frame = serde_json::to_vec(&Command::UpdateTrayState {
+            state: state.clone(),
+        })?;
+        frame.push(b'\n');
+        assert!(frame.len() < MAX_BRIDGE_FRAME_BYTES);
+        for _ in 0..FRAMES {
+            backend.update_tray_state(state.clone());
+        }
+        peer.readable().await?;
+        // No draining until after the inbound barrier. An accepted RPC at
+        // the front and rejected RPC at the tail bracket the saturated queue.
+        backend.query_pointer_position_async(CommandToken(11));
+        for x in 0..255 {
+            backend.dispatch_warp_pointer(1, Point::new(x, 9));
+        }
+        backend.query_pointer_position_async(CommandToken(12));
+        assert!(matches!(
+            events.recv().await,
+            Some(PlatformEvent::RpcResult {
+                token: CommandToken(12),
+                result: Err(PlatformError::BridgeDisconnected),
+                ..
+            })
+        ));
+        peer.write_all(GONE).await?;
+        peer.write_all(b"{\"type\":\"WindowGone\",\"window_id\":9,\"tx_gen\":1}\n")
+            .await?;
+        barrier(&mut peer, events).await?;
+        pause();
+        advance(Duration::from_secs(5)).await;
+        resume();
+        Ok((peer, frame))
+    }
+
+    fn check_prefix(bytes: &[u8], frame: &[u8]) -> usize {
+        assert!(!bytes.is_empty() && bytes.len() < FRAMES * frame.len());
+        assert_ne!(
+            bytes.len() % frame.len(),
+            0,
+            "expected a blocked partial frame"
+        );
+        for part in bytes.chunks(frame.len()) {
+            assert!(frame.starts_with(part), "corrupt tray frame");
+        }
+        bytes.len() / frame.len()
+    }
+
+    async fn command(reader: &mut BufReader<UnixStream>) -> Result<Command> {
+        let mut line = Vec::new();
+        reader
+            .take(MAX_BRIDGE_FRAME_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .await?;
+        assert_eq!(line.last(), Some(&b'\n'));
+        Ok(serde_json::from_slice(&line)?)
+    }
+
+    async fn drain(peer: UnixStream, frame: &[u8]) -> Result<(BufReader<UnixStream>, [u64; 2])> {
+        // Current-thread runtime: inspect the buffered prefix without
+        // yielding to the writer, then reconstruct the split line.
+        let mut bytes = vec![0; FRAMES * frame.len()];
+        let mut used = 0;
+        while used < bytes.len() {
+            match peer.try_read(&mut bytes[used..]) {
+                Ok(0) => return Err("unexpected EOF".into()),
+                Ok(n) => used += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let complete = check_prefix(&bytes[..used], frame);
+        let mut reader = BufReader::new(peer);
+        let end = (complete + 1) * frame.len();
+        reader.read_exact(&mut bytes[used..end]).await?;
+        assert!(
+            &bytes[complete * frame.len()..end] == frame,
+            "torn normal frame"
+        );
+        // The probe lane can interleave with ordinary commands once the
+        // blocked frame completes. Remaining tray frames are ordinary too.
+        let mut trays = FRAMES - complete - 1;
+        let mut probes = Vec::new();
+        let mut normal = 0;
+        for _ in 0..258 {
+            match command(&mut reader).await? {
+                Command::FetchTitles { token, window_ids } => {
+                    let id = [7, 9].get(probes.len()).copied().ok_or("extra probe")?;
+                    assert_eq!(window_ids, [id]);
+                    probes.push(token);
+                }
+                msg @ Command::UpdateTrayState { .. } if trays > 0 => {
+                    assert!(serde_json::to_vec(&msg)? == frame[..frame.len() - 1]);
+                    trays -= 1;
+                }
+                Command::QueryPointer { token: 11 } if normal == 0 && trays == 0 => normal += 1,
+                Command::WarpPointer { point } if normal > 0 => {
+                    assert_eq!(point, Point::new(normal - 1, 9));
+                    normal += 1;
+                }
+                _ => return Err("unexpected normal command".into()),
+            }
+        }
+        Ok((reader, probes.try_into().map_err(|_| "probe starved")?))
+    }
+
+    #[tokio::test]
+    async fn drains_without_tearing_or_expiring_unsent_probes() -> Result<()> {
+        timeout(WAIT, async {
+            let (_bus, _dir, backend, mut events) = private_gnome().await?;
+            let (peer, frame) = blocked(&backend, &mut events).await?;
+            let (mut reader, [token, unanswered]) = drain(peer, &frame).await?;
+            assert_ne!(token, unanswered);
+            reader.write_all(b"{\"type\":\"PointerPosition\",\"token\":11,\"point\":{\"x\":1,\"y\":2}}\n").await?;
+            assert!(matches!(events.recv().await, Some(PlatformEvent::RpcResult {
+                token: CommandToken(11), result: Ok(RpcPayload::PointerPosition(point)), ..
+            }) if point == Point::new(1, 2)));
+            let target = Rect::new(0, 0, 800, 600);
+            backend.dispatch_show_and_move(2, vec![WindowShowMoveOp {
+                handle: PlatformWindowHandle(8), tx_gen: 2, topology_epoch: 0,
+                unhide: false, target_rect: target, is_floating: false,
+                is_native_fullscreen: false, cross_dpi_move: false,
+            }]);
+            assert!(matches!(command(&mut reader).await?, Command::ShowAndMove { .. }));
+            reader.write_all(format!("{{\"type\":\"TitlesResult\",\"token\":{token},\"entries\":[{{\"window_id\":7,\"title\":null}}]}}\n").as_bytes()).await?;
+            assert!(matches!(events.recv().await, Some(PlatformEvent::WindowDestroyed { handle: PlatformWindowHandle(7), .. })));
+            for observed_rect in [Rect::new(0, 0, 40, 40), target] {
+                let msg = GnomeBridgeToDaemon::FrameApplied { window_id: 8, tx_gen: 2, observed_rect };
+                reader.write_all(format!("{}\n", serde_json::to_string(&msg)?).as_bytes()).await?;
+            }
+            assert!(matches!(events.recv().await, Some(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::Applied {handle: PlatformWindowHandle(8), tx_gen: 2, observed_rect}, ..
+            }) if observed_rect == target));
+            pause();
+            advance(Duration::from_secs(2)).await;
+            resume();
+            let Command::FetchTitles { token: retry, window_ids } = command(&mut reader).await? else {
+                return Err("missing retry for unanswered probe".into());
+            };
+            assert_eq!(window_ids, [9]);
+            assert_ne!(retry, unanswered);
+            pause();
+            advance(Duration::from_secs(2)).await;
+            resume();
+            backend.dispatch_warp_pointer(3, Point::new(88, 11));
+            assert_eq!(command(&mut reader).await?, Command::WarpPointer { point: Point::new(88, 11) });
+            barrier(reader.get_mut(), &mut events).await
+        }).await?
+    }
+
+    #[tokio::test]
+    async fn replaces_blocked_writer_without_replaying_queue() -> Result<()> {
+        timeout(WAIT, async {
+            let (_bus, _dir, backend, mut events) = private_gnome().await?;
+            let (old, frame) = blocked(&backend, &mut events).await?;
+            let mut fresh = UnixStream::connect(backend.socket_path()).await?;
+            fresh.write_all(MARK).await?;
+            assert!(matches!(
+                events.recv().await,
+                Some(PlatformEvent::RpcResult {
+                    token: CommandToken(11),
+                    result: Err(PlatformError::BridgeDisconnected),
+                    ..
+                })
+            ));
+            assert!(matches!(
+                events.recv().await,
+                Some(PlatformEvent::WindowTitleChanged { .. })
+            ));
+            let mut bytes = Vec::new();
+            old.take((FRAMES * frame.len()) as u64)
+                .read_to_end(&mut bytes)
+                .await?;
+            check_prefix(&bytes, &frame);
+            backend.dispatch_warp_pointer(2, Point::new(77, 11));
+            let mut reader = BufReader::new(fresh);
+            assert_eq!(
+                command(&mut reader).await?,
+                Command::WarpPointer {
+                    point: Point::new(77, 11)
+                }
+            );
+            pause();
+            advance(Duration::from_secs(5)).await;
+            resume();
+            backend.dispatch_warp_pointer(3, Point::new(88, 11));
+            assert_eq!(
+                command(&mut reader).await?,
+                Command::WarpPointer {
+                    point: Point::new(88, 11)
+                }
+            );
+            barrier(reader.get_mut(), &mut events).await
+        })
+        .await?
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn gnome_probe_saturation() -> Result<(), Box<dyn std::error::Error>> {
     gnome_probe_recovery(256).await
