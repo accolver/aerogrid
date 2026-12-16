@@ -37,6 +37,11 @@ These checks used separate PR heads, not a single release artifact.
   verified a fresh authorized retry before CLI probes. [#106](https://github.com/accolver/aerogrid/pull/106)
   fixed a separate case where a pointer warp superseded a pending hide without
   a WAL error. Neither identifies the original hosted cause.
+  [GNOME 48 at `cf0fce2`](https://github.com/accolver/aerogrid/actions/runs/49864735399/job/153658737967)
+  reproduced the symptom after reload, unhide and a new workspace switch.
+  Before queries, artifact `17030911008` showed both clients visible at
+  native sequence 167 despite two matching entries and WAL sequence 4 → 6.
+  This revision included both fixes but lacked the newer disable/reconnect work.
 - **Recovery integration:** [Tree `e4b1892`](https://github.com/accolver/aerogrid/pull/116#issuecomment-7779516894)
   passed 39 release X11 and six private Wayland transport tests. Adding
   [GNOME move-failure handling](https://github.com/accolver/aerogrid/pull/121#issuecomment-7779820207)
@@ -56,6 +61,10 @@ These checks used separate PR heads, not a single release artifact.
   and 1.744 ms on KWin 6.3.6. Peak sampled private memory was 8,204 and
   9,428 KiB respectively. Both daemons used zero CPU ticks during separate
   60-second idle samples. These measurements do not isolate dispatch latency.
+- **50-window calibration:** Concurrent launch left [three GNOME windows](https://github.com/accolver/aerogrid/issues/127)
+  at their initial size. [KWin restored all frames but lost focus](https://github.com/accolver/aerogrid/issues/126#issuecomment-7780491535)
+  on the second return even with all documents mapped before daemon startup.
+  Neither failed trial qualifies for latency reporting.
 - **Applications:** [#87](https://github.com/accolver/aerogrid/pull/87) ran
   Firefox ESR four times on private Xvfb, including tab detachment. Hosted
   [Google Chrome 158](https://github.com/accolver/aerogrid/actions/runs/49836545338)
@@ -70,6 +79,10 @@ These checks used separate PR heads, not a single release artifact.
   and watchdog checks. The original selection failure remains unexplained.
   [VSCodium at `969b76f`](https://github.com/accolver/aerogrid/actions/runs/49839157289)
   passed native chooser, stalled-client focus, workspace and recovery checks.
+- **Linux IPC:** [Ubuntu at `3ef238d`](https://github.com/accolver/aerogrid/actions/runs/49863226204/job/153653355802)
+  verified a same-UID authenticated RPC and cross-UID rejection on both ends
+  of a deliberately group-accessible fixture socket. The rejected client sent
+  zero bytes. All seven security jobs passed on this revision.
 - **Packaging:** [Debian, Fedora and Arch](https://github.com/accolver/aerogrid/actions/runs/49835828877)
   built and verified offline payloads at `64640dd` after excluding vendored
   manifests from `dh_clean`. Debian's generated service enablement guard
