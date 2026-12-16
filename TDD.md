@@ -725,6 +725,13 @@ quarantine native mutations for that adoption. Never authorize a map from
 uncertain state. Preserve the iconic state of a previously visible client
 without a journal (the user requested minimize); retain the old WAL for a
 workspace-hidden client. Real destruction/re-adoption resolves quarantine.
+Cancel deferred maps (including a 4096-event scan deferral) on minimize and
+withdrawal. Genuine new MapRequest adoption replaces any previous valid marker
+with a fresh token, unlike startup/takeover adoption. Ignore fullscreen while
+minimized, including stale RPC results; only explicit activation may restore.
+Treat recovery retirement completion (or proven token mismatch/absence) as
+positive acknowledgement. Keep bounded retry state until then; a matching
+conflict must still block the entire WAL-dependent hide batch.
 On reaching the map verification scan limit, defer rather than discard the
 request. Coalesce by XID, cancel on destruction (even before the adoption
 boundary), and revalidate after the FIFO drains with a fresh server grab.
