@@ -1018,13 +1018,6 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
         }
     )));
 
-    assert!(events.lock().unwrap().iter().any(|e| matches!(
-        e,
-        PlatformEvent::ApplyOutcome {
-            outcome: ApplyOutcome::FocusApplied { focus_gen: 2, .. },
-            ..
-        }
-    )));
     let mut windows = init_req.windows.clone().unwrap();
     windows[0].hidden_by_aerospace = Some(false);
     let refresh = KWinEventBatchRequest {
@@ -1040,6 +1033,14 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
         PlatformEvent::BridgeReconnected { live_windows, minimize_ownership_known: true, .. }
             if live_windows.len() == 1 && live_windows[0].handle == live_handle
             && live_windows[0].is_minimized
+    )));
+
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::FocusApplied { focus_gen: 2, .. },
+            ..
+        }
     )));
     let mut replacement = init_req.clone();
     replacement.bridge_id.clone_from(&other.bridge_id);
