@@ -2,6 +2,52 @@
 
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
 
+## Landscape tiles and operator ownership
+
+Tested on the M4 Pro in foreground disposable Aqua on macOS 27.2.1.
+The laptop was 1512×982 at 2×, the middle landscape screen 1920×1080
+at 2× and the right portrait screen 1440×2560 at 1×. The isolated
+configuration used 8-point gaps. All trials used signed bundles launched
+through LaunchServices. Recovery kept its existing exit behavior.
+
+| Trial | Result | Native evidence |
+| --- | --- | --- |
+| Baseline landscape selection on 5fd54ba | FAIL | A 1904×1033 tile fit neither alternative. Height alone allowed corner parking because the portrait display was tall enough. |
+| Landscape corner control | FAIL | Recovery exited with four reachable windows and a cleared journal. Reconnection stranded one at (−391,1048,1904,1033). An earlier wrong-cable attempt stopped before SIGKILL and is excluded. |
+| Landscape cable removal on 2e449c7 | PASS 3/3 | After the confirmed minimize, the sibling moved to the same monitor. All four windows were reachable while disconnected and after reconnect. |
+| Immediate sibling transfer | PASS 3/3 | The same checks passed when moving the sibling immediately after the workspace switch. |
+| Dock restore and yellow-button minimize with responsive daemon | PASS 2/2 | Portrait on 5fd54ba and landscape on 2e449c7 stayed minimized after SIGKILL. No matching record remained before the crash. |
+| Same operator actions between SIGSTOP and SIGKILL | FAIL 2/2 | Both orientations retained a confirmed record despite the user's second minimize. Recovery reopened the same window. On landscape it became key at (1520,38,1904,1033). The control remained at (8,41,1496,932). |
+
+On successful landscape cable trials, AppKit and the journal agreed on
+the minimized window. The laptop controls stayed at (8,41,744,932)
+and (760,41,744,932). The journal cleared and recovery exited before
+reconnect. Both external windows returned to (1520,38,1904,1033).
+They overlapped. Reachability does not guarantee separate tiling.
+
+The regression test `minimize_requires_no_single_alternative_work_area_to_fit_the_tile`
+failed with CornerPark before the fix. The new rule checks both dimensions
+on each individual display and accepts exact fits. Independent review found
+no new high or medium findings. The manual reproducer in d747183 keeps
+the suspended failure visible. A manager hide and an unobserved restore
+followed by a user minimize leave identical ownership evidence. Restoring
+both histories overrides user intent in one. Skipping both strands the
+manager-hidden window in the other. Keep the experiment opt-in pending
+[#58](https://github.com/accolver/aerogrid/issues/58) and
+[#8](https://github.com/accolver/aerogrid/issues/8).
+
+Verification for [PR #57](https://github.com/accolver/aerogrid/pull/57)
+used `cargo xtask check`, `cargo xtask security`, `cargo machete` and
+`cargo xtask bundle-macos --release --out-dir "$PWD/target/ownership/min8"`.
+All passed, including signing and link audits. Local security ran cargo-deny,
+Semgrep and Gitleaks. CI covers cargo-audit and zizmor, unavailable locally.
+Instrumented shell, config and IPC fuzz targets completed 25,000 runs each.
+The release executable SHA-256 was
+`1cff91f887ce70e6b8b7cdd20d9defd977396ae7c30328e484307de6d8928cc6`.
+Native commands followed the [operator runbook](tests/e2e/macos/README.md)
+using `unplug.py` and `reminimize.py` against that unchanged bundle.
+Local evidence is under `target/ownership/evidence/`.
+
 ## Docking follow-up on 6519274
 
 **Release blocked by [#8](https://github.com/accolver/aerogrid/issues/8).**
