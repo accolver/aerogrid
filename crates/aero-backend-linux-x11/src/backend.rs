@@ -35,14 +35,14 @@ use crate::drag::{
     resolve_initiating_button,
 };
 use crate::icccm::{
-    IcccmFocusResult, InspectedX11Window, WM_STATE_ICONIC, WM_STATE_NORMAL, WM_STATE_WITHDRAWN,
-    WindowGrab, WmOwnership, acquire_wm_ownership, apply_icccm_focus, clamp_i16, clamp_u16_dim,
-    close_x11_window, establish_lifetime, format_x11_debug_info, handle_to_x11_window,
-    inspect_window, is_managed_decision, poll_event_with_seq_before_deadline, publish_client_lists,
-    read_gtk_frame_extents, read_lifetime, read_net_wm_state, read_proc_start_time,
-    read_window_name, read_window_strut, restore_entry, send_synthetic_configure_notify,
-    set_net_active_window, set_net_wm_state_atom, set_net_wm_state_hidden, set_visibility,
-    set_wm_state,
+    IcccmFocusResult, InspectedX11Window, ReplayAuthority, WM_STATE_ICONIC, WM_STATE_NORMAL,
+    WM_STATE_WITHDRAWN, WindowGrab, WmOwnership, acquire_wm_ownership, apply_icccm_focus,
+    clamp_i16, clamp_u16_dim, close_x11_window, establish_lifetime, format_x11_debug_info,
+    handle_to_x11_window, inspect_window, is_managed_decision, poll_event_with_seq_before_deadline,
+    publish_client_lists, read_gtk_frame_extents, read_lifetime, read_net_wm_state,
+    read_proc_start_time, read_window_name, read_window_strut, restore_entry,
+    send_synthetic_configure_notify, set_net_active_window, set_net_wm_state_atom,
+    set_net_wm_state_hidden, set_visibility, set_wm_state,
 };
 use crate::keymap::{ActiveX11Grabs, X11Keymap, enable_xkb_events};
 use crate::monitors::{query_monitors, select_randr_events};
@@ -262,7 +262,7 @@ impl X11Claim {
                 win,
                 entry,
                 &mut summary,
-                Some(&self.ownership),
+                ReplayAuthority::Claim(&self.ownership),
             );
         }
         summary
@@ -3439,7 +3439,14 @@ impl X11Worker {
                             entry.hide_method != HideMethod::X11UnmapMarked(t.lifetime)
                         })
                     {
-                        restore_entry(&self.conn, &self.atoms, win, entry, &mut summary, None);
+                        restore_entry(
+                            &self.conn,
+                            &self.atoms,
+                            win,
+                            entry,
+                            &mut summary,
+                            ReplayAuthority::Standalone,
+                        );
                     }
                 } else {
                     summary.failed += 1;
