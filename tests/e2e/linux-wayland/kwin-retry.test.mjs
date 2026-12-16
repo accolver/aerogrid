@@ -133,6 +133,42 @@ test('KWin teardown returns user access even when unminimize fails', () => {
     }
 });
 
+test('KWin hide receipt requires uninterrupted ownership through synchronous minimize', () => {
+    const {root, track, hide, events, activations} = minimizeFixture();
+    const a = track('a'), b = track('b');
+    a.afterWrite = () => {
+        a.afterWrite = null;
+        a.minimized = false;
+        a.minimized = true;
+    };
+    hide('a', 'b');
+    assert.deepEqual(activations(), ['a']);
+    assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true]);
+    assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true]);
+    assert.equal(root.restoreAllHiddenSync(), 1);
+    assert.equal(a.minimized, true);
+    assert.equal(b.minimized, false);
+    assert.deepEqual(events.filter(e => e.type === 'WindowHidden').map(e => e.internal_id), ['b']);
+});
+
+test('KWin replacement hide cannot acknowledge the retired setter or lose its flags', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const old = track('a');
+    let replacement;
+    old.afterWrite = () => {
+        root.disconnectWindow('a');
+        delete root.trackedWindows.a;
+        delete root.hiddenSavedFlags.a;
+        replacement = track('a');
+        root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 2}]});
+    };
+    hide('a');
+    assert.deepEqual(events.filter(e => e.type === 'WindowHidden').map(e => e.tx_gen), [2]);
+    assert.equal(root.restoreAllHiddenSync(), 1);
+    assert.equal(replacement.minimized, false);
+    assert.equal(replacement.skipTaskbar, false);
+});
+
 test('KWin repeated hide cannot erase an outstanding external activation', () => {
     const {track, hide, activations} = minimizeFixture();
     const a = track('a');

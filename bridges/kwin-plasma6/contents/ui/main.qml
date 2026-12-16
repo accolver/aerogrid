@@ -1062,19 +1062,31 @@ Item {
                             skipPager: Boolean(win.skipPager)
                         };
                     }
-                    root.windowSignals[h.internal_id].txGen = h.tx_gen;
+                    const lifetime = root.lifetime;
+                    const registration = root.windowSignals[h.internal_id];
+                    const saved = root.hiddenSavedFlags[h.internal_id];
+                    registration.txGen = h.tx_gen;
+                    // Native setters may synchronously release or replace the hide.
+                    // The final minimized bit alone cannot prove ownership.
+                    const ownsHide = () => lifetime.live && registration.live
+                        && registration.txGen === h.tx_gen
+                        && root.hiddenSavedFlags[h.internal_id] === saved
+                        && !win.deleted;
                     win.skipTaskbar = true;
+                    if (!ownsHide()) continue;
                     win.skipSwitcher = true;
+                    if (!ownsHide()) continue;
                     win.skipPager = true;
+                    if (!ownsHide()) continue;
                     if (!win.minimized) {
                         try {
                             root.setOwnedMinimized(win, h.internal_id, true);
                         } finally {
-                            if (!win.minimized) {
+                            if (ownsHide() && !win.minimized) {
                                 root.releaseHide(win, h.internal_id);
                             }
                         }
-                        if (!win.minimized) {
+                        if (!ownsHide() || !win.minimized) {
                             continue;
                         }
                     }
