@@ -140,6 +140,12 @@ These checks used separate PR heads, not a single release artifact.
   [Google Chrome 158](https://github.com/accolver/aerogrid/actions/runs/49836545338)
   passed tab shortcuts, file chooser, stalled-client focus, workspace remapping
   and watchdog recovery. Local Debian Chromium lacked a usable sandbox.
+  [Hosted Debian Chromium 156.0.8078.149](https://github.com/accolver/aerogrid/actions/runs/49893893765/job/153761872249)
+  passed cold adoption and both tab merge scenarios at `e9bc69c`. Each of
+  five stable samples verified three renderers with nested PID namespaces,
+  no new privileges, zero effective capabilities and extra seccomp filters.
+  [Google Chrome 158](https://github.com/accolver/aerogrid/issues/171)
+  separately timed out on remap B after a client stall at the same revision.
   [Both Chrome merge modes](https://github.com/accolver/aerogrid/actions/runs/49845773342/attempts/1)
   passed once; a repeat failed before dragging ([#102](https://github.com/accolver/aerogrid/issues/102)).
   Subsequent [title snapshot](https://github.com/accolver/aerogrid/actions/runs/49856394929),
