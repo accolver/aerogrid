@@ -210,6 +210,107 @@ test('KWin nested user minimize during show or recovery survives subsequent rest
     }
 });
 
+test('KWin failed recovery restores manual access and keeps unresolved evidence through retry', () => {
+    for (const fault of ['refuse', 'fail']) {
+        const {root, track, hide, events, activations} = minimizeFixture();
+        const a = track('a'), b = track('b');
+        hide('a', 'b');
+        a[fault] = true;
+        const saved = root.hiddenSavedFlags.a;
+        for (const token of [41, 42]) {
+            root.executeCommand({type: 'RestoreAll', token});
+            assert.deepEqual({...events.at(-1)}, {
+                type: 'RestoreSummary', token, restored: token === 41 ? 1 : 0, failed: 1,
+            });
+            assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true]);
+            assert.equal(a.minimized, true);
+            assert.equal(b.minimized, false);
+            assert.equal(root.hiddenSavedFlags.a, saved);
+        }
+        a[fault] = false;
+        if (fault === 'refuse') a.minimized = false;
+        root.executeCommand({type: 'RestoreAll', token: 43});
+        assert.deepEqual({...events.at(-1)}, {
+            type: 'RestoreSummary', token: 43, restored: fault === 'refuse' ? 0 : 1, failed: 0,
+        });
+        assert.deepEqual(activations(), fault === 'refuse' ? ['a'] : []);
+        assert.equal(a.minimized, false);
+        assert.equal(root.hiddenSavedFlags.a, undefined);
+    }
+});
+
+test('KWin recovery cannot restore a successor installed while processing an earlier window', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const a = track('a');
+    track('b');
+    hide('a', 'b');
+    let successor;
+    a.afterWrite = () => {
+        root.disconnectWindow('b');
+        delete root.trackedWindows.b;
+        delete root.hiddenSavedFlags.b;
+        successor = track('b');
+        hide('b');
+    };
+    root.executeCommand({type: 'RestoreAll', token: 44});
+    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 44, restored: 1, failed: 1});
+    assert.equal(successor.minimized, true);
+    assert.equal(successor.skipTaskbar, true);
+    assert.equal(root.hiddenSavedFlags.b.skipTaskbar, false);
+});
+
+test('KWin failed recovery cannot overwrite a newer hide during manual flag restoration', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const a = track('a');
+    a.skipPager = false;
+    hide('a');
+    a.refuse = true;
+    let taskbar = true, once = true;
+    Object.defineProperty(a, 'skipTaskbar', {
+        get() { return taskbar; },
+        set(value) {
+            taskbar = value;
+            if (!once) return;
+            once = false;
+            root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+        },
+    });
+    root.executeCommand({type: 'RestoreAll', token: 45});
+    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 45, restored: 0, failed: 1});
+    assert.equal(root.windowSignals.a.txGen, 3);
+    assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [true, true, true]);
+    a.refuse = false;
+    assert.equal(root.restoreAllHiddenSync(), 1);
+    assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false]);
+});
+
+test('KWin newer show during successful recovery keeps its generation and finishes flag release', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const a = track('a');
+    a.skipPager = false;
+    hide('a');
+    let taskbar = true, next = 2;
+    Object.defineProperty(a, 'skipTaskbar', {
+        get() { return taskbar; },
+        set(value) {
+            taskbar = value;
+            if (!value) root.executeCommand({type: 'ShowAndMove', ops: [
+                {internal_id: 'a', tx_gen: next, is_native_fullscreen: true},
+            ]});
+        },
+    });
+    root.executeCommand({type: 'RestoreAll', token: 46});
+    assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false, false]);
+    assert.equal(root.windowSignals.a.txGen, 2);
+    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 46, restored: 1, failed: 0});
+    next = 5;
+    root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+    events.length = 0;
+    root.executeCommand({type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 4, is_native_fullscreen: true}]});
+    assert.deepEqual(events.filter(e => e.type === 'FrameApplied').map(e => e.tx_gen), [5]);
+    assert.equal(root.windowSignals.a.txGen, 5);
+});
+
 test('KWin teardown returns user access even when unminimize fails', () => {
     for (const failure of ['refuse', 'fail']) {
         const {root, track, hide} = minimizeFixture();

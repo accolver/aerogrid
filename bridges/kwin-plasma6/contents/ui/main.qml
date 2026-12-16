@@ -706,18 +706,25 @@ Item {
         }
     }
 
-    function releaseHide(win, id) {
+    function releaseHide(win, id, retainOwnership) {
         const saved = root.hiddenSavedFlags[id];
         const registration = root.windowSignals[id];
+        const generation = registration && registration.txGen;
         if (!saved || !win || root.trackedWindows[id] !== win || win.deleted) {
             return false;
         }
         // A nested hide must inherit the original user flags, not a mix
         // sampled halfway through this release. Give it a distinct token.
-        if (registration) registration.releasing = saved;
-        delete root.hiddenSavedFlags[id];
-        const current = () => (!registration || registration.live)
-            && root.trackedWindows[id] === win && !root.hiddenSavedFlags[id] && !win.deleted;
+        if (!retainOwnership) {
+            if (registration) registration.releasing = saved;
+            delete root.hiddenSavedFlags[id];
+        }
+        // Only retained ownership can be reused by a newer hide. A newer
+        // show by itself must not interrupt release of the remaining flags.
+        const current = () => (!registration || (registration.live
+                && (!retainOwnership || registration.txGen === generation)))
+            && root.trackedWindows[id] === win && !win.deleted
+            && root.hiddenSavedFlags[id] === (retainOwnership ? saved : undefined);
         try {
             win.skipTaskbar = saved.skipTaskbar;
             if (!current()) return false;
@@ -733,8 +740,9 @@ Item {
     function restoreOwned(win, id) {
         // An external unminimize may precede delivery of its notification.
         const registration = root.windowSignals[id];
+        const generation = registration && registration.txGen;
         const saved = root.hiddenSavedFlags[id];
-        const owns = () => (!registration || registration.live)
+        const owns = () => (!registration || (registration.live && registration.txGen === generation))
             && root.windowSignals[id] === registration && root.trackedWindows[id] === win
             && saved && root.hiddenSavedFlags[id] === saved;
         if (registration && registration.observeMinimized) {
@@ -764,13 +772,27 @@ Item {
     function restoreAllHiddenSync() {
         // Includes the disconnect watchdog and script teardown.
         root.focusFence++;
-        const ids = Object.keys(root.hiddenSavedFlags);
-        let restored = 0;
-        for (let i = 0; i < ids.length; i++) {
-            const id = ids[i];
+        // Snapshot actual ownership, not just IDs. An earlier setter can
+        // replace another client or issue a newer hide with the same flags.
+        const pending = Object.keys(root.hiddenSavedFlags).map(id => {
             const win = root.trackedWindows[id];
-            if (win && !win.deleted && root.restoreOwned(win, id)) {
+            const registration = root.windowSignals[id];
+            const generation = registration && registration.txGen;
+            const saved = root.hiddenSavedFlags[id];
+            const current = () => root.windowSignals[id] === registration
+                && (!registration || (registration.live && registration.txGen === generation))
+                && root.hiddenSavedFlags[id] === saved && root.trackedWindows[id] === win
+                && win && !win.deleted;
+            return { id: id, win: win, current: current };
+        });
+        let restored = 0;
+        for (const entry of pending) {
+            if (!entry.current()) continue;
+            if (root.restoreOwned(entry.win, entry.id)) {
                 restored++;
+            } else if (entry.current()) {
+                // A live refusal needs manual access AND retry evidence.
+                root.releaseHide(entry.win, entry.id, true);
             }
         }
         return restored;
@@ -999,8 +1021,10 @@ Item {
                     }
                     const registration = root.windowSignals[op.internal_id];
                     if (root.hiddenSavedFlags[op.internal_id]) {
+                        const generation = registration.txGen;
                         root.restoreOwned(win, op.internal_id);
-                        if (!registration.live || root.hiddenSavedFlags[op.internal_id]
+                        if (!registration.live || registration.txGen !== generation
+                                || root.hiddenSavedFlags[op.internal_id]
                                 || win.deleted || win.minimized) {
                             continue;
                         }
@@ -1290,7 +1314,9 @@ Item {
                     type: "RestoreSummary",
                     token: cmd.token,
                     restored: restored,
-                    failed: 0
+                    // Include hides created during recovery. Zero authorizes
+                    // daemon WAL removal, so it requires no outstanding owner.
+                    failed: Object.keys(root.hiddenSavedFlags).length
                 });
                 break;
             }
