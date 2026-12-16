@@ -1429,7 +1429,7 @@ impl DaemonBrain {
         let token = self.alloc_cmd_token();
         self.latest_bindings_token = Some(token);
         self.backend
-            .set_active_bindings_async(token, target_mode, Arc::new(keymap));
+            .set_foreground_bindings_async(token, target_mode, Arc::new(keymap));
         CmdStepOutcome::Suspend {
             token,
             kind: PendingRpcKind::SetActiveMode {
