@@ -1678,17 +1678,27 @@ async fn x11_fullscreen_recovers_after_first_wal_write_collision() {
             .is_ok()
     );
     assert!(std::fs::write(&collision, b"reserved").is_ok());
-    for _ in 0..4 {
+    for turn in 0..4 {
         assert_eq!(ipc_cmd(&sock, &["workspace", "2"]).exit_code, 0);
         assert!(
             poll_until(timeout, || observed_visibility(&conn, &atoms, win)
                 == Some(false)
                 && journal_matches_hidden(&wal, daemon.pid(), &[win]))
             .await,
-            "map={:?} wal={:?}",
+            "turn={turn} map={:?} wal={:?} trace={:?}",
             read_map_state(&conn, win),
-            aero_daemon::wal::read_and_verify_wal(&wal)
+            aero_daemon::wal::read_and_verify_wal(&wal),
+            hide_trace(&sock, "Editor")
         );
+        if turn == 0 {
+            let trace = hide_trace(&sock, "Editor");
+            assert!(
+                (trace.contains("hide_result=unmapped")
+                    || trace.contains("hide_result=already-hidden"))
+                    && trace.contains("x11_last_wal_error:"),
+                "{trace}"
+            );
+        }
         assert_eq!(ipc_cmd(&sock, &["workspace", "1"]).exit_code, 0);
         assert_eq!(
             ipc_cmd(&sock, &["move-mouse", "monitor-force-center"]).exit_code,
@@ -1889,6 +1899,32 @@ async fn x11_crash_before_remap_preserves_control() {
     assert_control_untouched(&conn, &atoms, control);
 }
 
+fn hide_trace(sock: &Path, title: &str) -> String {
+    let result = ipc_cmd(
+        sock,
+        &[
+            "list-windows",
+            "--all",
+            "--format",
+            "%{window-id} %{window-title}",
+        ],
+    );
+    let Some((id, _)) = result
+        .stdout
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .find(|(_, t)| *t == title)
+    else {
+        return format!("missing {title}: {result:?}");
+    };
+    let result = ipc_cmd(sock, &["debug-windows", "--window-id", id]);
+    if result.exit_code == 0 {
+        result.stdout
+    } else {
+        result.stderr
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
     use std::os::unix::process::ExitStatusExt;
@@ -1955,12 +1991,13 @@ async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
                     && journal_matches_hidden(&wal, daemon.pid(), hidden)
             })
             .await,
-            "turn {turn}: expected hidden={hidden:?}, tiles={:?}, control={:?}, split={}, full={}, journal={:?}",
+            "turn {turn}: expected hidden={hidden:?}, tiles={:?}, control={:?}, split={}, full={}, journal={:?}, traces={:?}",
             tiles.map(|w| observed_visibility(&conn, &atoms, w)),
             observed_visibility(&conn, &atoms, control),
             split_evenly(),
             full(),
-            aero_daemon::wal::read_and_verify_wal(&wal)
+            aero_daemon::wal::read_and_verify_wal(&wal),
+            ["Left", "Right", "Control"].map(|title| hide_trace(&sock, title))
         );
         drain_switch_events(&conn);
         turn += 1;
