@@ -90,3 +90,34 @@ synchronous requests for each window. Separately, check the cost of
 atomically replace the remaining journal under the stage lock. Compare
 batched receipts with identical lifetime/generation checks. Neither
 mechanism is established as the cause of CLI latency by these timings.
+
+### #70 follow-up at `cbe7b99`
+
+Same binaries and Xvfb, quieter interval. The unmodified command above
+passed: workspace 2 exit p95 1.635 ms, workspace 1 1.601 ms, list-modes
+1.487 ms, CLI native 20.611 ms, XTEST first map 2.210 ms and native
+19.506 ms. All 800 switches and SIGTERM restoration passed. No change to
+thresholds. The host was shared with the independent endurance trial.
+
+To separate startup from IPC, a temporary diagnostic repeated 100-switch
+blocks on another 50-window session. It timed `Popen` through Linux pidfd
+readiness, read child `/proc/<pid>/schedstat` before reaping and checked
+native maps, focus and hidden journal entries between switches. Every
+tenth iteration sampled `/proc/*/comm` for rustc, linkers and C/C++
+compilers. No such processes were observed during the first three blocks;
+this sampling cannot rule out other contention.
+
+| p95 in ms, 100 fresh processes per cell | Workspace only | Interleaved controls | Workspace only |
+| --- | ---: | ---: | ---: |
+| `/usr/bin/true` | — | 0.489 | — |
+| `aerospace --version` (no IPC) | — | 1.164 | — |
+| `aerospace list-modes --current` | — | 1.231 | — |
+| `aerospace workspace 2/1` | 1.378 | 1.242 | 1.438 |
+| Workspace child runnable wait | 0.000 | 0.011 | 0.003 |
+
+No workspace process exceeded 5 ms in those 300 switches. The no-IPC
+control accounts for most of the elapsed time in the interleaved block.
+The earlier empty-session miss and these results do not isolate a loaded
+workspace regression. A future slow run needs simultaneous scheduler and
+startup controls before attributing it to daemon work. No production
+optimization was justified.
