@@ -389,6 +389,24 @@ outer.bottom = 8
             wait("disable refresh restores both frames and prunes WAL", disabled_restored, children)
             query("enable", "on")
             parked = wait("re-enable hides both tiles under fresh WAL", hidden, children)
+            query("enable", "off")
+
+            def inactive_replayed():
+                for line in (work / "shell.log").read_text(errors="replace").splitlines():
+                    if "AG-INACTIVE-REPLAY:" in line:
+                        return int(line.split("AG-INACTIVE-REPLAY:")[1].split()[0]) < 3_000_000
+                return False
+
+            wait("inactive config replayed before disconnect timer", inactive_replayed, children)
+            wait("fast reconnect restores owned tiles and prunes WAL", disabled_restored, children)
+            query("enable", "on")
+            parked = wait("re-hide after disabled reconnect", hidden, children)
+            query("enable", "off")
+            wait("visible Hello followed by both delayed Hidden replies",
+                 lambda: "AG-VISIBLE-BEFORE-HIDDEN" in (work / "shell.log").read_text(errors="replace"), children)
+            wait("delayed Hidden restores both tiles and prunes WAL", disabled_restored, children)
+            query("enable", "on")
+            parked = wait("re-hide after delayed acknowledgements", hidden, children)
         if not mac:
             def switch(name):
                 offset = events.stat().st_size

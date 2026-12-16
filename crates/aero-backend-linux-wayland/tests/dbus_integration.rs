@@ -610,6 +610,67 @@ except (BrokenPipeError, ConnectionResetError):
         "GNOME bridge EOF MUST NEVER emit WindowDestroyed"
     );
 
+    // Disable while disconnected. The new authenticated stream must receive
+    // inactive config and accept only its own restoration generation (#118).
+    backend.on_runtime_config_changed(aero_platform::RuntimeBackendConfig::default());
+    let mut replacement = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    let restore = || {
+        vec![WindowShowMoveOp {
+            handle: PlatformWindowHandle(101),
+            tx_gen: 118,
+            topology_epoch: 2,
+            unhide: true,
+            target_rect: Rect::new(0, 32, 960, 1048),
+            is_floating: false,
+            is_native_fullscreen: false,
+            cross_dpi_move: false,
+        }]
+    };
+    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    replacement.get_mut().write_all(&hello_line).await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::UpdateRuntimeConfig {
+            wm_active: false,
+            ..
+        }
+    ));
+    assert!(!backend.dispatch_gnome_show(1, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_hide(1, 118, vec![], None, &|| true));
+    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| false));
+    assert!(backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    for _ in 0..2 {
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(
+        matches!(serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::ShowAndMove { ops } if ops.len() == 1 && ops[0].window_id == 101 && ops[0].unhide && ops[0].tx_gen == 118)
+    );
+    replacement.get_mut().write_all(b"{\"type\":\"FrameApplied\",\"window_id\":101,\"tx_gen\":118,\"observed_rect\":{\"x\":0,\"y\":32,\"width\":960,\"height\":1048}}\n").await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                PlatformEvent::GnomeFrameApplied {
+                    epoch: 2,
+                    handle: PlatformWindowHandle(101),
+                    tx_gen: 118,
+                    ..
+                }
+            )
+        })
+    })
+    .await;
+
     // Direct D-Bus `recover_gnome_via_dbus` invokes `/org/aerospace_rs/GnomeBridge.RecoverWindows()`.
     let restored = recover_gnome_via_dbus(&daemon_conn, shell_bus_name)
         .await

@@ -45,17 +45,17 @@ export AEROSPACE_SOCKET="$XDG_RUNTIME_DIR/aerospace-rs/s.sock"
 "$bin/aerospaced" --install-bridge "$1"
 if [[ $1 == gnome ]]; then
 if [[ ${AEROGRID_MINIMIZE_REFRESH:-0} == 1 ]]; then
-    # Fault injection only in the disposable installed copy. Replace native
-    # minimize deltas with a same-stream Hello, never a bridge restart.
+    # Fault injection only in the disposable installed copy.
     bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
     grep -Fxq '    _send(msg) {' "$bridge"
     sed -i '/^    _send(msg) {$/r tests/e2e/linux-wayland/minimize-refresh.js' "$bridge"
-    sed -i '/this\._wmActive = Boolean(msg.wm_active);/a\
-                if (!this._wmActive \&\& !this._disableRefreshSent \&\& this._hiddenByAerospace.size === 2) {\
-                    this._disableRefreshSent = true;\
-                    this._send(this._snapshot(false));\
-                    console.log("AG-DISABLE-REFRESH");\
-                }' "$bridge"
+    sed -i '/^    _cmdHideAndFocus(hides, focus) {$/a\
+        if (this._cutAt \&\& !this._lateHidden \&\& hides.length === 2) {\
+            this._visibleBeforeHide = this._snapshot(false);\
+            this._lateHidden = [];\
+        }' "$bridge"
+    grep -Fxq '                this._handleDaemonMessage(msg);' "$bridge"
+    sed -i '/^                this\._handleDaemonMessage(msg);$/r tests/e2e/linux-wayland/disable-refresh.js' "$bridge"
 fi
 observer="$XDG_DATA_HOME/gnome-shell/extensions/observer@aerogrid.test"
 mkdir "$observer"

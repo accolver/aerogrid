@@ -1,6 +1,10 @@
 // Injected into _send only in a private headless Shell. Exercise the real
 // snapshot and transport, dropping both state deltas and refreshing once
 // with both workspace hides still owned by this same bridge instance.
+if (msg.type === 'WindowHidden' && this._visibleBeforeHide) {
+    this._lateHidden.push(msg);
+    return;
+}
 if (msg.type === 'WindowStateChanged' && msg.is_minimized !== undefined) {
     console.log(`AG-DROP-MINIMIZE:${msg.window_id}:${msg.is_minimized}`);
     msg = this._snapshot(false);

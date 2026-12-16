@@ -46,7 +46,11 @@ This directory provides reproducible headless verification for `aero-backend-lin
    a third Hello (#89). The installed test copy also sends a Hello on
    `enable off` with both hides owned. Check both original frames and the
    empty journal before re-enabling, re-hiding and testing crash recovery
-   (#108). The L4 test holds Stage A to force the cancellation ordering.
+   (#108). Then disconnect immediately after inactive config, require replay
+   within the three-second recovery timer (#118), and on the next disable
+   send a pre-hide visible Hello followed by both delayed Hidden replies
+   (#117). Check native frames and disk WAL without CLI probes between
+   disable and convergence. L4 holds Stage A to force cancellation ordering.
 
    On GNOME failure after fixture launch, inspect `failure.json` in the private
    runtime directory or the uploaded diagnostics. Unlike `frames.json`, this

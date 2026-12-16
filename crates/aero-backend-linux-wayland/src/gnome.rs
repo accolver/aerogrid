@@ -111,6 +111,7 @@ impl Drop for BridgeSocketGuard {
 
 #[derive(Default)]
 struct GnomeSharedState {
+    ready: bool,
     outbound: Option<(u64, tokio_mpsc::Sender<DaemonToGnomeBridge>)>,
     cache: BridgeReconnectCache,
     pending_rpcs: BTreeMap<u64, CommandToken>,
@@ -200,6 +201,7 @@ impl GnomeBackend {
         }
 
         let shared = Arc::new(Mutex::new(GnomeSharedState {
+            ready: false,
             outbound: None,
             cache: initial_cache,
             pending_rpcs: BTreeMap::new(),
@@ -321,84 +323,106 @@ impl PlatformBackend for GnomeBackend {
         gnome_capabilities()
     }
 
-    fn dispatch_show_and_move(&self, _plan_id: u64, ops: Vec<WindowShowMoveOp>) {
-        let now = (self.clock_now)();
-        let mut armed_any = false;
-        let wire_ops: Vec<GnomeShowMoveWire> = {
-            let mut g = match self.shared.lock() {
-                Ok(guard) => guard,
-                Err(p) => p.into_inner(),
-            };
-            ops.into_iter()
-                .map(|op| {
-                    if !op.is_native_fullscreen {
-                        g.configure_tracker.arm(
-                            op.handle,
-                            op.tx_gen,
-                            op.target_rect,
-                            op.target_rect,
-                            now,
-                        );
-                        armed_any = true;
-                    }
-                    GnomeShowMoveWire {
-                        window_id: op.handle.0,
-                        tx_gen: op.tx_gen,
-                        unhide: op.unhide,
-                        target_rect: op.target_rect,
-                        is_floating: op.is_floating,
-                        is_native_fullscreen: op.is_native_fullscreen,
-                    }
-                })
-                .collect()
-        };
-        if armed_any {
-            self.configure_notify.notify_one();
-        }
-        let _ = self.send_to_bridge(DaemonToGnomeBridge::ShowAndMove { ops: wire_ops });
+    fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>) {
+        self.dispatch_gnome_show(
+            self.conn_epoch.load(Ordering::Acquire),
+            plan_id,
+            ops,
+            false,
+            &|| true,
+        );
     }
 
-    fn dispatch_gnome_restore(
+    fn dispatch_gnome_show(
         &self,
         epoch: u64,
         _plan_id: u64,
         ops: Vec<WindowShowMoveOp>,
+        restore_only: bool,
+        admit: &dyn Fn() -> bool,
     ) -> bool {
-        // Disabled restores do not participate in layout configure tracking.
-        let ops = ops
-            .into_iter()
+        let now = (self.clock_now)();
+        let mut armed_any = false;
+        let Ok(mut g) = self.shared.lock() else {
+            return false;
+        };
+        let Some((_, tx)) = g
+            .outbound
+            .as_ref()
+            .filter(|(current, _)| g.ready && *current == epoch)
+        else {
+            return false;
+        };
+        let Ok(permit) = tx.clone().try_reserve_owned() else {
+            return false;
+        };
+        let wire_ops = ops
+            .iter()
             .map(|op| GnomeShowMoveWire {
                 window_id: op.handle.0,
                 tx_gen: op.tx_gen,
-                unhide: true,
+                unhide: op.unhide,
                 target_rect: op.target_rect,
                 is_floating: op.is_floating,
                 is_native_fullscreen: op.is_native_fullscreen,
             })
             .collect();
-        self.shared.lock().is_ok_and(|g| {
-            g.outbound.as_ref().is_some_and(|(current, tx)| {
-                *current == epoch
-                    && tx
-                        .try_send(DaemonToGnomeBridge::ShowAndMove { ops })
-                        .is_ok()
-            })
-        })
+        if !admit() {
+            return false;
+        }
+        permit.send(DaemonToGnomeBridge::ShowAndMove { ops: wire_ops });
+        for op in ops {
+            if !restore_only && !op.is_native_fullscreen {
+                g.configure_tracker
+                    .arm(op.handle, op.tx_gen, op.target_rect, op.target_rect, now);
+                armed_any = true;
+            }
+        }
+        drop(g);
+        if armed_any {
+            self.configure_notify.notify_one();
+        }
+        true
     }
 
     fn dispatch_hide_and_focus(
         &self,
-        _plan_id: u64,
+        plan_id: u64,
         hides: Vec<WindowHideOp>,
         focus: Option<FocusOp>,
     ) {
-        if let Ok(mut g) = self.shared.lock() {
-            for h in &hides {
-                g.configure_tracker.remove(h.handle);
-            }
-        }
+        self.dispatch_gnome_hide(
+            self.conn_epoch.load(Ordering::Acquire),
+            plan_id,
+            hides,
+            focus,
+            &|| true,
+        );
+    }
+
+    fn dispatch_gnome_hide(
+        &self,
+        epoch: u64,
+        _plan_id: u64,
+        hides: Vec<WindowHideOp>,
+        focus: Option<FocusOp>,
+        admit: &dyn Fn() -> bool,
+    ) -> bool {
+        let Ok(mut g) = self.shared.lock() else {
+            return false;
+        };
+        let Some((_, tx)) = g
+            .outbound
+            .as_ref()
+            .filter(|(current, _)| g.ready && *current == epoch)
+        else {
+            return false;
+        };
+        let Ok(permit) = tx.clone().try_reserve_owned() else {
+            return false;
+        };
         let wire_hides: Vec<GnomeHideWire> = hides
-            .into_iter()
+            .iter()
             .map(|h| GnomeHideWire {
                 window_id: h.handle.0,
                 tx_gen: h.tx_gen,
@@ -409,10 +433,17 @@ impl PlatformBackend for GnomeBackend {
             focus_gen: f.focus_gen,
             raise: f.raise,
         });
-        let _ = self.send_to_bridge(DaemonToGnomeBridge::HideAndFocus {
+        if !admit() {
+            return false;
+        }
+        permit.send(DaemonToGnomeBridge::HideAndFocus {
             hides: wire_hides,
             focus: wire_focus,
         });
+        for h in hides {
+            g.configure_tracker.remove(h.handle);
+        }
+        true
     }
 
     fn dispatch_warp_pointer(&self, _plan_id: u64, point: Point) {
@@ -633,15 +664,12 @@ impl PlatformBackend for GnomeBackend {
     }
 
     fn on_runtime_config_changed(&self, cfg: RuntimeBackendConfig) {
-        let tx = {
-            let mut g = match self.shared.lock() {
-                Ok(guard) => guard,
-                Err(p) => p.into_inner(),
-            };
-            g.cache.runtime_config = cfg;
-            g.outbound.as_ref().map(|(_, tx)| tx.clone())
-        };
-        if let Some(sender) = tx {
+        let mut g = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.cache.runtime_config = cfg;
+        if let Some((_, sender)) = &g.outbound {
             let _ = sender.try_send(DaemonToGnomeBridge::UpdateRuntimeConfig {
                 wm_active: cfg.wm_active,
                 focus_follows_mouse: cfg.focus_follows_mouse,
@@ -827,6 +855,10 @@ async fn run_gnome_accept_loop(
     event_sink: WaylandEventSink,
     clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync>,
 ) {
+    // Serialize reader publication (including Hello and EOF) with ownership
+    // transfer. Never hold the backend state lock while calling the sink.
+    let publication = Arc::new(Mutex::new(None));
+    let mut previous_writer: Option<tokio::task::AbortHandle> = None;
     loop {
         let Ok((stream, _addr)) = listener.accept().await else {
             break;
@@ -837,6 +869,9 @@ async fn run_gnome_accept_loop(
             continue;
         }
 
+        let mut owner = publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (out_tx, mut out_rx) =
             tokio_mpsc::channel::<DaemonToGnomeBridge>(MAX_OUTBOUND_BRIDGE_MSGS);
         // Fail any orphaned RPCs from the superseded connection immediately (`R1-H6`).
@@ -845,6 +880,10 @@ async fn run_gnome_accept_loop(
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
+            if let Some(writer) = previous_writer.take() {
+                writer.abort();
+            }
+            g.ready = false;
             let epoch = conn_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             g.outbound = Some((epoch, out_tx.clone()));
             g.configure_tracker.clear();
@@ -852,6 +891,10 @@ async fn run_gnome_accept_loop(
             g.pending_rpcs.clear();
             (epoch, tokens)
         };
+        if owner.replace(epoch).is_some() {
+            (event_sink)(PlatformEvent::BridgeDragCancelled { at: (clock_now)() });
+        }
+        drop(owner);
         for token in superseded_rpcs {
             (event_sink)(PlatformEvent::RpcResult {
                 token,
@@ -873,8 +916,9 @@ async fn run_gnome_accept_loop(
             }
         });
 
+        previous_writer = Some(writer_task.abort_handle());
         let r_shared = Arc::clone(&shared);
-        let r_epoch = Arc::clone(&conn_epoch);
+        let r_epoch = Arc::clone(&publication);
         let r_sink = Arc::clone(&event_sink);
         let r_clock = Arc::clone(&clock_now);
         tokio::spawn(run_gnome_client_reader(
@@ -949,10 +993,11 @@ async fn run_gnome_client_reader(
     writer_task: JoinHandle<()>,
     epoch: u64,
     r_shared: Arc<Mutex<GnomeSharedState>>,
-    r_epoch: Arc<AtomicU64>,
+    r_epoch: Arc<Mutex<Option<u64>>>,
     r_sink: WaylandEventSink,
     r_clock: Arc<dyn Fn() -> SimInstant + Send + Sync>,
 ) {
+    let mut ready = false;
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
     loop {
@@ -970,11 +1015,18 @@ async fn run_gnome_client_reader(
                     eprintln!("WARN: GNOME bridge frame exceeded 1 MiB cap; closing connection");
                     break;
                 }
-                if r_epoch.load(Ordering::Acquire) != epoch {
-                    break;
-                }
                 match parse_gnome_line(&line_buf) {
                     Ok(msg) => {
+                        let owner = r_epoch
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if *owner != Some(epoch) {
+                            break;
+                        }
+                        if !ready && !matches!(msg, GnomeBridgeToDaemon::Hello { .. }) {
+                            break;
+                        }
+                        ready = true;
                         handle_gnome_incoming_msg(msg, epoch, &r_shared, &r_sink, &r_clock);
                     }
                     Err(err) => {
@@ -989,6 +1041,12 @@ async fn run_gnome_client_reader(
     writer_task.abort();
     // Bridge EOF NEVER emits `WindowDestroyed` (`R2-C1`)!
     // Fail only pending in-flight RPC tokens so Brain transactions don't stall for 1.5s.
+    let mut owner = r_epoch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *owner != Some(epoch) {
+        return;
+    }
     let disconnected_at = (r_clock)();
     let stale_rpcs: Vec<CommandToken> = {
         let mut g = match r_shared.lock() {
@@ -1005,11 +1063,11 @@ async fn run_gnome_client_reader(
             return;
         }
     };
-    if r_epoch.load(Ordering::Acquire) == epoch {
-        (r_sink)(PlatformEvent::BridgeDragCancelled {
-            at: disconnected_at,
-        });
-    }
+    *owner = None;
+    (r_sink)(PlatformEvent::BridgeDragCancelled {
+        at: disconnected_at,
+    });
+    drop(owner);
     for token in stale_rpcs {
         (r_sink)(PlatformEvent::RpcResult {
             token,
@@ -1082,6 +1140,8 @@ fn handle_gnome_incoming_msg(
                 {
                     return;
                 }
+                let first = !g.ready;
+                g.ready = true;
                 g.configure_tracker.clear();
                 g.max_scale_ceil = max_scale_ceil;
                 g.xwayland_handles.clear();
@@ -1091,8 +1151,14 @@ fn handle_gnome_incoming_msg(
                     }
                 }
                 g.cache.refresh_pending = false;
-                if is_reconnect && g.outbound.as_ref().is_some_and(|(e, _)| *e == epoch) {
+                if first || is_reconnect {
                     let tx = g.outbound.as_ref().map(|(_, tx)| tx.clone());
+                    if let Some(tx) = &tx {
+                        let _ = tx.try_send(DaemonToGnomeBridge::UpdateRuntimeConfig {
+                            wm_active: g.cache.runtime_config.wm_active,
+                            focus_follows_mouse: g.cache.runtime_config.focus_follows_mouse,
+                        });
+                    }
                     Some((tx, g.cache.clone()))
                 } else {
                     None
@@ -1108,10 +1174,6 @@ fn handle_gnome_incoming_msg(
             // Replay cached runtime config, tray state, and active mode bindings ONLY on reconnect
             // (`is_reconnect == true`), never disrupting modal grabs on `RequestFullRefresh` (`R1-M7`).
             if let Some((Some(tx), cache)) = replay {
-                let _ = tx.try_send(DaemonToGnomeBridge::UpdateRuntimeConfig {
-                    wm_active: cache.runtime_config.wm_active,
-                    focus_follows_mouse: cache.runtime_config.focus_follows_mouse,
-                });
                 if let Some(tray) = cache.tray_state {
                     let _ = tx.try_send(DaemonToGnomeBridge::UpdateTrayState { state: tray });
                 }
@@ -1287,6 +1349,12 @@ fn handle_gnome_incoming_msg(
             tx_gen,
             observed_rect,
         } => {
+            (sink)(PlatformEvent::GnomeFrameApplied {
+                handle: PlatformWindowHandle(window_id),
+                tx_gen,
+                epoch,
+                at: now,
+            });
             // Route through `AsyncConfigureTracker` so stale pre-configure rects do NOT trip
             // Brain's `Clamped` circuit breaker (`R1-C3`). If already converged or unarmed (e.g.
             // native fullscreen), emit `ApplyOutcome::Applied` immediately.

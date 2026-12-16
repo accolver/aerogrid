@@ -566,6 +566,13 @@ pub enum PlatformEvent {
         outcome: ApplyOutcome,
         at: SimInstant,
     },
+    /// Raw bridge acknowledgement, never inferred from configure convergence.
+    GnomeFrameApplied {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        epoch: u64,
+        at: SimInstant,
+    },
     RpcResult {
         token: CommandToken,
         result: Result<RpcPayload, PlatformError>,
@@ -611,13 +618,25 @@ pub trait PlatformBackend: Send + Sync {
     }
 
     fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>);
-    /// Enqueue a disable-only restoration on exactly the authenticated GNOME
-    /// stream which supplied the snapshot. Failure must retain the journal.
-    fn dispatch_gnome_restore(
+    /// Enqueue layout only on the authenticated stream that supplied the snapshot.
+    /// Call `admit` after reserving capacity; success commits the slot.
+    fn dispatch_gnome_show(
         &self,
         _epoch: u64,
         _plan_id: u64,
         _ops: Vec<WindowShowMoveOp>,
+        _restore_only: bool,
+        _admit: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
+    fn dispatch_gnome_hide(
+        &self,
+        _epoch: u64,
+        _plan_id: u64,
+        _hides: Vec<WindowHideOp>,
+        _focus: Option<FocusOp>,
+        _admit: &dyn Fn() -> bool,
     ) -> bool {
         false
     }
@@ -801,13 +820,26 @@ pub mod mock {
     ///
     /// Tracks real window geometry, hidden flags, focus, and pointer coordinates so tests assert
     /// concrete OS-boundary outcomes rather than vacuous call-count expectations (`AGENTS.md §2.4`).
-    #[derive(Debug)]
     pub struct MockPlatformBackend {
         capabilities: BackendCapabilities,
         state: Mutex<MockState>,
+        before_show: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl std::fmt::Debug for MockPlatformBackend {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MockPlatformBackend")
+                .field("state", &self.state)
+                .finish_non_exhaustive()
+        }
     }
 
     impl MockPlatformBackend {
+        pub fn before_next_gnome_show(&self, hook: impl FnOnce() + Send + 'static) {
+            if let Ok(mut slot) = self.before_show.lock() {
+                *slot = Some(Box::new(hook));
+            }
+        }
         pub fn set_gnome_epoch(&self, epoch: u64) {
             if let Ok(mut state) = self.state.lock() {
                 state.gnome_epoch = Some(epoch);
@@ -817,6 +849,7 @@ pub mod mock {
             Self {
                 capabilities,
                 state: Mutex::new(MockState::default()),
+                before_show: Mutex::new(None),
             }
         }
 
@@ -880,11 +913,43 @@ pub mod mock {
             self.capabilities
         }
 
-        fn dispatch_gnome_restore(
+        fn dispatch_gnome_show(
             &self,
             epoch: u64,
             plan_id: u64,
             ops: Vec<WindowShowMoveOp>,
+            _restore_only: bool,
+            admit: &dyn Fn() -> bool,
+        ) -> bool {
+            if let Some(hook) = self
+                .before_show
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                hook();
+            }
+            if !self
+                .state
+                .lock()
+                .is_ok_and(|state| state.gnome_epoch.is_none_or(|e| e == epoch))
+            {
+                return false;
+            }
+            if !admit() {
+                return false;
+            }
+            self.dispatch_show_and_move(plan_id, ops);
+            true
+        }
+
+        fn dispatch_gnome_hide(
+            &self,
+            epoch: u64,
+            plan_id: u64,
+            hides: Vec<WindowHideOp>,
+            focus: Option<FocusOp>,
+            admit: &dyn Fn() -> bool,
         ) -> bool {
             if !self
                 .state
@@ -893,7 +958,10 @@ pub mod mock {
             {
                 return false;
             }
-            self.dispatch_show_and_move(plan_id, ops);
+            if !admit() {
+                return false;
+            }
+            self.dispatch_hide_and_focus(plan_id, hides, focus);
             true
         }
 
