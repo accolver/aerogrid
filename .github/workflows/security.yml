@@ -18,6 +18,18 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  linux-peer-identity:
+    name: Linux mutual SO_PEERCRED
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: bash tests/e2e/linux-ipc/cross-uid.sh
+
   xtask-sast-and-audit:
     name: Built-in SAST & RustSec Audit
     runs-on: ubuntu-latest
