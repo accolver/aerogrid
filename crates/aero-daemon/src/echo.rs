@@ -367,6 +367,7 @@ pub enum GeometryObservationAction {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GeometryDeadlineEffects {
     pub retry_handles: Vec<PlatformWindowHandle>,
+    pub exhausted_unobserved: Vec<PlatformWindowHandle>,
     pub newly_clamped: Vec<(PlatformWindowHandle, Size)>,
     pub settled_to_idle: Vec<PlatformWindowHandle>,
 }
@@ -671,6 +672,25 @@ impl GeometryEchoFsm {
         GeometryOutcomeAction::None
     }
 
+    /// A tagged commit can arrive after `KWin`'s silent 250 ms sweep but before
+    /// the Brain deadline. Only convergence is a receipt; divergent samples
+    /// still follow the normal geometry and deadline paths.
+    pub(crate) fn confirm_matching_configure(
+        &mut self,
+        handle: PlatformWindowHandle,
+        generation: u64,
+        rect: Rect,
+        tolerance: i32,
+        now: SimInstant,
+    ) {
+        if matches!(self.state(handle),
+            Some(GeometryState::Applying { expected_gen, req_rect, .. })
+                if *expected_gen == generation && rects_within_tolerance(rect, *req_rect, tolerance))
+        {
+            self.reduce_applied(handle, generation, rect, tolerance, now);
+        }
+    }
+
     /// Reduces an OS `WindowGeometryObserved` event against the per-window FSM (`TDD.md §6.3 B`).
     pub fn on_geometry_observed(
         &mut self,
@@ -874,6 +894,14 @@ impl GeometryEchoFsm {
 
     /// Sweeps `Applying.settle_deadline` and `Settling.quiet_until` against `now` (`TDD.md §6.3 B`).
     pub fn expire_deadlines(&mut self, now: SimInstant) -> GeometryDeadlineEffects {
+        self.expire_configures(now, false)
+    }
+
+    pub(crate) fn expire_configures(
+        &mut self,
+        now: SimInstant,
+        silent_expiry: bool,
+    ) -> GeometryDeadlineEffects {
         let mut effects = GeometryDeadlineEffects::default();
         for (&handle, entry) in &mut self.windows {
             match &mut entry.state {
@@ -888,7 +916,6 @@ impl GeometryEchoFsm {
                     ..
                 } if now >= *settle_deadline => {
                     let req = *req_rect;
-                    let obs = last_observed_rect.unwrap_or(req);
                     if *observed_matched && *worker_acked {
                         entry.state = GeometryState::Idle {
                             last_expected_rect: Some(req),
@@ -897,6 +924,14 @@ impl GeometryEchoFsm {
                     } else {
                         *mismatch_count = mismatch_count.saturating_add(1);
                         if *mismatch_count >= CLAMP_MISMATCH_THRESHOLD {
+                            if silent_expiry && last_observed_rect.is_none() {
+                                entry.state = GeometryState::Idle {
+                                    last_expected_rect: None,
+                                };
+                                effects.exhausted_unobserved.push(handle);
+                                continue;
+                            }
+                            let obs = last_observed_rect.unwrap_or(req);
                             let min_size = Size::new(obs.width.max(1), obs.height.max(1));
                             entry.state = GeometryState::Clamped {
                                 last_req_rect: req,

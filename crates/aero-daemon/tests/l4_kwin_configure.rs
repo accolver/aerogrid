@@ -1,0 +1,682 @@
+#![cfg(target_os = "linux")]
+#![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! Private `KWin` transport -> asynchronous Brain -> coordinator -> `PollCommands` (#124).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aero_backend_linux_wayland::detect::KDE_KWIN_BUS_NAME;
+use aero_backend_linux_wayland::kde::{
+    KWIN_BRIDGE_BUS_NAME, KWIN_BRIDGE_OBJECT_PATH, KdeBackend, KdeBackendConfig,
+};
+use aero_backend_linux_wayland::protocol::{
+    KWinCommand, KWinPollResponse, KWinShowMoveWire, WaylandMonitorWire,
+};
+use aero_config::{ParseOptions, TargetProfile, parse_config_str};
+use aero_core::Manageability;
+use aero_daemon::{
+    BrainConfig, DaemonBrain, FaultWalWriter, GeometryState, PendingCoordinatorOp, PlanCoordinator,
+    PlanCoordinatorConfig,
+};
+use aero_ipc::subscribe::SubscriberHub;
+use aero_platform::{
+    ApplyOutcome, Clock, CompiledKeymap, PlatformBackend, PlatformEvent, PlatformWindowHandle,
+    Rect, SimClock, WindowShowMoveOp,
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use zbus::Proxy;
+
+#[path = "../../aero-backend-linux-wayland/tests/support/mod.rs"]
+mod support;
+use support::PrivateDbus;
+
+const LIMIT: Duration = Duration::from_secs(8);
+
+struct Session {
+    backend: Arc<KdeBackend>,
+    brain: DaemonBrain,
+    clock: SimClock,
+    coordinator: Arc<PlanCoordinator>,
+    proxy: Proxy<'static>,
+    events: mpsc::Receiver<PlatformEvent>,
+    last: KWinPollResponse,
+    handles: Vec<PlatformWindowHandle>,
+}
+
+async fn poll(proxy: &Proxy<'_>, request: Value) -> KWinPollResponse {
+    let response: String = proxy
+        .call("PollCommands", &(request.to_string(),))
+        .await
+        .unwrap();
+    serde_json::from_str(&response).unwrap()
+}
+
+fn window(id: &str, pid: u32) -> Value {
+    json!({
+        "internal_id":id, "pid":pid, "resource_class":"konsole", "normal_window":true,
+        "frame":Rect::new(0,0,800,600)
+    })
+}
+
+impl Session {
+    async fn new(bus: &PrivateDbus, witness: bool) -> Self {
+        let client = bus.connect().await;
+        client.request_name(KDE_KWIN_BUS_NAME).await.unwrap();
+        let (tx, mut events) = mpsc::channel(64);
+        let mut cfg = KdeBackendConfig::new(CompiledKeymap::default());
+        cfg.include_system_lock_bus = false;
+        if !witness {
+            // Test Brain's deadlines independently of the real 250 ms reaper.
+            cfg.clock_origin = Some(Instant::now() + LIMIT);
+        }
+        let backend = KdeBackend::start(
+            cfg,
+            bus.connect().await,
+            Arc::new(move |ev| tx.try_send(ev).unwrap()),
+        )
+        .await
+        .unwrap();
+        let proxy = Proxy::new_owned(
+            client,
+            KWIN_BRIDGE_BUS_NAME,
+            KWIN_BRIDGE_OBJECT_PATH,
+            KWIN_BRIDGE_BUS_NAME,
+        )
+        .await
+        .unwrap();
+        let coordinator = Arc::new(PlanCoordinator::new(
+            backend.clone(),
+            Arc::new(FaultWalWriter::new()),
+            PlanCoordinatorConfig::default(),
+        ));
+        let clock = SimClock::new(10_000_000);
+        let screen = Rect::new(0, 0, 1920, 1080);
+        let monitor = WaylandMonitorWire {
+            id: "virtual".into(),
+            name: "virtual".into(),
+            is_primary: true,
+            rect: screen,
+            work_area: screen,
+            scale_factor: 1.0,
+        };
+        let profile = TargetProfile::LinuxKde;
+        let config = parse_config_str(
+            "config-version = 2\ndefault-root-container-orientation = 'horizontal'\n",
+            &ParseOptions {
+                active_profile: profile,
+                ..ParseOptions::default()
+            },
+        );
+        assert_eq!(config.errors, []);
+        let mut brain = DaemonBrain::new(
+            BrainConfig {
+                profile,
+                config: config.active_config().clone(),
+                explicit_config_path: None,
+                config_path: None,
+                initial_config_hash: None,
+                monitors: vec![monitor.to_monitor_info()],
+                read_only: false,
+                server_version_and_hash: "test".into(),
+                sync_plan_execution: false,
+            },
+            backend.clone(),
+            coordinator.clone(),
+            SubscriberHub::new(),
+            clock.now(),
+        );
+        let mut windows = vec![window("silent", 100)];
+        if witness {
+            windows.push(window("witness", 200));
+        }
+        let last = poll(
+            &proxy,
+            json!({"bridge_id":"script","batch_floor":0,
+            "monitors":[monitor],"windows":windows}),
+        )
+        .await;
+        let handles = loop {
+            let ev = events.recv().await.unwrap();
+            if let PlatformEvent::BridgeReconnected { live_windows, .. } = &ev {
+                assert_eq!(live_windows.len(), windows.len());
+                let handles = live_windows.iter().map(|w| w.handle).collect();
+                brain.push_platform_event(ev);
+                break handles;
+            }
+            brain.push_platform_event(ev);
+        };
+        brain.drain_all(clock.now());
+        Self {
+            backend,
+            brain,
+            clock,
+            coordinator,
+            proxy,
+            events,
+            last,
+            handles,
+        }
+    }
+
+    async fn enqueue(&mut self) {
+        for op in self.brain.take_pending_coordinator_ops() {
+            match op {
+                PendingCoordinatorOp::PruneAllHidden {
+                    wal_seq,
+                    monitors,
+                    now_ms,
+                } => {
+                    self.coordinator
+                        .clone()
+                        .prune_all_hidden_async(wal_seq, monitors, now_ms)
+                        .await;
+                }
+                PendingCoordinatorOp::ExecutePlan(packet) => assert_eq!(
+                    self.coordinator
+                        .clone()
+                        .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+                        .await,
+                    []
+                ),
+                _ => panic!("unexpected coordinator operation"),
+            }
+        }
+    }
+
+    async fn push(&self, seq: u64, events: Value) {
+        let batch = json!({"bridge_id":"script","daemon_epoch":self.last.daemon_epoch,
+            "batch_seq":seq,"events":events});
+        assert!(
+            self.proxy
+                .call::<_, _, bool>("PushEventBatch", &(batch.to_string(),))
+                .await
+                .unwrap()
+        );
+    }
+
+    async fn next_poll(&mut self) {
+        self.last = poll(
+            &self.proxy,
+            json!({"bridge_id":"script",
+            "daemon_epoch":self.last.daemon_epoch,"last_ack_seq":self.last.seq}),
+        )
+        .await;
+        assert!(!self.last.superseded);
+    }
+
+    fn outcomes(&mut self) -> Vec<ApplyOutcome> {
+        let mut outcomes = Vec::new();
+        while let Ok(ev) = self.events.try_recv() {
+            if let PlatformEvent::ApplyOutcome { outcome, .. } = ev {
+                outcomes.push(outcome);
+            }
+        }
+        outcomes
+    }
+
+    async fn dispatch(&mut self) -> Vec<KWinShowMoveWire> {
+        self.enqueue().await;
+        let request = json!({"bridge_id":"script","daemon_epoch":self.last.daemon_epoch,
+            "last_ack_seq":self.last.seq});
+        let reply = poll(&self.proxy, request.clone()).await;
+        assert!(!reply.superseded && !reply.resync_required && reply.seq > self.last.seq);
+        assert_eq!(
+            poll(&self.proxy, request).await,
+            reply,
+            "unacked replay changed"
+        );
+        self.last = reply;
+        self.last
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                KWinCommand::ShowAndMove { ops } => Some(ops.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn overflow_snapshot_preserves_acked_suffix_but_replacement_retires_it() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        for epoch in 1..=256 {
+            s.backend.request_full_refresh(epoch);
+        }
+        s.enqueue().await;
+        s.next_poll().await;
+        assert!(s.last.resync_required);
+        let op = s
+            .last
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                KWinCommand::ShowAndMove { ops } => ops.first().cloned(),
+                _ => None,
+            })
+            .unwrap();
+        s.backend.request_full_refresh(257);
+        s.next_poll().await;
+        assert!(!s.last.resync_required);
+        let frame = json!({"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":op.tx_gen,"observed_rect":op.target_rect});
+        let windows = [window("silent", 100)];
+        s.push(
+            1,
+            json!([{"type":"FullSnapshot","monitors":[],"windows":windows},frame]),
+        )
+        .await;
+        assert_eq!(
+            s.outcomes(),
+            [ApplyOutcome::Applied {
+                handle: s.handles[0],
+                tx_gen: op.tx_gen,
+                observed_rect: op.target_rect
+            }]
+        );
+        s.brain.expire_deadlines(s.clock.advance_ms(500));
+        let retry = s.dispatch().await.remove(0);
+        s.last = poll(
+            &s.proxy,
+            json!({"bridge_id":"script","batch_floor":2,
+            "monitors":[],"windows":windows}),
+        )
+        .await;
+        s.push(
+            3,
+            json!([{"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":retry.tx_gen,"observed_rect":retry.target_rect},
+            {"type":"WindowGone","internal_id":"silent","tx_gen":retry.tx_gen}]),
+        )
+        .await;
+        assert_eq!(s.outcomes(), []);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn restore_retires_old_move_without_consuming_new_fullscreen_readback() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        let first = s.dispatch().await.remove(0);
+        let backend = s.backend.clone();
+        let restore =
+            tokio::task::spawn_blocking(move || backend.restore_all_windows_blocking(&[], LIMIT));
+        s.next_poll().await;
+        let [KWinCommand::RestoreAll { token }] = s.last.commands.as_slice() else {
+            panic!("missing RestoreAll: {:?}", s.last);
+        };
+        let token = *token;
+        s.push(
+            1,
+            json!([{"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":first.tx_gen,"observed_rect":first.target_rect}]),
+        )
+        .await;
+        assert_eq!(s.outcomes(), []);
+        let handle = s.handles[0];
+        let tx_gen = first.tx_gen + 1;
+        s.backend.dispatch_show_and_move(
+            2,
+            vec![WindowShowMoveOp {
+                handle,
+                tx_gen,
+                topology_epoch: 1,
+                unhide: true,
+                target_rect: first.target_rect,
+                is_floating: false,
+                is_native_fullscreen: true,
+                cross_dpi_move: false,
+            }],
+        );
+        s.next_poll().await;
+        let observed_rect = Rect::new(0, 0, 1600, 900);
+        s.push(
+            2,
+            json!([{"type":"RestoreSummary","token":token,"restored":1,"failed":0},
+            {"type":"FrameApplied","internal_id":"silent","tx_gen":tx_gen,
+                "observed_rect":observed_rect}]),
+        )
+        .await;
+        assert_eq!(restore.await.unwrap().restored, 1);
+        assert_eq!(
+            s.outcomes(),
+            [ApplyOutcome::Applied {
+                handle,
+                tx_gen,
+                observed_rect
+            }]
+        );
+        s.push(
+            3,
+            json!([{"type":"WindowGeometryObserved","internal_id":"silent",
+            "rect":observed_rect}]),
+        )
+        .await;
+        assert!(matches!(s.events.recv().await,
+            Some(PlatformEvent::ConfigureGeometryObserved {tx_gen: captured, ..})
+                if captured == tx_gen));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tagged_commit_after_silent_retry_sweep_is_not_a_clamp() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, true).await;
+        let original = s.dispatch().await;
+        s.brain.expire_deadlines(s.clock.advance_ms(500));
+        let ops = s.dispatch().await;
+        let silent = ops.iter().find(|op| op.internal_id == "silent").unwrap();
+        let witness = ops.iter().find(|op| op.internal_id == "witness").unwrap();
+        assert!(original.iter().all(|op| op.tx_gen < silent.tx_gen));
+        assert!(s.handles[0] < s.handles[1]);
+        let old = Rect::new(0, 0, 800, 600);
+        s.push(
+            1,
+            json!([{"type":"FrameApplied","internal_id":"witness",
+            "tx_gen":witness.tx_gen,"observed_rect":old}]),
+        )
+        .await;
+        // A divergent sibling marks the end of this retry's 250 ms sweep.
+        loop {
+            let ev = s.events.recv().await.unwrap();
+            if let PlatformEvent::ApplyOutcome { outcome, .. } = ev {
+                assert_eq!(
+                    outcome,
+                    ApplyOutcome::Applied {
+                        handle: s.handles[1],
+                        tx_gen: witness.tx_gen,
+                        observed_rect: old
+                    }
+                );
+                break;
+            }
+        }
+        s.push(
+            2,
+            json!([{"type":"WindowGeometryObserved","internal_id":"silent",
+            "tx_gen":silent.tx_gen,"rect":silent.target_rect}]),
+        )
+        .await;
+        while let Ok(ev) = s.events.try_recv() {
+            s.brain.push_platform_event(ev);
+        }
+        s.brain.drain_all(s.clock.advance_ms(300));
+        s.brain.expire_deadlines(s.clock.advance_ms(200));
+        let state = s.brain.geometry_fsm().state(s.handles[0]);
+        assert!(
+            matches!(state,Some(GeometryState::Idle {last_expected_rect: Some(r)})
+            if *r == silent.target_rect),
+            "{state:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn silent_kwin_expiry_does_not_confirm_the_target() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, true).await;
+        let ack = s.last.seq;
+        let ops = s.dispatch().await;
+        assert_eq!(ops.len(), 2);
+        let silent = ops.iter().find(|o| o.internal_id == "silent").unwrap();
+        let witness = ops.iter().find(|o| o.internal_id == "witness").unwrap();
+        assert!(!silent.is_native_fullscreen && !witness.is_native_fullscreen);
+        let old = Rect::new(0, 0, 800, 600);
+        assert_ne!(silent.target_rect, old);
+        assert_ne!(witness.target_rect, old);
+        // Both expectations share one deadline. The reaper visits the silent
+        // handle first, so the divergent witness fences the sweep without sleeps.
+        assert!(s.handles[0] < s.handles[1]);
+        s.push(
+            1,
+            json!([{"type":"FrameApplied","internal_id":"witness",
+                "tx_gen":witness.tx_gen,"observed_rect":old}]),
+        )
+        .await;
+        let mut outcomes = Vec::new();
+        loop {
+            let ev = s.events.recv().await.unwrap();
+            if let PlatformEvent::ApplyOutcome {
+                outcome: outcome @ ApplyOutcome::Applied { handle, .. },
+                ..
+            } = &ev
+            {
+                outcomes.push(outcome.clone());
+                if *handle == s.handles[1] {
+                    break;
+                }
+            }
+            s.brain.push_platform_event(ev);
+        }
+        s.brain.drain_all(s.clock.now());
+        let state = s.brain.geometry_fsm().state(s.handles[0]);
+        assert_eq!(
+            outcomes,
+            [ApplyOutcome::Applied {
+                handle: s.handles[1],
+                tx_gen: witness.tx_gen,
+                observed_rect: old
+            }],
+            "silent Brain state: {state:?}"
+        );
+        assert!(
+            matches!(state, Some(GeometryState::Applying { worker_acked:false,
+            last_observed_rect:None, expected_gen, .. }) if *expected_gen == silent.tx_gen)
+        );
+        let replay = poll(
+            &s.proxy,
+            json!({"bridge_id":"script",
+            "daemon_epoch":s.last.daemon_epoch,"last_ack_seq":ack}),
+        )
+        .await;
+        assert_eq!(replay, s.last);
+        s.push(
+            2,
+            json!([{"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":silent.tx_gen,"observed_rect":silent.target_rect}]),
+        )
+        .await;
+        while let Ok(ev) = s.events.try_recv() {
+            assert!(!matches!(ev, PlatformEvent::ApplyOutcome { .. }), "{ev:?}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn buffered_kwin_frames_cannot_settle_a_later_move_in_the_same_poll() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        s.enqueue().await;
+        s.brain.expire_deadlines(s.clock.advance_ms(500));
+        let ops = s.dispatch().await;
+        let [first, retry] = ops.as_slice() else {
+            panic!("unexpected poll: {ops:?}")
+        };
+        assert!(retry.tx_gen > first.tx_gen);
+        let sample = |tx_gen: u64| {
+            json!({"type":"WindowGeometryObserved",
+            "internal_id":"silent","rect":retry.target_rect,"tx_gen":tx_gen})
+        };
+        s.push(1, json!([sample(0), sample(first.tx_gen)])).await;
+        while let Ok(ev) = s.events.try_recv() {
+            assert!(
+                !matches!(
+                    ev,
+                    PlatformEvent::WindowGeometryObserved { .. }
+                        | PlatformEvent::ConfigureGeometryObserved { .. }
+                        | PlatformEvent::ApplyOutcome { .. }
+                ),
+                "{ev:?}"
+            );
+        }
+        s.push(2, json!([sample(retry.tx_gen)])).await;
+        assert_eq!(
+            s.outcomes(),
+            [ApplyOutcome::Applied {
+                handle: s.handles[0],
+                tx_gen: retry.tx_gen,
+                observed_rect: retry.target_rect
+            }]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retry_staged_before_coordinator_rejects_old_native_sample() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        let first = s.dispatch().await.remove(0);
+        s.brain.expire_deadlines(s.clock.advance_ms(500));
+        // Brain has staged the retry; the backend still owns the first offer.
+        s.push(
+            1,
+            json!([{"type":"WindowGeometryObserved","internal_id":"silent",
+            "rect":Rect::new(0,0,800,600),"tx_gen":first.tx_gen}]),
+        )
+        .await;
+        while let Ok(ev) = s.events.try_recv() {
+            s.brain.push_platform_event(ev);
+        }
+        s.brain.drain_all(s.clock.now());
+        assert!(matches!(
+            s.brain.geometry_fsm().state(s.handles[0]),
+            Some(GeometryState::Applying {
+                last_observed_rect: None,
+                ..
+            })
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn late_current_gone_is_authoritative_after_silent_exhaustion() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        s.dispatch().await;
+        s.brain.expire_deadlines(s.clock.advance_ms(500));
+        let retry = s.dispatch().await.remove(0);
+        let screen = Rect::new(0, 0, 1920, 1080);
+        s.push(
+            1,
+            json!([{"type":"MonitorsChanged","monitors":[{
+            "id":"virtual","name":"virtual","is_primary":true,"rect":screen,
+            "work_area":screen,"scale_factor":1.0}]}]),
+        )
+        .await;
+        while let Ok(ev) = s.events.try_recv() {
+            s.brain.push_platform_event(ev);
+        }
+        s.brain.drain_all(s.clock.now());
+        assert!(
+            s.brain
+                .take_pending_async_plans()
+                .iter()
+                .all(|p| p.plan.show_and_move.is_empty())
+        );
+        s.brain.expire_deadlines(s.clock.advance_ms(500));
+        let h = s.handles[0];
+        assert!(s.brain.world().window_by_handle(h).is_some());
+        s.push(
+            2,
+            json!([{"type":"WindowGone","internal_id":"silent","tx_gen":retry.tx_gen}]),
+        )
+        .await;
+        while let Ok(ev) = s.events.try_recv() {
+            s.brain.push_platform_event(ev);
+        }
+        s.brain.drain_all(s.clock.now());
+        assert!(s.brain.world().window_by_handle(h).is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn queued_kwin_retry_rejects_pre_offer_feedback() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        let first = s.dispatch().await.remove(0);
+        s.brain.expire_deadlines(s.clock.advance_ms(500));
+        s.enqueue().await;
+        let geom = json!({"type":"WindowGeometryObserved","internal_id":"silent",
+            "rect":first.target_rect,"left_mouse_down":false});
+        let gone = json!({"type":"WindowGone","internal_id":"silent","tx_gen":first.tx_gen});
+        s.push(1,json!([geom,gone,{"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":first.tx_gen,"observed_rect":first.target_rect}])).await;
+        while let Ok(ev) = s.events.try_recv() {
+            assert!(!matches!(ev, PlatformEvent::WindowGeometryObserved { .. }
+                | PlatformEvent::ConfigureGeometryObserved { .. }
+                | PlatformEvent::ApplyOutcome { .. }), "{ev:?}");
+        }
+        let retry = s.dispatch().await.remove(0);
+        assert!(retry.tx_gen > first.tx_gen);
+        s.push(2,json!([gone,geom,{"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":retry.tx_gen,"observed_rect":retry.target_rect}])).await;
+        let mut outcomes = Vec::new();
+        while let Ok(ev) = s.events.try_recv() {
+            if let PlatformEvent::ApplyOutcome { outcome,.. } = &ev {
+                outcomes.push(outcome.clone());
+            }
+            s.brain.push_platform_event(ev);
+        }
+        assert_eq!(outcomes,[ApplyOutcome::Applied {handle:s.handles[0],
+            tx_gen:retry.tx_gen, observed_rect:retry.target_rect}]);
+        s.brain.drain_all(s.clock.now());
+        s.brain.expire_deadlines(s.clock.advance_ms(500));
+        assert!(matches!(s.brain.geometry_fsm().state(s.handles[0]),
+            Some(GeometryState::Idle {last_expected_rect:Some(rect)}) if *rect == retry.target_rect));
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn silent_kwin_deadlines_do_not_invent_a_clamp() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        let first = s.dispatch().await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].target_rect, Rect::new(0, 0, 1920, 1080));
+        s.brain.expire_deadlines(s.clock.advance_ms(500));
+        let retry = s.dispatch().await;
+        assert_eq!(retry.len(), 1);
+        assert!(retry[0].tx_gen > first[0].tx_gen);
+        assert_eq!(retry[0].target_rect, first[0].target_rect);
+        s.brain.expire_deadlines(s.clock.advance_ms(500));
+        let handle = s.handles[0];
+        let key = s.brain.world().window_by_handle(handle).unwrap();
+        assert_eq!(
+            s.brain.world().windows()[key].manageability,
+            Manageability::Managed,
+            "silent Brain state: {:?}",
+            s.brain.geometry_fsm().state(handle)
+        );
+        assert!(s.brain.take_pending_async_plans().is_empty());
+    })
+    .await
+    .unwrap();
+}
