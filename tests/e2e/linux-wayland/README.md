@@ -39,6 +39,21 @@ This directory provides reproducible headless verification for `aero-backend-lin
    Each invocation creates two native top levels in one fixture process.
    Missing prerequisites or a bridge that fails to load fail the test.
 
+   **Interrupt a show before native dispatch ([#35](https://github.com/accolver/aerogrid/issues/35)):**
+   ```bash
+   cargo build --release --locked --bin aerospaced --bin aerospace
+   AEROGRID_MID_SHOW=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   ```
+   Move one GTK window to workspace 2 and keep its sibling visible. On
+   `enable off`, the disposable bridge drops the newer `ShowAndMove` for
+   the owned hide and subsequent commands, leaving socket reads and EOF
+   handling active. Kill only after observing that generation on the same
+   stream, a minimized target and its sole `WaylandMinimize` journal entry.
+   Require the real disconnect timer to arm and fire, both native frames
+   to survive exactly, and zero control position, size or minimize signals
+   since the sibling expanded. The one-entry journal must remain byte-identical
+   after SIGKILL: compositor recovery does not write daemon storage.
+
    `AEROGRID_GESTURES=1` runs a separate single-output GTK 3 scenario for
    [#42](https://github.com/accolver/aerogrid/issues/42). The disposable
    observer drives Clutter virtual devices in the new headless Shell only.

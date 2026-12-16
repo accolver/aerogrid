@@ -282,6 +282,9 @@ outer.bottom = 8
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
             raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
+        if not mac and not kde and os.getenv("AEROGRID_MID_SHOW") == "1":
+            from gnome_mid_show import interrupt
+            return interrupt(before, manager, fixture, wal, snapshot, query, wait, children)
         if budget == "1":
             from wayland_budgets import measure
             measure(work, manager, [fixture], cli, query, before, kde, checkpoints)

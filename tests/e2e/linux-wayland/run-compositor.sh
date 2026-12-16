@@ -16,6 +16,13 @@ esac
 bin="$PWD/target/debug"
 limit=120
 width=1280
+if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
+    [[ $1 == gnome && ${AEROGRID_MIXED:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
+        ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_BUDGETS:-0} == 0 &&
+        ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 ]]
+    bin="$PWD/target/release"
+    export AEROGRID_GNOME_TRACE=0
+fi
 if [[ ${AEROGRID_BUDGETS:-0} != 0 ]]; then
     [[ ( $AEROGRID_BUDGETS == 1 || $AEROGRID_BUDGETS == loaded || $AEROGRID_BUDGETS == loaded-live ) &&
         $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
@@ -57,7 +64,7 @@ if [[ $# == 1 ]]; then
     exit
 fi
 [[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
-if [[ ${AEROGRID_GESTURES:-0} == 1 ]]; then
+if [[ ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
     root=${XDG_RUNTIME_DIR%/run}
     [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && $GSETTINGS_BACKEND == keyfile &&
@@ -72,6 +79,12 @@ export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
 export AEROSPACE_SOCKET="$XDG_RUNTIME_DIR/aerospace-rs/s.sock"
 "$bin/aerospaced" --install-bridge "$1"
 if [[ $1 == gnome ]]; then
+if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
+    bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
+    grep -Fxq '                        this._recoverAllHiddenSync();' "$bridge"
+    sed -i 's/^                        this\._recoverAllHiddenSync();$/                        this._timerRestored = this._recoverAllHiddenSync();/' "$bridge"
+    cat tests/e2e/linux-wayland/mid-show.js >> "$bridge"
+fi
 if [[ ${AEROGRID_MINIMIZE_REFRESH:-0} == 1 ]]; then
     # Fault injection only in the disposable installed copy. Replace native
     # minimize deltas with a same-stream Hello, never a bridge restart.
