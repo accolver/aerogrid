@@ -994,6 +994,144 @@ async fn read_command(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Da
     serde_json::from_str(&line).unwrap()
 }
 
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
+    use aero_platform::{CommandToken, PlatformError, RpcPayload};
+    use std::sync::{OnceLock, Weak};
+
+    let bus = PrivateDbus::start().await;
+    let shell = bus.connect().await;
+    let name = "io.aerogrid.test.Replay";
+    shell.request_name(name).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let map = |mode: &str| CompiledKeymap {
+        mode: mode.into(),
+        bindings: vec![],
+    };
+    let tray = |workspace: &str| TrayMenuState {
+        active_workspace: workspace.into(),
+        ..TrayMenuState::default()
+    };
+    let mut cfg = GnomeBackendConfig::new(dir.path().join("state"), map("main"));
+    cfg.expected_shell_bus_name = name.into();
+    cfg.include_system_lock_bus = false;
+    let owner = Arc::new(OnceLock::<Weak<GnomeBackend>>::new());
+    let weak = Arc::clone(&owner);
+    let (sink, mut events) = tokio::sync::mpsc::channel(16);
+    let backend = GnomeBackend::start(
+        cfg,
+        bus.connect().await,
+        Arc::new(move |ev| {
+            if matches!(&ev, PlatformEvent::BridgeReconnected { gnome: Some(s), .. } if s.epoch == 1)
+            {
+                let backend = weak.get().unwrap().upgrade().unwrap();
+                backend.update_tray_state(tray("new"));
+                backend.set_active_bindings_async(CommandToken(41), "live", Arc::new(map("live")));
+            }
+            let _ = sink.try_send(ev);
+        }),
+    )
+    .unwrap();
+    owner.set(Arc::downgrade(&backend)).unwrap();
+    backend.update_tray_state(tray("old"));
+    let hello = b"{\"type\":\"Hello\",\"protocol_version\":1}\n";
+    let mut peer = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    peer.write_all(hello).await.unwrap();
+    assert!(matches!(
+        read_command(&mut peer).await,
+        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+    ));
+    let mut wire = Vec::new();
+    for _ in 0..2 {
+        let DaemonToGnomeBridge::UpdateTrayState { state } = read_command(&mut peer).await else {
+            panic!("expected tray state");
+        };
+        let DaemonToGnomeBridge::SetBindings { token, mode, .. } = read_command(&mut peer).await
+        else {
+            panic!("expected bindings");
+        };
+        wire.push((state.active_workspace, token, mode));
+    }
+    assert_eq!(
+        wire,
+        [
+            ("old".into(), 0, "main".into()),
+            ("new".into(), 41, "live".into())
+        ]
+    );
+    // No yield on this current-thread runtime: fill exactly the bounded
+    // queue while token 41 is still awaiting the bridge's reply.
+    for epoch in 0..256 {
+        backend.request_full_refresh(epoch);
+    }
+    backend.set_active_bindings_async(CommandToken(42), "latest", Arc::new(map("latest")));
+    for i in 0..256 {
+        assert!(
+            matches!(read_command(&mut peer).await, DaemonToGnomeBridge::RequestFullRefresh { epoch } if epoch == i)
+        );
+    }
+    peer.write_all(b"{\"type\":\"BindingsResult\",\"token\":41,\"mode\":\"live\",\"ok\":true}\n")
+        .await
+        .unwrap();
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    assert!(matches!(
+        next().await,
+        PlatformEvent::RpcResult {
+            token: CommandToken(42),
+            result: Err(PlatformError::BridgeDisconnected),
+            ..
+        }
+    ));
+    assert!(
+        matches!(next().await, PlatformEvent::RpcResult { token: CommandToken(41), result: Ok(RpcPayload::BindingsApplied { mode, .. }), .. } if mode == "live")
+    );
+
+    let mut replacement = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    replacement.write_all(hello).await.unwrap();
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeDragCancelled { .. }
+    ));
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    assert!(matches!(
+        read_command(&mut replacement).await,
+        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+    ));
+    assert!(
+        matches!(read_command(&mut replacement).await, DaemonToGnomeBridge::UpdateTrayState { state } if state == tray("new"))
+    );
+    assert!(
+        matches!(read_command(&mut replacement).await, DaemonToGnomeBridge::SetBindings { token: 0, mode, .. } if mode == "latest")
+    );
+    replacement
+        .write_all(b"{\"type\":\"Hello\",\"protocol_version\":1,\"is_reconnect\":false}\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    backend.request_full_refresh(999);
+    assert!(matches!(
+        read_command(&mut replacement).await,
+        DaemonToGnomeBridge::RequestFullRefresh { epoch: 999 }
+    ));
+    backend.shutdown();
+}
+
 struct MockKWinScripting {
     loaded: Arc<Mutex<Vec<(String, String)>>>,
     unloaded: Arc<Mutex<Vec<String>>>,
