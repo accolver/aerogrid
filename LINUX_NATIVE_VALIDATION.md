@@ -126,6 +126,47 @@ Independent review requested a real actor test in addition to simulated
 deadlines: the Unix socket test withholds binding feedback until timeout,
 checks mode rollback and then restores feedback for successful commands.
 
+### Hosted recurrence at `ce570d2c47191c826c8e4d8a578cba7a5cb7374a`
+
+**FAIL** [Ubuntu verification](https://github.com/accolver/aerogrid/actions/runs/49740622023/job/153228379353):
+13/15 Xvfb tests passed. On churn turn 0 both tiles and the control were
+visible with correct geometry, but the journal at sequence 5 already listed
+the control. The fullscreen collision test also found a visible client with
+its expected entry at sequence 5. A journal entry alone cannot prove hide
+dispatch. L3 passed. Locally, 100/100 debug pairs passed (four concurrent
+invocations of `taskset -c 0 <test-executable> workspace_churn
+fullscreen_recovers --test-threads=2`). The hosted trigger remains open.
+
+### KWin stream isolation [PR #68](https://github.com/accolver/aerogrid/pull/68) `edc31aeb0baa682b677ac1a79207743cc7c54210`
+
+Separate branch based on `561cf3e`. Reproduced stale feedback, delayed poll
+takeover, and replay of a retired snapshot over private D-Bus. After fixes,
+`dbus-run-session -- cargo test -p aero-backend-linux-wayland --test dbus_integration`
+passed 6/6 including a queued-command control. Independent review identified
+the snapshot replay and confirmed the fix. Workspace, security and dependency
+gates passed. `bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh`
+passed with isolated ESLint and shexli tools (`PYTHONPATH=/tmp/opencode/ag-shexli`
+required locally); qmllint unavailable. Both [push](https://github.com/accolver/aerogrid/actions/runs/49741699384/job/153231673352)
+and [PR](https://github.com/accolver/aerogrid/actions/runs/49741724401/job/153231753065)
+KWin jobs confirmed both original GTK frames after SIGKILL, 4/4 trials.
+
+### Failed-prune crash point `6e11979`
+
+PASS `cargo xtask check`, `cargo xtask security`, `cargo machete` and
+`cargo test --release --locked -p aero-daemon --test l5_linux_x11_e2e`
+(16/16). PASS 100/100 runs of `taskset -c 0,1 <release-test-executable>
+x11_crash_after_failed_prune` with four concurrent processes. Two clients
+were mapped before startup. After adoption, hide and show, a reserved second
+temporary file blocked one prune. Inotify observed the third create, and
+the verified journal retained exactly one entry. After SIGKILL the watchdog
+removed the journal without unmapping, rewriting state or moving either
+visible client. Review rejected a synchronous stderr diagnostic; the final
+test uses no production instrumentation. Replacement interruption remains open.
+
+The `ce570d2` 24-hour campaign started with `AEROGRID_X11_SOAK_SECONDS=86400
+cargo test --release --locked -p aero-daemon --test l5_linux_x11_e2e
+workspace_churn -- --nocapture`. No completed result yet.
+
 ## Historical endurance
 
 `2b19690` (older than baseline), `AEROGRID_X11_SOAK_SECONDS=86400 cargo test
