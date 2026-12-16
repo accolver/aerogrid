@@ -15,15 +15,21 @@ case "${AEROGRID_TOOLKIT:-gtk}" in
 esac
 bin="$PWD/target/debug"
 limit=120
+width=1280
 if [[ ${AEROGRID_BUDGETS:-0} != 0 ]]; then
-    [[ $AEROGRID_BUDGETS == 1 && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+    [[ ( $AEROGRID_BUDGETS == 1 || $AEROGRID_BUDGETS == loaded || $AEROGRID_BUDGETS == loaded-live ) &&
+        $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
         ${AEROGRID_KWIN_EXISTING:-0} == 0 ]] || {
-        echo 'Set AEROGRID_BUDGETS=1 alone with the default GTK fixture' >&2
+        echo 'Set AEROGRID_BUDGETS=1, loaded or loaded-live alone with the GTK fixture' >&2
         exit 2
     }
     bin="$PWD/target/release"
     limit=240
+    if [[ $AEROGRID_BUDGETS == loaded* ]]; then
+        width=8016
+        limit=360
+    fi
 fi
 if [[ $# == 1 ]]; then
     work=$(mktemp -d /tmp/aerogrid-test.XXXXXXXX)
@@ -88,7 +94,7 @@ else
     gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
 fi
 gsettings set org.gnome.desktop.interface enable-animations false
-outputs=(--virtual-monitor 1280x800)
+outputs=(--virtual-monitor "${width}x800")
 if [[ ${AEROGRID_MIXED:-0} != 0 ]]; then
     case "$AEROGRID_MIXED" in
         1|occupied|pending) ;;
@@ -122,7 +128,7 @@ EOF
     fi
     export KWIN_COMPOSE=Q QT_QUICK_BACKEND=software
     kwin_wayland --version
-    kwin_wayland --virtual --width 1280 --height 800 --no-lockscreen --socket aerogrid-test \
+    kwin_wayland --virtual --width "$width" --height 800 --no-lockscreen --socket aerogrid-test \
         >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
 fi
 shell_pid=$!

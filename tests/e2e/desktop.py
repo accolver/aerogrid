@@ -168,7 +168,12 @@ outer.bottom = 8
     children = []
     fixture = None
     checkpoints = {}
+    budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
     try:
+        if budget in ("loaded", "loaded-live"):
+            from wayland_budgets import adopt, launch, measure
+            if budget == "loaded":
+                clients, identities = launch(work, fixture_cmd, children, kde, wait)
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
@@ -212,6 +217,12 @@ outer.bottom = 8
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
             raise RuntimeError("unexpected active mode or config path")
         query("workspace", "1")
+        if budget in ("loaded", "loaded-live"):
+            if budget == "loaded-live":
+                clients, identities = launch(work, fixture_cmd, children, kde, wait)
+            before = adopt(work, identities, children, query, kde, wait)
+            measure(work, manager, clients, cli, query, before, kde, checkpoints)
+            return
         if not existing:
             fixture = subprocess.Popen(fixture_cmd)
             children.append(fixture)
@@ -270,19 +281,9 @@ outer.bottom = 8
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
             raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
-        if not mac and os.environ.get("AEROGRID_BUDGETS") == "1":
+        if budget == "1":
             from wayland_budgets import measure
-            try:
-                measure(work, manager, fixture, cli, query, before, kde, checkpoints)
-            except Exception:
-                # Preserve evidence before fixture teardown prunes the journal.
-                (work / "budget-checkpoints.json").write_text(json.dumps(checkpoints))
-                if wal.exists():
-                    (work / "budget-journal.json").write_bytes(wal.read_bytes())
-                # KWin already retains every report in shell.log.
-                if report.exists():
-                    (work / "budget-native.json").write_bytes(report.read_bytes())
-                raise
+            measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
             return
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
@@ -462,6 +463,14 @@ outer.bottom = 8
                 data if (data := snapshot()) and len(data["outputs"]) == 2 else None), children)
             wait("same recovered frames after re-enabling 2x output", restored, children)
     except Exception:
+        if budget in ("1", "loaded", "loaded-live"):
+            # Preserve evidence before fixture teardown prunes the journal.
+            (work / "budget-checkpoints.json").write_text(json.dumps(checkpoints))
+            if wal.exists():
+                (work / "budget-journal.json").write_bytes(wal.read_bytes())
+            # KWin already retains every report in shell.log.
+            if report.exists():
+                (work / "budget-native.json").write_bytes(report.read_bytes())
         if not mac and not kde and fixture is not None:
             try:
                 save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints)
