@@ -155,15 +155,27 @@ async fn minimize_quarantine_blocks_client_mutations() {
         conn.configure_window(win, &ConfigureWindowAux::new().x(77).width(777_u32))
             .is_ok()
     );
+    request_fullscreen(&conn, root, win, &atoms);
+    command(&sock, &["debug-windows"]);
+    assert_eq!(read_geom(&conn, win), before);
+    assert_not_fullscreen(&conn, win, &atoms);
+    assert!(conn.destroy_window(win).is_ok_and(|c| c.check().is_ok()));
+    assert!(poll_until(TIMEOUT, || managed(&conn, root, &atoms, &[sentinel])).await);
+    daemon.send_sigterm();
+    assert!(poll_until(TIMEOUT, || daemon.try_wait().is_some_and(|s| s.success())).await);
+}
+
+fn request_fullscreen(conn: &RustConnection, root: Window, win: Window, atoms: &X11Atoms) {
     send_root_client_message(
-        &conn,
+        conn,
         root,
         win,
         atoms._NET_WM_STATE,
         [1, atoms._NET_WM_STATE_FULLSCREEN, 0, 1, 0],
     );
-    command(&sock, &["debug-windows"]);
-    assert_eq!(read_geom(&conn, win), before);
+}
+
+fn assert_not_fullscreen(conn: &RustConnection, win: Window, atoms: &X11Atoms) {
     let reply = conn
         .get_property(false, win, atoms._NET_WM_STATE, AtomEnum::ATOM, 0, 64)
         .unwrap_or_else(|e| panic!("{e}"))
@@ -174,10 +186,6 @@ async fn minimize_quarantine_blocks_client_mutations() {
             .value32()
             .is_some_and(|mut flags| flags.any(|a| a == atoms._NET_WM_STATE_FULLSCREEN))
     );
-    assert!(conn.destroy_window(win).is_ok_and(|c| c.check().is_ok()));
-    assert!(poll_until(TIMEOUT, || managed(&conn, root, &atoms, &[sentinel])).await);
-    daemon.send_sigterm();
-    assert!(poll_until(TIMEOUT, || daemon.try_wait().is_some_and(|s| s.success())).await);
 }
 
 #[tokio::test]
@@ -531,14 +539,15 @@ async fn minimize_aborts_drag_even_on_marker_failure() {
             conn.ungrab_pointer(x11rb::CURRENT_TIME)
                 .is_ok_and(|c| c.check().is_ok())
         );
-        assert_eq!(
-            read_map_state(&conn, win),
-            if fail {
-                MapState::VIEWABLE
-            } else {
-                MapState::UNMAPPED
-            }
-        );
+        let expected_map = if fail {
+            MapState::VIEWABLE
+        } else {
+            MapState::UNMAPPED
+        };
+        assert_eq!(read_map_state(&conn, win), expected_map);
+        // Queue a real mutation before the sibling's drag request on the
+        // same connection. Neither quarantine nor minimization permits it.
+        request_fullscreen(&conn, root, win, &atoms);
         // A cancelled grab must neither swallow the next drag nor keep
         // suppressing layout writes. Never revive the failed adoption.
         begin(sibling);
@@ -556,6 +565,8 @@ async fn minimize_aborts_drag_even_on_marker_failure() {
         ));
         reconcile_sibling(&conn, sibling, &start).await;
         assert_eq!(read_geom(&conn, win), moved);
+        assert_eq!(read_map_state(&conn, win), expected_map);
+        assert_not_fullscreen(&conn, win, &atoms);
         assert!(matches!(
             rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
