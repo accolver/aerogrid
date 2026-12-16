@@ -63,12 +63,29 @@ def start(stack, *args, **kwargs):
 
 
 def ready(child):
-    if not select.select([child.stdout], [], [], 5)[0]:
-        raise RuntimeError("server startup timeout")
-    value = child.stdout.readline().decode().strip()
-    if not value:
-        raise RuntimeError("server startup failed")
-    return value
+    # Sole reader of each startup pipe. Read only available bytes: a readable
+    # pipe need not contain a newline, and fragments share one deadline.
+    deadline = time.monotonic() + 5
+    limit = 4096
+    fd = child.stdout.fileno()
+    line = bytearray()
+    while len(line) <= limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise RuntimeError("server startup timeout")
+        chunk = os.read(fd, limit + 1 - len(line))
+        if time.monotonic() >= deadline:
+            raise RuntimeError("server startup timeout")
+        if not chunk:
+            raise RuntimeError("server startup failed")
+        data, newline, _ = chunk.partition(b"\n")
+        line.extend(data)
+        if newline:
+            value = line.decode().strip()
+            if not value:
+                raise RuntimeError("server startup failed")
+            return value
+    raise RuntimeError("server startup too long")
 
 
 def check_rejection(x):

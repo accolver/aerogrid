@@ -1,10 +1,14 @@
-"""Private Xvfb isolation and property snapshot regressions (#111, #114)."""
+"""Private Xvfb isolation, readiness and property regressions (#111, #114, #120)."""
 
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import signal
 import socket
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +16,51 @@ from Xlib import X, error
 
 import browser
 from browser import isolate, property_snapshot
+
+
+class StartupReadiness(unittest.TestCase):
+    def test_partial_line_deadline(self):
+        # Keep stdout open even after a second fragment. The child's alarm
+        # bounds the regression if ready() blocks waiting for a newline.
+        writer = """
+import os, signal
+os.write(1, b'unix:')
+signal.signal(signal.SIGALRM, lambda *_: os.write(1, b'path='))
+signal.alarm(3)
+signal.pause()
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.alarm(6)
+signal.pause()
+"""
+        with ExitStack() as stack:
+            child = browser.start(stack, sys.executable, "-I", "-c", writer,
+                                  stdout=subprocess.PIPE, env={})
+            started = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "server startup timeout"):
+                browser.ready(child)
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 5)
+            self.assertLess(elapsed, 7)
+            self.assertIsNone(child.poll())
+        self.assertEqual(child.returncode, -signal.SIGTERM)
+        self.assertTrue(child.stdout.closed)
+
+    def test_line_limits(self):
+        for data, failure in (("", "failed"), ("42", "failed"), (" \n", "failed"),
+                              ("x" * 4097, "too long"), ("x" * 4097 + "\n", "too long"),
+                              ("x" * 4096 + "\n", None)):
+            with self.subTest(length=len(data), newline=data.endswith("\n")):
+                with ExitStack() as stack:
+                    child = browser.start(stack, sys.executable, "-I", "-c",
+                                          "import sys; sys.stdout.write(sys.argv[1])", data,
+                                          stdout=subprocess.PIPE, env={})
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, "server startup " + failure):
+                            browser.ready(child)
+                    else:
+                        self.assertEqual(browser.ready(child), data[:-1])
+                self.assertIsNotNone(child.returncode)
+                self.assertTrue(child.stdout.closed)
 
 
 class BrowserIsolation(unittest.TestCase):
@@ -60,6 +109,8 @@ class BrowserIsolation(unittest.TestCase):
             with ExitStack() as resources:
                 x = isolate(resources, Path(directory))
                 x.sync()
+                self.assertTrue(os.environ["DBUS_SESSION_BUS_ADDRESS"].startswith("unix:"))
+                self.assertTrue(all(child.poll() is None for child in children))
 
         self.assertEqual(len(children), 1 if failure in ("Xvfb", "probe") else 2)
         if failure != "Xvfb":
