@@ -57,7 +57,7 @@ def package(source, work, version):
     for name in ("packaging", "bridges", "target"):
         (build / name).symlink_to(source / name)
     shutil.copytree(source / "packaging/linux/debian", build / "debian")
-    # The repository ships control and rules, but no Debian changelog.
+    # Use local test revisions even when the checkout has a release changelog.
     (build / "debian/changelog").write_text(
         f"aerogrid ({version}) unstable; urgency=medium\n\n"
         "  * Local lifecycle fixture.\n\n"

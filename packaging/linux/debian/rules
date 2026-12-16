@@ -5,6 +5,10 @@
 override_dh_auto_build:
 	cargo build --locked --release --bin aerospace --bin aerospaced
 
+# Login startup is a per-user opt-in, not a default for every session.
+override_dh_installsystemduser:
+	dh_installsystemduser --no-enable
+
 override_dh_auto_install:
 	install -Dm755 target/release/aerospace debian/aerogrid/usr/bin/aerospace
 	install -Dm755 target/release/aerospaced debian/aerogrid/usr/bin/aerospaced

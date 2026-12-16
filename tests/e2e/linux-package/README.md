@@ -1,4 +1,23 @@
-# Debian lifecycle and dotfile migration (#34, #44)
+# Linux packages and dotfile migration (#34, #44)
+
+## Hosted package builds
+
+[Linux package builds](../../../.github/workflows/linux-packages.yml) runs on
+package-related PR paths or manual dispatch. Each amd64 job vendors the locked
+checkout as `builder`, then starts a fresh offline container to run
+`dpkg-buildpackage -b`, `rpmbuild -bb` or `makepkg`. It extracts the resulting
+package and checks ten paths, modes, both binary identities and versions,
+ELF dependencies and eight static assets against source. Debian also checks
+the generated `postinst` for opt-in service activation without executing it.
+Nothing is installed on the runner or published.
+
+This uses local source archives: no `v0.5.0` tag was available. Package
+recipes target 0.5.0 while the workspace reports 0.1.0. Release version
+alignment, a real Arch source checksum (currently `SKIP`), signed downloads,
+arm64 and desktop activation remain outside this smoke test. Distro images
+are digest-pinned; package managers install tools from current distro repos.
+
+## Local Debian lifecycle
 
 Run from the repository root on Debian as a **non-root** user. Requires the
 Rust workspace toolchain, Git history including `33406f5`, make, Python 3,
@@ -20,7 +39,7 @@ python3 tests/e2e/linux-package/lifecycle.py "$baseline"
 The baseline predates changes to **both** GNOME `extension.js` and KWin
 `contents/ui/main.qml`. The test rejects a baseline without those differences.
 Each checkout supplies its own release binaries, embedded bridges, Debian
-rules, control and data. The test supplies a changelog with local Debian
+rules, control and data. The test substitutes a changelog with local Debian
 revisions `0.1.0-1` and `0.1.0-2`, runs the install override, `dpkg-shlibdeps`,
 `dpkg-gencontrol` and `dpkg-deb`. These are unsigned test packages, not
 published releases or a full debhelper build.
