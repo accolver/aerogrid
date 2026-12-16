@@ -1049,6 +1049,7 @@ fn handle_gnome_incoming_msg(
             (sink)(PlatformEvent::BridgeReconnected {
                 monitors: mon_infos,
                 live_windows,
+                minimize_ownership_known: windows.iter().all(|w| w.hidden_by_aerospace.is_some()),
                 at: now,
             });
             // Replay cached runtime config, tray state, and active mode bindings ONLY on reconnect
