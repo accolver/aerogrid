@@ -21,9 +21,13 @@ These checks used separate PR heads, not a single release artifact.
   configure to confirm that a stale show restored a client after minimize.
   The isolated `b1cb79f` follow-up also reproduced a dock reclassification
   bypass and [false focus receipt](https://github.com/accolver/aerogrid/issues/146#issuecomment-7782240981).
-  All 15 reversal controls passed after the fixes. A separate
-  [drag cancellation](https://github.com/accolver/aerogrid/issues/149)
-  finding requires a held-button test on both failure and success.
+  [PR #158 at `0a7402e`](https://github.com/accolver/aerogrid/issues/136#issuecomment-7783316485)
+  passed 43 release Xvfb tests, 100 constrained minimize reversals and
+  100 client/RPC crash trials. Stable and Rust 1.85 passed 28 X11 L4
+  and 16 reversal tests, including focus-before-unmap ordering, held-button
+  interruption and subsequent drag geometry. [Combined `12892b7`](https://github.com/accolver/aerogrid/issues/155#issuecomment-7783191682)
+  passed 49 release Xvfb tests, 145 Rust 1.85 L4 tests, four browser
+  fixture tests and seven private Wayland transports.
 - **Wayland:** [GNOME 48 at `b4e09e6`](https://github.com/accolver/aerogrid/actions/runs/49835575202/job/153554976141)
   passed 1× → 2× → 1× primary changes, removal of an occupied virtual output,
   an outstanding client configure and crash recovery. GNOME 46 and KWin
@@ -63,6 +67,10 @@ These checks used separate PR heads, not a single release artifact.
   and SIGKILL recovery. All six hosted Wayland jobs passed. A separate
   [rejected re-hide](https://github.com/accolver/aerogrid/issues/138) still
   discarded valid replies from an earlier show in the combined test.
+  [PR #156 at `bdbee53`](https://github.com/accolver/aerogrid/pull/156)
+  passed nine transport tests, 118 Rust 1.85 L4 tests and four GNOME 46/48
+  GTK/Qt recovery runs. Modal rollback after a later foreground command
+  requires separate Brain-level verification.
 - **Plasma:** [KWin 6.3.6 at `3b0c42f`](https://github.com/accolver/aerogrid/pull/100#issuecomment-7777809759)
   passed eight script replacements and four SIGKILL recoveries across two
   hosted jobs. Unhiding pruned the previous journal generation; the next
@@ -81,6 +89,9 @@ These checks used separate PR heads, not a single release artifact.
   pre-existing GTK clients on KWin 6.3.6 passed re-hide and SIGKILL recovery.
   The first launch used a GNOME-only root without `kwin_wayland`; the
   successful runs used the extracted KWin runtime.
+  [PR #157 at `cbf42b5`](https://github.com/accolver/aerogrid/pull/157)
+  added a ninth regression for a matching tagged frame after the 250 ms
+  bridge sweep. All nine and both KWin 6.3.6 lifecycle cases passed.
 - **Two-window release benchmark:** [408 transitions at `79ef5e2`](https://github.com/accolver/aerogrid/issues/32#issuecomment-7779116624)
   included warmups. Worst-direction CLI p95 was 1.369 ms on GNOME 48.7
   and 1.744 ms on KWin 6.3.6. Peak sampled private memory was 8,204 and
