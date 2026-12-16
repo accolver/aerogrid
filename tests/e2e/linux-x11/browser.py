@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import signal
@@ -196,17 +197,20 @@ alt-shift-2 = 'move-node-to-workspace 2'
                 and prop(w, "WM_STATE")[:1] == [1 if show else 3]
                 and (atom("_NET_WM_STATE_HIDDEN") in prop(w, "_NET_WM_STATE")) != show)
 
-    def focused(w):
+    def has_input(w):
         f = x.get_input_focus().focus
         while f not in (root, X.NONE, X.PointerRoot):
             if f == w:
-                return prop(root, "_NET_ACTIVE_WINDOW") == [w.id] and visible(w)
+                return True
             try:
                 f = f.query_tree().parent
             except error.BadWindow:
                 # Focus can still point into a closing tab during Ctrl+W.
                 return False
         return False
+
+    def focused(w):
+        return has_input(w) and prop(root, "_NET_ACTIVE_WINDOW") == [w.id] and visible(w)
 
     def key(*names):
         codes = [x.keysym_to_keycode(XK.string_to_keysym(name)) for name in names]
@@ -269,11 +273,34 @@ alt-shift-2 = 'move-node-to-workspace 2'
             raise RuntimeError(f"unexpected pointer: {pointer.root_x},{pointer.root_y} "
                                f"mask={pointer.mask}")
 
-    def select_drag_target(new_title):
+    def document_token(name):
+        match = re.search(rb"\bmerge-(?:[0-9]{1,10}-){3}[0-9]{1,10}\b", name)
+        return match[0] if match else None
+
+    def selection_report(first_title, new_title, previous):
+        # One bounded snapshot, even if a window vanished during the wait.
+        windows = clients()
+        active = prop(root, "_NET_ACTIVE_WINDOW")
+        expected = document_token(new_title or b"")
+        print("selection client count", len(windows))
+        for w in (a, b):
+            try:
+                name = title(w)
+                observed = document_token(name)
+                print("selection XID", w.id, "managed", w in windows, "frame", frame(w),
+                      "visible", visible(w), "input", has_input(w), "active", active == [w.id],
+                      "first title", name == first_title,
+                      "new title", name == new_title if new_title else "unknown",
+                      "nonce match", observed == expected if expected else "unknown",
+                      "nonce present", bool(observed),
+                      "matches previous", observed == previous if previous else "unknown")
+            except (error.BadWindow, error.BadDrawable):
+                print("vanished selection XID", w.id)
+
+    def select_drag_target(first_title, new_title):
         # Firefox on Linux uses Alt+1, which the WM owns in this fixture.
         key("Control_L", "1" if args.browser == "chromium" else "Page_Up")
-        first_title = wait("first tab selected", lambda: original_pair()
-                           and (name := title(a)) and b"blank-A" in name and name, samples=8)
+        wait("first tab selected", lambda: original_pair() and title(a) == first_title, samples=8)
         # One candidate on the verified 960px horizontal strip at 1x. Prove
         # selection by native title and neighbors, never by theme or paint.
         left, top, _, _ = frame(a)
@@ -287,8 +314,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
         pointer_at(px, py)
         wait("click selected second tab", lambda: original_pair() and title(a) == new_title,
              samples=4)
-        # A click on '+' could create a third tab with the same generic title.
-        # Its immediate predecessor would be another new tab, not blank-A.
+        # Check adjacency independently of the exact clicked title.
         key("Control_L", "Page_Up")
         wait("previous tab is blank-A", lambda: original_pair() and title(a) == first_title,
              samples=4)
@@ -299,8 +325,27 @@ alt-shift-2 = 'move-node-to-workspace 2'
              samples=20)
         return px, py
 
-    def drag_tab(new_title):
-        px, py = select_drag_target(new_title)
+    def open_drag_document(previous=None):
+        first_title = wait("original before local tab", lambda: original_pair()
+                           and (name := title(a)) and b"blank-A" in name and name, samples=3)
+        key("m")
+
+        def fresh():
+            name = title(a)
+            token = document_token(name)
+            if token and token != previous and original_pair():
+                return name, token
+
+        new_title = None
+        try:
+            new_title, token = wait("fresh local drag document", fresh, samples=6)
+            px, py = select_drag_target(first_title, new_title)
+        except (RuntimeError, error.BadWindow, error.BadDrawable):
+            selection_report(first_title, new_title, previous)
+            raise
+        return new_title, token, drag_tab(px, py, new_title)
+
+    def drag_tab(px, py, new_title):
         # Cross the horizontal drag threshold, then pull down off the strip.
         pointer_at(px, py)
         xtest.fake_input(x, X.ButtonPress, 1, time=80)
@@ -410,12 +455,9 @@ alt-shift-2 = 'move-node-to-workspace 2'
         if focused(b):
             key("Alt_L", "h")
 
-    def merge_back(previous):
+    def merge_back(previous, previous_document):
         control_title = title(b)
-        key("m")
-        nonce = wait("fresh local merge tab", lambda: original_pair()
-                     and (name := title(a)) and b"merge-" in name and name, samples=6)
-        tab, token = drag_tab(nonce)
+        nonce, _, (tab, token) = open_drag_document(previous_document)
         if tab == previous[0] or token == previous[1]:
             raise RuntimeError("detached identity reused across cycles")
         source, target = frame(tab), frame(a)
@@ -509,25 +551,17 @@ alt-shift-2 = 'move-node-to-workspace 2'
         key("Control_L", "w")
         wait("merged tab closed, original pair intact", original, samples=3)
 
-    def tabs(detach=False):
+    def tabs():
         key("Control_L", "t")
-        if detach:
-            detached = drag_tab(wait("new tab ready for drag", lambda: original_pair()
-                                     and (name := title(a)) and b"blank-A" not in name and name,
-                                     samples=6))
-        else:
-            wait("new tab", lambda: focused(a) and (name := title(a)) and b"blank-A" not in name)
+        wait("new tab", lambda: focused(a) and (name := title(a)) and b"blank-A" not in name)
         key("Control_L", "w")
-        if detach:
-            wait("detached window closed", lambda: original_pair() and b"blank-A" in title(a))
         wait("original tab", lambda: focused(a) and b"blank-A" in title(a))
-        if detach:
-            return detached
 
-    if args.browser == "chromium":
-        tabs()
-    closed = tabs(detach=True)
-    merge_back(closed)
+    tabs()
+    _, first_document, closed = open_drag_document()
+    key("Control_L", "w")
+    wait("detached window closed", lambda: original_pair() and b"blank-A" in title(a))
+    merge_back(closed, first_document)
     key("Control_L", "o")
     dialog = wait("file chooser", lambda: split() and discover(
         lambda w: prop(w, "WM_TRANSIENT_FOR") == [a.id] and focused(w)))

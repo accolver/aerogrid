@@ -72,15 +72,38 @@ Local Firefox ESR 153.5.1 controls on private Xvfb:
   `#eee` backgrounds and no border, shadow or outline (`!important`).
   The old check failed with zero changed columns. Both single and multi
   passed through watchdog recovery with this style and with default styling.
-- In separate temporary copies, replace only Firefox's candidate x coordinate.
-  Caption `720` and first tab `157` failed the click-title check. Plus `515`
-  matched the generic new-tab title but failed the predecessor check. All
-  three stopped before any drag.
+- At `a645a07`, caption `720` and first tab `157` failed the click-title
+  check. Plus `515` matched the generic new-tab title but failed the
+  predecessor check. All three stopped before any drag.
+
+### Local document identity for both drags
+
+On `a645a07`, [run 49848803296](https://github.com/accolver/aerogrid/actions/runs/49848803296)
+passed the single-tab source through recovery. Multi-tab failed the first
+click-title check before dragging. That log cannot distinguish a changing
+new-tab title from a missed click or stale focus.
+
+Ctrl+T/Ctrl+W now runs separately before dragging and again after remapping.
+Each drag uses a fresh local document. Its four-number token must differ
+between cycles, and the entire native title must match within a cycle.
+A failed selection logs one snapshot: actual managed client count and
+the two original XIDs' frames, membership, visibility, native input focus
+(including descendants), EWMH active status and title/token match flags.
+No raw titles or document tokens are logged.
+
+Firefox ESR 153.5.1 passed both modes locally. In separate disposable copies:
+
+- Caption `(720,21)`, plus `(515,21)` and first tab `(157,21)` all failed the
+  click-title check before dragging. Only plus lost the original title.
+- Alt+L after clicking left A's title and token matching but focus on B.
+  Changing the title suffix on page hide preserved the token but failed
+  exact title matching. Both failed before dragging.
+- Reusing a constant document token failed before the second drag.
 
 ## Separate merge-back cycle (#29)
 
-After the detach-and-close cycle, an XTEST `m` on A opens a sibling local
-file in a new tab. Its script generates a random title on each document load.
+For each cycle, an XTEST `m` on A opens a sibling local file in a new tab.
+Its script generates a random title on each document load.
 The second detachment must produce a different XID and lifetime from the first.
 The harness drags the document back to A, crossing below B's tab strip.
 It checks the exact original pair and split, A's focus and the same document
