@@ -15,16 +15,36 @@ export default class Observer extends Extension {
             if (Main.overview.visible)
                 Main.overview.hide();
             const ws = global.workspace_manager.get_workspace_by_index(0);
+            if (GLib.getenv('AEROGRID_MINIMIZE_REFRESH') === '1') {
+                for (const action of ['minimize', 'unminimize']) {
+                    const request = GLib.build_filenamev([GLib.get_user_runtime_dir(), action]);
+                    if (GLib.file_test(request, GLib.FileTest.EXISTS)) {
+                        const [, bytes] = GLib.file_get_contents(request);
+                        const id = Number(new TextDecoder().decode(bytes));
+                        GLib.unlink(request);
+                        const win = global.get_window_actors().map(a => a.meta_window)
+                            .find(w => w?.get_id() === id && w.get_title()?.startsWith('AeroGridFixture-'));
+                        win[action]();
+                    }
+                }
+            }
             const windows = global.get_window_actors().map(actor => actor.meta_window)
                 .filter(w => w?.get_title()?.startsWith('AeroGridFixture-'))
                 .map(w => ({
                     pid: w.get_pid(),
                     id: w.get_id(),
+                    title: w.get_title(),
                     frame: rect(w.get_frame_rect()),
                     minimized: w.minimized,
+                    focused: global.display.focus_window === w,
                 }));
-            const area = rect(ws.get_work_area_for_monitor(0));
-            GLib.file_set_contents(path, JSON.stringify({seq: ++seq, area, windows}));
+            const area = rect(ws.get_work_area_for_monitor(Main.layoutManager.primaryIndex));
+            const outputs = Main.layoutManager.monitors.map(rect);
+            const primary = Main.layoutManager.primaryIndex + 1;
+            const areas = outputs.map((_, i) => rect(ws.get_work_area_for_monitor(i)));
+            GLib.file_set_contents(path, JSON.stringify({
+                seq: ++seq, area, windows, outputs, primary, areas,
+            }));
             return GLib.SOURCE_CONTINUE;
         });
     }

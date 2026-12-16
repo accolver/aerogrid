@@ -79,6 +79,8 @@ pub struct GnomeWindowWire {
     #[serde(default)]
     pub is_minimized: bool,
     #[serde(default)]
+    pub hidden_by_aerospace: Option<bool>,
+    #[serde(default)]
     pub is_xwayland: bool,
     #[serde(default)]
     pub wm_role: Option<String>,
@@ -399,6 +401,8 @@ pub struct KWinWindowWire {
     pub full_screen: bool,
     #[serde(default)]
     pub minimized: bool,
+    #[serde(default)]
+    pub hidden_by_aerospace: Option<bool>,
     #[serde(default)]
     pub is_xwayland: bool,
     #[serde(default)]

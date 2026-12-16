@@ -1,0 +1,22 @@
+FROM debian:13-slim AS common
+ARG FIXTURE_UID=1000
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    dbus-daemon libglib2.0-bin libgl1-mesa-dri python3-gi gir1.2-gtk-3.0 python3-pyqt6 qt6-wayland \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid "$FIXTURE_UID" fixture
+WORKDIR /workspace
+
+FROM common AS gnome48
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    gnome-shell && rm -rf /var/lib/apt/lists/*
+USER fixture
+CMD ["bash", "-ec", "gnome-shell --version | grep -F 'GNOME Shell 48.'; for mode in 1 occupied pending; do AEROGRID_MIXED=$mode bash tests/e2e/linux-wayland/run-compositor.sh gnome; done; AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome; AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome"]
+
+FROM common AS kde
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    kwin-wayland kwin-common kwin-data \
+    qml6-module-qtquick qml6-module-qtquick-window qml6-module-qtqml-workerscript \
+    && setcap -r /usr/bin/kwin_wayland \
+    && rm -rf /var/lib/apt/lists/*
+USER fixture
+CMD ["bash", "-ec", "bash tests/e2e/linux-wayland/run-compositor.sh kde; AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde; AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh kde"]

@@ -522,6 +522,7 @@ Item {
             resizeable: Boolean(win.resizeable),
             full_screen: Boolean(win.fullScreen),
             minimized: Boolean(win.minimized),
+            hidden_by_aerospace: Boolean(root.hiddenSavedFlags[id]),
             is_xwayland: isXwayland,
             activities: activities,
             current_activity: curAct,
@@ -691,6 +692,20 @@ Item {
         win.skipPager = saved.skipPager;
     }
 
+    function unminimizeOwned(win, id) {
+        root.incPendingMinimize(id);
+        try {
+            win.minimized = false;
+        } catch (err) {
+            console.warn("AeroGrid unminimize failed", id, err);
+        }
+        if (win.minimized) {
+            delete root.pendingMinimizeOps[id];
+            return false;
+        }
+        return true;
+    }
+
     function restoreAllHiddenSync() {
         const snapshot = root.hiddenSavedFlags;
         // Clear `hiddenSavedFlags` strictly BEFORE mutating `win.minimized` and mark
@@ -710,9 +725,11 @@ Item {
                     win.skipPager = saved.skipPager;
                 }
                 if (win.minimized) {
-                    root.incPendingMinimize(id);
-                    win.minimized = false;
-                    restored++;
+                    if (root.unminimizeOwned(win, id)) {
+                        restored++;
+                    } else {
+                        root.hiddenSavedFlags[id] = saved;
+                    }
                 }
             }
         }
@@ -938,13 +955,12 @@ Item {
                         });
                         continue;
                     }
-                    if (op.unhide || root.hiddenSavedFlags[op.internal_id]) {
+                    if (root.hiddenSavedFlags[op.internal_id]) {
+                        if (win.minimized && !root.unminimizeOwned(win, op.internal_id)) {
+                            continue;
+                        }
                         root.restoreSkipFlags(win, op.internal_id);
                         delete root.hiddenSavedFlags[op.internal_id];
-                        if (win.minimized) {
-                            root.incPendingMinimize(op.internal_id);
-                            win.minimized = false;
-                        }
                     }
                     root.pinWindowToDesktop0(win);
                     const registration = root.windowSignals[op.internal_id];
@@ -1009,6 +1025,15 @@ Item {
                         continue;
                     }
                     if (!root.hiddenSavedFlags[h.internal_id]) {
+                        if (win.minimized) {
+                            // A native minimize won the race with this hide.
+                            root.queueEvent({
+                                type: "WindowStateChanged",
+                                internal_id: h.internal_id,
+                                is_minimized: true
+                            });
+                            continue;
+                        }
                         root.hiddenSavedFlags[h.internal_id] = {
                             skipTaskbar: Boolean(win.skipTaskbar),
                             skipSwitcher: Boolean(win.skipSwitcher),
@@ -1021,7 +1046,18 @@ Item {
                     win.skipPager = true;
                     if (!win.minimized) {
                         root.incPendingMinimize(h.internal_id);
-                        win.minimized = true;
+                        try {
+                            win.minimized = true;
+                        } finally {
+                            if (!win.minimized) {
+                                root.restoreSkipFlags(win, h.internal_id);
+                                delete root.hiddenSavedFlags[h.internal_id];
+                                delete root.pendingMinimizeOps[h.internal_id];
+                            }
+                        }
+                        if (!win.minimized) {
+                            continue;
+                        }
                     }
                     root.queueEvent({
                         type: "WindowHidden",
