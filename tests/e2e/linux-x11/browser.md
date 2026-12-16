@@ -13,6 +13,16 @@ python3 tests/e2e/linux-x11/browser.py firefox /usr/lib/firefox-esr/firefox-esr 
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced
 ```
 
+## Hosted smoke (#85)
+
+`x11-chrome.yml` runs on selected X11 pull-request paths or manual dispatch.
+It passes Ubuntu's preinstalled **Google Chrome** executable to the harness's
+`chromium` mode. Navigation uses a local title-only page and the browser's
+new tab. The job fails if Chrome cannot start with its normal sandbox.
+Record the logged revision, Chrome version and successful job URL in #85;
+the final control-window assertions run after the watchdog message.
+This exercises the Chromium engine, not Debian Chromium packaging or tab dragging.
+
 ## Observations, 2026-12-16
 
 Daemon revision `2c2512c44186cb22370fc915bf496c87fa534e90`, Debian 13 amd64,
