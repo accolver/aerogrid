@@ -8,12 +8,473 @@ const qml = readFileSync(new URL('../../../bridges/kwin-plasma6/contents/ui/main
 const push = qml.split('id: pushCall')[1].split('\n    }')[0];
 const poll = qml.split('id: pollCall')[1].split('\n    }')[0];
 
+function minimizeFixture() {
+    const events = [];
+    const later = [];
+    const workspace = {desktops: [], activeWindow: null};
+    const root = {
+        trackedWindows: {}, windowSignals: {}, hiddenSavedFlags: {},
+        lifetime: {live: true}, pendingEvents: events, snapshotFloor: 0, latestFocusGen: 0,
+        focusFence: 0, wmActive: true,
+    };
+    for (const [, name, body] of qml.matchAll(/^    function (\w+)(\([^\n]*\) \{[\s\S]*?^    \})/gm)) {
+        root[name] = runInNewContext(`(function ${body})`, {root, KWin: {Workspace: workspace},
+            Qt: {callLater: fn => later.push(fn)}, roundRect: r => root.roundRect(r),
+            modalOverlay: {visible: false}, modalFocusTimer: {stop() {}}, eventBatchTimer: {start() {}}});
+    }
+    function track(internalId) {
+        let minimized = false;
+        const win = {
+            internalId, skipPager: true, skipSwitcher: false, skipTaskbar: false, frameGeometry: {},
+            get minimized() { return minimized; },
+            set minimized(value) {
+                if (this.fail) throw Error('refused');
+                if (this.refuse || minimized === value) return;
+                minimized = value;
+                if (!this.delay) this.minimizedChanged.emit?.();
+                this.afterWrite?.(value);
+            },
+        };
+        for (const signal of ['frameGeometryChanged', 'captionChanged', 'fullScreenChanged',
+            'minimizedChanged', 'interactiveMoveResizeStarted', 'interactiveMoveResizeFinished']) {
+            win[signal] = {connect(fn) { this.emit = fn; }, disconnect() { delete this.emit; }};
+        }
+        root.trackWindow(win, false);
+        return win;
+    }
+    const hide = (...ids) => root.executeCommand({type: 'HideAndFocus',
+        hides: ids.map(internal_id => ({internal_id, tx_gen: 1}))});
+    const show = (...ids) => root.executeCommand({type: 'ShowAndMove',
+        ops: ids.map(internal_id => ({internal_id, tx_gen: 2, is_native_fullscreen: true}))});
+    const activations = () => events.filter(e => e.type === 'ExternalActivateWindowRequested')
+        .map(e => e.internal_id);
+    const focus = (internal_id, focus_gen, hides = []) =>
+        root.executeCommand({type: 'HideAndFocus', hides, focus: {internal_id, focus_gen}});
+    const receipts = () => events.filter(e => e.type === 'FocusApplied').map(e => [e.internal_id, e.focus_gen]);
+    return {root, track, hide, show, events, activations, workspace, focus, later, receipts};
+}
+
+test('KWin rejected activation, refused restore and nested minimize never confirm focus', () => {
+    for (const fault of ['reject', 'refuse', 'nested']) {
+        const {track, hide, show, workspace, focus, later, receipts} = minimizeFixture();
+        const a = track('a'), b = track('b');
+        workspace.activeWindow = b;
+        if (fault === 'reject') {
+            Object.defineProperty(workspace, 'activeWindow', {get: () => b, set() {}});
+        } else {
+            hide('a');
+            if (fault === 'refuse') a.refuse = true;
+            else a.afterWrite = value => { if (!value) a.minimized = true; };
+            show('a');
+        }
+        focus('a', 1);
+        later.shift()();
+        assert.equal(workspace.activeWindow, b);
+        assert.deepEqual(receipts(), [], fault);
+    }
+});
+
+test('KWin confirms only the newest native focus and an actual desktop null', () => {
+    const {track, workspace, focus, later, receipts} = minimizeFixture();
+    track('a');
+    const b = track('b');
+    focus('a', 1);
+    focus('b', 2);
+    later.reverse().forEach(fn => fn());
+    assert.equal(workspace.activeWindow, b);
+    assert.deepEqual(receipts(), [['b', 2]]);
+    later.length = 0;
+    focus(null, 3);
+    later.shift()();
+    assert.equal(workspace.activeWindow, b);
+    workspace.activeWindow = null;
+    focus(null, 4);
+    later.shift()();
+    assert.deepEqual(receipts(), [['b', 2], [null, 4]]);
+});
+
+test('KWin restore, disable and full refresh cancel pending focus without consuming a new request', () => {
+    for (const type of ['RestoreAll', 'UpdateRuntimeConfig', 'RequestFullRefresh', 'disconnect']) {
+        const {root, track, workspace, focus, later, receipts} = minimizeFixture();
+        const a = track('a');
+        root.snapshotMonitors = () => [];
+        focus('a', 1);
+        if (type === 'disconnect') root.restoreAllHiddenSync();
+        else root.executeCommand({type, wm_active: false});
+        root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
+        later.shift()();
+        assert.equal(workspace.activeWindow, null, type);
+        assert.deepEqual(receipts(), [], type);
+        focus('a', 2);
+        later.shift()();
+        assert.equal(workspace.activeWindow, a);
+        assert.deepEqual(receipts(), [['a', 2]]);
+    }
+});
+
+test('KWin target identity and snapshot survive neither replacement nor reentrant activation', () => {
+    for (const when of ['hide', 'deferred', 'setter', 'snapshot', 'minimize']) {
+        const {root, track, workspace, focus, later, receipts} = minimizeFixture();
+        const a = track('a'), b = track('b');
+        const replace = () => {
+            root.disconnectWindow('a');
+            delete root.trackedWindows.a;
+            track('a');
+        };
+        if (when === 'hide') b.afterWrite = replace;
+        let active = null;
+        Object.defineProperty(workspace, 'activeWindow', {get: () => active, set(win) {
+            active = win;
+            if (when === 'setter') replace();
+            if (when === 'snapshot') root.snapshotFloor++;
+            if (when === 'minimize') a.minimized = true;
+        }});
+        focus('a', 1, [{internal_id: 'b', tx_gen: 1}]);
+        if (when === 'deferred') replace();
+        later.forEach(fn => fn());
+        if (when === 'hide' || when === 'deferred') assert.equal(active, null, when);
+        assert.deepEqual(receipts(), [], when);
+    }
+});
+
+test('KWin owned restore ignores duplicate signals without swallowing nested external activation', () => {
+    const {track, hide, show, events, activations} = minimizeFixture();
+    const a = track('a'), b = track('b');
+    hide('a', 'b');
+    a.afterWrite = () => {
+        a.minimizedChanged.emit();
+        b.minimized = false;
+    };
+    show('a', 'b');
+    assert.deepEqual(activations(), ['b']);
+    assert.equal(events.filter(e => e.type === 'FrameApplied').length, 2);
+    assert.equal(events.some(e => e.type === 'WindowStateChanged'), false);
+    for (const w of [a, b]) assert.deepEqual([w.skipTaskbar, w.skipSwitcher, w.skipPager], [false, false, true]);
+});
+
+test('KWin delayed hide notification cannot consume a later external unminimize', () => {
+    const {track, hide, show, events, activations} = minimizeFixture();
+    const a = track('a');
+    a.delay = true;
+    hide('a');
+    show('a');
+    hide('a');
+    a.delay = false;
+    a.minimized = false;
+    a.minimizedChanged.emit();
+    assert.deepEqual(activations(), ['a']);
+    assert.equal(events.some(e => e.type === 'WindowStateChanged'), false);
+    assert.equal(a.skipTaskbar, false);
+});
+
+test('KWin refused restore preserves ownership, retired listeners are unnecessary for recovery', () => {
+    const {root, track, hide, show, activations} = minimizeFixture();
+    const a = track('a');
+    hide('a');
+    a.refuse = true;
+    show('a');
+    assert.equal(a.minimized, true);
+    a.refuse = false;
+    a.fail = true;
+    show('a');
+    a.fail = false;
+    a.minimized = false;
+    assert.deepEqual(activations(), ['a']);
+    hide('a');
+    root.disconnectWindow('a');
+    assert.equal(root.restoreAllHiddenSync(), 1);
+    assert.equal(a.minimized, false);
+    assert.equal(a.skipTaskbar, false);
+});
+
+test('KWin nested user minimize during show or recovery survives subsequent restores', () => {
+    for (const [recovery, delay] of [[false, false], [true, false], [false, true], [true, true]]) {
+        const {root, track, hide, show, events} = minimizeFixture();
+        const a = track('a');
+        hide('a');
+        a.afterWrite = value => {
+            if (!value) {
+                a.delay = delay;
+                a.minimized = true;
+            }
+        };
+        if (recovery) root.restoreAllHiddenSync();
+        else show('a');
+        a.afterWrite = null;
+        if (delay) a.minimizedChanged.emit();
+        show('a');
+        root.restoreAllHiddenSync();
+        assert.equal(a.minimized, true);
+        assert.equal(a.skipTaskbar, false);
+        assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true]);
+    }
+});
+
+test('KWin failed recovery restores manual access and keeps unresolved evidence through retry', () => {
+    for (const fault of ['refuse', 'fail']) {
+        const {root, track, hide, events, activations} = minimizeFixture();
+        const a = track('a'), b = track('b');
+        hide('a', 'b');
+        a[fault] = true;
+        const saved = root.hiddenSavedFlags.a;
+        for (const token of [41, 42]) {
+            root.executeCommand({type: 'RestoreAll', token});
+            assert.deepEqual({...events.at(-1)}, {
+                type: 'RestoreSummary', token, restored: token === 41 ? 1 : 0, failed: 1,
+            });
+            assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true]);
+            assert.equal(a.minimized, true);
+            assert.equal(b.minimized, false);
+            assert.equal(root.hiddenSavedFlags.a, saved);
+        }
+        a[fault] = false;
+        if (fault === 'refuse') a.minimized = false;
+        root.executeCommand({type: 'RestoreAll', token: 43});
+        assert.deepEqual({...events.at(-1)}, {
+            type: 'RestoreSummary', token: 43, restored: fault === 'refuse' ? 0 : 1, failed: 0,
+        });
+        assert.deepEqual(activations(), fault === 'refuse' ? ['a'] : []);
+        assert.equal(a.minimized, false);
+        assert.equal(root.hiddenSavedFlags.a, undefined);
+    }
+});
+
+test('KWin recovery cannot restore a successor installed while processing an earlier window', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const a = track('a');
+    track('b');
+    hide('a', 'b');
+    let successor;
+    a.afterWrite = () => {
+        root.disconnectWindow('b');
+        delete root.trackedWindows.b;
+        delete root.hiddenSavedFlags.b;
+        successor = track('b');
+        hide('b');
+    };
+    root.executeCommand({type: 'RestoreAll', token: 44});
+    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 44, restored: 1, failed: 1});
+    assert.equal(successor.minimized, true);
+    assert.equal(successor.skipTaskbar, true);
+    assert.equal(root.hiddenSavedFlags.b.skipTaskbar, false);
+});
+
+test('KWin failed recovery cannot overwrite a newer hide during manual flag restoration', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const a = track('a');
+    a.skipPager = false;
+    hide('a');
+    a.refuse = true;
+    let taskbar = true, once = true;
+    Object.defineProperty(a, 'skipTaskbar', {
+        get() { return taskbar; },
+        set(value) {
+            taskbar = value;
+            if (!once) return;
+            once = false;
+            root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+        },
+    });
+    root.executeCommand({type: 'RestoreAll', token: 45});
+    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 45, restored: 0, failed: 1});
+    assert.equal(root.windowSignals.a.txGen, 3);
+    assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [true, true, true]);
+    a.refuse = false;
+    assert.equal(root.restoreAllHiddenSync(), 1);
+    assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false]);
+});
+
+test('KWin newer show during successful recovery keeps its generation and finishes flag release', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const a = track('a');
+    a.skipPager = false;
+    hide('a');
+    let taskbar = true, next = 2;
+    Object.defineProperty(a, 'skipTaskbar', {
+        get() { return taskbar; },
+        set(value) {
+            taskbar = value;
+            if (!value) root.executeCommand({type: 'ShowAndMove', ops: [
+                {internal_id: 'a', tx_gen: next, is_native_fullscreen: true},
+            ]});
+        },
+    });
+    root.executeCommand({type: 'RestoreAll', token: 46});
+    assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false, false]);
+    assert.equal(root.windowSignals.a.txGen, 2);
+    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 46, restored: 1, failed: 0});
+    next = 5;
+    root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+    events.length = 0;
+    root.executeCommand({type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 4, is_native_fullscreen: true}]});
+    assert.deepEqual(events.filter(e => e.type === 'FrameApplied').map(e => e.tx_gen), [5]);
+    assert.equal(root.windowSignals.a.txGen, 5);
+});
+
+test('KWin teardown returns user access even when unminimize fails', () => {
+    for (const failure of ['refuse', 'fail']) {
+        const {root, track, hide} = minimizeFixture();
+        const a = track('a');
+        hide('a');
+        root.lifetime.live = false;
+        root.disconnectWindow('a');
+        a[failure] = true;
+        assert.equal(root.restoreAllHiddenSync(), 0);
+        assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true]);
+    }
+});
+
+test('KWin hide receipt requires uninterrupted ownership through synchronous minimize', () => {
+    const {root, track, hide, events, activations} = minimizeFixture();
+    const a = track('a'), b = track('b');
+    a.afterWrite = () => {
+        a.afterWrite = null;
+        a.minimized = false;
+        a.minimized = true;
+    };
+    hide('a', 'b');
+    assert.deepEqual(activations(), ['a']);
+    assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true]);
+    assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true]);
+    assert.equal(root.restoreAllHiddenSync(), 1);
+    assert.equal(a.minimized, true);
+    assert.equal(b.minimized, false);
+    assert.deepEqual(events.filter(e => e.type === 'WindowHidden').map(e => e.internal_id), ['b']);
+});
+
+test('KWin replacement hide cannot acknowledge the retired setter or lose its flags', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const old = track('a');
+    let replacement;
+    old.afterWrite = () => {
+        root.disconnectWindow('a');
+        delete root.trackedWindows.a;
+        delete root.hiddenSavedFlags.a;
+        replacement = track('a');
+        root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 2}]});
+    };
+    hide('a');
+    assert.deepEqual(events.filter(e => e.type === 'WindowHidden').map(e => e.tx_gen), [2]);
+    assert.equal(root.restoreAllHiddenSync(), 1);
+    assert.equal(replacement.minimized, false);
+    assert.equal(replacement.skipTaskbar, false);
+});
+
+test('KWin stale restore cannot consume replacement ownership or acknowledge its frame', () => {
+    for (const phase of ['restore', 'release', 'recovery']) {
+        const {root, track, hide, show, events} = minimizeFixture();
+        const old = track('a');
+        hide('a');
+        let replacement;
+        const replace = () => {
+            root.disconnectWindow('a');
+            delete root.trackedWindows.a;
+            delete root.hiddenSavedFlags.a;
+            replacement = track('a');
+            replacement.skipPager = false;
+            root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+        };
+        if (phase === 'release') {
+            Object.defineProperty(old, 'skipTaskbar', {set: replace});
+        } else {
+            old.afterWrite = replace;
+        }
+        if (phase === 'recovery') assert.equal(root.restoreAllHiddenSync(), 0);
+        else show('a');
+        assert.equal(root.windowSignals.a.txGen, 3);
+        assert.equal(events.some(e => e.type === 'FrameApplied'), false);
+        assert.equal(root.hiddenSavedFlags.a.skipPager, false);
+        assert.equal(replacement.minimized, true);
+        assert.equal(root.restoreAllHiddenSync(), 1);
+        assert.equal(replacement.minimized, false);
+        assert.deepEqual([replacement.skipTaskbar, replacement.skipSwitcher, replacement.skipPager],
+            [false, false, false]);
+    }
+});
+
+test('KWin nested same-window hide keeps the original user flags during release', () => {
+    const {root, track, hide, show, events} = minimizeFixture();
+    const a = track('a');
+    a.skipPager = false;
+    hide('a');
+    let taskbar = true, once = true;
+    Object.defineProperty(a, 'skipTaskbar', {
+        get() { return taskbar; },
+        set(value) {
+            taskbar = value;
+            if (!once) return;
+            once = false;
+            root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+        },
+    });
+    show('a');
+    assert.equal(events.some(e => e.type === 'FrameApplied'), false);
+    assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [true, true, true, true]);
+    assert.equal(root.restoreAllHiddenSync(), 1);
+    assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false, false]);
+});
+
+test('KWin deferred native minimize during skip writes wins ownership before bridge minimize', () => {
+    for (const flag of ['skipTaskbar', 'skipSwitcher', 'skipPager']) {
+        const {root, track, hide, events, activations} = minimizeFixture();
+        const a = track('a'), b = track('b');
+        a.skipPager = false;
+        a.delay = true;
+        let state = false;
+        Object.defineProperty(a, flag, {
+            get() { return state; },
+            set(value) {
+                state = value;
+                if (value) a.minimized = true;
+            },
+        });
+        hide('a', 'b');
+        a.minimizedChanged.emit();
+        assert.deepEqual(events.filter(e => e.type === 'WindowHidden').map(e => e.internal_id), ['b']);
+        assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true]);
+        assert.deepEqual(activations(), []);
+        assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false]);
+        assert.equal(root.restoreAllHiddenSync(), 1);
+        assert.equal(a.minimized, true);
+        assert.equal(b.minimized, false);
+    }
+});
+
+test('KWin repeated hide cannot erase an outstanding external activation', () => {
+    const {track, hide, activations} = minimizeFixture();
+    const a = track('a');
+    hide('a');
+    a.delay = true;
+    a.minimized = false;
+    hide('a');
+    a.minimizedChanged.emit();
+    assert.deepEqual(activations(), ['a']);
+    assert.equal(a.minimized, false);
+});
+
+test('KWin external unminimize preceding show wins even with its notification deferred', () => {
+    const {root, track, hide, show, events, activations} = minimizeFixture();
+    const a = track('a');
+    hide('a');
+    a.delay = true;
+    a.minimized = false;
+    show('a');
+    a.delay = false;
+    a.minimized = true;
+    a.minimizedChanged.emit();
+    root.restoreAllHiddenSync();
+    assert.deepEqual(activations(), ['a']);
+    assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true]);
+    assert.equal(a.minimized, true);
+    assert.equal(a.skipTaskbar, false);
+});
+
 function fixture() {
     const sent = [];
     const root = {
         connected: true, bridgeId: 'one', daemonEpoch: 7, batchSerial: 0,
         pushFailCount: 0, inFlightBatch: '', pendingEvents: [{type: 'FullSnapshot'}],
-        trackedWindows: {}, lifetime: {live: true}, snapshotMonitors: () => [],
+        trackedWindows: {}, windowSignals: {}, latestFocusGen: 0, lifetime: {live: true}, snapshotMonitors: () => [],
     };
     const pushCall = {call() { sent.push(this.arguments[0]); }};
     const pollCall = {call() {}};

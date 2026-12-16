@@ -66,7 +66,7 @@ test('KWin retires only its own listeners and ignores queued calls after retirem
     const file = 'kwin-plasma6/contents/ui/main.qml';
     const frames = [];
     const root = {trackedWindows: {}, windowSignals: {}, lifetime: {live: true},
-        hiddenSavedFlags: {}, pendingMinimizeOps: {}, queueEvent: f => frames.push(f)};
+        hiddenSavedFlags: {}, queueEvent: f => frames.push(f)};
     const context = {root, monitorDebounceTimer: {restart() { frames.push('dock'); }}};
     for (const [name, next] of [['disconnectWindow', 'trackWindow'], ['trackWindow', 'pinWindowToDesktop0']]) {
         root[name] = runInNewContext(`(${source(file, `    function ${name}(`, `    function ${next}(`)})`, context);

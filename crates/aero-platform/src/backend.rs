@@ -435,6 +435,9 @@ pub enum PlatformEvent {
     BridgeReconnected {
         monitors: Vec<MonitorInfo>,
         live_windows: Vec<WindowCreationInfo>,
+        /// All windows report ownership; `is_minimized` excludes bridge-owned hides.
+        /// A legacy snapshot cannot establish a new native minimize for a known window.
+        minimize_ownership_known: bool,
         at: SimInstant,
     },
     MonitorTopologyChanged {

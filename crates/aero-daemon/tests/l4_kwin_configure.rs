@@ -680,3 +680,72 @@ async fn silent_kwin_deadlines_do_not_invent_a_clamp() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn kwin_focus_receipt_rejection_preserves_focus_only_retry() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        let first = s.dispatch().await.remove(0);
+        let generation = |reply: &KWinPollResponse| {
+            reply
+                .commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    KWinCommand::HideAndFocus { focus: Some(f), .. }
+                        if f.internal_id.as_deref() == Some("silent") =>
+                    {
+                        Some(f.focus_gen)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let initial = generation(&s.last);
+        s.push(
+            1,
+            json!([
+                {"type":"FrameApplied","internal_id":"silent","tx_gen":first.tx_gen,
+                    "observed_rect":first.target_rect},
+                {"type":"FocusApplied","internal_id":null,"focus_gen":initial},
+                {"type":"FocusApplied","internal_id":"silent","focus_gen":initial-1}
+            ]),
+        )
+        .await;
+        while let Ok(ev) = s.events.try_recv() {
+            s.brain.push_platform_event(ev);
+        }
+        s.brain.drain_all(s.clock.now());
+        let pending = s.brain.focus_fsm().expectation().unwrap();
+        assert_eq!(pending.focus_gen, initial);
+        assert_eq!(pending.settled_until, None);
+        s.brain.expire_deadlines(s.clock.advance_ms(1199));
+        assert!(s.brain.take_pending_async_plans().is_empty());
+        s.brain.expire_deadlines(s.clock.advance_ms(1));
+        assert_eq!(s.dispatch().await, []);
+        let retry = generation(&s.last);
+        assert!(retry > initial);
+        s.push(
+            2,
+            json!([
+                {"type":"FocusApplied","internal_id":"silent","focus_gen":retry}
+            ]),
+        )
+        .await;
+        while let Ok(ev) = s.events.try_recv() {
+            s.brain.push_platform_event(ev);
+        }
+        s.brain.drain_all(s.clock.now());
+        let applied = s.brain.focus_fsm().expectation().unwrap();
+        assert_eq!(applied.focus_gen, retry);
+        assert_eq!(
+            applied.settled_until,
+            Some(s.clock.now().saturating_add_us(100_000))
+        );
+        s.brain.expire_deadlines(s.clock.advance_ms(1201));
+        assert!(s.brain.focus_fsm().expectation().is_none());
+        assert!(s.brain.take_pending_async_plans().is_empty());
+    })
+    .await
+    .unwrap();
+}
