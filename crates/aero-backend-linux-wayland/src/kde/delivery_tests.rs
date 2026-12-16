@@ -4,6 +4,7 @@
 use super::support::PrivateDbus;
 use super::*;
 use crate::protocol::{KWinEventBatchRequest, KWinPollRequest};
+use serde_json::json;
 
 #[derive(Default)]
 pub(super) struct Gates {
@@ -35,6 +36,7 @@ async fn start(bus: &PrivateDbus, sink: WaylandEventSink) -> (Arc<KdeBackend>, P
 
 fn snapshot(id: &str) -> KWinPollRequest {
     KWinPollRequest {
+        batch_floor: None,
         bridge_id: id.into(),
         daemon_epoch: 0,
         last_ack_seq: 0,
@@ -63,6 +65,7 @@ async fn replace_awake(id: &str, future_ack: bool) {
     let gates = &iface.get().await.gates;
     let first = poll(proxy.clone(), snapshot("first")).await;
     let mut req = KWinPollRequest {
+        batch_floor: None,
         bridge_id: "first".into(),
         daemon_epoch: first.daemon_epoch,
         last_ack_seq: if future_ack { u64::MAX } else { first.seq },
@@ -92,6 +95,136 @@ async fn replace_awake(id: &str, future_ack: bool) {
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn batch_sequence_fences_reconnect_and_downgrade() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let (_backend, proxy) = start(&bus, Arc::new(move |ev| log.lock().unwrap().push(ev))).await;
+        let first = poll(proxy.clone(), snapshot("first")).await;
+        let send = async |id: &str, seq: Option<u64>| {
+            let mut raw = json!({"bridge_id":id, "daemon_epoch":first.daemon_epoch,
+                "events":[{"type":"HotkeyTriggered","binding_id":37}]});
+            if let Some(n) = seq {
+                raw["batch_seq"] = json!(n);
+            }
+            proxy
+                .call::<_, _, bool>("PushEventBatch", &(raw.to_string(),))
+                .await
+                .unwrap()
+        };
+        assert!(send("first", None).await);
+        assert!(send("first", Some(1)).await);
+        assert!(!send("first", None).await);
+        let reconnect = json!({"bridge_id":"first","batch_floor":2,"windows":[],"monitors":[]});
+        let _: String = proxy
+            .call("PollCommands", &(reconnect.to_string(),))
+            .await
+            .unwrap();
+        assert!(!send("first", Some(2)).await);
+        assert!(!send("first", None).await);
+        assert!(send("first", Some(3)).await);
+        for floor in [None, Some(2), Some(3)] {
+            let mut stale = snapshot("first");
+            stale.batch_floor = floor;
+            assert!(
+                proxy
+                    .call::<_, _, String>(
+                        "PollCommands",
+                        &(serde_json::to_string(&stale).unwrap(),)
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(send("first", Some(3)).await);
+        let mut next = snapshot("second");
+        next.batch_floor = Some(0);
+        poll(proxy.clone(), next).await;
+        assert!(!send("second", None).await);
+        assert!(!send("first", Some(4)).await);
+        assert!(send("second", Some(1)).await);
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|ev| matches!(ev, PlatformEvent::HotkeyTriggered { binding_id: 37, .. }))
+                .count(),
+            4
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn lost_batch_reply_does_not_reconcile_a_drag_twice() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let (_backend, proxy) = start(&bus, Arc::new(move |ev| log.lock().unwrap().push(ev))).await;
+        let first = poll(proxy.clone(), snapshot("first")).await;
+        let push = async |seq: u64, batch: serde_json::Value| {
+            let raw = json!({"bridge_id":"first", "daemon_epoch":first.daemon_epoch,
+                "batch_seq":seq, "events":batch});
+            proxy
+                .call::<_, _, bool>("PushEventBatch", &(raw.to_string(),))
+                .await
+                .unwrap()
+        };
+        let rect = aero_platform::Rect::new(7, 8, 300, 200);
+        let snapshot = json!({"type":"FullSnapshot", "monitors":[], "windows":[{
+            "internal_id":"a", "pid":42, "resource_class":"konsole",
+            "normal_window":true, "frame":rect
+        }]});
+        let begin = json!({"type":"UserDragStarted","internal_id":"a","gesture_id":1});
+        let end =
+            json!({"type":"UserDragEnded","internal_id":"a","gesture_id":1,"final_rect":rect});
+        let batch = json!([snapshot, begin, {"type":"HotkeyTriggered","binding_id":37}]);
+        events.lock().unwrap().clear();
+        assert!(push(1, batch.clone()).await);
+        assert!(push(1, batch.clone()).await);
+        assert!(push(2, json!([end])).await);
+        {
+            let log = events.lock().unwrap();
+            assert!(
+                matches!(log.as_slice(), [
+                PlatformEvent::BridgeReconnected { live_windows, .. },
+                PlatformEvent::UserDragStarted { handle, .. },
+                PlatformEvent::HotkeyTriggered { binding_id:37, .. },
+                PlatformEvent::UserDragEnded { handle:drop_handle, final_rect, .. }
+            ] if live_windows.len() == 1 && live_windows[0].handle == *handle
+                && handle == drop_handle && *final_rect == rect),
+                "{log:?}"
+            );
+        }
+        assert!(!push(1, batch).await);
+        let mut next = begin;
+        next["gesture_id"] = json!(2);
+        assert!(push(3, json!([next])).await);
+        // A real new snapshot removes the dragged window. Its late end cannot drop.
+        assert!(
+            push(
+                4,
+                json!([{"type":"FullSnapshot","monitors":[],"windows":[]}])
+            )
+            .await
+        );
+        let mut late = end;
+        late["gesture_id"] = json!(2);
+        assert!(push(5, json!([late])).await);
+        assert!(matches!(&events.lock().unwrap()[4..], [
+            PlatformEvent::UserDragStarted { .. },
+            PlatformEvent::BridgeReconnected { live_windows, .. }
+        ] if live_windows.is_empty()));
+    })
+    .await
+    .unwrap();
+}
+
 async fn unseen_ack(count: u64) {
     let bus = PrivateDbus::start().await;
     let (backend, proxy) = start(&bus, Arc::new(|_| {})).await;
@@ -107,6 +240,7 @@ async fn unseen_ack(count: u64) {
         backend.request_full_refresh(epoch);
     }
     let mut req = KWinPollRequest {
+        batch_floor: None,
         bridge_id: "first".into(),
         daemon_epoch: first.daemon_epoch,
         last_ack_seq: first.seq + count,
@@ -187,6 +321,7 @@ async fn future_ack_cannot_consume_commands_created_after_admission() {
         let pending = tokio::spawn(poll(
             proxy,
             KWinPollRequest {
+                batch_floor: None,
                 bridge_id: "first".into(),
                 daemon_epoch: first.daemon_epoch,
                 last_ack_seq: first.seq + 1,
@@ -259,6 +394,7 @@ async fn replacement_waits_for_entire_event_batch_at_sink() {
         let gates = &iface.get().await.gates;
         let first = poll(proxy.clone(), snapshot("first")).await;
         let batch = KWinEventBatchRequest {
+            batch_seq: None,
             bridge_id: "first".into(),
             daemon_epoch: first.daemon_epoch,
             events: (1..=2)

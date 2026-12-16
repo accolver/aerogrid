@@ -105,7 +105,25 @@ enum WaitWake {
 }
 
 #[derive(Default)]
+enum BatchCursor {
+    #[default]
+    Legacy,
+    Snapshot(u64),
+    Accepted(u64),
+}
+
+impl BatchCursor {
+    fn sequence(&self) -> Option<u64> {
+        match self {
+            Self::Legacy => None,
+            Self::Snapshot(n) | Self::Accepted(n) => Some(*n),
+        }
+    }
+}
+
+#[derive(Default)]
 struct KWinBridgeState {
+    batch_cursor: BatchCursor,
     daemon_epoch: u64,
     next_seq: u64,
     /// Highest sequence included in a non-superseded reply for this script.
@@ -283,7 +301,18 @@ impl KWinBridgeIface {
                     if let Some(old) = g.active_bridge_id.replace(req.bridge_id.clone()) {
                         g.retired_bridge_ids.insert(old);
                     }
+                } else if g
+                    .batch_cursor
+                    .sequence()
+                    .is_some_and(|n| req.batch_floor <= Some(n))
+                {
+                    return Err(fdo::Error::InvalidArgs(
+                        "missing or stale batch floor".into(),
+                    ));
                 }
+                g.batch_cursor = req
+                    .batch_floor
+                    .map_or(BatchCursor::Legacy, BatchCursor::Snapshot);
                 g.configure_tracker.clear();
                 g.replay_buffer.clear();
                 g.dropped_through_seq = 0;
@@ -504,6 +533,17 @@ impl KWinBridgeIface {
             {
                 return Ok(false);
             }
+            // The publication guard also covers sink delivery: a retry cannot
+            // acknowledge the original while it is still publishing events.
+            if let Some(last) = g.batch_cursor.sequence() {
+                if batch.batch_seq <= Some(last) {
+                    return Ok(batch.batch_seq == Some(last)
+                        && matches!(g.batch_cursor, BatchCursor::Accepted(_)));
+                }
+            }
+            if let Some(seq) = batch.batch_seq {
+                g.batch_cursor = BatchCursor::Accepted(seq);
+            }
             let now = (self.clock_now)();
             let mut out = Vec::with_capacity(batch.events.len());
             for ev in batch.events {
@@ -603,6 +643,7 @@ impl KdeBackend {
         }
 
         let state = Arc::new(Mutex::new(KWinBridgeState {
+            batch_cursor: BatchCursor::Legacy,
             daemon_epoch,
             next_seq: 0,
             offered_through_seq: 0,

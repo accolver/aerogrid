@@ -657,6 +657,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     // 1. Initial `PollCommands(s)->s` carries monitors + 1 normal window + 1 `internal_window: true`
     //    overlay (which MUST be dropped by `classify_kde_wire_window`!).
     let init_req = KWinPollRequest {
+        batch_floor: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: 0,
         last_ack_seq: 0,
@@ -762,6 +763,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     // 2. TRUE concurrent Poll 1 + Poll 2 `&self` non-stealing supersession + `last_ack_seq`
     //    replay buffer verification (`R2-C3`, `R1-C4`, `R1-H8`)!
     let poll_req_json = serde_json::to_string(&KWinPollRequest {
+        batch_floor: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: resp.daemon_epoch,
         last_ack_seq: resp.seq,
@@ -875,6 +877,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
 
     // 3. `PushEventBatch(s)->b` delivers `WindowHidden` & `FocusApplied` cleanly.
     let batch = KWinEventBatchRequest {
+        batch_seq: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: resp.daemon_epoch,
         events: vec![
@@ -955,6 +958,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
         "retired snapshot reclaimed ownership"
     );
     let current = KWinPollRequest {
+        batch_floor: None,
         bridge_id: other.bridge_id.clone(),
         daemon_epoch: accepted.daemon_epoch,
         last_ack_seq: accepted.seq,
