@@ -1456,6 +1456,29 @@ esc = ['mode main']
 }
 
 #[test]
+fn idle_x11_rearms_and_expires_an_unanswered_rpc() {
+    let mut h = L4Harness::new(
+        "config-version = 2\n[mode.main.binding]\nalt-s = 'mode service'\n[mode.service.binding]\nesc = 'mode main'\n",
+        TargetProfile::LinuxX11,
+        false,
+    );
+    h.brain.expire_deadlines(h.clock.advance_ms(60_000));
+    assert!(!h.brain.has_pending_deadlines());
+    let id = h.send_ipc(&["mode", "service"]);
+    assert!(h.brain.has_pending_deadlines());
+    h.brain.expire_deadlines(h.clock.advance_ms(1_499));
+    assert!(h.brain.has_active_transaction());
+    h.brain.expire_deadlines(h.clock.advance_ms(1));
+    assert!(
+        h.brain
+            .take_completed_ipc()
+            .iter()
+            .any(|reply| reply.request_id == id && reply.answer.exit_code == 2)
+    );
+    assert!(!h.brain.has_pending_deadlines());
+}
+
+#[test]
 fn hung_app_rpc_timeout_1500ms_records_backoff_without_gcing_windows() {
     let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
     let _w1 = h.spawn_window(55, 7777, "HungAppWindow");
@@ -1847,8 +1870,6 @@ async fn live_daemon_handle_serves_real_uds_ipc_end_to_end() {
         coordinator,
         Arc::clone(&hub),
     );
-    backend.attach_handle(handle.clone());
-
     let Ok(server) = IpcServer::bind(
         IpcServerConfig::new(sock_path.clone(), "0.1.0-live"),
         Arc::clone(&hub),
@@ -1860,6 +1881,20 @@ async fn live_daemon_handle_serves_real_uds_ipc_end_to_end() {
     let srv_join = tokio::spawn(async move {
         let _ = server.serve(Arc::new(srv_handle), shutdown_rx).await;
     });
+    // Establish idle, then withhold backend feedback. Only the actor timer
+    // can finish this RPC: no platform events or other commands are sent.
+    let current = || {
+        send_ipc_async(
+            sock_path.clone(),
+            vec!["list-modes".into(), "--current".into()],
+        )
+    };
+    assert_eq!(current().await.stdout.trim(), "main");
+    let stalled = send_ipc_async(sock_path.clone(), vec!["mode".into(), "service".into()]).await;
+    assert_eq!(stalled.exit_code, 2);
+    assert!(stalled.stderr.contains("timed out"), "{stalled:?}");
+    assert_eq!(current().await.stdout.trim(), "main");
+    backend.attach_handle(handle.clone());
 
     // Inject a window, switch mode to `service`, switch workspace to `2`, list workspaces JSON!
     handle

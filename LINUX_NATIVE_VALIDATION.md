@@ -106,6 +106,26 @@ vertical tiles 1880×510. Invalid TOML returned exit 2 and a TOML diagnostic;
 a new horizontal solve retained the prior gaps. Independent review led to
 the explicit error code and diagnostic checks.
 
+### Deadline scheduling follow-up
+
+After building both release binaries above, run
+`dbus-run-session -- python3 tests/e2e/linux-x11/idle.py`.
+The same 60 s harness failed before the guard on `3060b26` (0.1167% CPU,
+36 surviving-thread schedules/s). The actor used to wake every 50 ms to
+check whether a deadline existed. The shared change guards the timer at
+selection time on every platform. Only the actor changes deadline state;
+an incoming message re-evaluates it. Timeout values, missed-tick policy
+and the separate shutdown signal are unchanged.
+
+PASS after guard: 0 CPU ticks (below accounting resolution), 0 surviving
+thread schedules/s, 4372 KiB private, 16 descriptors, 15 tasks unchanged.
+Scheduler runs exclude departed threads and are not a hardware wakeup count.
+CLI p50/p95/p99 ms: `list-modes --current` 0.955/1.080/1.152;
+`workspace 2` 0.938/1.034/1.068. Empty display only. Release Xvfb 15/15.
+Independent review requested a real actor test in addition to simulated
+deadlines: the Unix socket test withholds binding feedback until timeout,
+checks mode rollback and then restores feedback for successful commands.
+
 ## Historical endurance
 
 `2b19690` (older than baseline), `AEROGRID_X11_SOAK_SECONDS=86400 cargo test
