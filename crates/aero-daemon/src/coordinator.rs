@@ -56,11 +56,13 @@ impl Default for PlanCoordinatorConfig {
 struct TrackedEntry {
     entry: RecoveryEntry,
     park_seq: u64,
+    pending_hide: Option<(u64, u64)>,
     pending_show: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum ShowEvidence {
+    Minimized,
     Corner(aero_platform::Rect),
     X11Viewable { pid: u32, start: u64 },
 }
@@ -141,6 +143,21 @@ impl PlanCoordinator {
     /// knows it has been superseded and skips stale Stage B hides / Stage C warps.
     pub fn mark_latest_plan_id(&self, plan_id: u64) {
         self.latest_plan_id.fetch_max(plan_id, Ordering::AcqRel);
+    }
+
+    /// A staged intent alone is not evidence of a previous committed park.
+    pub(crate) fn owns_park(&self, handle: PlatformWindowHandle, pid: u32, start: u64) -> bool {
+        self.hidden_entries.lock().is_ok_and(|g| {
+            g.get(&handle).is_some_and(|tracked| {
+                let e = &tracked.entry;
+                matches!(
+                    e.hide_method,
+                    HideMethod::CornerPark
+                        | HideMethod::MacMinimized
+                        | HideMethod::MacMinimizePending
+                ) && (e.pid, e.process_start_time) == (pid, start)
+            })
+        })
     }
 
     /// Snapshot of currently hidden recovery entries (used for clean-shutdown restoration).
@@ -234,6 +251,10 @@ impl PlanCoordinator {
     ) -> Option<Vec<RecoveryEntry>> {
         let mut guard = self.hidden_entries.lock().ok()?;
         let mut entry = guard.remove(&old_handle)?;
+        if entry.entry.hide_method == HideMethod::MacMinimized {
+            entry.entry.hide_method = HideMethod::MacMinimizePending;
+        }
+        entry.pending_hide = None;
         entry.entry.handle = new_handle;
         entry.pending_show = None;
         guard.insert(new_handle, entry);
@@ -284,7 +305,15 @@ impl PlanCoordinator {
         let handles = self
             .current_recovery_entries()
             .into_iter()
-            .filter(|e| !matches!(e.hide_method, HideMethod::CornerPark | HideMethod::X11Unmap))
+            .filter(|e| {
+                !matches!(
+                    e.hide_method,
+                    HideMethod::CornerPark
+                        | HideMethod::MacMinimized
+                        | HideMethod::MacMinimizePending
+                        | HideMethod::X11Unmap
+                )
+            })
             .map(|e| e.handle)
             .collect::<Vec<_>>();
         self.prune_handles_and_write(&handles, wal_seq, monitors, now_ms);
@@ -316,10 +345,17 @@ impl PlanCoordinator {
             if let Some(t) = tracked.get_mut(&op.handle) {
                 if matches!(
                     t.entry.hide_method,
-                    HideMethod::CornerPark | HideMethod::X11Unmap
+                    HideMethod::CornerPark
+                        | HideMethod::MacMinimized
+                        | HideMethod::MacMinimizePending
+                        | HideMethod::X11Unmap
                 ) {
                     // Renew native verification if an earlier show was superseded.
-                    op.unhide |= t.entry.hide_method == HideMethod::X11Unmap;
+                    op.unhide |= matches!(
+                        t.entry.hide_method,
+                        HideMethod::X11Unmap | HideMethod::MacMinimizePending
+                    );
+                    t.pending_hide = None;
                     t.pending_show = Some((op.tx_gen, op.topology_epoch));
                 } else if op.unhide {
                     immediate.push(op.handle);
@@ -336,7 +372,82 @@ impl PlanCoordinator {
         })
     }
 
+    fn track_minimize(&self, hides: &[aero_platform::WindowHideOp]) {
+        if let Ok(mut g) = self.hidden_entries.lock() {
+            for op in hides {
+                if op.method == HideMethod::MacMinimizePending {
+                    if let Some(t) = g.get_mut(&op.handle) {
+                        t.pending_hide = Some((op.tx_gen, op.topology_epoch));
+                    }
+                }
+            }
+        }
+    }
+
+    fn confirm_minimized(&self, r: &ShowReceipt) {
+        let Ok(g) = self.hidden_entries.lock() else {
+            return;
+        };
+        let Some(t) = g.get(&r.handle) else { return };
+        if t.pending_hide != Some((r.tx_gen, r.topology_epoch))
+            || t.pending_show.is_some()
+            || t.park_seq >= r.wal_seq
+            || t.entry.hide_method != HideMethod::MacMinimizePending
+        {
+            eprintln!(
+                "rejected stale minimize confirmation for generation {}",
+                r.tx_gen
+            );
+            return;
+        }
+        let mut e = t.entry.clone();
+        drop(g);
+        e.hide_method = HideMethod::MacMinimized;
+        for _ in 0..2 {
+            match self.commit_wal_with_new_hides(
+                r.wal_seq,
+                std::slice::from_ref(&e),
+                &r.monitors,
+                r.now_ms,
+            ) {
+                Ok(()) => return,
+                Err(reason) => eprintln!("cannot confirm minimized window in WAL: {reason}"),
+            }
+        }
+    }
+
+    fn consume_minimized(
+        &self,
+        plan: &DesiredLayoutPlan,
+        monitors: &[WalMonitorEntry],
+        now: u64,
+    ) -> bool {
+        let Ok(g) = self.hidden_entries.lock() else {
+            return false;
+        };
+        let mut entries = Vec::new();
+        for op in &plan.show_and_move {
+            if let Some(t) = g
+                .get(&op.handle)
+                .filter(|t| t.entry.hide_method == HideMethod::MacMinimized)
+            {
+                let mut e = t.entry.clone();
+                e.hide_method = HideMethod::MacMinimizePending;
+                entries.push(e);
+            }
+        }
+        drop(g);
+        entries.is_empty()
+            || self
+                .commit_wal_with_new_hides(plan.wal_seq, &entries, monitors, now)
+                .is_ok()
+    }
+
     pub(crate) fn confirm_show(&self, receipt: ShowReceipt) {
+        if matches!(receipt.evidence, ShowEvidence::Minimized) {
+            self.confirm_minimized(&receipt);
+            return;
+        }
         let entries = {
             let Ok(g) = self.hidden_entries.lock() else {
                 return;
@@ -345,7 +456,10 @@ impl PlanCoordinator {
                 return;
             };
             let verified = match (t.entry.hide_method, receipt.evidence) {
-                (HideMethod::CornerPark, ShowEvidence::Corner(r)) => {
+                (
+                    HideMethod::CornerPark | HideMethod::MacMinimizePending,
+                    ShowEvidence::Corner(r),
+                ) => {
                     r.width > 0
                         && r.height > 0
                         && receipt
@@ -396,7 +510,10 @@ impl PlanCoordinator {
             };
             if !matches!(
                 t.entry.hide_method,
-                HideMethod::CornerPark | HideMethod::X11Unmap
+                HideMethod::CornerPark
+                    | HideMethod::MacMinimized
+                    | HideMethod::MacMinimizePending
+                    | HideMethod::X11Unmap
             ) || t.park_seq >= receipt.wal_seq
                 || (t.entry.pid, t.entry.process_start_time) != (receipt.pid, receipt.start)
             {
@@ -472,6 +589,13 @@ impl PlanCoordinator {
     ) -> Vec<ApplyOutcome> {
         let mut outcomes = Vec::new();
         let has_hides = !plan.hides.is_empty();
+        if !self.consume_minimized(&plan, &monitors, now_ms) {
+            return vec![ApplyOutcome::WalFailed {
+                plan_id: plan.plan_id,
+                wal_seq: plan.wal_seq,
+                reason: "cannot consume minimize ownership".into(),
+            }];
+        }
         let unhidden_handles = self.stage_shows(&mut plan);
 
         // Stage A: Show/Move dispatches immediately!
@@ -505,6 +629,7 @@ impl PlanCoordinator {
         // Stage B: Hides (only when WAL confirmed!) + Focus.
         if hides_allowed {
             if has_hides || plan.focus.is_some() {
+                self.track_minimize(&plan.hides);
                 self.backend
                     .dispatch_hide_and_focus(plan.plan_id, plan.hides, plan.focus);
             }
@@ -549,6 +674,13 @@ impl PlanCoordinator {
         let mut outcomes = Vec::new();
         let has_shows = !plan.show_and_move.is_empty();
         let has_hides = !plan.hides.is_empty();
+        if !self.consume_minimized(&plan, &monitors, now_ms) {
+            return vec![ApplyOutcome::WalFailed {
+                plan_id: plan.plan_id,
+                wal_seq: plan.wal_seq,
+                reason: "cannot consume minimize ownership".into(),
+            }];
+        }
         let unhidden_handles = self.stage_shows(&mut plan);
 
         let wal_cancelled = Arc::new(AtomicBool::new(false));
@@ -608,6 +740,7 @@ impl PlanCoordinator {
         {
             if hides_allowed {
                 if has_hides || plan.focus.is_some() {
+                    self.track_minimize(&plan.hides);
                     self.backend
                         .dispatch_hide_and_focus(plan.plan_id, plan.hides, plan.focus);
                 }
@@ -706,8 +839,10 @@ impl PlanCoordinator {
             })
             .map_err(|_| "hidden_entries mutex poisoned".to_owned())?;
         for entry in new_entries {
-            if entry.hide_method == HideMethod::CornerPark
-                && (entry.pid == 0 || entry.process_start_time == 0)
+            if matches!(
+                entry.hide_method,
+                HideMethod::CornerPark | HideMethod::MacMinimizePending | HideMethod::MacMinimized
+            ) && (entry.pid == 0 || entry.process_start_time == 0)
             {
                 return Err("cannot park without a verified process identity".to_owned());
             }
@@ -733,6 +868,7 @@ impl PlanCoordinator {
                     TrackedEntry {
                         park_seq,
                         entry: entry.clone(),
+                        pending_hide: None,
                         pending_show: None,
                     },
                 );

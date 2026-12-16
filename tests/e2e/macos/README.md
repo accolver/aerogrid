@@ -210,6 +210,31 @@ does not change system settings or exercise cable disconnection.
 
 ### Operator-assisted unplug and crash recovery
 
+Run both the ordinary transfer and a second transfer with
+`AEROGRID_SETTLED_UNPLUG=1` in the same disposable setup. The second
+waits for the exact single-tile AppKit frame on the middle screen before
+hiding. A tall portrait display between shorter displays exposes a
+[reconnect regression](https://github.com/accolver/aerogrid/issues/8)
+that the ordinary fast transfer can miss. Keep the same recovery and
+visibility assertions for both timings.
+
+For the experimental oversized-tile recovery trial, add
+`AEROGRID_EXPERIMENTAL_MINIMIZE=1` to the disposable `--multi-unplug`
+invocation below. Use a middle portrait display taller than both surviving
+work areas. The harness waits for the full-height frame, AppKit's native
+minimized flag and a confirmed `MacMinimized` record with no corner.
+Leave the Dock and test windows untouched. The helper must exit before
+reconnect, with the entire fixture visible and the journal cleared.
+An unconfirmed `MacMinimizePending` record cannot authorize restoration.
+Keep the failure directory if that happens. Do not enable this experiment
+in a personal session. A second user minimization can be indistinguishable
+from one owned by the manager.
+
+Repeat with `AEROGRID_RAPID_TRANSFER=1` as well. This sends the sibling
+transfer immediately after the workspace change. Both timings require
+the same full-height control frame, native minimized flag and confirmed
+journal record before the disconnect prompt.
+
 With the main display on the left and a detachable display in the middle,
 run `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug`.
 Use the disposable desktop only. Disconnect the center display when the

@@ -1049,6 +1049,26 @@ pub(crate) fn tls_ax_dump_debug(pid: u32, handle: PlatformWindowHandle) -> AxCal
     .unwrap_or_else(|| AxCallResult::err(AxErrorCode::Failure(-25200), 0))
 }
 
+pub(crate) fn tls_minimized(pid: u32, handle: PlatformWindowHandle) -> Option<bool> {
+    let wid = u32::try_from(handle.0).ok()?;
+    with_tls_state(pid, |st| {
+        let win = lookup_or_refresh_window_in_tls(st, wid)?;
+        ax_copy_bool_attr(&win, "AXMinimized").value.ok()
+    })
+    .flatten()
+}
+
+pub(crate) fn tls_manager_minimize(pid: u32, handle: PlatformWindowHandle, desired: bool) -> bool {
+    let Ok(wid) = u32::try_from(handle.0) else {
+        return false;
+    };
+    with_tls_state(pid, |st| {
+        lookup_or_refresh_window_in_tls(st, wid)
+            .is_some_and(|win| super::ax::manager_minimize(&win, desired))
+    })
+    .unwrap_or(false)
+}
+
 pub(crate) fn tls_ax_set_native_window_state(
     pid: u32,
     handle: PlatformWindowHandle,

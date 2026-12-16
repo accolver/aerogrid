@@ -100,6 +100,9 @@ impl std::fmt::Debug for MacOsLiveHandle {
     }
 }
 
+/// Read recovery state only after joining all AX writers.
+pub type ShutdownSnapshot = Box<dyn FnOnce() -> Vec<RecoveryEntry> + Send>;
+
 /// Lifecycle & clean-shutdown hooks returned by `aero-daemon`'s `on_ready` callback to execute
 /// race-free startup and `C4` Steps 1–6 (`H1`).
 pub struct MacOsShutdownHooks {
@@ -107,8 +110,8 @@ pub struct MacOsShutdownHooks {
     /// IPC / programmatic shutdown can NEVER observe an empty `hooks_slot` (`H1`).
     pub start_serving: Box<dyn FnOnce() + Send>,
     /// Steps 1–3 (`C4`): stops IPC server, stops Brain via `stop_actor_without_restore()`,
-    /// awaits `PlanCoordinator::wait_in_flight_idle()`, and returns final WAL/hidden entries.
-    pub quiesce_daemon: Box<dyn FnOnce() -> Vec<RecoveryEntry> + Send>,
+    /// awaits `PlanCoordinator::wait_in_flight_idle()`, and returns a callback for the post-join WAL snapshot.
+    pub quiesce_daemon: Box<dyn FnOnce() -> ShutdownSnapshot + Send>,
     /// Step 6 (`C4`): receives the SINGLE bounded restore pass's [`MacOsRecoveryOutcome`], removes
     /// WAL and emits `b'C'` watchdog sentinel ONLY iff `outcome.all_restored()`, drops socket lock,
     /// and shuts down the Tokio runtime thread cleanly.
@@ -116,7 +119,7 @@ pub struct MacOsShutdownHooks {
 }
 
 struct ActiveShutdownHooks {
-    quiesce_daemon: Box<dyn FnOnce() -> Vec<RecoveryEntry> + Send>,
+    quiesce_daemon: Box<dyn FnOnce() -> ShutdownSnapshot + Send>,
     finalize_after_restore: Box<dyn FnOnce(MacOsRecoveryOutcome) + Send>,
 }
 
@@ -1155,9 +1158,9 @@ fn build_shutdown_trigger(
             .name("macos-shutdown".to_owned())
             .spawn(move || {
                 // C4 Steps 1–3: quiesce IPC + stop Brain without restore + await PlanCoordinator idle.
-                let (quiesced_entries, finalize_cb) = match hooks {
-                    Some(h) => ((h.quiesce_daemon)(), Some(h.finalize_after_restore)),
-                    None => (Vec::new(), None),
+                let (snapshot, finalize_cb) = match hooks {
+                    Some(h) => (Some((h.quiesce_daemon)()), Some(h.finalize_after_restore)),
+                    None => (None, None),
                 };
 
                 // C4 Step 4a: tear down Main-Thread observers, tray, HUDs & Carbon hotkeys, and
@@ -1187,6 +1190,7 @@ fn build_shutdown_trigger(
                 }
 
                 // C4 Step 5: run ONE bounded parallel idempotent restore pass (`1500 ms`).
+                let quiesced_entries=snapshot.map_or_else(Vec::new,|snapshot|snapshot());
                 let outcome = recover_macos_entries_parallel(
                     &quiesced_entries,
                     &monitors,

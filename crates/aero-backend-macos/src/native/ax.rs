@@ -577,6 +577,45 @@ pub(crate) fn ax_set_native_window_state(
     }
 }
 
+/// Manager-owned minimization requires a strict pre-read and a verified transition.
+pub(crate) fn manager_minimize(win: &AXUIElement, desired: bool) -> bool {
+    let Ok(before) = ax_copy_bool_attr(win, "AXMinimized").value else {
+        return false;
+    };
+    if before == desired {
+        return !desired;
+    }
+    let attr = CFString::from_str("AXMinimized");
+    let value = CFBoolean::new(desired);
+    // SAFETY: The owning per-PID AX or fresh recovery worker holds the live window,
+    // string and boolean through this synchronous call. No callbacks or borrowed
+    // pointers escape. Reject AX errors and verify the resulting attribute.
+    let result = unsafe { win.set_attribute_value(&attr, value.as_ref()) };
+    if result != AXError::Success {
+        eprintln!("manager minimize AX write failed: {result:?}");
+        return false;
+    }
+    // AppKit can acknowledge the write before its Dock animation has
+    // changed AXMinimized. Never repeat the write or pump the worker run loop.
+    let until = Instant::now() + Duration::from_millis(600);
+    let (_guard, tick) = std::sync::mpsc::sync_channel::<()>(0);
+    loop {
+        if ax_copy_bool_attr(win, "AXMinimized").value == Ok(desired) {
+            return true;
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = tick.recv_timeout(remaining.min(Duration::from_millis(12)));
+        if Instant::now() >= until {
+            break;
+        }
+    }
+    eprintln!("manager minimize AX readback timed out (desired={desired})");
+    false
+}
+
 /// Presses `AXCloseButton` on a window element (`TDD.md §6.2.2`, `C1`).
 pub(crate) fn ax_press_close_button(win: &AXUIElement) -> AxCallResult<bool> {
     let btn_res = ax_copy_element_attr(win, "AXCloseButton");
@@ -868,6 +907,20 @@ pub fn recover_macos_entries_parallel(
     total
 }
 
+fn recovery_frame(win: &AXUIElement, entry: &RecoveryEntry, frame: Rect) -> Option<Rect> {
+    use aero_platform::HideMethod::{MacMinimizePending, MacMinimized};
+    if !matches!(entry.hide_method, MacMinimized | MacMinimizePending) {
+        return Some(frame);
+    }
+    match ax_copy_bool_attr(win, "AXMinimized").value.ok()? {
+        false => Some(frame),
+        true if entry.hide_method == MacMinimized && manager_minimize(win, false) => {
+            ax_get_frame(win).value.ok()
+        }
+        true => None,
+    }
+}
+
 fn recover_single_pid(
     pid: u32,
     entries: &[&RecoveryEntry],
@@ -941,6 +994,10 @@ fn recover_single_pid(
             out.failed += 1;
             continue;
         }
+        let Some(live_frame) = recovery_frame(win, entry, live_frame) else {
+            out.failed += 1;
+            continue;
+        };
         match decide_macos_recovery_action(entry, live_start, live_frame, monitors) {
             MacOsRecoveryDecision::SkipStaleProcess => out.skipped_stale_pid += 1,
             MacOsRecoveryDecision::SkipAlreadyVisible => out.skipped_visible += 1,

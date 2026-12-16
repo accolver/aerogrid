@@ -199,6 +199,127 @@ impl L4Harness {
     }
 }
 
+#[tokio::test]
+async fn docking_superseded_first_hide_does_not_claim_recovery_after_disk_failure() {
+    let mut h = L4Harness::with_execution("config-version = 2", TargetProfile::MacOs, false, false);
+    let handle = PlatformWindowHandle(1);
+    h.spawn_window(1, 111, "Client");
+    h.run_ipc_sync(&["workspace", "12"]);
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 2,
+            monitors: vec![test_monitor("m1", 0, 1512, 982, 2.0)],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let plans = h.brain.take_pending_async_plans();
+    assert_eq!(plans.iter().filter(|p| !p.plan.hides.is_empty()).count(), 2);
+    h.wal.fail_next_writes(1, "disk full");
+    for p in plans {
+        for outcome in Arc::clone(&h.coordinator)
+            .execute_plan_async(p.plan, p.monitors, p.now_ms)
+            .await
+        {
+            h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+                outcome,
+                at: h.clock.advance_ms(1),
+            });
+        }
+    }
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    assert!(!h.backend.is_hidden(handle));
+    assert!(!h.brain.is_window_hidden(handle));
+}
+
+#[test]
+fn docking_zero_displays_does_not_park_against_a_virtual_fallback() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::MacOs, false);
+    h.spawn_window(1, 111, "Client");
+    h.run_ipc_sync(&["workspace", "12"]);
+    let original = h.coordinator.current_recovery_entries();
+    assert_eq!(original.len(), 1);
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 2,
+            monitors: vec![],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert_eq!(h.coordinator.current_recovery_entries(), original);
+    assert_eq!(
+        h.backend
+            .dispatches()
+            .iter()
+            .filter(|d| matches!(d,MockDispatch::HideAndFocus{hides,..} if !hides.is_empty()))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn docking_hides_never_borrow_the_next_mac_display_epoch() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::MacOs, false);
+    h.spawn_window(1, 111, "Client");
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 2,
+            monitors: vec![
+                test_monitor("m1", 0, 1512, 982, 2.0),
+                test_monitor("m2", 1512, 1920, 1080, 2.0),
+            ],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    h.run_ipc_sync(&["workspace", "12"]);
+    let hides: Vec<_> = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .filter_map(|d| match d {
+            MockDispatch::HideAndFocus { hides, .. } => Some(hides),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(hides.len(), 1);
+    assert_eq!(hides[0].topology_epoch, 2);
+    assert_eq!(
+        h.coordinator.current_recovery_entries()[0].restore_rect,
+        hides[0].restore_rect
+    );
+    // The old plan can be sitting in a worker mailbox when the next display disappears.
+    for epoch in [3, 4] {
+        if epoch == 4 {
+            h.wal.fail_next_writes(1, "disk full");
+        }
+        h.brain
+            .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+                epoch,
+                monitors: vec![test_monitor("m1", 0, 1512, 982, 2.0)],
+            });
+        h.brain.drain_all(h.clock.advance_ms(1));
+        let attempts: Vec<_> = h
+            .backend
+            .dispatches()
+            .into_iter()
+            .filter_map(|d| match d {
+                MockDispatch::HideAndFocus { hides, .. } => Some(hides),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[1].topology_epoch, 3);
+        assert!(attempts[1].tx_gen > hides[0].tx_gen);
+        assert_eq!(attempts[1].restore_rect, hides[0].restore_rect);
+        assert!(h.brain.is_window_hidden(PlatformWindowHandle(1)));
+        assert_eq!(
+            h.coordinator.current_recovery_entries()[0].restore_rect,
+            hides[0].restore_rect
+        );
+    }
+    h.run_ipc_sync(&["workspace", "1"]);
+    assert!(h.last_unhide().unhide);
+}
+
 #[test]
 fn option_move_detaches_only_the_dragged_tile_after_real_motion() {
     for (dx, dw, should_float) in [
@@ -2811,29 +2932,19 @@ async fn read_only_daemon_never_starts_watcher_and_symlink_retarget_recreates_wa
     let _ = srv.await;
 }
 
-#[test]
-#[allow(clippy::too_many_lines)]
-fn brain_with_macos_engine_aligns_zoom_wal_corner_park_handle_remap_and_desktop_focus() {
+mod mac_driver {
+    use super::{BTreeMap, PlatformError, PlatformWindowHandle, Point, Rect, Size};
+    use aero_backend_macos::{AxCallResult, AxErrorCode, CarbonHotkeySpec, MacOsSystemDriver};
+    use aero_platform::VolumeOp;
     use std::sync::Mutex;
 
-    use aero_backend_macos::{
-        AppKitRect, AxCallResult, AxErrorCode, CarbonHotkeySpec, DiscoveredMacOsWindow,
-        MacOsEngine, MacOsEngineConfig, MacOsSystemDriver, ObservedTabWindow, RawMacOsDisplay,
-        ZOOM_BUNDLE_ID, normalize_macos_monitors,
-    };
-    use aero_classify::macos::{
-        AxAttr, AxButtonState, AxNativeTabGroupFingerprint, MacosActivationPolicy, MacosAxSnapshot,
-        MacosHiddenAppPolicy,
-    };
-    use aero_platform::{Clock, PlatformError, Size, VolumeOp};
-
-    struct TestMacDriver {
-        frames: Mutex<BTreeMap<PlatformWindowHandle, Rect>>,
-        parked_calls: Mutex<Vec<(PlatformWindowHandle, Point)>>,
+    pub(super) struct TestMacDriver {
+        pub(super) frames: Mutex<BTreeMap<PlatformWindowHandle, Rect>>,
+        pub(super) parked_calls: Mutex<Vec<(PlatformWindowHandle, Point)>>,
     }
 
     impl TestMacDriver {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 frames: Mutex::new(BTreeMap::new()),
                 parked_calls: Mutex::new(Vec::new()),
@@ -2963,6 +3074,301 @@ fn brain_with_macos_engine_aligns_zoom_wal_corner_park_handle_remap_and_desktop_
             Some(99_000)
         }
     }
+}
+
+fn docking_brain() -> (
+    DaemonBrain,
+    Arc<SimClock>,
+    Arc<FaultWalWriter>,
+    Arc<PlanCoordinator>,
+) {
+    use aero_backend_macos::{MacOsEngine, MacOsEngineConfig};
+    use aero_classify::macos::MacosHiddenAppPolicy;
+    let clock = Arc::new(SimClock::new(1000));
+    let mut middle = test_monitor("middle", 1512, 1440, 2560, 1.0);
+    middle.rect.y = -137;
+    middle.work_area = middle.rect;
+    let monitors = vec![
+        test_monitor("left", 0, 1512, 982, 2.0),
+        middle,
+        test_monitor("right", 2952, 1920, 1080, 2.0),
+    ];
+    let engine = Arc::new(MacOsEngine::new(
+        Arc::new(mac_driver::TestMacDriver::new()),
+        clock.clone(),
+        Arc::new(|_| {}),
+        MacOsEngineConfig {
+            self_pid: 9999,
+            experimental_native_tabs: false,
+            hidden_app_policy: MacosHiddenAppPolicy::ParkHiddenApps,
+            initial_monitors: monitors.clone(),
+        },
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coord = Arc::new(PlanCoordinator::new(
+        engine.clone(),
+        wal.clone(),
+        PlanCoordinatorConfig::default(),
+    ));
+    let config = parse_config_str(
+        "config-version = 2",
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    )
+    .active_config()
+    .clone();
+    let brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config,
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors,
+            read_only: false,
+            server_version_and_hash: "test".into(),
+            sync_plan_execution: true,
+        },
+        engine,
+        coord.clone(),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+    (brain, clock, wal, coord)
+}
+
+#[test]
+fn portrait_minimize_requires_current_native_confirmation() {
+    verify_minimize_promotion(0, HideMethod::MacMinimized);
+    verify_minimize_promotion(1, HideMethod::MacMinimized);
+    verify_minimize_promotion(2, HideMethod::MacMinimizePending);
+}
+
+#[test]
+fn minimize_does_not_spend_sibling_resize_retry_while_ax_worker_is_busy() {
+    verify_sibling_transfer(true);
+    verify_sibling_transfer(false);
+}
+
+fn verify_sibling_transfer(confirmed: bool) {
+    let (mut brain, clock, _, _) = docking_brain();
+    brain.enable_experimental_minimize();
+    let handle = PlatformWindowHandle(2);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(1, 111, "Client"),
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(2, 111, "Sibling"),
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    for (id, args) in [
+        (1, vec!["move-node-to-monitor", "--window-id", "1", "2"]),
+        (2, vec!["focus-monitor", "2"]),
+        (3, vec!["workspace", "12"]),
+        (4, vec!["move-node-to-monitor", "--window-id", "2", "2"]),
+    ] {
+        brain.submit_ipc_request(
+            id,
+            ClientRequest::new(
+                args.into_iter().map(str::to_owned).collect(),
+                String::new(),
+                None,
+                None,
+            ),
+            false,
+            clock.advance_ms(1),
+        );
+        brain.drain_all(clock.now());
+        assert_eq!(brain.take_completed_ipc()[0].answer.exit_code, 0);
+    }
+
+    assert!(
+        !matches!(brain.geometry_fsm().state(handle),Some(GeometryState::Applying{req_rect,..}) if req_rect.x==1512)
+    );
+    let h = PlatformWindowHandle(1);
+    let Some(GeometryState::Hidden { expected_gen: gen1 }) = brain.geometry_fsm().state(h).cloned()
+    else {
+        panic!("expected hide")
+    };
+    if confirmed {
+        brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::Hidden {
+                handle: h,
+                tx_gen: gen1,
+            },
+            at: clock.advance_ms(570),
+        });
+        brain.drain_all(clock.now());
+        assert!(
+            !matches!(brain.geometry_fsm().state(handle),Some(GeometryState::Applying{req_rect,..}) if req_rect.x==1512)
+        );
+        brain.expire_deadlines(clock.advance_ms(201));
+    } else {
+        brain.expire_deadlines(clock.advance_ms(951));
+    }
+    let Some(GeometryState::Applying {
+        expected_gen,
+        req_rect,
+        mismatch_count: 0,
+        ..
+    }) = brain.geometry_fsm().state(handle).cloned()
+    else {
+        panic!("expected transfer after confirmation")
+    };
+    assert_eq!(req_rect.x, 1512);
+    let mut observed_rect = req_rect;
+    observed_rect.height = 1081;
+    brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Applied {
+            handle,
+            tx_gen: expected_gen,
+            observed_rect,
+        },
+        at: clock.advance_ms(140),
+    });
+    brain.drain_all(clock.now());
+    brain.expire_deadlines(clock.advance_ms(451));
+    assert!(
+        matches!(brain.geometry_fsm().state(handle),Some(GeometryState::Applying{expected_gen:g,mismatch_count:1,..}) if *g>expected_gen)
+    );
+}
+
+fn verify_minimize_promotion(failures: usize, expected: HideMethod) {
+    let (mut brain, clock, wal, coord) = docking_brain();
+    brain.enable_experimental_minimize();
+    let handle = PlatformWindowHandle(1);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(1, 111, "Client"),
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    for (id, args) in [
+        (1, vec!["move-node-to-monitor", "2"]),
+        (2, vec!["focus-monitor", "2"]),
+        (3, vec!["workspace", "12"]),
+    ] {
+        brain.submit_ipc_request(
+            id,
+            ClientRequest::new(
+                args.into_iter().map(str::to_owned).collect(),
+                String::new(),
+                None,
+                None,
+            ),
+            false,
+            clock.advance_ms(1),
+        );
+        brain.drain_all(clock.now());
+        assert_eq!(brain.take_completed_ipc()[0].answer.exit_code, 0);
+    }
+    let Some(GeometryState::Hidden { expected_gen }) = brain.geometry_fsm().state(handle).cloned()
+    else {
+        panic!("missing hide")
+    };
+    for (generation, method) in [
+        (expected_gen - 1, HideMethod::MacMinimizePending),
+        (expected_gen, expected),
+    ] {
+        if generation == expected_gen {
+            wal.fail_next_writes(failures, "promotion fault");
+        }
+        brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::Hidden {
+                handle,
+                tx_gen: generation,
+            },
+            at: clock.advance_ms(1),
+        });
+        brain.drain_all(clock.now());
+        let entry = coord.current_recovery_entries()[0].clone();
+        assert_eq!(entry.hide_method, method);
+        assert_eq!(entry.parked_corner_pos, None);
+        assert_eq!(wal.latest().map(|d| d.payload.entries), Some(vec![entry]));
+    }
+}
+
+#[test]
+fn docking_only_current_verified_shrink_can_change_a_journaled_anchor_once() {
+    let (mut brain, clock, wal, coord) = docking_brain();
+    let handle = PlatformWindowHandle(1);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(1, 111, "Client"),
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    for (id, args) in [
+        (1, vec!["move-node-to-monitor", "2"]),
+        (2, vec!["focus-monitor", "2"]),
+        (3, vec!["workspace", "12"]),
+    ] {
+        brain.submit_ipc_request(
+            id,
+            ClientRequest::new(
+                args.into_iter().map(str::to_owned).collect(),
+                String::new(),
+                None,
+                None,
+            ),
+            false,
+            clock.advance_ms(1),
+        );
+        brain.drain_all(clock.now());
+        assert_eq!(brain.take_completed_ipc()[0].answer.exit_code, 0);
+    }
+    let original = coord.current_recovery_entries()[0].clone();
+    assert_eq!(original.parked_corner_pos, Some(Point::new(2951, 2422)));
+    let Some(GeometryState::Hidden { expected_gen }) = brain.geometry_fsm().state(handle).cloned()
+    else {
+        panic!("missing hide")
+    };
+    for (generation, x) in [
+        (expected_gen - 1, 2951),
+        (expected_gen, 2951),
+        (expected_gen, 2951),
+    ] {
+        brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::ParkSizeChanged {
+                handle,
+                tx_gen: generation,
+                observed_rect: Rect::new(x, 2422, 1424, 1081),
+            },
+            at: clock.advance_ms(1),
+        });
+        brain.drain_all(clock.now());
+        let entry = coord.current_recovery_entries()[0].clone();
+        assert_eq!(entry.restore_rect, original.restore_rect);
+        assert_eq!(
+            entry.parked_corner_pos,
+            if generation == expected_gen {
+                Some(Point::new(4871, 1079))
+            } else {
+                original.parked_corner_pos
+            }
+        );
+        assert_eq!(wal.latest().map(|w| w.payload.entries), Some(vec![entry]));
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn brain_with_macos_engine_aligns_zoom_wal_corner_park_handle_remap_and_desktop_focus() {
+    use std::sync::Mutex;
+
+    use aero_backend_macos::{
+        AppKitRect, DiscoveredMacOsWindow, MacOsEngine, MacOsEngineConfig, ObservedTabWindow,
+        RawMacOsDisplay, ZOOM_BUNDLE_ID, normalize_macos_monitors,
+    };
+    use aero_classify::macos::{
+        AxAttr, AxButtonState, AxNativeTabGroupFingerprint, MacosActivationPolicy, MacosAxSnapshot,
+        MacosHiddenAppPolicy,
+    };
+    use mac_driver::TestMacDriver;
 
     // Two side-by-side equal-height monitors: left monitor `(-1920, 0, 1920, 1080)` must choose
     // `BottomLeft` so hidden windows never bleed onto the right display!

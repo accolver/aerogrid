@@ -130,6 +130,9 @@ impl DaemonHandle {
             Arc::clone(&hub),
             SimInstant(0),
         );
+        if std::env::var("AEROGRID_EXPERIMENTAL_MINIMIZE").as_deref() == Ok("1") {
+            brain.enable_experimental_minimize();
+        }
         brain.set_defer_shutdown_restore(defer_shutdown_restore);
         let tx_for_plans = tx.clone();
         tokio::spawn(run_actor_loop(

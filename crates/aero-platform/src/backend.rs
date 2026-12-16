@@ -21,6 +21,10 @@ pub struct CommandToken(pub u64);
 pub enum HideMethod {
     /// macOS offscreen corner parking (leaves 1px corner anchor).
     CornerPark,
+    /// Intent only. Never grants authority to unminimize.
+    MacMinimizePending,
+    /// Verified manager minimization, consumed before restoring.
+    MacMinimized,
     /// Linux X11 `UnmapWindow` + `IconicState` + `_NET_WM_STATE_HIDDEN`.
     X11Unmap,
     /// Linux Wayland compositor minimize (`skipNextEffect` / `skipTaskbar`).
@@ -259,6 +263,12 @@ pub enum ApplyOutcome {
         tx_gen: u64,
         observed_rect: Rect,
         min_size: Size,
+    },
+    /// Position verified, but the parked frame is smaller than the restore frame.
+    ParkSizeChanged {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        observed_rect: Rect,
     },
     Hidden {
         handle: PlatformWindowHandle,
@@ -526,12 +536,14 @@ pub trait PlatformBackend: Send + Sync {
     /// Keeps `WindowHideOp.park_position` and pre-hide WAL `RecoveryEntry.parked_corner_pos`
     /// identical on macOS (honoring adjacent-monitor/Dock avoidance and the `us.zoom.xos` 0px
     /// corner offset). Returns `None` on backends that do not corner-park.
+    /// A shrunken park means AX confirmed a smaller frame at the journaled origin.
     fn plan_corner_park_position(
         &self,
         _monitor: &MonitorInfo,
         _all_monitors: &[MonitorInfo],
         _window_size: Size,
         _app_id: &str,
+        _park_shrank: bool,
     ) -> Option<Point> {
         None
     }

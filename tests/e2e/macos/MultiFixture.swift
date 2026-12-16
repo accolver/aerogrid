@@ -78,7 +78,7 @@ final class MultiFixture: NSObject, NSApplicationDelegate {
         let rows: [[String: Any]] = windows.map { w in
             ["pid": ProcessInfo.processInfo.processIdentifier, "id": w.windowNumber,
              "screen": w.screen.map(id) ?? 0, "frame": rect(w.frame),
-             "key": w.isKeyWindow && NSApp.isActive, "minimized": w.isMiniaturized || !w.isVisible,
+             "miniaturized": w.isMiniaturized, "key": w.isKeyWindow && NSApp.isActive, "minimized": w.isMiniaturized || !w.isVisible,
              "titleBar": Int((w.frame.height - w.contentLayoutRect.height).rounded())]
         }
         if !labels.isEmpty, let message = try? String(contentsOf: prompt, encoding: .utf8) {

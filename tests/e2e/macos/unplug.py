@@ -34,7 +34,22 @@ def run(s):
     a, b, c, d = s.tiles(4, 1)
     s.cli("move-node-to-monitor", "--window-id", s.ids[c], 2)
     s.cli("focus-monitor", 2)
+    minimize = os.environ.get("AEROGRID_EXPERIMENTAL_MINIMIZE") == "1"
+    excluded = [c] if minimize else []
+    if minimize or os.environ.get("AEROGRID_SETTLED_UNPLUG") == "1":
+        s.observe("settled portrait", lambda: s.frames[c] == partition(initial[1]["area"], 1, 1)[0])
+        print("BEFORE settled", s.frames[c], flush=True)
     s.cli("workspace", 12)
+    if minimize and os.environ.get("AEROGRID_RAPID_TRANSFER") != "1":
+        def settled():
+            if not s.wal.exists():
+                return False
+            records = json.loads(s.wal.read_bytes())["entries"]
+            return (s.records[c]["miniaturized"]
+                    and any(e["handle"] == c and e["hide_method"] == "MacMinimized"
+                            for e in records))
+
+        s.observe("committed minimize before next command", settled, excluded)
     s.cli("move-node-to-monitor", "--window-id", s.ids[d], 2)
     s.cli("focus-monitor", 1)
     s.cli("balance-sizes")
@@ -74,6 +89,13 @@ def run(s):
         records = entries()
         if set(records) != {c}:
             return False
+        if minimize:
+            return (records[c]["hide_method"] == "MacMinimized"
+                    and records[c]["parked_corner_pos"] is None
+                    and s.records[c]["miniaturized"]
+                    and s.records[c]["frame"] == partition(initial[1]["area"], 1, 1)[0]
+                    and s.frames[d] == partition(initial[1]["area"], 1, 1)[0]
+                    and sorted([s.frames[a], s.frames[b]]) == partition(initial[0]["area"], 2, 1))
         pos = records[c]["parked_corner_pos"]
         return (s.frames[d] == partition(initial[1]["area"], 1, 1)[0]
                 and sorted([s.frames[a], s.frames[b]]) == partition(initial[0]["area"], 2, 1)
@@ -81,7 +103,10 @@ def run(s):
                 and valid_anchor(s.frames[c], initial, initial[1], pos, s.records[c]["titleBar"])
                 and sum(visible_width(s.frames[c], m["frame"]) for m in initial) == 1)
 
-    s.observe("parked and visible on external", ready)
+    s.observe("verified hide and visible controls", ready, excluded)
+    if minimize:
+        print("CONFIRMED", entries(), s.records[c], flush=True)
+        (s.work / "minimized.json").write_bytes(s.wal.read_bytes())
     notify("Disconnect screen 2 now")
     try:
         wait("display removed", lambda: 0 < len(read_topology()) < 3, s.children, 180)
@@ -98,15 +123,17 @@ def run(s):
             state = (screens, s.frames.copy(), entries())
             old, previous = previous, state
             return (state == old and all(visible(w, screens) for w in (a, b))
-                    and any(w in state[2] and not visible(w, screens) for w in (c, d)))
+                    and (s.records[c]["miniaturized"] and state[2].get(c, {}).get("hide_method")
+                         == "MacMinimized" if minimize else
+                         any(w in state[2] and not visible(w, screens) for w in (c, d))))
 
-        s.observe("disconnected and stranded record identified", stable)
+        s.observe("disconnected and stranded record identified", stable, excluded)
         before = s.frames.copy()
         screens = snapshot()
-        controls = {w: before[w] for w in s.ids if visible(w, screens)}
+        controls = {w: before[w] for w in before if visible(w, screens)}
         parked = entries()
         require(previous == (screens, before, parked), "unstable pre-crash evidence")
-        for w in set(s.ids) - controls.keys():
+        for w in set(before) - controls.keys():
             require(w in parked, "unreachable window without journal")
             x, y, width, height = before[w]
             area = sum(visible_width(before[w], m["area"]) *

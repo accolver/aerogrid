@@ -1,5 +1,5 @@
 //! Batch-scoped `AXEnhancedUserInterface` 3-state FSM, `Size -> Position -> Size` sequencer,
-//! position-only corner hiding, and `750 ms` hung-app error discriminator (`TDD.md §7.3.3`, `H6`).
+//! corner hiding, and `750 ms` hung-app error discriminator (`TDD.md §7.3.3`, `H6`).
 
 use aero_platform::{ApplyOutcome, PlatformWindowHandle, Point, Rect, SimInstant, Size};
 
@@ -299,6 +299,46 @@ impl EuiSessionState {
         }
     }
 
+    /// `AppKit` can clamp y on the first move to a shorter display. Reassert
+    /// the same WAL point at most once while x is still at the exterior edge.
+    pub(crate) fn park_across_screens(
+        &mut self,
+        ops: &mut impl AxFrameOps,
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        point: Point,
+        now: SimInstant,
+        current: impl Fn() -> bool,
+    ) -> AxGeometryExecOutcome {
+        for attempt in 0..2 {
+            let outcome = self.apply_corner_hide(ops, handle, tx_gen, point, now);
+            if !matches!(
+                outcome,
+                AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { .. })
+            ) {
+                return outcome;
+            }
+            let read = ops.get_window_frame(handle);
+            match read.value {
+                Ok(r) if r.x == point.x && r.y == point.y => return outcome,
+                Ok(r) if r.x == point.x && attempt == 0 && current() => (),
+                _ => {
+                    return match read.disposition() {
+                        AxErrorDisposition::WindowGone => {
+                            AxGeometryExecOutcome::Apply(ApplyOutcome::WindowGone {
+                                handle,
+                                tx_gen,
+                            })
+                        }
+                        AxErrorDisposition::HungTimeout => AxGeometryExecOutcome::HungTimeout,
+                        _ => AxGeometryExecOutcome::TransientFailure,
+                    };
+                }
+            }
+        }
+        AxGeometryExecOutcome::TransientFailure
+    }
+
     /// Executes a position-only corner-park hide (`MacWindow.swift:172`, `H6`) under the active EUI
     /// guard — NEVER altering window size while hiding!
     pub fn apply_corner_hide<O: AxFrameOps>(
@@ -384,6 +424,7 @@ mod tests {
         frame: Rect,
         drift_on_first_move: bool,
         size_unsupported: bool,
+        clamp_on_move: Option<Rect>,
     }
 
     impl AxFrameOps for FakeAxOps {
@@ -420,6 +461,9 @@ mod tests {
             self.pos_calls.push(origin);
             self.frame.x = origin.x;
             self.frame.y = origin.y;
+            if let Some(frame) = self.clamp_on_move.take() {
+                self.frame = frame;
+            }
             if self.drift_on_first_move {
                 self.drift_on_first_move = false;
                 self.frame.width = self.frame.width.saturating_sub(20);
@@ -429,6 +473,35 @@ mod tests {
 
         fn get_window_frame(&mut self, _h: PlatformWindowHandle) -> AxCallResult<Rect> {
             AxCallResult::ok(self.frame, 100)
+        }
+    }
+
+    #[test]
+    fn docking_reasserts_journaled_origin_without_resizing_after_appkit_clamp() {
+        for (x, active, expected_y) in [(4871, true, 1048), (4871, false, 30), (100, true, 30)] {
+            let mut ops = FakeAxOps {
+                frame: Rect::new(1520, -99, 1424, 2513),
+                clamp_on_move: Some(Rect::new(x, 30, 502, 941)),
+                ..FakeAxOps::default()
+            };
+            let p = Point::new(4871, 1048);
+            let result = EuiSessionState::new().park_across_screens(
+                &mut ops,
+                PlatformWindowHandle(1),
+                2,
+                p,
+                SimInstant(1),
+                || active,
+            );
+            assert_eq!(ops.frame, Rect::new(x, expected_y, 502, 941));
+            assert_eq!(ops.size_calls, [] as [Size; 0]);
+            assert_eq!(
+                matches!(
+                    result,
+                    AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { .. })
+                ),
+                expected_y == 1048
+            );
         }
     }
 
