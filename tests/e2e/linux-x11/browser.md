@@ -38,9 +38,8 @@ extended hosted result separately from the baseline.
 **First Chrome drag attempt:** [job 153564375443](https://github.com/accolver/aerogrid/actions/runs/49838224330/job/153564375443)
 at `c4bb335` timed out with the original pair still tiled and A focused on
 the new tab. That run did not establish whether the fixed point hit the tab
-or a detachment was canceled. The revised harness compares two 640×32 strips
-in memory on the private display, switches back to A's first tab, and requires
-a pointer click to reselect the new tab by title. It starts the drag with
+or a detachment was canceled. The harness switches back to A's first tab and
+requires a pointer click to reselect the new tab by title. It starts the drag with
 horizontal motion, then logs the pointer, title match and managed XIDs while
 held. Some browsers only map the new client on release; the three-window
 checks run after release. No screenshots or raw titles are retained.
@@ -50,6 +49,33 @@ passed with Google Chrome 158.0.8127.88 at `77891ae`. A click at `(395,21)`
 selected the second tab. Three 640×1080 tiles appeared at x=0,640,1280;
 Ctrl+W restored the split and the watchdog checks passed. This run predates
 merge-back coverage.
+
+### Tab selection without pixel sampling (#102)
+
+On `4935efa`, Chrome 158.0.8127.88 passed both merge modes in
+[attempt 1](https://github.com/accolver/aerogrid/actions/runs/49845773342/attempts/1).
+All four second-tab clicks were at `(395,21)`. The unchanged
+[attempt 2](https://github.com/accolver/aerogrid/actions/runs/49845773342/attempts/2)
+failed **before dragging** in both modes: the previous fill comparison
+found zero changed columns. This is distinct from the swap in #96.
+
+On the exact 960×1080 split, the harness now clicks one frame-relative
+candidate `(395,21)` for Chrome or `(382,21)` for Firefox. It requires
+the exact new title, then the exact original title via Ctrl+PageUp and
+the new title again via Ctrl+PageDown, on the original focused client
+with the same two lifetimes and frames. A miss fails without another click.
+
+Local Firefox ESR 153.5.1 controls on private Xvfb:
+
+- In a disposable profile with `toolkit.legacyUserProfileCustomizations.stylesheets`
+  enabled, style `.tab-background` in `chrome/userChrome.css` with identical
+  `#eee` backgrounds and no border, shadow or outline (`!important`).
+  The old check failed with zero changed columns. Both single and multi
+  passed through watchdog recovery with this style and with default styling.
+- In separate temporary copies, replace only Firefox's candidate x coordinate.
+  Caption `720` and first tab `157` failed the click-title check. Plus `515`
+  matched the generic new-tab title but failed the predecessor check. All
+  three stopped before any drag.
 
 ## Separate merge-back cycle (#29)
 

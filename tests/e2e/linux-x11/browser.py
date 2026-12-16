@@ -270,29 +270,16 @@ alt-shift-2 = 'move-node-to-workspace 2'
                                f"mask={pointer.mask}")
 
     def select_drag_target(new_title):
-        # Compare only the blank fixture's tab strip in our private 24-bit
-        # Xvfb. Never save pixels. Active/inactive tab fills swap on selection.
-        left, top, _, _ = frame(a)
-
-        def strip():
-            return root.get_image(left, top + 5, 640, 32, X.ZPixmap, 0xffffff).data
-
-        second = wait("second tab painted", strip, samples=3)
         # Firefox on Linux uses Alt+1, which the WM owns in this fixture.
         key("Control_L", "1" if args.browser == "chromium" else "Page_Up")
-        wait("first tab selected", lambda: original_pair() and b"blank-A" in title(a), samples=4)
-        first_strip = wait("first tab painted", strip, samples=3)
-        # Prefer columns with a broad fill change over individual icon/text
-        # pixels. The upper quartile lands inside the second of two tabs.
-        columns = [col for col in range(640) if sum(
-            second[i:i+4] != first_strip[i:i+4]
-            for i in range(4 * col, len(second), 640 * 4)) >= 12]
-        if len(columns) < 100:
-            raise RuntimeError(f"indistinct tab strip: {len(columns)} changed columns")
-        center = columns[3 * len(columns) // 4]
-        px, py = left + center, top + 21
-        print("tab strip changed columns", len(columns), "span", columns[0], columns[-1],
-              "click", px, py)
+        first_title = wait("first tab selected", lambda: original_pair()
+                           and (name := title(a)) and b"blank-A" in name and name, samples=8)
+        # One candidate on the verified 960px horizontal strip at 1x. Prove
+        # selection by native title and neighbors, never by theme or paint.
+        left, top, _, _ = frame(a)
+        px = left + (395 if args.browser == "chromium" else 382)
+        py = top + 21
+        print("second tab candidate", px, py)
         xtest.fake_input(x, X.MotionNotify, x=px, y=py)
         pointer_at(px, py)
         xtest.fake_input(x, X.ButtonPress, 1)
@@ -303,7 +290,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
         # A click on '+' could create a third tab with the same generic title.
         # Its immediate predecessor would be another new tab, not blank-A.
         key("Control_L", "Page_Up")
-        wait("previous tab is blank-A", lambda: original_pair() and b"blank-A" in title(a),
+        wait("previous tab is blank-A", lambda: original_pair() and title(a) == first_title,
              samples=4)
         key("Control_L", "Page_Down")
         # Require a stable selection through the double-click interval before
