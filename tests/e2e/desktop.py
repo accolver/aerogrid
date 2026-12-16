@@ -96,7 +96,13 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
         }
 
     def capture():
-        return {"native": sample("frames.json", native), "journal": sample("recovery.json", journal)}
+        result = {"native": sample("frames.json", native), "journal": sample("recovery.json", journal)}
+        if os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1":
+            result["warning"] = sample("wal-warning.json", lambda data: {
+                "seq": int(data["seq"]),
+                "collision": None if data["collision"] is None else int(data["collision"]),
+            })
+        return result
 
     # Even a read-only CLI request can trigger a new layout transaction. Keep
     # the failing observation separate and never use the queries as a probe.
@@ -377,9 +383,26 @@ outer.bottom = 8
                 set_bridge(False)
                 shown = wait("disable restores hidden frames", lambda: visible(False), children)
                 visible_seq = json.loads(wal.read_text())["wal_seq"]
+                inject = os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1"
+                if inject:
+                    wal.with_name(f".recovery.json.tmp.{manager.pid}.3").touch(exist_ok=False)
                 checkpoints.update(shown_seq=shown["seq"], after_wal_seq=visible_seq)
                 set_bridge(True)
                 parked = wait("same daemon re-hides after bridge reload", rehidden, children)
+                if inject:
+                    # The panel update can lag native minimization. Require a newer
+                    # observation of the failed write between the prune and retry.
+                    def collision_confirmed():
+                        data = rehidden()
+                        if not data or data["seq"] <= parked["seq"]:
+                            return None
+                        warning = json.loads((work / "wal-warning.json").read_text())
+                        if warning.get("seq") != data["seq"] or warning.get("collision") != visible_seq + 2:
+                            return None
+                        return data if json.loads(wal.read_text())["wal_seq"] == visible_seq + 3 else None
+
+                    parked = wait("GNOME WAL collision and fresh native re-hide without CLI probes",
+                                  collision_confirmed, children)
 
             switch("1")
             shown = wait("same frames, flags and native focus after unhide", visible, children)

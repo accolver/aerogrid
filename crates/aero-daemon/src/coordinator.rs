@@ -165,6 +165,23 @@ impl PlanCoordinator {
         })
     }
 
+    /// A superseded Stage A leaves this ownership intact. Pruning indicates
+    /// dispatch, not native acknowledgment of a Wayland show.
+    pub(crate) fn tracks_wayland_hide(
+        &self,
+        handle: PlatformWindowHandle,
+        pid: u32,
+        start: u64,
+    ) -> bool {
+        self.hidden_entries.lock().is_ok_and(|entries| {
+            entries.get(&handle).is_some_and(|tracked| {
+                let entry = &tracked.entry;
+                entry.hide_method == HideMethod::WaylandMinimize
+                    && (entry.pid, entry.process_start_time) == (pid, start)
+            })
+        })
+    }
+
     /// Snapshot of currently hidden recovery entries (used for clean-shutdown restoration).
     #[must_use]
     pub fn current_recovery_entries(&self) -> Vec<RecoveryEntry> {

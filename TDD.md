@@ -576,6 +576,10 @@ writers under the rename mutex before the final journal read and lock release.
 
    - **X11 transient storage failure (§6.4):** abort the failed plan's hides and retain the warning. A current, unacknowledged async X11 hide permits one automatic re-solve after 100 ms of simulated time, coalesced across clients. A superseding hide consumes the same budget. Never replay a cached operation: the new plan requires fresh WAL authorization. Preserve uncertain ownership if an earlier unmap could have executed. End the budget on confirmation, visibility reversal, destruction or disable. No periodic retry on persistent failure.
 
+   - **GNOME async hide failures:** a current `WalFailed` (write error or timeout, including late publication) allows one coalesced fresh solve after 100 ms of simulated time. Only a newly authorized WAL commit may dispatch Stage B. Keep the warning. A replacement hide spends the same per-window budget; persistent failure cannot schedule further attempts for that intent. Suspend while locked, including across refresh. Invalidate stale attribution on visibility reversal, disable, native minimize, destruction, remap or bridge epoch replacement. A superseded show may not have run: retain restoration responsibility through failed re-hide and disable, never infer unhide from synthetic geometry feedback, and exclude user-minimized clients.
+
+     Fence an in-flight GNOME retry on lock, bridge replacement or disable even if the next diff is empty. Resume interrupted current intent with fresh authorization after unlock. Use lifetime-matched coordinator ownership to distinguish superseded shows from completed Stage A dispatch when compensating on disable; dispatch is not proof of native delivery.
+
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 
 For X11, match native viewability by marker as well as topology, transaction

@@ -74,6 +74,12 @@ jobs:
           mkdir "$AEROGRID_DIAGNOSTICS"
           bash tests/e2e/linux-wayland/run-compositor.sh gnome
           AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
+      - name: Verify GNOME re-hide after a one-shot WAL collision
+        if: matrix.desktop == 'gnome'
+        run: |
+          export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics/wal-collision"
+          mkdir -p "$AEROGRID_DIAGNOSTICS"
+          AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
       - name: Verify Debian compositor in a private virtual display
         if: matrix.desktop != 'gnome'
         env:
