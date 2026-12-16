@@ -1,6 +1,8 @@
 """Private Xvfb isolation, readiness and property regressions (#111, #114, #120)."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
+import io
+import json
 import os
 from pathlib import Path
 import signal
@@ -12,7 +14,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from Xlib import X, error
+from Xlib import X, XK, error
+from Xlib.ext import xtest
 
 import browser
 from browser import isolate, property_snapshot
@@ -157,6 +160,88 @@ class BrowserIsolation(unittest.TestCase):
             self.assertIsNotNone(child.returncode)
             with self.subTest(resource=child.args[0]):
                 self.assertTrue(child.stdout.closed)
+
+
+class RemapDiagnostics(unittest.TestCase):
+    def test_missing_switch_before_cleanup(self):
+        binary = Path(__file__).resolve().parents[3] / "target/debug/aerospaced"
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.callback(os.chdir, Path.cwd())
+            stack.callback(os.environ.update, os.environ.copy())
+            stack.callback(os.environ.clear)
+            home = Path(directory)
+            x = isolate(stack, home)
+            root = x.screen().root
+            atom = x.intern_atom
+            cfg = home / "test.toml"
+            cfg.write_text("config-version = 2\n[mode.main.binding]\n"
+                           "alt-shift-2 = 'move-node-to-workspace 2'\n")
+            wal = home / "state/recovery.json"
+            daemon = browser.start(stack, binary, "--backend", "x11", "--display",
+                                   os.environ["DISPLAY"], "--config-path", cfg, "--socket",
+                                   home / "run/s.sock", "--wal-path", wal)
+            active = atom("_NET_ACTIVE_WINDOW")
+            lifetime = atom("_AEROGRID_WINDOW_LIFETIME")
+            browser.wait("WM", lambda: property_snapshot(root, atom("_NET_SUPPORTING_WM_CHECK")))
+            targets = {}
+            for label in ("A", "B"):
+                w = root.create_window(0, 0, 400, 300, 0, X.CopyFromParent)
+                w.set_wm_class("fixture", "Fixture")
+                w.change_property(atom("_NET_WM_NAME"), atom("UTF8_STRING"), 8, b"PRIVATE-TITLE")
+                w.change_property(atom("_NET_WM_PID"), atom("CARDINAL"), 32, [os.getpid()])
+                w.map()
+                browser.wait(label, lambda: property_snapshot(root, active) == [w.id])
+                targets[label] = (w.id, os.getpid(), property_snapshot(w, lifetime))
+
+            keys = [x.keysym_to_keycode(XK.string_to_keysym(k)) for k in ("Alt_L", "Shift_L", "2")]
+            for code in keys:
+                xtest.fake_input(x, X.KeyPress, code)
+            for code in reversed(keys):
+                xtest.fake_input(x, X.KeyRelease, code)
+            x.sync()
+            browser.wait("B parked", lambda: w.get_attributes().map_state == X.IsUnmapped
+                         and property_snapshot(root, active) == [targets["A"][0]])
+
+            def failure(path, probe=None):
+                output = io.StringIO()
+                expected = "^timeout: remap B$" if probe else "^original$"
+                with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, expected):
+                    with browser.diagnose_remap(path, daemon, targets):
+                        if probe:
+                            browser.wait("remap B", probe, timeout=0.1)
+                        raise RuntimeError("original")
+                line = output.getvalue()
+                self.assertEqual(len(line.splitlines()), 1)
+                self.assertNotIn("PRIVATE", line)
+                self.assertNotIn(directory, line)
+                self.assertNotIn(str(targets["B"][2]), line)
+                return line.removeprefix("remap B snapshot daemon alive True ").strip()
+
+            # Withhold Alt+2: B cannot become viewable.
+            report = json.loads(failure(wal, lambda: w.get_attributes().map_state == X.IsViewable))
+            self.assertEqual(report["input"], "A")
+            self.assertTrue(report["A"]["active"])
+            self.assertEqual(report["A"]["frame"], [0, 0, 1920, 1080])
+            self.assertEqual(report["B"]["mapped"], X.IsUnmapped)
+            self.assertTrue(report["B"]["hidden"] and report["B"]["lifetime"])
+            self.assertTrue(report["wal"]["B"]["identity"])
+            self.assertFalse(report["wal"]["A"]["identity"])
+            bad = home / "PRIVATE"
+            bad.write_bytes(b"x" * 65537)
+            self.assertEqual(json.loads(failure(bad))["wal"], "oversized")
+            bad.write_text("PRIVATE-WAL")
+            w.destroy()
+            x.sync()
+            report = json.loads(failure(bad))
+            self.assertEqual(report["B"]["window"], "vanished")
+            self.assertEqual(report["wal"], "invalid")
+            x.grab_server()
+            x.sync()
+            try:
+                self.assertEqual(failure(wal), "timeout")
+            finally:
+                x.ungrab_server()
+                x.sync()
 
 
 class BrowserProperties(unittest.TestCase):
