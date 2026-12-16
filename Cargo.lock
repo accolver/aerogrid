@@ -134,6 +134,7 @@ dependencies = [
  "aero-platform",
  "blake3",
  "notify",
+ "rustix",
  "serde",
  "serde_json",
  "smallvec",

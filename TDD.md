@@ -564,6 +564,8 @@ pub trait PlatformBackend: Send + Sync {
    - X11 layout plans are incremental. Carry still-required, unacknowledged hides into independently nonempty replacement plans, including focus or warp changes. Recompute identity and topology and gate again on WAL. A matching `Hidden` ends retries. Failed retries retain uncertain hidden ownership for subsequent unhide; no-op refreshes must not generate new plans.
    - Retain X11 unhide intent until matching native viewability or a contrary lifecycle transition. Renew it on superseding layouts and topology changes, including `enable off`. A delayed verification for a visible window under native drag must query state without moving it or cancelling the grab.
 
+   - **X11 transient storage failure (§6.4):** abort the failed plan's hides and retain the warning. A current, unacknowledged async X11 hide permits one automatic re-solve after 100 ms of simulated time, coalesced across clients. A superseding hide consumes the same budget. Never replay a cached operation: the new plan requires fresh WAL authorization. Preserve uncertain ownership if an earlier unmap could have executed. End the budget on confirmation, visibility reversal, destruction or disable. No periodic retry on persistent failure.
+
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 
 #### A. Focus Echo-Suppression FSM (Unified `focus_gen`)
