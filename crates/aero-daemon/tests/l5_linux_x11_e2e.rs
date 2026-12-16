@@ -1178,6 +1178,110 @@ async fn x11_fullscreen_recovers_after_first_wal_write_collision() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x11_crash_after_failed_prune_preserves_adopted_client() {
+    use notify::{RecursiveMode, Watcher};
+    use std::os::unix::process::ExitStatusExt;
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let create = |name| {
+        create_test_window(
+            &conn,
+            conn.setup().roots[screen].root,
+            &atoms,
+            name,
+            atoms._NET_WM_WINDOW_TYPE_NORMAL,
+            None,
+            None,
+        )
+    };
+    let wins = [create("Existing A"), create("Existing B")];
+    assert!(
+        wins.iter()
+            .all(|&w| read_map_state(&conn, w) == MapState::VIEWABLE)
+    );
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    wait_for_socket(&sock).await;
+    let visible = || {
+        wins.iter()
+            .all(|&w| observed_visibility(&conn, &atoms, w) == Some(true))
+            && read_geom(&conn, wins[0]) == (0, 0, 960, 1080)
+            && read_geom(&conn, wins[1]) == (960, 0, 960, 1080)
+    };
+    let timeout = Duration::from_secs(3);
+    assert!(poll_until(timeout, visible).await);
+    assert_eq!(ipc_cmd(&sock, &["workspace", "2"]).exit_code, 0);
+    assert!(
+        poll_until(timeout, || wins
+            .iter()
+            .all(|&w| observed_visibility(&conn, &atoms, w) == Some(false))
+            && journal_matches_hidden(&wal, daemon.pid(), &wins))
+        .await
+    );
+    let third = wal.with_file_name(format!(".recovery.json.tmp.{}.3", daemon.pid()));
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if event.is_ok_and(|e| e.kind.is_create() && e.paths.contains(&third)) {
+            let _ = tx.try_send(());
+        }
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        watcher
+            .watch(&tmp.path().join("state"), RecursiveMode::NonRecursive)
+            .is_ok()
+    );
+    let reserved = wal.with_file_name(format!(".recovery.json.tmp.{}.2", daemon.pid()));
+    assert!(std::fs::write(&reserved, b"reserved").is_ok());
+    assert_eq!(ipc_cmd(&sock, &["workspace", "1"]).exit_code, 0);
+    // Two native receipts produce two serialized prunes. Observe the third
+    // temporary file and its one-entry journal: the second exclusive create
+    // collided, and the next prune retained that client's recovery record.
+    assert!(rx.recv_timeout(timeout).is_ok());
+    assert!(
+        poll_until(timeout, || visible()
+            && wins.iter().any(|&w| journal_matches_hidden(
+                &wal,
+                daemon.pid(),
+                &[w]
+            )))
+        .await
+    );
+    assert_eq!(
+        std::fs::read(&reserved).as_deref().ok(),
+        Some(&b"reserved"[..])
+    );
+    let mask = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
+    let attrs = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(mask);
+    for win in wins {
+        assert!(
+            conn.change_window_attributes(win, &attrs)
+                .is_ok_and(|c| c.check().is_ok())
+        );
+    }
+    drain_switch_events(&conn);
+    assert!(daemon.child.kill().is_ok());
+    assert_eq!(daemon.child.wait().ok().and_then(|s| s.signal()), Some(9));
+    assert!(
+        poll_until(Duration::from_secs(4), || matches!(
+            wal.try_exists(),
+            Ok(false)
+        ) && visible())
+        .await
+    );
+    assert_controls_untouched(
+        &conn,
+        &atoms,
+        &[(wins[0], (0, 0, 960, 1080)), (wins[1], (960, 0, 960, 1080))],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn x11_crash_before_remap_preserves_control() {
     use std::os::unix::process::ExitStatusExt;
     let xvfb = XvfbSession::start(1920, 1080).await;
@@ -1358,15 +1462,27 @@ async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
 }
 
 fn assert_control_untouched(conn: &RustConnection, atoms: &X11Atoms, control: Window) {
+    assert_controls_untouched(conn, atoms, &[(control, (0, 0, 1920, 1080))]);
+}
+
+type ControlFrame = (Window, (i16, i16, u16, u16));
+
+fn assert_controls_untouched(conn: &RustConnection, atoms: &X11Atoms, controls: &[ControlFrame]) {
+    let frame = |w| {
+        controls
+            .iter()
+            .find(|(id, _)| *id == w)
+            .map(|(_, rect)| *rect)
+    };
     loop {
         match conn.poll_for_event() {
             Ok(None) => break,
-            Ok(Some(Event::UnmapNotify(e))) => assert_ne!(e.window, control),
-            Ok(Some(Event::PropertyNotify(e))) if e.window == control => {
+            Ok(Some(Event::UnmapNotify(e))) => assert!(frame(e.window).is_none()),
+            Ok(Some(Event::PropertyNotify(e))) if frame(e.window).is_some() => {
                 assert!(![atoms.WM_STATE, atoms._NET_WM_STATE].contains(&e.atom));
             }
-            Ok(Some(Event::ConfigureNotify(e))) if e.window == control => {
-                assert_eq!((e.x, e.y, e.width, e.height), (0, 0, 1920, 1080));
+            Ok(Some(Event::ConfigureNotify(e))) if frame(e.window).is_some() => {
+                assert_eq!(Some((e.x, e.y, e.width, e.height)), frame(e.window));
             }
             Ok(Some(_)) => {}
             Err(err) => panic!("lost control observations: {err}"),
