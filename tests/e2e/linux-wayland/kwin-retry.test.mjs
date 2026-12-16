@@ -259,6 +259,60 @@ test('KWin replacement hide cannot acknowledge the retired setter or lose its fl
     assert.equal(replacement.skipTaskbar, false);
 });
 
+test('KWin stale restore cannot consume replacement ownership or acknowledge its frame', () => {
+    for (const phase of ['restore', 'release', 'recovery']) {
+        const {root, track, hide, show, events} = minimizeFixture();
+        const old = track('a');
+        hide('a');
+        let replacement;
+        const replace = () => {
+            root.disconnectWindow('a');
+            delete root.trackedWindows.a;
+            delete root.hiddenSavedFlags.a;
+            replacement = track('a');
+            replacement.skipPager = false;
+            root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+        };
+        if (phase === 'release') {
+            Object.defineProperty(old, 'skipTaskbar', {set: replace});
+        } else {
+            old.afterWrite = replace;
+        }
+        if (phase === 'recovery') assert.equal(root.restoreAllHiddenSync(), 0);
+        else show('a');
+        assert.equal(root.windowSignals.a.txGen, 3);
+        assert.equal(events.some(e => e.type === 'FrameApplied'), false);
+        assert.equal(root.hiddenSavedFlags.a.skipPager, false);
+        assert.equal(replacement.minimized, true);
+        assert.equal(root.restoreAllHiddenSync(), 1);
+        assert.equal(replacement.minimized, false);
+        assert.deepEqual([replacement.skipTaskbar, replacement.skipSwitcher, replacement.skipPager],
+            [false, false, false]);
+    }
+});
+
+test('KWin nested same-window hide keeps the original user flags during release', () => {
+    const {root, track, hide, show, events} = minimizeFixture();
+    const a = track('a');
+    a.skipPager = false;
+    hide('a');
+    let taskbar = true, once = true;
+    Object.defineProperty(a, 'skipTaskbar', {
+        get() { return taskbar; },
+        set(value) {
+            taskbar = value;
+            if (!once) return;
+            once = false;
+            root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+        },
+    });
+    show('a');
+    assert.equal(events.some(e => e.type === 'FrameApplied'), false);
+    assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [true, true, true, true]);
+    assert.equal(root.restoreAllHiddenSync(), 1);
+    assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false, false]);
+});
+
 test('KWin repeated hide cannot erase an outstanding external activation', () => {
     const {track, hide, activations} = minimizeFixture();
     const a = track('a');

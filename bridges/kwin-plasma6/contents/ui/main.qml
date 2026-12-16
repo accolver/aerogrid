@@ -708,22 +708,39 @@ Item {
 
     function releaseHide(win, id) {
         const saved = root.hiddenSavedFlags[id];
-        if (!saved || !win || win.deleted) {
-            return;
+        const registration = root.windowSignals[id];
+        if (!saved || !win || root.trackedWindows[id] !== win || win.deleted) {
+            return false;
         }
+        // A nested hide must inherit the original user flags, not a mix
+        // sampled halfway through this release. Give it a distinct token.
+        if (registration) registration.releasing = saved;
         delete root.hiddenSavedFlags[id];
-        win.skipTaskbar = saved.skipTaskbar;
-        win.skipSwitcher = saved.skipSwitcher;
-        win.skipPager = saved.skipPager;
+        const current = () => (!registration || registration.live)
+            && root.trackedWindows[id] === win && !root.hiddenSavedFlags[id] && !win.deleted;
+        try {
+            win.skipTaskbar = saved.skipTaskbar;
+            if (!current()) return false;
+            win.skipSwitcher = saved.skipSwitcher;
+            if (!current()) return false;
+            win.skipPager = saved.skipPager;
+            return current();
+        } finally {
+            if (registration && registration.releasing === saved) registration.releasing = null;
+        }
     }
 
     function restoreOwned(win, id) {
         // An external unminimize may precede delivery of its notification.
         const registration = root.windowSignals[id];
+        const saved = root.hiddenSavedFlags[id];
+        const owns = () => (!registration || registration.live)
+            && root.windowSignals[id] === registration && root.trackedWindows[id] === win
+            && saved && root.hiddenSavedFlags[id] === saved;
         if (registration && registration.observeMinimized) {
             registration.observeMinimized();
         }
-        if (!root.hiddenSavedFlags[id]) {
+        if (!owns()) {
             return false;
         }
         try {
@@ -733,6 +750,7 @@ Item {
         } catch (err) {
             console.warn("AeroGrid unminimize failed", id, err);
         }
+        if (!owns()) return false;
         if (win.deleted || win.minimized) {
             if (!root.lifetime.live) {
                 // No later retry after destruction. Keep manual restore accessible.
@@ -740,8 +758,7 @@ Item {
             }
             return false;
         }
-        root.releaseHide(win, id);
-        return true;
+        return root.releaseHide(win, id);
     }
 
     function restoreAllHiddenSync() {
@@ -980,13 +997,15 @@ Item {
                         });
                         continue;
                     }
+                    const registration = root.windowSignals[op.internal_id];
                     if (root.hiddenSavedFlags[op.internal_id]) {
-                        if (!root.restoreOwned(win, op.internal_id) && (win.deleted || win.minimized)) {
+                        root.restoreOwned(win, op.internal_id);
+                        if (!registration.live || root.hiddenSavedFlags[op.internal_id]
+                                || win.deleted || win.minimized) {
                             continue;
                         }
                     }
                     root.pinWindowToDesktop0(win);
-                    const registration = root.windowSignals[op.internal_id];
                     if (op.is_native_fullscreen) {
                         registration.txGen = op.tx_gen;
                         // Never touch `frameGeometry` or `setMaximize` on fullscreen unhide (`R2-H2`).
@@ -1075,10 +1094,11 @@ Item {
                             });
                             continue;
                         }
+                        const flags = root.windowSignals[h.internal_id].releasing || win;
                         root.hiddenSavedFlags[h.internal_id] = {
-                            skipTaskbar: Boolean(win.skipTaskbar),
-                            skipSwitcher: Boolean(win.skipSwitcher),
-                            skipPager: Boolean(win.skipPager)
+                            skipTaskbar: Boolean(flags.skipTaskbar),
+                            skipSwitcher: Boolean(flags.skipSwitcher),
+                            skipPager: Boolean(flags.skipPager)
                         };
                     }
                     const lifetime = root.lifetime;
