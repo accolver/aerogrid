@@ -29,17 +29,33 @@ These checks used separate PR heads, not a single release artifact.
   plain drag swapped, Escape restored, resize preserved tiling and disabling
   the bridge mid-grab prevented detachment. [Shell 48 at `b0a141b`](https://github.com/accolver/aerogrid/actions/runs/49842355381/job/153579118082)
   recovered lost minimize and unminimize events while preserving workspace hides.
+  [Shell 51.0 at `ee000e8`](https://github.com/accolver/aerogrid/pull/105)
+  passed lifecycle, reload, SIGKILL restoration and all six gestures.
 - **GNOME re-hide failure:** [A failed run at `213ce43`](https://github.com/accolver/aerogrid/issues/92#issuecomment-7777451512)
   recorded two visible clients and matching journal entries before CLI probes.
-  Local collision injection at [#103](https://github.com/accolver/aerogrid/pull/103)
-  verified a fresh authorized retry. [#99](https://github.com/accolver/aerogrid/issues/99)
-  reproduces a separate supersession failure without a WAL error. Neither
-  identifies the original hosted cause.
+  [Hosted collision injection](https://github.com/accolver/aerogrid/actions/runs/49851187203/job/153610591578)
+  verified a fresh authorized retry before CLI probes. [#106](https://github.com/accolver/aerogrid/pull/106)
+  fixed a separate case where a pointer warp superseded a pending hide without
+  a WAL error. Neither identifies the original hosted cause.
+- **Recovery integration:** [Tree `e4b1892`](https://github.com/accolver/aerogrid/pull/116#issuecomment-7779516894)
+  passed 39 release X11 and six private Wayland transport tests. Adding
+  [GNOME move-failure handling](https://github.com/accolver/aerogrid/pull/121#issuecomment-7779820207)
+  produced local tree `a64122b`, which passed GNOME 46/48 GTK and Qt
+  lifecycle, disable refresh, WAL collision and SIGKILL tests. These runs
+  did not cover delayed hides after a visible snapshot or rapid reconnect.
 - **Plasma:** [KWin 6.3.6 at `3b0c42f`](https://github.com/accolver/aerogrid/pull/100#issuecomment-7777809759)
   passed eight script replacements and four SIGKILL recoveries across two
   hosted jobs. Unhiding pruned the previous journal generation; the next
   hide advanced it. [KWin 6.6.4](https://github.com/accolver/aerogrid/issues/31#issuecomment-7778410106)
   passed both native adoption modes with extracted Ubuntu packages.
+  KWin 6.6.7 at `c136747` passed both adoption modes, eight script replacements
+  and four SIGKILL recoveries across the [branch](https://github.com/accolver/aerogrid/actions/runs/49857360308)
+  and [PR](https://github.com/accolver/aerogrid/actions/runs/49857398374) workflows.
+- **Two-window release benchmark:** [408 transitions at `79ef5e2`](https://github.com/accolver/aerogrid/issues/32#issuecomment-7779116624)
+  included warmups. Worst-direction CLI p95 was 1.369 ms on GNOME 48.7
+  and 1.744 ms on KWin 6.3.6. Peak sampled private memory was 8,204 and
+  9,428 KiB respectively. Both daemons used zero CPU ticks during separate
+  60-second idle samples. These measurements do not isolate dispatch latency.
 - **Applications:** [#87](https://github.com/accolver/aerogrid/pull/87) ran
   Firefox ESR four times on private Xvfb, including tab detachment. Hosted
   [Google Chrome 158](https://github.com/accolver/aerogrid/actions/runs/49836545338)
@@ -47,6 +63,11 @@ These checks used separate PR heads, not a single release artifact.
   and watchdog recovery. Local Debian Chromium lacked a usable sandbox.
   [Both Chrome merge modes](https://github.com/accolver/aerogrid/actions/runs/49845773342/attempts/1)
   passed once; a repeat failed before dragging ([#102](https://github.com/accolver/aerogrid/issues/102)).
+  Subsequent [title snapshot](https://github.com/accolver/aerogrid/actions/runs/49856394929),
+  [resource cleanup](https://github.com/accolver/aerogrid/actions/runs/49858510781)
+  and [startup deadline](https://github.com/accolver/aerogrid/actions/runs/49859617077)
+  revisions passed cold adoption and both merge modes with document identity
+  and watchdog checks. The original selection failure remains unexplained.
   [VSCodium at `969b76f`](https://github.com/accolver/aerogrid/actions/runs/49839157289)
   passed native chooser, stalled-client focus, workspace and recovery checks.
 - **Packaging:** [Debian, Fedora and Arch](https://github.com/accolver/aerogrid/actions/runs/49835828877)
