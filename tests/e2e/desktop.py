@@ -168,6 +168,7 @@ outer.bottom = 8
     children = []
     fixture = None
     checkpoints = {}
+    last_rehide_probe = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
     try:
         if budget in ("loaded", "loaded-live"):
@@ -356,8 +357,12 @@ outer.bottom = 8
         wait("workspace change event", lambda: observed("2"), children)
 
         def hidden(after_seq=None):
+            nonlocal last_rehide_probe
             data = snapshot()
             journal = json.loads(wal.read_text())
+            if kde and after_seq is not None:
+                # Retain the actual probe without another CLI, log or WAL read.
+                last_rehide_probe = data, journal
             if not data or data["seq"] <= before["seq"] or journal["daemon_pid"] != manager.pid:
                 return None
             if after_seq is not None and journal["wal_seq"] <= after_seq:
@@ -471,6 +476,12 @@ outer.bottom = 8
             # KWin already retains every report in shell.log.
             if report.exists():
                 (work / "budget-native.json").write_bytes(report.read_bytes())
+        if kde and fixture is not None:
+            try:
+                from kwin_failure import save_kwin_failure
+                save_kwin_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_rehide_probe)
+            except Exception as error:
+                print("KWin failure capture unavailable:", type(error).__name__, file=sys.stderr)
         if not mac and not kde and fixture is not None:
             try:
                 save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints)
