@@ -220,8 +220,9 @@ visibility assertions for both timings.
 
 For the experimental oversized-tile recovery trial, add
 `AEROGRID_EXPERIMENTAL_MINIMIZE=1` to the disposable `--multi-unplug`
-invocation below. Use a middle portrait display taller than both surviving
-work areas. The harness waits for the full-height frame, AppKit's native
+invocation below. Use a middle display whose full tile cannot fit either surviving
+work area. Test both a tall portrait and a wide landscape display. The
+harness waits for the full tile, AppKit's native
 minimized flag and a confirmed `MacMinimized` record with no corner.
 Leave the Dock and test windows untouched. The helper must exit before
 reconnect, with the entire fixture visible and the journal cleared.
@@ -249,3 +250,27 @@ the daemon. It verifies recovery and exit while the display is absent,
 then requires all four original windows to stay reachable after reconnect.
 A setup timeout is inconclusive for crash recovery. Preserve the failure
 directory and compare BEFORE, RESTORED and the final frames.
+
+
+### Operator re-minimization during crash recovery
+
+Use the same disposable three-screen setup, authorized bundle and multi
+fixture as the cable test. Keep all cables attached. Choose the monitor
+number of the oversized tile. Run once with `live`, then with `suspended`
+and a fresh private work directory.
+
+```sh
+WORK=$(mktemp -d "$HOME/ag-remin.XXXXXX")
+AEROGRID_DISPOSABLE_AQUA=1 AEROGRID_EXPERIMENTAL_MINIMIZE=1 \
+  python3 -Bu tests/e2e/macos/reminimize.py "$WORK" \
+  "$APP/Contents/MacOS" "$FIXTURE" 2 live
+```
+
+Set `APP` to the signed app bundle and `FIXTURE` to the multi fixture
+executable. Follow the other window's prompts. Restore the minimized
+window from the Dock and wait for the yellow-button prompt before
+minimizing it again. The suspended variant stops only the private daemon
+after confirming the journal entry. Both runs require the same window
+to stay minimized after SIGKILL, the visible control to stay unchanged
+and recovery to exit with no journal. The suspended case currently
+fails [#58](https://github.com/accolver/aerogrid/issues/58).
