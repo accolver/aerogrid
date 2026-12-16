@@ -274,7 +274,8 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 allows_move: true,
                 allows_resize: true,
                 is_fullscreen: false,
-                is_minimized: false,
+                is_minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 wm_role: None,
                 is_above: false,
@@ -300,7 +301,8 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 allows_move: true,
                 allows_resize: true,
                 is_fullscreen: false,
-                is_minimized: false,
+                is_minimized: true,
+                hidden_by_aerospace: Some(false),
                 is_xwayland: true,
                 wm_role: None,
                 is_above: false,
@@ -334,10 +336,12 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
             .iter()
             .find_map(|e| match e {
                 PlatformEvent::BridgeReconnected {
+                    gnome: Some(snapshot),
                     monitors,
                     live_windows,
+                    minimize_ownership_known: true,
                     ..
-                } => Some((monitors, live_windows)),
+                } => Some((monitors, live_windows, snapshot)),
                 _ => None,
             })
             .expect("BridgeReconnected");
@@ -345,6 +349,11 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
         assert_eq!(recon.1.len(), 2);
         assert!(!recon.1[0].is_xwayland);
         assert!(recon.1[1].is_xwayland);
+        assert!(!recon.1[0].is_minimized);
+        assert!(recon.1[1].is_minimized);
+        assert_eq!(recon.2.owned, [PlatformWindowHandle(101)].into());
+        assert!(recon.2.ambiguous.is_empty());
+        assert_eq!(recon.2.epoch, 1);
     }
 
     // Drain replayed `UpdateRuntimeConfig` + `SetBindings` frames from daemon -> bridge.
@@ -523,6 +532,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     {
         *is_reconnect = false;
         windows.truncate(1);
+        windows[0].hidden_by_aerospace = Some(false);
         monitors[0].work_area = work_area;
     }
     let mut line = serde_json::to_vec(&refresh).unwrap();
@@ -530,9 +540,11 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     write_half.write_all(&line).await.unwrap();
     wait_until(Duration::from_secs(2), || {
         events.lock().unwrap().iter().any(|event| {
-            matches!(event, PlatformEvent::BridgeReconnected { monitors, live_windows, .. }
-                if monitors.len() == 1 && monitors[0].work_area == work_area
-                && live_windows.len() == 1 && live_windows[0].handle == PlatformWindowHandle(101))
+            matches!(event, PlatformEvent::BridgeReconnected { gnome: Some(snapshot), monitors, live_windows, .. }
+                if snapshot.epoch == 1 && snapshot.owned.is_empty()
+                && monitors.len() == 1 && monitors[0].work_area == work_area
+                && live_windows.len() == 1 && live_windows[0].is_minimized
+                && live_windows[0].handle == PlatformWindowHandle(101))
         })
     })
     .await;
@@ -597,6 +609,67 @@ except (BrokenPipeError, ConnectionResetError):
             .any(|e| matches!(e, PlatformEvent::WindowDestroyed { .. })),
         "GNOME bridge EOF MUST NEVER emit WindowDestroyed"
     );
+
+    // Disable while disconnected. The new authenticated stream must receive
+    // inactive config and accept only its own restoration generation (#118).
+    backend.on_runtime_config_changed(aero_platform::RuntimeBackendConfig::default());
+    let mut replacement = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    let restore = || {
+        vec![WindowShowMoveOp {
+            handle: PlatformWindowHandle(101),
+            tx_gen: 118,
+            topology_epoch: 2,
+            unhide: true,
+            target_rect: Rect::new(0, 32, 960, 1048),
+            is_floating: false,
+            is_native_fullscreen: false,
+            cross_dpi_move: false,
+        }]
+    };
+    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    replacement.get_mut().write_all(&hello_line).await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::UpdateRuntimeConfig {
+            wm_active: false,
+            ..
+        }
+    ));
+    assert!(!backend.dispatch_gnome_show(1, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_hide(1, 118, vec![], None, &|| true));
+    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| false));
+    assert!(backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    for _ in 0..2 {
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(
+        matches!(serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::ShowAndMove { ops } if ops.len() == 1 && ops[0].window_id == 101 && ops[0].unhide && ops[0].tx_gen == 118)
+    );
+    replacement.get_mut().write_all(b"{\"type\":\"FrameApplied\",\"window_id\":101,\"tx_gen\":118,\"observed_rect\":{\"x\":0,\"y\":32,\"width\":960,\"height\":1048}}\n").await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                PlatformEvent::GnomeFrameApplied {
+                    epoch: 2,
+                    handle: PlatformWindowHandle(101),
+                    tx_gen: 118,
+                    ..
+                }
+            )
+        })
+    })
+    .await;
 
     // Direct D-Bus `recover_gnome_via_dbus` invokes `/org/aerospace_rs/GnomeBridge.RecoverWindows()`.
     let restored = recover_gnome_via_dbus(&daemon_conn, shell_bus_name)
@@ -775,7 +848,8 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
                 moveable: true,
                 resizeable: true,
                 full_screen: false,
-                minimized: false,
+                minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 activities: Vec::new(),
                 current_activity: None,
@@ -810,7 +884,8 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
                 moveable: true,
                 resizeable: true,
                 full_screen: false,
-                minimized: false,
+                minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 activities: Vec::new(),
                 current_activity: None,
@@ -840,12 +915,17 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
         let recon = evs
             .iter()
             .find_map(|e| match e {
-                PlatformEvent::BridgeReconnected { live_windows, .. } => Some(live_windows),
+                PlatformEvent::BridgeReconnected {
+                    live_windows,
+                    minimize_ownership_known: true,
+                    ..
+                } => Some(live_windows),
                 _ => None,
             })
             .expect("BridgeReconnected");
         assert_eq!(recon.len(), 1, "internal_window MUST be filtered out");
         assert_eq!(recon[0].app_id, "org.kde.konsole");
+        assert!(!recon[0].is_minimized);
         recon[0].handle
     };
 
@@ -1002,6 +1082,23 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             outcome: ApplyOutcome::Hidden { tx_gen: 5, .. },
             ..
         }
+    )));
+
+    let mut windows = init_req.windows.clone().unwrap();
+    windows[0].hidden_by_aerospace = Some(false);
+    let refresh = KWinEventBatchRequest {
+        events: vec![KWinBridgeEvent::FullSnapshot {
+            monitors: vec![sample_monitor()],
+            windows,
+        }],
+        ..batch.clone()
+    };
+    assert!(push(&refresh).await);
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        PlatformEvent::BridgeReconnected { live_windows, minimize_ownership_known: true, .. }
+            if live_windows.len() == 1 && live_windows[0].handle == live_handle
+            && live_windows[0].is_minimized
     )));
 
     assert!(events.lock().unwrap().iter().any(|e| matches!(
