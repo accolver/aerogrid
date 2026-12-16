@@ -65,6 +65,52 @@ def tiled(windows, area):
     )
 
 
+def rehide_trace(work):
+    """Freeze the last observer flush without trusting arbitrary JSON fields."""
+    numbers = {"us", "stream", "depth", "id", "pending", "tx", "focus", "wal", "order", "count"}
+    flags = {"locked", "refresh", "minimized", "owned", "unhide", "reconnect", "active"}
+    kinds = {"hello", "close", "notify", "warning", "runtime", "restore",
+             "hidden-attempt", "frame-attempt", "focus-notify", "focus-attempt", "activation-attempt"}
+    kinds.update(op + suffix for op in ("hide", "show", "focus", "disable")
+                 for suffix in ("", "-result", "-error"))
+
+    def event(row):
+        if not isinstance(row, dict) or row.get("kind") not in kinds:
+            raise ValueError
+        result = {"kind": row["kind"]}
+        for key, value in row.items():
+            if key in numbers and type(value) is int and 0 <= value < 2**53:
+                result[key] = value
+            if key in flags and type(value) is bool:
+                result[key] = value
+        if row.get("warning") in ("collision", "timeout", "other"):
+            result["warning"] = row["warning"]
+        return result
+
+    try:
+        with (work / "rehide-live.json").open("rb") as source:
+            raw = source.read(65537)
+        if len(raw) > 65536:
+            return "oversized"
+        trace = json.loads(raw)
+        if not isinstance(trace, dict) or not isinstance(trace["events"], list) or len(trace["events"]) > 96:
+            raise ValueError
+        frozen = {"events": [event(row) for row in trace["events"]]}
+        for key in ("observerSeq", "flushedUs", "order", "streams", "dropped", "errors"):
+            if type(trace[key]) is not int or not 0 <= trace[key] < 2**53:
+                raise ValueError
+            frozen[key] = trace[key]
+        frozen["locked"] = trace.get("locked") is True
+        for key in ("reconnect", "disable", "close", "warning"):
+            if key in trace:
+                frozen[key] = event(trace[key])
+        return frozen
+    except FileNotFoundError:
+        return "missing"
+    except (KeyError, TypeError, ValueError, OSError, RecursionError):
+        return "unreadable"
+
+
 def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
     def sample(name, read):
@@ -108,6 +154,8 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
     # the failing observation separate and never use the queries as a probe.
     evidence = {key: int(value) for key, value in checkpoints.items()}
     evidence.update(capture())
+    evidence["bridge"] = rehide_trace(work)
+    (work / "failure.json").write_text(json.dumps(evidence))
 
     def inspect(*args):
         return subprocess.check_output([cli, *args], timeout=1, text=True,

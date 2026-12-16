@@ -22,6 +22,9 @@ if [[ $# == 1 ]]; then
     export GSETTINGS_BACKEND=keyfile XDG_SESSION_TYPE=wayland
     export LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland NO_AT_BRIDGE=1
     if timeout -k 10 120 dbus-run-session -- bash tests/e2e/linux-wayland/run-compositor.sh "$1" --private-session; then
+        if [[ $1 == gnome && ${AEROGRID_GNOME_TRACE:-1} == keep && -d ${AEROGRID_DIAGNOSTICS:-} ]]; then
+            cp "$work/run/rehide-live.json" "$AEROGRID_DIAGNOSTICS/" || true
+        fi
         rm -rf "$work"
     else
         echo "$1 test failed; diagnostics retained in $work" >&2
@@ -47,6 +50,13 @@ if [[ $1 == gnome ]]; then
 observer="$XDG_DATA_HOME/gnome-shell/extensions/observer@aerogrid.test"
 mkdir "$observer"
 cp tests/e2e/linux-wayland/observer.js "$observer/extension.js"
+if [[ ${AEROGRID_GNOME_TRACE:-1} != 0 ]]; then
+    # Only the private installed copies are instrumented.
+    bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
+    cat tests/e2e/linux-wayland/rehide-trace.js >> "$bridge"
+    grep -Fq 'Optional diagnostic flush' "$observer/extension.js"
+    sed -i '/Optional diagnostic flush/r tests/e2e/linux-wayland/flush-rehide-trace.js' "$observer/extension.js"
+fi
 cat > "$observer/metadata.json" <<'EOF'
 {"uuid":"observer@aerogrid.test","name":"AeroGrid test observer","description":"Observe fixture frames","shell-version":["46","47","48","49","50","51"]}
 EOF
