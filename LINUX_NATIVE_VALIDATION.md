@@ -77,6 +77,15 @@ These checks used separate PR heads, not a single release artifact.
   GTK/Qt recovery runs. [Modal tests at `aa66393`](https://github.com/accolver/aerogrid/issues/152#issuecomment-7783484394)
   covered stale replay rollback, rejected foreground admission and urgent
   exit. These tests did not establish delivery under sender saturation.
+  [PR #169 at `4e3b01c`](https://github.com/accolver/aerogrid/issues/153#issuecomment-7784139674)
+  passed 127 Rust 1.85 L4 tests, ten private transports and four GNOME 46/48
+  recovery runs. [Sender saturation](https://github.com/accolver/aerogrid/issues/161)
+  separately reproduced a missing correction after all 256 frames drained.
+- **GNOME mid-show crash:** [Local `47084f7`](https://github.com/accolver/aerogrid/issues/35#issuecomment-7784242266)
+  blocked a delivered show before native dispatch, then killed the daemon.
+  Five runs each on GNOME 46.0 and 48.7 retained journal sequence 2.
+  The disconnect timer restored exactly one target in each trial, with
+  zero observed changes to the visible control.
 - **Plasma:** [KWin 6.3.6 at `3b0c42f`](https://github.com/accolver/aerogrid/pull/100#issuecomment-7777809759)
   passed eight script replacements and four SIGKILL recoveries across two
   hosted jobs. Unhiding pruned the previous journal generation; the next
@@ -98,6 +107,12 @@ These checks used separate PR heads, not a single release artifact.
   [PR #157 at `cbf42b5`](https://github.com/accolver/aerogrid/pull/157)
   added a ninth regression for a matching tagged frame after the 250 ms
   bridge sweep. All nine and both KWin 6.3.6 lifecycle cases passed.
+- **KWin shutdown without a bridge:** After SIGKILL on KWin 6.3.6, the
+  compositor restored both clients. A fresh daemon with no KWin owner
+  and zero managed windows then deleted their two-entry journal on SIGTERM
+  at `cbf42b5`. [PR #170 at `ef65b04`](https://github.com/accolver/aerogrid/issues/163#issuecomment-7784242290)
+  preserved the file byte-for-byte. This test covers loss of recovery
+  evidence after a restart, not failure to restore a live window.
 - **Two-window release benchmark:** [408 transitions at `79ef5e2`](https://github.com/accolver/aerogrid/issues/32#issuecomment-7779116624)
   included warmups. Worst-direction CLI p95 was 1.369 ms on GNOME 48.7
   and 1.744 ms on KWin 6.3.6. Peak sampled private memory was 8,204 and
