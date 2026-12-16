@@ -378,8 +378,15 @@ outer.bottom = 8
                 shown = wait("disable restores hidden frames", lambda: visible(False), children)
                 visible_seq = json.loads(wal.read_text())["wal_seq"]
                 checkpoints.update(shown_seq=shown["seq"], after_wal_seq=visible_seq)
+                inject = os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1"
+                if inject:
+                    wal.with_name(f".recovery.json.tmp.{manager.pid}.3").touch(exist_ok=False)
                 set_bridge(True)
                 parked = wait("same daemon re-hides after bridge reload", rehidden, children)
+                if inject:
+                    if not parked.get("collision") or json.loads(wal.read_text())["wal_seq"] != visible_seq + 3:
+                        raise RuntimeError("expected EEXIST warning and prune, aborted hide, fresh WAL")
+                    print("PASS: GNOME WAL collision and fresh native re-hide without CLI probes")
 
             switch("1")
             shown = wait("same frames, flags and native focus after unhide", visible, children)

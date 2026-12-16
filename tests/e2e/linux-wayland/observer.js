@@ -29,8 +29,12 @@ export default class Observer extends Extension {
             const outputs = Main.layoutManager.monitors.map(rect);
             const primary = Main.layoutManager.primaryIndex + 1;
             const areas = outputs.map((_, i) => rect(ws.get_work_area_for_monitor(i)));
+            const collision = GLib.getenv('AEROGRID_GNOME_WAL_COLLISION') === '1' &&
+                Main.panel.statusArea['aerospace-rs']?.menu._getMenuItems().some(item =>
+                    item.label?.text?.startsWith('WAL Warning:') &&
+                    item.label.text.includes('os error 17'));
             GLib.file_set_contents(path, JSON.stringify({
-                seq: ++seq, area, windows, outputs, primary, areas,
+                seq: ++seq, area, windows, outputs, primary, areas, collision,
             }));
             return GLib.SOURCE_CONTINUE;
         });
