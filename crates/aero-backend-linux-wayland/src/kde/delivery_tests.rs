@@ -1,0 +1,489 @@
+//! Force interleavings inside the real zbus methods on a separate bus per test.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::support::PrivateDbus;
+use super::*;
+use crate::protocol::{KWinEventBatchRequest, KWinPollRequest};
+use serde_json::json;
+
+#[derive(Default)]
+pub(super) struct Gates {
+    pub(super) pause: AtomicBool,
+    pub(super) parked: Notify,
+    pub(super) awake: Notify,
+    pub(super) resume: Notify,
+    pub(super) contended: Notify,
+}
+
+async fn start(bus: &PrivateDbus, sink: WaylandEventSink) -> (Arc<KdeBackend>, Proxy<'static>) {
+    let client = bus.connect().await;
+    client.request_name(KDE_KWIN_BUS_NAME).await.unwrap();
+    let mut cfg = KdeBackendConfig::new(CompiledKeymap::default());
+    cfg.include_system_lock_bus = false;
+    let backend = KdeBackend::start(cfg, bus.connect().await, sink)
+        .await
+        .unwrap();
+    let proxy = Proxy::new_owned(
+        client,
+        KWIN_BRIDGE_BUS_NAME,
+        KWIN_BRIDGE_OBJECT_PATH,
+        KWIN_BRIDGE_BUS_NAME,
+    )
+    .await
+    .unwrap();
+    (backend, proxy)
+}
+
+fn snapshot(id: &str) -> KWinPollRequest {
+    KWinPollRequest {
+        batch_floor: None,
+        bridge_id: id.into(),
+        daemon_epoch: 0,
+        last_ack_seq: 0,
+        monitors: Some(vec![]),
+        windows: Some(vec![]),
+    }
+}
+
+async fn poll(proxy: Proxy<'static>, req: KWinPollRequest) -> KWinPollResponse {
+    let reply: String = proxy
+        .call("PollCommands", &(serde_json::to_string(&req).unwrap(),))
+        .await
+        .unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
+async fn replace_awake(id: &str, future_ack: bool) {
+    let bus = PrivateDbus::start().await;
+    let (backend, proxy) = start(&bus, Arc::new(|_| {})).await;
+    let iface = backend
+        .dbus_conn
+        .object_server()
+        .interface::<_, KWinBridgeIface>(KWIN_BRIDGE_OBJECT_PATH)
+        .await
+        .unwrap();
+    let gates = &iface.get().await.gates;
+    let first = poll(proxy.clone(), snapshot("first")).await;
+    let mut req = KWinPollRequest {
+        batch_floor: None,
+        bridge_id: "first".into(),
+        daemon_epoch: first.daemon_epoch,
+        last_ack_seq: if future_ack { u64::MAX } else { first.seq },
+        monitors: None,
+        windows: None,
+    };
+    gates.pause.store(true, Ordering::Release);
+    let old = tokio::spawn(poll(proxy.clone(), req.clone()));
+    gates.parked.notified().await;
+    backend.request_full_refresh(41);
+    gates.awake.notified().await;
+    let replacement = poll(proxy.clone(), snapshot(id)).await;
+    assert!(!replacement.superseded);
+    backend.request_full_refresh(42);
+    gates.resume.notify_one();
+    let stale = old.await.unwrap();
+    assert!(stale.superseded && stale.commands.is_empty(), "{stale:?}");
+    req.bridge_id = id.into();
+    req.last_ack_seq = replacement.seq;
+    let current = poll(proxy, req).await;
+    assert_eq!(current.seq, replacement.seq + 1);
+    assert!(matches!(
+        current.commands.as_slice(),
+        [KWinCommand::RequestFullRefresh { epoch: 42 }]
+    ));
+}
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn batch_sequence_fences_reconnect_and_downgrade() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let (_backend, proxy) = start(&bus, Arc::new(move |ev| log.lock().unwrap().push(ev))).await;
+        let first = poll(proxy.clone(), snapshot("first")).await;
+        let send = async |id: &str, seq: Option<u64>| {
+            let mut raw = json!({"bridge_id":id, "daemon_epoch":first.daemon_epoch,
+                "events":[{"type":"HotkeyTriggered","binding_id":37}]});
+            if let Some(n) = seq {
+                raw["batch_seq"] = json!(n);
+            }
+            proxy
+                .call::<_, _, bool>("PushEventBatch", &(raw.to_string(),))
+                .await
+                .unwrap()
+        };
+        assert!(send("first", None).await);
+        assert!(send("first", Some(1)).await);
+        assert!(!send("first", None).await);
+        let reconnect = json!({"bridge_id":"first","batch_floor":2,"windows":[],"monitors":[]});
+        let _: String = proxy
+            .call("PollCommands", &(reconnect.to_string(),))
+            .await
+            .unwrap();
+        assert!(!send("first", Some(2)).await);
+        assert!(!send("first", None).await);
+        assert!(send("first", Some(3)).await);
+        for floor in [None, Some(2), Some(3)] {
+            let mut stale = snapshot("first");
+            stale.batch_floor = floor;
+            assert!(
+                proxy
+                    .call::<_, _, String>(
+                        "PollCommands",
+                        &(serde_json::to_string(&stale).unwrap(),)
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(send("first", Some(3)).await);
+        let mut next = snapshot("second");
+        next.batch_floor = Some(0);
+        poll(proxy.clone(), next).await;
+        assert!(!send("second", None).await);
+        assert!(!send("first", Some(4)).await);
+        assert!(send("second", Some(1)).await);
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|ev| matches!(ev, PlatformEvent::HotkeyTriggered { binding_id: 37, .. }))
+                .count(),
+            4
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn lost_batch_reply_does_not_reconcile_a_drag_twice() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let (_backend, proxy) = start(&bus, Arc::new(move |ev| log.lock().unwrap().push(ev))).await;
+        let first = poll(proxy.clone(), snapshot("first")).await;
+        let push = async |seq: u64, batch: serde_json::Value| {
+            let raw = json!({"bridge_id":"first", "daemon_epoch":first.daemon_epoch,
+                "batch_seq":seq, "events":batch});
+            proxy
+                .call::<_, _, bool>("PushEventBatch", &(raw.to_string(),))
+                .await
+                .unwrap()
+        };
+        let rect = aero_platform::Rect::new(7, 8, 300, 200);
+        let snapshot = json!({"type":"FullSnapshot", "monitors":[], "windows":[{
+            "internal_id":"a", "pid":42, "resource_class":"konsole",
+            "normal_window":true, "frame":rect
+        }]});
+        let begin = json!({"type":"UserDragStarted","internal_id":"a","gesture_id":1});
+        let end =
+            json!({"type":"UserDragEnded","internal_id":"a","gesture_id":1,"final_rect":rect});
+        let batch = json!([snapshot, begin, {"type":"HotkeyTriggered","binding_id":37}]);
+        events.lock().unwrap().clear();
+        assert!(push(1, batch.clone()).await);
+        assert!(push(1, batch.clone()).await);
+        assert!(push(2, json!([end])).await);
+        {
+            let log = events.lock().unwrap();
+            assert!(
+                matches!(log.as_slice(), [
+                PlatformEvent::BridgeReconnected { live_windows, .. },
+                PlatformEvent::UserDragStarted { handle, .. },
+                PlatformEvent::HotkeyTriggered { binding_id:37, .. },
+                PlatformEvent::UserDragEnded { handle:drop_handle, final_rect, .. }
+            ] if live_windows.len() == 1 && live_windows[0].handle == *handle
+                && handle == drop_handle && *final_rect == rect),
+                "{log:?}"
+            );
+        }
+        assert!(!push(1, batch).await);
+        let mut next = begin;
+        next["gesture_id"] = json!(2);
+        assert!(push(3, json!([next])).await);
+        // A fresh snapshot cancels the gesture even if the window survives.
+        assert!(push(4, json!([snapshot])).await);
+        let mut late = end;
+        late["gesture_id"] = json!(2);
+        assert!(push(5, json!([late])).await);
+        assert!(matches!(&events.lock().unwrap()[4..], [
+            PlatformEvent::UserDragStarted { .. },
+            PlatformEvent::BridgeReconnected { live_windows, .. }
+        ] if live_windows.len() == 1));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn only_a_fresh_same_script_floor_cancels_the_live_grab() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let (_backend, proxy) = start(&bus, Arc::new(move |ev| log.lock().unwrap().push(ev))).await;
+        let rect = aero_platform::Rect::new(7, 8, 300, 200);
+        let reconnect = async |floor: u64| {
+            let req = json!({"bridge_id":"one", "batch_floor":floor, "monitors":[], "windows":[{
+                "internal_id":"a", "pid":42, "resource_class":"konsole",
+                "normal_window":true, "frame":rect
+            }]});
+            proxy
+                .call::<_, _, String>("PollCommands", &(req.to_string(),))
+                .await
+        };
+        let first: KWinPollResponse = serde_json::from_str(&reconnect(1).await.unwrap()).unwrap();
+        let gesture = async |seq: u64, id: u64, kind: &str| {
+            let raw = json!({"bridge_id":"one", "daemon_epoch":first.daemon_epoch, "batch_seq":seq,
+                "events":[{"type":kind,"internal_id":"a","gesture_id":id,"final_rect":rect}]});
+            proxy
+                .call::<_, _, bool>("PushEventBatch", &(raw.to_string(),))
+                .await
+                .unwrap()
+        };
+        assert!(gesture(2, 1, "UserDragStarted").await);
+        assert!(reconnect(2).await.is_err());
+        assert!(gesture(3, 1, "UserDragEnded").await);
+        assert!(gesture(4, 2, "UserDragStarted").await);
+        // Sequence 5 is the abandoned end. The new snapshot must cancel
+        // manipulation even if the window stays live and its end arrives late.
+        reconnect(6).await.unwrap();
+        assert!(!gesture(5, 2, "UserDragEnded").await);
+        assert!(gesture(7, 2, "UserDragEnded").await);
+        assert!(gesture(8, 3, "UserDragStarted").await);
+        assert!(gesture(9, 3, "UserDragEnded").await);
+        let log = events.lock().unwrap();
+        assert!(
+            matches!(log.as_slice(), [
+            PlatformEvent::BridgeReconnected { live_windows: first, .. },
+            PlatformEvent::UserDragStarted { handle: start, .. },
+            PlatformEvent::UserDragEnded { handle: end, .. },
+            PlatformEvent::UserDragStarted { handle: cancelled, .. },
+            PlatformEvent::BridgeReconnected { live_windows: next, .. },
+            PlatformEvent::UserDragStarted { handle: fresh, .. },
+            PlatformEvent::UserDragEnded { handle: drop_handle, .. }
+        ] if first.len() == 1 && next.len() == 1 && first[0].handle == *start
+            && next[0].handle == *start && start == end && end == cancelled
+            && cancelled == fresh && fresh == drop_handle),
+            "{log:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+async fn unseen_ack(count: u64) {
+    let bus = PrivateDbus::start().await;
+    let (backend, proxy) = start(&bus, Arc::new(|_| {})).await;
+    let iface = backend
+        .dbus_conn
+        .object_server()
+        .interface::<_, KWinBridgeIface>(KWIN_BRIDGE_OBJECT_PATH)
+        .await
+        .unwrap();
+    let gates = &iface.get().await.gates;
+    let first = poll(proxy.clone(), snapshot("first")).await;
+    for epoch in 1..=count {
+        backend.request_full_refresh(epoch);
+    }
+    let mut req = KWinPollRequest {
+        batch_floor: None,
+        bridge_id: "first".into(),
+        daemon_epoch: first.daemon_epoch,
+        last_ack_seq: first.seq + count,
+        monitors: None,
+        windows: None,
+    };
+    // Even an exact guess at the queue head cannot acknowledge an unseen reply.
+    let reply = tokio::select! {
+        reply = poll(proxy.clone(), req.clone()) => reply,
+        () = gates.parked.notified() => panic!("unseen commands were pruned before delivery"),
+    };
+    assert!(!reply.superseded);
+    assert_eq!(reply.seq, first.seq + count);
+    assert_eq!(reply.resync_required, count > 256);
+    let expected: Vec<_> = (count.saturating_sub(256) + 1..=count)
+        .map(|epoch| KWinCommand::RequestFullRefresh { epoch })
+        .collect();
+    assert_eq!(reply.commands, expected);
+
+    // Lost reply: repeat the last valid ACK. Then acknowledge the replay.
+    req.last_ack_seq = first.seq;
+    assert_eq!(poll(proxy.clone(), req.clone()).await, reply);
+    req.last_ack_seq = reply.seq;
+    let waiting = tokio::spawn(poll(proxy.clone(), req.clone()));
+    gates.parked.notified().await;
+    backend.request_full_refresh(500);
+    let delayed = waiting.await.unwrap();
+    assert!(!delayed.resync_required);
+    assert_eq!(
+        delayed.commands,
+        [KWinCommand::RequestFullRefresh { epoch: 500 }]
+    );
+    req.last_ack_seq = delayed.seq;
+    backend.request_full_refresh(501);
+    assert_eq!(
+        poll(proxy.clone(), req.clone()).await.commands,
+        [KWinCommand::RequestFullRefresh { epoch: 501 }]
+    );
+
+    let reconnect = poll(proxy.clone(), snapshot("first")).await;
+    assert!(matches!(
+        reconnect.commands.as_slice(),
+        [KWinCommand::UpdateRuntimeConfig { .. }]
+    ));
+    backend.request_full_refresh(502);
+    req.last_ack_seq = u64::MAX;
+    let current = poll(proxy, req).await;
+    assert_eq!(current.seq, reconnect.seq + 1);
+    assert_eq!(
+        current.commands,
+        [KWinCommand::RequestFullRefresh { epoch: 502 }]
+    );
+}
+
+#[tokio::test]
+async fn unseen_ack_preserves_queued_refresh() {
+    tokio::time::timeout(LIMIT, unseen_ack(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn unseen_ack_preserves_overflow_resync_and_suffix() {
+    tokio::time::timeout(LIMIT, unseen_ack(257)).await.unwrap();
+}
+
+#[tokio::test]
+async fn future_ack_cannot_consume_commands_created_after_admission() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let (backend, proxy) = start(&bus, Arc::new(|_| {})).await;
+        let iface = backend
+            .dbus_conn
+            .object_server()
+            .interface::<_, KWinBridgeIface>(KWIN_BRIDGE_OBJECT_PATH)
+            .await
+            .unwrap();
+        let gates = &iface.get().await.gates;
+        let first = poll(proxy.clone(), snapshot("first")).await;
+        let pending = tokio::spawn(poll(
+            proxy,
+            KWinPollRequest {
+                batch_floor: None,
+                bridge_id: "first".into(),
+                daemon_epoch: first.daemon_epoch,
+                last_ack_seq: first.seq + 1,
+                monitors: None,
+                windows: None,
+            },
+        ));
+        gates.parked.notified().await;
+        backend.request_full_refresh(73);
+        let reply = pending.await.unwrap();
+        assert!(matches!(
+            reply.commands.as_slice(),
+            [KWinCommand::RequestFullRefresh { epoch: 73 }]
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retired_awake_poll_cannot_prune_new_refresh() {
+    tokio::time::timeout(LIMIT, replace_awake("second", true))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn same_script_reconnect_supersedes_awake_poll() {
+    tokio::time::timeout(LIMIT, replace_awake("first", false))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_waits_for_entire_event_batch_at_sink() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let entered = Arc::new(Notify::new());
+        let signal = entered.clone();
+        let (release, wait) = std_mpsc::sync_channel(1);
+        let wait = Mutex::new(wait);
+        let (backend, proxy) = start(
+            &bus,
+            Arc::new(move |ev| {
+                let first = matches!(
+                    ev,
+                    PlatformEvent::ApplyOutcome {
+                        outcome: ApplyOutcome::FocusApplied { focus_gen: 1, .. },
+                        ..
+                    }
+                );
+                if first {
+                    signal.notify_one();
+                    tokio::task::block_in_place(|| {
+                        wait.lock().unwrap().recv_timeout(LIMIT).unwrap();
+                    });
+                }
+                log.lock().unwrap().push(ev);
+            }),
+        )
+        .await;
+        let iface = backend
+            .dbus_conn
+            .object_server()
+            .interface::<_, KWinBridgeIface>(KWIN_BRIDGE_OBJECT_PATH)
+            .await
+            .unwrap();
+        let gates = &iface.get().await.gates;
+        let first = poll(proxy.clone(), snapshot("first")).await;
+        let batch = KWinEventBatchRequest {
+            batch_seq: None,
+            bridge_id: "first".into(),
+            daemon_epoch: first.daemon_epoch,
+            events: (1..=2)
+                .map(|focus_gen| KWinBridgeEvent::FocusApplied {
+                    focus_gen,
+                    internal_id: None,
+                })
+                .collect(),
+        };
+        let client = proxy.clone();
+        let push = tokio::spawn(async move {
+            client
+                .call::<_, _, bool>("PushEventBatch", &(serde_json::to_string(&batch).unwrap(),))
+                .await
+                .unwrap()
+        });
+        entered.notified().await;
+        let replacement = tokio::spawn(poll(proxy, snapshot("second")));
+        gates.contended.notified().await;
+        release.send(()).unwrap();
+        assert!(push.await.unwrap());
+        assert!(!replacement.await.unwrap().superseded);
+        assert!(matches!(
+            events.lock().unwrap().as_slice(),
+            [
+                PlatformEvent::BridgeReconnected { .. },
+                PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::FocusApplied { focus_gen: 1, .. },
+                    ..
+                },
+                PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::FocusApplied { focus_gen: 2, .. },
+                    ..
+                },
+                PlatformEvent::BridgeReconnected { .. },
+            ]
+        ));
+    })
+    .await
+    .unwrap();
+}
