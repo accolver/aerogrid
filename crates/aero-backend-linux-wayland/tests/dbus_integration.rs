@@ -820,10 +820,33 @@ except (BrokenPipeError, ConnectionResetError):
         "unauthorized different-PID peer MUST be rejected on gnome-bridge.sock (`R1-H8`)"
     );
 
-    // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
-    let before_eof = events.lock().unwrap().len();
+    // Leave a real UDS restore outstanding. Replacement must release its waiter
+    // to D-Bus well before the ten-second UDS budget expires (#143).
+    let restoring = Arc::clone(&backend);
+    let waiter = tokio::task::spawn_blocking(move || {
+        restoring.restore_all_windows_blocking(&[], Duration::from_secs(20))
+    });
+    assert!(matches!(
+        read_command(&mut reader).await,
+        DaemonToGnomeBridge::RestoreAll { .. }
+    ));
+    let mut next = UnixStream::connect(backend.socket_path()).await.unwrap();
+    let summary = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("replacement did not release pending restore")
+        .unwrap();
+    assert_eq!((summary.restored, summary.failed), (3, 0));
+    assert_eq!(*recover_calls.lock().unwrap(), 1);
+    next.write_all(&hello_line).await.unwrap();
     drop(write_half);
     drop(reader);
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap().iter().any(|event| matches!(event,
+            PlatformEvent::BridgeReconnected { gnome: Some(snapshot), .. } if snapshot.epoch == 2))
+    }).await;
+    // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
+    let before_eof = events.lock().unwrap().len();
+    drop(next);
     wait_until(Duration::from_secs(2), || {
         events.lock().unwrap()[before_eof..]
             .iter()
@@ -847,7 +870,7 @@ except (BrokenPipeError, ConnectionResetError):
         vec![WindowShowMoveOp {
             handle: PlatformWindowHandle(101),
             tx_gen: 118,
-            topology_epoch: 2,
+            topology_epoch: 3,
             unhide: true,
             target_rect: Rect::new(0, 32, 960, 1048),
             is_floating: false,
@@ -855,7 +878,43 @@ except (BrokenPipeError, ConnectionResetError):
             cross_dpi_move: false,
         }]
     };
-    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    // connect() alone does not prove authentication. A title query either
+    // fails synchronously or is admitted to the installed sender. Observe
+    // its bytes on this exact socket before sending any Hello.
+    let mut token = 143;
+    wait_until(Duration::from_secs(2), || {
+        token += 1;
+        backend.fetch_window_titles_async(aero_platform::CommandToken(token), vec![]);
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::RpcResult { token: t, .. } if t.0 == token))
+    })
+    .await;
+    assert!(matches!(
+        read_command(&mut replacement).await,
+        DaemonToGnomeBridge::FetchTitles { token: id, .. } if id == token
+    ));
+    let hide = || {
+        vec![WindowHideOp {
+            handle: PlatformWindowHandle(102),
+            tx_gen: 119,
+            topology_epoch: 3,
+            method: HideMethod::WaylandMinimize,
+            resize_park: None,
+            park_position: None,
+            restore_rect: Rect::new(960, 32, 960, 1048),
+        }]
+    };
+    let admissions = std::cell::Cell::new(0);
+    let admit = || {
+        admissions.set(admissions.get() + 1);
+        true
+    };
+    assert!(!backend.dispatch_gnome_show(3, 118, restore(), true, &admit));
+    assert!(!backend.dispatch_gnome_hide(3, 119, hide(), None, &admit));
+    assert_eq!(admissions.get(), 0);
     replacement.get_mut().write_all(&hello_line).await.unwrap();
     let mut line = String::new();
     tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
@@ -869,28 +928,44 @@ except (BrokenPipeError, ConnectionResetError):
             ..
         }
     ));
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::SetBindings { .. }
+    ));
     assert!(!backend.dispatch_gnome_show(1, 118, restore(), true, &|| true));
     assert!(!backend.dispatch_gnome_hide(1, 118, vec![], None, &|| true));
-    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| false));
-    assert!(backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
-    for _ in 0..2 {
-        line.clear();
-        tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
-            .await
-            .unwrap()
-            .unwrap();
-    }
+    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_hide(2, 118, vec![], None, &|| true));
+    assert!(!backend.dispatch_gnome_show(3, 118, restore(), true, &|| false));
+    assert!(backend.dispatch_gnome_show(3, 118, restore(), true, &admit));
+    assert!(backend.dispatch_gnome_hide(3, 119, hide(), None, &admit));
+    assert_eq!(admissions.get(), 2);
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         matches!(serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
         DaemonToGnomeBridge::ShowAndMove { ops } if ops.len() == 1 && ops[0].window_id == 101 && ops[0].unhide && ops[0].tx_gen == 118)
     );
+    assert!(matches!(
+        read_command(&mut replacement).await,
+        DaemonToGnomeBridge::HideAndFocus { hides, .. }
+            if hides.len() == 1 && hides[0].window_id == 102 && hides[0].tx_gen == 119
+    ));
     replacement.get_mut().write_all(b"{\"type\":\"FrameApplied\",\"window_id\":101,\"tx_gen\":118,\"observed_rect\":{\"x\":0,\"y\":32,\"width\":960,\"height\":1048}}\n").await.unwrap();
     wait_until(Duration::from_secs(2), || {
         events.lock().unwrap().iter().any(|ev| {
             matches!(
                 ev,
                 PlatformEvent::GnomeFrameApplied {
-                    epoch: 2,
+                    epoch: 3,
                     handle: PlatformWindowHandle(101),
                     tx_gen: 118,
                     ..
@@ -905,9 +980,18 @@ except (BrokenPipeError, ConnectionResetError):
         .await
         .expect("recover_gnome_via_dbus");
     assert_eq!(restored, 3);
-    assert_eq!(*recover_calls.lock().unwrap(), 1);
+    assert_eq!(*recover_calls.lock().unwrap(), 2);
 
     backend.shutdown();
+}
+
+async fn read_command(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> DaemonToGnomeBridge {
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .expect("command timeout")
+        .unwrap();
+    serde_json::from_str(&line).unwrap()
 }
 
 struct MockKWinScripting {
