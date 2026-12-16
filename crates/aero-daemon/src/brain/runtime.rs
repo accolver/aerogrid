@@ -742,7 +742,7 @@ async fn run_coordinator_worker(
                     .await;
                 for (token, handle, state_op) in after_states {
                     coordinator
-                        .dispatch_native_window_state_serialized(token, handle, state_op)
+                        .dispatch_native_window_state_serialized(token, handle, state_op, None)
                         .await;
                 }
                 for outcome in outcomes {
@@ -770,9 +770,14 @@ async fn run_coordinator_worker(
                     )
                     .await;
             }
-            PendingCoordinatorOp::SetNativeWindowState { token, handle, op } => {
+            PendingCoordinatorOp::SetNativeWindowState {
+                lifetime,
+                token,
+                handle,
+                op,
+            } => {
                 coordinator
-                    .dispatch_native_window_state_serialized(token, handle, op)
+                    .dispatch_native_window_state_serialized(token, handle, op, lifetime)
                     .await;
             }
             PendingCoordinatorOp::PruneAllHidden {

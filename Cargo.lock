@@ -35,6 +35,7 @@ dependencies = [
  "aero-backend-linux-common",
  "aero-classify",
  "aero-platform",
+ "getrandom 0.4.4",
  "rustix",
  "smallvec",
  "thiserror",

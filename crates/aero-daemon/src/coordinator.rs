@@ -64,7 +64,11 @@ struct TrackedEntry {
 pub enum ShowEvidence {
     Minimized,
     Corner(aero_platform::Rect),
-    X11Viewable { pid: u32, start: u64 },
+    X11Viewable {
+        pid: u32,
+        start: u64,
+        lifetime: Option<[u32; 4]>,
+    },
 }
 
 /// A candidate release. Revalidated after preceding FIFO operations complete.
@@ -81,6 +85,7 @@ pub struct ShowReceipt {
 
 #[derive(Debug, Clone)]
 pub struct DestroyReceipt {
+    pub lifetime: Option<[u32; 4]>,
     pub handle: PlatformWindowHandle,
     pub pid: u32,
     pub start: u64,
@@ -312,6 +317,7 @@ impl PlanCoordinator {
                         | HideMethod::MacMinimized
                         | HideMethod::MacMinimizePending
                         | HideMethod::X11Unmap
+                        | HideMethod::X11UnmapMarked(_)
                 )
             })
             .map(|e| e.handle)
@@ -349,11 +355,14 @@ impl PlanCoordinator {
                         | HideMethod::MacMinimized
                         | HideMethod::MacMinimizePending
                         | HideMethod::X11Unmap
+                        | HideMethod::X11UnmapMarked(_)
                 ) {
                     // Renew native verification if an earlier show was superseded.
                     op.unhide |= matches!(
                         t.entry.hide_method,
-                        HideMethod::X11Unmap | HideMethod::MacMinimizePending
+                        HideMethod::X11Unmap
+                            | HideMethod::X11UnmapMarked(_)
+                            | HideMethod::MacMinimizePending
                     );
                     t.pending_hide = None;
                     t.pending_show = Some((op.tx_gen, op.topology_epoch));
@@ -471,9 +480,24 @@ impl PlanCoordinator {
                             .parked_corner_pos
                             .is_some_and(|p| p.x.abs_diff(r.x) <= 24 && p.y.abs_diff(r.y) <= 24)
                 }
-                (HideMethod::X11Unmap, ShowEvidence::X11Viewable { pid, start }) => {
-                    (pid, start) == (t.entry.pid, t.entry.process_start_time)
+                (
+                    HideMethod::X11UnmapMarked(expected),
+                    ShowEvidence::X11Viewable {
+                        pid,
+                        start,
+                        lifetime: Some(actual),
+                    },
+                ) => {
+                    expected == actual && (pid, start) == (t.entry.pid, t.entry.process_start_time)
                 }
+                (
+                    HideMethod::X11Unmap,
+                    ShowEvidence::X11Viewable {
+                        pid,
+                        start,
+                        lifetime: None,
+                    },
+                ) => (pid, start) == (t.entry.pid, t.entry.process_start_time),
                 _ => false,
             };
             if !verified
@@ -514,7 +538,9 @@ impl PlanCoordinator {
                     | HideMethod::MacMinimized
                     | HideMethod::MacMinimizePending
                     | HideMethod::X11Unmap
+                    | HideMethod::X11UnmapMarked(_)
             ) || t.park_seq >= receipt.wal_seq
+                || matches!(t.entry.hide_method, HideMethod::X11UnmapMarked(token) if Some(token) != receipt.lifetime)
                 || (t.entry.pid, t.entry.process_start_time) != (receipt.pid, receipt.start)
             {
                 return;
@@ -558,13 +584,14 @@ impl PlanCoordinator {
         token: aero_platform::CommandToken,
         handle: PlatformWindowHandle,
         op: aero_platform::NativeWindowStateOp,
+        lifetime: Option<[u32; 4]>,
     ) {
         let _guard = self.stage_lock.lock().await;
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
         self.backend
-            .set_native_window_state_async(token, handle, op);
+            .set_native_state_with_lifetime(token, handle, op, lifetime);
     }
 
     /// Clean-shutdown synchronous restore (`TDD.md §10.2` Layer 3).
@@ -597,11 +624,15 @@ impl PlanCoordinator {
             }];
         }
         let unhidden_handles = self.stage_shows(&mut plan);
+        let focus_lifetime = plan.focus_lifetime();
 
         // Stage A: Show/Move dispatches immediately!
         if !plan.show_and_move.is_empty() {
-            self.backend
-                .dispatch_show_and_move(plan.plan_id, plan.show_and_move);
+            self.backend.dispatch_show_with_lifetimes(
+                plan.plan_id,
+                plan.show_and_move,
+                plan.x11_show_lifetimes,
+            );
         }
 
         // Phase-1 WAL gate BEFORE Stage B Hides (fail-safe: abort hides if WAL fails!).
@@ -627,17 +658,13 @@ impl PlanCoordinator {
         };
 
         // Stage B: Hides (only when WAL confirmed!) + Focus.
-        if hides_allowed {
-            if has_hides || plan.focus.is_some() {
-                self.track_minimize(&plan.hides);
-                self.backend
-                    .dispatch_hide_and_focus(plan.plan_id, plan.hides, plan.focus);
-            }
-        } else if let Some(focus) = plan.focus {
-            // Even when hides abort fail-safe on WAL error, never starve focus dispatch.
-            self.backend
-                .dispatch_hide_and_focus(plan.plan_id, Vec::new(), Some(focus));
-        }
+        self.dispatch_stage_b(
+            plan.plan_id,
+            plan.hides,
+            plan.focus,
+            focus_lifetime,
+            hides_allowed,
+        );
 
         // Stage C: Pointer warp after target frame/focus dispatch.
         if let Some(point) = plan.warp_pointer {
@@ -682,6 +709,7 @@ impl PlanCoordinator {
             }];
         }
         let unhidden_handles = self.stage_shows(&mut plan);
+        let focus_lifetime = plan.focus_lifetime();
 
         let wal_cancelled = Arc::new(AtomicBool::new(false));
         let wal_future = if has_hides {
@@ -709,8 +737,11 @@ impl PlanCoordinator {
         };
 
         if has_shows {
-            self.backend
-                .dispatch_show_and_move(plan.plan_id, plan.show_and_move);
+            self.backend.dispatch_show_with_lifetimes(
+                plan.plan_id,
+                plan.show_and_move,
+                plan.x11_show_lifetimes,
+            );
         }
 
         if has_shows
@@ -738,16 +769,13 @@ impl PlanCoordinator {
             && !self.shutting_down.load(Ordering::SeqCst)
             && self.latest_plan_id.load(Ordering::Acquire) == plan.plan_id
         {
-            if hides_allowed {
-                if has_hides || plan.focus.is_some() {
-                    self.track_minimize(&plan.hides);
-                    self.backend
-                        .dispatch_hide_and_focus(plan.plan_id, plan.hides, plan.focus);
-                }
-            } else if let Some(focus) = plan.focus {
-                self.backend
-                    .dispatch_hide_and_focus(plan.plan_id, Vec::new(), Some(focus));
-            }
+            self.dispatch_stage_b(
+                plan.plan_id,
+                plan.hides,
+                plan.focus,
+                focus_lifetime,
+                hides_allowed,
+            );
 
             if let Some(point) = plan.warp_pointer {
                 self.backend.dispatch_warp_pointer(plan.plan_id, point);
@@ -764,6 +792,25 @@ impl PlanCoordinator {
         }
 
         outcomes
+    }
+
+    fn dispatch_stage_b(
+        &self,
+        plan_id: u64,
+        mut hides: Vec<aero_platform::WindowHideOp>,
+        focus: Option<aero_platform::FocusOp>,
+        lifetime: Option<[u32; 4]>,
+        authorized: bool,
+    ) {
+        // Failed WAL gates hides, but must not starve focus.
+        if !authorized {
+            hides.clear();
+        }
+        if !hides.is_empty() || focus.is_some() {
+            self.track_minimize(&hides);
+            self.backend
+                .dispatch_hide_with_focus_lifetime(plan_id, hides, focus, lifetime);
+        }
     }
 
     async fn await_wal_stage_async(
@@ -845,6 +892,12 @@ impl PlanCoordinator {
             ) && (entry.pid == 0 || entry.process_start_time == 0)
             {
                 return Err("cannot park without a verified process identity".to_owned());
+            }
+            if merged.get(&entry.handle).is_some_and(|old| {
+                matches!(old.hide_method, HideMethod::X11UnmapMarked(_))
+                    && old.hide_method != entry.hide_method
+            }) {
+                return Err("unresolved prior X11 lifetime".into());
             }
             merged.insert(entry.handle, entry.clone());
         }

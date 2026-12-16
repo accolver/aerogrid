@@ -27,6 +27,8 @@ pub enum HideMethod {
     MacMinimized,
     /// Linux X11 `UnmapWindow` + `IconicState` + `_NET_WM_STATE_HIDDEN`.
     X11Unmap,
+    /// Lifetime-specific X11 hide, persisted before touching the client.
+    X11UnmapMarked([u32; 4]),
     /// Linux Wayland compositor minimize (`skipNextEffect` / `skipTaskbar`).
     WaylandMinimize,
     /// Windows `IApplicationView::SetCloak` + `ITaskbarList2::DeleteTab`.
@@ -246,6 +248,8 @@ impl RestoreSummary {
 /// (TDD.md §6.1–§6.2).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DesiredLayoutPlan {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub x11_show_lifetimes: Vec<(PlatformWindowHandle, [u32; 4])>,
     pub plan_id: u64,
     pub wal_seq: u64,
     pub topology_epoch: u64,
@@ -258,6 +262,14 @@ pub struct DesiredLayoutPlan {
 }
 
 impl DesiredLayoutPlan {
+    pub fn focus_lifetime(&self) -> Option<[u32; 4]> {
+        let handle = self.focus?.target?;
+        self.x11_show_lifetimes
+            .iter()
+            .find(|(h, _)| *h == handle)
+            .map(|(_, t)| *t)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.show_and_move.is_empty()
             && self.hides.is_empty()
@@ -387,8 +399,19 @@ impl RepeatPermit {
 /// Normalized platform events fed into the Brain actor's Causal & Coalesced queues (TDD.md §6.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlatformEvent {
+    X11WindowDestroyed {
+        handle: PlatformWindowHandle,
+        lifetime: [u32; 4],
+        at: SimInstant,
+    },
+    X11WindowCreated {
+        info: Box<WindowCreationInfo>,
+        lifetime: [u32; 4],
+        at: SimInstant,
+    },
     /// Native map-state reply after a checked X11 remap, not a geometry echo.
     X11Viewable {
+        lifetime: Option<[u32; 4]>,
         handle: PlatformWindowHandle,
         tx_gen: u64,
         topology_epoch: u64,
@@ -575,6 +598,15 @@ pub trait PlatformBackend: Send + Sync {
     }
 
     fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>);
+    /// Preserve the originating X11 lifetime across asynchronous dispatch.
+    fn dispatch_show_with_lifetimes(
+        &self,
+        plan_id: u64,
+        ops: Vec<WindowShowMoveOp>,
+        _lifetimes: Vec<(PlatformWindowHandle, [u32; 4])>,
+    ) {
+        self.dispatch_show_and_move(plan_id, ops);
+    }
     fn dispatch_hide_and_focus(
         &self,
         plan_id: u64,
@@ -582,6 +614,15 @@ pub trait PlatformBackend: Send + Sync {
         focus: Option<FocusOp>,
     );
     fn dispatch_warp_pointer(&self, plan_id: u64, point: Point);
+    fn dispatch_hide_with_focus_lifetime(
+        &self,
+        plan_id: u64,
+        hides: Vec<WindowHideOp>,
+        focus: Option<FocusOp>,
+        _lifetime: Option<[u32; 4]>,
+    ) {
+        self.dispatch_hide_and_focus(plan_id, hides, focus);
+    }
 
     fn set_active_bindings_async(
         &self,
@@ -596,6 +637,15 @@ pub trait PlatformBackend: Send + Sync {
         handle: PlatformWindowHandle,
         quit_if_last: bool,
     );
+    fn close_with_lifetime(
+        &self,
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        quit_if_last: bool,
+        _lifetime: Option<[u32; 4]>,
+    ) {
+        self.close_window_async(token, handle, quit_if_last);
+    }
     fn fetch_window_titles_async(&self, token: CommandToken, handles: Vec<PlatformWindowHandle>);
     fn dump_window_debug_info_async(&self, token: CommandToken, handle: PlatformWindowHandle);
     fn query_pointer_position_async(&self, token: CommandToken);
@@ -607,6 +657,15 @@ pub trait PlatformBackend: Send + Sync {
         handle: PlatformWindowHandle,
         op: NativeWindowStateOp,
     );
+    fn set_native_state_with_lifetime(
+        &self,
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+        _lifetime: Option<[u32; 4]>,
+    ) {
+        self.set_native_window_state_async(token, handle, op);
+    }
 
     /// Propagates live runtime configuration toggles (e.g. `automatically-unhide-macos-hidden-apps`,
     /// `focus-follows-mouse`, `enable on|off`, `reload-config`) without blocking Brain (`TDD.md §6.1`).

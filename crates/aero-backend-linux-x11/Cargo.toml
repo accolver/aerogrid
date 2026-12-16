@@ -10,6 +10,7 @@ publish = false
 aero-backend-linux-common.workspace = true
 aero-classify.workspace = true
 aero-platform.workspace = true
+getrandom.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 x11rb.workspace = true

@@ -36,12 +36,13 @@ use crate::drag::{
 };
 use crate::icccm::{
     IcccmFocusResult, InspectedX11Window, WM_STATE_ICONIC, WM_STATE_NORMAL, WM_STATE_WITHDRAWN,
-    WmOwnership, acquire_wm_ownership, apply_icccm_focus, clamp_i16, clamp_u16_dim,
-    close_x11_window, format_x11_debug_info, handle_to_x11_window, inspect_window,
-    is_managed_decision, needs_wal_restore, poll_event_with_seq_before_deadline,
-    publish_client_lists, read_gtk_frame_extents, read_net_wm_state, read_proc_start_time,
-    read_window_name, read_window_strut, read_wm_protocols, send_synthetic_configure_notify,
-    set_net_active_window, set_net_wm_state_atom, set_net_wm_state_hidden, set_wm_state,
+    WindowGrab, WmOwnership, acquire_wm_ownership, apply_icccm_focus, clamp_i16, clamp_u16_dim,
+    close_x11_window, establish_lifetime, format_x11_debug_info, handle_to_x11_window,
+    inspect_window, is_managed_decision, poll_event_with_seq_before_deadline, publish_client_lists,
+    read_gtk_frame_extents, read_lifetime, read_net_wm_state, read_proc_start_time,
+    read_window_name, read_window_strut, restore_entry, send_synthetic_configure_notify,
+    set_net_active_window, set_net_wm_state_atom, set_net_wm_state_hidden, set_visibility,
+    set_wm_state,
 };
 use crate::keymap::{ActiveX11Grabs, X11Keymap, enable_xkb_events};
 use crate::monitors::{query_monitors, select_randr_events};
@@ -109,8 +110,10 @@ pub type EventSink = Arc<dyn Fn(PlatformEvent) + Send + Sync>;
 enum X11Command {
     ShowAndMove {
         ops: Vec<WindowShowMoveOp>,
+        lifetimes: BTreeMap<PlatformWindowHandle, [u32; 4]>,
     },
     HideAndFocus {
+        lifetime: Option<[u32; 4]>,
         hides: Vec<WindowHideOp>,
         focus: Option<FocusOp>,
     },
@@ -126,6 +129,7 @@ enum X11Command {
         epoch: u64,
     },
     CloseWindow {
+        lifetime: Option<[u32; 4]>,
         token: CommandToken,
         handle: PlatformWindowHandle,
     },
@@ -145,16 +149,13 @@ enum X11Command {
         enabled: bool,
     },
     SetNativeWindowState {
+        lifetime: Option<[u32; 4]>,
         token: CommandToken,
         handle: PlatformWindowHandle,
         op: NativeWindowStateOp,
     },
     UpdateRuntimeConfig(RuntimeBackendConfig),
     SyncEwmhDesktops(WorkspaceDesktopSnapshot),
-    RecoverStaleWal {
-        entries: Vec<RecoveryEntry>,
-        reply_tx: mpsc::SyncSender<RestoreSummary>,
-    },
     RestoreAndShutdown {
         entries: Vec<RecoveryEntry>,
         reply_tx: mpsc::SyncSender<RestoreSummary>,
@@ -198,6 +199,7 @@ struct ActiveX11Drag {
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 struct TrackedWindow {
+    lifetime: [u32; 4],
     window: Window,
     identity: (u32, u64),
     is_floating: bool,
@@ -220,7 +222,7 @@ struct TrackedWindow {
 pub struct X11StartResult {
     pub backend: Arc<X11Backend>,
     pub monitors: Vec<MonitorInfo>,
-    pub adopted_windows: Vec<WindowCreationInfo>,
+    pub adopted_windows: Vec<(WindowCreationInfo, [u32; 4])>,
     pub initial_pointer: Option<Point>,
 }
 
@@ -228,7 +230,43 @@ struct AdoptionSnapshot {
     tracked: BTreeMap<Window, TrackedWindow>,
     dock_windows: BTreeSet<Window>,
     dock_struts: BTreeMap<Window, X11StrutPartial>,
-    adopted: Vec<WindowCreationInfo>,
+    adopted: Vec<(WindowCreationInfo, [u32; 4])>,
+    boundary: u64,
+}
+
+/// Ownership without adoption, for same-socket takeover before WAL replay.
+pub struct X11Claim {
+    conn: Arc<RustConnection>,
+    screen: Screen,
+    atoms: X11Atoms,
+    ownership: WmOwnership,
+}
+
+impl std::fmt::Debug for X11Claim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("X11Claim").finish_non_exhaustive()
+    }
+}
+
+impl X11Claim {
+    pub fn recover(&self, entries: &[RecoveryEntry]) -> RestoreSummary {
+        let mut summary = RestoreSummary::default();
+        for entry in entries {
+            let Some(win) = handle_to_x11_window(entry.handle) else {
+                summary.failed += 1;
+                continue;
+            };
+            restore_entry(
+                &self.conn,
+                &self.atoms,
+                win,
+                entry,
+                &mut summary,
+                Some(&self.ownership),
+            );
+        }
+        summary
+    }
 }
 
 /// Pure-Rust X11 `PlatformBackend` handle forwarding non-blocking ops to the dedicated X11 worker.
@@ -266,6 +304,11 @@ impl X11Backend {
         cfg: X11Config,
         event_sink: EventSink,
     ) -> Result<X11StartResult, X11Error> {
+        let claim = Self::claim(&cfg)?;
+        Self::start_claimed(claim, cfg, event_sink)
+    }
+
+    pub fn claim(cfg: &X11Config) -> Result<X11Claim, X11Error> {
         let (conn, screen_num) = RustConnection::connect(cfg.display.as_deref())?;
         let conn = Arc::new(conn);
         let screen = conn.setup().roots[screen_num].clone();
@@ -280,6 +323,26 @@ impl X11Backend {
             cfg.replace,
             cfg.force_replace_de,
         )?;
+        Ok(X11Claim {
+            conn,
+            screen,
+            atoms,
+            ownership,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn start_claimed(
+        claim: X11Claim,
+        cfg: X11Config,
+        event_sink: EventSink,
+    ) -> Result<X11StartResult, X11Error> {
+        let X11Claim {
+            conn,
+            screen,
+            atoms,
+            ownership,
+        } = claim;
         let _ = select_randr_events(conn.as_ref(), screen.root);
         let _ = enable_xkb_events(conn.as_ref());
 
@@ -300,7 +363,8 @@ impl X11Backend {
             dock_windows,
             dock_struts,
             adopted,
-        } = adopt_existing_windows(conn.as_ref(), &screen, &atoms, ownership.wm_check_win)?;
+            boundary,
+        } = adopt_existing_windows(conn.as_ref(), &screen, &atoms, &ownership)?;
 
         let strut_list: Vec<X11StrutPartial> = dock_struts.values().copied().collect();
         let monitors = query_monitors(conn.as_ref(), &screen, &atoms, &strut_list);
@@ -332,6 +396,7 @@ impl X11Backend {
         let aux_worker = LinuxAuxWorker::spawn(Arc::clone(&event_sink), aux_clock);
 
         let worker_state = X11Worker {
+            boundary,
             conn: Arc::clone(&conn),
             screen,
             atoms,
@@ -358,6 +423,7 @@ impl X11Backend {
             randr_debounce_deadline: None,
             pending_ops: BTreeMap::new(),
             queued_events: VecDeque::new(),
+            deferred_maps: BTreeSet::new(),
             commands: Arc::clone(&commands),
             wakeup_pending: Arc::clone(&wakeup_pending),
             #[cfg(unix)]
@@ -410,40 +476,6 @@ impl X11Backend {
             .union(BackendCapabilities::NATIVE_MINIMIZE)
             .union(BackendCapabilities::WORKSPACE_CLEAN_UNMAP)
             .union(BackendCapabilities::VOLUME_CONTROL)
-    }
-
-    /// Reconciles leftover `X11Unmap` WAL entries directly on `aero-x11-worker`'s WM connection
-    /// (bypassing `SubstructureRedirect` so maps are never swallowed during same-socket `--replace`,
-    /// `v0.4.0 H4`).
-    #[must_use]
-    pub fn recover_stale_wal_entries_blocking(
-        &self,
-        entries: &[RecoveryEntry],
-        timeout: Duration,
-    ) -> RestoreSummary {
-        let x11_entries: Vec<RecoveryEntry> = entries
-            .iter()
-            .filter(|e| matches!(e.hide_method, HideMethod::X11Unmap))
-            .cloned()
-            .collect();
-        if x11_entries.is_empty() {
-            return RestoreSummary::default();
-        }
-        if self.stopped.load(Ordering::Acquire) {
-            return RestoreSummary {
-                restored: 0,
-                failed: x11_entries.len(),
-            };
-        }
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.enqueue(X11Command::RecoverStaleWal {
-            entries: x11_entries.clone(),
-            reply_tx: tx,
-        });
-        rx.recv_timeout(timeout).unwrap_or(RestoreSummary {
-            restored: 0,
-            failed: x11_entries.len(),
-        })
     }
 
     /// Joins the X11 worker thread after clean shutdown, strictly bounded by `timeout` (`M4`).
@@ -569,17 +601,43 @@ impl PlatformBackend for X11Backend {
         Self::x11_capabilities()
     }
 
-    fn dispatch_show_and_move(&self, _plan_id: u64, ops: Vec<WindowShowMoveOp>) {
-        self.enqueue(X11Command::ShowAndMove { ops });
+    fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>) {
+        self.dispatch_show_with_lifetimes(plan_id, ops, Vec::new());
+    }
+
+    fn dispatch_show_with_lifetimes(
+        &self,
+        _plan_id: u64,
+        ops: Vec<WindowShowMoveOp>,
+        lifetimes: Vec<(PlatformWindowHandle, [u32; 4])>,
+    ) {
+        self.enqueue(X11Command::ShowAndMove {
+            ops,
+            lifetimes: lifetimes.into_iter().collect(),
+        });
     }
 
     fn dispatch_hide_and_focus(
         &self,
-        _plan_id: u64,
+        plan_id: u64,
         hides: Vec<WindowHideOp>,
         focus: Option<FocusOp>,
     ) {
-        self.enqueue(X11Command::HideAndFocus { hides, focus });
+        self.dispatch_hide_with_focus_lifetime(plan_id, hides, focus, None);
+    }
+
+    fn dispatch_hide_with_focus_lifetime(
+        &self,
+        _plan_id: u64,
+        hides: Vec<WindowHideOp>,
+        focus: Option<FocusOp>,
+        lifetime: Option<[u32; 4]>,
+    ) {
+        self.enqueue(X11Command::HideAndFocus {
+            lifetime,
+            hides,
+            focus,
+        });
     }
 
     fn dispatch_warp_pointer(&self, _plan_id: u64, point: Point) {
@@ -609,7 +667,21 @@ impl PlatformBackend for X11Backend {
         handle: PlatformWindowHandle,
         _quit_if_last: bool,
     ) {
-        self.enqueue(X11Command::CloseWindow { token, handle });
+        self.close_with_lifetime(token, handle, false, None);
+    }
+
+    fn close_with_lifetime(
+        &self,
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        _quit_if_last: bool,
+        lifetime: Option<[u32; 4]>,
+    ) {
+        self.enqueue(X11Command::CloseWindow {
+            lifetime,
+            token,
+            handle,
+        });
     }
 
     fn fetch_window_titles_async(&self, token: CommandToken, handles: Vec<PlatformWindowHandle>) {
@@ -638,7 +710,22 @@ impl PlatformBackend for X11Backend {
         handle: PlatformWindowHandle,
         op: NativeWindowStateOp,
     ) {
-        self.enqueue(X11Command::SetNativeWindowState { token, handle, op });
+        self.set_native_state_with_lifetime(token, handle, op, None);
+    }
+
+    fn set_native_state_with_lifetime(
+        &self,
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
+        lifetime: Option<[u32; 4]>,
+    ) {
+        self.enqueue(X11Command::SetNativeWindowState {
+            lifetime,
+            token,
+            handle,
+            op,
+        });
     }
 
     fn on_runtime_config_changed(&self, cfg: RuntimeBackendConfig) {
@@ -654,21 +741,21 @@ impl PlatformBackend for X11Backend {
         entries: &[RecoveryEntry],
         timeout: Duration,
     ) -> RestoreSummary {
-        if let Ok(guard) = self.teardown_summary.lock() {
-            if let Some(summary) = *guard {
-                return summary;
-            }
-        }
-        if self.stopped.load(Ordering::Acquire) {
-            return self
-                .teardown_summary
+        // SelectionClear runs without the final durable entries. Never use
+        // its aggregate counts to certify a subsequent nonempty request.
+        let cached = || {
+            self.teardown_summary
                 .lock()
                 .ok()
                 .and_then(|g| *g)
+                .filter(|_| entries.is_empty())
                 .unwrap_or(RestoreSummary {
                     restored: 0,
                     failed: entries.len().max(1),
-                });
+                })
+        };
+        if self.stopped.load(Ordering::Acquire) {
+            return cached();
         }
         let (tx, rx) = mpsc::sync_channel(1);
         self.enqueue(X11Command::RestoreAndShutdown {
@@ -678,16 +765,7 @@ impl PlatformBackend for X11Backend {
         if let Ok(summary) = rx.recv_timeout(timeout) {
             summary
         } else {
-            // Worker may have just finished SelectionClear teardown concurrently (`C5`).
-            if let Ok(guard) = self.teardown_summary.lock() {
-                if let Some(summary) = *guard {
-                    return summary;
-                }
-            }
-            RestoreSummary {
-                restored: 0,
-                failed: entries.len().max(1),
-            }
+            cached()
         }
     }
 }
@@ -722,12 +800,24 @@ fn adopt_existing_windows(
     conn: &RustConnection,
     screen: &Screen,
     atoms: &X11Atoms,
-    wm_check_win: Window,
+    ownership: &WmOwnership,
 ) -> Result<AdoptionSnapshot, X11Error> {
+    let wm_check_win = ownership.wm_check_win;
+    let seed = random_lifetime().map_err(|_| X11Error::SelectionAcquireFailed)?;
     conn.grab_server()?.check()?;
-    let _grab_guard = ServerGrabGuard { conn };
+    let grab_guard = ServerGrabGuard { conn };
+    if conn
+        .get_selection_owner(ownership.wm_selection_atom)?
+        .reply()?
+        .owner
+        != wm_check_win
+    {
+        return Err(X11Error::SelectionAcquireFailed);
+    }
 
-    let tree = conn.query_tree(screen.root)?.reply()?;
+    let query = conn.query_tree(screen.root)?;
+    let boundary = query.sequence_number();
+    let tree = query.reply()?;
     let mut tracked = BTreeMap::new();
     let mut dock_windows = BTreeSet::new();
     let mut dock_struts = BTreeMap::new();
@@ -755,24 +845,55 @@ fn adopt_existing_windows(
                 &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
             );
         }
-        let should_adopt =
-            info.map_state == MapState::VIEWABLE || info.wm_state_code == Some(WM_STATE_ICONIC);
-        if !should_adopt || !is_managed_decision(info.classification.base_decision) {
+        if !is_managed_decision(info.classification.base_decision) {
             continue;
         }
-        let (tw, creation) = register_inspected_window(conn, atoms, &info, true, false);
+        let marker = if info.map_state == MapState::VIEWABLE {
+            establish_lifetime(conn, atoms, win, lifetime_words(seed ^ u128::from(win)))
+        } else if info.wm_state_code == Some(WM_STATE_ICONIC)
+            && read_net_wm_state(conn, win, atoms).hidden
+        {
+            // Never mint ownership for an unrelated iconic client.
+            read_lifetime(conn, atoms, win).ok().flatten()
+        } else {
+            None
+        };
+        let Some(lifetime) = marker else {
+            continue;
+        };
+        let (tw, creation) = register_inspected_window(conn, atoms, &info, true, false, lifetime);
         tracked.insert(win, tw);
-        adopted.push(creation);
+        adopted.push((creation, lifetime));
     }
 
     let client_list: Vec<Window> = tracked.keys().copied().collect();
     publish_client_lists(conn, screen.root, atoms, &client_list);
+    drop(grab_guard);
+    for (creation, _) in &mut adopted {
+        creation.process_start_time = read_proc_start_time(creation.pid).unwrap_or(0);
+        if let Some(t) = handle_to_x11_window(creation.handle).and_then(|win| tracked.get_mut(&win))
+        {
+            t.identity.1 = creation.process_start_time;
+        }
+    }
     Ok(AdoptionSnapshot {
         tracked,
         dock_windows,
         dock_struts,
         adopted,
+        boundary,
     })
+}
+
+fn random_lifetime() -> Result<u128, getrandom::Error> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(u128::from_le_bytes(bytes))
+}
+
+fn lifetime_words(value: u128) -> [u32; 4] {
+    let bytes = value.to_le_bytes();
+    std::array::from_fn(|i| u32::from_le_bytes(std::array::from_fn(|j| bytes[4 * i + j])))
 }
 
 fn register_inspected_window(
@@ -781,6 +902,7 @@ fn register_inspected_window(
     info: &InspectedX11Window,
     is_unfocused_grab: bool,
     force_visible: bool,
+    lifetime: [u32; 4],
 ) -> (TrackedWindow, WindowCreationInfo) {
     // CRITICAL (`TDD.md §8.2`): NEVER select `STRUCTURE_NOTIFY` on client windows (root already
     // selects `SUBSTRUCTURE_NOTIFY`), preventing duplicate `UnmapNotify` deliveries!
@@ -799,18 +921,16 @@ fn register_inspected_window(
     }
 
     let is_floating = info.classification.base_decision == WindowDecision::Float;
-    let is_hidden = if force_visible {
-        false
-    } else {
-        info.map_state != MapState::VIEWABLE && info.wm_state_code == Some(WM_STATE_ICONIC)
-    };
-    let process_start_time = read_proc_start_time(info.pid).unwrap_or(0);
+    let is_minimized = !force_visible && info.map_state != MapState::VIEWABLE;
+    // Hydrate process metadata only after releasing the server grab.
+    let process_start_time = 0;
     let tracked = TrackedWindow {
+        lifetime,
         window: info.window,
         identity: (info.pid, process_start_time),
         is_floating,
-        is_hidden,
-        is_minimized: false,
+        is_hidden: false,
+        is_minimized,
         ignore_unmap_seqs: VecDeque::new(),
         focus_model: info.classification.focus_model,
         supports_delete: info.snapshot.supports_wm_delete_window,
@@ -830,7 +950,7 @@ fn register_inspected_window(
         frame: info.visible_rect,
         is_floating_default: is_floating,
         is_native_fullscreen: info.classification.is_fullscreen,
-        is_minimized: false,
+        is_minimized,
         is_xwayland: false,
     };
     (tracked, creation)
@@ -855,6 +975,7 @@ fn ungrab_click_to_focus(conn: &RustConnection, win: Window) {
 }
 
 struct X11Worker {
+    boundary: u64,
     conn: Arc<RustConnection>,
     screen: Screen,
     atoms: X11Atoms,
@@ -881,6 +1002,8 @@ struct X11Worker {
     randr_debounce_deadline: Option<Instant>,
     pending_ops: BTreeMap<u64, PendingX11Op>,
     queued_events: VecDeque<(Event, u64)>,
+    // One pending map per XID, never one allocation per repeated request.
+    deferred_maps: BTreeSet<Window>,
     commands: Arc<Mutex<VecDeque<X11Command>>>,
     wakeup_pending: Arc<AtomicBool>,
     #[cfg(unix)]
@@ -968,6 +1091,10 @@ impl X11Worker {
                     }
                 };
                 let Some((event, seq)) = next_ev else {
+                    if let Some(win) = self.deferred_maps.pop_first() {
+                        self.handle_map_request(win);
+                        continue;
+                    }
                     break;
                 };
                 self.prune_acked_pending(seq);
@@ -1172,8 +1299,16 @@ impl X11Worker {
 
     fn execute_command(&mut self, cmd: X11Command) -> bool {
         match cmd {
-            X11Command::ShowAndMove { ops } => self.handle_show_and_move(ops),
-            X11Command::HideAndFocus { hides, focus } => self.handle_hide_and_focus(hides, focus),
+            X11Command::ShowAndMove { ops, lifetimes } => {
+                self.handle_show_and_move(ops, &lifetimes);
+            }
+            X11Command::HideAndFocus {
+                lifetime,
+                hides,
+                focus,
+            } => {
+                self.handle_hide_and_focus(hides, focus, lifetime);
+            }
             X11Command::WarpPointer { point } => self.handle_warp_pointer(point),
             X11Command::SetActiveBindings {
                 token,
@@ -1199,7 +1334,11 @@ impl X11Worker {
             X11Command::RequestFullRefresh { epoch } => {
                 self.refresh_monitors_and_emit(epoch);
             }
-            X11Command::CloseWindow { token, handle } => self.handle_close_window(token, handle),
+            X11Command::CloseWindow {
+                lifetime,
+                token,
+                handle,
+            } => self.handle_close_window(token, handle, lifetime),
             X11Command::FetchTitles { token, handles } => self.handle_fetch_titles(token, handles),
             X11Command::DumpDebugInfo { token, handle } => {
                 self.handle_dump_debug_info(token, handle);
@@ -1213,8 +1352,13 @@ impl X11Worker {
                     at: self.now_sim(),
                 });
             }
-            X11Command::SetNativeWindowState { token, handle, op } => {
-                self.handle_set_native_window_state(token, handle, op);
+            X11Command::SetNativeWindowState {
+                lifetime,
+                token,
+                handle,
+                op,
+            } => {
+                self.handle_set_native_window_state(token, handle, op, lifetime);
             }
             X11Command::UpdateRuntimeConfig(cfg) => {
                 let changed = self.use_physical_preset != cfg.use_physical_preset;
@@ -1246,10 +1390,6 @@ impl X11Worker {
             X11Command::SyncEwmhDesktops(snapshot) => {
                 self.handle_sync_ewmh_desktops(&snapshot);
             }
-            X11Command::RecoverStaleWal { entries, reply_tx } => {
-                let summary = self.handle_recover_stale_wal(&entries);
-                let _ = reply_tx.send(summary);
-            }
             X11Command::RestoreAndShutdown { entries, reply_tx } => {
                 let summary = self.restore_hidden_and_teardown(&entries, false);
                 if let Ok(mut g) = self.teardown_summary.lock() {
@@ -1264,7 +1404,11 @@ impl X11Worker {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn handle_show_and_move(&mut self, ops: Vec<WindowShowMoveOp>) {
+    fn handle_show_and_move(
+        &mut self,
+        ops: Vec<WindowShowMoveOp>,
+        lifetimes: &BTreeMap<PlatformWindowHandle, [u32; 4]>,
+    ) {
         let now = self.now_sim();
         for op in ops {
             let Some(win) = handle_to_x11_window(op.handle) else {
@@ -1287,6 +1431,14 @@ impl X11Worker {
                 });
                 continue;
             };
+            let lifetime = tracked.lifetime;
+            if lifetimes.get(&op.handle) != Some(&lifetime) {
+                continue;
+            }
+            let conn = Arc::clone(&self.conn);
+            let Some(guard) = WindowGrab::verified(&conn, &self.atoms, win, lifetime) else {
+                continue;
+            };
             // Always update `is_floating` even if skipping configure during an active drag (`M3`).
             tracked.is_floating = op.is_floating;
             let needs_remap = op.unhide || tracked.is_hidden || tracked.is_minimized;
@@ -1296,15 +1448,17 @@ impl X11Worker {
                 } else {
                     let observed_rect = tracked.last_observed_visible_rect;
                     let (pid, start) = tracked.identity;
-                    if op.unhide
+                    let verified = op.unhide
                         && self
                             .conn
                             .get_window_attributes(win)
                             .ok()
                             .and_then(|c| c.reply().ok())
-                            .is_some_and(|a| a.map_state == MapState::VIEWABLE)
-                    {
+                            .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+                    drop(guard);
+                    if verified {
                         self.emit(PlatformEvent::X11Viewable {
+                            lifetime: Some(lifetime),
                             handle: op.handle,
                             tx_gen: op.tx_gen,
                             topology_epoch: op.topology_epoch,
@@ -1364,8 +1518,10 @@ impl X11Worker {
             if needs_remap {
                 tracked.is_hidden = false;
                 tracked.is_minimized = false;
-                set_wm_state(self.conn.as_ref(), &self.atoms, win, WM_STATE_NORMAL);
-                set_net_wm_state_hidden(self.conn.as_ref(), &self.atoms, win, false);
+                if set_visibility(&conn, &self.atoms, win, false).is_none() {
+                    tracked.is_hidden = true;
+                    continue;
+                }
                 set_net_wm_state_atom(
                     self.conn.as_ref(),
                     &self.atoms,
@@ -1385,9 +1541,11 @@ impl X11Worker {
                 i32::try_from(oh).unwrap_or(op.target_rect.height),
             );
             tracked.last_observed_visible_rect = op.target_rect;
+            drop(guard);
             if needs_remap {
                 let (pid, start) = tracked.identity;
                 self.emit(PlatformEvent::X11Viewable {
+                    lifetime: Some(lifetime),
                     handle: op.handle,
                     tx_gen: op.tx_gen,
                     topology_epoch: op.topology_epoch,
@@ -1407,13 +1565,40 @@ impl X11Worker {
         let _ = self.conn.flush();
     }
 
-    fn handle_hide_and_focus(&mut self, hides: Vec<WindowHideOp>, focus: Option<FocusOp>) {
+    fn current_focus_op(
+        &self,
+        focus: Option<FocusOp>,
+        lifetime: Option<[u32; 4]>,
+    ) -> Option<FocusOp> {
+        focus.filter(|f| {
+            f.target.is_none_or(|h| {
+                handle_to_x11_window(h)
+                    .and_then(|w| self.tracked.get(&w))
+                    .is_some_and(|t| Some(t.lifetime) == lifetime)
+            })
+        })
+    }
+
+    fn hides_focused_client(&self, hides: &[WindowHideOp]) -> bool {
+        self.focused_win.is_some_and(|win| {
+            self.tracked.get(&win).is_some_and(|t| {
+                hides.iter().any(|h| {
+                    handle_to_x11_window(h.handle) == Some(win)
+                        && h.method == HideMethod::X11UnmapMarked(t.lifetime)
+                }) && read_lifetime(&self.conn, &self.atoms, win) == Ok(Some(t.lifetime))
+            })
+        })
+    }
+
+    fn handle_hide_and_focus(
+        &mut self,
+        hides: Vec<WindowHideOp>,
+        focus: Option<FocusOp>,
+        lifetime: Option<[u32; 4]>,
+    ) {
+        let focus = self.current_focus_op(focus, lifetime);
         let now = self.now_sim();
-        let hiding_wins: Vec<Window> = hides
-            .iter()
-            .filter_map(|h| handle_to_x11_window(h.handle))
-            .collect();
-        let hiding_focused = self.focused_win.is_some_and(|fw| hiding_wins.contains(&fw));
+        let hiding_focused = self.hides_focused_client(&hides);
 
         // CRITICAL (`TDD.md §8.2`): ALWAYS transfer focus BEFORE unmapping any outgoing focused
         // window so X11 never runs a revert-to-pointer focus storm!
@@ -1444,6 +1629,20 @@ impl X11Worker {
             let Some(win) = handle_to_x11_window(hide.handle) else {
                 continue;
             };
+            let HideMethod::X11UnmapMarked(expected) = hide.method else {
+                continue;
+            };
+            if self
+                .tracked
+                .get(&win)
+                .is_none_or(|t| t.lifetime != expected)
+            {
+                continue;
+            }
+            let conn = Arc::clone(&self.conn);
+            let Some(guard) = WindowGrab::verified(&conn, &self.atoms, win, expected) else {
+                continue;
+            };
             if self.active_drag.as_ref().is_some_and(|d| d.window == win) {
                 self.cancel_active_drag(false, false);
             }
@@ -1452,15 +1651,17 @@ impl X11Worker {
             };
             if !tracked.is_hidden {
                 let was_minimized = tracked.is_minimized;
-                tracked.is_hidden = true;
-                tracked.is_minimized = false;
-                set_wm_state(self.conn.as_ref(), &self.atoms, win, WM_STATE_ICONIC);
-                set_net_wm_state_hidden(self.conn.as_ref(), &self.atoms, win, true);
+                if set_visibility(&conn, &self.atoms, win, true).is_none() {
+                    continue;
+                }
                 // Only call `unmap_window` + push `ignore_unmap_seqs` if window is currently mapped
                 // (`!was_minimized`), preventing orphaned seqs on already-unmapped windows (`C2`).
                 if !was_minimized {
                     if let Ok(cookie) = self.conn.unmap_window(win) {
                         let unmap_seq = cookie.sequence_number();
+                        if cookie.check().is_err() {
+                            continue;
+                        }
                         tracked.ignore_unmap_seqs.push_back(unmap_seq);
                         self.pending_ops.insert(
                             unmap_seq,
@@ -1469,9 +1670,14 @@ impl X11Worker {
                                 tx_gen: hide.tx_gen,
                             },
                         );
+                    } else {
+                        continue;
                     }
                 }
+                tracked.is_hidden = true;
+                tracked.is_minimized = false;
             }
+            drop(guard);
             self.emit(PlatformEvent::ApplyOutcome {
                 outcome: ApplyOutcome::Hidden {
                     handle: hide.handle,
@@ -1516,6 +1722,20 @@ impl X11Worker {
         explicit_ts: Option<Timestamp>,
         park_fallback_if_no_input: bool,
     ) -> IcccmFocusResult {
+        let ts = explicit_ts.unwrap_or_else(|| self.fetch_live_timestamp());
+        let conn = Arc::clone(&self.conn);
+        let _guard = if let Some(win) = target_win {
+            let Some(guard) = self
+                .tracked
+                .get(&win)
+                .and_then(|t| WindowGrab::verified(&conn, &self.atoms, win, t.lifetime))
+            else {
+                return IcccmFocusResult::Immediate(None);
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let resolved_target =
             target_win.and_then(|w| self.tracked.get(&w).map(|t| (w, t.focus_model)));
         if let Some((win, X11FocusModel::NoInput)) = resolved_target {
@@ -1534,7 +1754,6 @@ impl X11Worker {
                 grab_click_to_focus(self.conn.as_ref(), prev);
             }
         }
-        let ts = explicit_ts.unwrap_or_else(|| self.fetch_live_timestamp());
         if let Some((win, model)) = resolved_target {
             if model != X11FocusModel::NoInput {
                 ungrab_click_to_focus(self.conn.as_ref(), win);
@@ -1604,8 +1823,23 @@ impl X11Worker {
         }
     }
 
-    fn handle_close_window(&mut self, token: CommandToken, handle: PlatformWindowHandle) {
-        let Some(win) = handle_to_x11_window(handle) else {
+    fn handle_close_window(
+        &mut self,
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        lifetime: Option<[u32; 4]>,
+    ) {
+        let ts = self.fetch_live_timestamp();
+        let target = handle_to_x11_window(handle)
+            .and_then(|win| self.tracked.get(&win))
+            .filter(|t| Some(t.lifetime) == lifetime);
+        let Some((win, supports_delete, guard)) = target.and_then(|t| {
+            Some((
+                t.window,
+                t.supports_delete,
+                WindowGrab::verified(&self.conn, &self.atoms, t.window, t.lifetime)?,
+            ))
+        }) else {
             self.emit(PlatformEvent::RpcResult {
                 token,
                 result: Err(PlatformError::WindowGone),
@@ -1613,12 +1847,8 @@ impl X11Worker {
             });
             return;
         };
-        let supports_delete = self.tracked.get(&win).map_or_else(
-            || read_wm_protocols(self.conn.as_ref(), win, &self.atoms).1,
-            |t| t.supports_delete,
-        );
-        let ts = self.fetch_live_timestamp();
         let closed = close_x11_window(self.conn.as_ref(), &self.atoms, win, supports_delete, ts);
+        drop(guard);
         let _ = self.conn.flush();
         self.emit(PlatformEvent::RpcResult {
             token,
@@ -1680,6 +1910,7 @@ impl X11Worker {
         token: CommandToken,
         handle: PlatformWindowHandle,
         op: NativeWindowStateOp,
+        lifetime: Option<[u32; 4]>,
     ) {
         let Some(win) = handle_to_x11_window(handle) else {
             self.emit(PlatformEvent::RpcResult {
@@ -1689,7 +1920,11 @@ impl X11Worker {
             });
             return;
         };
-        if !self.tracked.contains_key(&win) {
+        if self
+            .tracked
+            .get(&win)
+            .is_none_or(|t| Some(t.lifetime) != lifetime)
+        {
             self.emit(PlatformEvent::RpcResult {
                 token,
                 result: Err(PlatformError::WindowGone),
@@ -1699,6 +1934,17 @@ impl X11Worker {
         }
         let result = match op {
             NativeWindowStateOp::SetFullscreen(desired) => {
+                let conn = Arc::clone(&self.conn);
+                let Some(_guard) =
+                    WindowGrab::verified(&conn, &self.atoms, win, self.tracked[&win].lifetime)
+                else {
+                    self.emit(PlatformEvent::RpcResult {
+                        token,
+                        result: Err(PlatformError::WindowGone),
+                        at: self.now_sim(),
+                    });
+                    return;
+                };
                 let prev = self.tracked.get(&win).is_some_and(|t| t.is_fullscreen);
                 let next = desired.unwrap_or(!prev);
                 let changed = next != prev;
@@ -1744,6 +1990,11 @@ impl X11Worker {
         if self.pending_globally_active.is_some_and(|p| p.win == win) {
             self.clear_pending_globally_active(None);
         }
+        if self.focused_win == Some(win) {
+            let _ = self.transfer_focus_to_window(None, false, None, true);
+        }
+        let guard = WindowGrab::verified(&self.conn, &self.atoms, win, self.tracked[&win].lifetime)
+            .ok_or(PlatformError::WindowGone)?;
         if was_fullscreen {
             if let Some(t) = self.tracked.get_mut(&win) {
                 t.is_fullscreen = false;
@@ -1756,11 +2007,7 @@ impl X11Worker {
                 false,
             );
         }
-        if self.focused_win == Some(win) {
-            let _ = self.transfer_focus_to_window(None, false, None, true);
-        }
-        set_wm_state(self.conn.as_ref(), &self.atoms, win, WM_STATE_ICONIC);
-        set_net_wm_state_hidden(self.conn.as_ref(), &self.atoms, win, true);
+        set_visibility(&self.conn, &self.atoms, win, true).ok_or(PlatformError::WindowGone)?;
         // Unmap + record `ignore_unmap_seqs` STRICTLY ONLY when currently mapped (`!was_hidden && !already_minimized`, `C2`).
         if let Some(t) = self.tracked.get_mut(&win) {
             if !was_hidden && !already_minimized {
@@ -1772,6 +2019,7 @@ impl X11Worker {
             t.is_minimized = true;
         }
         let _ = self.conn.flush();
+        drop(guard);
         if emit_state_changed {
             self.emit(PlatformEvent::WindowStateChanged {
                 handle: PlatformWindowHandle(u64::from(win)),
@@ -1793,10 +2041,17 @@ impl X11Worker {
         if !tracked.is_minimized {
             return;
         }
+        let Some(guard) = WindowGrab::verified(&self.conn, &self.atoms, win, tracked.lifetime)
+        else {
+            return;
+        };
+        if set_visibility(&self.conn, &self.atoms, win, false).is_none()
+            || !crate::icccm::map_and_verify(&self.conn, win)
+        {
+            return;
+        }
         tracked.is_minimized = false;
         tracked.is_hidden = false;
-        set_wm_state(self.conn.as_ref(), &self.atoms, win, WM_STATE_NORMAL);
-        set_net_wm_state_hidden(self.conn.as_ref(), &self.atoms, win, false);
         set_net_wm_state_atom(
             self.conn.as_ref(),
             &self.atoms,
@@ -1804,7 +2059,7 @@ impl X11Worker {
             self.atoms._NET_WM_STATE_DEMANDS_ATTENTION,
             false,
         );
-        let _ = self.conn.map_window(win);
+        drop(guard);
         let _ = self.transfer_focus_to_window(Some(win), true, None, false);
         let _ = self.conn.flush();
         self.emit(PlatformEvent::WindowStateChanged {
@@ -1814,63 +2069,6 @@ impl X11Worker {
             is_app_hidden: None,
             at: self.now_sim(),
         });
-    }
-
-    fn handle_recover_stale_wal(&mut self, entries: &[RecoveryEntry]) -> RestoreSummary {
-        let mut summary = RestoreSummary::default();
-        for entry in entries {
-            if !matches!(entry.hide_method, HideMethod::X11Unmap) {
-                continue;
-            }
-            let Some(win) = handle_to_x11_window(entry.handle) else {
-                summary.failed += 1;
-                continue;
-            };
-            if !needs_wal_restore(&self.conn, &self.atoms, win, entry, &mut summary) {
-                continue;
-            }
-            set_wm_state(self.conn.as_ref(), &self.atoms, win, WM_STATE_NORMAL);
-            set_net_wm_state_hidden(self.conn.as_ref(), &self.atoms, win, false);
-            if crate::icccm::map_and_verify(&self.conn, win) {
-                if let Some(t) = self.tracked.get_mut(&win) {
-                    let was_minimized = t.is_minimized;
-                    t.is_hidden = false;
-                    t.is_minimized = false;
-                    if was_minimized {
-                        self.emit(PlatformEvent::WindowStateChanged {
-                            handle: PlatformWindowHandle(u64::from(win)),
-                            is_native_fullscreen: None,
-                            is_minimized: Some(false),
-                            is_app_hidden: None,
-                            at: self.now_sim(),
-                        });
-                    }
-                } else if let Ok(info) =
-                    inspect_window(self.conn.as_ref(), &self.screen, &self.atoms, win)
-                {
-                    if is_managed_decision(info.classification.base_decision) {
-                        let (tracked, creation) = register_inspected_window(
-                            self.conn.as_ref(),
-                            &self.atoms,
-                            &info,
-                            true,
-                            true,
-                        );
-                        self.tracked.insert(win, tracked);
-                        self.publish_tracked_client_lists();
-                        self.emit(PlatformEvent::WindowCreated {
-                            info: creation,
-                            at: self.now_sim(),
-                        });
-                    }
-                }
-                summary.restored += 1;
-            } else {
-                summary.failed += 1;
-            }
-        }
-        let _ = self.conn.flush();
-        summary
     }
 
     fn handle_sync_ewmh_desktops(&mut self, snapshot: &WorkspaceDesktopSnapshot) {
@@ -1966,10 +2164,22 @@ impl X11Worker {
 
     #[allow(clippy::too_many_lines)]
     fn handle_event(&mut self, event: Event, seq: u64) -> bool {
+        // Even a pre-adoption destruction cancels a deferred pre-adoption map.
+        if let Event::DestroyNotify(e) = &event {
+            self.deferred_maps.remove(&e.window);
+        }
+        if seq < self.boundary
+            && matches!(
+                event,
+                Event::DestroyNotify(_) | Event::UnmapNotify(_) | Event::MapNotify(_)
+            )
+        {
+            return false;
+        }
         let server_generated = event.server_generated();
         match event {
             Event::ClientMessage(ev) => self.handle_client_message(&ev),
-            Event::MapRequest(ev) => self.handle_map_request(ev.window),
+            Event::MapRequest(ev) if server_generated => self.handle_map_request(ev.window),
             Event::MapNotify(ev) => self.handle_map_notify(ev.window),
             Event::ConfigureRequest(ev) => self.handle_configure_request(&ev),
             Event::UnmapNotify(ev) => self.handle_unmap_notify(ev.window, server_generated, seq),
@@ -2660,6 +2870,11 @@ impl X11Worker {
         if restore_geometry {
             if let Some(t) = self.tracked.get_mut(&drag.window) {
                 if !t.is_hidden && !t.is_minimized {
+                    let Some(_guard) =
+                        WindowGrab::verified(&self.conn, &self.atoms, drag.window, t.lifetime)
+                    else {
+                        return;
+                    };
                     // Re-expand `start_visible_rect` through live `_GTK_FRAME_EXTENTS` in case
                     // GTK shadow extents changed mid-drag (`L4`).
                     let vis = drag.start_visible_rect;
@@ -2754,8 +2969,52 @@ impl X11Worker {
             .map(|m| m.rect)
     }
 
+    /// Called after a checked `GrabServer` round trip. Every earlier destruction
+    /// has now reached this connection, even if it is buffered behind the
+    /// request. Preserve FIFO order and never dispatch events inside the grab.
+    fn map_request_current(&mut self, win: Window) -> bool {
+        let invalidates = |event: &Event| {
+            event.server_generated()
+                && matches!(event,
+            Event::DestroyNotify(e) if e.window == win)
+        };
+        if self.queued_events.iter().any(|(e, _)| invalidates(e)) {
+            return false;
+        }
+        // Limit work per grab. X11 will not retry a redirected request.
+        while self.queued_events.len() < 4096 {
+            match self.conn.poll_for_event_with_sequence() {
+                Ok(Some(pair)) => {
+                    let stale = invalidates(&pair.0);
+                    self.queued_events.push_back(pair);
+                    if stale {
+                        return false;
+                    }
+                }
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+        self.deferred_maps.insert(win);
+        false
+    }
+
     fn handle_map_request(&mut self, win: Window) {
+        self.deferred_maps.remove(&win);
         if win == self.ownership.wm_check_win {
+            return;
+        }
+        let fresh = random_lifetime().ok();
+        let conn = Arc::clone(&self.conn);
+        let Some(guard) = WindowGrab::acquire(&conn) else {
+            return;
+        };
+        if !self.map_request_current(win)
+            || self
+                .tracked
+                .get(&win)
+                .is_some_and(|t| read_lifetime(&conn, &self.atoms, win) != Ok(Some(t.lifetime)))
+        {
             return;
         }
         let Ok(info) = inspect_window(self.conn.as_ref(), &self.screen, &self.atoms, win) else {
@@ -2771,18 +3030,20 @@ impl X11Worker {
             if let Some(strut) = info.strut {
                 self.dock_struts.insert(win, strut);
                 self.topology_epoch = self.topology_epoch.saturating_add(1);
-                let epoch = self.topology_epoch;
-                self.refresh_monitors_and_emit(epoch);
             }
         }
         // Always map unmanaged overlays/docks so panels/notifications appear cleanly.
         if !is_managed_decision(info.classification.base_decision) {
             let _ = self.conn.map_window(win);
-            let _ = self.conn.flush();
+            drop(guard);
+            if info.strut.is_some() {
+                self.refresh_monitors_and_emit(self.topology_epoch);
+            }
             return;
         }
         if let Some(existing) = self.tracked.get(&win) {
             if existing.is_minimized {
+                drop(guard);
                 if self.wm_active {
                     // Minimized window requested map -> route through Brain Lane 2 so unminimize +
                     // focus stay consistent (`C2`, `C3`).
@@ -2813,15 +3074,26 @@ impl X11Worker {
             return;
         }
         // Newly mapped window: ALWAYS force `is_hidden = false` regardless of stale `IconicState` (`H4`).
-        let (tracked, creation) =
-            register_inspected_window(self.conn.as_ref(), &self.atoms, &info, true, true);
-        self.tracked.insert(win, tracked);
+        let lifetime =
+            fresh.and_then(|n| establish_lifetime(&self.conn, &self.atoms, win, lifetime_words(n)));
+        let Some(lifetime) = lifetime else {
+            let _ = self.conn.map_window(win);
+            let _ = self.conn.flush();
+            return;
+        };
+        let (mut tracked, mut creation) =
+            register_inspected_window(self.conn.as_ref(), &self.atoms, &info, true, true, lifetime);
         let _ = self.conn.map_window(win);
+        drop(guard);
+        creation.process_start_time = read_proc_start_time(info.pid).unwrap_or(0);
+        tracked.identity.1 = creation.process_start_time;
+        self.tracked.insert(win, tracked);
         self.publish_tracked_client_lists();
         let _ = self.conn.flush();
 
-        self.emit(PlatformEvent::WindowCreated {
-            info: creation,
+        self.emit(PlatformEvent::X11WindowCreated {
+            lifetime,
+            info: Box::new(creation),
             at: self.now_sim(),
         });
     }
@@ -2969,21 +3241,27 @@ impl X11Worker {
         if self.active_drag.as_ref().is_some_and(|d| d.window == win) {
             self.cancel_active_drag(false, false);
         }
-        self.tracked.remove(&win);
+        let Some(departing) = self.tracked.remove(&win) else {
+            return;
+        };
         if self.focused_win == Some(win) {
             self.focused_win = None;
         }
         if self.pending_globally_active.is_some_and(|p| p.win == win) {
             self.clear_pending_globally_active(None);
         }
-        if set_withdrawn {
+        if let Some(_guard) = set_withdrawn
+            .then(|| WindowGrab::verified(&self.conn, &self.atoms, win, departing.lifetime))
+            .flatten()
+        {
             set_wm_state(self.conn.as_ref(), &self.atoms, win, WM_STATE_WITHDRAWN);
             set_net_wm_state_hidden(self.conn.as_ref(), &self.atoms, win, false);
             let _ = self.conn.delete_property(win, self.atoms._NET_WM_DESKTOP);
         }
         self.publish_tracked_client_lists();
         let _ = self.conn.flush();
-        self.emit(PlatformEvent::WindowDestroyed {
+        self.emit(PlatformEvent::X11WindowDestroyed {
+            lifetime: departing.lifetime,
             handle: PlatformWindowHandle(u64::from(win)),
             at: self.now_sim(),
         });
@@ -3143,7 +3421,7 @@ impl X11Worker {
             ModMask::ANY,
         );
         // Standalone clean exit remaps BOTH workspace-hidden and WM-minimized windows (`C2`, `H3`).
-        let mut to_remap: Vec<Window> = self
+        let to_remap: Vec<Window> = self
             .tracked
             .values()
             .filter(|t| t.is_hidden || (!from_selection_clear && t.is_minimized))
@@ -3151,13 +3429,20 @@ impl X11Worker {
             .collect();
         let mut summary = RestoreSummary::default();
         for entry in extra_entries {
-            if matches!(entry.hide_method, HideMethod::X11Unmap) {
+            if matches!(
+                entry.hide_method,
+                HideMethod::X11Unmap | HideMethod::X11UnmapMarked(_)
+            ) {
                 if let Some(win) = handle_to_x11_window(entry.handle) {
                     if !to_remap.contains(&win)
-                        && needs_wal_restore(&self.conn, &self.atoms, win, entry, &mut summary)
+                        || self.tracked.get(&win).is_none_or(|t| {
+                            entry.hide_method != HideMethod::X11UnmapMarked(t.lifetime)
+                        })
                     {
-                        to_remap.push(win);
+                        restore_entry(&self.conn, &self.atoms, win, entry, &mut summary, None);
                     }
+                } else {
+                    summary.failed += 1;
                 }
             }
         }
@@ -3166,6 +3451,11 @@ impl X11Worker {
         }
 
         for win in to_remap {
+            let lifetime = self.tracked[&win].lifetime;
+            let Some(_guard) = WindowGrab::verified(&self.conn, &self.atoms, win, lifetime) else {
+                summary.failed += 1;
+                continue;
+            };
             let attrs = self
                 .conn
                 .get_window_attributes(win)
@@ -3174,9 +3464,9 @@ impl X11Worker {
             if crate::icccm::restore_map_state(attrs, &mut summary).is_none() {
                 continue;
             }
-            set_wm_state(self.conn.as_ref(), &self.atoms, win, WM_STATE_NORMAL);
-            set_net_wm_state_hidden(self.conn.as_ref(), &self.atoms, win, false);
-            if crate::icccm::map_and_verify(&self.conn, win) {
+            if set_visibility(&self.conn, &self.atoms, win, false).is_some()
+                && crate::icccm::map_and_verify(&self.conn, win)
+            {
                 summary.restored += 1;
             } else {
                 summary.failed += 1;

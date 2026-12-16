@@ -182,6 +182,57 @@ clean successor shutdown. The watchdog and successor may race for the lock;
 this proves convergence without attributing replay to either. Independent
 review found no high issues.
 
+### Lifetime evidence (#46), `19bc65f` based on `7bdc585`
+
+[PR #66 Ubuntu](https://github.com/accolver/aerogrid/actions/runs/49743567432/job/153237717886)
+passed at `7bdc585` (21/21 checks overall). The intermittent #48/#50
+trigger is still unknown.
+
+On isolated Linux Xvfb at 1920×1080, `cargo test -p aero-daemon --test
+l5_linux_x11_e2e x11_replay_` reproduced two failures before implementation:
+a surviving PID-less client failed restoration and a same-process replacement
+at the exact XID became `VIEWABLE` without requesting a map. Both tests
+SIGKILL a private daemon with `--no-watchdog` and replay its verified journal.
+The PID-less case also checks restart, exact frame and journal removal.
+
+Independent review prompted additional red tests: `x11_live_` reproduced
+inheritance of a previous workspace, lost minimized clients on `--replace`
+and delivery of `WM_DELETE_WINDOW` after marker replacement. The takeover
+test checks `_NET_CLIENT_LIST`, native iconic state and actual pager activation.
+`x11_stale_map_request` caught an old map applied to an unmapped successor.
+`x11_map_backlog` then exposed a valid redirected map dropped behind 4200
+property events. The worker now defers and revalidates after bounded scans.
+Missing, short, oversized and wrong-type properties are covered; a malformed
+property does not simulate an X server rejecting `ChangeProperty`.
+
+PASS `cargo xtask check`, `cargo xtask security` (including Opengrep;
+cargo-audit, Gitleaks and zizmor unavailable locally), `cargo machete`,
+`cargo test --release --locked -p aero-daemon --test l5_linux_x11_e2e`
+(25/25). From the Cargo JSON compiler artifact, run the release test binary
+50 times with filters `x11_map_backlog x11_stale_map_request
+x11_replay_recovers_pidless_survivor x11_replay_does_not_map_recycled_xid_in_same_process
+x11_live_minimized_takeover x11_live_recycled_workspace x11_live_close_marker_changed`.
+PASS 350/350 cases, including 100 isolated SIGKILL/replay trials (50 survivors,
+50 recycled XIDs). Independent re-review cleared the high findings.
+
+### PID-less takeover and late publication `c934ef4` ([PR #69](https://github.com/accolver/aerogrid/pull/69))
+
+PASS `cargo xtask check`, `cargo xtask security` (same local scanner limits),
+`cargo machete`, `cargo test --release --locked -p aero-daemon --test
+l5_linux_x11_e2e` (27/27), and 100/100 runs of the resulting binary with
+`x11_pidless_crash x11_selection_clear` (200 cases). The first PID-less
+fixture failed because its journal helper expected the test PID; it now
+requires PID/start zero for that case and retains the exact ordinary PID
+check elsewhere. Independent review prompted exact WAL/native marker
+equality and the precise unresolved-journal diagnostic.
+
+Each pair verifies (1) SIGKILL during ownership transfer with a PID-less
+survivor, unchanged marker, exact geometry, untouched control and no
+remaining WAL, and (2) a real sealed entry absent from the outgoing actor
+snapshot. The latter must survive `SelectionClear` unchanged and prevent
+successor startup with exit 2. This injects a durable entry, not a delayed
+filesystem syscall.
+
 ## Historical endurance
 
 `2b19690` (older than baseline), `AEROGRID_X11_SOAK_SECONDS=86400 cargo test

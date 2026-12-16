@@ -693,6 +693,7 @@ async fn check_x11_replacement(command: &[&str], focused: u64) {
             assert!(!h.backend.is_hidden(op.handle));
             let pid = if op.handle.0 == 10 { 100 } else { 200 };
             h.brain.push_platform_event(PlatformEvent::X11Viewable {
+                lifetime: None,
                 handle: op.handle,
                 tx_gen: op.tx_gen,
                 topology_epoch: op.topology_epoch,
@@ -937,6 +938,7 @@ async fn x11_disabled_topology_renews_restore_evidence() {
     );
     for (op, remaining) in [(previous, 1), (current, 0)] {
         h.brain.push_platform_event(PlatformEvent::X11Viewable {
+            lifetime: None,
             handle: op.handle,
             tx_gen: op.tx_gen,
             topology_epoch: op.topology_epoch,
@@ -1152,6 +1154,51 @@ async fn x11_failed_retry_must_not_forget_a_hide_already_sent() {
 }
 
 #[test]
+fn x11_recycled_lifetime_cannot_release_pending_show_or_destroy_successor() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxX11, false);
+    let token = [1, 2, 3, 4];
+    let old = [5, 6, 7, 8];
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::X11WindowCreated {
+            info: Box::new(test_window(10, 100, "Recreated")),
+            lifetime: token,
+            at,
+        });
+    h.brain.drain_all(at);
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    let method = h
+        .wal
+        .latest()
+        .and_then(|d| d.payload.entries.first().map(|e| e.hide_method));
+    assert_eq!(
+        method,
+        Some(aero_platform::HideMethod::X11UnmapMarked(token))
+    );
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    let op = h.last_unhide();
+    h.brain
+        .push_platform_event(PlatformEvent::X11WindowDestroyed {
+            handle: op.handle,
+            lifetime: old,
+            at: h.clock.advance_ms(1),
+        });
+    for (lifetime, count) in [(Some(old), 1), (None, 1), (Some(token), 0)] {
+        h.brain.push_platform_event(PlatformEvent::X11Viewable {
+            lifetime,
+            handle: op.handle,
+            tx_gen: op.tx_gen,
+            topology_epoch: op.topology_epoch,
+            pid: 100,
+            start: 1100,
+        });
+        h.brain.drain_all(h.clock.advance_ms(1));
+        assert!(h.brain.world().window_by_handle(op.handle).is_some());
+        assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(count));
+    }
+}
+
+#[test]
 fn x11_unhide_submission_is_not_viewability() {
     let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxX11, false);
     h.spawn_window(10, 100, "Editor");
@@ -1163,6 +1210,7 @@ fn x11_unhide_submission_is_not_viewability() {
     assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(1));
     let mut report = |op: &aero_platform::WindowShowMoveOp, pid, start, epoch| {
         h.brain.push_platform_event(PlatformEvent::X11Viewable {
+            lifetime: None,
             handle: op.handle,
             tx_gen: op.tx_gen,
             topology_epoch: epoch,
@@ -1194,6 +1242,7 @@ fn x11_rehide_invalidates_old_viewability_and_failed_prune_retains_evidence() {
             h.wal.fail_next_prunes(1, "disk full");
         }
         h.brain.push_platform_event(PlatformEvent::X11Viewable {
+            lifetime: None,
             handle: op.handle,
             tx_gen: op.tx_gen,
             topology_epoch: op.topology_epoch,
@@ -2429,6 +2478,7 @@ fn make_switch_plan(
         }),
         warp_pointer: None,
         suppress_focus_from_hiding: smallvec::SmallVec::new(),
+        x11_show_lifetimes: Vec::new(),
     }
 }
 
@@ -4092,6 +4142,7 @@ async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_resto
                 }],
                 focus: None,
                 suppress_focus_from_hiding: smallvec::SmallVec::new(),
+                x11_show_lifetimes: Vec::new(),
                 warp_pointer: None,
             },
             Vec::new(),
@@ -5657,6 +5708,7 @@ esc = 'mode main'
         focus: None,
         warp_pointer: None,
         suppress_focus_from_hiding: smallvec::SmallVec::new(),
+        x11_show_lifetimes: Vec::new(),
     };
     let _ = Arc::clone(&coord2)
         .execute_plan_async(hide_plan, Vec::new(), 10)
@@ -6748,6 +6800,7 @@ persistent-workspaces = ['1', '2']
         focus: None,
         warp_pointer: None,
         suppress_focus_from_hiding: smallvec::SmallVec::new(),
+        x11_show_lifetimes: Vec::new(),
     };
     let _ = Arc::clone(&coordinator)
         .execute_plan_async(hide_plan_1, Vec::new(), 10)
@@ -6777,6 +6830,7 @@ persistent-workspaces = ['1', '2']
         focus: None,
         warp_pointer: None,
         suppress_focus_from_hiding: smallvec::SmallVec::new(),
+        x11_show_lifetimes: Vec::new(),
     };
     let _ = Arc::clone(&coordinator)
         .execute_plan_async(detached_tab_plan, Vec::new(), 30)
@@ -6916,9 +6970,14 @@ persistent-workspaces = ['1', '2']
                     )
                     .await;
             }
-            aero_daemon::PendingCoordinatorOp::SetNativeWindowState { token, handle, op } => {
+            aero_daemon::PendingCoordinatorOp::SetNativeWindowState {
+                lifetime,
+                token,
+                handle,
+                op,
+            } => {
                 coord2
-                    .dispatch_native_window_state_serialized(token, handle, op)
+                    .dispatch_native_window_state_serialized(token, handle, op, lifetime)
                     .await;
             }
             aero_daemon::PendingCoordinatorOp::PruneAllHidden {
