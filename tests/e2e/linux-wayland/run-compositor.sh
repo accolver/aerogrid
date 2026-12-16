@@ -13,6 +13,18 @@ case "${AEROGRID_TOOLKIT:-gtk}" in
     qt) fixture=qt_fixture.py ;;
     *) echo "AEROGRID_TOOLKIT must be gtk or qt" >&2; exit 2 ;;
 esac
+bin="$PWD/target/debug"
+limit=120
+if [[ ${AEROGRID_BUDGETS:-0} != 0 ]]; then
+    [[ $AEROGRID_BUDGETS == 1 && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+        ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
+        ${AEROGRID_KWIN_EXISTING:-0} == 0 ]] || {
+        echo 'Set AEROGRID_BUDGETS=1 alone with the default GTK fixture' >&2
+        exit 2
+    }
+    bin="$PWD/target/release"
+    limit=240
+fi
 if [[ $# == 1 ]]; then
     work=$(mktemp -d /tmp/aerogrid-test.XXXXXXXX)
     export HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_DATA_HOME="$work/data"
@@ -23,7 +35,7 @@ if [[ $# == 1 ]]; then
     unset DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE AT_SPI_BUS_ADDRESS GNOME_DESKTOP_SESSION_ID
     export GSETTINGS_BACKEND=keyfile XDG_SESSION_TYPE=wayland
     export LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland NO_AT_BRIDGE=1
-    if timeout -k 10 120 dbus-run-session -- bash tests/e2e/linux-wayland/run-compositor.sh "$1" --private-session; then
+    if timeout -k 10 "$limit" dbus-run-session -- bash tests/e2e/linux-wayland/run-compositor.sh "$1" --private-session; then
         rm -rf "$work"
     else
         echo "$1 test failed; diagnostics retained in $work" >&2
@@ -51,7 +63,6 @@ fi
 # Shell opens a system-bus connection even in headless mode. Route it to the
 # disposable bus, never to the host's login manager or power services.
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
-bin="$PWD/target/debug"
 export AEROSPACE_SOCKET="$XDG_RUNTIME_DIR/aerospace-rs/s.sock"
 "$bin/aerospaced" --install-bridge "$1"
 if [[ $1 == gnome ]]; then

@@ -270,6 +270,20 @@ outer.bottom = 8
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
             raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
+        if not mac and os.environ.get("AEROGRID_BUDGETS") == "1":
+            from wayland_budgets import measure
+            try:
+                measure(work, manager, fixture, cli, query, before, kde, checkpoints)
+            except Exception:
+                # Preserve evidence before fixture teardown prunes the journal.
+                (work / "budget-checkpoints.json").write_text(json.dumps(checkpoints))
+                if wal.exists():
+                    (work / "budget-journal.json").write_bytes(wal.read_bytes())
+                # KWin already retains every report in shell.log.
+                if report.exists():
+                    (work / "budget-native.json").write_bytes(report.read_bytes())
+                raise
+            return
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
             subscriber = subprocess.Popen([cli, "subscribe", "focused-workspace-changed"], stdout=out)
