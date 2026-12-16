@@ -38,6 +38,7 @@ zbus.workspace = true
 aero-backend-macos.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 aero-backend-macos.workspace = true
 aero-platform = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

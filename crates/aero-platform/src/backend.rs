@@ -278,6 +278,15 @@ impl DesiredLayoutPlan {
     }
 }
 
+/// Only a missed acknowledgement deadline can grant the X11 timeout allowance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WalFailure {
+    #[default]
+    Write,
+    Worker,
+    Deadline,
+}
+
 /// Per-window or per-stage completion outcome emitted by OS workers back to the Brain (TDD.md §6.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApplyOutcome {
@@ -323,6 +332,8 @@ pub enum ApplyOutcome {
         tx_gen: u64,
     },
     WalFailed {
+        #[serde(default)]
+        kind: WalFailure,
         plan_id: u64,
         wal_seq: u64,
         reason: String,

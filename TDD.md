@@ -574,7 +574,7 @@ writers under the rename mutex before the final journal read and lock release.
    - X11 layout plans are incremental. Carry still-required, unacknowledged hides into independently nonempty replacement plans, including focus or warp changes. Recompute identity and topology and gate again on WAL. A matching `Hidden` ends retries. Failed retries retain uncertain hidden ownership for subsequent unhide; no-op refreshes must not generate new plans.
    - Retain X11 unhide intent until matching native viewability or a contrary lifecycle transition. Renew it on superseding layouts and topology changes, including `enable off`. A delayed verification for a visible window under native drag must query state without moving it or cancelling the grab.
 
-   - **X11 transient storage failure (§6.4):** abort the failed plan's hides and retain the warning. A current, unacknowledged async X11 hide permits one automatic re-solve after 100 ms of simulated time, coalesced across clients. A superseding hide consumes the same budget. Never replay a cached operation: the new plan requires fresh WAL authorization. Preserve uncertain ownership if an earlier unmap could have executed. End the budget on confirmation, visibility reversal, destruction or disable. No periodic retry on persistent failure.
+   - **X11 transient storage failure (§6.4):** abort the failed plan's hides and retain the warning. A current, unacknowledged async X11 hide permits one automatic re-solve after 100 ms of simulated time. Only if that retry itself exceeds the coordinator acknowledgement deadline, allow a final re-solve after 500 ms. A timely write error or join failure does not qualify. Coalesce due handles; an independently superseding dispatch consumes the same per-handle attempt, never a new budget. A timer for one client must not accelerate another's pending deadline. Do not retry exhausted hides on no-op refreshes. Never replay a cached operation: the new plan requires fresh WAL authorization. Preserve uncertain ownership if an earlier unmap could have executed. End the budget on confirmation, visibility reversal, destruction or disable. No periodic retry on persistent failure.
 
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 
@@ -624,6 +624,13 @@ stateDiagram-v2
 - **Safe `UserManipulating`:** Authoritative OS drag brackets on Windows/GNOME/KWin; `left_button_down && focused && !hidden && |observed - expected| > ε` on macOS/X11, with focus-change & `pressed_buttons == 0` escape hatches.
 
 ### 6.4 Partial Failure & Screen-Lock Handling Matrix
+
+The X11 timeout allowance in §6.2 is specific to a typed coordinator deadline.
+The coordinator's timed wait starts after any arrival barrier. A ready
+acknowledgement can win when both the timer and the result are ready on
+the same poll. Once the wait returns a timeout, a late publication cannot
+authorize that plan. Publication alone never dispatches a hide. Revalidate after
+lock settlement, serialize writes by sequence, and fence writers on shutdown.
 | Failure Mode | OS Signal | Brain / Worker Response |
 |---|---|---|
 | **Window vanished mid-apply** | `kAXErrorInvalidUIElement` / `BadWindow` / `BadMatch` / `ERROR_INVALID_WINDOW_HANDLE` | Per-window `ApplyOutcome::WindowGone(key, handle)`; ignored if `handle != window.platform_handle` (native tab remap!). Otherwise remove (with proactive `closed_windows_cache`), normalize, MRU focus repair, emit `tx_gen + 1`. |
