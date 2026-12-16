@@ -313,6 +313,32 @@ test('KWin nested same-window hide keeps the original user flags during release'
     assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false, false]);
 });
 
+test('KWin deferred native minimize during skip writes wins ownership before bridge minimize', () => {
+    for (const flag of ['skipTaskbar', 'skipSwitcher', 'skipPager']) {
+        const {root, track, hide, events, activations} = minimizeFixture();
+        const a = track('a'), b = track('b');
+        a.skipPager = false;
+        a.delay = true;
+        let state = false;
+        Object.defineProperty(a, flag, {
+            get() { return state; },
+            set(value) {
+                state = value;
+                if (value) a.minimized = true;
+            },
+        });
+        hide('a', 'b');
+        a.minimizedChanged.emit();
+        assert.deepEqual(events.filter(e => e.type === 'WindowHidden').map(e => e.internal_id), ['b']);
+        assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true]);
+        assert.deepEqual(activations(), []);
+        assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false]);
+        assert.equal(root.restoreAllHiddenSync(), 1);
+        assert.equal(a.minimized, true);
+        assert.equal(b.minimized, false);
+    }
+});
+
 test('KWin repeated hide cannot erase an outstanding external activation', () => {
     const {track, hide, activations} = minimizeFixture();
     const a = track('a');

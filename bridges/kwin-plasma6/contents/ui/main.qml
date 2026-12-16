@@ -1079,9 +1079,10 @@ Item {
                         });
                         continue;
                     }
+                    const registration = root.windowSignals[h.internal_id];
                     if (root.hiddenSavedFlags[h.internal_id] && !win.minimized) {
                         // An external restore raced a repeated hide.
-                        root.windowSignals[h.internal_id].observeMinimized();
+                        registration.observeMinimized();
                         continue;
                     }
                     if (!root.hiddenSavedFlags[h.internal_id]) {
@@ -1094,7 +1095,10 @@ Item {
                             });
                             continue;
                         }
-                        const flags = root.windowSignals[h.internal_id].releasing || win;
+                        // Establish the visible baseline before publishing
+                        // provisional ownership for the skip writes.
+                        registration.observeMinimized();
+                        const flags = registration.releasing || win;
                         root.hiddenSavedFlags[h.internal_id] = {
                             skipTaskbar: Boolean(flags.skipTaskbar),
                             skipSwitcher: Boolean(flags.skipSwitcher),
@@ -1102,7 +1106,6 @@ Item {
                         };
                     }
                     const lifetime = root.lifetime;
-                    const registration = root.windowSignals[h.internal_id];
                     const saved = root.hiddenSavedFlags[h.internal_id];
                     registration.txGen = h.tx_gen;
                     // Native setters may synchronously release or replace the hide.
@@ -1116,6 +1119,10 @@ Item {
                     win.skipSwitcher = true;
                     if (!ownsHide()) continue;
                     win.skipPager = true;
+                    if (!ownsHide()) continue;
+                    // No bridge minimize has run yet. A native edge during
+                    // the skip setters is external even if its signal is late.
+                    registration.observeMinimized();
                     if (!ownsHide()) continue;
                     if (!win.minimized) {
                         try {
