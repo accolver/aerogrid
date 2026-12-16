@@ -1574,8 +1574,16 @@ impl DaemonBrain {
             PlatformEvent::BridgeReconnected {
                 monitors,
                 live_windows,
+                minimize_ownership_known,
                 at,
-            } => self.handle_bridge_reconnected(monitors, live_windows, at),
+            } => {
+                self.handle_bridge_reconnected(
+                    monitors,
+                    live_windows,
+                    minimize_ownership_known,
+                    at,
+                );
+            }
             PlatformEvent::MonitorTopologyChanged { epoch, monitors } => {
                 self.handle_monitor_topology_changed(epoch, monitors);
             }
@@ -1831,6 +1839,7 @@ impl DaemonBrain {
         &mut self,
         monitors: Vec<MonitorInfo>,
         live_windows: Vec<WindowCreationInfo>,
+        minimize_ownership_known: bool,
         at: SimInstant,
     ) {
         self.advance_now(at);
@@ -1931,7 +1940,29 @@ impl DaemonBrain {
                         .set_window_title_hydration(wk, TitleHydrationState::Hydrated);
                 }
                 let cur_placement = self.world.windows()[wk].placement();
-                if info.is_native_fullscreen
+                // A snapshot can predate an in-flight request; only a confirmed
+                // native minimize is positive evidence of completion.
+                if info.is_minimized
+                    && minimize_ownership_known
+                    && self.world.windows()[wk].is_pending_native_minimize()
+                {
+                    self.world.clear_pending_transition(wk);
+                }
+                if info.is_minimized
+                    && matches!(cur_placement, WindowPlacement::NativeMinimized { .. })
+                {
+                    continue;
+                }
+                if info.is_minimized && minimize_ownership_known {
+                    let _ = self.world.set_window_placement(
+                        wk,
+                        WindowPlacement::NativeMinimized {
+                            restore_to: restore_kind_for(cur_placement),
+                        },
+                        None,
+                        MruPolicy::PreservePosition,
+                    );
+                } else if info.is_native_fullscreen
                     && !matches!(cur_placement, WindowPlacement::NativeFullscreen { .. })
                 {
                     let cur_ws = self
@@ -2094,7 +2125,9 @@ impl DaemonBrain {
         } else {
             RestorePlacement::Tiling
         };
-        let placement = if info.is_native_fullscreen {
+        let wayland_minimized = info.is_minimized
+            && hide_method_for_profile(self.profile) == HideMethod::WaylandMinimize;
+        let placement = if info.is_native_fullscreen && !wayland_minimized {
             WindowPlacement::NativeFullscreen {
                 workspace: target_ws,
                 restore_to,
