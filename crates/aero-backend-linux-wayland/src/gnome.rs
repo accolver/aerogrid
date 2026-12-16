@@ -171,13 +171,23 @@ impl BindingReplay {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum PendingRpc {
+    Bindings(String),
+    Close,
+    Titles,
+    DebugInfo,
+    Pointer,
+    NativeWindowState,
+}
+
 #[derive(Default)]
 struct GnomeSharedState {
     ready: bool,
     outbound: Option<(u64, GnomeSender)>,
     cache: BridgeReconnectCache,
     binding_replay: BindingReplay,
-    pending_rpcs: BTreeMap<u64, CommandToken>,
+    pending_rpcs: BTreeMap<u64, PendingRpc>,
     pending_restore: BTreeMap<u64, std_mpsc::SyncSender<RestoreSummary>>,
     configure_tracker: AsyncConfigureTracker,
     xwayland_handles: BTreeSet<PlatformWindowHandle>,
@@ -434,7 +444,8 @@ impl GnomeBackend {
             let prior = g.cache.active_bindings.replace((mode.to_owned(), keymap));
             if g.enqueue_bindings(token.0) {
                 g.binding_replay.pending = None;
-                g.pending_rpcs.insert(token.0, token);
+                g.pending_rpcs
+                    .insert(token.0, PendingRpc::Bindings(mode.to_owned()));
                 return;
             }
             if foreground && g.outbound.is_some() {
@@ -653,7 +664,7 @@ impl PlatformBackend for GnomeBackend {
                     })
                     .is_ok()
                 {
-                    g.pending_rpcs.insert(token.0, token);
+                    g.pending_rpcs.insert(token.0, PendingRpc::Close);
                     true
                 } else {
                     false
@@ -686,7 +697,7 @@ impl PlatformBackend for GnomeBackend {
                     })
                     .is_ok()
                 {
-                    g.pending_rpcs.insert(token.0, token);
+                    g.pending_rpcs.insert(token.0, PendingRpc::Titles);
                     true
                 } else {
                     false
@@ -714,7 +725,7 @@ impl PlatformBackend for GnomeBackend {
                     })
                     .is_ok()
                 {
-                    g.pending_rpcs.insert(token.0, token);
+                    g.pending_rpcs.insert(token.0, PendingRpc::DebugInfo);
                     true
                 } else {
                     false
@@ -739,7 +750,7 @@ impl PlatformBackend for GnomeBackend {
                     .try_send(DaemonToGnomeBridge::QueryPointer { token: token.0 })
                     .is_ok()
                 {
-                    g.pending_rpcs.insert(token.0, token);
+                    g.pending_rpcs.insert(token.0, PendingRpc::Pointer);
                     true
                 } else {
                     false
@@ -786,7 +797,8 @@ impl PlatformBackend for GnomeBackend {
                     })
                     .is_ok()
                 {
-                    g.pending_rpcs.insert(token.0, token);
+                    g.pending_rpcs
+                        .insert(token.0, PendingRpc::NativeWindowState);
                     true
                 } else {
                     false
@@ -1249,9 +1261,9 @@ impl Drop for GnomeClientLease {
         *current = None;
         (self.sink)(PlatformEvent::BridgeDragCancelled { at: (self.clock)() });
         drop(current);
-        for token in stale_rpcs.into_values() {
+        for token in stale_rpcs.into_keys() {
             (self.sink)(PlatformEvent::RpcResult {
-                token,
+                token: CommandToken(token),
                 result: Err(PlatformError::BridgeDisconnected),
                 at: (self.clock)(),
             });
@@ -1599,14 +1611,16 @@ fn handle_gnome_incoming_msg(
                 if let Some(permit) = current {
                     (sink)(PlatformEvent::GnomeBindingReplayFailed { permit, at: now });
                 }
-            } else if let Some(cmd_tok) = take_pending_rpc(shared, token) {
+            } else if let Some(PendingRpc::Bindings(mode)) =
+                take_pending_rpc(shared, token, &PendingRpc::Bindings(mode))
+            {
                 let result = if ok {
                     Ok(RpcPayload::BindingsApplied { mode, warnings })
                 } else {
                     Err(PlatformError::OsError(warnings.join("; ")))
                 };
                 (sink)(PlatformEvent::RpcResult {
-                    token: cmd_tok,
+                    token: CommandToken(token),
                     result,
                     at: now,
                 });
@@ -1617,50 +1631,50 @@ fn handle_gnome_incoming_msg(
             closed,
             error,
         } => {
-            if let Some(cmd_tok) = take_pending_rpc(shared, token) {
+            if take_pending_rpc(shared, token, &PendingRpc::Close).is_some() {
                 let result = if let Some(msg) = error {
                     Err(PlatformError::OsError(msg))
                 } else {
                     Ok(RpcPayload::CloseDispatched { closed })
                 };
                 (sink)(PlatformEvent::RpcResult {
-                    token: cmd_tok,
+                    token: CommandToken(token),
                     result,
                     at: now,
                 });
             }
         }
         GnomeBridgeToDaemon::TitlesResult { token, entries } => {
-            if let Some(cmd_tok) = take_pending_rpc(shared, token) {
+            if take_pending_rpc(shared, token, &PendingRpc::Titles).is_some() {
                 let mapped = entries
                     .into_iter()
                     .map(|e| (PlatformWindowHandle(e.window_id), e.title))
                     .collect();
                 (sink)(PlatformEvent::RpcResult {
-                    token: cmd_tok,
+                    token: CommandToken(token),
                     result: Ok(RpcPayload::WindowTitles(mapped)),
                     at: now,
                 });
             }
         }
         GnomeBridgeToDaemon::DebugInfoResult { token, info, error } => {
-            if let Some(cmd_tok) = take_pending_rpc(shared, token) {
+            if take_pending_rpc(shared, token, &PendingRpc::DebugInfo).is_some() {
                 let result = match (info, error) {
                     (Some(text), _) => Ok(RpcPayload::WindowDebugInfo(text)),
                     (None, Some(err)) => Err(PlatformError::OsError(err)),
                     (None, None) => Err(PlatformError::WindowGone),
                 };
                 (sink)(PlatformEvent::RpcResult {
-                    token: cmd_tok,
+                    token: CommandToken(token),
                     result,
                     at: now,
                 });
             }
         }
         GnomeBridgeToDaemon::PointerPosition { token, point } => {
-            if let Some(cmd_tok) = take_pending_rpc(shared, token) {
+            if take_pending_rpc(shared, token, &PendingRpc::Pointer).is_some() {
                 (sink)(PlatformEvent::RpcResult {
-                    token: cmd_tok,
+                    token: CommandToken(token),
                     result: Ok(RpcPayload::PointerPosition(point)),
                     at: now,
                 });
@@ -1672,14 +1686,14 @@ fn handle_gnome_incoming_msg(
             active,
             error,
         } => {
-            if let Some(cmd_tok) = take_pending_rpc(shared, token) {
+            if take_pending_rpc(shared, token, &PendingRpc::NativeWindowState).is_some() {
                 let result = if let Some(err) = error {
                     Err(PlatformError::OsError(err))
                 } else {
                     Ok(RpcPayload::NativeWindowStateApplied { changed, active })
                 };
                 (sink)(PlatformEvent::RpcResult {
-                    token: cmd_tok,
+                    token: CommandToken(token),
                     result,
                     at: now,
                 });
@@ -1701,12 +1715,17 @@ fn handle_gnome_incoming_msg(
     }
 }
 
-fn take_pending_rpc(shared: &Arc<Mutex<GnomeSharedState>>, token: u64) -> Option<CommandToken> {
+fn take_pending_rpc(
+    shared: &Arc<Mutex<GnomeSharedState>>,
+    token: u64,
+    reply: &PendingRpc,
+) -> Option<PendingRpc> {
     if token == 0 {
         return None;
     }
-    shared
-        .lock()
-        .ok()
-        .and_then(|mut g| g.pending_rpcs.remove(&token))
+    let mut g = shared.lock().ok()?;
+    if g.pending_rpcs.get(&token) != Some(reply) {
+        return None;
+    }
+    g.pending_rpcs.remove(&token)
 }

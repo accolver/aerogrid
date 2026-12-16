@@ -1168,6 +1168,196 @@ async fn binding_reply(peer: &mut BufReader<UnixStream>, token: u64, mode: &str,
     peer.write_all(&line).await.unwrap();
 }
 
+async fn send_live_replies(peer: &mut BufReader<UnixStream>) {
+    // Wrong kinds in both directions, and a mode valid for a different token.
+    peer.write_all(
+        br#"{"type":"CloseResult","token":1,"closed":true}
+{"type":"TitlesResult","token":1,"entries":[]}
+{"type":"DebugInfoResult","token":1,"info":"wrong"}
+{"type":"PointerPosition","token":1,"point":{"x":1,"y":2}}
+{"type":"NativeWindowStateResult","token":1,"changed":true,"active":true}
+"#,
+    )
+    .await
+    .unwrap();
+    binding_reply(peer, 2, "first", true).await;
+    binding_reply(peer, 3, "Third", false).await;
+    binding_reply(peer, 4, "third", true).await;
+    peer.write_all(
+        br#"{"type":"BindingsResult","token":2,"mode":"second","ok":false,"warnings":["denied"]}
+{"type":"CloseResult","token":4,"closed":true}
+"#,
+    )
+    .await
+    .unwrap();
+    binding_reply(peer, 1, "first", true).await;
+    binding_reply(peer, 1, "first", false).await;
+    binding_reply(peer, 2, "second", true).await;
+}
+
+async fn check_other_live_replies(
+    backend: &GnomeBackend,
+    peer: &mut BufReader<UnixStream>,
+    events: &mut tokio::sync::mpsc::Receiver<PlatformEvent>,
+) {
+    use aero_platform::{CommandToken, NativeWindowStateOp, Point, RpcPayload};
+
+    let handle = PlatformWindowHandle(7);
+    backend.fetch_window_titles_async(CommandToken(5), vec![handle]);
+    backend.dump_window_debug_info_async(CommandToken(6), handle);
+    backend.query_pointer_position_async(CommandToken(7));
+    backend.set_native_window_state_async(CommandToken(8), handle, NativeWindowStateOp::Minimize);
+    assert!(matches!(
+        read_command(peer).await,
+        DaemonToGnomeBridge::FetchTitles { token: 5, .. }
+    ));
+    assert!(matches!(
+        read_command(peer).await,
+        DaemonToGnomeBridge::DumpDebugInfo { token: 6, .. }
+    ));
+    assert!(matches!(
+        read_command(peer).await,
+        DaemonToGnomeBridge::QueryPointer { token: 7 }
+    ));
+    assert!(matches!(
+        read_command(peer).await,
+        DaemonToGnomeBridge::SetNativeWindowState { token: 8, .. }
+    ));
+    for token in 5..=8 {
+        binding_reply(peer, token, "third", true).await;
+    }
+    peer.write_all(
+        br#"{"type":"TitlesResult","token":5,"entries":[{"window_id":7,"title":"title"}]}
+{"type":"DebugInfoResult","token":6,"info":"debug"}
+{"type":"PointerPosition","token":7,"point":{"x":1,"y":2}}
+{"type":"NativeWindowStateResult","token":8,"changed":true,"active":false}
+"#,
+    )
+    .await
+    .unwrap();
+    for (id, expected) in [
+        (
+            5,
+            RpcPayload::WindowTitles(vec![(handle, Some("title".into()))]),
+        ),
+        (6, RpcPayload::WindowDebugInfo("debug".into())),
+        (7, RpcPayload::PointerPosition(Point::new(1, 2))),
+        (
+            8,
+            RpcPayload::NativeWindowStateApplied {
+                changed: true,
+                active: false,
+            },
+        ),
+    ] {
+        let Some(PlatformEvent::RpcResult { token, result, .. }) = events.recv().await else {
+            panic!("missing RPC result for {id}");
+        };
+        assert_eq!(token, CommandToken(id));
+        assert_eq!(result.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn gnome_live_binding_reply_identity() {
+    use aero_platform::{CommandToken, PlatformError, RpcPayload};
+
+    let bus = PrivateDbus::start().await;
+    let shell = bus.connect().await;
+    let name = "io.aerogrid.test.LiveBindings";
+    shell.request_name(name).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let map = |mode: &str| CompiledKeymap {
+        mode: mode.into(),
+        bindings: vec![],
+    };
+    let mut cfg = GnomeBackendConfig::new(dir.path().join("state"), map("main"));
+    cfg.expected_shell_bus_name = name.into();
+    cfg.include_system_lock_bus = false;
+    let (sink, mut events) = tokio::sync::mpsc::channel(32);
+    let backend = GnomeBackend::start(
+        cfg,
+        bus.connect().await,
+        Arc::new(move |ev| {
+            let _ = sink.try_send(ev);
+        }),
+    )
+    .unwrap();
+    let connect =
+        async || BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    let hello = b"{\"type\":\"Hello\",\"protocol_version\":1}\n";
+    let mut peer = connect().await;
+    peer.write_all(hello).await.unwrap();
+    assert!(matches!(
+        read_command(&mut peer).await,
+        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+    ));
+    assert!(matches!(
+        read_command(&mut peer).await,
+        DaemonToGnomeBridge::SetBindings { token: 0, .. }
+    ));
+    for (id, requested) in [(1, "first"), (2, "second"), (3, "third")] {
+        backend.set_active_bindings_async(CommandToken(id), requested, Arc::new(map(requested)));
+        assert!(matches!(read_command(&mut peer).await,
+            DaemonToGnomeBridge::SetBindings { token, mode, .. }
+                if token == id && mode == requested));
+    }
+    backend.close_window_async(CommandToken(4), PlatformWindowHandle(7), false);
+    assert!(matches!(
+        read_command(&mut peer).await,
+        DaemonToGnomeBridge::CloseWindow { token: 4, .. }
+    ));
+
+    send_live_replies(&mut peer).await;
+    drop(peer);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut next = async || events.recv().await.unwrap();
+        assert!(matches!(
+            next().await,
+            PlatformEvent::BridgeReconnected { .. }
+        ));
+        let ev = next().await;
+        assert!(
+            matches!(&ev, PlatformEvent::RpcResult { token: CommandToken(2),
+            result: Err(PlatformError::OsError(reason)), .. } if reason == "denied"),
+            "{ev:?}"
+        );
+        assert!(matches!(
+            next().await,
+            PlatformEvent::RpcResult {
+                token: CommandToken(4),
+                result: Ok(RpcPayload::CloseDispatched { closed: true }),
+                ..
+            }
+        ));
+        assert!(
+            matches!(next().await, PlatformEvent::RpcResult { token: CommandToken(1),
+            result: Ok(RpcPayload::BindingsApplied { mode, .. }), .. } if mode == "first")
+        );
+        assert_retired(&mut events, 3).await;
+        // A fresh Hello fences any extra completions from lease teardown.
+        let mut replacement = connect().await;
+        replacement.write_all(hello).await.unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(PlatformEvent::BridgeReconnected { .. })
+        ));
+        assert!(matches!(
+            read_command(&mut replacement).await,
+            DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+        ));
+        assert!(matches!(
+            read_command(&mut replacement).await,
+            DaemonToGnomeBridge::SetBindings { token: 0, .. }
+        ));
+        check_other_live_replies(&backend, &mut replacement, &mut events).await;
+    })
+    .await
+    .unwrap();
+    backend.shutdown();
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn gnome_modal_replay_only_current_failure_exits() {
