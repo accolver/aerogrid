@@ -433,10 +433,39 @@ fn assert_pointer_available(conn: &RustConnection, root: Window) {
     assert_eq!(grab.status, GrabStatus::SUCCESS);
 }
 
+fn drag_backend(
+    display: &str,
+) -> (
+    aero_backend_linux_x11::X11StartResult,
+    std::sync::mpsc::Receiver<aero_platform::PlatformEvent>,
+) {
+    use aero_backend_linux_x11::{X11Backend, X11Config};
+    use aero_platform::PlatformEvent;
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let start = X11Backend::connect_and_start(
+        X11Config {
+            display: Some(display.to_owned()),
+            ..X11Config::default()
+        },
+        std::sync::Arc::new(move |event| {
+            if matches!(
+                event,
+                PlatformEvent::UserDragStarted { .. }
+                    | PlatformEvent::UserDragEnded { .. }
+                    | PlatformEvent::BridgeDragCancelled { .. }
+                    | PlatformEvent::X11Minimized { .. }
+            ) {
+                assert!(tx.try_send(event).is_ok());
+            }
+        }),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    (start, rx)
+}
+
 #[tokio::test]
 async fn minimize_aborts_drag_even_on_marker_failure() {
-    use aero_backend_linux_x11::{X11Backend, X11Config};
-    use aero_platform::{PlatformBackend, PlatformEvent, Point};
+    use aero_platform::{PlatformBackend, PlatformEvent, Point, Rect};
     use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT};
     for fail in [true, false] {
         let xvfb = XvfbSession::start(1920, 1080).await;
@@ -444,44 +473,34 @@ async fn minimize_aborts_drag_even_on_marker_failure() {
             RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
         let root = conn.setup().roots[screen].root;
         let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+        let sibling = normal(&conn, root, &atoms, "Sibling");
         let win = normal(&conn, root, &atoms, "Dragging");
-        let (tx, rx) = std::sync::mpsc::sync_channel(8);
-        let start = X11Backend::connect_and_start(
-            X11Config {
-                display: Some(xvfb.display.clone()),
-                ..X11Config::default()
-            },
-            std::sync::Arc::new(move |event| {
-                if matches!(
-                    event,
-                    PlatformEvent::UserDragStarted { .. }
-                        | PlatformEvent::UserDragEnded { .. }
-                        | PlatformEvent::BridgeDragCancelled { .. }
-                        | PlatformEvent::X11Minimized { .. }
-                ) {
-                    assert!(tx.try_send(event).is_ok());
-                }
-            }),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read_geom(&conn, win), (50, 50, 400, 300));
+        let (start, rx) = drag_backend(&xvfb.display);
         let button = |event| {
             assert!(
                 conn.xtest_fake_input(event, 2, 0, x11rb::NONE, 0, 0, 0)
                     .is_ok_and(|c| c.check().is_ok())
             );
         };
-        inject_xtest_motion(&conn, root, 150, 150);
-        button(BUTTON_PRESS_EVENT);
-        send_root_client_message(
-            &conn,
-            root,
-            win,
-            atoms._NET_WM_MOVERESIZE,
-            [150, 150, 8, 2, 1],
-        );
-        assert!(
-            matches!(rx.recv_timeout(TIMEOUT), Ok(PlatformEvent::UserDragStarted { handle, .. }) if handle.0 == u64::from(win))
-        );
+        let begin = |target| {
+            inject_xtest_motion(&conn, root, 150, 150);
+            button(BUTTON_PRESS_EVENT);
+            send_root_client_message(
+                &conn,
+                root,
+                target,
+                atoms._NET_WM_MOVERESIZE,
+                [150, 150, 8, 2, 1],
+            );
+            assert!(
+                matches!(rx.recv_timeout(TIMEOUT), Ok(PlatformEvent::UserDragStarted { handle, .. }) if handle.0 == u64::from(target))
+            );
+        };
+        begin(win);
+        inject_xtest_motion(&conn, root, 750, 350);
+        let moved = (650, 250, 400, 300);
+        assert!(poll_until(TIMEOUT, || read_geom(&conn, win) == moved).await);
         if fail {
             assert!(
                 conn.delete_property(win, atoms._AEROGRID_WINDOW_LIFETIME)
@@ -520,12 +539,67 @@ async fn minimize_aborts_drag_even_on_marker_failure() {
                 MapState::UNMAPPED
             }
         );
+        // A cancelled grab must neither swallow the next drag nor keep
+        // suppressing layout writes. Never revive the failed adoption.
+        begin(sibling);
+        inject_xtest_motion(&conn, root, 250, 230);
+        assert!(
+            poll_until(TIMEOUT, || read_geom(&conn, sibling)
+                == (150, 130, 400, 300))
+            .await
+        );
+        button(BUTTON_RELEASE_EVENT);
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Ok(PlatformEvent::UserDragEnded { handle, final_rect, .. })
+                if handle.0 == u64::from(sibling) && final_rect == Rect::new(150, 130, 400, 300)
+        ));
+        reconcile_sibling(&conn, sibling, &start).await;
+        assert_eq!(read_geom(&conn, win), moved);
         assert!(matches!(
             rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
         let _ = start.backend.shutdown_and_join(TIMEOUT);
     }
+}
+
+async fn reconcile_sibling(
+    conn: &RustConnection,
+    sibling: Window,
+    start: &aero_backend_linux_x11::X11StartResult,
+) {
+    use aero_platform::{PlatformBackend, Rect, WindowShowMoveOp};
+    let (handle, mark) = identity(start, sibling);
+    start.backend.dispatch_show_with_lifetimes(
+        2,
+        vec![WindowShowMoveOp {
+            handle,
+            tx_gen: 2,
+            topology_epoch: 1,
+            unhide: false,
+            target_rect: Rect::new(0, 0, 960, 1080),
+            is_floating: false,
+            is_native_fullscreen: false,
+            cross_dpi_move: false,
+        }],
+        vec![(handle, mark)],
+    );
+    assert!(poll_until(TIMEOUT, || read_geom(conn, sibling) == (0, 0, 960, 1080)).await);
+}
+
+fn identity(
+    start: &aero_backend_linux_x11::X11StartResult,
+    win: Window,
+) -> (aero_platform::PlatformWindowHandle, [u32; 4]) {
+    start
+        .adopted_windows
+        .iter()
+        .find(|(info, _)| info.handle.0 == u64::from(win))
+        .map_or_else(
+            || panic!("not adopted: {win}"),
+            |(info, mark)| (info.handle, *mark),
+        )
 }
 
 #[tokio::test]
@@ -637,18 +711,8 @@ async fn rejected_focus_parks_before_hide() {
         }),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let identity = |win| {
-        start
-            .adopted_windows
-            .iter()
-            .find(|(info, _)| info.handle.0 == u64::from(win))
-            .map_or_else(
-                || panic!("not adopted: {win}"),
-                |(info, mark)| (info.handle, *mark),
-            )
-    };
-    let (old, old_mark) = identity(outgoing);
-    let (new, new_mark) = identity(incoming);
+    let (old, old_mark) = identity(&start, outgoing);
+    let (new, new_mark) = identity(&start, incoming);
     let park = wm_check_window(&conn, root, &atoms);
     let focus = |target, focus_gen| {
         Some(FocusOp {
@@ -684,6 +748,14 @@ async fn rejected_focus_parks_before_hide() {
         rx.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
     ));
+    // create_test_window already selects StructureNotify on outgoing.
+    // Observe both events on one connection so server order is preserved.
+    let attrs = x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+        .event_mask(EventMask::FOCUS_CHANGE);
+    assert!(
+        conn.change_window_attributes(park, &attrs)
+            .is_ok_and(|c| c.check().is_ok())
+    );
     start.backend.dispatch_hide_with_focus_lifetime(
         3,
         vec![WindowHideOp {
@@ -701,6 +773,8 @@ async fn rejected_focus_parks_before_hide() {
     start.backend.dispatch_warp_pointer(3, Point::new(123, 456));
     assert!(poll_until(TIMEOUT, || pointer(&conn, root) == Some((123, 456))).await);
     assert_eq!(observed_visibility(&conn, &atoms, outgoing), Some(false));
+    // The synchronous visibility query fences delivery of the unmap.
+    assert_park_before_unmap(&conn, park, outgoing);
     let receipt = rx.try_recv().ok();
     assert_eq!((read_input_focus(&conn), receipt), (park, None));
     assert_eq!(
@@ -708,6 +782,22 @@ async fn rejected_focus_parks_before_hide() {
         Some(x11rb::NONE)
     );
     let _ = start.backend.shutdown_and_join(TIMEOUT);
+}
+
+fn assert_park_before_unmap(conn: &RustConnection, park: Window, outgoing: Window) {
+    let mut notifications = Vec::new();
+    while let Some(event) = conn.poll_for_event().unwrap_or_else(|e| panic!("{e}")) {
+        match event {
+            Event::FocusIn(e) if e.event == park && e.response_type & 0x80 == 0 => {
+                notifications.push("park");
+            }
+            Event::UnmapNotify(e) if e.window == outgoing && e.response_type & 0x80 == 0 => {
+                notifications.push("unmap");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(notifications, ["park", "unmap"]);
 }
 
 // Deliver a real Stage A batch only after the worker has committed the client's
