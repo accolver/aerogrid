@@ -23,11 +23,32 @@ These checks used separate PR heads, not a single release artifact.
   [KWin at `6293a7f`](https://github.com/accolver/aerogrid/actions/runs/49835815957/job/153555814402)
   restored fresh and pre-existing GTK clients. Lost replies and queue overflow
   were injected separately in QML and private D-Bus tests.
+- **GNOME:** [Shell 46 and 48 at `829997c`](https://github.com/accolver/aerogrid/actions/runs/49846385257)
+  passed six GTK title-bar cases using virtual Clutter devices. Mutter recorded
+  Alt at grab start and its absence at early release. Both Alt moves floated;
+  plain drag swapped, Escape restored, resize preserved tiling and disabling
+  the bridge mid-grab prevented detachment. [Shell 48 at `b0a141b`](https://github.com/accolver/aerogrid/actions/runs/49842355381/job/153579118082)
+  recovered lost minimize and unminimize events while preserving workspace hides.
+- **GNOME re-hide failure:** [A failed run at `213ce43`](https://github.com/accolver/aerogrid/issues/92#issuecomment-7777451512)
+  recorded two visible clients and matching journal entries before CLI probes.
+  Local collision injection at [#103](https://github.com/accolver/aerogrid/pull/103)
+  verified a fresh authorized retry. [#99](https://github.com/accolver/aerogrid/issues/99)
+  reproduces a separate supersession failure without a WAL error. Neither
+  identifies the original hosted cause.
+- **Plasma:** [KWin 6.3.6 at `3b0c42f`](https://github.com/accolver/aerogrid/pull/100#issuecomment-7777809759)
+  passed eight script replacements and four SIGKILL recoveries across two
+  hosted jobs. Unhiding pruned the previous journal generation; the next
+  hide advanced it. [KWin 6.6.4](https://github.com/accolver/aerogrid/issues/31#issuecomment-7778410106)
+  passed both native adoption modes with extracted Ubuntu packages.
 - **Applications:** [#87](https://github.com/accolver/aerogrid/pull/87) ran
   Firefox ESR four times on private Xvfb, including tab detachment. Hosted
   [Google Chrome 158](https://github.com/accolver/aerogrid/actions/runs/49836545338)
   passed tab shortcuts, file chooser, stalled-client focus, workspace remapping
   and watchdog recovery. Local Debian Chromium lacked a usable sandbox.
+  [Both Chrome merge modes](https://github.com/accolver/aerogrid/actions/runs/49845773342/attempts/1)
+  passed once; a repeat failed before dragging ([#102](https://github.com/accolver/aerogrid/issues/102)).
+  [VSCodium at `969b76f`](https://github.com/accolver/aerogrid/actions/runs/49839157289)
+  passed native chooser, stalled-client focus, workspace and recovery checks.
 - **Packaging:** [Debian, Fedora and Arch](https://github.com/accolver/aerogrid/actions/runs/49835828877)
   built and verified offline payloads at `64640dd` after excluding vendored
   manifests from `dh_clean`. Debian's generated service enablement guard
