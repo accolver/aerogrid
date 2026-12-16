@@ -4,6 +4,35 @@ Release status: **blocked**. See [Linux release gates](LINUX_TODO.md).
 All local desktops below are disposable. Never use these commands to replace
 an active user's WM. No physical display or session settings were changed.
 
+## Linux candidate evidence (base `2c2512c`, 2026-12-16)
+
+These checks used separate PR heads, not a single release artifact.
+
+- **X11:** [#84](https://github.com/accolver/aerogrid/pull/84) forced real
+  `BadAtom` failures on lifetime write and readback, interrupted adoption,
+  shutdown and topology refresh, and held a redirect through watchdog replay.
+  All six cases passed 100 times each at `0204a9d`. [Hosted Linux](https://github.com/accolver/aerogrid/actions/runs/49834194766/job/153550022140)
+  passed both feature modes. `8622fdc` fixed the harness's Rust 1.85 syntax
+  and passed the [MSRV check](https://github.com/accolver/aerogrid/actions/runs/49836971443/job/153559904572).
+  [Combined integration](https://github.com/accolver/aerogrid/pull/84#issuecomment-7776335315)
+  passed 39/39 release tests including reversal and click-focus coverage.
+- **Wayland:** [GNOME 48 at `b4e09e6`](https://github.com/accolver/aerogrid/actions/runs/49835575202/job/153554976141)
+  passed 1× → 2× → 1× primary changes, removal of an occupied virtual output,
+  an outstanding client configure and crash recovery. GNOME 46 and KWin
+  also passed the [GTK/Qt workflow](https://github.com/accolver/aerogrid/actions/runs/49835575202).
+  [KWin at `6293a7f`](https://github.com/accolver/aerogrid/actions/runs/49835815957/job/153555814402)
+  restored fresh and pre-existing GTK clients. Lost replies and queue overflow
+  were injected separately in QML and private D-Bus tests.
+- **Applications:** [#87](https://github.com/accolver/aerogrid/pull/87) ran
+  Firefox ESR four times on private Xvfb, including tab detachment. Hosted
+  [Google Chrome 158](https://github.com/accolver/aerogrid/actions/runs/49836545338)
+  passed tab shortcuts, file chooser, stalled-client focus, workspace remapping
+  and watchdog recovery. Local Debian Chromium lacked a usable sandbox.
+- **Packaging:** [Debian, Fedora and Arch](https://github.com/accolver/aerogrid/actions/runs/49835828877)
+  built and verified offline payloads at `64640dd` after excluding vendored
+  manifests from `dh_clean`. Debian's generated service enablement guard
+  was checked. No login session or published release archive was tested.
+
 ## X11 delayed acknowledgement `2c2512c` → `b949395` (#48, #50)
 
 `cargo test -p aero-daemon --test l4_adversarial x11_late_wal_ack`
