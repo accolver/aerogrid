@@ -49,10 +49,11 @@ This directory provides reproducible headless verification for `aero-backend-lin
    `after_queries` is for comparison only. Missing or unreadable sources are
    reported separately. No diagnostic observation can satisfy a test assertion.
 
-   The opt-in GTK collision run reserves `.recovery.json.tmp.<daemon_pid>.3`
-   before re-enabling the bridge. It requires a file-exists warning, a new
-   two-client WAL after prune, failure and retry, and native convergence before
-   any CLI probe. This demonstrates a failure mechanism, not the hosted cause
+   The separate Ubuntu GTK collision step reserves `.recovery.json.tmp.<daemon_pid>.3`
+   before re-enabling the bridge. The observer pairs `wal-warning.json` with
+   `frames.json` by sample sequence. A fresh sample must show the file-exists
+   warning for the failed write and both clients hidden under the retry WAL
+   before any CLI probe. This demonstrates a failure mechanism, not the hosted cause
    (#92). A late write after timeout can also publish entries without a hide.
 
 4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):
