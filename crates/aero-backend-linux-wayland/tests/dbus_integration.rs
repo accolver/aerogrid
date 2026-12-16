@@ -465,7 +465,8 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 allows_move: true,
                 allows_resize: true,
                 is_fullscreen: false,
-                is_minimized: false,
+                is_minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 wm_role: None,
                 is_above: false,
@@ -491,7 +492,8 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 allows_move: true,
                 allows_resize: true,
                 is_fullscreen: false,
-                is_minimized: false,
+                is_minimized: true,
+                hidden_by_aerospace: Some(false),
                 is_xwayland: true,
                 wm_role: None,
                 is_above: false,
@@ -525,10 +527,12 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
             .iter()
             .find_map(|e| match e {
                 PlatformEvent::BridgeReconnected {
+                    gnome: Some(snapshot),
                     monitors,
                     live_windows,
+                    minimize_ownership_known: true,
                     ..
-                } => Some((monitors, live_windows)),
+                } => Some((monitors, live_windows, snapshot)),
                 _ => None,
             })
             .expect("BridgeReconnected");
@@ -536,6 +540,11 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
         assert_eq!(recon.1.len(), 2);
         assert!(!recon.1[0].is_xwayland);
         assert!(recon.1[1].is_xwayland);
+        assert!(!recon.1[0].is_minimized);
+        assert!(recon.1[1].is_minimized);
+        assert_eq!(recon.2.owned, [PlatformWindowHandle(101)].into());
+        assert!(recon.2.ambiguous.is_empty());
+        assert_eq!(recon.2.epoch, 1);
     }
 
     // Drain replayed `UpdateRuntimeConfig` + `SetBindings` frames from daemon -> bridge.
@@ -752,6 +761,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     {
         *is_reconnect = false;
         windows.truncate(1);
+        windows[0].hidden_by_aerospace = Some(false);
         monitors[0].work_area = work_area;
     }
     let mut line = serde_json::to_vec(&refresh).unwrap();
@@ -759,9 +769,11 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     write_half.write_all(&line).await.unwrap();
     wait_until(Duration::from_secs(2), || {
         events.lock().unwrap().iter().any(|event| {
-            matches!(event, PlatformEvent::BridgeReconnected { monitors, live_windows, .. }
-                if monitors.len() == 1 && monitors[0].work_area == work_area
-                && live_windows.len() == 1 && live_windows[0].handle == PlatformWindowHandle(101))
+            matches!(event, PlatformEvent::BridgeReconnected { gnome: Some(snapshot), monitors, live_windows, .. }
+                if snapshot.epoch == 1 && snapshot.owned.is_empty()
+                && monitors.len() == 1 && monitors[0].work_area == work_area
+                && live_windows.len() == 1 && live_windows[0].is_minimized
+                && live_windows[0].handle == PlatformWindowHandle(101))
         })
     })
     .await;
@@ -808,10 +820,36 @@ except (BrokenPipeError, ConnectionResetError):
         "unauthorized different-PID peer MUST be rejected on gnome-bridge.sock (`R1-H8`)"
     );
 
-    // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
-    let before_eof = events.lock().unwrap().len();
+    // Leave a real UDS restore outstanding. Replacement must release its waiter
+    // to D-Bus well before the ten-second UDS budget expires (#143).
+    let restoring = Arc::clone(&backend);
+    let waiter = tokio::task::spawn_blocking(move || {
+        restoring.restore_all_windows_blocking(&[], Duration::from_secs(20))
+    });
+    assert!(matches!(
+        read_command(&mut reader).await,
+        DaemonToGnomeBridge::RestoreAll { .. }
+    ));
+    let mut next = UnixStream::connect(backend.socket_path()).await.unwrap();
+    let summary = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("replacement did not release pending restore")
+        .unwrap();
+    assert_eq!((summary.restored, summary.failed), (3, 0));
+    assert_eq!(*recover_calls.lock().unwrap(), 1);
+    next.write_all(&hello_line).await.unwrap();
     drop(write_half);
     drop(reader);
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap().iter().any(|event| {
+            matches!(event,
+            PlatformEvent::BridgeReconnected { gnome: Some(snapshot), .. } if snapshot.epoch == 2)
+        })
+    })
+    .await;
+    // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
+    let before_eof = events.lock().unwrap().len();
+    drop(next);
     wait_until(Duration::from_secs(2), || {
         events.lock().unwrap()[before_eof..]
             .iter()
@@ -827,13 +865,465 @@ except (BrokenPipeError, ConnectionResetError):
         "GNOME bridge EOF MUST NEVER emit WindowDestroyed"
     );
 
+    // Disable while disconnected. The new authenticated stream must receive
+    // inactive config and accept only its own restoration generation (#118).
+    backend.on_runtime_config_changed(aero_platform::RuntimeBackendConfig::default());
+    let mut replacement = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    let restore = || {
+        vec![WindowShowMoveOp {
+            handle: PlatformWindowHandle(101),
+            tx_gen: 118,
+            topology_epoch: 3,
+            unhide: true,
+            target_rect: Rect::new(0, 32, 960, 1048),
+            is_floating: false,
+            is_native_fullscreen: false,
+            cross_dpi_move: false,
+        }]
+    };
+    // connect() alone does not prove authentication. A title query either
+    // fails synchronously or is admitted to the installed sender. Observe
+    // its bytes on this exact socket before sending any Hello.
+    let mut token = 143;
+    wait_until(Duration::from_secs(2), || {
+        token += 1;
+        backend.fetch_window_titles_async(aero_platform::CommandToken(token), vec![]);
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::RpcResult { token: t, .. } if t.0 == token))
+    })
+    .await;
+    assert!(matches!(
+        read_command(&mut replacement).await,
+        DaemonToGnomeBridge::FetchTitles { token: id, .. } if id == token
+    ));
+    let hide = || {
+        vec![WindowHideOp {
+            handle: PlatformWindowHandle(102),
+            tx_gen: 119,
+            topology_epoch: 3,
+            method: HideMethod::WaylandMinimize,
+            resize_park: None,
+            park_position: None,
+            restore_rect: Rect::new(960, 32, 960, 1048),
+        }]
+    };
+    let admissions = std::cell::Cell::new(0);
+    let admit = || {
+        admissions.set(admissions.get() + 1);
+        true
+    };
+    assert!(!backend.dispatch_gnome_show(3, 118, restore(), true, &admit));
+    assert!(!backend.dispatch_gnome_hide(3, 119, hide(), None, &admit));
+    assert_eq!(admissions.get(), 0);
+    replacement.get_mut().write_all(&hello_line).await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::UpdateRuntimeConfig {
+            wm_active: false,
+            ..
+        }
+    ));
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::SetBindings { .. }
+    ));
+    assert!(!backend.dispatch_gnome_show(1, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_hide(1, 118, vec![], None, &|| true));
+    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_hide(2, 118, vec![], None, &|| true));
+    assert!(!backend.dispatch_gnome_show(3, 118, restore(), true, &|| false));
+    assert!(backend.dispatch_gnome_show(3, 118, restore(), true, &admit));
+    assert!(backend.dispatch_gnome_hide(3, 119, hide(), None, &admit));
+    assert_eq!(admissions.get(), 2);
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::ShowAndMove { ops } if ops.len() == 1 && ops[0].window_id == 101 && ops[0].unhide && ops[0].tx_gen == 118)
+    );
+    assert!(matches!(
+        read_command(&mut replacement).await,
+        DaemonToGnomeBridge::HideAndFocus { hides, .. }
+            if hides.len() == 1 && hides[0].window_id == 102 && hides[0].tx_gen == 119
+    ));
+    replacement.get_mut().write_all(b"{\"type\":\"FrameApplied\",\"window_id\":101,\"tx_gen\":118,\"observed_rect\":{\"x\":0,\"y\":32,\"width\":960,\"height\":1048}}\n").await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                PlatformEvent::GnomeFrameApplied {
+                    epoch: 3,
+                    handle: PlatformWindowHandle(101),
+                    tx_gen: 118,
+                    ..
+                }
+            )
+        })
+    })
+    .await;
+
     // Direct D-Bus `recover_gnome_via_dbus` invokes `/org/aerospace_rs/GnomeBridge.RecoverWindows()`.
     let restored = recover_gnome_via_dbus(&daemon_conn, shell_bus_name)
         .await
         .expect("recover_gnome_via_dbus");
     assert_eq!(restored, 3);
-    assert_eq!(*recover_calls.lock().unwrap(), 1);
+    assert_eq!(*recover_calls.lock().unwrap(), 2);
 
+    backend.shutdown();
+}
+
+async fn read_command(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> DaemonToGnomeBridge {
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .expect("command timeout")
+        .unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
+    use aero_platform::{CommandToken, PlatformError, RpcPayload};
+    use std::sync::{OnceLock, Weak};
+
+    let bus = PrivateDbus::start().await;
+    let shell = bus.connect().await;
+    let name = "io.aerogrid.test.Replay";
+    shell.request_name(name).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let map = |mode: &str| CompiledKeymap {
+        mode: mode.into(),
+        bindings: vec![],
+    };
+    let tray = |workspace: &str| TrayMenuState {
+        active_workspace: workspace.into(),
+        ..TrayMenuState::default()
+    };
+    let mut cfg = GnomeBackendConfig::new(dir.path().join("state"), map("main"));
+    cfg.expected_shell_bus_name = name.into();
+    cfg.include_system_lock_bus = false;
+    let owner = Arc::new(OnceLock::<Weak<GnomeBackend>>::new());
+    let weak = Arc::clone(&owner);
+    let (sink, mut events) = tokio::sync::mpsc::channel(16);
+    let backend = GnomeBackend::start(
+        cfg,
+        bus.connect().await,
+        Arc::new(move |ev| {
+            if matches!(&ev, PlatformEvent::BridgeReconnected { gnome: Some(s), .. } if s.epoch == 1)
+            {
+                let backend = weak.get().unwrap().upgrade().unwrap();
+                backend.update_tray_state(tray("new"));
+                backend.set_active_bindings_async(CommandToken(41), "live", Arc::new(map("live")));
+            }
+            let _ = sink.try_send(ev);
+        }),
+    )
+    .unwrap();
+    owner.set(Arc::downgrade(&backend)).unwrap();
+    backend.update_tray_state(tray("old"));
+    let hello = b"{\"type\":\"Hello\",\"protocol_version\":1}\n";
+    let mut peer = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    peer.write_all(hello).await.unwrap();
+    assert!(matches!(
+        read_command(&mut peer).await,
+        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+    ));
+    let mut wire = Vec::new();
+    for _ in 0..2 {
+        let DaemonToGnomeBridge::UpdateTrayState { state } = read_command(&mut peer).await else {
+            panic!("expected tray state");
+        };
+        let DaemonToGnomeBridge::SetBindings { token, mode, .. } = read_command(&mut peer).await
+        else {
+            panic!("expected bindings");
+        };
+        wire.push((state.active_workspace, token, mode));
+    }
+    assert_eq!(
+        wire,
+        [
+            ("old".into(), 0, "main".into()),
+            ("new".into(), 41, "live".into())
+        ]
+    );
+    // No yield on this current-thread runtime: fill exactly the bounded
+    // queue while token 41 is still awaiting the bridge's reply.
+    for epoch in 0..256 {
+        backend.request_full_refresh(epoch);
+    }
+    backend.set_active_bindings_async(CommandToken(42), "latest", Arc::new(map("latest")));
+    for i in 0..256 {
+        assert!(
+            matches!(read_command(&mut peer).await, DaemonToGnomeBridge::RequestFullRefresh { epoch } if epoch == i)
+        );
+    }
+    peer.write_all(b"{\"type\":\"BindingsResult\",\"token\":41,\"mode\":\"live\",\"ok\":true}\n")
+        .await
+        .unwrap();
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    assert!(matches!(
+        next().await,
+        PlatformEvent::RpcResult {
+            token: CommandToken(42),
+            result: Err(PlatformError::BridgeDisconnected),
+            ..
+        }
+    ));
+    assert!(
+        matches!(next().await, PlatformEvent::RpcResult { token: CommandToken(41), result: Ok(RpcPayload::BindingsApplied { mode, .. }), .. } if mode == "live")
+    );
+
+    let mut replacement = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    replacement.write_all(hello).await.unwrap();
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeDragCancelled { .. }
+    ));
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    assert!(matches!(
+        read_command(&mut replacement).await,
+        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+    ));
+    assert!(
+        matches!(read_command(&mut replacement).await, DaemonToGnomeBridge::UpdateTrayState { state } if state == tray("new"))
+    );
+    assert!(
+        matches!(read_command(&mut replacement).await, DaemonToGnomeBridge::SetBindings { token: 0, mode, .. } if mode == "latest")
+    );
+    replacement
+        .write_all(b"{\"type\":\"Hello\",\"protocol_version\":1,\"is_reconnect\":false}\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    backend.request_full_refresh(999);
+    assert!(matches!(
+        read_command(&mut replacement).await,
+        DaemonToGnomeBridge::RequestFullRefresh { epoch: 999 }
+    ));
+    backend.shutdown();
+}
+
+async fn modal_replay(peer: &mut BufReader<UnixStream>, expected: &str) -> u64 {
+    peer.write_all(b"{\"type\":\"Hello\",\"protocol_version\":1}\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_command(peer).await,
+        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+    ));
+    let DaemonToGnomeBridge::SetBindings {
+        token,
+        mode,
+        use_modal_grab: true,
+        ..
+    } = read_command(peer).await
+    else {
+        panic!("expected modal replay");
+    };
+    assert_eq!(mode, expected);
+    token
+}
+
+async fn binding_reply(peer: &mut BufReader<UnixStream>, token: u64, mode: &str, ok: bool) {
+    let mut line = serde_json::to_vec(&GnomeBridgeToDaemon::BindingsResult {
+        token,
+        mode: mode.into(),
+        ok,
+        warnings: vec![],
+    })
+    .unwrap();
+    line.push(b'\n');
+    peer.write_all(&line).await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn gnome_modal_replay_only_current_failure_exits() {
+    use aero_platform::{CommandToken, RpcPayload};
+    let bus = PrivateDbus::start().await;
+    let shell = bus.connect().await;
+    let name = "io.aerogrid.test.ModalReplay";
+    shell.request_name(name).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let modal = |mode: &str| CompiledKeymap {
+        mode: mode.into(),
+        bindings: vec![CompiledBinding {
+            id: 1,
+            raw_notation: "h".into(),
+            modifiers: KeyModifiers::empty(),
+            logical_key: LogicalKey("h".into()),
+            ansi_physical_key: PhysicalKey::H,
+            repeatable: false,
+        }],
+    };
+    let mut cfg = GnomeBackendConfig::new(dir.path().join("state"), modal("first"));
+    cfg.expected_shell_bus_name = name.into();
+    cfg.include_system_lock_bus = false;
+    let (sink, mut events) = tokio::sync::mpsc::channel(32);
+    let backend = GnomeBackend::start(
+        cfg,
+        bus.connect().await,
+        Arc::new(move |ev| {
+            let _ = sink.try_send(ev);
+        }),
+    )
+    .unwrap();
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let connect =
+        async || BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    let mut old = connect().await;
+    assert_eq!(modal_replay(&mut old, "first").await, 0);
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    backend.set_active_bindings_async(CommandToken(144), "second", Arc::new(modal("second")));
+    assert!(
+        matches!(read_command(&mut old).await, DaemonToGnomeBridge::SetBindings { token: 144, mode, use_modal_grab: true, .. } if mode == "second")
+    );
+    binding_reply(&mut old, 0, "first", false).await;
+    binding_reply(&mut old, 144, "second", true).await;
+    let ev = next().await;
+    assert!(
+        matches!(&ev, PlatformEvent::RpcResult { token: CommandToken(144), result: Ok(RpcPayload::BindingsApplied { mode, .. }), .. } if mode == "second"),
+        "stale replay displaced the live mode: {ev:?}"
+    );
+
+    // Replace a stream with a still-outstanding replay of the same mode.
+    let stale = modal_replay(&mut old, "second").await;
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    let mut peer = connect().await;
+    assert_eq!(modal_replay(&mut peer, "second").await, 0);
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeDragCancelled { .. }
+    ));
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), old.fill_buf())
+            .await
+            .unwrap()
+            .unwrap(),
+        b""
+    );
+    binding_reply(&mut peer, stale, "second", false).await;
+    binding_reply(&mut peer, 0, "first", false).await;
+    let refresh = b"{\"type\":\"Hello\",\"protocol_version\":1,\"is_reconnect\":false}\n";
+    peer.write_all(refresh).await.unwrap();
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+
+    // A rejected live update must not disarm the actual installed replay.
+    for epoch in 0..256 {
+        backend.request_full_refresh(epoch);
+    }
+    backend.set_active_bindings_async(CommandToken(145), "third", Arc::new(modal("third")));
+    assert!(matches!(
+        next().await,
+        PlatformEvent::RpcResult {
+            token: CommandToken(145),
+            result: Err(aero_platform::PlatformError::BridgeDisconnected),
+            ..
+        }
+    ));
+    for _ in 0..256 {
+        assert!(matches!(
+            read_command(&mut peer).await,
+            DaemonToGnomeBridge::RequestFullRefresh { .. }
+        ));
+    }
+    binding_reply(&mut peer, 0, "second", false).await;
+    binding_reply(&mut peer, 0, "second", false).await;
+    assert!(matches!(
+        next().await,
+        PlatformEvent::TrayAction {
+            action: TrayAction::ExitModeToMain,
+            ..
+        }
+    ));
+
+    // Repeated reconnect on one socket: same mode, distinct receipts.
+    let a = modal_replay(&mut peer, "third").await;
+    let b = modal_replay(&mut peer, "third").await;
+    assert!((1 << 52) <= a && a < b && b < (1 << 53));
+    for _ in 0..2 {
+        assert!(matches!(
+            next().await,
+            PlatformEvent::BridgeReconnected { .. }
+        ));
+    }
+    binding_reply(&mut peer, a, "third", false).await;
+    binding_reply(&mut peer, b, "third", true).await;
+    binding_reply(&mut peer, b, "third", false).await;
+    peer.write_all(refresh).await.unwrap();
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    for reserved in [0, a] {
+        backend.set_active_bindings_async(CommandToken(reserved), "bad", Arc::new(modal("bad")));
+        assert!(matches!(next().await, PlatformEvent::RpcResult {
+            token: CommandToken(id), result: Err(_), ..
+        } if id == reserved));
+    }
+    let current = modal_replay(&mut peer, "third").await;
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    binding_reply(&mut peer, current, "third", false).await;
+    assert!(matches!(
+        next().await,
+        PlatformEvent::TrayAction {
+            action: TrayAction::ExitModeToMain,
+            ..
+        }
+    ));
     backend.shutdown();
 }
 
@@ -1004,7 +1494,8 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
                 moveable: true,
                 resizeable: true,
                 full_screen: false,
-                minimized: false,
+                minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 activities: Vec::new(),
                 current_activity: None,
@@ -1039,7 +1530,8 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
                 moveable: true,
                 resizeable: true,
                 full_screen: false,
-                minimized: false,
+                minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 activities: Vec::new(),
                 current_activity: None,
@@ -1069,12 +1561,17 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
         let recon = evs
             .iter()
             .find_map(|e| match e {
-                PlatformEvent::BridgeReconnected { live_windows, .. } => Some(live_windows),
+                PlatformEvent::BridgeReconnected {
+                    live_windows,
+                    minimize_ownership_known: true,
+                    ..
+                } => Some(live_windows),
                 _ => None,
             })
             .expect("BridgeReconnected");
         assert_eq!(recon.len(), 1, "internal_window MUST be filtered out");
         assert_eq!(recon[0].app_id, "org.kde.konsole");
+        assert!(!recon[0].is_minimized);
         recon[0].handle
     };
 
@@ -1231,6 +1728,23 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             outcome: ApplyOutcome::Hidden { tx_gen: 5, .. },
             ..
         }
+    )));
+
+    let mut windows = init_req.windows.clone().unwrap();
+    windows[0].hidden_by_aerospace = Some(false);
+    let refresh = KWinEventBatchRequest {
+        events: vec![KWinBridgeEvent::FullSnapshot {
+            monitors: vec![sample_monitor()],
+            windows,
+        }],
+        ..batch.clone()
+    };
+    assert!(push(&refresh).await);
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        PlatformEvent::BridgeReconnected { live_windows, minimize_ownership_known: true, .. }
+            if live_windows.len() == 1 && live_windows[0].handle == live_handle
+            && live_windows[0].is_minimized
     )));
 
     assert!(events.lock().unwrap().iter().any(|e| matches!(

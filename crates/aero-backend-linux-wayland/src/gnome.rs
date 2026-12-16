@@ -112,10 +112,59 @@ impl Drop for BridgeSocketGuard {
     }
 }
 
+// Keep keymap expansion off the sender lock and Brain. The writer expands
+// exactly the map and preset admitted together in one bounded queue slot.
+enum Outbound {
+    Wire(DaemonToGnomeBridge),
+    Bindings {
+        token: u64,
+        mode: String,
+        keymap: Arc<CompiledKeymap>,
+        use_physical: bool,
+    },
+}
+
+#[derive(Clone)]
+struct GnomeSender(tokio_mpsc::Sender<Outbound>);
+
+struct GnomePermit(tokio_mpsc::OwnedPermit<Outbound>);
+
+impl GnomePermit {
+    fn send(self, msg: DaemonToGnomeBridge) {
+        self.0.send(Outbound::Wire(msg));
+    }
+}
+
+impl GnomeSender {
+    fn try_reserve_owned(self) -> Result<GnomePermit, ()> {
+        self.0.try_reserve_owned().map(GnomePermit).map_err(|_| ())
+    }
+
+    fn try_send(&self, msg: DaemonToGnomeBridge) -> Result<(), ()> {
+        self.0.try_send(Outbound::Wire(msg)).map_err(|_| ())
+    }
+}
+
+#[derive(Default)]
+struct BindingReplay {
+    next_token: u64,
+    pending: Option<(u64, String)>,
+}
+
+impl BindingReplay {
+    fn consume(&mut self, token: u64, mode: &str) -> bool {
+        self.pending
+            .take_if(|(id, expected)| *id == token && expected == mode)
+            .is_some()
+    }
+}
+
 #[derive(Default)]
 struct GnomeSharedState {
-    outbound: Option<(u64, tokio_mpsc::Sender<DaemonToGnomeBridge>)>,
+    ready: bool,
+    outbound: Option<(u64, GnomeSender)>,
     cache: BridgeReconnectCache,
+    binding_replay: BindingReplay,
     pending_rpcs: BTreeMap<u64, CommandToken>,
     pending_restore: BTreeMap<u64, std_mpsc::SyncSender<RestoreSummary>>,
     configure_tracker: AsyncConfigureTracker,
@@ -124,6 +173,48 @@ struct GnomeSharedState {
 }
 
 impl GnomeSharedState {
+    fn enqueue_bindings(&self, token: u64) -> bool {
+        let (Some((_, tx)), Some((mode, keymap))) = (&self.outbound, &self.cache.active_bindings)
+        else {
+            return false;
+        };
+        tx.0.try_send(Outbound::Bindings {
+            token,
+            mode: mode.clone(),
+            keymap: Arc::clone(keymap),
+            use_physical: self.cache.runtime_config.use_physical_preset,
+        })
+        .is_ok()
+    }
+
+    fn replay(&mut self) {
+        let Some((_, tx)) = &self.outbound else {
+            return;
+        };
+        let cfg = self.cache.runtime_config;
+        let _ = tx.try_send(DaemonToGnomeBridge::UpdateRuntimeConfig {
+            wm_active: cfg.wm_active,
+            focus_follows_mouse: cfg.focus_follows_mouse,
+        });
+        if let Some(state) = &self.cache.tray_state {
+            let _ = tx.try_send(DaemonToGnomeBridge::UpdateTrayState {
+                state: state.clone(),
+            });
+        }
+        // Keep legacy token zero for the first replay. Repeated reconnects
+        // need distinct JS-exact tokens even when the mode hasn't changed.
+        // Title probes have a separate reply variant in this reserved range.
+        let token = self.binding_replay.next_token;
+        if token < 2 * PROBE_TOKEN_BASE && self.enqueue_bindings(token) {
+            self.binding_replay.pending = self
+                .cache
+                .active_bindings
+                .as_ref()
+                .map(|(mode, _)| (token, mode.clone()));
+            self.binding_replay.next_token = (token + 1).max(PROBE_TOKEN_BASE);
+        }
+    }
+
     fn tolerance_for(&self, handle: PlatformWindowHandle) -> i32 {
         let base = 2i32;
         if self.xwayland_handles.contains(&handle) {
@@ -203,8 +294,10 @@ impl GnomeBackend {
         }
 
         let shared = Arc::new(Mutex::new(GnomeSharedState {
+            ready: false,
             outbound: None,
             cache: initial_cache,
+            binding_replay: BindingReplay::default(),
             pending_rpcs: BTreeMap::new(),
             pending_restore: BTreeMap::new(),
             configure_tracker: AsyncConfigureTracker::new(),
@@ -324,56 +417,106 @@ impl PlatformBackend for GnomeBackend {
         gnome_capabilities()
     }
 
-    fn dispatch_show_and_move(&self, _plan_id: u64, ops: Vec<WindowShowMoveOp>) {
+    fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>) {
+        self.dispatch_gnome_show(
+            self.conn_epoch.load(Ordering::Acquire),
+            plan_id,
+            ops,
+            false,
+            &|| true,
+        );
+    }
+
+    fn dispatch_gnome_show(
+        &self,
+        epoch: u64,
+        _plan_id: u64,
+        ops: Vec<WindowShowMoveOp>,
+        restore_only: bool,
+        admit: &dyn Fn() -> bool,
+    ) -> bool {
         let now = (self.clock_now)();
         let mut armed_any = false;
-        let wire_ops: Vec<GnomeShowMoveWire> = {
-            let mut g = match self.shared.lock() {
-                Ok(guard) => guard,
-                Err(p) => p.into_inner(),
-            };
-            ops.into_iter()
-                .map(|op| {
-                    if !op.is_native_fullscreen {
-                        g.configure_tracker.arm(
-                            op.handle,
-                            op.tx_gen,
-                            op.target_rect,
-                            op.target_rect,
-                            now,
-                        );
-                        armed_any = true;
-                    }
-                    GnomeShowMoveWire {
-                        window_id: op.handle.0,
-                        tx_gen: op.tx_gen,
-                        unhide: op.unhide,
-                        target_rect: op.target_rect,
-                        is_floating: op.is_floating,
-                        is_native_fullscreen: op.is_native_fullscreen,
-                    }
-                })
-                .collect()
+        let Ok(mut g) = self.shared.lock() else {
+            return false;
         };
+        let Some((_, tx)) = g
+            .outbound
+            .as_ref()
+            .filter(|(current, _)| g.ready && *current == epoch)
+        else {
+            return false;
+        };
+        let Ok(permit) = tx.clone().try_reserve_owned() else {
+            return false;
+        };
+        let wire_ops = ops
+            .iter()
+            .map(|op| GnomeShowMoveWire {
+                window_id: op.handle.0,
+                tx_gen: op.tx_gen,
+                unhide: op.unhide,
+                target_rect: op.target_rect,
+                is_floating: op.is_floating,
+                is_native_fullscreen: op.is_native_fullscreen,
+            })
+            .collect();
+        if !admit() {
+            return false;
+        }
+        permit.send(DaemonToGnomeBridge::ShowAndMove { ops: wire_ops });
+        for op in ops {
+            if !restore_only && !op.is_native_fullscreen {
+                g.configure_tracker
+                    .arm(op.handle, op.tx_gen, op.target_rect, op.target_rect, now);
+                armed_any = true;
+            }
+        }
+        drop(g);
         if armed_any {
             self.configure_notify.notify_one();
         }
-        let _ = self.send_to_bridge(DaemonToGnomeBridge::ShowAndMove { ops: wire_ops });
+        true
     }
 
     fn dispatch_hide_and_focus(
         &self,
-        _plan_id: u64,
+        plan_id: u64,
         hides: Vec<WindowHideOp>,
         focus: Option<FocusOp>,
     ) {
-        if let Ok(mut g) = self.shared.lock() {
-            for h in &hides {
-                g.configure_tracker.remove(h.handle);
-            }
-        }
+        self.dispatch_gnome_hide(
+            self.conn_epoch.load(Ordering::Acquire),
+            plan_id,
+            hides,
+            focus,
+            &|| true,
+        );
+    }
+
+    fn dispatch_gnome_hide(
+        &self,
+        epoch: u64,
+        _plan_id: u64,
+        hides: Vec<WindowHideOp>,
+        focus: Option<FocusOp>,
+        admit: &dyn Fn() -> bool,
+    ) -> bool {
+        let Ok(mut g) = self.shared.lock() else {
+            return false;
+        };
+        let Some((_, tx)) = g
+            .outbound
+            .as_ref()
+            .filter(|(current, _)| g.ready && *current == epoch)
+        else {
+            return false;
+        };
+        let Ok(permit) = tx.clone().try_reserve_owned() else {
+            return false;
+        };
         let wire_hides: Vec<GnomeHideWire> = hides
-            .into_iter()
+            .iter()
             .map(|h| GnomeHideWire {
                 window_id: h.handle.0,
                 tx_gen: h.tx_gen,
@@ -384,10 +527,17 @@ impl PlatformBackend for GnomeBackend {
             focus_gen: f.focus_gen,
             raise: f.raise,
         });
-        let _ = self.send_to_bridge(DaemonToGnomeBridge::HideAndFocus {
+        if !admit() {
+            return false;
+        }
+        permit.send(DaemonToGnomeBridge::HideAndFocus {
             hides: wire_hides,
             focus: wire_focus,
         });
+        for h in hides {
+            g.configure_tracker.remove(h.handle);
+        }
+        true
     }
 
     fn dispatch_warp_pointer(&self, _plan_id: u64, point: Point) {
@@ -400,20 +550,27 @@ impl PlatformBackend for GnomeBackend {
         mode: &str,
         keymap: Arc<CompiledKeymap>,
     ) {
-        let (use_physical, connected_tx) = {
+        if token.0 == 0 || token.0 >= PROBE_TOKEN_BASE {
+            self.fail_rpc_disconnected(token);
+            return;
+        }
+        let connected = {
             let mut g = match self.shared.lock() {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
-            g.cache.active_bindings = Some((mode.to_owned(), Arc::clone(&keymap)));
-            let phys = g.cache.runtime_config.use_physical_preset;
-            if g.outbound.is_some() {
+            g.cache.active_bindings = Some((mode.to_owned(), keymap));
+            if g.enqueue_bindings(token.0) {
+                g.binding_replay.pending = None;
                 g.pending_rpcs.insert(token.0, token);
+                return;
             }
-            (phys, g.outbound.as_ref().map(|(_, tx)| tx.clone()))
+            g.outbound.is_some()
         };
 
-        let Some(tx) = connected_tx else {
+        if connected {
+            self.fail_rpc_disconnected(token);
+        } else {
             (self.event_sink)(PlatformEvent::RpcResult {
                 token,
                 result: Ok(RpcPayload::BindingsApplied {
@@ -425,13 +582,6 @@ impl PlatformBackend for GnomeBackend {
                 }),
                 at: (self.clock_now)(),
             });
-            return;
-        };
-
-        let msg = build_gnome_set_bindings_msg(token.0, mode, &keymap, use_physical);
-        // Teardown can already have completed this token while we built the keymap.
-        if tx.try_send(msg).is_err() && take_pending_rpc(&self.shared, token.0).is_some() {
-            self.fail_rpc_disconnected(token);
         }
     }
 
@@ -610,15 +760,12 @@ impl PlatformBackend for GnomeBackend {
     }
 
     fn on_runtime_config_changed(&self, cfg: RuntimeBackendConfig) {
-        let tx = {
-            let mut g = match self.shared.lock() {
-                Ok(guard) => guard,
-                Err(p) => p.into_inner(),
-            };
-            g.cache.runtime_config = cfg;
-            g.outbound.as_ref().map(|(_, tx)| tx.clone())
-        };
-        if let Some(sender) = tx {
+        let mut g = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.cache.runtime_config = cfg;
+        if let Some((_, sender)) = &g.outbound {
             let _ = sender.try_send(DaemonToGnomeBridge::UpdateRuntimeConfig {
                 wm_active: cfg.wm_active,
                 focus_follows_mouse: cfg.focus_follows_mouse,
@@ -627,15 +774,12 @@ impl PlatformBackend for GnomeBackend {
     }
 
     fn update_tray_state(&self, state: TrayMenuState) {
-        let tx = {
-            let mut g = match self.shared.lock() {
-                Ok(guard) => guard,
-                Err(p) => p.into_inner(),
-            };
-            g.cache.tray_state = Some(state.clone());
-            g.outbound.as_ref().map(|(_, tx)| tx.clone())
-        };
-        if let Some(sender) = tx {
+        let mut g = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.cache.tray_state = Some(state.clone());
+        if let Some((_, sender)) = &g.outbound {
             let _ = sender.try_send(DaemonToGnomeBridge::UpdateTrayState { state });
         }
     }
@@ -847,14 +991,15 @@ async fn run_gnome_accept_loop(
         let mut owner = publication
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (out_tx, out_rx) = tokio_mpsc::channel::<DaemonToGnomeBridge>(MAX_OUTBOUND_BRIDGE_MSGS);
+        let (out_tx, out_rx) = tokio_mpsc::channel(MAX_OUTBOUND_BRIDGE_MSGS);
         let epoch = {
             let mut g = match shared.lock() {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
             let epoch = conn_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            g.outbound = Some((epoch, out_tx));
+            g.ready = false;
+            g.outbound = Some((epoch, GnomeSender(out_tx)));
             g.configure_tracker.clear();
             *owner = Some(epoch);
             epoch
@@ -936,41 +1081,50 @@ struct GnomeClientLease {
     clock: Arc<dyn Fn() -> SimInstant + Send + Sync>,
 }
 
+async fn write_gnome_commands(
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut out_rx: tokio_mpsc::Receiver<Outbound>,
+    probes: &GoneProbes,
+) {
+    loop {
+        let (msg, probe) = tokio::select! {
+            msg = out_rx.recv() => match msg {
+                Some(Outbound::Wire(msg)) => (msg, None),
+                Some(Outbound::Bindings { token, mode, keymap, use_physical }) =>
+                    (build_gnome_set_bindings_msg(token, &mode, &keymap, use_physical), None),
+                None => break,
+            },
+            (token, id) = probes.next() => (
+                DaemonToGnomeBridge::FetchTitles { token, window_ids: vec![id] },
+                Some(token),
+            ),
+        };
+        let Ok(mut json) = serde_json::to_vec(&msg) else {
+            break;
+        };
+        json.push(b'\n');
+        if write_half.write_all(&json).await.is_err() {
+            break;
+        }
+        if let Some(token) = probe {
+            probes.sent(token);
+        }
+    }
+}
+
 async fn run_gnome_client(
     stream: UnixStream,
-    mut out_rx: tokio_mpsc::Receiver<DaemonToGnomeBridge>,
+    out_rx: tokio_mpsc::Receiver<Outbound>,
     lease: GnomeClientLease,
 ) {
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, write_half) = stream.into_split();
+    let mut ready = false;
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
     let probes = GoneProbes::default();
     // Keep a single writer pinned across reads: neither a probe wakeup nor
     // inbound traffic may cancel a partial NDJSON frame.
-    let writer = async {
-        loop {
-            let (msg, probe) = tokio::select! {
-                msg = out_rx.recv() => match msg {
-                    Some(msg) => (msg, None),
-                    None => break,
-                },
-                (token, id) = probes.next() => (
-                    DaemonToGnomeBridge::FetchTitles { token, window_ids: vec![id] },
-                    Some(token),
-                ),
-            };
-            let Ok(mut json) = serde_json::to_vec(&msg) else {
-                break;
-            };
-            json.push(b'\n');
-            if write_half.write_all(&json).await.is_err() {
-                break;
-            }
-            if let Some(token) = probe {
-                probes.sent(token);
-            }
-        }
-    };
+    let writer = write_gnome_commands(write_half, out_rx, &probes);
     tokio::pin!(writer);
     loop {
         line_buf.clear();
@@ -1002,6 +1156,10 @@ async fn run_gnome_client(
                         if *current != Some(lease.epoch) {
                             break;
                         }
+                        if !ready && !matches!(msg, GnomeBridgeToDaemon::Hello { .. }) {
+                            break;
+                        }
+                        ready = true;
                         handle_gnome_incoming_msg(
                             msg,
                             lease.epoch,
@@ -1040,8 +1198,10 @@ impl Drop for GnomeClientLease {
                 return;
             }
             g.outbound = None;
+            g.ready = false;
             g.configure_tracker.clear();
             g.pending_restore.clear();
+            g.binding_replay = BindingReplay::default();
             std::mem::take(&mut g.pending_rpcs)
         };
         *current = None;
@@ -1103,12 +1263,38 @@ fn handle_gnome_incoming_msg(
                 .iter()
                 .filter_map(classify_gnome_wire_window)
                 .collect();
+            let mut snapshot = aero_platform::backend::GnomeSnapshot {
+                epoch,
+                owned: BTreeSet::new(),
+                ambiguous: BTreeSet::new(),
+            };
+            let mut seen = BTreeSet::new();
+            for w in &windows {
+                let handle = PlatformWindowHandle(w.window_id);
+                if !seen.insert(handle)
+                    || w.hidden_by_aerospace.is_none()
+                    || (!w.is_minimized && w.hidden_by_aerospace == Some(true))
+                {
+                    snapshot.ambiguous.insert(handle);
+                    snapshot.owned.remove(&handle);
+                } else if w.is_minimized && w.hidden_by_aerospace == Some(true) {
+                    snapshot.owned.insert(handle);
+                }
+            }
             // Update XWayland handle & scale tracking and clear in-flight configure expectations.
-            let replay = {
+            {
                 let mut g = match shared.lock() {
                     Ok(guard) => guard,
                     Err(p) => p.into_inner(),
                 };
+                if g.outbound
+                    .as_ref()
+                    .is_none_or(|(current, _)| *current != epoch)
+                {
+                    return;
+                }
+                let first = !g.ready;
+                g.ready = true;
                 g.configure_tracker.clear();
                 g.max_scale_ceil = max_scale_ceil;
                 g.xwayland_handles.clear();
@@ -1118,37 +1304,19 @@ fn handle_gnome_incoming_msg(
                     }
                 }
                 g.cache.refresh_pending = false;
-                if is_reconnect && g.outbound.as_ref().is_some_and(|(e, _)| *e == epoch) {
-                    let tx = g.outbound.as_ref().map(|(_, tx)| tx.clone());
-                    Some((tx, g.cache.clone()))
-                } else {
-                    None
-                }
-            };
-            (sink)(PlatformEvent::BridgeReconnected {
-                monitors: mon_infos,
-                live_windows,
-                at: now,
-            });
-            // Replay cached runtime config, tray state, and active mode bindings ONLY on reconnect
-            // (`is_reconnect == true`), never disrupting modal grabs on `RequestFullRefresh` (`R1-M7`).
-            if let Some((Some(tx), cache)) = replay {
-                let _ = tx.try_send(DaemonToGnomeBridge::UpdateRuntimeConfig {
-                    wm_active: cache.runtime_config.wm_active,
-                    focus_follows_mouse: cache.runtime_config.focus_follows_mouse,
-                });
-                if let Some(tray) = cache.tray_state {
-                    let _ = tx.try_send(DaemonToGnomeBridge::UpdateTrayState { state: tray });
-                }
-                if let Some((mode, keymap)) = cache.active_bindings {
-                    let _ = tx.try_send(build_gnome_set_bindings_msg(
-                        0,
-                        &mode,
-                        &keymap,
-                        cache.runtime_config.use_physical_preset,
-                    ));
+                // Order replay before any updates triggered by publication.
+                // Same-stream refreshes must not disrupt modal grabs.
+                if first || is_reconnect {
+                    g.replay();
                 }
             }
+            (sink)(PlatformEvent::BridgeReconnected {
+                gnome: Some(Box::new(snapshot)),
+                monitors: mon_infos,
+                live_windows,
+                minimize_ownership_known: windows.iter().all(|w| w.hidden_by_aerospace.is_some()),
+                at: now,
+            });
         }
         GnomeBridgeToDaemon::MonitorsChanged { monitors } => {
             let mon_infos: Vec<_> = monitors
@@ -1314,6 +1482,12 @@ fn handle_gnome_incoming_msg(
             tx_gen,
             observed_rect,
         } => {
+            (sink)(PlatformEvent::GnomeFrameApplied {
+                handle: PlatformWindowHandle(window_id),
+                tx_gen,
+                epoch,
+                at: now,
+            });
             // Route through `AsyncConfigureTracker` so stale pre-configure rects do NOT trip
             // Brain's `Clamped` circuit breaker (`R1-C3`). If already converged or unarmed (e.g.
             // native fullscreen), emit `ApplyOutcome::Applied` immediately.
@@ -1372,10 +1546,15 @@ fn handle_gnome_incoming_msg(
             ok,
             warnings,
         } => {
-            if token == 0 {
-                // Reconnect replay (`token == 0`) failure on non-main mode -> roll Brain back to
-                // `"main"` so user is never stranded in a dead modal mode (`R1-H6`).
-                if !ok && mode != "main" {
+            if token == 0 || token >= PROBE_TOKEN_BASE {
+                // Consume once, serialized with live admission. Never call
+                // the sink with the sender lock held.
+                let current = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .binding_replay
+                    .consume(token, &mode);
+                if current && !ok && mode != "main" {
                     (sink)(PlatformEvent::TrayAction {
                         action: TrayAction::ExitModeToMain,
                         at: now,

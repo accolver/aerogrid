@@ -154,7 +154,7 @@ pub fn classify_gnome_wire_window(w: &GnomeWindowWire) -> Option<WindowCreationI
         frame: w.frame,
         is_floating_default,
         is_native_fullscreen: cls.is_fullscreen || w.is_fullscreen,
-        is_minimized: w.is_minimized,
+        is_minimized: w.is_minimized && w.hidden_by_aerospace != Some(true),
         is_xwayland: w.is_xwayland,
     })
 }
@@ -254,7 +254,7 @@ pub fn classify_kde_wire_window(
         frame: w.frame,
         is_floating_default,
         is_native_fullscreen: cls.is_fullscreen || w.full_screen,
-        is_minimized: w.minimized,
+        is_minimized: w.minimized && w.hidden_by_aerospace != Some(true),
         is_xwayland: w.is_xwayland,
     })
 }
@@ -453,6 +453,7 @@ mod tests {
             resizeable: true,
             full_screen: false,
             minimized: false,
+            hidden_by_aerospace: None,
             is_xwayland: false,
             activities: Vec::new(),
             current_activity: None,
@@ -503,6 +504,7 @@ mod tests {
             allows_resize: true,
             is_fullscreen: false,
             is_minimized: false,
+            hidden_by_aerospace: None,
             is_xwayland: false,
             wm_role: None,
             is_above: false,
