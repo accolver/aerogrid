@@ -3,8 +3,8 @@
 Run as a non-root user with Python 3, python3-xlib, Xvfb, xauth, dbus-daemon,
 GTK, fonts and a working sandbox-capable browser. Pass the actual executable,
 not a launcher that forks and exits. The harness creates its own authenticated
-display, session bus, HOME, runtime directory and profiles. Its only pages
-are local title-only HTML files and blank new tabs. Use the default horizontal
+display, session bus, HOME, runtime directory and profiles. It uses local
+blank HTML fixtures and browser new tabs. Use the default horizontal
 tab strip at 1×; the drag coordinates target the second horizontal tab.
 
 ```sh
@@ -17,8 +17,7 @@ python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium targe
 
 `x11-chrome.yml` runs on selected X11 pull-request paths or manual dispatch.
 It passes Ubuntu's preinstalled **Google Chrome** executable to the harness's
-`chromium` mode. Navigation uses a local title-only page and the browser's
-new tab. The job fails if Chrome cannot start with its normal sandbox.
+`chromium` mode. The job fails if Chrome cannot start with its normal sandbox.
 Record the logged revision, Chrome version and successful job URL in #85;
 the final control-window assertions run after the watchdog message.
 This exercises the Chromium engine, not Debian Chromium packaging.
@@ -44,6 +43,31 @@ a pointer click to reselect the new tab by title. It starts the drag with
 horizontal motion, then logs the pointer, title match and managed XIDs while
 held. Some browsers only map the new client on release; the three-window
 checks run after release. No screenshots or raw titles are retained.
+
+**Hosted detachment:** [run 49840030622](https://github.com/accolver/aerogrid/actions/runs/49840030622)
+passed with Google Chrome 158.0.8127.88 at `77891ae`. A click at `(395,21)`
+selected the second tab. Three 640×1080 tiles appeared at x=0,640,1280;
+Ctrl+W restored the split and the watchdog checks passed. This run predates
+merge-back coverage.
+
+## Separate merge-back cycle (#29)
+
+After the detach-and-close cycle, an XTEST `m` on A opens a sibling local
+file in a new tab. Its script generates a random title on each document load.
+The second detachment must produce a different XID and lifetime from the first.
+The harness drags the sole tab back to A, crossing below B's tab strip.
+It checks the exact original pair and split, A's focus and the same document
+title, then switches to the original tab and back before closing the merged
+tab. A dropped URL that reloads the page would generate a different title.
+The chooser, stalled-process, workspace and WAL checks follow this cycle.
+
+Local Firefox ESR 153.5.1 passed three consecutive full runs on the private
+display. The merge source at `(1280,0,640,1080)` returned its tab to A at
+`(0,0,640,1080)` across the intervening control. A negative control reloaded
+the merged document before switching tabs and failed the title round trip.
+The distinct-XID requirement is deliberately strict: a browser that recycles
+an XID even with a new lifetime will fail this scenario. Hosted Chrome
+merge-back requires a separate run from the detachment evidence above.
 
 ## Observations, 2026-12-16
 

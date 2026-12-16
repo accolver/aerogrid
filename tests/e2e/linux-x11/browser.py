@@ -113,7 +113,19 @@ def isolate(stack, home):
 def launch(stack, args, profile):
     profile.mkdir()
     page = profile / "blank.html"
-    page.write_text(f"<!doctype html><title>{profile.name}</title>")
+    content = f"<!doctype html><title>{profile.name}</title>"
+    if profile.name == "blank-A":
+        content += """<script>
+addEventListener('keydown', e => {
+  if (e.isTrusted && !e.repeat && e.key === 'm' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey)
+    window.open('merge.html', '_blank', 'noopener');
+});
+</script>"""
+        # A fresh document load (including a URL drop) cannot reproduce this title.
+        (profile / "merge.html").write_text("""<!doctype html><script>
+document.title = 'merge-' + crypto.getRandomValues(new Uint32Array(4)).join('-');
+</script>""")
+    page.write_text(content)
     if args.browser == "firefox":
         prefs = {
             "ui.prefersReducedMotion": 1, "browser.tabs.allowTabDetach": True,
@@ -348,23 +360,87 @@ alt-shift-2 = 'move-node-to-workspace 2'
             raise
         print("detached XID", tab.id, "frames", sorted(map(frame, (a, b, tab))))
         if detached() != (tab, token):
-            raise RuntimeError("detached client changed before close")
+            raise RuntimeError("detached client changed before next gesture")
+        return tab, token
+
+    def merge_back(previous):
+        control_title = title(b)
+        key("m")
+        nonce = wait("fresh local merge tab", lambda: original_pair()
+                     and (name := title(a)) and b"merge-" in name and name, samples=6)
+        tab, token = drag_tab(nonce)
+        if tab == previous[0] or token == previous[1]:
+            raise RuntimeError("detached identity reused across cycles")
+        source, target = frame(tab), frame(a)
+        sx, sy = source[0] + 150, source[1] + 21
+        tx, ty = target[0] + 210, target[1] + 21
+        if not (same_clients() and focused(tab) and title(tab) == nonce
+                and visible(a) and visible(b) and b"blank-A" in title(a)
+                and prop(tab, "_AEROGRID_WINDOW_LIFETIME") == token
+                and frame(tab) == source and frame(a) == target and title(b) == control_title
+                and sorted((source, target, frame(b))) == [(i * 640, 0, 640, 1080) for i in range(3)]):
+            raise RuntimeError("merge source changed")
+        print("merge XID", tab.id, "source", source, "target", target)
+        xtest.fake_input(x, X.MotionNotify, x=sx, y=sy)
+        pointer_at(sx, sy)
+        xtest.fake_input(x, X.ButtonPress, 1, time=80)
+        try:
+            pointer_at(sx, sy, held=True)
+            # The control may be between these tiles. Cross below the tab
+            # strips and only approach the original browser's strip from below.
+            for ex, ey, steps in ((sx - 24, sy, 6), (sx - 24, 160, 16),
+                                  (tx, 160, 64), (tx, ty, 24)):
+                for i in range(1, steps + 1):
+                    xtest.fake_input(x, X.MotionNotify, x=sx + (ex - sx) * i // steps,
+                                     y=sy + (ey - sy) * i // steps, time=16)
+                pointer_at(ex, ey, held=True)
+                sx, sy = ex, ey
+        finally:
+            xtest.fake_input(x, X.ButtonRelease, 1)
+            x.sync()
+
+        def merged():
+            return original_pair() and title(b) == control_title and title(a) == nonce
+
+        def original():
+            return original_pair() and title(b) == control_title and b"blank-A" in title(a)
+
+        try:
+            wait("merged tab focused on original A, split restored", merged, samples=4)
+        except RuntimeError:
+            for w in clients():
+                try:
+                    print("merge client", w.id, frame(w), "focused", focused(w),
+                          "merged title", title(w) == nonce, "A title", b"blank-A" in title(w))
+                except (error.BadWindow, error.BadDrawable):
+                    print("vanished merge client", w.id)
+            raise
+        key("Control_L", "Page_Up")
+        wait("original tab beside merged tab", original, samples=3)
+        key("Control_L", "Page_Down")
+        wait("merged document title round trip", merged, samples=3)
+        key("Control_L", "w")
+        wait("merged tab closed, original pair intact", original, samples=3)
 
     def tabs(detach=False):
         key("Control_L", "t")
         if detach:
-            drag_tab(wait("new tab ready for drag", lambda: original_pair()
-                          and (name := title(a)) and b"blank-A" not in name and name, samples=6))
+            detached = drag_tab(wait("new tab ready for drag", lambda: original_pair()
+                                     and (name := title(a)) and b"blank-A" not in name and name,
+                                     samples=6))
         else:
             wait("new tab", lambda: focused(a) and (name := title(a)) and b"blank-A" not in name)
         key("Control_L", "w")
         if detach:
             wait("detached window closed", lambda: original_pair() and b"blank-A" in title(a))
         wait("original tab", lambda: focused(a) and b"blank-A" in title(a))
+        if detach:
+            return detached
 
     if args.browser == "chromium":
         tabs()
-    tabs(detach=True)
+    closed = tabs(detach=True)
+    merge_back(closed)
     key("Control_L", "o")
     dialog = wait("file chooser", lambda: split() and discover(
         lambda w: prop(w, "WM_TRANSIENT_FOR") == [a.id] and focused(w)))

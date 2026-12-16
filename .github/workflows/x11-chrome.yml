@@ -34,7 +34,7 @@ jobs:
         with:
           toolchain: stable
       - run: cargo build --locked --bin aerospaced
-      - name: Verify focus, tab detachment, chooser, workspace remaps and watchdog recovery
+      - name: Verify focus, tab detachment and merge, chooser, workspace remaps and watchdog recovery
         timeout-minutes: 4
         # The harness creates authenticated Xvfb, a session bus and fresh profiles.
         # Use the browser executable directly so the UI PID belongs to the harness.
