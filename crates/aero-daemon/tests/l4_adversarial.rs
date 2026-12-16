@@ -67,10 +67,7 @@ struct L4Harness {
 
 impl L4Harness {
     async fn execute(&self, packet: aero_daemon::DispatchedPlanPacket) -> Vec<ApplyOutcome> {
-        self.coordinator
-            .clone()
-            .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
-            .await
+        self.coordinator.clone().execute_packet_async(packet).await
     }
 
     fn next_hide(&mut self) -> aero_daemon::DispatchedPlanPacket {
@@ -916,6 +913,98 @@ mod late_wal {
 }
 
 #[tokio::test(start_paused = true)]
+async fn gnome_warp_during_wal_requires_fresh_hide_authorization()
+-> Result<(), Box<dyn std::error::Error>> {
+    for action in ["warp", "reverse", "replace", "survive"] {
+        let tmp = tempfile::tempdir()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let gate = Arc::new(late_wal::Gate {
+            disk: aero_daemon::DiskWalWriter::new(tmp.path().join("state/recovery.json")),
+            fail_first: false.into(),
+            entered: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(Some(rx)),
+            finished: tokio::sync::Notify::new(),
+        });
+        let mut h = L4Harness::with_writer(
+            "config-version = 2",
+            TargetProfile::LinuxGnome,
+            false,
+            false,
+            Some(gate.clone()),
+        );
+        h.spawn_window(10, 100, "Editor");
+        h.spawn_window(20, 100, "Terminal");
+        h.run_ipc_sync(&["workspace", "2"]);
+        let p = h.next_hide();
+        let seq = p.plan.wal_seq;
+        assert_eq!(p.plan.hides.len(), 2);
+        let task = tokio::spawn(
+            h.coordinator
+                .clone()
+                .execute_plan_async(p.plan, p.monitors, p.now_ms),
+        );
+        gate.entered.notified().await;
+        h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+        let warp = h.brain.take_pending_async_plans().pop().ok_or("no warp")?;
+        assert!(warp.plan.warp_pointer.is_some());
+        if action == "reverse" {
+            h.run_ipc_sync(&["workspace", "1"]);
+        } else if matches!(action, "replace" | "survive") {
+            let at = h.clock.advance_ms(1);
+            let live = if action == "survive" {
+                vec![test_window(10, 100, "Editor")]
+            } else {
+                vec![]
+            };
+            reconnect_bridge(
+                &mut h.brain,
+                test_monitor("m1", 0, 1920, 1080, 1.0),
+                live,
+                at,
+            );
+        }
+        tx.send(())?;
+        assert_eq!(task.await?, []);
+        for id in [10, 20] {
+            assert!(!h.backend.is_hidden(PlatformWindowHandle(id)));
+        }
+        let epoch = warp.plan.topology_epoch;
+        assert_eq!(h.execute(warp).await, []);
+        if action != "warp" {
+            assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+            assert!(!h.backend.is_hidden(PlatformWindowHandle(20)));
+        }
+        for p in h.brain.take_pending_async_plans() {
+            if action == "survive" {
+                assert!(p.plan.topology_epoch > epoch);
+                assert!(
+                    p.plan
+                        .hides
+                        .iter()
+                        .all(|op| op.handle == PlatformWindowHandle(10))
+                );
+            } else {
+                assert_eq!(p.plan.hides, []);
+            }
+            assert_eq!(h.execute(p).await, []);
+        }
+        h.brain.drain_all(h.clock.advance_ms(2000));
+        for id in [10, 20] {
+            let handle = PlatformWindowHandle(id);
+            let hidden = action == "warp" || (action == "survive" && id == 10);
+            assert_eq!(h.brain.is_window_hidden(handle), hidden);
+            assert_eq!(h.backend.is_hidden(handle), hidden);
+        }
+        if action == "warp" {
+            let wal = aero_daemon::read_and_verify_wal(gate.disk.path())?.ok_or("no WAL")?;
+            assert!(wal.payload.wal_seq > seq);
+            assert_eq!(wal.payload.entries.len(), 2);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn gnome_late_wal_publication_cannot_authorize_stage_b()
 -> Result<(), Box<dyn std::error::Error>> {
     use aero_daemon::{DiskWalWriter, read_and_verify_wal};
@@ -1200,6 +1289,234 @@ async fn gnome_wal_retry_rechecks_lifecycle_and_bridge_epoch() {
         }
         assert_eq!(h.backend.is_hidden(handle), action == "refresh");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gnome_warp_after_stage_a_does_not_replay_unhide() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let gate = Arc::new(late_wal::Gate {
+        disk: aero_daemon::DiskWalWriter::new(tmp.path().join("state/recovery.json")),
+        fail_first: false.into(),
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(None),
+        finished: tokio::sync::Notify::new(),
+    });
+    let mut h = L4Harness::with_writer(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+        Some(gate.clone()),
+    );
+    h.spawn_window(10, 100, "Editor");
+    h.run_ipc_sync(&["workspace", "2"]);
+    let first = h.next_hide();
+    assert_eq!(h.execute(first).await, []);
+    h.spawn_window(20, 200, "Terminal");
+    for p in h.brain.take_pending_async_plans() {
+        assert_eq!(h.execute(p).await, []);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    *gate.release.lock().map_err(|_| "gate")? = Some(rx);
+    h.run_ipc_sync(&["workspace", "1"]);
+    let p = h.next_hide();
+    let task = tokio::spawn(
+        h.coordinator
+            .clone()
+            .execute_plan_async(p.plan, p.monitors, p.now_ms),
+    );
+    gate.entered.notified().await;
+    assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+    let incoming = h.last_unhide();
+    h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+    let warp = h.next_hide();
+    tx.send(())?;
+    assert_eq!(task.await?, []);
+    assert_eq!(h.execute(warp).await, []);
+    assert!(h.backend.is_hidden(PlatformWindowHandle(20)));
+    let shows = h.backend.dispatches().into_iter().filter(|d| matches!(d,
+        MockDispatch::ShowAndMove { ops, .. } if ops.iter().any(|op| op.handle == PlatformWindowHandle(10) && op.unhide)
+    )).count();
+    assert_eq!(shows, 1);
+    h.report_frame(&incoming, incoming.target_rect);
+    h.brain.drain_all(h.clock.advance_ms(2000));
+    for packet in h.brain.take_pending_async_plans() {
+        assert!(
+            !packet
+                .plan
+                .show_and_move
+                .iter()
+                .any(|op| op.handle == incoming.handle)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gnome_superseded_mixed_packet_restores_incoming_tile() {
+    for destroy in [true, false] {
+        let mut h = L4Harness::with_execution(
+            "config-version = 2",
+            TargetProfile::LinuxGnome,
+            false,
+            false,
+        );
+        let incoming = PlatformWindowHandle(10);
+        let outgoing = PlatformWindowHandle(20);
+        h.spawn_window(10, 100, "Editor");
+        h.run_ipc_sync(&["workspace", "2"]);
+        let first = h.next_hide();
+        assert_eq!(h.execute(first).await, []);
+        assert!(h.backend.is_hidden(incoming));
+        h.spawn_window(20, 200, "Terminal");
+        for p in h.brain.take_pending_async_plans() {
+            assert_eq!(h.execute(p).await, []);
+        }
+        h.run_ipc_sync(&["workspace", "1"]);
+        let mixed = h.next_hide();
+        assert!(
+            mixed
+                .plan
+                .show_and_move
+                .iter()
+                .any(|op| op.handle == incoming && op.unhide)
+        );
+        if destroy {
+            let at = h.clock.advance_ms(1);
+            h.brain.push_platform_event(PlatformEvent::WindowDestroyed {
+                handle: outgoing,
+                at,
+            });
+            h.brain.drain_all(at);
+        } else {
+            h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+        }
+        assert_eq!(h.execute(mixed).await, []);
+        assert!(h.backend.is_hidden(incoming));
+        for p in h.brain.take_pending_async_plans() {
+            assert_eq!(h.execute(p).await, []);
+        }
+        assert!(!h.backend.is_hidden(incoming), "destroy={destroy}");
+        assert_eq!(h.backend.is_hidden(outgoing), !destroy);
+        assert!(
+            h.coordinator
+                .current_recovery_entries()
+                .iter()
+                .all(|entry| entry.handle != incoming)
+        );
+    }
+}
+
+#[tokio::test]
+async fn gnome_only_renews_unconfirmed_survivors() {
+    let mut h = L4Harness::with_execution(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+    );
+    for id in [10, 20, 30] {
+        h.spawn_window(id, 100, "Editor");
+    }
+    h.run_ipc_sync(&["workspace", "2"]);
+    let first = h.next_hide();
+    let tx_gen = first.plan.hides[0].tx_gen;
+    assert_eq!(h.execute(first).await, []);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Hidden {
+            handle: PlatformWindowHandle(10),
+            tx_gen,
+        },
+        at,
+    });
+    h.brain.drain_all(at);
+    h.run_ipc_sync(&["workspace", "2"]);
+    assert!(h.brain.take_pending_async_plans().is_empty());
+    h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+    let pending = h.next_hide();
+    assert_eq!(pending.plan.hides.len(), 2);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowStateChanged {
+            handle: PlatformWindowHandle(20),
+            is_native_fullscreen: None,
+            is_minimized: Some(true),
+            is_app_hidden: None,
+            at,
+        });
+    h.brain.drain_all(at);
+    assert_eq!(h.execute(pending).await, []);
+    let survivor = h.next_hide();
+    assert_eq!(survivor.plan.hides.len(), 1);
+    assert_eq!(survivor.plan.hides[0].handle, PlatformWindowHandle(30));
+    assert_eq!(h.execute(survivor).await, []);
+    h.run_ipc_sync(&["enable", "off"]);
+    for p in h.brain.take_pending_async_plans() {
+        assert_eq!(h.execute(p).await, []);
+    }
+    for id in [10, 20, 30] {
+        assert_eq!(h.backend.is_hidden(PlatformWindowHandle(id)), id == 20);
+    }
+}
+
+#[tokio::test]
+async fn gnome_failed_renewal_preserves_ownership_and_spent_retry() {
+    let mut h = L4Harness::with_execution(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+    );
+    let handle = PlatformWindowHandle(10);
+    h.spawn_window(10, 100, "Editor");
+    h.run_ipc_sync(&["workspace", "2"]);
+    let first = h.next_hide();
+    let tx_gen = first.plan.hides[0].tx_gen;
+    assert_eq!(h.execute(first).await, []);
+    assert!(h.backend.is_hidden(handle));
+    h.wal.fail_next_writes(2, "storage unavailable");
+    for attempt in 0..2 {
+        if attempt == 1 {
+            h.brain.drain_all(h.clock.advance_ms(100));
+            let retry = h.next_hide();
+            h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+            assert_eq!(h.execute(retry).await, []);
+        } else {
+            h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+            let at = h.clock.advance_ms(1);
+            h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::Hidden { handle, tx_gen },
+                at,
+            });
+            h.brain.drain_all(at);
+        }
+        let renewal = h.next_hide();
+        let failures = h.execute(renewal).await;
+        assert!(matches!(
+            failures.as_slice(),
+            [ApplyOutcome::WalFailed { .. }]
+        ));
+        let at = h.clock.advance_ms(1);
+        for outcome in failures {
+            h.brain
+                .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+        }
+        h.brain.drain_all(at);
+        assert!(h.brain.is_window_hidden(handle));
+    }
+    h.brain.drain_all(h.clock.advance_ms(2000));
+    h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+    for p in h.brain.take_pending_async_plans() {
+        assert_eq!(p.plan.hides, []);
+        assert_eq!(h.execute(p).await, []);
+    }
+    h.run_ipc_sync(&["enable", "off"]);
+    for p in h.brain.take_pending_async_plans() {
+        assert_eq!(h.execute(p).await, []);
+    }
+    assert!(!h.backend.is_hidden(handle));
 }
 
 #[tokio::test]
