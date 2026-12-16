@@ -6,7 +6,8 @@ Run from the repository root on Linux with Xvfb and XTEST:
 cargo test --release -p aero-daemon --test l5_linux_x11_e2e plan_reversal
 ```
 
-Each case owns a fresh Xvfb display, daemon, watchdog, socket and journal.
+The six workspace reversal cases each own a fresh Xvfb display, daemon,
+watchdog, socket and journal.
 The client grabs the server while two tiles are hidden on workspace 1 and
 a control fills workspace 2. It requests workspace 1 over IPC, then waits
 for a verified journal containing all three clients. This fences native
@@ -28,7 +29,28 @@ destroyed client. Each case sends SIGKILL and requires the watchdog to
 remove the journal, restore hidden survivors and leave native minimization
 intact.
 
-## Linux verification, 2026-12-16
+## Minimize and focus handoffs (#136, #146, #149, #155)
+
+The additional cases use a private Xvfb display with either a daemon or a
+direct backend event sink. A sibling configure proves that the worker ran a
+stale show batch after a client minimized. Client and RPC crash tests block
+journal pruning, kill the daemon, and check that the watchdog respects the
+new lifetime. The focus test observes native event order, not just the final
+focus: parking must precede the outgoing unmap. The drag test interrupts a
+real move while the button remains held.
+
+For deterministic journal failures and delayed coordinator receipts, run:
+
+```sh
+cargo test --locked -p aero-daemon --test l4_adversarial x11_retirement
+```
+
+Check that an earlier lifetime blocks only its own successor while retirement
+is outstanding. A fresh solve must still pass the journal gate and respect
+the retry deadlines of unrelated clients. A dropped final receipt is not
+proof that the old journal entry was removed.
+
+## Initial Linux verification, 2026-12-16
 
 On `2c2512c` plus the test module, `cargo xtask check`, `cargo xtask security`
 and `cargo machete` passed. Security ran cargo-deny and Opengrep; cargo-audit,

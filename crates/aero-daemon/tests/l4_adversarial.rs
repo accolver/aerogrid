@@ -1634,6 +1634,12 @@ fn x11_minimize_restore_survives_superseding_activation() {
 
 #[test]
 fn x11_retirement_releases_current_hide_without_a_command() {
+    for end in ["release", "exhaust", "repeat", "reverse", "disable"] {
+        check_retirement_release(end);
+    }
+}
+
+fn check_retirement_release(end: &str) {
     let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxX11, false);
     let handle = PlatformWindowHandle(10);
     let at = h.clock.advance_ms(1);
@@ -1646,7 +1652,8 @@ fn x11_retirement_releases_current_hide_without_a_command() {
     h.brain.drain_all(at);
     assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
     assert!(h.backend.is_hidden(handle));
-    h.wal.fail_next_prunes(2, "transient retirement failure");
+    h.wal
+        .fail_next_prunes(if end == "exhaust" { 3 } else { 2 }, "retirement failure");
     let at = h.clock.advance_ms(1);
     h.brain.push_platform_event(PlatformEvent::X11Minimized {
         handle,
@@ -1655,6 +1662,17 @@ fn x11_retirement_releases_current_hide_without_a_command() {
         at,
     });
     h.brain.drain_all(at);
+    if end == "repeat" {
+        // B has no journal entry. Its successful retirement must not
+        // release C while A's record is still pending.
+        h.brain.push_platform_event(PlatformEvent::X11Minimized {
+            handle,
+            previous: [2; 4],
+            lifetime: [3; 4],
+            at,
+        });
+        h.brain.drain_all(at);
+    }
     h.brain
         .push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle, at });
     h.brain.drain_all(h.clock.advance_ms(1));
@@ -1678,8 +1696,36 @@ fn x11_retirement_releases_current_hide_without_a_command() {
             Some(aero_platform::HideMethod::X11UnmapMarked([1; 4]))
         );
         assert!(!h.backend.is_hidden(handle));
+        assert!(h.backend.is_hidden(PlatformWindowHandle(20)));
+    }
+    if end == "reverse" {
+        assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    } else if end == "disable" {
+        assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0);
     }
     h.brain.drain_all(h.clock.advance_ms(1));
+    if end == "exhaust" {
+        h.brain.drain_all(h.clock.advance_ms(2000));
+        assert!(!h.backend.is_hidden(handle));
+        assert_eq!(
+            marker(&h),
+            Some(aero_platform::HideMethod::X11UnmapMarked([1; 4]))
+        );
+        assert!(
+            h.brain
+                .wal_warning()
+                .is_some_and(|w| w.contains("unresolved prior X11 lifetime"))
+        );
+        h.brain.world().assert_invariants(true, true);
+        return;
+    }
+    if matches!(end, "reverse" | "disable") {
+        h.brain.drain_all(h.clock.advance_ms(2000));
+        assert!(!h.backend.is_hidden(handle));
+        assert_eq!(marker(&h), None);
+        h.brain.world().assert_invariants(true, true);
+        return;
+    }
     assert!(
         h.backend.is_hidden(handle),
         "retirement stranded the restored client"
@@ -1687,10 +1733,112 @@ fn x11_retirement_releases_current_hide_without_a_command() {
     assert!(h.backend.is_hidden(PlatformWindowHandle(20)));
     assert_eq!(
         marker(&h),
-        Some(aero_platform::HideMethod::X11UnmapMarked([2; 4]))
+        Some(aero_platform::HideMethod::X11UnmapMarked(
+            [if end == "repeat" { 3 } else { 2 }; 4]
+        ))
     );
     assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(2));
     h.brain.world().assert_invariants(true, true);
+}
+
+#[tokio::test]
+async fn x11_retirement_wakeup_preserves_sibling_wal_budget() {
+    use aero_daemon::PendingCoordinatorOp::RetireX11;
+    for exhausted in [false, true] {
+        let mut h =
+            L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+        let handle = PlatformWindowHandle(10);
+        let sibling = PlatformWindowHandle(20);
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::X11WindowCreated {
+                info: Box::new(test_window(10, 100, "Editor")),
+                lifetime: [1; 4],
+                at,
+            });
+        h.brain.drain_all(at);
+        h.brain.push_platform_event(PlatformEvent::X11Minimized {
+            handle,
+            previous: [1; 4],
+            lifetime: [2; 4],
+            at,
+        });
+        h.brain.drain_all(at);
+        h.brain.drain_all(h.clock.advance_ms(100));
+        h.brain.drain_all(h.clock.advance_ms(500));
+        let receipts: Vec<_> = h
+            .brain
+            .take_pending_coordinator_ops()
+            .into_iter()
+            .filter_map(|op| match op {
+                RetireX11(_, ack) => Some(ack),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(receipts.len(), 3);
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle, at });
+        h.brain.drain_all(at);
+        h.spawn_window(20, 200, "Sibling");
+        drop(h.brain.take_pending_async_plans());
+        h.run_ipc_sync(&["workspace", "2"]);
+        for attempt in 0..=usize::from(exhausted) {
+            if attempt == 1 {
+                h.brain.drain_all(h.clock.advance_ms(100));
+            }
+            let packet = h
+                .brain
+                .take_pending_async_plans()
+                .pop()
+                .unwrap_or_else(|| panic!("missing sibling hide"));
+            assert_eq!(packet.plan.hides.len(), 1);
+            assert_eq!(packet.plan.hides[0].handle, sibling);
+            h.wal.fail_next_writes(1, "storage unavailable");
+            let outcomes = Arc::clone(&h.coordinator)
+                .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+                .await;
+            assert!(matches!(&outcomes[..], [ApplyOutcome::WalFailed { .. }]));
+            let at = h.clock.advance_ms(1);
+            for outcome in outcomes {
+                h.brain
+                    .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+            }
+            h.brain.drain_all(at);
+        }
+        drop(receipts);
+        h.brain.drain_all(h.clock.advance_ms(50));
+        let packet = h
+            .brain
+            .take_pending_async_plans()
+            .pop()
+            .unwrap_or_else(|| panic!("missing successor hide"));
+        assert_eq!(
+            packet
+                .plan
+                .hides
+                .iter()
+                .map(|op| op.handle)
+                .collect::<Vec<_>>(),
+            [handle]
+        );
+        assert_eq!(
+            Arc::clone(&h.coordinator)
+                .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+                .await,
+            []
+        );
+        assert!(h.backend.is_hidden(handle));
+        assert!(!h.backend.is_hidden(sibling));
+        h.brain.drain_all(h.clock.advance_ms(50));
+        let due = h.brain.take_pending_async_plans();
+        assert_eq!(
+            due.iter()
+                .any(|p| p.plan.hides.iter().any(|op| op.handle == sibling)),
+            !exhausted
+        );
+        h.brain.world().assert_invariants(true, true);
+    }
 }
 
 #[test]
