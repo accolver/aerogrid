@@ -1256,11 +1256,18 @@ fn disable_snapshot(h: &mut L4Harness, epoch: u64, state: &str) {
 }
 
 async fn hidden_gnome_tiles() -> L4Harness {
-    let mut h = L4Harness::with_execution(
+    hidden_gnome_tiles_with_writer(None).await
+}
+
+async fn hidden_gnome_tiles_with_writer(
+    writer: Option<Arc<dyn aero_daemon::WalWriter>>,
+) -> L4Harness {
+    let mut h = L4Harness::with_writer(
         "config-version = 2",
         TargetProfile::LinuxGnome,
         false,
         false,
+        writer,
     );
     let at = h.clock.advance_ms(1);
     h.brain
@@ -1291,6 +1298,253 @@ async fn hidden_gnome_tiles() -> L4Harness {
         assert!(h.backend.is_hidden(PlatformWindowHandle(id)));
     }
     h
+}
+
+async fn gnome_deferred_rehide(
+    writer: Option<Arc<dyn aero_daemon::WalWriter>>,
+) -> (
+    L4Harness,
+    aero_daemon::DispatchedPlanPacket,
+    Vec<aero_platform::WindowShowMoveOp>,
+) {
+    let mut h = hidden_gnome_tiles_with_writer(writer).await;
+    h.run_ipc_sync(&["workspace", "1"]);
+    let mut shows = Vec::new();
+    for packet in h.brain.take_pending_async_plans() {
+        shows.extend(
+            packet
+                .plan
+                .show_and_move
+                .iter()
+                .filter(|op| op.unhide)
+                .cloned(),
+        );
+        assert_eq!(h.execute(packet).await, []);
+    }
+    assert_eq!(shows.len(), 2);
+    h.run_ipc_sync(&["workspace", "2"]);
+    let packet = h.next_hide();
+    (h, packet, shows)
+}
+
+#[tokio::test]
+async fn gnome_admission_rejected_rehide_keeps_raw_receipts() {
+    for admit_retry in [false, true] {
+        let (mut h, packet, shows) = gnome_deferred_rehide(None).await;
+        let seq = packet.plan.wal_seq;
+        h.backend.set_gnome_queue_full(true);
+        let rejected = h.execute(packet).await;
+        assert_eq!(h.wal.latest().map(|d| d.payload.wal_seq), Some(seq));
+        for op in &shows {
+            assert!(!h.backend.is_hidden(op.handle));
+            h.report_frame(op, op.target_rect);
+        }
+        h.run_disable_queue().await;
+        assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(2));
+        for op in &shows {
+            h.report_gnome_frame(op, 1);
+        }
+        h.run_disable_queue().await;
+        let Some(prune) = h.wal.latest() else {
+            panic!("missing prune")
+        };
+        assert_eq!(prune.payload.entries, []);
+        assert_eq!(h.coordinator.current_recovery_entries(), []);
+        assert!(matches!(
+            rejected.as_slice(),
+            [ApplyOutcome::GnomeHideRejected {
+                cancelled_at_show: false,
+                ..
+            }]
+        ));
+        let at = h.clock.advance_ms(1);
+        for outcome in rejected {
+            h.brain
+                .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+        }
+        h.brain.drain_all(at);
+        h.brain.expire_deadlines(h.clock.advance_ms(99));
+        assert!(h.brain.take_pending_async_plans().is_empty());
+        h.brain.expire_deadlines(h.clock.advance_ms(1));
+        let retry = h.next_hide();
+        assert!(retry.plan.wal_seq > prune.payload.wal_seq);
+        if admit_retry {
+            h.backend.set_gnome_queue_full(false);
+        }
+        let outcomes = h.execute(retry).await;
+        assert_eq!(outcomes.len(), usize::from(!admit_retry));
+        let at = h.clock.advance_ms(1);
+        for outcome in outcomes {
+            h.brain
+                .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+        }
+        h.brain.drain_all(at);
+        for op in &shows {
+            assert_eq!(h.backend.is_hidden(op.handle), admit_retry);
+            h.report_gnome_frame(op, 1);
+        }
+        h.run_disable_queue().await;
+        assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(2));
+        h.brain.expire_deadlines(h.clock.advance_ms(300));
+        assert!(
+            h.brain
+                .take_pending_async_plans()
+                .iter()
+                .all(|p| p.plan.hides.is_empty())
+        );
+    }
+}
+
+#[tokio::test]
+async fn gnome_admission_prune_before_delayed_hide() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let disk = Arc::new(aero_daemon::DiskWalWriter::new(
+        tmp.path().join("state/recovery.json"),
+    ));
+    let (mut h, packet, shows) = gnome_deferred_rehide(Some(disk.clone())).await;
+    for op in &shows {
+        h.report_gnome_frame(op, 1);
+    }
+    h.run_disable_queue().await;
+    let pruned = aero_daemon::read_and_verify_wal(disk.path())?.ok_or("missing WAL")?;
+    assert_eq!(pruned.payload.entries, []);
+    assert!(pruned.payload.wal_seq > packet.plan.wal_seq);
+    let outcomes = h.execute(packet).await;
+    for op in shows {
+        assert!(
+            !h.backend.is_hidden(op.handle),
+            "hide without recovery after newer prune"
+        );
+    }
+    assert!(matches!(
+        outcomes.as_slice(),
+        [ApplyOutcome::WalFailed { .. }]
+    ));
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gnome_admission_first_hide_rollback_after_mixed_pressure() {
+    let mut h = hidden_gnome_tiles().await;
+    h.spawn_window(30, 300, "Browser");
+    h.run_disable_queue().await;
+    h.run_ipc_sync(&["workspace", "1"]);
+    h.backend.set_gnome_queue_full(true);
+    let outgoing = PlatformWindowHandle(30);
+    for _ in 0..2 {
+        let packet = h.next_hide();
+        assert!(packet.plan.show_and_move.iter().any(|op| op.unhide));
+        let rejected = h.execute(packet).await;
+        assert_eq!(rejected.len(), 1);
+        let at = h.clock.advance_ms(1);
+        for outcome in rejected {
+            h.brain
+                .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+        }
+        h.brain.drain_all(at);
+        assert!(!h.backend.is_hidden(outgoing));
+        assert!(!h.brain.is_window_hidden(outgoing));
+        assert!(!matches!(
+            h.brain.geometry_fsm().state(outgoing),
+            Some(GeometryState::Hidden { .. })
+        ));
+        h.brain.expire_deadlines(h.clock.advance_ms(101));
+    }
+    assert!(
+        h.brain
+            .take_pending_async_plans()
+            .iter()
+            .all(|p| p.plan.hides.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn gnome_admission_mixed_rejection_and_lock() {
+    for lock in [true, false] {
+        let mut h = hidden_gnome_tiles().await;
+        h.spawn_window(30, 300, "Browser");
+        h.run_disable_queue().await;
+        h.run_ipc_sync(&["workspace", "1"]);
+        let packet = h.next_hide();
+        assert_eq!(packet.plan.hides.len(), 1);
+        assert!(packet.plan.show_and_move.iter().any(|op| op.unhide));
+        h.backend.set_gnome_queue_full(true);
+        let outcomes = h.execute(packet).await;
+        assert!(matches!(
+            outcomes.as_slice(),
+            [ApplyOutcome::GnomeHideRejected {
+                cancelled_at_show: true,
+                ..
+            }]
+        ));
+        h.backend.set_gnome_queue_full(false);
+        let at = h.clock.advance_ms(1);
+        if lock {
+            h.brain
+                .push_platform_event(PlatformEvent::SessionLocked { at });
+        }
+        for outcome in outcomes {
+            h.brain
+                .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+        }
+        h.brain.drain_all(at);
+        h.brain.expire_deadlines(h.clock.advance_ms(101));
+        if lock {
+            assert!(h.brain.take_pending_async_plans().is_empty());
+            let at = h.clock.advance_ms(1);
+            h.brain
+                .push_platform_event(PlatformEvent::SessionUnlocked { at });
+            h.brain.drain_all(at);
+            h.brain.drain_all(h.clock.advance_ms(1000));
+            assert!(h.brain.take_pending_async_plans().is_empty());
+            h.brain.drain_all(h.clock.advance_ms(1501));
+        }
+        let retry = h.next_hide();
+        assert_eq!(retry.plan.hides[0].handle, PlatformWindowHandle(30));
+        assert_eq!(h.execute(retry).await, []);
+        assert!(h.backend.is_hidden(PlatformWindowHandle(30)));
+        for id in [10, 20] {
+            assert!(
+                !h.backend.is_hidden(PlatformWindowHandle(id)),
+                "lock={lock}, id={id}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn gnome_admission_stale_prune_does_not_release_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let disk = Arc::new(aero_daemon::DiskWalWriter::new(
+        tmp.path().join("state/recovery.json"),
+    ));
+    let (mut h, packet, shows) = gnome_deferred_rehide(Some(disk.clone())).await;
+    h.backend.set_gnome_queue_full(true);
+    let _ = h.execute(packet).await;
+    for op in &shows {
+        h.report_gnome_frame(op, 1);
+    }
+    let mut ops = h.brain.take_pending_coordinator_ops();
+    assert_eq!(ops.len(), 2);
+    for op in ops.drain(..).rev() {
+        let aero_daemon::PendingCoordinatorOp::ConfirmShow(receipt) = op else {
+            panic!("expected only raw receipts");
+        };
+        h.coordinator.clone().confirm_show_async(receipt).await;
+    }
+    let doc = aero_daemon::read_and_verify_wal(disk.path())?.ok_or("missing WAL")?;
+    assert_eq!(doc.payload.entries.len(), 1);
+    assert_eq!(doc.payload.entries[0].handle, shows[0].handle);
+    assert_eq!(
+        h.coordinator.current_recovery_entries(),
+        doc.payload.entries
+    );
+    h.report_gnome_frame(&shows[0], 1);
+    h.run_disable_queue().await;
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    Ok(())
 }
 
 async fn queued_gnome_disable() -> L4Harness {

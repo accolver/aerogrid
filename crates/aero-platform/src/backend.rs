@@ -322,6 +322,12 @@ pub enum ApplyOutcome {
         handle: PlatformWindowHandle,
         tx_gen: u64,
     },
+    /// No hide was admitted. The WAL may already have been published.
+    GnomeHideRejected {
+        plan_id: u64,
+        epoch: u64,
+        cancelled_at_show: bool,
+    },
     WalFailed {
         plan_id: u64,
         wal_seq: u64,
@@ -828,6 +834,7 @@ pub mod mock {
     #[derive(Debug, Default)]
     struct MockState {
         gnome_epoch: Option<u64>,
+        gnome_queue_full: bool,
         dispatches: Vec<MockDispatch>,
         observed_rects: BTreeMap<PlatformWindowHandle, Rect>,
         hidden: BTreeMap<PlatformWindowHandle, bool>,
@@ -866,6 +873,11 @@ pub mod mock {
         pub fn set_gnome_epoch(&self, epoch: u64) {
             if let Ok(mut state) = self.state.lock() {
                 state.gnome_epoch = Some(epoch);
+            }
+        }
+        pub fn set_gnome_queue_full(&self, full: bool) {
+            if let Ok(mut state) = self.state.lock() {
+                state.gnome_queue_full = full;
             }
         }
         pub fn new(capabilities: BackendCapabilities) -> Self {
@@ -952,11 +964,9 @@ pub mod mock {
             {
                 hook();
             }
-            if !self
-                .state
-                .lock()
-                .is_ok_and(|state| state.gnome_epoch.is_none_or(|e| e == epoch))
-            {
+            if !self.state.lock().is_ok_and(|state| {
+                !state.gnome_queue_full && state.gnome_epoch.is_none_or(|e| e == epoch)
+            }) {
                 return false;
             }
             if !admit() {
@@ -974,11 +984,9 @@ pub mod mock {
             focus: Option<FocusOp>,
             admit: &dyn Fn() -> bool,
         ) -> bool {
-            if !self
-                .state
-                .lock()
-                .is_ok_and(|state| state.gnome_epoch.is_none_or(|e| e == epoch))
-            {
+            if !self.state.lock().is_ok_and(|state| {
+                !state.gnome_queue_full && state.gnome_epoch.is_none_or(|e| e == epoch)
+            }) {
                 return false;
             }
             if !admit() {

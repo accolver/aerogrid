@@ -1288,7 +1288,13 @@ impl DaemonBrain {
                 .is_some_and(|at| self.now >= at)
         {
             self.gnome_retries.refresh_deadline = None;
-            if !self.enabled && !self.gnome_retries.obligations.is_empty() {
+            if !self.enabled
+                && self
+                    .gnome_retries
+                    .obligations
+                    .keys()
+                    .any(|&h| self.tracks_gnome_hide(h))
+            {
                 self.backend.request_full_refresh(self.topology_epoch);
             }
         }
@@ -1960,7 +1966,9 @@ impl DaemonBrain {
                     now_ms: self.now.0 / 1_000,
                 },
             ));
-        self.gnome_retries.obligations.remove(&handle);
+        // Confirmation may still lose to an admitted hide or a failed prune.
+        // Restore dispatch and snapshot reconciliation consult committed
+        // ownership, so a successful prune disables replay automatically.
     }
 
     fn reconcile_disable_snapshot(
@@ -2518,7 +2526,13 @@ impl DaemonBrain {
             return;
         }
         let was_hidden = self.hidden_handles.remove(&old_handle);
-        if self.gnome_retries.obligations.remove(&old_handle).is_some() {
+        if self.gnome_retries.obligations.remove(&old_handle).is_some()
+            && self.world.window_by_handle(new_handle).is_some_and(|wk| {
+                let win = &self.world.windows()[wk];
+                self.coordinator
+                    .tracks_wayland_hide(old_handle, win.pid, win.process_start_time)
+            })
+        {
             self.fence_gnome_hides();
             self.gnome_retries
                 .obligations
@@ -3364,6 +3378,9 @@ impl DaemonBrain {
                     self.publish_state_diff_events();
                 }
             }
+            ApplyOutcome::GnomeHideRejected { plan_id, epoch, .. } => {
+                self.rejected_gnome_hides(plan_id, epoch);
+            }
             ApplyOutcome::WalFailed {
                 plan_id,
                 wal_seq,
@@ -3438,7 +3455,28 @@ impl DaemonBrain {
         }
     }
 
-    /// A WAL failure aborts this hide but does not discharge previous ownership.
+    fn rejected_gnome_hides(&mut self, plan_id: u64, epoch: u64) {
+        if !self.enabled || self.gnome_retry_frozen() || self.gnome_retries.epoch != Some(epoch) {
+            return;
+        }
+        let Some(handles) = self.plan_hidden_handles.remove(&plan_id) else {
+            return;
+        };
+        for handle in handles {
+            if self.handle_last_plan_id.get(&handle) == Some(&plan_id)
+                && matches!(
+                    self.gnome_retries.pending.get(&handle),
+                    Some(PendingGnomeHide::InFlight(_))
+                )
+                && !self.keep_prior_hide(handle)
+            {
+                self.hidden_handles.remove(&handle);
+                self.geometry_fsm.remove_handle(handle);
+            }
+        }
+    }
+
+    /// A failed hide does not discharge previous ownership.
     fn keep_prior_hide(&mut self, handle: PlatformWindowHandle) -> bool {
         if self.async_gnome() {
             self.gnome_retries.pending.remove(&handle);
@@ -6024,7 +6062,9 @@ const fn outcome_handle(outcome: &ApplyOutcome) -> Option<PlatformWindowHandle> 
         | ApplyOutcome::WindowGone { handle, .. }
         | ApplyOutcome::AccessDenied { handle, .. } => Some(*handle),
         ApplyOutcome::HandleRemapped { new_handle, .. } => Some(*new_handle),
-        ApplyOutcome::FocusApplied { .. } | ApplyOutcome::WalFailed { .. } => None,
+        ApplyOutcome::FocusApplied { .. }
+        | ApplyOutcome::WalFailed { .. }
+        | ApplyOutcome::GnomeHideRejected { .. } => None,
     }
 }
 
