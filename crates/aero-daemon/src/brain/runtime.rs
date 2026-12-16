@@ -173,17 +173,25 @@ impl DaemonHandle {
     /// silently dropped under burst load, while high-rate coalescable pointer/geometry noise uses
     /// non-blocking `try_send` (`H5`).
     pub fn send_platform_event_from_os_thread(&self, event: PlatformEvent) {
+        self.send_from_worker(event, || {});
+    }
+
+    fn send_from_worker(&self, event: PlatformEvent, on_full: impl FnOnce()) {
         match event {
             PlatformEvent::PointerMoved { .. }
             | PlatformEvent::WindowGeometryObserved { .. }
             | PlatformEvent::ExternalDesktopSwitchRequested { .. }
             | PlatformEvent::ExternalMoveWindowToDesktopRequested { .. }
-            | PlatformEvent::ExternalCloseWindowRequested { .. }
-            | PlatformEvent::ExternalActivateWindowRequested { .. } => {
+            | PlatformEvent::ExternalCloseWindowRequested { .. } => {
                 let _ = self.tx.try_send(ActorMsg::PlatformEvent(event));
             }
             causal => {
-                let _ = self.tx.blocking_send(ActorMsg::PlatformEvent(causal));
+                if let Err(mpsc::error::TrySendError::Full(msg)) =
+                    self.tx.try_send(ActorMsg::PlatformEvent(causal))
+                {
+                    on_full();
+                    let _ = self.tx.blocking_send(msg);
+                }
             }
         }
     }
@@ -727,6 +735,11 @@ async fn run_coordinator_worker(
 ) {
     while let Some(op) = rx.recv().await {
         match op {
+            PendingCoordinatorOp::RetireX11(receipt, ack) => {
+                Arc::clone(&coordinator)
+                    .retire_async(receipt, Some(ack))
+                    .await;
+            }
             PendingCoordinatorOp::ConfirmDestroy(receipt) => {
                 Arc::clone(&coordinator)
                     .confirm_destroy_async(receipt)
@@ -1266,6 +1279,93 @@ impl FifoPlatformEventSink {
 #[cfg(test)]
 mod fifo_sink_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn x11_full_coordinator_does_not_acknowledge_lost_retirement() {
+        use crate::coordinator::RetirementReceipt;
+        let (tx, rx) = mpsc::channel(1);
+        let dispatcher = CoordinatorDispatcher { tx };
+        let receipt = RetirementReceipt {
+            handle: aero_platform::PlatformWindowHandle(10),
+            lifetime: Some([1; 4]),
+            pid: 100,
+            start: 1100,
+            wal_seq: 1,
+            monitors: vec![],
+            now_ms: 0,
+        };
+        let backend = Arc::new(aero_platform::mock::MockPlatformBackend::new(
+            aero_platform::BackendCapabilities::empty(),
+        ));
+        let coord = Arc::new(PlanCoordinator::new(
+            backend,
+            Arc::new(crate::FaultWalWriter::new()),
+            crate::PlanCoordinatorConfig::default(),
+        ));
+        let (feedback, _rx) = mpsc::channel(1);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        dispatcher.enqueue(PendingCoordinatorOp::ConfirmDestroy(receipt.clone()));
+        dispatcher.enqueue(PendingCoordinatorOp::RetireX11(
+            receipt.clone(),
+            Arc::clone(&done),
+        ));
+        assert_eq!(Arc::strong_count(&done), 1);
+        let worker = tokio::spawn(run_coordinator_worker(coord, rx, feedback, Instant::now()));
+        assert!(dispatcher.tx.reserve().await.is_ok());
+        assert!(!done.load(Ordering::Acquire));
+        dispatcher.enqueue(PendingCoordinatorOp::RetireX11(receipt, Arc::clone(&done)));
+        drop(dispatcher);
+        assert!(worker.await.is_ok());
+        assert!(done.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn x11_causal_handoffs_and_restore_survive_full_actor_inbox() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = DaemonHandle {
+            tx,
+            next_request_id: Arc::new(AtomicU64::new(1)),
+            hub: SubscriberHub::new(),
+            shutdown_tx: watch::channel(false).0,
+        };
+        let window = aero_platform::PlatformWindowHandle(10);
+        let at = SimInstant(1);
+        let events = [
+            PlatformEvent::X11Minimized {
+                handle: window,
+                previous: [1; 4],
+                lifetime: [2; 4],
+                at,
+            },
+            PlatformEvent::X11Minimized {
+                handle: window,
+                previous: [2; 4],
+                lifetime: [3; 4],
+                at,
+            },
+            PlatformEvent::ExternalActivateWindowRequested { handle: window, at },
+        ];
+        handle.send_platform_event_from_os_thread(PlatformEvent::SessionUnlocked { at });
+        let pending = events.clone();
+        let (blocked, mut admission) = mpsc::channel(1);
+        let writer = tokio::task::spawn_blocking(move || {
+            for event in pending {
+                handle.send_from_worker(event, || {
+                    assert!(blocked.try_send(()).is_ok());
+                });
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut expected = PlatformEvent::SessionUnlocked { at };
+            for event in events {
+                assert_eq!(admission.recv().await, Some(()));
+                assert!(matches!(rx.recv().await, Some(ActorMsg::PlatformEvent(actual)) if actual == expected));
+                expected = event;
+            }
+            assert!(matches!(rx.recv().await, Some(ActorMsg::PlatformEvent(actual)) if actual == expected));
+            assert!(writer.await.is_ok());
+        }).await.unwrap_or_else(|_| panic!("worker delivery stalled"));
+    }
 
     #[test]
     fn mac_repeat_cannot_evict_session_lock() {

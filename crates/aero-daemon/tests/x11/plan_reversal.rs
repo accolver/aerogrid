@@ -81,6 +81,158 @@ fn defer_map(conn: &RustConnection, root: Window, atoms: &X11Atoms, win: Window)
 }
 
 #[tokio::test]
+async fn minimize_dock_reclassification_cannot_bypass_ownership() {
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    wait_for_socket(&sock).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let win = normal(&conn, root, &atoms, "Changing type");
+    assert!(poll_until(TIMEOUT, || read_input_focus(&conn) == win).await);
+    command(&sock, &["workspace", "2"]);
+    let other = normal(&conn, root, &atoms, "Control");
+    let hidden = || {
+        observed_visibility(&conn, &atoms, win) == Some(false)
+            && journal_matches_hidden(&wal, daemon.pid(), &[win])
+            && read_input_focus(&conn) == other
+    };
+    assert!(poll_until(TIMEOUT, hidden).await);
+    assert!(
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM,
+            &[atoms._NET_WM_WINDOW_TYPE_DOCK]
+        )
+        .is_ok()
+    );
+    assert!(conn.map_window(win).is_ok_and(|c| c.check().is_ok()));
+    command(&sock, &["debug-windows"]);
+    assert!(hidden());
+    daemon.send_sigterm();
+    assert!(poll_until(TIMEOUT, || daemon.try_wait().is_some_and(|s| s.success())).await);
+}
+
+#[tokio::test]
+async fn minimize_quarantine_blocks_client_mutations() {
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    wait_for_socket(&sock).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let win = normal(&conn, root, &atoms, "Floating");
+    assert!(poll_until(TIMEOUT, || read_input_focus(&conn) == win).await);
+    command(&sock, &["layout", "floating"]);
+    command(&sock, &["debug-windows"]);
+    let sentinel = normal(&conn, root, &atoms, "Sentinel");
+    assert!(poll_until(TIMEOUT, || read_input_focus(&conn) == sentinel).await);
+    let before = read_geom(&conn, win);
+    assert!(
+        conn.delete_property(win, atoms._AEROGRID_WINDOW_LIFETIME)
+            .is_ok()
+    );
+    send_root_client_message(
+        &conn,
+        root,
+        win,
+        atoms.WM_CHANGE_STATE,
+        [WM_STATE_ICONIC, 0, 0, 0, 0],
+    );
+    assert!(
+        conn.configure_window(win, &ConfigureWindowAux::new().x(77).width(777_u32))
+            .is_ok()
+    );
+    send_root_client_message(
+        &conn,
+        root,
+        win,
+        atoms._NET_WM_STATE,
+        [1, atoms._NET_WM_STATE_FULLSCREEN, 0, 1, 0],
+    );
+    command(&sock, &["debug-windows"]);
+    assert_eq!(read_geom(&conn, win), before);
+    let reply = conn
+        .get_property(false, win, atoms._NET_WM_STATE, AtomEnum::ATOM, 0, 64)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .reply()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        !reply
+            .value32()
+            .is_some_and(|mut flags| flags.any(|a| a == atoms._NET_WM_STATE_FULLSCREEN))
+    );
+    assert!(conn.destroy_window(win).is_ok_and(|c| c.check().is_ok()));
+    assert!(poll_until(TIMEOUT, || managed(&conn, root, &atoms, &[sentinel])).await);
+    daemon.send_sigterm();
+    assert!(poll_until(TIMEOUT, || daemon.try_wait().is_some_and(|s| s.success())).await);
+}
+
+#[tokio::test]
+async fn withdrawn_deferred_initial_map_stays_unmapped() {
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    wait_for_socket(&sock).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let win = conn.generate_id().unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            root,
+            0,
+            0,
+            300,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new()
+        )
+        .is_ok()
+    );
+    defer_map(&conn, root, &atoms, win);
+    let withdraw = UnmapNotifyEvent {
+        response_type: x11rb::protocol::xproto::UNMAP_NOTIFY_EVENT,
+        sequence: 0,
+        event: root,
+        window: win,
+        from_configure: false,
+    };
+    assert!(
+        conn.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT, withdraw)
+            .is_ok()
+    );
+    assert!(conn.ungrab_server().is_ok_and(|c| c.check().is_ok()));
+    let sentinel = normal(&conn, root, &atoms, "Sentinel");
+    assert!(poll_until(TIMEOUT, || read_input_focus(&conn) == sentinel).await);
+    command(&sock, &["debug-windows"]);
+    assert_eq!(read_map_state(&conn, win), MapState::UNMAPPED);
+    assert!(managed(&conn, root, &atoms, &[sentinel]));
+    daemon.send_sigterm();
+    assert!(poll_until(TIMEOUT, || daemon.try_wait().is_some_and(|s| s.success())).await);
+}
+
+#[tokio::test]
 async fn minimize_repeat_fullscreen_and_disabled_remap() {
     let xvfb = XvfbSession::start(1920, 1080).await;
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
@@ -258,6 +410,304 @@ async fn minimize_crash(rpc: bool) {
     );
     next.send_sigterm();
     assert!(poll_until(TIMEOUT, || next.try_wait().is_some_and(|s| s.success())).await);
+}
+
+fn assert_pointer_available(conn: &RustConnection, root: Window) {
+    use x11rb::protocol::xproto::{GrabMode, GrabStatus};
+    // Check before releasing the initiating button, which would also
+    // terminate an accidentally accepted drag.
+    let grab = conn
+        .grab_pointer(
+            false,
+            root,
+            EventMask::POINTER_MOTION,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+            x11rb::NONE,
+            x11rb::NONE,
+            x11rb::CURRENT_TIME,
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .reply()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(grab.status, GrabStatus::SUCCESS);
+}
+
+#[tokio::test]
+async fn minimize_aborts_drag_even_on_marker_failure() {
+    use aero_backend_linux_x11::{X11Backend, X11Config};
+    use aero_platform::{PlatformBackend, PlatformEvent, Point};
+    use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT};
+    for fail in [true, false] {
+        let xvfb = XvfbSession::start(1920, 1080).await;
+        let (conn, screen) =
+            RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+        let root = conn.setup().roots[screen].root;
+        let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+        let win = normal(&conn, root, &atoms, "Dragging");
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let start = X11Backend::connect_and_start(
+            X11Config {
+                display: Some(xvfb.display.clone()),
+                ..X11Config::default()
+            },
+            std::sync::Arc::new(move |event| {
+                if matches!(
+                    event,
+                    PlatformEvent::UserDragStarted { .. }
+                        | PlatformEvent::UserDragEnded { .. }
+                        | PlatformEvent::BridgeDragCancelled { .. }
+                        | PlatformEvent::X11Minimized { .. }
+                ) {
+                    assert!(tx.try_send(event).is_ok());
+                }
+            }),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let button = |event| {
+            assert!(
+                conn.xtest_fake_input(event, 2, 0, x11rb::NONE, 0, 0, 0)
+                    .is_ok_and(|c| c.check().is_ok())
+            );
+        };
+        inject_xtest_motion(&conn, root, 150, 150);
+        button(BUTTON_PRESS_EVENT);
+        send_root_client_message(
+            &conn,
+            root,
+            win,
+            atoms._NET_WM_MOVERESIZE,
+            [150, 150, 8, 2, 1],
+        );
+        assert!(
+            matches!(rx.recv_timeout(TIMEOUT), Ok(PlatformEvent::UserDragStarted { handle, .. }) if handle.0 == u64::from(win))
+        );
+        if fail {
+            assert!(
+                conn.delete_property(win, atoms._AEROGRID_WINDOW_LIFETIME)
+                    .is_ok_and(|c| c.check().is_ok())
+            );
+        }
+        send_root_client_message(
+            &conn,
+            root,
+            win,
+            atoms.WM_CHANGE_STATE,
+            [WM_STATE_ICONIC, 0, 0, 0, 0],
+        );
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Ok(PlatformEvent::BridgeDragCancelled { .. })
+        ));
+        if !fail {
+            assert!(
+                matches!(rx.recv_timeout(TIMEOUT), Ok(PlatformEvent::X11Minimized { handle, .. }) if handle.0 == u64::from(win))
+            );
+        }
+        start.backend.dispatch_warp_pointer(1, Point::new(512, 512));
+        assert!(poll_until(TIMEOUT, || pointer(&conn, root) == Some((512, 512))).await);
+        assert_pointer_available(&conn, root);
+        button(BUTTON_RELEASE_EVENT);
+        assert!(
+            conn.ungrab_pointer(x11rb::CURRENT_TIME)
+                .is_ok_and(|c| c.check().is_ok())
+        );
+        assert_eq!(
+            read_map_state(&conn, win),
+            if fail {
+                MapState::VIEWABLE
+            } else {
+                MapState::UNMAPPED
+            }
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        let _ = start.backend.shutdown_and_join(TIMEOUT);
+    }
+}
+
+#[tokio::test]
+async fn rejected_click_and_drag_release_pointer() {
+    use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT};
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    wait_for_socket(&sock).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let left = normal(&conn, root, &atoms, "Left");
+    let right = normal(&conn, root, &atoms, "Right");
+    assert!(
+        poll_until(TIMEOUT, || split(&conn, left, right)
+            && read_input_focus(&conn) == right)
+        .await
+    );
+    let property = atoms._AEROGRID_WINDOW_LIFETIME;
+    let mark = read_cardinal_vec(&conn, left, property).unwrap_or_default();
+    assert_eq!(mark.len(), 4);
+    assert!(
+        conn.delete_property(left, property)
+            .is_ok_and(|c| c.check().is_ok())
+    );
+    inject_xtest_click(&conn, root, 200, 300);
+    let button = |event| {
+        assert!(
+            conn.xtest_fake_input(event, 2, 0, x11rb::NONE, 0, 0, 0)
+                .is_ok_and(|c| c.check().is_ok())
+        );
+    };
+    button(BUTTON_PRESS_EVENT);
+    send_root_client_message(
+        &conn,
+        root,
+        left,
+        atoms._NET_WM_MOVERESIZE,
+        [200, 300, 8, 2, 1],
+    );
+    assert_eq!(read_input_focus(&conn), right);
+    command(&sock, &["debug-windows"]);
+    assert_pointer_available(&conn, root);
+    button(BUTTON_RELEASE_EVENT);
+    assert!(
+        conn.ungrab_pointer(x11rb::CURRENT_TIME)
+            .is_ok_and(|c| c.check().is_ok())
+    );
+    assert_eq!(read_input_focus(&conn), right);
+    assert_eq!(read_net_active_window(&conn, root, &atoms), Some(right));
+    assert!(
+        conn.change_property32(PropMode::REPLACE, left, property, AtomEnum::CARDINAL, &mark)
+            .is_ok_and(|c| c.check().is_ok())
+    );
+    inject_xtest_click(&conn, root, 200, 300);
+    assert!(poll_until(TIMEOUT, || read_input_focus(&conn) == left).await);
+    daemon.send_sigterm();
+    assert!(poll_until(TIMEOUT, || daemon.try_wait().is_some_and(|s| s.success())).await);
+}
+
+fn wm_check_window(conn: &RustConnection, root: Window, atoms: &X11Atoms) -> Window {
+    conn.get_property(
+        false,
+        root,
+        atoms._NET_SUPPORTING_WM_CHECK,
+        AtomEnum::WINDOW,
+        0,
+        1,
+    )
+    .ok()
+    .and_then(|c| c.reply().ok())
+    .and_then(|r| r.value32()?.next())
+    .unwrap_or_else(|| panic!("missing WM check window"))
+}
+
+#[tokio::test]
+async fn rejected_focus_parks_before_hide() {
+    use aero_backend_linux_x11::{X11Backend, X11Config};
+    use aero_platform::{
+        ApplyOutcome, FocusOp, HideMethod, PlatformBackend, PlatformEvent, Point, Rect,
+        WindowHideOp,
+    };
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let outgoing = normal(&conn, root, &atoms, "Outgoing");
+    let incoming = normal(&conn, root, &atoms, "Incoming");
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    let start = X11Backend::connect_and_start(
+        X11Config {
+            display: Some(xvfb.display.clone()),
+            ..X11Config::default()
+        },
+        std::sync::Arc::new(move |event| {
+            if let PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::FocusApplied { focus_gen, target },
+                ..
+            } = event
+            {
+                assert!(tx.try_send((focus_gen, target)).is_ok());
+            }
+        }),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let identity = |win| {
+        start
+            .adopted_windows
+            .iter()
+            .find(|(info, _)| info.handle.0 == u64::from(win))
+            .map_or_else(
+                || panic!("not adopted: {win}"),
+                |(info, mark)| (info.handle, *mark),
+            )
+    };
+    let (old, old_mark) = identity(outgoing);
+    let (new, new_mark) = identity(incoming);
+    let park = wm_check_window(&conn, root, &atoms);
+    let focus = |target, focus_gen| {
+        Some(FocusOp {
+            target: Some(target),
+            focus_gen,
+            raise: true,
+        })
+    };
+    start
+        .backend
+        .dispatch_hide_with_focus_lifetime(1, vec![], focus(old, 1), Some(old_mark));
+    assert_eq!(rx.recv_timeout(TIMEOUT).ok(), Some((1, Some(old))));
+    assert!(poll_until(TIMEOUT, || read_input_focus(&conn) == outgoing).await);
+    assert_ne!(old_mark, new_mark);
+    assert!(
+        conn.change_property32(
+            PropMode::REPLACE,
+            incoming,
+            atoms._AEROGRID_WINDOW_LIFETIME,
+            AtomEnum::CARDINAL,
+            &old_mark
+        )
+        .is_ok_and(|c| c.check().is_ok())
+    );
+    start
+        .backend
+        .dispatch_hide_with_focus_lifetime(2, vec![], focus(new, 2), Some(new_mark));
+    start.backend.dispatch_warp_pointer(2, Point::new(129, 452));
+    assert!(poll_until(TIMEOUT, || pointer(&conn, root) == Some((129, 452))).await);
+    assert_eq!(read_input_focus(&conn), outgoing);
+    assert_eq!(read_net_active_window(&conn, root, &atoms), Some(outgoing));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    start.backend.dispatch_hide_with_focus_lifetime(
+        3,
+        vec![WindowHideOp {
+            handle: old,
+            tx_gen: 3,
+            topology_epoch: 1,
+            method: HideMethod::X11UnmapMarked(old_mark),
+            park_position: None,
+            resize_park: None,
+            restore_rect: Rect::new(50, 50, 400, 300),
+        }],
+        focus(new, 3),
+        Some(new_mark),
+    );
+    start.backend.dispatch_warp_pointer(3, Point::new(123, 456));
+    assert!(poll_until(TIMEOUT, || pointer(&conn, root) == Some((123, 456))).await);
+    assert_eq!(observed_visibility(&conn, &atoms, outgoing), Some(false));
+    let receipt = rx.try_recv().ok();
+    assert_eq!((read_input_focus(&conn), receipt), (park, None));
+    assert_eq!(
+        read_net_active_window(&conn, root, &atoms),
+        Some(x11rb::NONE)
+    );
+    let _ = start.backend.shutdown_and_join(TIMEOUT);
 }
 
 // Deliver a real Stage A batch only after the worker has committed the client's

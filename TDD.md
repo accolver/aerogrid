@@ -568,6 +568,11 @@ coalesce to one queued activation per live client), preserving enable/read-only
 and lock guards at execution. The following RPC result reports command status;
 it cannot replay a superseded placement. Shutdown and replacement retain their
 existing standalone remap versus takeover distinction.
+Never exceed the 256-entry external admission threshold for an activation.
+At capacity retain a pending bit per live marked window, drain in `WindowId`
+order as slots open, and invalidate stale queued epochs on minimize, disable
+or destruction. A restore remains a pending show across plan supersession
+until matching native viewability, another hide or lifetime retirement.
 
 For marked X11 creations, bypass handle-only closed-window restoration. Stamp
 ordinary, retry and disable plans before dispatch. Fence outstanding disk
@@ -726,9 +731,16 @@ uncertain state. Preserve the iconic state of a previously visible client
 without a journal (the user requested minimize); retain the old WAL for a
 workspace-hidden client. Real destruction/re-adoption resolves quarantine.
 Cancel deferred maps (including a 4096-event scan deferral) on minimize and
-withdrawal. Genuine new MapRequest adoption replaces any previous valid marker
-with a fresh token, unlike startup/takeover adoption. Ignore fullscreen while
-minimized, including stale RPC results; only explicit activation may restore.
+withdrawal, even when a synthetic withdrawal predates the adoption boundary.
+Suppress `FocusApplied` on failed native lifetime verification (#146). Park
+focus before hiding the outgoing focused client; otherwise leave focus alone.
+If minimize interrupts the client's native drag, release the pointer and emit
+`BridgeDragCancelled` before grabbing the server, even if verification later
+fails. Never commit the interrupted drop (#149).
+Genuine new MapRequest adoption replaces any previous valid marker
+with a fresh token, unlike startup/takeover adoption. Route maps of existing
+clients by tracked ownership before inspecting mutable window type or struts.
+Ignore fullscreen while minimized, including stale RPC results; only explicit activation may restore.
 Treat recovery retirement completion (or proven token mismatch/absence) as
 positive acknowledgement. Keep bounded retry state until then; a matching
 conflict must still block the entire WAL-dependent hide batch.

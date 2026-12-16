@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aero_classify::WindowDecision;
@@ -77,6 +78,7 @@ pub const CLICK_INTENT_GRACE_US: u64 = 250_000;
 /// Upper bound on queued Lane-2 transactions accepted from external EWMH pager/client messages
 /// (`AGENTS.md §5.2`, `v0.4.0 M1`).
 const MAX_EXTERNAL_LANE2_QUEUE: usize = 256;
+const MAX_X11_RETIREMENT_RETRIES: usize = 1024;
 
 /// Off-Brain async WAL handle-remap request serialized under `PlanCoordinator::stage_lock` (`C5`).
 #[derive(Debug, Clone)]
@@ -92,7 +94,8 @@ pub struct PendingWalRemap {
 /// Strictly FIFO coordinator operation emitted by the Brain in async mode (`H2`, `M1`).
 #[derive(Debug, Clone)]
 pub enum PendingCoordinatorOp {
-    ConfirmDestroy(crate::coordinator::DestroyReceipt),
+    ConfirmDestroy(crate::coordinator::RetirementReceipt),
+    RetireX11(crate::coordinator::RetirementReceipt, Arc<AtomicBool>),
     ConfirmShow(crate::coordinator::ShowReceipt),
     ExecutePlan(Box<DispatchedPlanPacket>),
     RemapHandle(PendingWalRemap),
@@ -184,7 +187,7 @@ pub enum TransactionOrigin {
         window_id: WindowId,
     },
     Internal,
-    InternalActivate(WindowId),
+    InternalActivate(WindowId, Option<[u32; 4]>),
 }
 
 /// Pending async RPC kind awaited by a suspended `ShellTransaction`.
@@ -337,7 +340,7 @@ impl ActiveTransaction {
             _ => String::new(),
         };
         let initial_frame = match queued.origin {
-            TransactionOrigin::InternalActivate(window_id) => {
+            TransactionOrigin::InternalActivate(window_id, _) => {
                 ShellFrame::ActivateWindow { window_id }
             }
             _ => ShellFrame::ExecShell {
@@ -384,6 +387,23 @@ pub(super) enum BgRpcKind {
         mode: String,
         fallback_to_main: bool,
     },
+}
+
+#[derive(Default)]
+struct X11Handoffs {
+    activations: BTreeMap<WindowId, [u32; 4]>,
+    deferred: BTreeSet<WindowId>,
+    retirements: VecDeque<X11Retirement>,
+}
+
+struct X11Retirement {
+    handle: PlatformWindowHandle,
+    previous: [u32; 4],
+    pid: u32,
+    start: u64,
+    done: Arc<AtomicBool>,
+    deadline: SimInstant,
+    retried: bool,
 }
 
 struct MacPark {
@@ -478,6 +498,7 @@ pub struct DaemonBrain {
     /// Latest X11 hide generation and whether an earlier attempt might have run.
     pending_x11_hides: BTreeMap<PlatformWindowHandle, (u64, bool)>,
     x11_lifetimes: BTreeMap<PlatformWindowHandle, [u32; 4]>,
+    x11_handoffs: X11Handoffs,
     /// One automatic retry per uninterrupted hide intent. None means spent.
     x11_wal_retries: BTreeMap<PlatformWindowHandle, Option<SimInstant>>,
     pending_x11_shows: BTreeMap<PlatformWindowHandle, (u64, u64)>,
@@ -605,6 +626,7 @@ impl DaemonBrain {
             plan_hidden_handles: BTreeMap::new(),
             pending_x11_hides: BTreeMap::new(),
             x11_lifetimes: BTreeMap::new(),
+            x11_handoffs: X11Handoffs::default(),
             x11_wal_retries: BTreeMap::new(),
             pending_x11_shows: BTreeMap::new(),
             handle_last_plan_id: BTreeMap::new(),
@@ -716,6 +738,7 @@ impl DaemonBrain {
     #[must_use]
     pub fn has_pending_deadlines(&self) -> bool {
         self.active_tx.is_some()
+            || !self.x11_handoffs.retirements.is_empty()
             || self.focus_fsm.expectation().is_some()
             || (self.experimental_minimize && self.mac_parks.values().any(|p| p.held))
             || self.geometry_fsm.has_active_deadlines()
@@ -1270,6 +1293,8 @@ impl DaemonBrain {
             }
         }
 
+        self.retry_x11_retirements();
+
         // A storage fault must not need a second user command to converge.
         if !self.world.is_lock_frozen()
             && self
@@ -1505,6 +1530,14 @@ impl DaemonBrain {
             PlatformEvent::WindowCreated { info, at } => {
                 self.advance_now(at);
                 self.handle_window_created(info, at);
+            }
+            PlatformEvent::X11Minimized {
+                handle,
+                previous,
+                lifetime,
+                at,
+            } => {
+                self.handle_x11_minimized(handle, previous, lifetime, at);
             }
             PlatformEvent::X11WindowDestroyed {
                 handle,
@@ -2078,6 +2111,91 @@ impl DaemonBrain {
         }
     }
 
+    fn handle_x11_minimized(
+        &mut self,
+        handle: PlatformWindowHandle,
+        previous: [u32; 4],
+        lifetime: [u32; 4],
+        at: SimInstant,
+    ) {
+        if lifetime == previous
+            || lifetime == [0; 4]
+            || previous == [0; 4]
+            || self.x11_lifetimes.get(&handle) != Some(&previous)
+        {
+            return;
+        }
+        self.advance_now(at);
+        self.x11_lifetimes.insert(handle, lifetime);
+        let Some(wk) = self.world.window_by_handle(handle) else {
+            return;
+        };
+        let win = &self.world.windows()[wk];
+        let retirement = X11Retirement {
+            handle,
+            previous,
+            pid: win.pid,
+            start: win.process_start_time,
+            done: Arc::default(),
+            deadline: self.now.plus_millis(100),
+            retried: false,
+        };
+        self.cancel_x11_activation(win.id);
+        self.dispatch_x11_retirement(&retirement);
+        if self.x11_handoffs.retirements.len() < MAX_X11_RETIREMENT_RETRIES
+            && !retirement.done.load(Ordering::Acquire)
+        {
+            self.x11_handoffs.retirements.push_back(retirement);
+        }
+        self.hidden_handles.remove(&handle);
+        self.handle_last_plan_id.remove(&handle);
+        self.forget_non_corner(handle);
+        self.handle_window_state_changed(handle, None, Some(true), None);
+    }
+
+    fn dispatch_x11_retirement(&mut self, r: &X11Retirement) {
+        self.wal_seq = self.wal_seq.saturating_add(1);
+        let receipt = crate::coordinator::RetirementReceipt {
+            lifetime: Some(r.previous),
+            handle: r.handle,
+            pid: r.pid,
+            start: r.start,
+            wal_seq: self.wal_seq,
+            monitors: self.wal_monitor_entries(),
+            now_ms: self.now.0 / 1000,
+        };
+        if self.sync_plan_execution {
+            self.coordinator.retire(receipt, Some(&r.done));
+        } else {
+            self.pending_coordinator_ops
+                .push_back(PendingCoordinatorOp::RetireX11(
+                    receipt,
+                    Arc::clone(&r.done),
+                ));
+        }
+    }
+
+    fn retry_x11_retirements(&mut self) {
+        // Bound per-turn work even when a stalled coordinator drops a whole burst.
+        for _ in 0..self.x11_handoffs.retirements.len().min(16) {
+            let Some(mut retry) = self.x11_handoffs.retirements.pop_front() else {
+                break;
+            };
+            if retry.done.load(Ordering::Acquire) {
+                continue;
+            }
+            if retry.deadline <= self.now {
+                self.dispatch_x11_retirement(&retry);
+                if retry.retried || retry.done.load(Ordering::Acquire) {
+                    continue;
+                }
+                retry.retried = true;
+                retry.deadline = self.now.plus_millis(500);
+            }
+            self.x11_handoffs.retirements.push_back(retry);
+        }
+    }
+
     fn confirm_managed_destroy(&mut self, handle: PlatformWindowHandle) {
         if !matches!(self.profile, TargetProfile::MacOs | TargetProfile::LinuxX11) {
             return;
@@ -2087,7 +2205,7 @@ impl DaemonBrain {
         };
         let win = &self.world.windows()[wk];
         self.wal_seq = self.wal_seq.saturating_add(1);
-        let receipt = crate::coordinator::DestroyReceipt {
+        let receipt = crate::coordinator::RetirementReceipt {
             lifetime: self.x11_lifetimes.get(&handle).copied(),
             handle,
             pid: win.pid,
@@ -2105,6 +2223,12 @@ impl DaemonBrain {
     }
 
     fn handle_window_destroyed(&mut self, handle: PlatformWindowHandle) {
+        if self.profile == TargetProfile::LinuxX11 {
+            if let Some(wk) = self.world.window_by_handle(handle) {
+                let id = self.world.windows()[wk].id;
+                self.cancel_x11_activation(id);
+            }
+        }
         self.remove_handle_bookkeeping(handle);
         if self.world.on_window_disappeared(handle) {
             self.emit_layout_plan();
@@ -2785,11 +2909,18 @@ impl DaemonBrain {
         });
     }
 
+    fn cancel_x11_activation(&mut self, id: WindowId) {
+        self.x11_handoffs.activations.remove(&id);
+        self.x11_handoffs.deferred.remove(&id);
+    }
+
     fn handle_external_activate_window(&mut self, handle: PlatformWindowHandle) {
         if !self.enabled
             || self.read_only_daemon
             || self.world.is_lock_frozen()
-            || self.lane2_tx_queue.len() >= MAX_EXTERNAL_LANE2_QUEUE
+            || self.shutdown_requested
+            || (self.lane2_tx_queue.len() >= MAX_EXTERNAL_LANE2_QUEUE
+                && !self.x11_lifetimes.contains_key(&handle))
         {
             return;
         }
@@ -2797,8 +2928,22 @@ impl DaemonBrain {
             return;
         };
         let wid = self.world.windows()[wk].id;
+        let lifetime = self.x11_lifetimes.get(&handle).copied();
+        if let Some(epoch) = lifetime {
+            if self.x11_handoffs.activations.insert(wid, epoch) == Some(epoch) {
+                return;
+            }
+            if self.lane2_tx_queue.len() >= MAX_EXTERNAL_LANE2_QUEUE {
+                self.x11_handoffs.deferred.insert(wid);
+                return;
+            }
+        }
+        self.queue_activation(wid, lifetime);
+    }
+
+    fn queue_activation(&mut self, wid: WindowId, lifetime: Option<[u32; 4]>) {
         self.lane2_tx_queue.push_back(QueuedTransaction {
-            origin: TransactionOrigin::InternalActivate(wid),
+            origin: TransactionOrigin::InternalActivate(wid, lifetime),
             shell: Shell::Empty,
             anchor_window: Some(wid),
             anchor_workspace: None,
@@ -3532,9 +3677,22 @@ impl DaemonBrain {
     fn drive_lane2(&mut self) {
         loop {
             if self.active_tx.is_none() {
+                if self.lane2_tx_queue.len() < MAX_EXTERNAL_LANE2_QUEUE {
+                    if let Some(id) = self.x11_handoffs.deferred.pop_first() {
+                        if let Some(&epoch) = self.x11_handoffs.activations.get(&id) {
+                            self.queue_activation(id, Some(epoch));
+                        }
+                    }
+                }
                 let Some(next) = self.lane2_tx_queue.pop_front() else {
                     break;
                 };
+                if let TransactionOrigin::InternalActivate(id, Some(epoch)) = next.origin {
+                    if self.x11_handoffs.activations.get(&id) != Some(&epoch) {
+                        continue;
+                    }
+                    self.x11_handoffs.activations.remove(&id);
+                }
                 self.active_tx = Some(ActiveTransaction::new(next));
             }
 
@@ -3689,7 +3847,11 @@ impl DaemonBrain {
         tx: &mut ActiveTransaction,
         window_id: WindowId,
     ) -> FrameStepControl {
-        if !self.enabled || self.read_only_daemon {
+        if !self.enabled
+            || self.read_only_daemon
+            || self.world.is_lock_frozen()
+            || self.shutdown_requested
+        {
             return FrameStepControl::Continue;
         }
         let Some(wk) = self.world.window_by_id(window_id) else {
@@ -3707,6 +3869,11 @@ impl DaemonBrain {
                 let target_ws = self.world.global_focus().workspace;
                 let placement = restored_placement_for(&self.world, wk, target_ws);
                 if let Some(h) = live_handle {
+                    // The client is still unmapped. Arm the ordinary pending
+                    // show path so even a focus-only successor carries Stage A.
+                    if self.x11_lifetimes.contains_key(&h) {
+                        self.hidden_handles.insert(h);
+                    }
                     self.last_dispatched_rects.remove(&h);
                     self.last_dispatched_floating.remove(&h);
                     self.geometry_fsm.remove_handle(h);
@@ -4389,7 +4556,16 @@ impl DaemonBrain {
         self.world.clear_pending_transition(window_key);
         match result {
             Ok(RpcPayload::NativeWindowStateApplied { changed, active }) => {
-                self.reconcile_native_window_placement(window_key, handle, op, active);
+                // Marked X11 minimizes are reduced by their causal handoff, even
+                // when the RPC timed out. No late RPC may undo that handoff.
+                if !self.x11_lifetimes.contains_key(&handle)
+                    || (!matches!(op, NativeWindowStateOp::Minimize)
+                        && self.world.windows().get(window_key).is_some_and(|win| {
+                            !matches!(win.placement(), WindowPlacement::NativeMinimized { .. })
+                        }))
+                {
+                    self.reconcile_native_window_placement(window_key, handle, op, active);
+                }
                 if !changed && fail_if_noop {
                     record_cmd_output(
                         tx,
@@ -4934,6 +5110,8 @@ impl DaemonBrain {
     }
 
     pub(super) fn emit_enable_off_unhide_plan(&mut self) {
+        self.x11_handoffs.activations.clear();
+        self.x11_handoffs.deferred.clear();
         self.x11_wal_retries.clear();
         self.tx_gen = self.tx_gen.saturating_add(1);
         let tx_gen = self.tx_gen;
