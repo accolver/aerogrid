@@ -25,6 +25,26 @@ Record the logged revision, Chrome version and successful job URL in #85;
 the final control-window assertions run after the watchdog message.
 This exercises the Chromium engine, not Debian Chromium packaging.
 
+### Debian Chromium (#85)
+
+`x11-debian-chromium.yml` runs on changes to itself or `browser.py`, and on
+manual dispatch. The disposable Ubuntu VM supplies the kernel. Before checkout,
+`mmdebstrap` installs the Debian 13 userspace from the Debian archive and
+security repositories using their signed metadata. Only the runner stages the
+harness and daemon. Each invocation of `unshare` mounts a private `/proc` and
+drops groups and privileges before starting `tini` and the harness as `browser`.
+The VM is the isolation boundary; the chroot supplies Debian libraries and
+the distribution's unmodified setuid helper. Chromium selects its sandbox.
+
+`--require-renderer-sandbox` is for a private PID namespace. After each ready
+title, two samples must agree on a nonempty set of renderer descendants of
+that browser. Every renderer needs a deeper PID namespace, `NoNewPrivs`,
+zero effective capabilities and seccomp filter mode with more filters than
+the UI process. This samples active isolation at launch, not continuously.
+Missing evidence fails the run. Record the revision, Debian package versions,
+renderer evidence and job link in #85 only after cold adoption and **both**
+merge scenarios pass through their final assertions.
+
 ### Property snapshot regression (#111)
 
 On `0ba57be` [Chrome restored the multi-tab split](https://github.com/accolver/aerogrid/actions/runs/49854054531/job/153620884198)

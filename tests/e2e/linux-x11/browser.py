@@ -191,6 +191,52 @@ document.title = 'merge-' + crypto.getRandomValues(new Uint32Array(4)).join('-')
     return start(stack, args.binary, *flags, page.as_uri())
 
 
+def renderer_sandbox(browser):
+    """Sample the private procfs after the fixture has rendered, before gestures."""
+    def identity(pid):
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        return int(fields[1]), int(fields[19])  # parent and start ticks
+
+    def status(pid):
+        lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+        return dict(line.split(":", 1) for line in lines)
+
+    def snapshot():
+        return {int(p.name): identity(p.name) for p in Path("/proc").glob("[0-9]*")}
+
+    if browser.poll() is not None:
+        raise RuntimeError("browser exited during sandbox check")
+    try:
+        tree = snapshot()
+        baseline = status(browser.pid)
+        renderers = []
+        for pid in tree:
+            ancestor = pid
+            while ancestor and ancestor != browser.pid:
+                parent, birth = tree[ancestor]
+                if parent and (parent not in tree or tree[parent][1] > birth):
+                    return None
+                ancestor = parent
+            if not ancestor or pid == browser.pid:
+                continue
+            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            if b"--type=renderer" not in argv:
+                continue
+            info = status(pid)
+            if not (len(info["NSpid"].split()) > len(baseline["NSpid"].split())
+                    and int(info["NoNewPrivs"]) == 1 and int(info["CapEff"], 16) == 0
+                    and int(info["Seccomp"]) == 2
+                    and int(info["Seccomp_filters"]) > int(baseline["Seccomp_filters"])):
+                raise RuntimeError(f"renderer {pid} lacks sandbox evidence")
+            renderers.append(pid)
+        # Reject PID reuse, reparenting and partial observations during startup.
+        if tree != snapshot():
+            return None
+        return tuple(sorted(renderers))
+    except (ProcessLookupError, FileNotFoundError):
+        return None
+
+
 def property_snapshot(window, atom):
     # GetProperty lengths are in 32-bit units, even for 8-bit titles.
     # A second request could read a different value or start past its end.
@@ -291,8 +337,13 @@ alt-shift-2 = 'move-node-to-workspace 2'
         wait(f"{label} first managed client", lambda: running() and discover(owned), timeout=45)
         print("launch to adoption seconds", round(time.monotonic() - started, 3))
         ready_title = b"fixture-rendered" if label == "cold" else label.encode()
-        return child, wait(label, lambda: running() and discover(
+        window = wait(label, lambda: running() and discover(
             lambda w: owned(w) and ready_title in bytes(prop(w, "_NET_WM_NAME")) and focused(w)))
+        if args.require_renderer_sandbox:
+            pids = wait("renderer sandbox", lambda: renderer_sandbox(child), samples=2)
+            print(label, "renderer PIDs", pids, "nested PID namespace, NoNewPrivs, "
+                  "zero effective capabilities, additional seccomp filters")
+        return child, window
 
     full = (0, 0, 1920, 1080)
     wait("WM ready", lambda: prop(root, "_NET_SUPPORTING_WM_CHECK"))
@@ -725,10 +776,14 @@ if __name__ == "__main__":
     parser.add_argument("browser", choices=("firefox", "chromium"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("daemon", type=Path)
+    parser.add_argument("--require-renderer-sandbox", action="store_true",
+                        help="require Chromium renderer isolation in a private PID namespace")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--adoption-only", action="store_true")
     scenario.add_argument("--merge-source", choices=("single", "multi"), default="single")
     options = parser.parse_args()
+    if options.require_renderer_sandbox and options.browser != "chromium":
+        parser.error("renderer sandbox check requires Chromium")
     options.binary = options.binary.absolute()
     options.daemon = options.daemon.absolute()
     if not os.getuid():

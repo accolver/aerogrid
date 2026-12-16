@@ -1,0 +1,82 @@
+name: X11 Debian Chromium sandbox
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/x11-debian-chromium.yml'
+      - 'tests/e2e/linux-x11/browser.py'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      # Only distribution tools and signed packages during privileged setup.
+      # The root and its ancestors must never be writable by the checkout user.
+      - name: Provision disposable Debian 13 amd64 before checkout
+        shell: bash
+        run: |
+          root=/srv/trixie
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mmdebstrap debian-archive-keyring
+          sudo mkdir "$root"
+          debian='deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg]'
+          sudo mmdebstrap --mode=root --variant=minbase --format=directory \
+            --aptopt='APT::Update::Error-Mode "any"' \
+            --include=chromium,chromium-sandbox,dbus-daemon,dbus-bin,xvfb,xauth,python3-xlib,tini \
+            --include=fonts-liberation,adwaita-icon-theme,shared-mime-info,gsettings-desktop-schemas \
+            trixie "$root" "$debian https://deb.debian.org/debian trixie main" \
+            "$debian https://deb.debian.org/debian-security trixie-security main"
+          sudo chroot "$root" dbus-uuidgen --ensure=/etc/machine-id
+          sudo chroot "$root" groupadd -g 50001 browser
+          sudo chroot "$root" useradd -m -g browser -u 50001 browser
+          sudo chroot "$root" dpkg-query -W chromium chromium-common chromium-sandbox
+          test "$(stat -c '%u:%g:%a' "$root/usr/lib/chromium/chrome-sandbox")" = 0:0:4755
+          options=$(findmnt -no OPTIONS -T "$root")
+          [[ ,$options, != *,nosuid,* ]]
+          sudo install -d -m 755 -o runner "$root/test"
+          sudo install -d -m 1777 "$root/tmp/.X11-unix"
+          sudo mount -t tmpfs -o nosuid,mode=755 tmpfs "$root/dev"
+          for device in null zero random urandom full; do
+            sudo touch "$root/dev/$device"
+            sudo mount --bind "/dev/$device" "$root/dev/$device"
+          done
+          sudo ln -s /proc/self/fd "$root/dev/fd"
+          sudo mkdir "$root/dev/shm"
+          sudo mount -t tmpfs -o nosuid,nodev,mode=1777,size=1G tmpfs "$root/dev/shm"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Build and stage as runner
+        run: |
+          git rev-parse HEAD
+          cargo build --locked --bin aerospaced
+          install -m 755 target/debug/aerospaced /srv/trixie/test/
+          install -m 644 tests/e2e/linux-x11/browser.py /srv/trixie/test/
+      - name: Require sandboxed adoption and both native merge lifecycles
+        shell: bash
+        run: |
+          # unshare mounts private /proc and drops supplementary groups, GID
+          # and UID before exec. Each scenario gets its own PID 1 to reap helpers.
+          run_browser() {
+            echo "Debian Chromium $*"
+            sudo /usr/bin/env -i PATH=/usr/bin:/bin HOME=/home/browser \
+              /usr/bin/timeout -k 10s 240s /usr/bin/unshare --fork --kill-child \
+              --pid --ipc --net --mount-proc --root=/srv/trixie \
+              --setgid=50001 --setuid=50001 -- /usr/bin/tini -- \
+              /usr/bin/python3 -Bu /test/browser.py chromium \
+              /usr/lib/chromium/chromium /test/aerospaced --require-renderer-sandbox "$@"
+          }
+          failed=0
+          run_browser --adoption-only || failed=1
+          run_browser --merge-source multi || failed=1
+          run_browser --merge-source single || failed=1
+          exit "$failed"
