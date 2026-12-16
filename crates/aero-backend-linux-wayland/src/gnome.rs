@@ -146,10 +146,25 @@ impl GnomeSender {
 }
 
 #[derive(Default)]
+struct BindingReplay {
+    next_token: u64,
+    pending: Option<(u64, String)>,
+}
+
+impl BindingReplay {
+    fn consume(&mut self, token: u64, mode: &str) -> bool {
+        self.pending
+            .take_if(|(id, expected)| *id == token && expected == mode)
+            .is_some()
+    }
+}
+
+#[derive(Default)]
 struct GnomeSharedState {
     ready: bool,
     outbound: Option<(u64, GnomeSender)>,
     cache: BridgeReconnectCache,
+    binding_replay: BindingReplay,
     pending_rpcs: BTreeMap<u64, CommandToken>,
     pending_restore: BTreeMap<u64, std_mpsc::SyncSender<RestoreSummary>>,
     configure_tracker: AsyncConfigureTracker,
@@ -172,7 +187,7 @@ impl GnomeSharedState {
         .is_ok()
     }
 
-    fn replay(&self) {
+    fn replay(&mut self) {
         let Some((_, tx)) = &self.outbound else {
             return;
         };
@@ -186,7 +201,18 @@ impl GnomeSharedState {
                 state: state.clone(),
             });
         }
-        self.enqueue_bindings(0);
+        // Keep legacy token zero for the first replay. Repeated reconnects
+        // need distinct JS-exact tokens even when the mode hasn't changed.
+        // Title probes have a separate reply variant in this reserved range.
+        let token = self.binding_replay.next_token;
+        if token < 2 * PROBE_TOKEN_BASE && self.enqueue_bindings(token) {
+            self.binding_replay.pending = self
+                .cache
+                .active_bindings
+                .as_ref()
+                .map(|(mode, _)| (token, mode.clone()));
+            self.binding_replay.next_token = (token + 1).max(PROBE_TOKEN_BASE);
+        }
     }
 
     fn tolerance_for(&self, handle: PlatformWindowHandle) -> i32 {
@@ -271,6 +297,7 @@ impl GnomeBackend {
             ready: false,
             outbound: None,
             cache: initial_cache,
+            binding_replay: BindingReplay::default(),
             pending_rpcs: BTreeMap::new(),
             pending_restore: BTreeMap::new(),
             configure_tracker: AsyncConfigureTracker::new(),
@@ -523,6 +550,10 @@ impl PlatformBackend for GnomeBackend {
         mode: &str,
         keymap: Arc<CompiledKeymap>,
     ) {
+        if token.0 == 0 || token.0 >= PROBE_TOKEN_BASE {
+            self.fail_rpc_disconnected(token);
+            return;
+        }
         let connected = {
             let mut g = match self.shared.lock() {
                 Ok(guard) => guard,
@@ -530,6 +561,7 @@ impl PlatformBackend for GnomeBackend {
             };
             g.cache.active_bindings = Some((mode.to_owned(), keymap));
             if g.enqueue_bindings(token.0) {
+                g.binding_replay.pending = None;
                 g.pending_rpcs.insert(token.0, token);
                 return;
             }
@@ -1169,6 +1201,7 @@ impl Drop for GnomeClientLease {
             g.ready = false;
             g.configure_tracker.clear();
             g.pending_restore.clear();
+            g.binding_replay = BindingReplay::default();
             std::mem::take(&mut g.pending_rpcs)
         };
         *current = None;
@@ -1513,10 +1546,15 @@ fn handle_gnome_incoming_msg(
             ok,
             warnings,
         } => {
-            if token == 0 {
-                // Reconnect replay (`token == 0`) failure on non-main mode -> roll Brain back to
-                // `"main"` so user is never stranded in a dead modal mode (`R1-H6`).
-                if !ok && mode != "main" {
+            if token == 0 || token >= PROBE_TOKEN_BASE {
+                // Consume once, serialized with live admission. Never call
+                // the sink with the sender lock held.
+                let current = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .binding_replay
+                    .consume(token, &mode);
+                if current && !ok && mode != "main" {
                     (sink)(PlatformEvent::TrayAction {
                         action: TrayAction::ExitModeToMain,
                         at: now,

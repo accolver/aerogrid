@@ -1132,6 +1132,198 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
     backend.shutdown();
 }
 
+async fn modal_replay(peer: &mut BufReader<UnixStream>, expected: &str) -> u64 {
+    peer.write_all(b"{\"type\":\"Hello\",\"protocol_version\":1}\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_command(peer).await,
+        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+    ));
+    let DaemonToGnomeBridge::SetBindings {
+        token,
+        mode,
+        use_modal_grab: true,
+        ..
+    } = read_command(peer).await
+    else {
+        panic!("expected modal replay");
+    };
+    assert_eq!(mode, expected);
+    token
+}
+
+async fn binding_reply(peer: &mut BufReader<UnixStream>, token: u64, mode: &str, ok: bool) {
+    let mut line = serde_json::to_vec(&GnomeBridgeToDaemon::BindingsResult {
+        token,
+        mode: mode.into(),
+        ok,
+        warnings: vec![],
+    })
+    .unwrap();
+    line.push(b'\n');
+    peer.write_all(&line).await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn gnome_modal_replay_only_current_failure_exits() {
+    use aero_platform::{CommandToken, RpcPayload};
+    let bus = PrivateDbus::start().await;
+    let shell = bus.connect().await;
+    let name = "io.aerogrid.test.ModalReplay";
+    shell.request_name(name).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let modal = |mode: &str| CompiledKeymap {
+        mode: mode.into(),
+        bindings: vec![CompiledBinding {
+            id: 1,
+            raw_notation: "h".into(),
+            modifiers: KeyModifiers::empty(),
+            logical_key: LogicalKey("h".into()),
+            ansi_physical_key: PhysicalKey::H,
+            repeatable: false,
+        }],
+    };
+    let mut cfg = GnomeBackendConfig::new(dir.path().join("state"), modal("first"));
+    cfg.expected_shell_bus_name = name.into();
+    cfg.include_system_lock_bus = false;
+    let (sink, mut events) = tokio::sync::mpsc::channel(32);
+    let backend = GnomeBackend::start(
+        cfg,
+        bus.connect().await,
+        Arc::new(move |ev| {
+            let _ = sink.try_send(ev);
+        }),
+    )
+    .unwrap();
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let connect =
+        async || BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    let mut old = connect().await;
+    assert_eq!(modal_replay(&mut old, "first").await, 0);
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    backend.set_active_bindings_async(CommandToken(144), "second", Arc::new(modal("second")));
+    assert!(
+        matches!(read_command(&mut old).await, DaemonToGnomeBridge::SetBindings { token: 144, mode, use_modal_grab: true, .. } if mode == "second")
+    );
+    binding_reply(&mut old, 0, "first", false).await;
+    binding_reply(&mut old, 144, "second", true).await;
+    let ev = next().await;
+    assert!(
+        matches!(&ev, PlatformEvent::RpcResult { token: CommandToken(144), result: Ok(RpcPayload::BindingsApplied { mode, .. }), .. } if mode == "second"),
+        "stale replay displaced the live mode: {ev:?}"
+    );
+
+    // Replace a stream with a still-outstanding replay of the same mode.
+    let stale = modal_replay(&mut old, "second").await;
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    let mut peer = connect().await;
+    assert_eq!(modal_replay(&mut peer, "second").await, 0);
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeDragCancelled { .. }
+    ));
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), old.fill_buf())
+            .await
+            .unwrap()
+            .unwrap(),
+        b""
+    );
+    binding_reply(&mut peer, stale, "second", false).await;
+    binding_reply(&mut peer, 0, "first", false).await;
+    let refresh = b"{\"type\":\"Hello\",\"protocol_version\":1,\"is_reconnect\":false}\n";
+    peer.write_all(refresh).await.unwrap();
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+
+    // A rejected live update must not disarm the actual installed replay.
+    for epoch in 0..256 {
+        backend.request_full_refresh(epoch);
+    }
+    backend.set_active_bindings_async(CommandToken(145), "third", Arc::new(modal("third")));
+    assert!(matches!(
+        next().await,
+        PlatformEvent::RpcResult {
+            token: CommandToken(145),
+            result: Err(aero_platform::PlatformError::BridgeDisconnected),
+            ..
+        }
+    ));
+    for _ in 0..256 {
+        assert!(matches!(
+            read_command(&mut peer).await,
+            DaemonToGnomeBridge::RequestFullRefresh { .. }
+        ));
+    }
+    binding_reply(&mut peer, 0, "second", false).await;
+    binding_reply(&mut peer, 0, "second", false).await;
+    assert!(matches!(
+        next().await,
+        PlatformEvent::TrayAction {
+            action: TrayAction::ExitModeToMain,
+            ..
+        }
+    ));
+
+    // Repeated reconnect on one socket: same mode, distinct receipts.
+    let a = modal_replay(&mut peer, "third").await;
+    let b = modal_replay(&mut peer, "third").await;
+    assert!((1 << 52) <= a && a < b && b < (1 << 53));
+    for _ in 0..2 {
+        assert!(matches!(
+            next().await,
+            PlatformEvent::BridgeReconnected { .. }
+        ));
+    }
+    binding_reply(&mut peer, a, "third", false).await;
+    binding_reply(&mut peer, b, "third", true).await;
+    binding_reply(&mut peer, b, "third", false).await;
+    peer.write_all(refresh).await.unwrap();
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    for reserved in [0, a] {
+        backend.set_active_bindings_async(CommandToken(reserved), "bad", Arc::new(modal("bad")));
+        assert!(matches!(next().await, PlatformEvent::RpcResult {
+            token: CommandToken(id), result: Err(_), ..
+        } if id == reserved));
+    }
+    let current = modal_replay(&mut peer, "third").await;
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    binding_reply(&mut peer, current, "third", false).await;
+    assert!(matches!(
+        next().await,
+        PlatformEvent::TrayAction {
+            action: TrayAction::ExitModeToMain,
+            ..
+        }
+    ));
+    backend.shutdown();
+}
+
 struct MockKWinScripting {
     loaded: Arc<Mutex<Vec<(String, String)>>>,
     unloaded: Arc<Mutex<Vec<String>>>,
