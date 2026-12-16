@@ -446,6 +446,14 @@ All **45 upstream commands** (+ aliases `move-through`, `move-workspace-to-displ
 
 ### 6.1 `PlatformBackend` Trait, `BackendCapabilities` & `PlatformError`
 
+For X11, the native lifetime token identifies a recovery/visibility epoch within
+an adoption. `X11Minimized { handle, previous, lifetime, at }` is causal evidence
+of an ownership handoff, not destruction or viewability. Both client and RPC
+minimizes produce it, including successful repeats; emit before the RPC result,
+after releasing the server grab. A timed-out RPC cannot suppress this evidence.
+Carry the existing epoch on shows, hides, focus and native RPCs; no reverse
+acknowledgement is needed.
+
 X11 lifetime evidence (§10.2) travels with creation, destruction and native
 viewability events. `dispatch_show_with_lifetimes`, `dispatch_hide_with_focus_lifetime`,
 `close_with_lifetime` and `set_native_state_with_lifetime` carry the originating marker through
@@ -551,6 +559,21 @@ pub trait PlatformBackend: Send + Sync {
 
 ### 6.2 2-Lane Brain Actor, Serialized `ShellTransaction` & Non-Blocking `PlanCoordinator`
 
+Accept `X11Minimized` only for the matching previous lifetime. Retire that
+recovery epoch, clear its pending visibility/retry and geometry state, install
+the successor and reduce native minimize without changing `WindowId`. Cancel
+queued internal activations for that client, even on repeated minimizes. Admit
+later X11 MapRequest/pager activations causally (backpressure outside grabs,
+coalesce to one queued activation per live client), preserving enable/read-only
+and lock guards at execution. The following RPC result reports command status;
+it cannot replay a superseded placement. Shutdown and replacement retain their
+existing standalone remap versus takeover distinction.
+Never exceed the 256-entry external admission threshold for an activation.
+At capacity retain a pending bit per live marked window, drain in `WindowId`
+order as slots open, and invalidate stale queued epochs on minimize, disable
+or destruction. A restore remains a pending show across plan supersession
+until matching native viewability, another hide or lifetime retirement.
+
 For marked X11 creations, bypass handle-only closed-window restoration. Stamp
 ordinary, retry and disable plans before dispatch. Fence outstanding disk
 writers under the rename mutex before the final journal read and lock release.
@@ -574,7 +597,7 @@ writers under the rename mutex before the final journal read and lock release.
    - X11 layout plans are incremental. Carry still-required, unacknowledged hides into independently nonempty replacement plans, including focus or warp changes. Recompute identity and topology and gate again on WAL. A matching `Hidden` ends retries. Failed retries retain uncertain hidden ownership for subsequent unhide; no-op refreshes must not generate new plans.
    - Retain X11 unhide intent until matching native viewability or a contrary lifecycle transition. Renew it on superseding layouts and topology changes, including `enable off`. A delayed verification for a visible window under native drag must query state without moving it or cancelling the grab.
 
-   - **X11 transient storage failure (§6.4):** abort the failed plan's hides and retain the warning. A current, unacknowledged async X11 hide permits one automatic re-solve after 100 ms of simulated time, coalesced across clients. A superseding hide consumes the same budget. Never replay a cached operation: the new plan requires fresh WAL authorization. Preserve uncertain ownership if an earlier unmap could have executed. End the budget on confirmation, visibility reversal, destruction or disable. No periodic retry on persistent failure.
+   - **X11 transient storage failure (§6.4):** abort the failed plan's hides and retain the warning. A current, unacknowledged async X11 hide permits one automatic re-solve after 100 ms of simulated time. Only if that retry itself exceeds the coordinator acknowledgement deadline, allow a final re-solve after 500 ms. A timely write error or join failure does not qualify. Coalesce due handles; an independently superseding dispatch consumes the same per-handle attempt, never a new budget. A timer for one client must not accelerate another's pending deadline. Do not retry exhausted hides on no-op refreshes. Never replay a cached operation: the new plan requires fresh WAL authorization. Preserve uncertain ownership if an earlier unmap could have executed. End the budget on confirmation, visibility reversal, destruction or disable. No periodic retry on persistent failure.
 
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 
@@ -624,6 +647,13 @@ stateDiagram-v2
 - **Safe `UserManipulating`:** Authoritative OS drag brackets on Windows/GNOME/KWin; `left_button_down && focused && !hidden && |observed - expected| > ε` on macOS/X11, with focus-change & `pressed_buttons == 0` escape hatches.
 
 ### 6.4 Partial Failure & Screen-Lock Handling Matrix
+
+The X11 timeout allowance in §6.2 is specific to a typed coordinator deadline.
+The coordinator's timed wait starts after any arrival barrier. A ready
+acknowledgement can win when both the timer and the result are ready on
+the same poll. Once the wait returns a timeout, a late publication cannot
+authorize that plan. Publication alone never dispatches a hide. Revalidate after
+lock settlement, serialize writes by sequence, and fence writers on shutdown.
 | Failure Mode | OS Signal | Brain / Worker Response |
 |---|---|---|
 | **Window vanished mid-apply** | `kAXErrorInvalidUIElement` / `BadWindow` / `BadMatch` / `ERROR_INVALID_WINDOW_HANDLE` | Per-window `ApplyOutcome::WindowGone(key, handle)`; ignored if `handle != window.platform_handle` (native tab remap!). Otherwise remove (with proactive `closed_windows_cache`), normalize, MRU focus repair, emit `tx_gen + 1`. |
@@ -689,6 +719,51 @@ Unify strictly on **`madsmtm/objc2`** (`objc2 0.6`, `block2 0.6`, `dispatch2 0.3
    - Linux `VOLUME_CONTROL` (`aero-backend-linux-common`, wired into X11, GNOME, and KDE): zero-FFI PipeWire/PulseAudio runner invoking `wpctl` (`-l 1.0`, `0.0625+`/`0.0625-`) with automatic `pactl` fallback on `NotFound` OR non-zero exit (Rust-side `0..=100%` clamp), always forcing `LC_ALL=C`/`LANG=C`, unmuting on `Up` / `Set(> 0)`, bounded to `1.0 s` on a dedicated off-worker serial queue (max backlog 8 — never blocking `aero-x11-worker`!).
 
 ### 8.2 Linux X11 Backend (`aero-backend-linux-x11` — 100% AeroSpace Parity)
+
+**Minimize fence (#136).** X events can run before an already submitted layout.
+Prepare a distinct nonzero random token before the grab, verify the current marker under a server grab,
+transfer focus before unmapping, set checked iconic/hidden properties, and
+check actual map state. Unmap only a mapped client, recording the exact echo
+sequence, and verify unmapped. Replace `_AEROGRID_WINDOW_LIFETIME` with a
+checked write and exact readback under that grab. Update tracked state before
+release. Fail closed on unverifiable identity; never acknowledge a partial
+handoff or run old operations after an ambiguous replacement. Reject stale
+Stage A/B and focus independently before mutation; continue siblings and use
+the existing focus fallback before hiding an outgoing focused window. Direct
+disabled/read-only restore keeps the new epoch. No IPC, disk access or event
+delivery under the grab. A lost write acknowledgement is reconciled by exact
+marker readback; if that too fails or the handoff aborts after unmapping,
+quarantine native mutations for that adoption. Never authorize a map from
+uncertain state. Preserve the iconic state of a previously visible client
+without a journal (the user requested minimize); retain the old WAL for a
+workspace-hidden client. Real destruction/re-adoption resolves quarantine.
+Cancel deferred maps (including a 4096-event scan deferral) on minimize and
+withdrawal, even when a synthetic withdrawal predates the adoption boundary.
+Suppress `FocusApplied` on failed native lifetime verification (#146). Park
+focus before hiding the outgoing focused client; otherwise leave focus alone.
+If minimize interrupts the client's native drag, release the pointer and emit
+`BridgeDragCancelled` before grabbing the server, even if verification later
+fails. Never commit the interrupted drop (#149).
+Genuine new MapRequest adoption replaces any previous valid marker
+with a fresh token, unlike startup/takeover adoption. Route maps of existing
+clients by tracked ownership before inspecting mutable window type or struts.
+Ignore fullscreen while minimized, including stale RPC results; only explicit activation may restore.
+Treat recovery retirement completion (or proven token mismatch/absence) as
+positive acknowledgement. Keep bounded retry state until then; a matching
+conflict must still block the entire WAL-dependent hide batch.
+
+**Dependent hides (#155).** While an earlier minimize retirement is pending,
+defer that handle's next hide before staging geometry, ownership or WAL entries.
+Track the current successor token, not a cached hide. Independent siblings
+can still hide. Count overlapping retirements per handle and check both new
+and carried hides. After the last attempt, retain its receipt until success
+or until the coordinator releases its last reference. Dropped work is not an
+acknowledgement: terminal failure only permits a fresh ordinary solve, still
+subject to the exact-token WAL conflict check. Coalesce releases into a timer
+solve, preserving unrelated retry budgets. Revalidate the current successor
+and live layout after thaw; discard obsolete intent on reversal, destruction,
+another minimize or disable. Keep retirement bookkeeping bounded even when
+admission fails.
 On reaching the map verification scan limit, defer rather than discard the
 request. Coalesce by XID, cancel on destruction (even before the adoption
 boundary), and revalidate after the FIFO drains with a fresh server grab.
@@ -791,10 +866,25 @@ The pure classifier consumes a snapshot, never an HWND. The backend bounds UTF-1
 
 ### 10.2 2-Phase WAL 4-Layer Crash-Recovery Architecture (All 4 Backends Covered!)
 
+Client/RPC minimize ends **workspace recovery ownership**, not management.
+Server-side marker replacement (even if its reply is lost) is the commit point:
+before it, the previous WAL remains
+authoritative; after it, even death before Brain delivery or failed journal
+pruning cannot remap the now user-owned iconic client. Serialize explicit
+retirement after prior hides, matching old token, handle, PID/start and WAL
+sequence. Persist before forgetting; use bounded retries on queue pressure or
+transient failure. On exhaustion retain evidence and fail conflicting hides
+closed. Never relabel the old entry with the new token. Preserve each A→B→C
+handoff in causal order; exact previous-token matching also fences reuse.
+Old plans already staging can publish only the invalidated token, and the
+retirement runs behind them. Retry each failed/drop independently with fresh
+WAL sequence numbers and bounded SimClock deadlines, never by replaying a
+minimize or reusing a newer lifetime's ownership.
+
 1. **Layer 1 — 2-Phase Page-Cache Atomic Write-Ahead Log (`recovery.json`):**
    - **X11 replay (§6, §8.2, #46):** PID/start cannot identify a recycled XID. Bind each native adoption to `_AEROGRID_WINDOW_LIFETIME` (four random CARDINAL/32 words, checked write and exact readback). This protects against accidental reuse, not a malicious X client copying the value. Missing or malformed proof never authorizes a hide. Carry the token via `X11WindowCreated`, `X11UnmapMarked` in both operation and WAL, and per-plan show identities through an additive backend dispatch hook. Compare originating, tracked and native tokens under a short RAII server grab before mutation. Never wait for disk, IPC or WAL under that grab. Match show and destroy receipts to the same lifetime; never merge unresolved lifetimes.
    - On live replacement claim WM ownership, then acquire the socket lock and reconcile the old WAL on the WM connection **before** adoption. Never infer ownership of an unrelated iconic window. Verify replay identity through mutation and require checked `VIEWABLE`, including cleanup. A matching marker allows a PID-less survivor. Retire vanished windows or confirmed different lifetimes. Retain ambiguous hidden legacy `X11Unmap` records, missing/malformed evidence and failed mappings. A cached `SelectionClear` result cannot certify late entries it did not verify. Refuse startup with exit 2 if the old journal remains after replay. A private temporary name collision must never unlink the other writer's file.
-   - **X11 release evidence:** Stage A submission, geometry echoes and bulk cleanup cannot release an `X11Unmap` record. The X worker checks `MapWindow` and queries `VIEWABLE` on the same connection. Match the pending transaction, topology and adopted process identity; serialize release after the original hide and persist before forgetting. A new hide invalidates earlier observations. Renew verification on subsequent shows. Only an ordered end of management (including ICCCM withdrawal) may retire the corresponding lifetime without map evidence. During replay skip already viewable controls and withdrawn windows. PID/start checks cannot distinguish same-process XID reuse across a crash.
+   - **X11 release evidence:** Stage A submission, geometry echoes and bulk cleanup cannot release an `X11Unmap` record. The X worker checks `MapWindow` and queries `VIEWABLE` on the same connection. Match the pending transaction, topology and adopted process identity; serialize release after the original hide and persist before forgetting. A new hide invalidates earlier observations. Renew verification on subsequent shows. Only an ordered end of management (including ICCCM withdrawal) or verified minimize handoff (§8.2) may retire the corresponding lifetime without map evidence. During replay skip already viewable controls and withdrawn windows. PID/start checks cannot distinguish same-process XID reuse across a crash.
    - Paths: macOS `~/Library/Application Support/io.aerospace-rs/recovery.json`; Linux `${XDG_STATE_HOME:-$HOME/.local/state}/aerospace-rs/recovery.json`; Windows `%LOCALAPPDATA%\AeroSpaceRS\s<session-id>\recovery.json` (`FILE_SHARE_READ|DELETE` + bounded rename retry).
    - **2-Phase Lifecycle:** (1) `PlanCoordinator` awaits `< 0.2 ms` page-cache atomic `write` + `rename` WAL **before** dispatching Stage B Hides (fail-safe: aborts hides if WAL fails); (2) after Stage A Show succeeds (including show-only plans & `enable off`), issues a non-blocking follow-up WAL prune removing newly visible windows.
    - **CornerPark evidence:** Queue submission is not completion. Before Stage A record the pending `(handle, tx_gen, topology_epoch)` on the tracked entry. Replace it on subsequent moves and invalidate it on re-hide, destruction or remap. Only prune on matching AX readback fully inside a current work area, rechecking under the serialized coordinator lock; keep ambiguous frames (including straddling displays) for idempotent recovery. Blanket prunes cannot release corner entries. Persist before forgetting. Fresh recovery accepts an applied or clamped write only when the observed frame passes the live, non-parked visibility test. Missing live topology, ambiguous identity or incomplete enumeration must preserve recovery evidence. Refuse startup over unresolved or unreadable recovery data rather than replacing it with a fresh journal.
