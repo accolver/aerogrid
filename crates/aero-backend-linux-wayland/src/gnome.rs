@@ -1262,7 +1262,8 @@ fn handle_gnome_incoming_msg(
         GnomeBridgeToDaemon::WindowHidden { window_id, tx_gen } => {
             let handle = PlatformWindowHandle(window_id);
             if let Ok(mut g) = shared.lock() {
-                g.configure_tracker.remove(handle);
+                // A newer show may already be awaiting its client commit (#107).
+                g.configure_tracker.remove_through(handle, tx_gen);
             }
             (sink)(PlatformEvent::ApplyOutcome {
                 outcome: ApplyOutcome::Hidden { handle, tx_gen },
