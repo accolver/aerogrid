@@ -609,6 +609,15 @@ fn alt_move_waits_for_native_end_and_uses_native_cancel_frame() {
 
 #[tokio::test]
 async fn x11_focus_only_replacement_must_not_lose_unhide() {
+    check_x11_replacement(&["focus", "left"], 10).await;
+}
+
+#[tokio::test]
+async fn x11_warp_only_replacement_must_not_lose_unhide() {
+    check_x11_replacement(&["move-mouse", "monitor-force-center"], 20).await;
+}
+
+async fn check_x11_replacement(command: &[&str], focused: u64) {
     let mut h =
         L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
     h.spawn_window(10, 100, "Left");
@@ -648,13 +657,24 @@ async fn x11_focus_only_replacement_must_not_lose_unhide() {
     assert_eq!(control.plan.hides, []);
     assert_eq!(control.plan.recovery_entries, []);
     h.run_ipc_sync(&["workspace", "1"]);
-    assert_eq!(h.run_ipc_sync(&["focus", "left"]).exit_code, 0);
+    assert_eq!(h.run_ipc_sync(command).exit_code, 0);
     let plans = h.brain.take_pending_async_plans();
     assert_eq!(plans.len(), 2);
     let expected = plans[0].plan.show_and_move.clone();
     assert_eq!(expected.len(), 2);
     let latest = plans[1].plan.show_and_move.clone();
     assert_eq!(latest.len(), 2);
+    assert_eq!(
+        plans[1].plan.warp_pointer.is_some(),
+        command[0] == "move-mouse"
+    );
+    for (first, next) in expected.iter().zip(&latest) {
+        assert_eq!(
+            (first.handle, first.target_rect),
+            (next.handle, next.target_rect)
+        );
+        assert!(next.unhide && next.tx_gen > first.tx_gen);
+    }
     for packet in plans {
         assert_eq!(
             Arc::clone(&h.coordinator)
@@ -663,7 +683,10 @@ async fn x11_focus_only_replacement_must_not_lose_unhide() {
             []
         );
     }
-    assert_eq!(h.backend.focused_window(), Some(PlatformWindowHandle(10)));
+    assert_eq!(
+        h.backend.focused_window(),
+        Some(PlatformWindowHandle(focused))
+    );
     assert!(h.backend.is_hidden(PlatformWindowHandle(30)));
     for (ops, remaining) in [(expected, 3), (latest, 1)] {
         for op in ops {
@@ -692,6 +715,110 @@ async fn x11_focus_only_replacement_must_not_lose_unhide() {
         h.coordinator.current_recovery_entries()[0].handle,
         PlatformWindowHandle(30)
     );
+}
+
+#[tokio::test]
+async fn x11_transient_wal_failure_retries_once_without_another_command() {
+    for (failures, supersede) in [(1, false), (2, false), (2, true)] {
+        let mut h =
+            L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+        let tile = PlatformWindowHandle(10);
+        h.spawn_window(tile.0, 100, "Editor");
+        h.run_ipc_sync(&["workspace", "2"]);
+        let first = h
+            .brain
+            .take_pending_async_plans()
+            .pop()
+            .unwrap_or_else(|| panic!("missing initial hide"));
+        h.wal.fail_next_writes(failures, "storage unavailable");
+        let mut packet = first;
+        for attempt in 1..=2 {
+            let outcomes = Arc::clone(&h.coordinator)
+                .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+                .await;
+            if attempt > failures {
+                assert_eq!(outcomes, []);
+                assert!(h.backend.is_hidden(tile));
+                assert_eq!(
+                    h.wal.latest().map(|d| d.payload.entries[0].handle),
+                    Some(tile)
+                );
+                break;
+            }
+            assert!(matches!(
+                outcomes.as_slice(),
+                [ApplyOutcome::WalFailed { .. }]
+            ));
+            assert!(!h.backend.is_hidden(tile));
+            let at = h.clock.advance_ms(1);
+            for outcome in outcomes {
+                h.brain
+                    .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+            }
+            h.brain.drain_all(at);
+            assert!(h.brain.wal_warning().is_some());
+            h.brain.drain_all(h.clock.advance_ms(99));
+            assert_eq!(h.brain.take_pending_async_plans().len(), 0);
+            if supersede && attempt == 1 {
+                h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+            } else {
+                h.brain.drain_all(h.clock.advance_ms(1));
+            }
+            let mut retries = h.brain.take_pending_async_plans();
+            if attempt == 2 {
+                assert_eq!(retries.len(), 0);
+                h.brain.drain_all(h.clock.advance_ms(2000));
+                assert_eq!(h.brain.take_pending_async_plans().len(), 0);
+                break;
+            }
+            assert_eq!(retries.len(), 1);
+            packet = retries.pop().unwrap_or_else(|| panic!("missing retry"));
+            assert_eq!(packet.plan.hides[0].handle, tile);
+        }
+    }
+}
+
+#[tokio::test]
+async fn x11_reversal_before_retry_does_not_hide_visible_tiles() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+    h.spawn_window(10, 100, "First");
+    h.spawn_window(20, 100, "Second");
+    h.run_ipc_sync(&["workspace", "2"]);
+    let first = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing initial hide"));
+    assert_eq!(first.plan.hides.len(), 2);
+    h.wal.fail_next_writes(1, "storage unavailable");
+    let outcomes = Arc::clone(&h.coordinator)
+        .execute_plan_async(first.plan, first.monitors, first.now_ms)
+        .await;
+    assert!(matches!(
+        outcomes.as_slice(),
+        [ApplyOutcome::WalFailed { .. }]
+    ));
+    let at = h.clock.advance_ms(1);
+    for outcome in outcomes {
+        h.brain
+            .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+    }
+    h.brain.drain_all(at);
+    h.run_ipc_sync(&["workspace", "1"]);
+    h.brain.drain_all(h.clock.advance_ms(500));
+    for packet in h.brain.take_pending_async_plans() {
+        assert_eq!(packet.plan.hides, []);
+        assert_eq!(
+            Arc::clone(&h.coordinator)
+                .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+                .await,
+            []
+        );
+    }
+    assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+    assert!(!h.backend.is_hidden(PlatformWindowHandle(20)));
+    assert!(h.wal.latest().is_none());
 }
 
 async fn x11_with_confirmed_hide() -> L4Harness {
@@ -747,6 +874,20 @@ async fn x11_failed_rehide_after_cancelled_show_retains_restore_ownership() {
         }
     }
     assert!(failed && h.backend.is_hidden(tile));
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionLocked { at });
+    h.brain.drain_all(h.clock.advance_ms(200));
+    assert_eq!(h.brain.take_pending_async_plans().len(), 0);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionUnlocked { at });
+    h.brain.drain_all(at);
+    assert_eq!(h.brain.take_pending_async_plans().len(), 0);
+    h.brain.drain_all(h.clock.advance_ms(1501));
+    let renewed = h.brain.take_pending_async_plans();
+    assert_eq!(renewed.len(), 1);
+    assert_eq!(renewed[0].plan.hides[0].handle, tile);
     h.run_ipc_sync(&["enable", "off"]);
     for packet in h.brain.take_pending_async_plans() {
         assert_eq!(

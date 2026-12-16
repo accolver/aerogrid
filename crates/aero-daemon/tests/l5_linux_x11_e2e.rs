@@ -1034,6 +1034,79 @@ async fn x11_replay_requires_identity_and_actual_mapping() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x11_fullscreen_recovers_after_first_wal_write_collision() {
+    use std::os::unix::fs::DirBuilderExt;
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_test_config(tmp.path());
+    let daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    wait_for_socket(&sock).await;
+    let (conn, screen) =
+        RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
+    let root = conn.setup().roots[screen].root;
+    let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let win = create_test_window(
+        &conn,
+        root,
+        &atoms,
+        "Editor",
+        atoms._NET_WM_WINDOW_TYPE_NORMAL,
+        None,
+        None,
+    );
+    let timeout = Duration::from_secs(3);
+    assert!(poll_until(timeout, || read_input_focus(&conn) == win).await);
+    assert_eq!(
+        ipc_cmd(&sock, &["macos-native-fullscreen", "on"]).exit_code,
+        0
+    );
+    let fullscreen = || {
+        has_state_atom(&conn, &atoms, win, atoms._NET_WM_STATE_FULLSCREEN)
+            && read_geom(&conn, win) == (0, 0, 1920, 1080)
+    };
+    assert!(poll_until(timeout, fullscreen).await);
+    let collision = wal.with_file_name(format!(".recovery.json.tmp.{}.1", daemon.pid()));
+    assert!(
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(tmp.path().join("state"))
+            .is_ok()
+    );
+    assert!(std::fs::write(&collision, b"reserved").is_ok());
+    for _ in 0..4 {
+        assert_eq!(ipc_cmd(&sock, &["workspace", "2"]).exit_code, 0);
+        assert!(
+            poll_until(timeout, || observed_visibility(&conn, &atoms, win)
+                == Some(false)
+                && journal_matches_hidden(&wal, daemon.pid(), &[win]))
+            .await,
+            "map={:?} wal={:?}",
+            read_map_state(&conn, win),
+            aero_daemon::wal::read_and_verify_wal(&wal)
+        );
+        assert_eq!(ipc_cmd(&sock, &["workspace", "1"]).exit_code, 0);
+        assert_eq!(
+            ipc_cmd(&sock, &["move-mouse", "monitor-force-center"]).exit_code,
+            0
+        );
+        assert!(
+            poll_until(timeout, || observed_visibility(&conn, &atoms, win)
+                == Some(true)
+                && fullscreen()
+                && journal_matches_hidden(&wal, daemon.pid(), &[]))
+            .await
+        );
+    }
+    assert_eq!(
+        std::fs::read(&collision).ok().as_deref(),
+        Some(b"reserved".as_slice())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn x11_crash_before_remap_preserves_control() {
     use std::os::unix::process::ExitStatusExt;
     let xvfb = XvfbSession::start(1920, 1080).await;
@@ -1176,7 +1249,11 @@ async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
                     && journal_matches_hidden(&wal, daemon.pid(), hidden)
             })
             .await,
-            "native state and journal diverged at turn {turn}: {:?}",
+            "turn {turn}: expected hidden={hidden:?}, tiles={:?}, control={:?}, split={}, full={}, journal={:?}",
+            tiles.map(|w| observed_visibility(&conn, &atoms, w)),
+            observed_visibility(&conn, &atoms, control),
+            split_evenly(),
+            full(),
             aero_daemon::wal::read_and_verify_wal(&wal)
         );
         drain_switch_events(&conn);
@@ -1680,7 +1757,7 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
         poll_until(Duration::from_secs(3), || {
             read_map_state(&conn, win_a) == MapState::UNMAPPED
                 && read_map_state(&conn, win_b) == MapState::UNMAPPED
-                && wal.exists()
+                && journal_matches_hidden(&wal, daemon.pid(), &[win_a, win_b])
         })
         .await
     );
