@@ -3290,7 +3290,9 @@ impl DaemonBrain {
         }
         if self.enabled {
             // Turning Off is urgent: cancel any hung suspended tx & disable immediately (`H8`).
-            self.cancel_active_transaction("disabled via tray");
+            if self.profile != TargetProfile::LinuxGnome {
+                self.cancel_active_transaction("disabled via tray");
+            }
             self.abort_active_user_drag();
             self.enabled = false;
             self.active_mode = None;
@@ -3307,6 +3309,11 @@ impl DaemonBrain {
                 "",
                 Arc::new(aero_platform::CompiledKeymap::default()),
             );
+            // Supersede the tentative grab before cancellation so restoring it
+            // cannot consume the last available ungrab slot.
+            if self.profile == TargetProfile::LinuxGnome {
+                self.cancel_active_transaction("disabled via tray");
+            }
             self.hub.publish(&ServerEvent::ModeChanged { mode: None });
             self.sync_runtime_backend_config();
             self.emit_enable_off_unhide_plan();
@@ -4541,15 +4548,21 @@ impl DaemonBrain {
             return;
         }
 
-        let result = if self.profile == TargetProfile::LinuxGnome
-            && matches!(rpc.kind, PendingRpcKind::SetActiveMode { .. })
-            && result.is_ok()
-            && self.latest_bindings_token != Some(token)
+        let mut result = result;
+        if let (TargetProfile::LinuxGnome, PendingRpcKind::SetActiveMode { target_mode }) =
+            (self.profile, &rpc.kind)
         {
-            Err(PlatformError::OsError("Mode command superseded".into()))
-        } else {
-            result
-        };
+            // Lane 1 drains queued replies before the regular deadline sweep.
+            if self.now >= rpc.deadline {
+                result = Err(PlatformError::Timeout);
+            }
+            let commit = self.latest_bindings_token == Some(token)
+                && matches!(&result, Ok(RpcPayload::BindingsApplied { mode, .. }) if mode == target_mode);
+            let current = self.backend.finish_foreground_bindings(token, commit);
+            if result.is_ok() && !(current && commit) {
+                result = Err(PlatformError::OsError("Mode command superseded".into()));
+            }
+        }
         self.apply_rpc_payload(&mut tx, rpc.kind, result);
         self.active_tx = Some(tx);
     }
@@ -4713,6 +4726,11 @@ impl DaemonBrain {
         if let Some(tx) = self.active_tx.take() {
             if let Some(rpc) = tx.suspended {
                 match rpc.kind {
+                    PendingRpcKind::SetActiveMode { .. }
+                        if self.profile == TargetProfile::LinuxGnome =>
+                    {
+                        self.backend.finish_foreground_bindings(rpc.token, false);
+                    }
                     PendingRpcKind::CloseWindow { window_key }
                     | PendingRpcKind::SetNativeWindowState { window_key, .. } => {
                         self.world.clear_pending_transition(window_key);

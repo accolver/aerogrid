@@ -135,7 +135,22 @@ impl Session {
         Ok(())
     }
 
-    async fn failed_replay(&mut self, mode: &str) -> Result<PlatformEvent> {
+    async fn connect(&mut self) -> Result<()> {
+        let stream = tokio::net::UnixStream::connect(self.peer.backend.socket_path()).await?;
+        let (read, write) = stream.into_split();
+        self.peer.write = write;
+        self.peer.lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(read));
+        Ok(())
+    }
+
+    async fn hello(&mut self, replace: bool) -> Result<()> {
+        if replace {
+            self.connect().await?;
+            assert!(matches!(
+                self.event().await?,
+                PlatformEvent::BridgeDragCancelled { .. }
+            ));
+        }
         self.peer
             .write
             .write_all(b"{\"type\":\"Hello\",\"protocol_version\":1}\n")
@@ -144,6 +159,11 @@ impl Session {
             self.event().await?,
             PlatformEvent::BridgeReconnected { .. }
         ));
+        Ok(())
+    }
+
+    async fn failed_replay(&mut self, mode: &str) -> Result<PlatformEvent> {
+        self.hello(false).await?;
         self.bindings(mode, false).await
     }
 
@@ -165,6 +185,10 @@ impl Session {
     }
 
     async fn saturate(&mut self) -> Result<()> {
+        self.fill(256).await
+    }
+
+    async fn fill(&mut self, slots: u64) -> Result<()> {
         // Drain prior tray/config work to a wire barrier before filling every
         // slot without yielding on this single-thread runtime.
         self.peer.backend.request_full_refresh(0);
@@ -176,7 +200,7 @@ impl Session {
                 other => panic!("unexpected command: {other:?}"),
             }
         }
-        for epoch in 1..=256 {
+        for epoch in 1..=slots {
             self.peer.backend.request_full_refresh(epoch);
         }
         Ok(())
@@ -191,6 +215,43 @@ impl Session {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn disconnected_foreground_success_must_precede_first_hello() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for commit in [true, false] {
+            let mut s = Session::new().await?;
+            s.enter("first").await?;
+            s.peer.write.shutdown().await?;
+            assert!(matches!(
+                s.event().await?,
+                PlatformEvent::BridgeDragCancelled { .. }
+            ));
+            s.submit("second");
+            let held = s.event().await?;
+            let expected = if commit { "second" } else { "first" };
+            if commit {
+                s.reduce(held.clone());
+            }
+            s.connect().await?;
+            s.hello(false).await?;
+            if !commit {
+                s.reduce(held);
+            }
+            assert_eq!(s.brain.active_mode(), Some(expected));
+            assert_eq!(
+                s.brain.take_completed_ipc()[0].answer.exit_code,
+                if commit { 0 } else { 2 }
+            );
+            assert!(matches!(
+                s.bindings(expected, true).await?,
+                PlatformEvent::WindowTitleChanged { .. }
+            ));
+        }
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -283,22 +344,7 @@ async fn rejected_foreground_preserves_committed_map_but_background_exit_is_desi
         s.drain_pressure().await?;
 
         // Replace the stream and inspect the actual desired background map.
-        let stream = tokio::net::UnixStream::connect(s.peer.backend.socket_path()).await?;
-        let (read, write) = stream.into_split();
-        s.peer.write = write;
-        s.peer.lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(read));
-        assert!(matches!(
-            s.event().await?,
-            PlatformEvent::BridgeDragCancelled { .. }
-        ));
-        s.peer
-            .write
-            .write_all(b"{\"type\":\"Hello\",\"protocol_version\":1}\n")
-            .await?;
-        assert!(matches!(
-            s.event().await?,
-            PlatformEvent::BridgeReconnected { .. }
-        ));
+        s.hello(true).await?;
         assert!(matches!(
             s.bindings("main", true).await?,
             PlatformEvent::WindowTitleChanged { .. }
@@ -307,4 +353,152 @@ async fn rejected_foreground_preserves_committed_map_but_background_exit_is_desi
         Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn admitted_mode_error_or_expiry_restores_committed_bindings() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (ack, sweep_first) in [(false, false), (true, true), (true, false)] {
+            let mut s = Session::new().await?;
+            s.enter("first").await?;
+            let events =
+                s.hub
+                    .register(&[aero_cli_args::ServerEventType::ModeChanged], 2, vec![])?;
+            s.submit("second");
+            let reply = s.bindings("second", ack).await?;
+            if ack {
+                // The ACK can run on either side of the ordinary deadline sweep.
+                let now = s.clock.advance_ms(1600);
+                if sweep_first {
+                    s.brain.expire_deadlines(now);
+                }
+            }
+            s.reduce(reply);
+            assert_eq!(s.brain.take_completed_ipc()[0].answer.exit_code, 2);
+            assert_eq!(s.brain.active_mode(), Some("first"));
+            // A marker behind the corrective command catches a missing restore without waiting.
+            s.peer.backend.request_full_refresh(153);
+            assert!(matches!(
+                s.bindings("first", true).await?,
+                PlatformEvent::WindowTitleChanged { .. }
+            ));
+            let marker = s.peer.lines.next_line().await?.ok_or("EOF")?;
+            assert!(matches!(
+                serde_json::from_str(&marker)?,
+                Command::RequestFullRefresh { epoch: 153 }
+            ));
+            s.hello(true).await?;
+            assert!(matches!(
+                s.bindings("first", true).await?,
+                PlatformEvent::WindowTitleChanged { .. }
+            ));
+            events.queue().close();
+            assert_eq!(events.queue().next_batch().await, []);
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn admitted_mode_cannot_commit_across_replay_or_replacement() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for replace in [false, true] {
+            let mut s = Session::new().await?;
+            s.enter("first").await?;
+            s.submit("second");
+            let held = s.bindings("second", true).await?;
+            s.hello(replace).await?;
+            assert!(matches!(
+                s.bindings("first", true).await?,
+                PlatformEvent::WindowTitleChanged { .. }
+            ));
+            s.reduce(held);
+            assert_eq!(s.brain.take_completed_ipc()[0].answer.exit_code, 2);
+            assert_eq!(s.brain.active_mode(), Some("first"));
+            s.enter("second").await?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn late_wire_ack_after_timeout_cannot_replace_recovery() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut s = Session::new().await?;
+        s.enter("first").await?;
+        s.fill(0).await?;
+        s.submit("second");
+        let line = s.peer.lines.next_line().await?.ok_or("EOF")?;
+        let Command::SetBindings { token, mode, .. } = serde_json::from_str(&line)? else {
+            panic!("expected foreground command");
+        };
+        assert_eq!(mode, "second");
+        s.brain.expire_deadlines(s.clock.advance_ms(1600));
+        assert_eq!(s.brain.take_completed_ipc()[0].answer.exit_code, 2);
+        let late = GnomeBridgeToDaemon::BindingsResult {
+            token,
+            mode,
+            ok: true,
+            warnings: vec![],
+        };
+        s.peer
+            .write
+            .write_all(format!("{}\n", serde_json::to_string(&late)?).as_bytes())
+            .await?;
+        assert!(matches!(
+            s.bindings("first", true).await?,
+            PlatformEvent::WindowTitleChanged { .. }
+        ));
+        assert_eq!(s.brain.active_mode(), Some("first"));
+        s.submit("second");
+        let held = s.bindings("second", true).await?;
+        s.peer
+            .write
+            .write_all(b"{\"type\":\"Hello\",\"protocol_version\":1,\"is_reconnect\":false}\n")
+            .await?;
+        assert!(matches!(
+            s.event().await?,
+            PlatformEvent::BridgeReconnected { .. }
+        ));
+        s.reduce(held);
+        assert_eq!(s.brain.take_completed_ipc()[0].answer.exit_code, 0);
+        assert_eq!(s.brain.active_mode(), Some("second"));
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn tray_disable_gets_last_slot_before_foreground_cancellation() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut s = Session::new().await?;
+        s.enter("first").await?;
+        s.submit("second");
+        let held = s.bindings("second", true).await?;
+        s.peer.write.write_all(b"{\"type\":\"TrayAction\",\"action\":\"ToggleEnable\"}\n").await?;
+        let disable = s.event().await?;
+        s.fill(255).await?;
+        s.reduce(disable);
+        s.reduce(held);
+        assert_eq!(s.brain.active_mode(), None);
+        assert_eq!(s.brain.take_completed_ipc()[0].answer.exit_code, 2);
+        for i in 1..=255 {
+            let line = s.peer.lines.next_line().await?.ok_or("EOF")?;
+            assert!(matches!(serde_json::from_str(&line)?, Command::RequestFullRefresh { epoch } if epoch == i));
+        }
+        let line = s.peer.lines.next_line().await?.ok_or("EOF")?;
+        let Command::SetBindings { token, mode, bindings, .. } = serde_json::from_str(&line)? else {
+            panic!("expected ungrab");
+        };
+        assert_eq!(mode, "");
+        assert_eq!(bindings.len(), 0);
+        let reply = GnomeBridgeToDaemon::BindingsResult { token, mode, ok: true, warnings: vec![] };
+        s.peer.write.write_all(format!("{}\n", serde_json::to_string(&reply)?).as_bytes()).await?;
+        let ack = s.event().await?;
+        s.reduce(ack);
+        assert_eq!(s.brain.active_mode(), None);
+        Ok(())
+    }).await?
 }

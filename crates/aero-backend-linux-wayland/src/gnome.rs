@@ -181,12 +181,20 @@ enum PendingRpc {
     NativeWindowState,
 }
 
+struct ForegroundBindings {
+    token: CommandToken,
+    mode: String,
+    keymap: Arc<CompiledKeymap>,
+    admitted: bool,
+}
+
 #[derive(Default)]
 struct GnomeSharedState {
     ready: bool,
     outbound: Option<(u64, GnomeSender)>,
     cache: BridgeReconnectCache,
     binding_replay: BindingReplay,
+    foreground: Option<ForegroundBindings>,
     pending_rpcs: BTreeMap<u64, PendingRpc>,
     pending_restore: BTreeMap<u64, std_mpsc::SyncSender<RestoreSummary>>,
     configure_tracker: AsyncConfigureTracker,
@@ -195,9 +203,8 @@ struct GnomeSharedState {
 }
 
 impl GnomeSharedState {
-    fn enqueue_bindings(&mut self, token: u64) -> bool {
-        let (Some((_, tx)), Some((mode, keymap))) = (&self.outbound, &self.cache.active_bindings)
-        else {
+    fn enqueue_bindings(&mut self, token: u64, mode: &str, keymap: &Arc<CompiledKeymap>) -> bool {
+        let Some((_, tx)) = &self.outbound else {
             return false;
         };
         let Ok(slot) = tx.0.try_reserve() else {
@@ -208,7 +215,7 @@ impl GnomeSharedState {
         self.binding_replay.revoke();
         slot.send(Outbound::Bindings {
             token,
-            mode: mode.clone(),
+            mode: mode.to_owned(),
             keymap: Arc::clone(keymap),
             use_physical: self.cache.runtime_config.use_physical_preset,
         });
@@ -229,16 +236,20 @@ impl GnomeSharedState {
                 state: state.clone(),
             });
         }
+        self.replay_bindings();
+    }
+
+    fn replay_bindings(&mut self) {
+        let Some((mode, keymap)) = self.cache.active_bindings.clone() else {
+            return;
+        };
         // Keep legacy token zero for the first replay. Repeated reconnects
         // need distinct JS-exact tokens even when the mode hasn't changed.
         // Title probes have a separate reply variant in this reserved range.
         let token = self.binding_replay.next_token;
-        if token < 2 * PROBE_TOKEN_BASE && self.enqueue_bindings(token) {
-            self.binding_replay.pending = self
-                .cache
-                .active_bindings
-                .as_ref()
-                .map(|(mode, _)| (token, mode.clone()));
+        if token < 2 * PROBE_TOKEN_BASE && self.enqueue_bindings(token, &mode, &keymap) {
+            self.foreground = None;
+            self.binding_replay.pending = Some((token, mode));
             self.binding_replay.next_token = (token + 1).max(PROBE_TOKEN_BASE);
         }
     }
@@ -322,15 +333,10 @@ impl GnomeBackend {
         }
 
         let shared = Arc::new(Mutex::new(GnomeSharedState {
-            ready: false,
-            outbound: None,
             cache: initial_cache,
-            binding_replay: BindingReplay::default(),
-            pending_rpcs: BTreeMap::new(),
-            pending_restore: BTreeMap::new(),
             configure_tracker: AsyncConfigureTracker::new(),
-            xwayland_handles: BTreeSet::new(),
             max_scale_ceil: 1,
+            ..GnomeSharedState::default()
         }));
         let configure_notify = Arc::new(Notify::new());
         let conn_epoch = Arc::new(AtomicU64::new(0));
@@ -441,17 +447,23 @@ impl GnomeBackend {
                 .shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let prior = g.cache.active_bindings.replace((mode.to_owned(), keymap));
-            if g.enqueue_bindings(token.0) {
+            let admitted = g.enqueue_bindings(token.0, mode, &keymap);
+            if !foreground {
+                g.foreground = None;
+                g.cache.active_bindings = Some((mode.to_owned(), keymap));
+            } else if admitted || g.outbound.is_none() {
+                g.foreground = Some(ForegroundBindings {
+                    token,
+                    mode: mode.to_owned(),
+                    keymap,
+                    admitted,
+                });
+            }
+            if admitted {
                 g.binding_replay.pending = None;
                 g.pending_rpcs
                     .insert(token.0, PendingRpc::Bindings(mode.to_owned()));
                 return;
-            }
-            if foreground && g.outbound.is_some() {
-                // The command failed before admission. Brain retains its old
-                // mode; don't resurrect the rejected map on reconnect.
-                g.cache.active_bindings = prior;
             }
             g.outbound.is_some()
         };
@@ -635,6 +647,25 @@ impl PlatformBackend for GnomeBackend {
         keymap: Arc<CompiledKeymap>,
     ) {
         self.submit_bindings(token, mode, keymap, true);
+    }
+
+    fn finish_foreground_bindings(&self, token: CommandToken, commit: bool) -> bool {
+        let mut g = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Timeout/cancellation can win even with a reply already queued.
+        g.pending_rpcs.remove(&token.0);
+        let Some(candidate) = g.foreground.take_if(|f| f.token == token) else {
+            return false;
+        };
+        if commit {
+            g.cache.active_bindings = Some((candidate.mode, candidate.keymap));
+        } else if candidate.admitted {
+            // Shell drops the prior grabs before attempting the new map.
+            g.replay_bindings();
+        }
+        true
     }
 
     fn request_full_refresh(&self, epoch: u64) {
@@ -1254,6 +1285,7 @@ impl Drop for GnomeClientLease {
             g.ready = false;
             g.configure_tracker.clear();
             g.pending_restore.clear();
+            g.foreground = None;
             g.binding_replay.revoke();
             g.binding_replay = BindingReplay::default();
             std::mem::take(&mut g.pending_rpcs)
@@ -1348,6 +1380,9 @@ fn handle_gnome_incoming_msg(
                     return;
                 }
                 let first = !g.ready;
+                if first && g.foreground.as_ref().is_some_and(|f| !f.admitted) {
+                    g.foreground = None;
+                }
                 g.ready = true;
                 g.configure_tracker.clear();
                 g.max_scale_ceil = max_scale_ceil;

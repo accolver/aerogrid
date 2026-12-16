@@ -690,6 +690,11 @@ pub trait PlatformBackend: Send + Sync {
     ) {
         self.set_active_bindings_async(token, mode, keymap);
     }
+    /// Finalize a foreground registration at Brain completion. A superseded
+    /// candidate can veto success. Backends without staging have nothing to do.
+    fn finish_foreground_bindings(&self, _token: CommandToken, _commit: bool) -> bool {
+        true
+    }
     fn request_full_refresh(&self, epoch: u64);
     fn close_window_async(
         &self,

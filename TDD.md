@@ -529,6 +529,8 @@ pub trait PlatformBackend: Send + Sync {
     fn set_active_bindings_async(&self, token: CommandToken, mode: &str, keymap: Arc<CompiledKeymap>);
     // Foreground mode commands await acceptance. Defaults to set_active_bindings_async.
     fn set_foreground_bindings_async(&self, token: CommandToken, mode: &str, keymap: Arc<CompiledKeymap>);
+    // Defaults to true without side effects. False vetoes superseded foreground success.
+    fn finish_foreground_bindings(&self, token: CommandToken, commit: bool) -> bool;
     fn request_full_refresh(&self, epoch: u64);
     fn close_window_async(&self, token: CommandToken, handle: PlatformWindowHandle, quit_if_last: bool);
     fn fetch_window_titles_async(&self, token: CommandToken, handles: Vec<PlatformWindowHandle>);
@@ -567,6 +569,7 @@ writers under the rename mutex before the final journal read and lock release.
      2. Hold a `tx_focus_guard` absorbing unsolicited OS `WindowFocused` events (never blocking explicit user click/drag or `WindowDestroyed`), anchor continuation targets by stable `WindowId`, attach a bounded `1.5 s` RPC deadline (cancelled immediately on `Shutdown`/`enable off`), and execute nested hooks (`on-focus-changed`/`on-mode-changed`) on the transaction's own continuation stack (within the depth-16 limit).
    - **`close` resolution:** `close_window_async` resolves upon OS close-action dispatch (or window-count + `terminate()` for `--quit-if-last-window`), never waiting 1.5 s for `WindowDestroyed`; `PendingClose` handles chained `focus`/`balance-sizes` immediately for both `;` and `&&`.
    - **Mode commit:** `active_mode` commits and `mode-changed`/`on-mode-changed` fire **only after** `set_foreground_bindings_async` succeeds (exit `2` on `ModalAck { ok: false }`). On GNOME, urgent exit supersedes a suspended modal command even from `main`: reassert the main registration without duplicate events or hooks. A superseded foreground success returns exit `2` without committing (#152).
+     **Foreground completion (#153):** GNOME stages one tentative registration, separate from the committed replay map. Under the sender lock, `finish_foreground_bindings` promotes it only when Brain accepts its matching live success. Negative response, mismatched payload, deadline or cancellation discards the candidate and attempts one ordered corrective replay of committed bindings if admitted. A full writer preserves the committed map for reconnect. A background registration supersedes the candidate even on rejection; submit tray-disable ungrab before cancellation so rollback cannot consume its last slot. Retire candidates on lease loss or admitted reconnect replay; first Hello also fences disconnected synthetic success even when replay is full. Ordinary refresh preserves the candidate. No wire change or blocking I/O.
    - **Title Hydration:** Backends eagerly fetch initial title off-Brain before `WindowCreated` + subscribe to live title updates. If initial title is empty/placeholder, window enters `TitleHydrationState::Unhydrated { detected_at }`; a title update within `500 ms` runs `[[on-window-detected]]` at most once strictly for un-fired title-referencing rules.
 3. **Off-Brain Non-Blocking `PlanCoordinator` (Eliminates Per-PID Head-of-Line Blocking & WAL Deadlocks!):**
    - OS workers NEVER block on `wal_seq`. Instead, Tokio's `PlanCoordinator`:
