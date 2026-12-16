@@ -16,8 +16,8 @@ from Xlib import X, XK, display, error
 from Xlib.ext import xtest
 
 
-def wait(label, probe, *, samples=1):
-    deadline = time.monotonic() + 12
+def wait(label, probe, *, samples=1, timeout=12):
+    deadline = time.monotonic() + timeout
     previous = None
     count = 0
     while time.monotonic() < deadline:
@@ -221,13 +221,18 @@ alt-shift-2 = 'move-node-to-workspace 2'
     def open_window(label):
         child = launch(stack, args, home / label)
 
-        def find():
+        def running():
             if child.poll() is not None:
                 raise RuntimeError(f"browser exited: {child.returncode}")
-            return discover(lambda w: prop(w, "_NET_WM_PID") == [child.pid]
-                            and label.encode() in bytes(prop(w, "_NET_WM_NAME")) and focused(w))
+            return True
 
-        return child, wait(label, find)
+        # Cold process startup is separate from native title/focus convergence.
+        def owned(w):
+            return prop(w, "_NET_WM_PID") == [child.pid]
+
+        wait(f"{label} first managed client", lambda: running() and discover(owned), timeout=45)
+        return child, wait(label, lambda: running() and discover(
+            lambda w: owned(w) and label.encode() in bytes(prop(w, "_NET_WM_NAME")) and focused(w)))
 
     full = (0, 0, 1920, 1080)
     wait("WM ready", lambda: prop(root, "_NET_SUPPORTING_WM_CHECK"))
@@ -363,6 +368,61 @@ alt-shift-2 = 'move-node-to-workspace 2'
             raise RuntimeError("detached client changed before next gesture")
         return tab, token
 
+    def merge_trace(tab):
+        # Observe (never redirect) root events during the gesture only. A WM
+        # request and a resulting ConfigureNotify are different evidence.
+        root.change_attributes(event_mask=0)
+        x.sync()
+        move = atom("_NET_WM_MOVERESIZE")
+        events = []
+        for _ in range(x.pending_events()):
+            event = x.next_event()
+            if event.type == X.ClientMessage and event.client_type == move and event.data[0] == 32:
+                events.append(("WM moveresize", event.window.id, list(event.data[1])))
+            elif event.type in (X.MapNotify, X.UnmapNotify, X.DestroyNotify, X.ConfigureNotify):
+                if event.type == X.ConfigureNotify and event.window not in (a, b, tab):
+                    continue  # Skip the drag thumbnail's frame-by-frame motion.
+                bounds = ((event.x, event.y, event.width, event.height)
+                          if event.type == X.ConfigureNotify else ())
+                events.append((type(event).__name__, event.window.id, bounds))
+        print("merge event count", len(events))
+        for i, event in enumerate(events):
+            if i < 8 or i >= len(events) - 12 or event[0] == "WM moveresize":
+                print("merge event", i, *event)
+
+    def close_spare(tab, spare, source_alive, nonce, control_title, tiles):
+        # A surviving source can keep focus (Firefox). Prove the transfer
+        # before any focus command, then explicitly visit both windows.
+        ids = sorted(w.id for w in tiles)
+
+        def transferred():
+            return (same_clients() and source_alive() and visible(a) and title(a) == nonce
+                    and title(tab) == spare and visible(b) and title(b) == control_title
+                    and sorted(w.id for w in clients()) == ids and list(map(frame, tiles)) ==
+                    [(i * 640, 0, 640, 1080) for i in range(3)])
+
+        def owner():
+            if transferred():
+                return next((w for w in (a, tab) if focused(w)), None)
+            return None
+
+        current = wait("transferred tab with spare source intact", owner, samples=4)
+        print("post-transfer focus XID", current.id)
+        for destination in (a, tab):
+            while current != destination:
+                index = tiles.index(current)
+                step = 1 if tiles.index(destination) > index else -1
+                current = tiles[index + step]
+                key("Alt_L", "l" if step == 1 else "h")
+                wait(f"focus XID {current.id}", lambda: focused(current) and transferred())
+        if not (transferred() and focused(tab)):
+            raise RuntimeError("spare source changed before close")
+        key("Control_L", "w")
+        wait("spare source closed", lambda: tab not in clients() and split()
+             and (focused(a) or focused(b)))
+        if focused(b):
+            key("Alt_L", "h")
+
     def merge_back(previous):
         control_title = title(b)
         key("m")
@@ -373,14 +433,42 @@ alt-shift-2 = 'move-node-to-workspace 2'
             raise RuntimeError("detached identity reused across cycles")
         source, target = frame(tab), frame(a)
         sx, sy = source[0] + 150, source[1] + 21
-        tx, ty = target[0] + 210, target[1] + 21
+        multi = args.merge_source == "multi"
+        print("merge source mode", args.merge_source)
+
+        def source_alive():
+            return (prop(tab, "_AEROGRID_WINDOW_LIFETIME") == token
+                    and prop(tab, "_NET_WM_PID") == [first.pid] and visible(tab))
+
+        # Prove the first tab hit on the narrow source, independently of
+        # A's earlier two-tab preflight. Keep the spare only in multi mode.
+        key("Control_L", "t")
+        spare = wait("source spare tab", lambda: focused(tab) and (name := title(tab))
+                     and name != nonce and name, samples=6)
+        xtest.fake_input(x, X.MotionNotify, x=sx, y=sy)
+        pointer_at(sx, sy)
+        xtest.fake_input(x, X.ButtonPress, 1)
+        xtest.fake_input(x, X.ButtonRelease, 1, time=40)
+        wait("source click selected merge document", lambda: focused(tab) and title(tab) == nonce,
+             samples=4)
+        if not multi:
+            key("Control_L", "Page_Down")
+            wait("source spare selected", lambda: focused(tab) and title(tab) == spare)
+            key("Control_L", "w")
+        wait("source settled", lambda: focused(tab) and source_alive() and title(tab) == nonce,
+             samples=20)
         if not (same_clients() and focused(tab) and title(tab) == nonce
                 and visible(a) and visible(b) and b"blank-A" in title(a)
                 and prop(tab, "_AEROGRID_WINDOW_LIFETIME") == token
                 and frame(tab) == source and frame(a) == target and title(b) == control_title
                 and sorted((source, target, frame(b))) == [(i * 640, 0, 640, 1080) for i in range(3)]):
             raise RuntimeError("merge source changed")
-        print("merge XID", tab.id, "source", source, "target", target)
+        tiles = sorted((a, b, tab), key=frame)
+        print("merge XID", tab.id, "source", source, "target", a.id, target, "control", b.id)
+        root.change_attributes(event_mask=X.SubstructureNotifyMask)
+        x.sync()
+        for _ in range(x.pending_events()):
+            x.next_event()
         xtest.fake_input(x, X.MotionNotify, x=sx, y=sy)
         pointer_at(sx, sy)
         xtest.fake_input(x, X.ButtonPress, 1, time=80)
@@ -388,13 +476,21 @@ alt-shift-2 = 'move-node-to-workspace 2'
             pointer_at(sx, sy, held=True)
             # The control may be between these tiles. Cross below the tab
             # strips and only approach the original browser's strip from below.
-            for ex, ey, steps in ((sx - 24, sy, 6), (sx - 24, 160, 16),
-                                  (tx, 160, 64), (tx, ty, 24)):
+            def move(ex, ey, steps):
+                nonlocal sx, sy
                 for i in range(1, steps + 1):
                     xtest.fake_input(x, X.MotionNotify, x=sx + (ex - sx) * i // steps,
                                      y=sy + (ey - sy) * i // steps, time=16)
                 pointer_at(ex, ey, held=True)
                 sx, sy = ex, ey
+                print("merge held", sx, sy, "A frame", frame(a), "clients", [w.id for w in clients()])
+
+            move(sx - 24, sy, 6)
+            move(sx, 160, 16)
+            # Chrome can provision a fourth tile during multi-tab extraction.
+            move(frame(a)[0] + 210, 160, 64)
+            live = frame(a)
+            move(live[0] + 210, live[1] + 21, 24)
         finally:
             xtest.fake_input(x, X.ButtonRelease, 1)
             x.sync()
@@ -406,6 +502,8 @@ alt-shift-2 = 'move-node-to-workspace 2'
             return original_pair() and title(b) == control_title and b"blank-A" in title(a)
 
         try:
+            if multi:
+                close_spare(tab, spare, source_alive, nonce, control_title, tiles)
             wait("merged tab focused on original A, split restored", merged, samples=4)
         except RuntimeError:
             for w in clients():
@@ -415,6 +513,8 @@ alt-shift-2 = 'move-node-to-workspace 2'
                 except (error.BadWindow, error.BadDrawable):
                     print("vanished merge client", w.id)
             raise
+        finally:
+            merge_trace(tab)
         key("Control_L", "Page_Up")
         wait("original tab beside merged tab", original, samples=3)
         key("Control_L", "Page_Down")
@@ -505,6 +605,7 @@ if __name__ == "__main__":
     parser.add_argument("browser", choices=("firefox", "chromium"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("daemon", type=Path)
+    parser.add_argument("--merge-source", choices=("single", "multi"), default="single")
     options = parser.parse_args()
     options.binary = options.binary.absolute()
     options.daemon = options.daemon.absolute()

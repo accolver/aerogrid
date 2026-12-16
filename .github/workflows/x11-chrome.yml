@@ -33,8 +33,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
-      - run: cargo build --locked --bin aerospaced
-      - name: Verify focus, tab detachment and merge, chooser, workspace remaps and watchdog recovery
+      - id: build
+        run: cargo build --locked --bin aerospaced
+      - name: Multi-tab source merge and browser lifecycle
+        timeout-minutes: 4
+        run: |
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source multi
+      - name: Single-tab source merge and browser lifecycle
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         # The harness creates authenticated Xvfb, a session bus and fresh profiles.
         # Use the browser executable directly so the UI PID belongs to the harness.

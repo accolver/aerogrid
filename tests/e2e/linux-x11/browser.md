@@ -11,6 +11,7 @@ tab strip at 1×; the drag coordinates target the second horizontal tab.
 cargo build --locked --bin aerospaced --bin aerospace
 python3 tests/e2e/linux-x11/browser.py firefox /usr/lib/firefox-esr/firefox-esr target/debug/aerospaced
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source multi
 ```
 
 ## Hosted smoke (#85)
@@ -55,7 +56,7 @@ merge-back coverage.
 After the detach-and-close cycle, an XTEST `m` on A opens a sibling local
 file in a new tab. Its script generates a random title on each document load.
 The second detachment must produce a different XID and lifetime from the first.
-The harness drags the sole tab back to A, crossing below B's tab strip.
+The harness drags the document back to A, crossing below B's tab strip.
 It checks the exact original pair and split, A's focus and the same document
 title, then switches to the original tab and back before closing the merged
 tab. A dropped URL that reloads the page would generate a different title.
@@ -68,6 +69,46 @@ the merged document before switching tabs and failed the title round trip.
 The distinct-XID requirement is deliberately strict: a browser that recycles
 an XID even with a new lifetime will fail this scenario. Hosted Chrome
 merge-back requires a separate run from the detachment evidence above.
+
+### Chrome source-window investigation (#96)
+
+Google Chrome 158.0.8127.88, Ubuntu 24.04, `6687fe6`:
+
+- [Attempt 1](https://github.com/accolver/aerogrid/actions/runs/49841849538/attempts/1)
+  timed out waiting for A. The first Chrome startup messages were about
+  11.8 s apart. Each browser now has 45 s to produce its first managed
+  client, then the usual 12 s for title and focus. Early process exit fails.
+- [Attempt 2](https://github.com/accolver/aerogrid/actions/runs/49841849538/attempts/2)
+  detached both tabs. On drag-back, XID 6291552 moved from x=1280 to 0
+  and retained focus and the merge title. A (6291458) moved from 0 to
+  1280 with its original title. B (16777218) stayed at 640. All three
+  remained 640×1080. This is a tile swap, not a merge. The run did not
+  capture the initiating X11 request.
+
+Both hosted steps use separate profiles and displays and fail independently.
+Each clicks the document tab on the narrow source while a spare is selected.
+Default `--merge-source single` closes the spare before the drag and still
+requires A to gain focus and the document with no intervening focus command.
+`--merge-source multi` leaves the spare open. Before cleanup it requires the
+same three windows at their original frames, the document on A and the
+spare title on the original source. It records whether A or the source has
+focus, explicitly visits A and the source, then closes only the verified
+spare. Both must pass the original split, title round trip and recovery checks.
+
+The observer logs root `_NET_WM_MOVERESIZE` messages (x, y, direction,
+button, source; direction 8 = move, 11 = cancel) alongside native frame
+changes. A request alone does not prove acceptance; absence does not rule
+out a client-driven move or a message sent only to the WM. The trace also
+includes spare-window cleanup in multi mode and is printed after convergence
+or timeout, not if pointer injection itself fails.
+
+Local Firefox ESR passed both modes and retained source focus after
+multi-tab transfer. A separate negative control moving the press to the
+empty caption (source-relative x=430 instead of 150) produced direction 8,
+continuous ConfigureNotify events and the same end-tile swap as Chrome.
+The merge assertion rejected it. This validates the observer, not the cause
+of Chrome's swap.
+Neither a multi-tab pass nor a Firefox pass resolves [#96](https://github.com/accolver/aerogrid/issues/96).
 
 ## Observations, 2026-12-16
 
