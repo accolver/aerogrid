@@ -3082,6 +3082,18 @@ fn docking_brain() -> (
     Arc<FaultWalWriter>,
     Arc<PlanCoordinator>,
 ) {
+    docking_brain_with_right(1920, 1080)
+}
+
+fn docking_brain_with_right(
+    width: i32,
+    height: i32,
+) -> (
+    DaemonBrain,
+    Arc<SimClock>,
+    Arc<FaultWalWriter>,
+    Arc<PlanCoordinator>,
+) {
     use aero_backend_macos::{MacOsEngine, MacOsEngineConfig};
     use aero_classify::macos::MacosHiddenAppPolicy;
     let clock = Arc::new(SimClock::new(1000));
@@ -3091,7 +3103,7 @@ fn docking_brain() -> (
     let monitors = vec![
         test_monitor("left", 0, 1512, 982, 2.0),
         middle,
-        test_monitor("right", 2952, 1920, 1080, 2.0),
+        test_monitor("right", 2952, width, height, 2.0),
     ];
     let engine = Arc::new(MacOsEngine::new(
         Arc::new(mac_driver::TestMacDriver::new()),
@@ -3237,6 +3249,62 @@ fn verify_sibling_transfer(confirmed: bool) {
     assert!(
         matches!(brain.geometry_fsm().state(handle),Some(GeometryState::Applying{expected_gen:g,mismatch_count:1,..}) if *g>expected_gen)
     );
+}
+
+#[test]
+fn minimize_requires_no_single_alternative_work_area_to_fit_the_tile() {
+    for (width, height, expected) in [
+        (1920, 1080, HideMethod::MacMinimized),
+        (1512, 1080, HideMethod::MacMinimized),
+        (1440, 1080, HideMethod::CornerPark),
+        (1512, 982, HideMethod::CornerPark),
+    ] {
+        let (mut brain, clock, _, coord) = docking_brain_with_right(width, height);
+        brain.enable_experimental_minimize();
+        brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: test_window(1, 111, "Client"),
+            at: clock.advance_ms(1),
+        });
+        brain.drain_all(clock.now());
+        for (id, args) in [
+            (1, vec!["move-node-to-monitor", "3"]),
+            (2, vec!["focus-monitor", "3"]),
+            (3, vec!["workspace", "12"]),
+        ] {
+            brain.submit_ipc_request(
+                id,
+                ClientRequest::new(
+                    args.into_iter().map(str::to_owned).collect(),
+                    String::new(),
+                    None,
+                    None,
+                ),
+                false,
+                clock.advance_ms(1),
+            );
+            brain.drain_all(clock.now());
+            assert_eq!(brain.take_completed_ipc()[0].answer.exit_code, 0);
+        }
+
+        let handle = PlatformWindowHandle(1);
+        let Some(GeometryState::Hidden { expected_gen }) =
+            brain.geometry_fsm().state(handle).cloned()
+        else {
+            panic!("missing hide")
+        };
+        brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::Hidden {
+                handle,
+                tx_gen: expected_gen,
+            },
+            at: clock.advance_ms(1),
+        });
+        brain.drain_all(clock.now());
+        let entries = coord.current_recovery_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].restore_rect, Rect::new(2952, 0, width, height));
+        assert_eq!(entries[0].hide_method, expected, "{width} x {height}");
+    }
 }
 
 fn verify_minimize_promotion(failures: usize, expected: HideMethod) {

@@ -46,9 +46,9 @@
 ### 1.3 Upstream AeroSpace Practices Preserved vs. Intentional Divergence Allowlist
 
 **macOS oversized-window experiment (#8, §10).** Only in an isolated
-test session with `AEROGRID_EXPERIMENTAL_MINIMIZE=1`, a visible tile taller
-than every other connected work area can use AX minimization instead of
-corner parking. Preserve the original strategy while hidden. Commit
+test session with `AEROGRID_EXPERIMENTAL_MINIMIZE=1`, a visible tile that fits
+its source but exceeds the width or height of each alternative work area
+can use AX minimization instead of corner parking. Preserve the original strategy while hidden. Commit
 `MacMinimizePending` before attempting the mutation. Strictly verify
 false → true on the per-PID worker and promote only the current hide
 generation to `MacMinimized` on the serialized WAL lane. Consume this
@@ -56,7 +56,7 @@ authority durably before show or replay. An ambiguous minimized intent
 stays unresolved and never authorizes unminimizing. Require matching
 process and native identity and verified visibility before pruning.
 No persistent helper or change to watchdog lifetime. This experiment
-requires no external minimize actions during a trial. AX cannot reliably
+requires no external minimize actions outside explicit ownership tests (#58). AX cannot reliably
 attribute a user re-minimization that races a crash. Production use
 remains blocked on that ambiguity. Defer a same-PID cross-screen tile
 transfer while a minimize is pending. Recompute from current state on

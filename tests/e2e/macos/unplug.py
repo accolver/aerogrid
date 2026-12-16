@@ -37,7 +37,7 @@ def run(s):
     minimize = os.environ.get("AEROGRID_EXPERIMENTAL_MINIMIZE") == "1"
     excluded = [c] if minimize else []
     if minimize or os.environ.get("AEROGRID_SETTLED_UNPLUG") == "1":
-        s.observe("settled portrait", lambda: s.frames[c] == partition(initial[1]["area"], 1, 1)[0])
+        s.observe("settled full tile", lambda: s.frames[c] == partition(initial[1]["area"], 1, 1)[0])
         print("BEFORE settled", s.frames[c], flush=True)
     s.cli("workspace", 12)
     if minimize and os.environ.get("AEROGRID_RAPID_TRANSFER") != "1":
@@ -107,7 +107,9 @@ def run(s):
     if minimize:
         print("CONFIRMED", entries(), s.records[c], flush=True)
         (s.work / "minimized.json").write_bytes(s.wal.read_bytes())
-    notify("Disconnect screen 2 now")
+    width, height = initial[1]["area"][2:]
+    orientation = "landscape" if width > height else "portrait" if height > width else "square"
+    notify(f"Disconnect screen 2 ({orientation}, {width} × {height} usable) now")
     try:
         wait("display removed", lambda: 0 < len(read_topology()) < 3, s.children, 180)
         notify("Wait for recovery")

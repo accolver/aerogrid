@@ -4732,8 +4732,10 @@ impl DaemonBrain {
                     && mon_info.work_area.contains_rect(restore_rect)
                     && self.world.monitor_order().len() > 1
                     && self.world.monitor_order().iter().all(|&m| {
+                        let area = self.world.monitors()[m].info.work_area;
                         m == self.world.workspaces()[ws].monitor()
-                            || self.world.monitors()[m].info.work_area.height < restore_rect.height
+                            || area.width < restore_rect.width
+                            || area.height < restore_rect.height
                     })
                 {
                     HideMethod::MacMinimizePending
