@@ -84,14 +84,18 @@ impl Session {
                     bindings,
                 } => {
                     assert_eq!(mode, expected);
-                    assert_eq!(use_modal_grab, mode != "main");
+                    assert_eq!(use_modal_grab, !mode.is_empty() && mode != "main");
                     let expected_key = match expected {
                         "first" => "h",
                         "second" => "j",
                         _ => "alt-s",
                     };
-                    assert_eq!(bindings.len(), 1);
-                    assert_eq!(bindings[0].raw_notation, expected_key);
+                    if mode.is_empty() {
+                        assert_eq!(bindings.len(), 0);
+                    } else {
+                        assert_eq!(bindings.len(), 1);
+                        assert_eq!(bindings[0].raw_notation, expected_key);
+                    }
                     let reply = GnomeBridgeToDaemon::BindingsResult {
                         token,
                         mode,
@@ -215,6 +219,94 @@ impl Session {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn pressure_correction_reaches_shell_without_a_command_or_reconnect() -> Result<()> {
+    for disable in [false, true] {
+        let action = if disable {
+            "ToggleEnable"
+        } else {
+            "ExitModeToMain"
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut s = Session::new().await?;
+            let events =
+                s.hub
+                    .register(&[aero_cli_args::ServerEventType::ModeChanged], 2, vec![])?;
+            s.submit("second");
+            let held = s.bindings("second", true).await?;
+            s.peer
+                .write
+                .write_all(
+                    format!("{{\"type\":\"TrayAction\",\"action\":\"{action}\"}}\n").as_bytes(),
+                )
+                .await?;
+            let urgent = s.event().await?;
+            s.saturate().await?;
+            s.reduce(urgent);
+            let rejected = s.event().await?;
+            assert!(matches!(
+                rejected,
+                PlatformEvent::RpcResult { result: Err(_), .. }
+            ));
+            s.reduce(rejected);
+            s.reduce(held);
+            assert_eq!(s.brain.take_completed_ipc()[0].answer.exit_code, 2);
+            assert_eq!(s.brain.active_mode(), (!disable).then_some("main"));
+            s.drain_pressure().await?;
+            // No marker, refresh, reconnect or additional Brain command. The
+            // peer must receive the registration before it sends any reply.
+            let desired = if disable { "" } else { "main" };
+            assert!(matches!(
+                s.bindings(desired, true).await?,
+                PlatformEvent::WindowTitleChanged { .. }
+            ));
+            events.queue().close();
+            let expected = if disable {
+                vec![aero_ipc::ServerEvent::ModeChanged { mode: None }]
+            } else {
+                vec![]
+            };
+            assert_eq!(events.queue().next_batch().await, expected);
+            if !disable {
+                s.enter("first").await?;
+                s.hello(true).await?;
+                assert!(matches!(
+                    s.bindings("first", true).await?,
+                    PlatformEvent::WindowTitleChanged { .. }
+                ));
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await
+        .map_err(|_| format!("missing corrective registration after {action}"))??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pressure_correction_survives_late_success_after_timeout() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut s = Session::new().await?;
+        s.enter("first").await?;
+        s.user_exit().await?;
+        s.expect_main().await?;
+        s.submit("second");
+        let late = s.bindings("second", true).await?;
+        s.saturate().await?;
+        s.brain.expire_deadlines(s.clock.advance_ms(1600));
+        s.reduce(late);
+        assert_eq!(s.brain.take_completed_ipc()[0].answer.exit_code, 2);
+        s.drain_pressure().await?;
+        assert!(matches!(
+            s.bindings("main", true).await?,
+            PlatformEvent::WindowTitleChanged { .. }
+        ));
+        assert_eq!(s.brain.active_mode(), Some("main"));
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]

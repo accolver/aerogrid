@@ -150,6 +150,7 @@ struct BindingReplay {
     next_token: u64,
     pending: Option<(u64, String)>,
     rollback: Option<OneShotPermit>,
+    deferred: bool,
 }
 
 impl BindingReplay {
@@ -213,6 +214,7 @@ impl GnomeSharedState {
         // The writer can run concurrently: revoke after successful reservation
         // but before the newer binding frame becomes visible.
         self.binding_replay.revoke();
+        self.binding_replay.deferred = false;
         slot.send(Outbound::Bindings {
             token,
             mode: mode.to_owned(),
@@ -451,6 +453,10 @@ impl GnomeBackend {
             if !foreground {
                 g.foreground = None;
                 g.cache.active_bindings = Some((mode.to_owned(), keymap));
+                // Urgent exit and disable are already committed in Brain.
+                // Coalesce correction without reviving the failed RPC.
+                g.binding_replay.deferred =
+                    !admitted && g.outbound.is_some() && matches!(mode, "main" | "");
             } else if admitted || g.outbound.is_none() {
                 g.foreground = Some(ForegroundBindings {
                     token,
@@ -663,6 +669,7 @@ impl PlatformBackend for GnomeBackend {
             g.cache.active_bindings = Some((candidate.mode, candidate.keymap));
         } else if candidate.admitted {
             // Shell drops the prior grabs before attempting the new map.
+            g.binding_replay.deferred = g.cache.active_bindings.is_some();
             g.replay_bindings();
         }
         true
@@ -1169,6 +1176,7 @@ async fn write_gnome_commands(
     mut write_half: tokio::net::unix::OwnedWriteHalf,
     mut out_rx: tokio_mpsc::Receiver<Outbound>,
     probes: &GoneProbes,
+    lease: &GnomeClientLease,
 ) {
     loop {
         let (msg, probe) = tokio::select! {
@@ -1183,6 +1191,21 @@ async fn write_gnome_commands(
                 Some(token),
             ),
         };
+        if probe.is_none() {
+            // A normal dequeue released capacity. Append at the FIFO tail;
+            // if another producer won the slot, the next dequeue tries again.
+            let mut g = lease
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.binding_replay.deferred
+                && g.outbound
+                    .as_ref()
+                    .is_some_and(|(epoch, _)| *epoch == lease.epoch)
+            {
+                g.replay_bindings();
+            }
+        }
         let Ok(mut json) = serde_json::to_vec(&msg) else {
             break;
         };
@@ -1208,7 +1231,7 @@ async fn run_gnome_client(
     let probes = GoneProbes::default();
     // Keep a single writer pinned across reads: neither a probe wakeup nor
     // inbound traffic may cancel a partial NDJSON frame.
-    let writer = write_gnome_commands(write_half, out_rx, &probes);
+    let writer = write_gnome_commands(write_half, out_rx, &probes, &lease);
     tokio::pin!(writer);
     loop {
         line_buf.clear();
