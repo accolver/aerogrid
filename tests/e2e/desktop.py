@@ -234,6 +234,10 @@ outer.bottom = 8
 
         before = wait("two native IDs adopted and tiled with 8px gaps", adopted, children)
         checkpoints["before_seq"] = before["seq"]
+        if not mac and not kde and os.environ.get("AEROGRID_GESTURES") == "1":
+            from gnome_gestures import gestures
+            gestures(work, before, snapshot, query, children, wait, set_bridge)
+            return
         refresh = not mac and not kde and os.environ.get("AEROGRID_MINIMIZE_REFRESH") == "1"
         if refresh:
             first, second = before["windows"]
@@ -389,27 +393,11 @@ outer.bottom = 8
                 return data if data and data["seq"] > shown["seq"] else None
 
             if not kde:
-                def set_bridge(enabled):
-                    extensions = ["observer@aerogrid.test"]
-                    if enabled:
-                        extensions.append("aerospace-rs@aerospace-rs.io")
-                    subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions",
-                                    str(extensions)], timeout=5, check=True)
-
-                    def exported():
-                        xml = subprocess.check_output([
-                            "gdbus", "introspect", "--session", "--dest", "org.gnome.Shell",
-                            "--object-path", "/org/aerospace_rs/GnomeBridge",
-                        ], text=True, timeout=5)
-                        return ("org.aerospace_rs.GnomeBridge" in xml) == enabled
-
-                    wait(f"GNOME bridge exported={enabled}", exported, children)
-
-                set_bridge(False)
+                set_bridge(False, children)
                 shown = wait("disable restores hidden frames", lambda: visible(False), children)
                 visible_seq = json.loads(wal.read_text())["wal_seq"]
                 checkpoints.update(shown_seq=shown["seq"], after_wal_seq=visible_seq)
-                set_bridge(True)
+                set_bridge(True, children)
                 parked = wait("same daemon re-hides after bridge reload", rehidden, children)
 
             switch("1")
@@ -469,6 +457,23 @@ outer.bottom = 8
     finally:
         for child in reversed(children):
             close(child)
+
+
+def set_bridge(enabled, children):
+    extensions = ["observer@aerogrid.test"]
+    if enabled:
+        extensions.append("aerospace-rs@aerospace-rs.io")
+    subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions",
+                    str(extensions)], timeout=5, check=True)
+
+    def exported():
+        xml = subprocess.check_output([
+            "gdbus", "introspect", "--session", "--dest", "org.gnome.Shell",
+            "--object-path", "/org/aerospace_rs/GnomeBridge",
+        ], text=True, timeout=5)
+        return ("org.aerospace_rs.GnomeBridge" in xml) == enabled
+
+    wait(f"GNOME bridge exported={enabled}", exported, children)
 
 
 if __name__ == "__main__":
