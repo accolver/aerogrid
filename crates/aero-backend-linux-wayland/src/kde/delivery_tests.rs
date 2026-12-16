@@ -4,6 +4,7 @@
 use super::support::PrivateDbus;
 use super::*;
 use crate::protocol::{KWinEventBatchRequest, KWinPollRequest};
+use aero_platform::{HideMethod, Rect};
 use serde_json::json;
 
 #[derive(Default)]
@@ -16,9 +17,18 @@ pub(super) struct Gates {
 }
 
 async fn start(bus: &PrivateDbus, sink: WaylandEventSink) -> (Arc<KdeBackend>, Proxy<'static>) {
+    start_with_origin(bus, sink, None).await
+}
+
+async fn start_with_origin(
+    bus: &PrivateDbus,
+    sink: WaylandEventSink,
+    origin: Option<Instant>,
+) -> (Arc<KdeBackend>, Proxy<'static>) {
     let client = bus.connect().await;
     client.request_name(KDE_KWIN_BUS_NAME).await.unwrap();
     let mut cfg = KdeBackendConfig::new(CompiledKeymap::default());
+    cfg.clock_origin = origin;
     cfg.include_system_lock_bus = false;
     let backend = KdeBackend::start(cfg, bus.connect().await, sink)
         .await
@@ -94,6 +104,159 @@ async fn replace_awake(id: &str, future_ack: bool) {
 }
 
 const LIMIT: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn delayed_hide_ack_preserves_newer_configure() {
+    tokio::time::timeout(LIMIT, delayed_hide()).await.unwrap();
+}
+
+async fn delayed_hide() {
+    let bus = PrivateDbus::start().await;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let log = events.clone();
+    // A future origin pins elapsed() to zero for this bounded test. Neither
+    // slow D-Bus calls nor a busy CI host can trigger the 250 ms reaper.
+    let (backend, proxy) = start_with_origin(
+        &bus,
+        Arc::new(move |ev| log.lock().unwrap().push(ev)),
+        Some(Instant::now() + LIMIT),
+    )
+    .await;
+    let old = Rect::new(0, 0, 800, 600);
+    let target = Rect::new(960, 32, 960, 1048);
+    let mut req = snapshot("script");
+    req.windows = Some(serde_json::from_value(json!([{
+        "internal_id":"a", "pid":42, "resource_class":"konsole", "normal_window":true, "frame":old
+    }])).unwrap());
+    let first = poll(proxy.clone(), req.clone()).await;
+    let handle = events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|ev| match ev {
+            PlatformEvent::BridgeReconnected { live_windows, .. } => {
+                live_windows.first().map(|w| w.handle)
+            }
+            _ => None,
+        })
+        .unwrap();
+    req.windows = None;
+    req.monitors = None;
+    req.daemon_epoch = first.daemon_epoch;
+    req.last_ack_seq = first.seq;
+    poll_hide_then_show(&backend, &proxy, req, handle, old, target).await;
+    check_configure_feedback(&proxy, first.daemon_epoch, &events, handle, old, target).await;
+}
+
+async fn poll_hide_then_show(
+    backend: &KdeBackend,
+    proxy: &Proxy<'static>,
+    mut req: KWinPollRequest,
+    handle: PlatformWindowHandle,
+    old: Rect,
+    target: Rect,
+) {
+    backend.dispatch_hide_and_focus(
+        1,
+        vec![WindowHideOp {
+            handle,
+            tx_gen: 5,
+            topology_epoch: 1,
+            method: HideMethod::WaylandMinimize,
+            resize_park: None,
+            park_position: None,
+            restore_rect: old,
+        }],
+        None,
+    );
+    let hide = poll(proxy.clone(), req.clone()).await;
+    assert!(
+        matches!(hide.commands.as_slice(), [KWinCommand::HideAndFocus { hides, .. }]
+        if hides.len() == 1 && hides[0].internal_id == "a" && hides[0].tx_gen == 5)
+    );
+    req.last_ack_seq = hide.seq;
+    backend.dispatch_show_and_move(
+        2,
+        vec![WindowShowMoveOp {
+            handle,
+            tx_gen: 6,
+            topology_epoch: 1,
+            unhide: true,
+            target_rect: target,
+            is_floating: false,
+            is_native_fullscreen: false,
+            cross_dpi_move: false,
+        }],
+    );
+    let show = poll(proxy.clone(), req).await;
+    assert!(
+        matches!(show.commands.as_slice(), [KWinCommand::ShowAndMove { ops }]
+        if ops.len() == 1 && ops[0].internal_id == "a" && ops[0].tx_gen == 6
+            && ops[0].unhide && !ops[0].is_native_fullscreen && ops[0].target_rect == target)
+    );
+}
+
+async fn check_configure_feedback(
+    proxy: &Proxy<'_>,
+    epoch: u64,
+    events: &Mutex<Vec<PlatformEvent>>,
+    handle: PlatformWindowHandle,
+    old: Rect,
+    target: Rect,
+) {
+    let push = async |seq: u64, batch: serde_json::Value| {
+        let raw = json!({"bridge_id":"script","daemon_epoch":epoch,
+            "batch_seq":seq,"events":batch});
+        assert!(
+            proxy
+                .call::<_, _, bool>("PushEventBatch", &(raw.to_string(),))
+                .await
+                .unwrap()
+        );
+    };
+    let outcomes = || {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|ev| match ev {
+                PlatformEvent::ApplyOutcome { outcome, .. } => Some(outcome.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    push(
+        1,
+        json!([
+            {"type":"WindowHidden","internal_id":"a","tx_gen":5},
+            {"type":"FrameApplied","internal_id":"a","tx_gen":6,"observed_rect":old}
+        ]),
+    )
+    .await;
+    let hidden = ApplyOutcome::Hidden { handle, tx_gen: 5 };
+    assert_eq!(
+        outcomes(),
+        std::slice::from_ref(&hidden),
+        "premature configure settlement"
+    );
+    push(
+        2,
+        json!([{"type":"WindowGeometryObserved","internal_id":"a","rect":target,
+                    "left_mouse_down":false}]),
+    )
+    .await;
+    assert_eq!(
+        outcomes(),
+        [
+            hidden,
+            ApplyOutcome::Applied {
+                handle,
+                tx_gen: 6,
+                observed_rect: target,
+            }
+        ]
+    );
+}
 
 #[tokio::test]
 async fn batch_sequence_fences_reconnect_and_downgrade() {
