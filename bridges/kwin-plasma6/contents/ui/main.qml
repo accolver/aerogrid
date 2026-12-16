@@ -35,6 +35,8 @@ Item {
     property var pendingEvents: []
     property double gestureSerial: 0
     property var trackedWindows: ({})       // internalId -> KWin Window
+    property var windowSignals: ({})        // internalId -> registration and exact signal handlers
+    readonly property var lifetime: ({ live: true })
     property var hiddenSavedFlags: ({})     // internalId -> { skipTaskbar, skipSwitcher, skipPager }
     property var pendingMinimizeOps: ({})   // internalId -> count of our own minimize/unminimize ops
     property var modalBindings: []
@@ -326,6 +328,7 @@ Item {
     // --- KWin Workspace Signal Wiring ---
 
     Connections {
+        id: workspaceSignals
         target: KWin.Workspace
 
         function onWindowAdded(win) {
@@ -337,6 +340,10 @@ Item {
                 return;
             }
             const id = String(win.internalId);
+            if (root.trackedWindows[id] && root.trackedWindows[id] !== win) {
+                return;
+            }
+            root.disconnectWindow(id);
             delete root.trackedWindows[id];
             delete root.hiddenSavedFlags[id];
             delete root.pendingMinimizeOps[id];
@@ -386,6 +393,14 @@ Item {
     }
 
     Component.onDestruction: {
+        // Native windows outlive the script. Fence queued calls before any
+        // disconnect or synchronous restore, retaining the windows themselves.
+        root.lifetime.live = false;
+        workspaceSignals.enabled = false;
+        const ids = Object.keys(root.windowSignals);
+        for (let i = 0; i < ids.length; i++) {
+            root.disconnectWindow(ids[i]);
+        }
         root.closeModalOverlay();
         root.restoreAllHiddenSync();
     }
@@ -520,8 +535,27 @@ Item {
         };
     }
 
+    function disconnectWindow(id) {
+        const registration = root.windowSignals[id];
+        if (!registration) {
+            return;
+        }
+        registration.live = false;
+        delete root.windowSignals[id];
+        for (const pair of registration.pairs) {
+            try {
+                pair.signal.disconnect(pair.handler);
+            } catch (error) {
+                // A deleted QObject may already have dropped its connections.
+                // Continue retiring the other handlers and restoring windows.
+            }
+        }
+        registration.pairs = [];
+    }
+
     function trackWindow(win, emitCreated) {
-        if (!win || !win.internalId || win.internalWindow) {
+        const lifetime = root.lifetime;
+        if (!lifetime.live || !win || !win.internalId || win.internalWindow) {
             return;
         }
         const id = String(win.internalId);
@@ -529,10 +563,22 @@ Item {
             return;
         }
         root.trackedWindows[id] = win;
+        const registration = { live: true, pairs: [] };
+        root.windowSignals[id] = registration;
+        function listen(signal, callback) {
+            const handler = () => {
+                // Do not touch QObjects (including root) after retirement.
+                if (lifetime.live && registration.live) {
+                    callback();
+                }
+            };
+            signal.connect(handler);
+            registration.pairs.push({ signal: signal, handler: handler });
+        }
 
         // Dock windows trigger debounced monitor workArea updates instead of window geometry events (`R1-H3`).
         if (win.dock) {
-            win.frameGeometryChanged.connect(() => {
+            listen(win.frameGeometryChanged, () => {
                 if (!win.deleted) {
                     monitorDebounceTimer.restart();
                 }
@@ -543,7 +589,7 @@ Item {
             return;
         }
 
-        win.frameGeometryChanged.connect(() => {
+        listen(win.frameGeometryChanged, () => {
             if (win.deleted) {
                 return;
             }
@@ -554,7 +600,7 @@ Item {
                 left_mouse_down: Boolean(win.move || win.resize)
             });
         });
-        win.captionChanged.connect(() => {
+        listen(win.captionChanged, () => {
             if (!win.deleted) {
                 root.queueEvent({
                     type: "WindowTitleChanged",
@@ -563,7 +609,7 @@ Item {
                 });
             }
         });
-        win.fullScreenChanged.connect(() => {
+        listen(win.fullScreenChanged, () => {
             if (!win.deleted) {
                 root.queueEvent({
                     type: "WindowStateChanged",
@@ -572,7 +618,7 @@ Item {
                 });
             }
         });
-        win.minimizedChanged.connect(() => {
+        listen(win.minimizedChanged, () => {
             if (win.deleted) {
                 return;
             }
@@ -600,13 +646,13 @@ Item {
             }
         });
         let grab = 0;
-        win.interactiveMoveResizeStarted.connect(() => {
+        listen(win.interactiveMoveResizeStarted, () => {
             if (!win.deleted) {
                 grab = ++root.gestureSerial;
                 root.queueEvent({ type: "UserDragStarted", internal_id: id, gesture_id: grab });
             }
         });
-        win.interactiveMoveResizeFinished.connect(() => {
+        listen(win.interactiveMoveResizeFinished, () => {
             if (!win.deleted && grab !== 0) {
                 root.queueEvent({
                     type: "UserDragEnded",
@@ -721,10 +767,11 @@ Item {
         root.modalBindings = [];
         const prev = root.preModalWindow;
         root.preModalWindow = null;
-        if (prev) {
+        const lifetime = root.lifetime;
+        if (prev && lifetime.live) {
             const focusFloor = root.snapshotFloor;
             Qt.callLater(() => {
-                if (focusFloor === root.snapshotFloor && prev && !prev.deleted && !prev.minimized) {
+                if (lifetime.live && focusFloor === root.snapshotFloor && prev && !prev.deleted && !prev.minimized) {
                     KWin.Workspace.activeWindow = prev;
                 }
             });
@@ -972,13 +1019,14 @@ Item {
                     });
                 }
                 if (cmd.focus) {
+                    const lifetime = root.lifetime;
                     const targetId = cmd.focus.internal_id;
                     const focusGen = cmd.focus.focus_gen;
                     const focusFloor = root.snapshotFloor;
                     // Defer focus transfer via `Qt.callLater()` so KWin's post-minimize focus pass
                     // NEVER clobbers our target window (`TDD.md §8.3`, `R1-H3`).
                     Qt.callLater(() => {
-                        if (focusFloor !== root.snapshotFloor) {
+                        if (!lifetime.live || focusFloor !== root.snapshotFloor) {
                             return;
                         }
                         if (targetId) {

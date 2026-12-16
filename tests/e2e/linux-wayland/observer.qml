@@ -3,6 +3,7 @@ import QtQuick
 import org.kde.kwin as KWin
 
 Item {
+    readonly property string instance: Date.now() + "-" + Math.random()
     property int seq: 0
     property bool seeded: false
     Timer {
@@ -26,12 +27,13 @@ Item {
                 windows.push({
                     id: String(win.internalId), title: win.caption, pid: win.pid,
                     frame: [r.x, r.y, r.width, r.height], minimized: win.minimized,
+                    focused: KWin.Workspace.activeWindow === win,
                     flags: [win.skipTaskbar, win.skipSwitcher, win.skipPager]
                 })
             }
             const screen = KWin.Workspace.screens[0].geometry
             console.log("AG-FRAMES:" + JSON.stringify({
-                seq: ++seq, windows: windows, area: [screen.x, screen.y, screen.width, screen.height]
+                instance: instance, seq: ++seq, windows: windows, area: [screen.x, screen.y, screen.width, screen.height]
             }))
         }
     }
