@@ -286,6 +286,42 @@ async fn pressure_correction_reaches_shell_without_a_command_or_reconnect() -> R
 }
 
 #[tokio::test]
+async fn disable_supersedes_deferred_main_before_writer_resumes() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut s = Session::new().await?;
+        s.submit("second");
+        let held = s.bindings("second", true).await?;
+        s.peer.write.write_all(
+            b"{\"type\":\"TrayAction\",\"action\":\"ExitModeToMain\"}\n{\"type\":\"TrayAction\",\"action\":\"ToggleEnable\"}\n",
+        ).await?;
+        let exit = s.event().await?;
+        let disable = s.event().await?;
+        s.saturate().await?;
+        // Both decisions happen in one turn before any queue capacity returns.
+        s.reduce(exit);
+        assert_eq!(s.brain.active_mode(), Some("main"));
+        s.reduce(disable);
+        s.reduce(held);
+        assert_eq!(s.brain.active_mode(), None);
+        assert_eq!(s.brain.take_completed_ipc()[0].answer.exit_code, 2);
+        for _ in 0..2 {
+            let rejected = s.event().await?;
+            assert!(matches!(rejected, PlatformEvent::RpcResult { result: Err(_), .. }));
+            s.reduce(rejected);
+        }
+        s.drain_pressure().await?;
+        assert!(matches!(
+            s.bindings("", true).await?,
+            PlatformEvent::WindowTitleChanged { .. }
+        ));
+        // A wire barrier rejects any extra stale registration after ungrab.
+        s.fill(0).await?;
+        assert_eq!(s.brain.active_mode(), None);
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
 async fn pressure_correction_survives_late_success_after_timeout() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(4), async {
         let mut s = Session::new().await?;
