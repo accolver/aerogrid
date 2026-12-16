@@ -186,6 +186,9 @@ pub struct TrayMenuState {
     pub enabled: bool,
     pub read_only: bool,
     pub workspaces: Vec<String>,
+    /// (monitor ID, visible workspace name) in the same spatial order as list-monitors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_workspaces: Vec<(String, String)>,
     pub focused_monitor_id: Option<String>,
     pub wal_warning: Option<String>,
     pub login_item_warning: Option<String>,
