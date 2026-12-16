@@ -2,6 +2,60 @@
 
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
 
+## Resize before parking on the built-in display
+
+Tested `5927caa` on an M4 Pro running macOS 27.2.1 in disposable Aqua.
+The built-in display was 1512×982 at 2×. The two external displays were
+1920×1080 at 2× and 1440×2560 at 1×. The signed daemon SHA-256 was
+`0198f9bdb9e294e7a7adc626348a7e25bf5884beaddbe0e9748faccdbd35bd12`.
+The [trial](tests/e2e/macos/README.md#resize-before-parking-on-the-built-in-display)
+used `AEROGRID_EXPERIMENTAL_RESIZE_PARK=1` with native minimization off.
+The watchdog retains its existing exit behavior.
+
+### What failed during development
+
+The original planner selected the external corner. Regression tests now
+check the reduced anchor, preservation of original dimensions, failed
+re-anchoring, changed identity, newly covered positions and journal
+checksums. A first native attempt restored a 1424×2513 tile at 1424×1081
+twice. AppKit still constrained expansion to the old screen immediately
+after a move. Moving first and expanding immediately also yielded
+1904×944 instead of 1904×1033. Exact verification retained these failed
+records. The fix verifies the intermediate frame and allows one 100 ms
+settling interval per process inside the existing recovery deadline.
+Independent design and implementation reviews led to additional identity
+and live display checks before writes. The final review found no remaining
+high or critical issues.
+
+### Final signed build
+
+| Test | Result | Native evidence |
+| --- | --- | --- |
+| Workspace return | PASS 6/6 | Three cycles per orientation. The tile parked at (−1199,950) at 1200×800 and returned to its original frame with ownership cleared. |
+| Connected SIGKILL | PASS 10/10 | Five portrait and five landscape trials restored the exact original frame at (3440,−99,1424,2513) or (1520,38,1904,1033). Three visible controls stayed unchanged each time. |
+| Physical disconnect, SIGKILL and reconnect | PASS 2/2 for reachability | One per orientation. Recovery restored the stranded sibling, preserved visible controls, cleared the journal and exited before reconnect. All four remained reachable. |
+| Keeping the reduced tile hidden through unplug | FAIL 2/2 | AppKit exposed the tile at (0,182,1200,800) before SIGKILL. Recovery preserved it there. It stayed reduced after reconnect. See [#59](https://github.com/accolver/aerogrid/issues/59). |
+
+The preceding build passed six physical reconnect trials including two
+rapid sibling transfers. Those runs preceded the final pre-move display
+check and are excluded from the table. Keep [#8](https://github.com/accolver/aerogrid/issues/8)
+and [#9](https://github.com/accolver/aerogrid/issues/9) open. The trial is
+opt-in. A crash between resizing and parking can leave a visible reduced
+window. Third-party apps and other screen arrangements remain unverified.
+
+Ran `cargo xtask check`, `cargo xtask security`, `cargo machete`,
+`cargo xtask bundle-macos --release --out-dir "$PWD/target/fit/fit8"`,
+`bash tests/e2e/macos/build_fixture.sh "$PWD/target/fit" --multi` and
+`python3 -B tests/e2e/macos/test_unplug.py` (3/3). All passed, including
+the bundle signing and link audits. Local security skipped cargo-audit
+and zizmor because they were unavailable. An earlier concurrent build
+hit [#56](https://github.com/accolver/aerogrid/issues/56). Three isolated
+repeats and the final workspace check passed. Instrumented libFuzzer
+smoke runs completed 25,000 iterations each for shell, configuration
+and IPC framing. The native runs used the staged bundle via LaunchServices
+and `python3 -Bu tests/e2e/macos/unplug.py` with an isolated directory
+per trial and the runbook flags. All 14 final trials shut down cleanly.
+
 ## Landscape tiles and operator ownership
 
 Tested on the M4 Pro in foreground disposable Aqua on macOS 27.2.1.
