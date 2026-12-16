@@ -917,26 +917,44 @@ export default class AeroGridGnomeBridge extends Extension {
         }
     }
 
+    _unminimizeForShow(winId, entry) {
+        const { win } = entry;
+        const actor = win.get_compositor_private?.();
+        if (actor) {
+            Main.wm.skipNextEffect(actor);
+        }
+        const pending = this._pendingMinimizeOps.get(winId) || 0;
+        this._incPendingMinimize(winId);
+        try {
+            win.unminimize();
+        } catch (err) {
+            // Mutter can throw before or after a synchronous notify::minimized.
+            if (this._trackedWindows.get(winId) === entry) {
+                if (this._pendingMinimizeOps.get(winId) > pending) {
+                    if (pending) this._pendingMinimizeOps.set(winId, pending);
+                    else this._pendingMinimizeOps.delete(winId);
+                }
+                if (!win.minimized) this._hiddenByAerospace.delete(winId);
+            }
+            throw err;
+        }
+    }
+
     _cmdShowAndMove(ops) {
         for (const op of ops) {
             const winId = Number(op.window_id);
             const entry = this._trackedWindows.get(winId);
             if (!entry) {
-                this._send({ type: 'WindowGone', window_id: winId, tx_gen: op.tx_gen });
+                this._send({ type: 'WindowDestroyed', window_id: winId });
                 continue;
             }
             const win = entry.win;
             try {
                 if (op.unhide || this._hiddenByAerospace.has(winId)) {
-                    this._hiddenByAerospace.delete(winId);
                     if (win.minimized) {
-                        const actor = win.get_compositor_private?.();
-                        if (actor) {
-                            Main.wm.skipNextEffect(actor);
-                        }
-                        this._incPendingMinimize(winId);
-                        win.unminimize();
+                        this._unminimizeForShow(winId, entry);
                     }
+                    this._hiddenByAerospace.delete(winId);
                 }
                 this._pinWindowToWorkspace0(win);
                 if (op.is_native_fullscreen) {
@@ -959,8 +977,9 @@ export default class AeroGridGnomeBridge extends Extension {
                     observed_rect: toPlainRect(win.get_frame_rect()),
                 });
             } catch (err) {
+                // Only unmanaged (or a missing entry) proves destruction. Let the
+                // configure observation/deadline resolve a transient failure.
                 console.warn(`AeroGrid ShowAndMove failed for window ${winId}: ${err.message}`);
-                this._send({ type: 'WindowGone', window_id: winId, tx_gen: op.tx_gen });
             }
         }
     }
@@ -970,7 +989,7 @@ export default class AeroGridGnomeBridge extends Extension {
             const winId = Number(h.window_id);
             const entry = this._trackedWindows.get(winId);
             if (!entry) {
-                this._send({ type: 'WindowGone', window_id: winId, tx_gen: h.tx_gen });
+                this._send({ type: 'WindowDestroyed', window_id: winId });
                 continue;
             }
             const win = entry.win;

@@ -238,6 +238,8 @@ pub enum GnomeBridgeToDaemon {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GnomeTitleEntryWire {
     pub window_id: u64,
+    // A missing field must never be mistaken for explicit absence (#109).
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub title: Option<String>,
 }
 
@@ -698,6 +700,14 @@ pub fn parse_wire_tray_action(action: &str, workspace: Option<String>) -> Option
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_gnome_title_is_not_proof_of_absence() {
+        assert!(
+            parse_gnome_line(br#"{"type":"TitlesResult","token":1,"entries":[{"window_id":42}]}"#)
+                .is_err()
+        );
+    }
 
     #[test]
     fn gnome_and_kwin_parsers_enforce_1mib_and_4096_event_caps() {
