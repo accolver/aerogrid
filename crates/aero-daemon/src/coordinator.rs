@@ -702,17 +702,47 @@ impl PlanCoordinator {
     /// can NEVER overtake each other, hide newly visible windows, or write stale WAL sequences.
     pub async fn execute_plan_async(
         self: Arc<Self>,
-        mut plan: DesiredLayoutPlan,
+        plan: DesiredLayoutPlan,
         monitors: Vec<WalMonitorEntry>,
         now_ms: u64,
     ) -> Vec<ApplyOutcome> {
-        self.mark_latest_plan_id(plan.plan_id);
+        self.execute_packet_async(crate::DispatchedPlanPacket {
+            plan,
+            monitors,
+            now_ms,
+            gnome_shows: BTreeMap::new(),
+            after_plan_native_states: Vec::new(),
+        })
+        .await
+    }
+
+    fn recheck_gnome_shows(&self, packet: &mut crate::DispatchedPlanPacket) {
+        // A prior Stage A can run between the Brain's solve and this packet
+        // acquiring stage_lock. Never unminimize a second time after its prune.
+        if !packet.gnome_shows.is_empty() {
+            packet.plan.show_and_move.retain_mut(|op| {
+                let Some(guard) = packet.gnome_shows.get(&op.handle) else {
+                    return true;
+                };
+                op.unhide = self.tracks_wayland_hide(op.handle, guard.pid, guard.start);
+                op.unhide || guard.move_required
+            });
+        }
+    }
+
+    pub async fn execute_packet_async(
+        self: Arc<Self>,
+        mut packet: crate::DispatchedPlanPacket,
+    ) -> Vec<ApplyOutcome> {
+        self.mark_latest_plan_id(packet.plan.plan_id);
         let _stage_guard = self.stage_lock.lock().await;
         if self.shutting_down.load(Ordering::SeqCst)
-            || self.latest_plan_id.load(Ordering::Acquire) > plan.plan_id
+            || self.latest_plan_id.load(Ordering::Acquire) > packet.plan.plan_id
         {
             return Vec::new();
         }
+        self.recheck_gnome_shows(&mut packet);
+        let (mut plan, monitors, now_ms) = (packet.plan, packet.monitors, packet.now_ms);
         self.rewrite_plan_for_recent_remaps(&mut plan);
 
         let mut outcomes = Vec::new();
