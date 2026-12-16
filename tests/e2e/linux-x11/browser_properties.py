@@ -63,6 +63,41 @@ signal.pause()
                 self.assertTrue(child.stdout.closed)
 
 
+class RendererSandbox(unittest.TestCase):
+    def test_process_type_boundaries(self):
+        exe = b"/usr/lib/chromium/chromium"
+        self.assertEqual(browser.renderer_form(exe + b"\0--type=renderer\0--lang=en\0"), "argv")
+        self.assertEqual(browser.renderer_form(b"/proc/self/exe --type=renderer\0\0"), "title")
+        for suffix in (b" --type=renderer-helper", b" --type=utility --type=renderer",
+                       b" --type=renderer\0--lang=en", b"\0--label= --type=renderer\0",
+                       b"\t--type=renderer", b" --type=renderer\t--lang=en"):
+            self.assertIsNone(browser.renderer_form(exe + suffix))
+        self.assertIsNone(browser.renderer_form(b"other --type=renderer"))
+
+    def test_flattened_renderer_still_requires_isolation(self):
+        # Present a single argv[0] like Chromium's setproctitle, using a real
+        # unsandboxed descendant. It must reach, and fail, the kernel checks.
+        parent = """
+import subprocess, sys
+with subprocess.Popen([sys.argv[1]], executable="/bin/cat", stdin=subprocess.PIPE):
+    print("ready", flush=True)
+    sys.stdin.buffer.read(1)
+"""
+        title = "/usr/lib/chromium/chromium --type=renderer --lang=en-US"
+        with subprocess.Popen([sys.executable, "-I", "-c", parent, title],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(browser.ready(child), "ready")
+                counts = {}
+                with self.assertRaisesRegex(RuntimeError, "lacks sandbox evidence"):
+                    browser.wait("renderer detection", lambda: browser.renderer_sandbox(child, counts),
+                                 timeout=1)
+                self.assertEqual((counts["title"], counts["verified"]), (1, 0))
+            finally:
+                child.stdin.close()
+                child.wait(timeout=3)
+
+
 class BrowserIsolation(unittest.TestCase):
     def test_teardown(self):
         for failure in (None, "Xvfb", "probe", "dbus-daemon"):

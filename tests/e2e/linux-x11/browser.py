@@ -191,7 +191,21 @@ document.title = 'merge-' + crypto.getRandomValues(new Uint32Array(4)).join('-')
     return start(stack, args.binary, *flags, page.as_uri())
 
 
-def renderer_sandbox(browser):
+def renderer_form(cmdline):
+    argv = cmdline.rstrip(b"\0").split(b"\0")
+    if b"--type=renderer" in argv:
+        return "argv"
+    # Chromium's Linux zygote uses setproctitle: one space-joined string,
+    # with the process type first. Never split spaces inside ordinary argv.
+    if len(argv) == 1:
+        head = argv[0].split(b" ", 2)
+        if (len(head) >= 2 and head[0] in (b"/usr/lib/chromium/chromium", b"/proc/self/exe")
+                and head[1] == b"--type=renderer"):
+            return "title"
+    return None
+
+
+def renderer_sandbox(browser, counts):
     """Sample the private procfs after the fixture has rendered, before gestures."""
     def identity(pid):
         fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
@@ -204,6 +218,7 @@ def renderer_sandbox(browser):
     def snapshot():
         return {int(p.name): identity(p.name) for p in Path("/proc").glob("[0-9]*")}
 
+    counts.update(descendants=0, markers=0, argv=0, title=0, verified=0, stable=False)
     if browser.poll() is not None:
         raise RuntimeError("browser exited during sandbox check")
     try:
@@ -219,22 +234,31 @@ def renderer_sandbox(browser):
                 ancestor = parent
             if not ancestor or pid == browser.pid:
                 continue
-            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-            if b"--type=renderer" not in argv:
+            counts["descendants"] += 1
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+            # Count possible markers for diagnostics only, never as proof.
+            counts["markers"] += int(b"--type=renderer" in cmdline)
+            form = renderer_form(cmdline)
+            if not form:
                 continue
+            counts[form] += 1
             info = status(pid)
             if not (len(info["NSpid"].split()) > len(baseline["NSpid"].split())
                     and int(info["NoNewPrivs"]) == 1 and int(info["CapEff"], 16) == 0
                     and int(info["Seccomp"]) == 2
                     and int(info["Seccomp_filters"]) > int(baseline["Seccomp_filters"])):
-                raise RuntimeError(f"renderer {pid} lacks sandbox evidence")
-            renderers.append(pid)
+                raise RuntimeError("renderer lacks sandbox evidence")
+            counts["verified"] += 1
+            renderers.append((pid, tree[pid][1]))
         # Reject PID reuse, reparenting and partial observations during startup.
         if tree != snapshot():
             return None
+        counts["stable"] = True
         return tuple(sorted(renderers))
     except (ProcessLookupError, FileNotFoundError):
         return None
+    except OSError:
+        raise RuntimeError("renderer procfs unavailable") from None
 
 
 def property_snapshot(window, atom):
@@ -340,9 +364,11 @@ alt-shift-2 = 'move-node-to-workspace 2'
         window = wait(label, lambda: running() and discover(
             lambda w: owned(w) and ready_title in bytes(prop(w, "_NET_WM_NAME")) and focused(w)))
         if args.require_renderer_sandbox:
-            pids = wait("renderer sandbox", lambda: renderer_sandbox(child), samples=2)
-            print(label, "renderer PIDs", pids, "nested PID namespace, NoNewPrivs, "
-                  "zero effective capabilities, additional seccomp filters")
+            counts = {}
+            try:
+                wait("renderer sandbox", lambda: renderer_sandbox(child, counts), samples=2)
+            finally:
+                print(label, "renderer sandbox last sample", counts, flush=True)
         return child, window
 
     full = (0, 0, 1920, 1080)
