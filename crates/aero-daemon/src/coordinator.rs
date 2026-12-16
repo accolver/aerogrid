@@ -62,6 +62,10 @@ struct TrackedEntry {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ShowEvidence {
+    GnomeFrame {
+        pid: u32,
+        start: u64,
+    },
     Minimized,
     Corner(aero_platform::Rect),
     X11Viewable {
@@ -150,6 +154,41 @@ impl PlanCoordinator {
         self.latest_plan_id.fetch_max(plan_id, Ordering::AcqRel);
     }
 
+    // Linearize admission against the Brain's fetch_max after the backend
+    // has locked the matching sender and reserved an infallible queue slot.
+    fn admit_gnome(
+        &self,
+        plan_id: u64,
+        epoch: u64,
+        generations: &[(PlatformWindowHandle, u64)],
+        show: bool,
+    ) -> bool {
+        let Ok(mut entries) = self.hidden_entries.lock() else {
+            return false;
+        };
+        if self.shutting_down.load(Ordering::Acquire)
+            || self
+                .latest_plan_id
+                .compare_exchange(plan_id, plan_id, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return false;
+        }
+        // Until admission, the previous accepted operation can still reply.
+        // Replace its generation only when publication is irrevocable.
+        for &(handle, tx_gen) in generations {
+            if let Some(t) = entries.get_mut(&handle) {
+                if show {
+                    t.pending_show = Some((tx_gen, epoch));
+                } else {
+                    t.pending_hide = Some((tx_gen, epoch));
+                    t.pending_show = None;
+                }
+            }
+        }
+        true
+    }
+
     /// A staged intent alone is not evidence of a previous committed park.
     pub(crate) fn owns_park(&self, handle: PlatformWindowHandle, pid: u32, start: u64) -> bool {
         self.hidden_entries.lock().is_ok_and(|g| {
@@ -163,6 +202,36 @@ impl PlanCoordinator {
                 ) && (e.pid, e.process_start_time) == (pid, start)
             })
         })
+    }
+
+    /// A superseded Stage A leaves this ownership intact.
+    pub(crate) fn tracks_wayland_hide(
+        &self,
+        handle: PlatformWindowHandle,
+        pid: u32,
+        start: u64,
+    ) -> bool {
+        self.hidden_entries.lock().is_ok_and(|entries| {
+            entries.get(&handle).is_some_and(|tracked| {
+                let entry = &tracked.entry;
+                entry.hide_method == HideMethod::WaylandMinimize
+                    && (entry.pid, entry.process_start_time) == (pid, start)
+            })
+        })
+    }
+
+    pub(crate) fn gnome_hide_generation(
+        &self,
+        handle: PlatformWindowHandle,
+        epoch: u64,
+    ) -> Option<u64> {
+        let entries = self.hidden_entries.lock().ok()?;
+        let t = entries.get(&handle)?;
+        t.pending_hide
+            .filter(|&(_, stream)| {
+                stream == epoch && t.entry.hide_method == HideMethod::WaylandMinimize
+            })
+            .map(|(tx, _)| tx)
     }
 
     /// Snapshot of currently hidden recovery entries (used for clean-shutdown restoration).
@@ -331,15 +400,43 @@ impl PlanCoordinator {
         wal_seq: u64,
         monitors: Vec<WalMonitorEntry>,
         now_ms: u64,
+        retain_gnome: Option<std::collections::BTreeSet<PlatformWindowHandle>>,
     ) {
         let _stage_guard = self.stage_lock.lock().await;
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
         let this = Arc::clone(&self);
-        let _ =
-            tokio::task::spawn_blocking(move || this.prune_all_hidden(wal_seq, monitors, now_ms))
-                .await;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(keep) = retain_gnome {
+                let Ok(entries) = this.hidden_entries.lock() else {
+                    return;
+                };
+                // Publish the fence even when no in-memory entry changed:
+                // a superseded Stage B may still finish its disk write.
+                let mut retained = Vec::new();
+                let mut retire = Vec::new();
+                for (&h, t) in entries.iter() {
+                    if t.entry.hide_method == HideMethod::WaylandMinimize
+                        && t.park_seq < wal_seq
+                        && !keep.contains(&h)
+                    {
+                        retire.push(h);
+                    } else {
+                        retained.push(t.entry.clone());
+                    }
+                }
+                drop(entries);
+                if this.write_pruned_snapshot(retained, wal_seq, monitors, now_ms) {
+                    for handle in retire {
+                        this.forget_handle(handle);
+                    }
+                }
+            } else {
+                this.prune_all_hidden(wal_seq, monitors, now_ms);
+            }
+        })
+        .await;
     }
 
     fn stage_shows(&self, plan: &mut DesiredLayoutPlan) -> Vec<PlatformWindowHandle> {
@@ -465,6 +562,9 @@ impl PlanCoordinator {
                 return;
             };
             let verified = match (t.entry.hide_method, receipt.evidence) {
+                (HideMethod::WaylandMinimize, ShowEvidence::GnomeFrame { pid, start }) => {
+                    (pid, start) == (t.entry.pid, t.entry.process_start_time)
+                }
                 (
                     HideMethod::CornerPark | HideMethod::MacMinimizePending,
                     ShowEvidence::Corner(r),
@@ -664,6 +764,7 @@ impl PlanCoordinator {
             plan.focus,
             focus_lifetime,
             hides_allowed,
+            None,
         );
 
         // Stage C: Pointer warp after target frame/focus dispatch.
@@ -685,17 +786,84 @@ impl PlanCoordinator {
     /// can NEVER overtake each other, hide newly visible windows, or write stale WAL sequences.
     pub async fn execute_plan_async(
         self: Arc<Self>,
-        mut plan: DesiredLayoutPlan,
+        plan: DesiredLayoutPlan,
         monitors: Vec<WalMonitorEntry>,
         now_ms: u64,
     ) -> Vec<ApplyOutcome> {
-        self.mark_latest_plan_id(plan.plan_id);
+        self.execute_packet_async(crate::DispatchedPlanPacket {
+            gnome_epoch: None,
+            restore_only: false,
+            plan,
+            monitors,
+            now_ms,
+            gnome_shows: BTreeMap::new(),
+            after_plan_native_states: Vec::new(),
+        })
+        .await
+    }
+
+    fn recheck_gnome_shows(&self, packet: &mut crate::DispatchedPlanPacket) {
+        // A prior Stage A can run between the Brain's solve and this packet
+        // acquiring stage_lock. Never unminimize a second time after its prune.
+        if !packet.gnome_shows.is_empty() {
+            packet.plan.show_and_move.retain_mut(|op| {
+                let Some(guard) = packet.gnome_shows.get(&op.handle) else {
+                    return true;
+                };
+                op.unhide = self.tracks_wayland_hide(op.handle, guard.pid, guard.start);
+                // Admission retains the WAL, so ownership alone no longer
+                // means an unchanged conditional show still needs sending.
+                guard.move_required
+                    || (op.unhide
+                        && (packet.restore_only
+                            || !packet.gnome_epoch.is_some_and(|epoch| {
+                                self.awaits_show(op.handle, (op.tx_gen, epoch))
+                            })))
+            });
+        }
+    }
+
+    fn dispatch_stage_a(
+        &self,
+        plan: &mut DesiredLayoutPlan,
+        gnome_epoch: Option<u64>,
+        restore_only: bool,
+    ) -> bool {
+        let ops = std::mem::take(&mut plan.show_and_move);
+        if let Some(epoch) = gnome_epoch {
+            if self.latest_plan_id.load(Ordering::Acquire) != plan.plan_id {
+                return false;
+            }
+            let generations: Vec<_> = ops.iter().map(|op| (op.handle, op.tx_gen)).collect();
+            return self.backend.dispatch_gnome_show(
+                epoch,
+                plan.plan_id,
+                ops,
+                restore_only,
+                &|| self.admit_gnome(plan.plan_id, epoch, &generations, true),
+            );
+        }
+        self.backend.dispatch_show_with_lifetimes(
+            plan.plan_id,
+            ops,
+            std::mem::take(&mut plan.x11_show_lifetimes),
+        );
+        true
+    }
+
+    pub async fn execute_packet_async(
+        self: Arc<Self>,
+        mut packet: crate::DispatchedPlanPacket,
+    ) -> Vec<ApplyOutcome> {
+        self.mark_latest_plan_id(packet.plan.plan_id);
         let _stage_guard = self.stage_lock.lock().await;
         if self.shutting_down.load(Ordering::SeqCst)
-            || self.latest_plan_id.load(Ordering::Acquire) > plan.plan_id
+            || self.latest_plan_id.load(Ordering::Acquire) > packet.plan.plan_id
         {
             return Vec::new();
         }
+        self.recheck_gnome_shows(&mut packet);
+        let (mut plan, monitors, now_ms) = (packet.plan, packet.monitors, packet.now_ms);
         self.rewrite_plan_for_recent_remaps(&mut plan);
 
         let mut outcomes = Vec::new();
@@ -708,7 +876,11 @@ impl PlanCoordinator {
                 reason: "cannot consume minimize ownership".into(),
             }];
         }
-        let unhidden_handles = self.stage_shows(&mut plan);
+        let unhidden_handles = if packet.gnome_epoch.is_some() {
+            Vec::new()
+        } else {
+            self.stage_shows(&mut plan)
+        };
         let focus_lifetime = plan.focus_lifetime();
 
         let wal_cancelled = Arc::new(AtomicBool::new(false));
@@ -736,12 +908,9 @@ impl PlanCoordinator {
             None
         };
 
-        if has_shows {
-            self.backend.dispatch_show_with_lifetimes(
-                plan.plan_id,
-                plan.show_and_move,
-                plan.x11_show_lifetimes,
-            );
+        if has_shows && !self.dispatch_stage_a(&mut plan, packet.gnome_epoch, packet.restore_only) {
+            wal_cancelled.store(true, Ordering::Release);
+            return outcomes;
         }
 
         if has_shows
@@ -775,6 +944,7 @@ impl PlanCoordinator {
                 plan.focus,
                 focus_lifetime,
                 hides_allowed,
+                packet.gnome_epoch,
             );
 
             if let Some(point) = plan.warp_pointer {
@@ -794,6 +964,27 @@ impl PlanCoordinator {
         outcomes
     }
 
+    fn dispatch_gnome_stage_b(
+        &self,
+        epoch: u64,
+        plan_id: u64,
+        mut hides: Vec<aero_platform::WindowHideOp>,
+        focus: Option<aero_platform::FocusOp>,
+        authorized: bool,
+    ) {
+        if !authorized {
+            hides.clear();
+        }
+        if hides.is_empty() && focus.is_none() {
+            return;
+        }
+        let generations: Vec<_> = hides.iter().map(|op| (op.handle, op.tx_gen)).collect();
+        self.backend
+            .dispatch_gnome_hide(epoch, plan_id, hides, focus, &|| {
+                self.admit_gnome(plan_id, epoch, &generations, false)
+            });
+    }
+
     fn dispatch_stage_b(
         &self,
         plan_id: u64,
@@ -801,7 +992,12 @@ impl PlanCoordinator {
         focus: Option<aero_platform::FocusOp>,
         lifetime: Option<[u32; 4]>,
         authorized: bool,
+        gnome_epoch: Option<u64>,
     ) {
+        if let Some(epoch) = gnome_epoch {
+            self.dispatch_gnome_stage_b(epoch, plan_id, hides, focus, authorized);
+            return;
+        }
         // Failed WAL gates hides, but must not starve focus.
         if !authorized {
             hides.clear();
@@ -916,12 +1112,22 @@ impl PlanCoordinator {
     fn commit_hidden_entries_in_memory(&self, new_entries: &[RecoveryEntry], park_seq: u64) {
         if let Ok(mut guard) = self.hidden_entries.lock() {
             for entry in new_entries {
+                // A committed replacement is not a dispatched hide. Keep the
+                // last accepted generation until Stage B actually replaces it.
+                let pending_hide = guard
+                    .get(&entry.handle)
+                    .filter(|old| {
+                        entry.hide_method == HideMethod::WaylandMinimize
+                            && (old.entry.pid, old.entry.process_start_time)
+                                == (entry.pid, entry.process_start_time)
+                    })
+                    .and_then(|old| old.pending_hide);
                 guard.insert(
                     entry.handle,
                     TrackedEntry {
                         park_seq,
                         entry: entry.clone(),
-                        pending_hide: None,
+                        pending_hide,
                         pending_show: None,
                     },
                 );

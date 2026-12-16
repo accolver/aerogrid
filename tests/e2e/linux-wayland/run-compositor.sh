@@ -86,11 +86,17 @@ if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
     cat tests/e2e/linux-wayland/mid-show.js >> "$bridge"
 fi
 if [[ ${AEROGRID_MINIMIZE_REFRESH:-0} == 1 ]]; then
-    # Fault injection only in the disposable installed copy. Replace native
-    # minimize deltas with a same-stream Hello, never a bridge restart.
+    # Fault injection only in the disposable installed copy.
     bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
     grep -Fxq '    _send(msg) {' "$bridge"
     sed -i '/^    _send(msg) {$/r tests/e2e/linux-wayland/minimize-refresh.js' "$bridge"
+    sed -i '/^    _cmdHideAndFocus(hides, focus) {$/a\
+        if (this._cutAt \&\& !this._lateHidden \&\& hides.length === 2) {\
+            this._visibleBeforeHide = this._snapshot(false);\
+            this._lateHidden = [];\
+        }' "$bridge"
+    grep -Fxq '                this._handleDaemonMessage(msg);' "$bridge"
+    sed -i '/^                this\._handleDaemonMessage(msg);$/r tests/e2e/linux-wayland/disable-refresh.js' "$bridge"
 fi
 observer="$XDG_DATA_HOME/gnome-shell/extensions/observer@aerogrid.test"
 mkdir "$observer"

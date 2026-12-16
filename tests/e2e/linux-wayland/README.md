@@ -27,6 +27,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_GESTURES=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=occupied bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=pending bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -79,7 +80,14 @@ This directory provides reproducible headless verification for `aero-backend-lin
    extension copy only. The observer minimizes and restores a real fixture.
    Each lost delta is replaced by a same-stream Hello. Check the peer's
    expanded frame, the restored split, and both workspace-owned hides across
-   a third Hello before the normal reload and crash recovery checks (#89).
+   a third Hello (#89). The installed test copy also sends a Hello on
+   `enable off` with both hides owned. Check both original frames and the
+   empty journal before re-enabling, re-hiding and testing crash recovery
+   (#108). Then disconnect immediately after inactive config, require replay
+   within the three-second recovery timer (#118), and on the next disable
+   send a pre-hide visible Hello followed by both delayed Hidden replies
+   (#117). Check native frames and disk WAL without CLI probes between
+   disable and convergence. L4 holds Stage A to force cancellation ordering.
 
    On GNOME failure after fixture launch, inspect `failure.json` in the private
    runtime directory or the uploaded diagnostics. Unlike `frames.json`, this
@@ -91,6 +99,13 @@ This directory provides reproducible headless verification for `aero-backend-lin
    **after** the failure. Those queries can trigger another layout transaction;
    `after_queries` is for comparison only. Missing or unreadable sources are
    reported separately. No diagnostic observation can satisfy a test assertion.
+
+   The separate Ubuntu GTK collision step reserves `.recovery.json.tmp.<daemon_pid>.3`
+   before re-enabling the bridge. The observer pairs `wal-warning.json` with
+   `frames.json` by sample sequence. A fresh sample must show the file-exists
+   warning for the failed write and both clients hidden under the retry WAL
+   before any CLI probe. This demonstrates a failure mechanism, not the hosted cause
+   (#92). A late write after timeout can also publish entries without a hide.
 
 4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):
    ```bash
