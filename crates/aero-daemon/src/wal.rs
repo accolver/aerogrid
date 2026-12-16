@@ -265,7 +265,7 @@ pub trait WalWriter: Send + Sync {
 pub struct DiskWalWriter {
     path: PathBuf,
     temp_seq: AtomicU64,
-    last_written_seq: Mutex<u64>,
+    last_written_seq: Mutex<Option<u64>>,
 }
 
 impl DiskWalWriter {
@@ -274,7 +274,7 @@ impl DiskWalWriter {
         Self {
             path,
             temp_seq: AtomicU64::new(1),
-            last_written_seq: Mutex::new(0),
+            last_written_seq: Mutex::new(Some(0)),
         }
     }
 
@@ -283,12 +283,26 @@ impl DiskWalWriter {
         &self.path
     }
 
+    /// Off-actor shutdown barrier: reject queued writes and join any rename
+    /// already inside the writer lock before releasing the session lock.
+    pub fn finish(&self) -> io::Result<()> {
+        let mut guard = self
+            .last_written_seq
+            .lock()
+            .map_err(|_| io::Error::other("WAL write lock poisoned"))?;
+        *guard = None;
+        Ok(())
+    }
+
     fn write_atomic(&self, doc: &WalDocument) -> io::Result<()> {
         let mut seq_guard = self
             .last_written_seq
             .lock()
             .map_err(|_| io::Error::other("WAL write lock poisoned"))?;
-        if doc.payload.wal_seq < *seq_guard {
+        let last = seq_guard
+            .as_mut()
+            .ok_or_else(|| io::Error::other("WAL writer closed"))?;
+        if doc.payload.wal_seq < *last {
             return Ok(());
         }
 
@@ -331,7 +345,7 @@ impl DiskWalWriter {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        *seq_guard = doc.payload.wal_seq;
+        *last = doc.payload.wal_seq;
         Ok(())
     }
 }
@@ -562,6 +576,22 @@ mod tests {
         assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(next));
         println!("verified ENOSPC, journal preservation and retry");
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_fences_late_rename_after_successor_takes_lock() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = tmp.path().join("state/recovery.json");
+        let outgoing = DiskWalWriter::new(path.clone());
+        let old = WalDocument::seal(sample_payload(99)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(outgoing.write_wal(&old).is_ok());
+        assert!(outgoing.finish().is_ok());
+        assert!(remove_wal_if_present(&path).is_ok());
+        let new = WalDocument::seal(sample_payload(1)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(DiskWalWriter::new(path.clone()).write_wal(&new).is_ok());
+        assert!(outgoing.write_wal(&old).is_err());
+        assert!(outgoing.prune_wal(&old).is_err());
+        assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(new));
     }
 
     #[test]

@@ -97,6 +97,7 @@ pub enum PendingCoordinatorOp {
     ExecutePlan(Box<DispatchedPlanPacket>),
     RemapHandle(PendingWalRemap),
     SetNativeWindowState {
+        lifetime: Option<[u32; 4]>,
         token: CommandToken,
         handle: PlatformWindowHandle,
         op: NativeWindowStateOp,
@@ -476,6 +477,7 @@ pub struct DaemonBrain {
     pub(super) plan_hidden_handles: BTreeMap<u64, Vec<PlatformWindowHandle>>,
     /// Latest X11 hide generation and whether an earlier attempt might have run.
     pending_x11_hides: BTreeMap<PlatformWindowHandle, (u64, bool)>,
+    x11_lifetimes: BTreeMap<PlatformWindowHandle, [u32; 4]>,
     /// One automatic retry per uninterrupted hide intent. None means spent.
     x11_wal_retries: BTreeMap<PlatformWindowHandle, Option<SimInstant>>,
     pending_x11_shows: BTreeMap<PlatformWindowHandle, (u64, u64)>,
@@ -602,6 +604,7 @@ impl DaemonBrain {
             last_ewmh_desktops: None,
             plan_hidden_handles: BTreeMap::new(),
             pending_x11_hides: BTreeMap::new(),
+            x11_lifetimes: BTreeMap::new(),
             x11_wal_retries: BTreeMap::new(),
             pending_x11_shows: BTreeMap::new(),
             handle_last_plan_id: BTreeMap::new(),
@@ -792,7 +795,9 @@ impl DaemonBrain {
         let mut remaining = VecDeque::new();
         while let Some(op) = self.pending_coordinator_ops.pop_front() {
             match op {
-                PendingCoordinatorOp::SetNativeWindowState { token, handle, op } => {
+                PendingCoordinatorOp::SetNativeWindowState {
+                    token, handle, op, ..
+                } => {
                     states.push((token, handle, op));
                 }
                 other => remaining.push_back(other),
@@ -1492,11 +1497,32 @@ impl DaemonBrain {
             PlatformEvent::MonitorTopologyChanged { epoch, monitors } => {
                 self.handle_monitor_topology_changed(epoch, monitors);
             }
+            PlatformEvent::X11WindowCreated { info, lifetime, at } => {
+                self.advance_now(at);
+                self.x11_lifetimes.insert(info.handle, lifetime);
+                self.handle_window_created(*info, at);
+            }
             PlatformEvent::WindowCreated { info, at } => {
                 self.advance_now(at);
                 self.handle_window_created(info, at);
             }
+            PlatformEvent::X11WindowDestroyed {
+                handle,
+                lifetime,
+                at,
+            } => {
+                if self.x11_lifetimes.get(&handle) != Some(&lifetime) {
+                    return;
+                }
+                self.advance_now(at);
+                self.confirm_managed_destroy(handle);
+                self.x11_lifetimes.remove(&handle);
+                self.handle_window_destroyed(handle);
+            }
             PlatformEvent::WindowDestroyed { handle, at } => {
+                if self.x11_lifetimes.contains_key(&handle) {
+                    return;
+                }
                 self.advance_now(at);
                 self.confirm_managed_destroy(handle);
                 self.handle_window_destroyed(handle);
@@ -1604,13 +1630,16 @@ impl DaemonBrain {
                 self.handle_external_activate_window(handle);
             }
             PlatformEvent::X11Viewable {
+                lifetime,
                 handle,
                 tx_gen,
                 topology_epoch,
                 pid,
                 start,
             } => {
-                if self.profile == TargetProfile::LinuxX11 && self.topology_epoch == topology_epoch
+                if self.profile == TargetProfile::LinuxX11
+                    && self.topology_epoch == topology_epoch
+                    && self.x11_lifetimes.get(&handle).copied() == lifetime
                 {
                     if self.pending_x11_shows.get(&handle) == Some(&(tx_gen, topology_epoch))
                         && self.world.window_by_handle(handle).is_some_and(|wk| {
@@ -1623,7 +1652,11 @@ impl DaemonBrain {
                     self.confirm_native_show(
                         handle,
                         tx_gen,
-                        crate::coordinator::ShowEvidence::X11Viewable { pid, start },
+                        crate::coordinator::ShowEvidence::X11Viewable {
+                            pid,
+                            start,
+                            lifetime,
+                        },
                     );
                 }
             }
@@ -1915,7 +1948,10 @@ impl DaemonBrain {
             return;
         }
         // Check lock-screen / proactive `closed_windows_cache` restoration first!
-        if self.world.try_restore_from_closed_windows_cache(handle) {
+        // A handle-only cache cannot identify a new X11 resource.
+        if !self.x11_lifetimes.contains_key(&handle)
+            && self.world.try_restore_from_closed_windows_cache(handle)
+        {
             if emit_immediately {
                 self.emit_layout_plan();
                 self.publish_state_diff_events();
@@ -2052,6 +2088,7 @@ impl DaemonBrain {
         let win = &self.world.windows()[wk];
         self.wal_seq = self.wal_seq.saturating_add(1);
         let receipt = crate::coordinator::DestroyReceipt {
+            lifetime: self.x11_lifetimes.get(&handle).copied(),
             handle,
             pid: win.pid,
             start: win.process_start_time,
@@ -2296,12 +2333,18 @@ impl DaemonBrain {
         handle: PlatformWindowHandle,
         op: NativeWindowStateOp,
     ) {
+        let lifetime = self.x11_lifetimes.get(&handle).copied();
         if self.sync_plan_execution {
             self.backend
-                .set_native_window_state_async(token, handle, op);
+                .set_native_state_with_lifetime(token, handle, op, lifetime);
         } else {
             self.pending_coordinator_ops
-                .push_back(PendingCoordinatorOp::SetNativeWindowState { token, handle, op });
+                .push_back(PendingCoordinatorOp::SetNativeWindowState {
+                    lifetime,
+                    token,
+                    handle,
+                    op,
+                });
         }
     }
 
@@ -4484,6 +4527,7 @@ impl DaemonBrain {
         };
 
         let plan = DesiredLayoutPlan {
+            x11_show_lifetimes: Vec::new(),
             plan_id,
             wal_seq,
             topology_epoch: self.topology_epoch,
@@ -4961,6 +5005,7 @@ impl DaemonBrain {
             let plan_id = self.plan_id.saturating_add(1);
             self.wal_seq = self.wal_seq.saturating_add(1);
             let plan = DesiredLayoutPlan {
+                x11_show_lifetimes: Vec::new(),
                 plan_id,
                 wal_seq: self.wal_seq,
                 topology_epoch: self.topology_epoch,
@@ -4975,7 +5020,33 @@ impl DaemonBrain {
         }
     }
 
-    fn dispatch_built_plan(&mut self, plan: DesiredLayoutPlan) {
+    fn stamp_x11_lifetimes(&self, plan: &mut DesiredLayoutPlan) {
+        if self.profile == TargetProfile::LinuxX11 {
+            if let Some(handle) = plan.focus.and_then(|f| f.target) {
+                if let Some(&token) = self.x11_lifetimes.get(&handle) {
+                    plan.x11_show_lifetimes.push((handle, token));
+                }
+            }
+            for op in &plan.show_and_move {
+                if let Some(&token) = self.x11_lifetimes.get(&op.handle) {
+                    plan.x11_show_lifetimes.push((op.handle, token));
+                }
+            }
+            for op in &mut plan.hides {
+                if let Some(&token) = self.x11_lifetimes.get(&op.handle) {
+                    op.method = HideMethod::X11UnmapMarked(token);
+                }
+            }
+            for entry in &mut plan.recovery_entries {
+                if let Some(&token) = self.x11_lifetimes.get(&entry.handle) {
+                    entry.hide_method = HideMethod::X11UnmapMarked(token);
+                }
+            }
+        }
+    }
+
+    fn dispatch_built_plan(&mut self, mut plan: DesiredLayoutPlan) {
+        self.stamp_x11_lifetimes(&mut plan);
         self.plan_id = plan.plan_id;
         self.coordinator.mark_latest_plan_id(plan.plan_id);
         if self.profile == TargetProfile::MacOs {

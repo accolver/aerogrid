@@ -941,8 +941,12 @@ impl DaemonBrain {
             self.now.saturating_add_us(PENDING_TRANSITION_TIMEOUT_US),
         );
         let token = self.alloc_cmd_token();
-        self.backend
-            .close_window_async(token, handle, quit_if_last_window);
+        self.backend.close_with_lifetime(
+            token,
+            handle,
+            quit_if_last_window,
+            self.x11_lifetimes.get(&handle).copied(),
+        );
         CmdStepOutcome::Suspend {
             token,
             kind: PendingRpcKind::CloseWindow { window_key: wk },
@@ -986,8 +990,12 @@ impl DaemonBrain {
             );
             let tok = self.alloc_cmd_token();
             remaining.insert(tok, wk);
-            self.backend
-                .close_window_async(tok, handle, quit_if_last_window);
+            self.backend.close_with_lifetime(
+                tok,
+                handle,
+                quit_if_last_window,
+                self.x11_lifetimes.get(&handle).copied(),
+            );
         }
         CmdStepOutcome::Suspend {
             token: sentinel,

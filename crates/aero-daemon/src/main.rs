@@ -1390,12 +1390,12 @@ fn x11_journal_cleared(path: &std::path::Path) -> bool {
     false
 }
 
-/// Reconciles any leftover WAL entries through our already-connected `X11Backend` worker after
+/// Reconciles any leftover WAL entries through the claimed connection before adoption, after
 /// same-socket `--replace` acquires `s.lock` (`v0.4.0 H4`), bypassing `SubstructureRedirect`.
 #[cfg(target_os = "linux")]
 async fn reconcile_leftover_wal_on_live_x11(
     wal_path: &std::path::Path,
-    backend: &std::sync::Arc<aero_backend_linux_x11::X11Backend>,
+    backend: &std::sync::Arc<aero_backend_linux_x11::backend::X11Claim>,
 ) {
     if let Ok(Some(stale_wal)) = read_and_verify_wal(wal_path) {
         let live_boot = current_os_boot_id();
@@ -1404,18 +1404,19 @@ async fn reconcile_leftover_wal_on_live_x11(
         {
             let entries = stale_wal.payload.entries;
             let backend_clone = std::sync::Arc::clone(backend);
-            let summary = tokio::task::spawn_blocking(move || {
-                backend_clone.recover_stale_wal_entries_blocking(
-                    &entries,
-                    std::time::Duration::from_millis(1500),
-                )
-            })
-            .await
-            .unwrap_or(aero_platform::RestoreSummary {
-                restored: 0,
-                failed: 1,
-            });
-            if summary.all_restored() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            // A wedged server must not block Tokio runtime teardown on a
+            // spawn_blocking join. Failure aborts startup with the WAL intact.
+            let worker = std::thread::Builder::new()
+                .name("x11-reconcile".into())
+                .spawn(move || {
+                    let summary = backend_clone.recover(&entries);
+                    drop(backend_clone);
+                    let _ = tx.send(summary);
+                });
+            if worker.is_ok()
+                && matches!(tokio::time::timeout(std::time::Duration::from_millis(1500),rx).await, Ok(Ok(summary)) if summary.all_restored())
+            {
                 let _ = remove_wal_if_present(wal_path);
             }
         } else {
@@ -1720,11 +1721,8 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
                 (server, watchdog, started)
             }
             Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-                let started = match X11Backend::connect_and_start(
-                    x11_cfg,
-                    Arc::new(move |ev| sink_for_worker.push(ev)),
-                ) {
-                    Ok(started) => started,
+                let claim = match X11Backend::claim(&x11_cfg) {
+                    Ok(claim) => Arc::new(claim),
                     Err(err) => {
                         eprintln!("ERROR: failed to start Linux X11 backend: {err}");
                         return 2;
@@ -1742,26 +1740,27 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
                         eprintln!(
                             "ERROR: failed to bind IPC server after --replace takeover: {err}"
                         );
-                        let backend_for_abort = Arc::clone(&started.backend);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            backend_for_abort.shutdown_and_join_with_entries(
-                                &[],
-                                std::time::Duration::from_millis(1500),
-                            )
-                        })
-                        .await;
                         return 2;
                     }
                 };
-                reconcile_leftover_wal_on_live_x11(&wal_path, &started.backend).await;
+                reconcile_leftover_wal_on_live_x11(&wal_path, &claim).await;
                 if !x11_journal_cleared(&wal_path) {
-                    let backend = Arc::clone(&started.backend);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        backend.shutdown_and_join(std::time::Duration::from_millis(1500))
-                    })
-                    .await;
                     return 2;
                 }
+                let Some(claim) = Arc::into_inner(claim) else {
+                    return 2;
+                };
+                let started = match X11Backend::start_claimed(
+                    claim,
+                    x11_cfg,
+                    Arc::new(move |ev| sink_for_worker.push(ev)),
+                ) {
+                    Ok(started) => started,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to adopt X11 windows: {err}");
+                        return 2;
+                    }
+                };
                 let watchdog = if flags.no_watchdog {
                     None
                 } else {
@@ -1817,7 +1816,7 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
     let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
     let coordinator = Arc::new(PlanCoordinator::new(
         backend.clone(),
-        wal,
+        wal.clone(),
         PlanCoordinatorConfig::default(),
     ));
     // `defer_shutdown_restore = true`: `serve_x11_until_shutdown` runs the single authoritative
@@ -1850,17 +1849,18 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
             })
             .await;
     }
-    for adopted in x11_start.adopted_windows {
+    for (adopted, lifetime) in x11_start.adopted_windows {
         handle
-            .send_platform_event(PlatformEvent::WindowCreated {
-                info: adopted,
+            .send_platform_event(PlatformEvent::X11WindowCreated {
+                lifetime,
+                info: Box::new(adopted),
                 at: SimInstant(0),
             })
             .await;
     }
     deferred_sink.attach(handle.clone()).await;
 
-    serve_x11_until_shutdown(server, handle, coordinator, backend, watchdog, &wal_path).await;
+    serve_x11_until_shutdown(server, handle, coordinator, backend, watchdog, wal).await;
     0
 }
 
@@ -1871,7 +1871,7 @@ async fn serve_x11_until_shutdown(
     coordinator: std::sync::Arc<aero_daemon::PlanCoordinator>,
     backend: std::sync::Arc<aero_backend_linux_x11::X11Backend>,
     watchdog: Option<WatchdogChild>,
-    wal_path: &std::path::Path,
+    wal: std::sync::Arc<aero_daemon::DiskWalWriter>,
 ) {
     use std::sync::Arc;
     use std::time::Duration;
@@ -1895,13 +1895,29 @@ async fn serve_x11_until_shutdown(
     // C4/H3 Step 2–3: stop Brain without inline restore & drain all in-flight `PlanCoordinator` work.
     handle.stop_actor_without_restore().await;
     coordinator.wait_in_flight_idle().await;
-    let recovery_entries = coordinator.current_recovery_entries();
-
+    let mut recovery_entries = coordinator.current_recovery_entries();
+    let wal_path = wal.path().to_owned();
     // C4/H3 Step 4: run single authoritative blocking restore + X11 worker join on `spawn_blocking`.
     let backend_for_shutdown = Arc::clone(&backend);
     let summary = tokio::task::spawn_blocking(move || {
-        backend_for_shutdown
-            .shutdown_and_join_with_entries(&recovery_entries, Duration::from_millis(1500))
+        let durable = wal
+            .finish()
+            .ok()
+            .and_then(|()| read_and_verify_wal(wal.path()).ok());
+        let verified = durable.is_some();
+        if let Some(doc) = durable.flatten() {
+            for entry in doc.payload.entries {
+                if !recovery_entries.contains(&entry) {
+                    recovery_entries.push(entry);
+                }
+            }
+        }
+        let mut summary = backend_for_shutdown
+            .shutdown_and_join_with_entries(&recovery_entries, Duration::from_millis(1500));
+        if !verified {
+            summary.failed += 1;
+        }
+        summary
     })
     .await
     .unwrap_or(aero_platform::RestoreSummary {
@@ -1912,7 +1928,7 @@ async fn serve_x11_until_shutdown(
     // C4/H3 Step 5: on complete restore, remove WAL & signal clean exit BEFORE dropping `s.lock`;
     // on partial/failed restore, drop `s.lock` FIRST so the watchdog can acquire `s.lock` on EOF!
     if summary.all_restored() {
-        let _ = remove_wal_if_present(wal_path);
+        let _ = remove_wal_if_present(&wal_path);
         if let Some(wd) = watchdog {
             let _ = tokio::task::spawn_blocking(move || wd.signal_clean_exit()).await;
         }
