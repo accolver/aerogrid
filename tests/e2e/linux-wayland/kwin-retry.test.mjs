@@ -10,13 +10,17 @@ const poll = qml.split('id: pollCall')[1].split('\n    }')[0];
 
 function minimizeFixture() {
     const events = [];
+    const later = [];
+    const workspace = {desktops: [], activeWindow: null};
     const root = {
         trackedWindows: {}, windowSignals: {}, hiddenSavedFlags: {},
-        lifetime: {live: true}, pendingEvents: events,
+        lifetime: {live: true}, pendingEvents: events, snapshotFloor: 0, latestFocusGen: 0,
+        focusFence: 0, wmActive: true,
     };
     for (const [, name, body] of qml.matchAll(/^    function (\w+)(\([^\n]*\) \{[\s\S]*?^    \})/gm)) {
-        root[name] = runInNewContext(`(function ${body})`, {root, KWin: {Workspace: {desktops: []}},
-            eventBatchTimer: {start() {}}});
+        root[name] = runInNewContext(`(function ${body})`, {root, KWin: {Workspace: workspace},
+            Qt: {callLater: fn => later.push(fn)}, roundRect: r => root.roundRect(r),
+            modalOverlay: {visible: false}, modalFocusTimer: {stop() {}}, eventBatchTimer: {start() {}}});
     }
     function track(internalId) {
         let minimized = false;
@@ -44,8 +48,94 @@ function minimizeFixture() {
         ops: ids.map(internal_id => ({internal_id, tx_gen: 2, is_native_fullscreen: true}))});
     const activations = () => events.filter(e => e.type === 'ExternalActivateWindowRequested')
         .map(e => e.internal_id);
-    return {root, track, hide, show, events, activations};
+    const focus = (internal_id, focus_gen, hides = []) =>
+        root.executeCommand({type: 'HideAndFocus', hides, focus: {internal_id, focus_gen}});
+    const receipts = () => events.filter(e => e.type === 'FocusApplied').map(e => [e.internal_id, e.focus_gen]);
+    return {root, track, hide, show, events, activations, workspace, focus, later, receipts};
 }
+
+test('KWin rejected activation, refused restore and nested minimize never confirm focus', () => {
+    for (const fault of ['reject', 'refuse', 'nested']) {
+        const {track, hide, show, workspace, focus, later, receipts} = minimizeFixture();
+        const a = track('a'), b = track('b');
+        workspace.activeWindow = b;
+        if (fault === 'reject') {
+            Object.defineProperty(workspace, 'activeWindow', {get: () => b, set() {}});
+        } else {
+            hide('a');
+            if (fault === 'refuse') a.refuse = true;
+            else a.afterWrite = value => { if (!value) a.minimized = true; };
+            show('a');
+        }
+        focus('a', 1);
+        later.shift()();
+        assert.equal(workspace.activeWindow, b);
+        assert.deepEqual(receipts(), [], fault);
+    }
+});
+
+test('KWin confirms only the newest native focus and an actual desktop null', () => {
+    const {track, workspace, focus, later, receipts} = minimizeFixture();
+    track('a');
+    const b = track('b');
+    focus('a', 1);
+    focus('b', 2);
+    later.reverse().forEach(fn => fn());
+    assert.equal(workspace.activeWindow, b);
+    assert.deepEqual(receipts(), [['b', 2]]);
+    later.length = 0;
+    focus(null, 3);
+    later.shift()();
+    assert.equal(workspace.activeWindow, b);
+    workspace.activeWindow = null;
+    focus(null, 4);
+    later.shift()();
+    assert.deepEqual(receipts(), [['b', 2], [null, 4]]);
+});
+
+test('KWin restore, disable and full refresh cancel pending focus without consuming a new request', () => {
+    for (const type of ['RestoreAll', 'UpdateRuntimeConfig', 'RequestFullRefresh', 'disconnect']) {
+        const {root, track, workspace, focus, later, receipts} = minimizeFixture();
+        const a = track('a');
+        root.snapshotMonitors = () => [];
+        focus('a', 1);
+        if (type === 'disconnect') root.restoreAllHiddenSync();
+        else root.executeCommand({type, wm_active: false});
+        root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
+        later.shift()();
+        assert.equal(workspace.activeWindow, null, type);
+        assert.deepEqual(receipts(), [], type);
+        focus('a', 2);
+        later.shift()();
+        assert.equal(workspace.activeWindow, a);
+        assert.deepEqual(receipts(), [['a', 2]]);
+    }
+});
+
+test('KWin target identity and snapshot survive neither replacement nor reentrant activation', () => {
+    for (const when of ['hide', 'deferred', 'setter', 'snapshot', 'minimize']) {
+        const {root, track, workspace, focus, later, receipts} = minimizeFixture();
+        const a = track('a'), b = track('b');
+        const replace = () => {
+            root.disconnectWindow('a');
+            delete root.trackedWindows.a;
+            track('a');
+        };
+        if (when === 'hide') b.afterWrite = replace;
+        let active = null;
+        Object.defineProperty(workspace, 'activeWindow', {get: () => active, set(win) {
+            active = win;
+            if (when === 'setter') replace();
+            if (when === 'snapshot') root.snapshotFloor++;
+            if (when === 'minimize') a.minimized = true;
+        }});
+        focus('a', 1, [{internal_id: 'b', tx_gen: 1}]);
+        if (when === 'deferred') replace();
+        later.forEach(fn => fn());
+        if (when === 'hide' || when === 'deferred') assert.equal(active, null, when);
+        assert.deepEqual(receipts(), [], when);
+    }
+});
 
 test('KWin owned restore ignores duplicate signals without swallowing nested external activation', () => {
     const {track, hide, show, events, activations} = minimizeFixture();
@@ -203,7 +293,7 @@ function fixture() {
     const root = {
         connected: true, bridgeId: 'one', daemonEpoch: 7, batchSerial: 0,
         pushFailCount: 0, inFlightBatch: '', pendingEvents: [{type: 'FullSnapshot'}],
-        trackedWindows: {}, lifetime: {live: true}, snapshotMonitors: () => [],
+        trackedWindows: {}, windowSignals: {}, latestFocusGen: 0, lifetime: {live: true}, snapshotMonitors: () => [],
     };
     const pushCall = {call() { sent.push(this.arguments[0]); }};
     const pollCall = {call() {}};

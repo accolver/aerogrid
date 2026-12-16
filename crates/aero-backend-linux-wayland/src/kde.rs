@@ -1020,11 +1020,15 @@ impl PlatformBackend for KdeBackend {
                     missing.push((h.handle, h.tx_gen));
                 }
             }
-            let wire_focus = focus.map(|f| KWinFocusWire {
-                internal_id: f
-                    .target
-                    .and_then(|h| g.handles.uuid_for(h).map(str::to_owned)),
-                focus_gen: f.focus_gen,
+            let wire_focus = focus.and_then(|f| {
+                let internal_id = match f.target {
+                    Some(handle) => Some(g.handles.uuid_for(handle)?.to_owned()),
+                    None => None,
+                };
+                Some(KWinFocusWire {
+                    internal_id,
+                    focus_gen: f.focus_gen,
+                })
             });
             if !wire_hides.is_empty() || wire_focus.is_some() {
                 g.push_command(KWinCommand::HideAndFocus {
@@ -1760,7 +1764,16 @@ fn reduce_kwin_event(
             focus_gen,
             internal_id,
         } => {
-            let target = internal_id.and_then(|id| g.handles.handle_for(&id));
+            // A retired UUID is not evidence of desktop focus.
+            let target = match internal_id {
+                Some(id) => {
+                    let Some(handle) = g.handles.handle_for(&id) else {
+                        return;
+                    };
+                    Some(handle)
+                }
+                None => None,
+            };
             out.push(PlatformEvent::ApplyOutcome {
                 outcome: ApplyOutcome::FocusApplied { focus_gen, target },
                 at: now,

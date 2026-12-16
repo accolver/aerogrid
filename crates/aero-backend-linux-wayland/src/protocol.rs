@@ -572,6 +572,8 @@ pub enum KWinBridgeEvent {
     },
     FocusApplied {
         focus_gen: u64,
+        // Only explicit null confirms desktop focus; omission is malformed.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
         internal_id: Option<String>,
     },
     CloseResult {

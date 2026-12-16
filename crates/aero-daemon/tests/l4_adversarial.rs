@@ -4524,6 +4524,102 @@ shell = ['/bin/sh', '-c']
 }
 
 #[test]
+fn focus_receipt_requires_current_target_and_generation() {
+    for profile in TargetProfile::ALL {
+        let mut h = L4Harness::with_execution("config-version = 2", profile, false, false);
+        h.spawn_window(100, 300, "live");
+        let first = h.pending_moves().remove(0);
+        h.report_frame(&first, first.target_rect);
+        let Some(current) = h.brain.focus_fsm().expectation().cloned() else {
+            panic!("missing initial focus for {profile:?}");
+        };
+        assert_eq!(current.target, Some(first.handle));
+        for (focus_gen, target) in [
+            (current.focus_gen, None),
+            (current.focus_gen - 1, current.target),
+        ] {
+            let at = h.clock.advance_ms(1);
+            h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::FocusApplied { focus_gen, target },
+                at,
+            });
+            h.brain.drain_all(at);
+            assert_eq!(h.brain.focus_fsm().expectation(), Some(&current));
+        }
+        h.brain.expire_deadlines(h.clock.advance_ms(1201));
+        let Some(retry) = h.brain.focus_fsm().expectation().cloned() else {
+            panic!("missing focus retry for {profile:?}");
+        };
+        assert!(retry.focus_gen > current.focus_gen);
+        assert_eq!(retry.target, current.target);
+        assert_eq!(h.pending_moves(), []);
+        let at = h.clock.advance_ms(1);
+        h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::FocusApplied {
+                focus_gen: retry.focus_gen,
+                target: retry.target,
+            },
+            at,
+        });
+        h.brain.drain_all(at);
+        let settled = h
+            .brain
+            .focus_fsm()
+            .expectation()
+            .and_then(|e| e.settled_until);
+        assert_eq!(settled, Some(at.saturating_add_us(100_000)));
+        let at = h.clock.advance_ms(50);
+        h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::FocusApplied {
+                focus_gen: retry.focus_gen,
+                target: retry.target,
+            },
+            at,
+        });
+        h.brain.drain_all(at);
+        h.brain.expire_deadlines(h.clock.advance_ms(51));
+        assert!(h.brain.focus_fsm().expectation().is_none());
+        assert!(h.brain.take_pending_async_plans().is_empty());
+    }
+}
+
+#[test]
+fn kde_focus_receipt_from_before_hide_cannot_confirm_silent_return() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    let first = h.pending_moves().remove(0);
+    h.report_frame(&first, first.target_rect);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::WindowFocused {
+        handle: Some(first.handle),
+        explicit_user_click: false,
+        at,
+    });
+    h.brain.drain_all(at);
+    h.run_ipc_sync(&["workspace", "2"]);
+    let hidden: Vec<_> = h
+        .brain
+        .take_pending_async_plans()
+        .into_iter()
+        .flat_map(|p| p.plan.hides)
+        .map(|op| op.handle)
+        .collect();
+    assert_eq!(hidden, [first.handle]);
+    h.run_ipc_sync(&["workspace", "1"]);
+    let show = h.pending_moves().remove(0);
+    h.report_frame(&show, show.target_rect);
+    h.brain.expire_deadlines(h.clock.advance_ms(1201));
+    let plans = h.brain.take_pending_async_plans();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].plan.show_and_move, []);
+    assert_eq!(
+        plans[0].plan.focus.and_then(|f| f.target),
+        Some(first.handle)
+    );
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn macos_native_fullscreen_and_minimize_dispatch_ax_preserve_restore_to_and_never_corner_park() {
     use aero_backend_macos::{

@@ -28,6 +28,8 @@ Item {
     property bool pushInFlight: false
     property double batchSerial: 0
     property double snapshotFloor: 0
+    property double latestFocusGen: 0
+    property double focusFence: 0
     property string inFlightBatch: ""
     property bool inFlightGrabRisk: false
     property bool reconcilePending: false
@@ -743,6 +745,8 @@ Item {
     }
 
     function restoreAllHiddenSync() {
+        // Includes the disconnect watchdog and script teardown.
+        root.focusFence++;
         const ids = Object.keys(root.hiddenSavedFlags);
         let restored = 0;
         for (let i = 0; i < ids.length; i++) {
@@ -842,6 +846,7 @@ Item {
             // Reserve a unique fence, even for consecutive snapshots. Any
             // outstanding push still owns its D-Bus slot until its callback.
             root.snapshotFloor = ++root.batchSerial;
+            root.latestFocusGen = 0;
             req.batch_floor = root.snapshotFloor;
             // Old modal bindings and pending callbacks belong to the old
             // command stream, even before we learn the new daemon's epoch.
@@ -910,6 +915,7 @@ Item {
     }
 
     function sendFullSnapshot() {
+        root.focusFence++;
         const wins = [];
         const ids = Object.keys(root.trackedWindows);
         for (let i = 0; i < ids.length; i++) {
@@ -1029,6 +1035,19 @@ Item {
                 break;
             }
             case "HideAndFocus": {
+                // Capture before even the first hide: its signals can retire
+                // the target, fence this snapshot or issue a newer command.
+                const focus = cmd.focus;
+                const focusFloor = root.snapshotFloor;
+                const fence = root.focusFence;
+                const script = root.lifetime;
+                const targetId = focus && focus.internal_id;
+                const target = targetId === null ? null : root.trackedWindows[targetId];
+                const listener = root.windowSignals[targetId];
+                const newest = focus && focus.focus_gen > root.latestFocusGen;
+                if (newest) {
+                    root.latestFocusGen = focus.focus_gen;
+                }
                 const hides = Array.isArray(cmd.hides) ? cmd.hides : [];
                 for (let i = 0; i < hides.length; i++) {
                     const h = hides[i];
@@ -1096,27 +1115,28 @@ Item {
                         tx_gen: h.tx_gen
                     });
                 }
-                if (cmd.focus) {
-                    const lifetime = root.lifetime;
-                    const targetId = cmd.focus.internal_id;
-                    const focusGen = cmd.focus.focus_gen;
-                    const focusFloor = root.snapshotFloor;
+                if (newest) {
+                    const current = () => script.live && focusFloor === root.snapshotFloor
+                        && fence === root.focusFence && root.wmActive
+                        && focus.focus_gen === root.latestFocusGen
+                        && (targetId === null || (listener && listener.live && target
+                            && !target.deleted && !target.minimized));
                     // Defer focus transfer via `Qt.callLater()` so KWin's post-minimize focus pass
                     // NEVER clobbers our target window (`TDD.md §8.3`, `R1-H3`).
                     Qt.callLater(() => {
-                        if (!lifetime.live || focusFloor !== root.snapshotFloor) {
+                        if (!current()) {
                             return;
                         }
-                        if (targetId) {
-                            const targetWin = root.trackedWindows[targetId];
-                            if (targetWin && !targetWin.deleted && !targetWin.minimized) {
-                                KWin.Workspace.activeWindow = targetWin;
-                            }
+                        if (target) {
+                            KWin.Workspace.activeWindow = target;
+                        }
+                        if (!current() || KWin.Workspace.activeWindow !== target) {
+                            return;
                         }
                         root.queueEvent({
                             type: "FocusApplied",
-                            focus_gen: focusGen,
-                            internal_id: targetId || null
+                            focus_gen: focus.focus_gen,
+                            internal_id: targetId
                         });
                     });
                 }
@@ -1205,6 +1225,9 @@ Item {
                 break;
             }
             case "UpdateRuntimeConfig": {
+                if (!cmd.wm_active) {
+                    root.focusFence++;
+                }
                 root.wmActive = Boolean(cmd.wm_active);
                 root.modalOverlayEnabled = Boolean(cmd.kde_modal_overlay);
                 if (!root.modalOverlayEnabled && modalOverlay.visible) {
