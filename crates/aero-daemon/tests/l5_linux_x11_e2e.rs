@@ -2778,6 +2778,18 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l5_x11_same_socket_replace_preserves_ewmh_and_recovers_hidden() {
+    same_socket_replace(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x11_crash_during_same_socket_replace() {
+    same_socket_replace(true).await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn same_socket_replace(crash: bool) {
+    use aero_backend_linux_x11::atoms::intern_wm_selection_atom;
+    use std::os::unix::process::ExitStatusExt;
     let xvfb = XvfbSession::start(1920, 1080).await;
     let Ok(tmp) = tempfile::tempdir() else {
         panic!("tempdir failed");
@@ -2819,29 +2831,94 @@ async fn l5_x11_same_socket_replace_preserves_ewmh_and_recovers_hidden() {
     assert_eq!(ipc_cmd(&sock, &["workspace", "2"]).exit_code, 0);
     assert!(
         poll_until(Duration::from_secs(3), || {
-            read_map_state(&conn, win) == MapState::UNMAPPED && wal.exists()
+            observed_visibility(&conn, &atoms, win) == Some(false)
+                && journal_matches_hidden(&wal, daemon_a.pid(), &[win])
         })
         .await
     );
 
+    let selection = intern_wm_selection_atom(&conn, screen_num).unwrap_or_else(|e| panic!("{e}"));
+    let owner = || {
+        conn.get_selection_owner(selection)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|r| r.owner)
+            .filter(|&w| w != x11rb::NONE)
+    };
+    let old = owner().unwrap_or_else(|| panic!("missing original WM"));
+    // A client outside the tiling tree must survive both owners untouched.
+    let control = conn.generate_id().unwrap_or_else(|e| panic!("{e}"));
+    let attrs = CreateWindowAux::new()
+        .override_redirect(1)
+        .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE);
+    assert!(
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            control,
+            root,
+            27,
+            49,
+            115,
+            93,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &attrs
+        )
+        .is_ok_and(|c| c.check().is_ok())
+    );
+    assert!(conn.map_window(control).is_ok_and(|c| c.check().is_ok()));
+    assert_eq!(read_map_state(&conn, control), MapState::VIEWABLE);
+    drain_switch_events(&conn);
+    if crash {
+        // Hold A before it can handle SelectionClear. ChildGuard kills and
+        // reaps this private daemon even if the replacement fails to start.
+        use rustix::process::{Pid, Signal, kill_process};
+        assert!(kill_process(Pid::from_child(&daemon_a.child), Signal::STOP).is_ok());
+        let status = format!("/proc/{}/status", daemon_a.pid());
+        assert!(
+            poll_until(Duration::from_secs(2), || std::fs::read_to_string(&status)
+                .is_ok_and(|s| s.lines().any(|l| l.starts_with("State:\tT"))))
+            .await
+        );
+        assert_eq!(owner(), Some(old));
+        assert_eq!(observed_visibility(&conn, &atoms, win), Some(false));
+        assert!(journal_matches_hidden(&wal, daemon_a.pid(), &[win]));
+    }
     // Spawn Instance B with `--replace` pointing at the EXACT SAME `--socket` and `--wal-path` (`C5`)!
     let mut daemon_b = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--replace"]);
-    assert!(
-        poll_until(Duration::from_secs(5), || {
-            daemon_a.try_wait().is_some_and(|st| st.success())
-        })
-        .await,
-        "Instance A must exit 0 cleanly on SelectionClear during same-socket --replace (`C5`)"
-    );
+    let replacement = if crash {
+        assert!(poll_until(Duration::from_secs(3), || owner().is_some_and(|w| w != old)).await);
+        let new_owner = owner()
+            .filter(|&w| w != old)
+            .unwrap_or_else(|| panic!("lost replacement"));
+        assert_eq!(observed_visibility(&conn, &atoms, win), Some(false));
+        assert!(journal_matches_hidden(&wal, daemon_a.pid(), &[win]));
+        assert!(daemon_a.child.kill().is_ok());
+        assert_eq!(daemon_a.child.wait().ok().and_then(|s| s.signal()), Some(9));
+        Some(new_owner)
+    } else {
+        assert!(
+            poll_until(Duration::from_secs(5), || {
+                daemon_a.try_wait().is_some_and(|st| st.success())
+            })
+            .await,
+            "Instance A must exit 0 cleanly on SelectionClear during same-socket --replace (`C5`)"
+        );
+        None
+    };
     wait_for_socket(&sock).await;
 
     assert!(
         poll_until(Duration::from_secs(3), || {
-            read_map_state(&conn, win) == MapState::VIEWABLE
-                && read_wm_state_code(&conn, &atoms, win) == Some(WM_STATE_NORMAL)
-                && ipc_cmd(&sock, &["list-windows", "--all"])
-                    .stdout
-                    .contains("SameSocketTarget")
+            observed_visibility(&conn, &atoms, win) == Some(true)
+                && read_geom(&conn, win) == (0, 0, 1920, 1080)
+                && matches!(wal.try_exists(), Ok(false))
+                && {
+                    let answer = ipc_cmd(&sock, &["list-windows", "--all"]);
+                    answer.exit_code == 0 && answer.stdout.contains("SameSocketTarget")
+                }
         })
         .await,
         "Instance B must bind same socket, adopt restored window, and serve IPC (`C5`)"
@@ -2860,7 +2937,9 @@ async fn l5_x11_same_socket_replace_preserves_ewmh_and_recovers_hidden() {
         .and_then(|c| c.reply().ok())
         .and_then(|r| r.value32()?.next());
     assert!(
-        check_win.is_some_and(|w| w != x11rb::NONE),
+        check_win.is_some_and(|w| w != old
+            && Some(w) == owner()
+            && replacement.is_none_or(|id| id == w)),
         "Instance B's _NET_SUPPORTING_WM_CHECK must remain intact after Instance A SelectionClear (`H3`)"
     );
     assert!(
@@ -2876,6 +2955,12 @@ async fn l5_x11_same_socket_replace_preserves_ewmh_and_recovers_hidden() {
         .await,
         "Instance B must exit 0 cleanly after SIGTERM"
     );
+    assert_eq!(observed_visibility(&conn, &atoms, win), Some(true));
+    assert_eq!(read_geom(&conn, win), (0, 0, 1920, 1080));
+    assert!(matches!(wal.try_exists(), Ok(false)));
+    assert_eq!(read_map_state(&conn, control), MapState::VIEWABLE);
+    assert_eq!(read_geom(&conn, control), (27, 49, 115, 93));
+    assert_controls_untouched(&conn, &atoms, &[(control, (27, 49, 115, 93))]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
