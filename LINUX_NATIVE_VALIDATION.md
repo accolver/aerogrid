@@ -28,6 +28,11 @@ These checks used separate PR heads, not a single release artifact.
   interruption and subsequent drag geometry. [Combined `12892b7`](https://github.com/accolver/aerogrid/issues/155#issuecomment-7783191682)
   passed 49 release Xvfb tests, 145 Rust 1.85 L4 tests, four browser
   fixture tests and seven private Wayland transports.
+  The fullscreen quarantine control at `f389703` passed all 16 native
+  reversals and 28 X11 L4 tests locally. Hosted [Ubuntu](https://github.com/accolver/aerogrid/actions/runs/49888849704/job/153744281827)
+  and [Rust 1.85](https://github.com/accolver/aerogrid/actions/runs/49888849704/job/153744281821)
+  passed. The [negative control](https://github.com/accolver/aerogrid/issues/155#issuecomment-7783523914)
+  at `15ef911` dispatched the sibling retry 50 ms early.
 - **Wayland:** [GNOME 48 at `b4e09e6`](https://github.com/accolver/aerogrid/actions/runs/49835575202/job/153554976141)
   passed 1× → 2× → 1× primary changes, removal of an occupied virtual output,
   an outstanding client configure and crash recovery. GNOME 46 and KWin
@@ -69,8 +74,9 @@ These checks used separate PR heads, not a single release artifact.
   discarded valid replies from an earlier show in the combined test.
   [PR #156 at `bdbee53`](https://github.com/accolver/aerogrid/pull/156)
   passed nine transport tests, 118 Rust 1.85 L4 tests and four GNOME 46/48
-  GTK/Qt recovery runs. Modal rollback after a later foreground command
-  requires separate Brain-level verification.
+  GTK/Qt recovery runs. [Modal tests at `aa66393`](https://github.com/accolver/aerogrid/issues/152#issuecomment-7783484394)
+  covered stale replay rollback, rejected foreground admission and urgent
+  exit. These tests did not establish delivery under sender saturation.
 - **Plasma:** [KWin 6.3.6 at `3b0c42f`](https://github.com/accolver/aerogrid/pull/100#issuecomment-7777809759)
   passed eight script replacements and four SIGKILL recoveries across two
   hosted jobs. Unhiding pruned the previous journal generation; the next
