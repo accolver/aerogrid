@@ -71,14 +71,14 @@ final class MultiFixture: NSObject, NSApplicationDelegate {
             return [x, y, Int(r.maxX.rounded()) - x, Int((main.frame.maxY - r.minY).rounded()) - y]
         }
         let displays: [[String: Any]] = ordered.map { s in
-            ["id": id(s), "frame": rect(s.frame), "area": rect(s.visibleFrame),
+            ["id": id(s), "builtin": CGDisplayIsBuiltin(id(s)) != 0, "frame": rect(s.frame), "area": rect(s.visibleFrame),
              "scale": s.backingScaleFactor, "main": s === main, "rotation": CGDisplayRotation(id(s)),
              "index": (NSScreen.screens.firstIndex(of: s) ?? -1) + 1]
         }
         let rows: [[String: Any]] = windows.map { w in
             ["pid": ProcessInfo.processInfo.processIdentifier, "id": w.windowNumber,
              "screen": w.screen.map(id) ?? 0, "frame": rect(w.frame),
-             "key": w.isKeyWindow && NSApp.isActive, "minimized": w.isMiniaturized || !w.isVisible,
+             "miniaturized": w.isMiniaturized, "key": w.isKeyWindow && NSApp.isActive, "minimized": w.isMiniaturized || !w.isVisible,
              "titleBar": Int((w.frame.height - w.contentLayoutRect.height).rounded())]
         }
         if !labels.isEmpty, let message = try? String(contentsOf: prompt, encoding: .utf8) {

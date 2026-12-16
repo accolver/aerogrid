@@ -45,11 +45,59 @@
 
 ### 1.3 Upstream AeroSpace Practices Preserved vs. Intentional Divergence Allowlist
 
+**macOS built-in display parking trial (#8, §7.3.4).** In disposable
+Aqua only, `AEROGRID_EXPERIMENTAL_RESIZE_PARK=1` enables a position-only
+parking exception for previously laid out, managed external tiles too
+large for every alternative display. Native minimization takes precedence
+if both trials are requested. Use a unique Core Graphics built-in display
+with a clear exterior edge. Never infer it from the screen name or primary
+status. Exclude Zoom, floating windows and known size clamps. Fall back to
+ordinary parking when planning cannot establish a safe reduced target.
+The pure backend planner returns a temporary rectangle. Carry its size
+and the journaled PID and process start time in the hide operation. Never
+downgrade an existing reduced park to ordinary parking when its target
+disappears. Retain its WAL until show or recovery. Preserve the full layout target and journal
+the original restore frame, final anchor and temporary `parked_size`
+before either AX mutation. This optional WAL field is omitted for
+ordinary entries to retain legacy checksums. Recover any active trial
+journal before downgrading. Recovery needs no environment flag.
+For an exact offscreen reduced park whose original display area is
+available, move the small frame first. Verify the new origin and unchanged
+size before expanding, then require exact readback. Batch the moves by
+PID and schedule a single 100 ms settling checkpoint on a global queue
+within the existing recovery deadline. Keep AX on the recovery worker.
+Recheck the process, live display bounds and the exact intermediate
+frame before expansion. Recheck active display coverage before the first
+position write as well. A late timer cannot issue writes. Stop on changed
+identity, geometry or deadline. Preserve already visible frames including
+a park point newly covered by a display. This avoids a 1081-point
+AppKit clamp when expanding a portrait tile on a short laptop first.
+Layout owns tiled restore geometry even through an unconfirmed show.
+An AX intermediate frame must never become the restore frame on re-hide.
+
+**macOS oversized-window experiment (#8, §10).** Only in an isolated
+test session with `AEROGRID_EXPERIMENTAL_MINIMIZE=1`, a visible tile that fits
+its source but exceeds the width or height of each alternative work area
+can use AX minimization instead of corner parking. Preserve the original strategy while hidden. Commit
+`MacMinimizePending` before attempting the mutation. Strictly verify
+false → true on the per-PID worker and promote only the current hide
+generation to `MacMinimized` on the serialized WAL lane. Consume this
+authority durably before show or replay. An ambiguous minimized intent
+stays unresolved and never authorizes unminimizing. Require matching
+process and native identity and verified visibility before pruning.
+No persistent helper or change to watchdog lifetime. This experiment
+requires no external minimize actions outside explicit ownership tests (#58). AX cannot reliably
+attribute a user re-minimization that races a crash. Production use
+remains blocked on that ambiguity. Defer a same-PID cross-screen tile
+transfer while a minimize is pending. Recompute from current state on
+a 200 ms post-acknowledgment settle deadline, capped at 950 ms from the first hide. Retries
+do not renew the hold. Resize retry count and tolerances are unchanged.
+
 Every intentional behavioral divergence from upstream `nikitabobko/AeroSpace` (`a35cf19`) is locked here as the **Layer 3 Differential Oracle Allowlist**:
 
 | Area | Upstream Behavior (`a35cf19`) | AeroGrid Design | Oracle Classification |
 |---|---|---|---|
-| macOS multi-display parking | Exterior probes choose a bottom corner of the source screen. | Check the full adjusted frame against each display. Try a clear upper edge on the source before an exterior corner on another screen to avoid exposing hidden windows or triggering AppKit repositioning. Keep the original restore frame. | Native visibility and recovery fix, tested by `--multi` |
+| macOS multi-display parking | Exterior probes choose a bottom corner of the source screen. | Check the full adjusted frame against each display. Prefer a clear far-right edge for fitting or unsettled windows on interior displays and oversized frames with a clear lower anchor to avoid caching a parked frame on the middle panel and to tolerate width changes. Keep settled windows on the original screen if they cannot fit at the destination. Otherwise try a clear upper edge on the source before an exterior corner on another screen to avoid exposing hidden windows or triggering AppKit repositioning. Keep the original restore frame. | Native visibility and recovery fix, tested by `--multi` |
 | Default resize step | The pinned default config binds `alt-minus` and `alt-equal` to `resize smart` with −50 and +50. | The embedded AeroGrid config uses −100 and +100 for faster adjustment. Explicit TOML bindings and CLI amounts retain their configured values. | Intentional default binding change across all profiles |
 | macOS held resize | Pinned HotkeyBinding.swift dispatches on Carbon press. A held chord delivered only one press in a native control. | Repeat only direct relative resize commands to support continuous adjustment, without repeating destructive commands or compound shells. | Intentional native input extension, no TOML or CLI changes |
 | Tree typing & global state | Untyped `TreeNode` class + 239-line runtime `getChildParentRelation()` `die()` + `@MainActor` globals | Typed `SlotMap` arenas + closed `WindowPlacement` enum inside owned `WorldState: Clone + Send` | **Structural** (identical observable behavior) |
@@ -458,6 +506,7 @@ pub trait PlatformBackend: Send + Sync {
         _all_monitors: &[MonitorInfo],
         _window_size: Size,
         _app_id: &str,
+        _park_shrank: bool,
     ) -> Option<Point> {
         None
     }
@@ -597,7 +646,8 @@ Unify strictly on **`madsmtm/objc2`** (`objc2 0.6`, `block2 0.6`, `dispatch2 0.3
 2. **Atomic `experimental-native-tabs`:** Subscribes to `kAXMainWindowChangedNotification`, diffs `AxNativeTabGroupFingerprint` uncoalesced inside the per-PID worker corroborated by `AXMainWindow` / frame similarity (preventing false remaps on unrelated close+open), atomically transfers `AxWindowState` + real per-window `AXObserver` subscriptions + queued mailbox ops from `old_handle` to `new_handle`, emits `WindowHandleRemapped` (plus `ApplyOutcome::HandleRemapped` when interrupting an in-flight `SetFrame`, triggering Brain layout re-dispatch), and triggers Brain to remap all 8 internal tables + `closed_windows_cache` and schedule an off-Brain `PlanCoordinator::remap_handle_async` serialized under `stage_lock` with monotonic `wal_seq += 1` + `recent_remaps` plan rewriting (zero disk I/O on Brain!).
 3. **Non-Blocking `AXEnhancedUserInterface` & `Size → Pos → Size`:** Startup `AXUIElementSetMessagingTimeout(system_wide, 1.0)`; hung-app backoff only when `kAXErrorCannotComplete` has `elapsed >= 750 ms`. Batch-scoped RAII EUI guard disables `AXEnhancedUserInterface` (if `true`) across a `SetFrame` batch (`Size → Position → Size`), restores on cancellation, `>= 100 ms` idle boundary, or clean shutdown; if restore times out on a hung app, sets `needs_eui_restore = true` (zero extra 2s stall!) and retries on the next wakeup/probe until it succeeds. Never sets `AXManualAccessibility = true`.
 4. **Dock-Aware Corner Parking, Focus, Hotkeys, Volume & TCC:**
-   - Primary display by `origin == (0, 0)` (never `NSScreen.main`); `tiling_height_inset = 1`; `OptimalHideCorner` probes 3 exterior points (`±2px` / `10%`, diagonal `10×`) + lexicographically penalizes side-pinned Dock edges (`visibleRect` inset > 2px) + warns on all-corners-blocked 3-monitor layouts; one-point horizontal sliver (`0px` corner offset on both axes for `us.zoom.xos` `#527`). At startup measure the standard titled window frame minus content height on the main thread. The pure planner uses this immutable vertical inset, bounded by the work area with a one-point fallback, for the shared WAL and hide target. For multiple screens, allow one column only on the chosen screen (zero for Zoom) and no overlap elsewhere. For ordinary windows that fit vertically, prefer a clear lower corner then a clear upper corner on the source to prevent shrinking on a shorter screen. Otherwise prefer the source screen, then an exterior horizontal edge to limit exposure after a late resize, then the nearest safe corner by Manhattan distance from the original target. If none is safe, minimize exposed area. Journal the selected point before dispatch. Custom chrome may impose additional constraints. The native test computes the expected inset independently from each fixture window and checks both the journal and observed origin.
+   - **Experimental resize before parking.** Bound each temporary dimension by the original size, built-in work area and 1200×800 tested envelope. Verify the original or an exact intermediate before resizing. On topology changes re-anchor only an exact previously confirmed reduced park. A matching size alone does not establish ownership. Recheck generation, identity, epoch and shutdown before writes, read back the exact size before moving and require the complete target frame before acknowledging. On refusal or mismatch report an unresolved hide and retain the WAL. Roll back only a verified intermediate still at the original origin under current ownership. An interruption after shrink and before parking can leave a smaller visible window. Preserve visible windows during recovery. Keep watchdog lifetime unchanged.
+   - Primary display by `origin == (0, 0)` (never `NSScreen.main`); `tiling_height_inset = 1`; `OptimalHideCorner` probes 3 exterior points (`±2px` / `10%`, diagonal `10×`) + lexicographically penalizes side-pinned Dock edges (`visibleRect` inset > 2px) + warns on all-corners-blocked 3-monitor layouts; one-point horizontal sliver (`0px` corner offset on both axes for `us.zoom.xos` `#527`). At startup measure the standard titled window frame minus content height on the main thread. The pure planner uses this immutable vertical inset, bounded by the work area with a one-point fallback, for the shared WAL and hide target. For multiple screens, allow one column only on the chosen screen (zero for Zoom) and no overlap elsewhere. For ordinary windows with a clear preferred lower corner on a horizontally interior screen or with dimensions exceeding the source work area, first try a clear bottom-right corner at the desktop’s maximum x. This keeps the one-column position independent of AppKit width changes and avoids parking on the removable middle panel. Keep the original restore rectangle. Keep a settled interior window on its source if the destination cannot fit its size. A multi-screen worker that observes a smaller frame at the journaled position away from the far-right edge reports `ParkSizeChanged` instead of `Hidden`. A current generation and epoch may request one distinct exterior target via the pure planner's `park_shrank` flag. An already shrunken window or one exceeding its source work area can shrink further while parking. Replan corner hides after a display change, carrying unacknowledged hides into superseding plans. Preserve the original restore frame, require fresh WAL success before each move and retain prior recovery ownership on renewal failure. Use position only. On the exterior right, exact origin alone is sufficient because width does not determine the visible column. If readback shows the exact x but a clamped y, reassert the journaled position once after rechecking ownership, mailbox, topology and shutdown. Never change the restore size or prolong recovery. On macOS the Brain uses the backend's increasing display epoch directly so an older hide cannot borrow the next epoch. This cannot prevent the OS from remembering a parked frame if the anchor display itself is removed. For other ordinary windows that fit vertically, prefer a clear lower corner then a clear upper corner on the source to prevent shrinking on a shorter screen. Otherwise prefer the source screen, then an exterior horizontal edge to limit exposure after a late resize, then the nearest safe corner by Manhattan distance from the original target. If none is safe, minimize exposed area. Journal the selected point before dispatch. Custom chrome may impose additional constraints. The native test computes the expected inset independently from each fixture window and checks both the journal and observed origin.
    - Unified `focus_gen` sequences `AXMain` + `AXRaise` strictly before Main-Thread **`target_ns_app.activateWithOptions(ActivateIgnoringOtherApps)`** (required on macOS 14/15+ for `LSUIElement = YES` daemons!), emitting `ApplyOutcome::FocusApplied { focus_gen }`. `FocusChanged` on a parked window (`!= last_known_native_focused`) switches workspace and unhides (`Cmd+Tab`/Dock); `reset_focus_to_desktop()` is a no-op with `last_known_native_focused` change-gating.
    - **Held resize on macOS.** The Mac profile marks only single additive or subtractive resize bindings repeatable. Carbon press dispatches immediately. A main-queue one-shot timer uses AppKit delay and interval with a 16 ms minimum interval, no catch-up and a 30 s safety limit. Each tick checks the registered key and exact command, option, control and shift state. Release, another shortcut, Secure Input, session lock, sleep, teardown and keymap replacement cancel the hold. Timers capture a press identifier, never a handler pointer. The in-process repeat event carries the original mode, binding registration token (none at startup) and a single-use permit revoked on cancellation or the next tick. The Brain drops stale, busy, locked, disabled, read-only or non-resize repeats before execution. Repeats never unlock a session or wait behind a pending transaction.
    - Carbon hotkeys inspect every `RegisterEventHotKey` `OSStatus` (Sequoia 15.0–15.1 `-9868` hint), support `IsoSection`, reject `fn`/`globe`, unregister-before-clear on reload, and expose a tray-menu escape hatch (`"Exit <mode> → main"` routed non-blockingly to Brain). **Secure Input detection:** Main-Thread debounced (`>= 250 ms`) `IsSecureEventInputEnabled()` probes triggered on `didActivateApplication`, `AXFocusedWindowChanged`, `LeftMouseUp`, and an active-only `1.5 s` clear timer (0 Hz when off/locked; never subscribes global `kAXFocusedUIElementChangedNotification` across Chromium/Electron apps!). Queries `IOConsoleUsers` via RAII `OwnedIoObject` (`IOObjectRelease`) ONLY on `false -> true` transition (or exited culprit PID), selecting the `kCGSSessionOnConsoleKey && kCGSSessionUserIDKey == geteuid()` entry (fallback `euid` match), resolving culprit name via `NSRunningApplication::localizedName()` → `proc_name`, and displaying a non-activating HUD while unlocked.

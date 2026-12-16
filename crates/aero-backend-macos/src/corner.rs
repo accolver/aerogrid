@@ -266,7 +266,66 @@ pub fn plan_macos_corner_park_position(
     window_size: Size,
     app_id: &str,
 ) -> Point {
-    plan_with_inset(monitor, all_monitors, window_size, app_id, 1)
+    plan_with_inset(monitor, all_monitors, window_size, app_id, 1, false)
+}
+
+/// Only an exterior horizontal edge preserves one exposed column if `AppKit`
+/// later adjusts the vertical position. Reject side Docks and mirrored layouts.
+pub(crate) fn resized_park(
+    screens: &[MonitorInfo],
+    builtin: u32,
+    restore: Rect,
+    inset: i32,
+) -> Option<Rect> {
+    if builtin == 0 || screens.len() < 2 {
+        return None;
+    }
+    let mut matches = screens
+        .iter()
+        .filter(|m| crate::audio_math::parse_macos_monitor_cg_id(&m.id) == Some(builtin));
+    let laptop = matches.next()?;
+    let r = laptop.rect;
+    let a = laptop.work_area;
+    if matches.next().is_some()
+        || r.contains_rect(restore)
+        || !r.contains_rect(a)
+        || screens.iter().any(|m| {
+            m.id != laptop.id
+                && m.rect.x < r.right()
+                && m.rect.right() > r.x
+                && m.rect.y < r.bottom()
+                && m.rect.bottom() > r.y
+        })
+    {
+        return None;
+    }
+    let width = restore.width.min(1200).min(a.width);
+    let height = restore.height.min(800).min(a.height);
+    if width <= 1
+        || height <= inset
+        || a.height <= inset
+        || (width, height) == (restore.width, restore.height)
+    {
+        return None;
+    }
+    let x = if a.x == r.x && screens.iter().all(|s| s.rect.x >= r.x) {
+        r.x.checked_sub(width - 1)?
+    } else if a.right() == r.right() && screens.iter().all(|s| s.rect.right() <= r.right()) {
+        r.right().checked_sub(1)?
+    } else {
+        return None;
+    };
+    Some(Rect::new(x, a.bottom().checked_sub(inset)?, width, height))
+}
+
+fn preferred_corner(monitor: &MonitorInfo, all_monitors: &[MonitorInfo]) -> OptimalHideCorner {
+    all_monitors
+        .iter()
+        .position(|m| m.id == monitor.id)
+        .or_else(|| all_monitors.iter().position(|m| m.rect == monitor.rect))
+        .map_or(OptimalHideCorner::BottomRight, |idx| {
+            compute_optimal_hide_corner(idx, all_monitors).corner
+        })
 }
 
 pub(crate) fn plan_with_inset(
@@ -275,14 +334,9 @@ pub(crate) fn plan_with_inset(
     window_size: Size,
     app_id: &str,
     inset: i32,
+    park_shrank: bool,
 ) -> Point {
-    let preferred = all_monitors
-        .iter()
-        .position(|m| m.id == monitor.id)
-        .or_else(|| all_monitors.iter().position(|m| m.rect == monitor.rect))
-        .map_or(OptimalHideCorner::BottomRight, |idx| {
-            compute_optimal_hide_corner(idx, all_monitors).corner
-        });
+    let preferred = preferred_corner(monitor, all_monitors);
     let zoom = app_id == ZOOM_BUNDLE_ID;
     let anchor = |screen: &MonitorInfo, corner| {
         let area = screen.work_area;
@@ -316,7 +370,33 @@ pub(crate) fn plan_with_inset(
             total.saturating_add(excess)
         })
     };
+    let min_x = all_monitors.iter().map(|m| m.rect.x).min();
+    let max_x = all_monitors.iter().map(|m| m.rect.right()).max();
     if spill(monitor, initial) == 0 {
+        // A disconnected middle display may replay its parked frames on
+        // reconnect, even after recovery exits. A clear far-right anchor
+        // also survives a width clamp without changing the journaled x.
+        let interior = Some(monitor.rect.x) != min_x && Some(monitor.rect.right()) != max_x;
+        let oversized = window_size.width > monitor.work_area.width
+            || window_size.height > monitor.work_area.height;
+        if !zoom && (interior || oversized) {
+            if let Some(point) = all_monitors
+                .iter()
+                .filter(|m| {
+                    Some(m.work_area.right()) == max_x
+                        && (oversized
+                            || park_shrank
+                            || (window_size.height <= m.work_area.height
+                                && window_size.width <= m.work_area.width))
+                })
+                .map(|m| (m, anchor(m, OptimalHideCorner::BottomRight)))
+                .filter(|(m, p)| spill(m, *p) == 0)
+                .map(|(_, p)| p)
+                .min_by_key(|p| (p.y.abs_diff(initial.y), p.y))
+            {
+                return point;
+            }
+        }
         return initial;
     }
     // A shorter destination can shrink the frame. Keep ordinary windows
@@ -340,8 +420,6 @@ pub(crate) fn plan_with_inset(
     // Prefer the source screen, then an outside edge (less susceptible
     // to a late change in window size), then the nearest anchor. If every
     // corner is obstructed, minimize exposed area with a stable tie break.
-    let min_x = all_monitors.iter().map(|m| m.rect.x).min();
-    let max_x = all_monitors.iter().map(|m| m.rect.right()).max();
     all_monitors
         .iter()
         .flat_map(|screen| {
@@ -392,6 +470,99 @@ mod tests {
             scale_factor: 2.0,
             appkit_screen_index: None,
             tiling_height_inset: 1,
+        }
+    }
+
+    fn docking_screens(right_x: i32) -> [MonitorInfo; 2] {
+        [
+            mon(
+                "laptop",
+                Rect::new(0, 0, 1512, 982),
+                Rect::new(0, 33, 1512, 949),
+                true,
+            ),
+            mon(
+                "right",
+                Rect::new(right_x, 0, 1920, 1080),
+                Rect::new(right_x, 30, 1920, 1050),
+                false,
+            ),
+        ]
+    }
+
+    #[test]
+    fn fitted_park_uses_hardware_not_primary_and_rejects_unsafe_edges() {
+        let panel = |id, x, w, primary| {
+            let r = Rect::new(x, 0, w, 982);
+            mon(id, r, r, primary)
+        };
+        let left = panel("cg-display-2", 0, 1920, true);
+        let laptop = panel("cg-display-1", 1920, 1512, false);
+        let right = panel("cg-display-3", 3432, 1600, false);
+        let restore = Rect::new(8, 41, 1904, 924);
+        let plan = |screens: &[MonitorInfo]| resized_park(screens, 1, restore, 32);
+        assert_eq!(
+            plan(&[left.clone(), laptop.clone()]),
+            Some(Rect::new(3431, 950, 1200, 800))
+        );
+        assert_eq!(plan(&[left.clone(), right.clone()]), None);
+        assert_eq!(plan(&[left.clone(), laptop.clone(), right]), None);
+        assert_eq!(plan(&[left.clone(), laptop.clone(), laptop.clone()]), None);
+        let mut dock = laptop;
+        dock.work_area.width -= 40;
+        assert_eq!(plan(&[left, dock]), None);
+    }
+
+    #[test]
+    fn docking_avoids_leaving_a_parked_frame_on_the_middle_panel() {
+        let [left, right] = docking_screens(2952);
+        let mut portrait = mon(
+            "portrait",
+            Rect::new(1512, -137, 1440, 2560),
+            Rect::new(1512, -107, 1440, 2530),
+            false,
+        );
+        portrait.scale_factor = 1.0;
+        let mut screens = [left, portrait.clone(), right];
+        assert_eq!(
+            plan_with_inset(
+                &portrait,
+                &screens,
+                Size::new(708, 2513),
+                "fixture",
+                32,
+                false
+            ),
+            Point::new(2951, 2391)
+        );
+        for _ in 0..2 {
+            let p = plan_with_inset(
+                &portrait,
+                &screens,
+                Size::new(1424, 2513),
+                "fixture",
+                32,
+                true,
+            );
+            assert_eq!(p, Point::new(4871, 1048));
+            screens.reverse();
+        }
+    }
+
+    #[test]
+    fn docking_after_removal_keeps_one_column_when_appkit_shrinks_the_frame() {
+        let screens = docking_screens(1512);
+        let p = plan_with_inset(
+            &screens[0],
+            &screens,
+            Size::new(1424, 2513),
+            "fixture",
+            32,
+            false,
+        );
+        assert_eq!(p, Point::new(3431, 1048));
+        for width in [1424, 502] {
+            assert_eq!((p.x + width).min(screens[1].rect.right()) - p.x, 1);
         }
     }
 

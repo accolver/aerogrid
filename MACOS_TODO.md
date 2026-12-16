@@ -8,10 +8,14 @@ Use the [Aqua runbook](tests/e2e/macos/README.md) in a disposable foreground acc
 
 GitHub: [reconnect](https://github.com/accolver/aerogrid/issues/8) · [parking](https://github.com/accolver/aerogrid/issues/9) · [partial startup](https://github.com/accolver/aerogrid/issues/10) · [disk full](https://github.com/accolver/aerogrid/issues/11) · [watchdog](https://github.com/accolver/aerogrid/issues/12)
 
-**Next action** — Resolve the [physical reconnect failure](MACOS_NATIVE_VALIDATION.md#physical-disconnection) before signing off docking workflows.
+**Next action** — Keep resize-before-parking opt-in until [unplug exposure](https://github.com/accolver/aerogrid/issues/59) is resolved. On [5927caa](MACOS_NATIVE_VALIDATION.md#resize-before-parking-on-the-built-in-display), 10/10 connected crashes restored exact frames and 2/2 cable trials preserved reachability. In both cable trials macOS exposed the reduced tile before the crash. Verify hidden workspace isolation and exact size on return in both orientations.
+
+**Native minimization** — Resolve [user re-minimization during a daemon stall](https://github.com/accolver/aerogrid/issues/58) before enabling native minimization by default. Both portrait and landscape failed with the daemon suspended. Repeat the [operator tests](tests/e2e/macos/README.md#operator-re-minimization-during-crash-recovery) and verify interrupted ownership transitions while preserving the existing recovery exit behavior. [Landscape recovery](MACOS_NATIVE_VALIDATION.md#landscape-tiles-and-operator-ownership) passed six cable trials. Track [reconnect](https://github.com/accolver/aerogrid/issues/8) and [rapid sibling transfers](https://github.com/accolver/aerogrid/issues/55).
+
+- [ ] Verify [show requests with zero displays](https://github.com/accolver/aerogrid/issues/52), [superseded shows](https://github.com/accolver/aerogrid/issues/53) and [refused corner moves](https://github.com/accolver/aerogrid/issues/54).
 
 - [ ] **Reconnect after recovery.** On `4e11018`, the watchdog restored reachability while disconnected. Once all processes exited, reconnecting the display returned a window to its previous parked frame. Preserve the existing recovery exit behavior. Repeat `--multi-unplug` from `34597f2` and require every original window to stay reachable without clobbering visible controls.
-- [ ] **Post-unplug parking.** Investigate an observed 502-point-wide window parked at x=−462 against a journaled x=−2543. Reconcile size changes during topology updates without exposing a wider strip or dropping recovery evidence.
+- [x] **Post-unplug parking on the tested layout.** [Four cable tests](MACOS_NATIVE_VALIDATION.md#docking-follow-up-on-6519274) passed exact one-column placement before SIGKILL. The original failure involved a 502-point-wide window parked at x=−462 against a journaled x=−2543.
 
 Test recovery replacement races and incomplete enumeration on a live process. See the [fullscreen candidate results](MACOS_NATIVE_VALIDATION.md#fullscreen-candidate-results) for the latest release measurements.
 The [PR #4 release run](MACOS_NATIVE_VALIDATION.md#pr-4-release-build) on f238c12

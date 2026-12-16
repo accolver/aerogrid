@@ -7,7 +7,7 @@
 //! directly behind [`MacOsSystemDriver`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -128,6 +128,12 @@ pub trait MacOsSystemDriver: Send + Sync {
         pid: u32,
         handle: PlatformWindowHandle,
     ) -> AxCallResult<String>;
+    fn minimized(&self, _pid: u32, _handle: PlatformWindowHandle) -> Option<bool> {
+        None
+    }
+    fn manager_minimize(&self, _pid: u32, _handle: PlatformWindowHandle, _desired: bool) -> bool {
+        false
+    }
     fn ax_set_native_window_state(
         &self,
         _pid: u32,
@@ -375,6 +381,7 @@ impl PidWorker {
 struct MacOsEngineState {
     monitors: Vec<MonitorInfo>,
     workers: BTreeMap<u32, Arc<PidWorker>>,
+    manager_minimized: BTreeSet<PlatformWindowHandle>,
     handle_to_pid: BTreeMap<PlatformWindowHandle, u32>,
     deferred_stage0: BTreeMap<u32, DiscoveredMacOsWindow>,
     last_known_native_focused: Option<PlatformWindowHandle>,
@@ -397,6 +404,7 @@ pub struct MacOsEngine<D: MacOsSystemDriver> {
     event_sink: MacOsEventSink,
     cfg: MacOsEngineConfig,
     parking_inset: i32,
+    resize_park_display: AtomicU32,
     automatically_unhide: AtomicBool,
     latest_focus_gen: Arc<AtomicU64>,
     current_keymap_gen: AtomicU64,
@@ -439,6 +447,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             event_sink,
             cfg,
             parking_inset: 1,
+            resize_park_display: AtomicU32::new(0),
             automatically_unhide: AtomicBool::new(initial_unhide),
             latest_focus_gen: Arc::new(AtomicU64::new(0)),
             current_keymap_gen: AtomicU64::new(0),
@@ -450,6 +459,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             state: Arc::new(Mutex::new(MacOsEngineState {
                 monitors: initial_monitors,
                 workers: BTreeMap::new(),
+                manager_minimized: BTreeSet::new(),
                 handle_to_pid: BTreeMap::new(),
                 deferred_stage0: BTreeMap::new(),
                 last_known_native_focused: None,
@@ -457,6 +467,12 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 unhide_breakers: BTreeMap::new(),
             })),
         }
+    }
+
+    /// Publish the display selected by the main-thread screen snapshot.
+    /// Zero disables the trial, including clamshell mode.
+    pub fn set_resize_park_display(&self, display: u32) {
+        self.resize_park_display.store(display, Ordering::SeqCst);
     }
 
     /// Capture the main-thread measurement once, before sharing the engine.
@@ -591,6 +607,17 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             .lock()
             .map(|st| st.monitors.clone())
             .unwrap_or_default()
+    }
+
+    fn recovery_monitors(&self) -> Vec<MacOsRecoveryMonitor> {
+        self.current_monitors()
+            .into_iter()
+            .map(|m| MacOsRecoveryMonitor {
+                display_id: m.id,
+                rect: m.work_area,
+                is_visible_work_area: true,
+            })
+            .collect()
     }
 
     /// Forwards a global `LeftMouseDown` click coordinate into Brain (`H4`, `TDD.md §7.2`).
@@ -874,6 +901,16 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         is_native_fullscreen: Option<bool>,
         is_minimized: Option<bool>,
     ) {
+        if let Some(minimized) = is_minimized {
+            if let Ok(mut st) = self.state.lock() {
+                if minimized && st.manager_minimized.contains(&handle) {
+                    return;
+                }
+                if !minimized {
+                    st.manager_minimized.remove(&handle);
+                }
+            }
+        }
         (self.event_sink)(PlatformEvent::WindowStateChanged {
             handle,
             is_native_fullscreen,
@@ -1028,6 +1065,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             };
             let removed_deferred =
                 wid_u32.is_some_and(|wid| st.deferred_stage0.remove(&wid).is_some());
+            st.manager_minimized.remove(&handle);
             let was_registered = st.handle_to_pid.remove(&handle).is_some();
             if st.last_known_native_focused == Some(handle) {
                 st.last_known_native_focused = None;
@@ -1105,6 +1143,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             wins.insert(remap.new_handle);
         }
         if let Ok(mut st) = self.state.lock() {
+            st.manager_minimized.remove(&remap.old_handle);
             st.handle_to_pid.remove(&remap.old_handle);
             st.handle_to_pid.insert(remap.new_handle, pid);
             if st.last_known_native_focused == Some(remap.old_handle) {
@@ -1380,7 +1419,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             self.exec_pid_native_state(pid, token, handle, op);
         }
 
-        // 5. Bucket 2 (Hide) — position-only corner park under the same per-PID batch EUI guard (`H6`).
+        // 5. Bucket 2 (Hide) — corner park under the same per-PID batch EUI guard (`H6`).
         // Re-check `all_stopped` before every hide so shutdown restore is NEVER raced (`H1`).
         for hide in batch.hides {
             if self.all_stopped.load(Ordering::SeqCst) {
@@ -1399,10 +1438,13 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             }
             self.max_seen_plan_epoch
                 .fetch_max(hide.topology_epoch, Ordering::SeqCst);
-            let Some(park_pos) = hide.park_position else {
-                continue;
-            };
-            let exec = self.exec_pid_hide(pid, &worker, hide.handle, hide.tx_gen, park_pos);
+            let exec = self.exec_pid_hide(pid, &worker, &hide);
+            if hide.resize_park.is_some() && !matches!(exec, AxGeometryExecOutcome::Apply(_)) {
+                eprintln!(
+                    "macOS built-in park unresolved for {:?}, retaining recovery record: {exec:?}",
+                    hide.handle
+                );
+            }
             if let AxGeometryExecOutcome::Apply(outcome) = exec {
                 (self.event_sink)(PlatformEvent::ApplyOutcome {
                     outcome,
@@ -1439,6 +1481,18 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         op: &WindowShowMoveOp,
     ) -> AxGeometryExecOutcome {
         let now = self.clock.now();
+        if self
+            .state
+            .lock()
+            .is_ok_and(|st| st.manager_minimized.contains(&op.handle))
+        {
+            if !self.driver.manager_minimize(pid, op.handle, false) {
+                return AxGeometryExecOutcome::TransientFailure;
+            }
+            if let Ok(mut st) = self.state.lock() {
+                st.manager_minimized.remove(&op.handle);
+            }
+        }
         let wid_u32 = u32::try_from(op.handle.0).ok();
         if let Some(wid) = wid_u32 {
             if let Ok(mut tabs) = worker.tabs.lock() {
@@ -1466,17 +1520,79 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 }
             }
         }
+        if op.unhide
+            && std::env::var("AEROGRID_EXPERIMENTAL_MINIMIZE").as_deref() == Ok("1")
+            && self.driver.minimized(pid, op.handle) != Some(false)
+        {
+            return AxGeometryExecOutcome::TransientFailure;
+        }
         res
+    }
+
+    fn minimize_owned_tile(
+        &self,
+        pid: u32,
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        current: impl Fn() -> bool,
+    ) -> AxGeometryExecOutcome {
+        let owned = self
+            .state
+            .lock()
+            .is_ok_and(|st| st.manager_minimized.contains(&handle));
+        if owned && self.driver.minimized(pid, handle) != Some(true) {
+            return AxGeometryExecOutcome::TransientFailure;
+        }
+        if !owned {
+            if !self.driver.manager_minimize(pid, handle, true) {
+                return AxGeometryExecOutcome::TransientFailure;
+            }
+            let Ok(mut st) = self.state.lock() else {
+                return AxGeometryExecOutcome::TransientFailure;
+            };
+            if st.handle_to_pid.get(&handle) != Some(&pid) {
+                return AxGeometryExecOutcome::TransientFailure;
+            }
+            st.manager_minimized.insert(handle);
+        }
+        if !current() {
+            return AxGeometryExecOutcome::TransientFailure;
+        }
+        AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { handle, tx_gen })
     }
 
     fn exec_pid_hide(
         &self,
         pid: u32,
         worker: &PidWorker,
-        handle: PlatformWindowHandle,
-        tx_gen: u64,
-        park_pos: Point,
+        hide: &WindowHideOp,
     ) -> AxGeometryExecOutcome {
+        let handle = hide.handle;
+        let tx_gen = hide.tx_gen;
+        let current = || {
+            hide.resize_park.is_none_or(|park| {
+                park.pid == pid
+                    && park.process_start_time != 0
+                    && self.driver.process_start_time_us(pid) == Some(park.process_start_time)
+            }) && !self.all_stopped.load(Ordering::SeqCst)
+                && self.current_topology_epoch.load(Ordering::SeqCst) <= hide.topology_epoch
+                && self
+                    .state
+                    .lock()
+                    .is_ok_and(|st| st.handle_to_pid.get(&handle) == Some(&pid))
+                && worker
+                    .mailbox
+                    .lock()
+                    .is_ok_and(|mb| mb.hide_is_current(hide))
+        };
+        if !current() {
+            return AxGeometryExecOutcome::TransientFailure;
+        }
+        if hide.method == aero_platform::HideMethod::MacMinimizePending {
+            return self.minimize_owned_tile(pid, handle, tx_gen, current);
+        }
+        let screens = self.current_monitors();
+
         let now = self.clock.now();
         let Ok(mut eui) = worker.eui.lock() else {
             return AxGeometryExecOutcome::TransientFailure;
@@ -1485,7 +1601,55 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             driver: self.driver.as_ref(),
             pid,
         };
-        eui.apply_corner_hide(&mut ax_ops, handle, tx_gen, park_pos, now)
+        let Some(park_pos) = hide.park_position else {
+            return AxGeometryExecOutcome::TransientFailure;
+        };
+        if let Some(park) = hide.resize_park {
+            let size = park.size;
+            let target = Rect::new(park_pos.x, park_pos.y, size.width, size.height);
+            if self.plan_resized_park(&screens, hide.restore_rect, "") != Some(target)
+                || self.driver.minimized(pid, handle) != Some(false)
+                || !current()
+            {
+                return AxGeometryExecOutcome::TransientFailure;
+            }
+            return eui.resize_and_park(&mut ax_ops, hide, target, now, current);
+        }
+        let right_edge = screens.iter().map(|m| m.rect.right()).max();
+        let exterior_right = screens.len() > 1 && right_edge == park_pos.x.checked_add(1);
+        if !exterior_right {
+            let outcome = eui.apply_corner_hide(&mut ax_ops, handle, tx_gen, park_pos, now);
+            if screens.len() > 1
+                && matches!(
+                    outcome,
+                    AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { .. })
+                )
+            {
+                if let Ok(r) = ax_ops.get_window_frame(handle).value {
+                    if r.x == park_pos.x
+                        && r.y == park_pos.y
+                        && r.width > 0
+                        && r.height > 0
+                        && r.width <= hide.restore_rect.width
+                        && r.height <= hide.restore_rect.height
+                        && (r.width < hide.restore_rect.width
+                            || r.height < hide.restore_rect.height)
+                    {
+                        return AxGeometryExecOutcome::Apply(ApplyOutcome::ParkSizeChanged {
+                            handle,
+                            tx_gen,
+                            observed_rect: r,
+                        });
+                    }
+                }
+            }
+            return outcome;
+        }
+        let outcome = eui.park_across_screens(&mut ax_ops, handle, tx_gen, park_pos, now, current);
+        if !matches!(outcome, AxGeometryExecOutcome::Apply(_)) {
+            eprintln!("macOS cross-display park unconfirmed for {handle:?}: {outcome:?}");
+        }
+        outcome
     }
 
     fn exec_pid_close(
@@ -1710,12 +1874,30 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
         Self::macos_capabilities()
     }
 
+    fn plan_resized_park(
+        &self,
+        screens: &[MonitorInfo],
+        restore: Rect,
+        app_id: &str,
+    ) -> Option<Rect> {
+        if app_id == crate::corner::ZOOM_BUNDLE_ID {
+            return None;
+        }
+        crate::corner::resized_park(
+            screens,
+            self.resize_park_display.load(Ordering::SeqCst),
+            restore,
+            self.parking_inset,
+        )
+    }
+
     fn plan_corner_park_position(
         &self,
         monitor: &MonitorInfo,
         all_monitors: &[MonitorInfo],
         window_size: Size,
         app_id: &str,
+        park_shrank: bool,
     ) -> Option<Point> {
         Some(plan_with_inset(
             monitor,
@@ -1723,6 +1905,7 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
             window_size,
             app_id,
             self.parking_inset,
+            park_shrank,
         ))
     }
 
@@ -2218,20 +2401,7 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
         timeout: Duration,
     ) -> RestoreSummary {
         let deadline = Instant::now() + timeout;
-        let monitors: Vec<MacOsRecoveryMonitor> = self
-            .state
-            .lock()
-            .map(|st| {
-                st.monitors
-                    .iter()
-                    .map(|m| MacOsRecoveryMonitor {
-                        display_id: m.id.clone(),
-                        rect: m.work_area,
-                        is_visible_work_area: true,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let monitors = self.recovery_monitors();
 
         if let Some(summary) = self
             .driver
@@ -2292,16 +2462,38 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
                     decide_macos_recovery_action(entry, live_start, live_frame, &monitors)
                 {
                     let now = self.clock.now();
-                    let exec = if let Ok(mut eui) = worker.eui.lock() {
+                    let restored = if let Ok(mut eui) = worker.eui.lock() {
                         if !eui_started {
                             eui.begin_frame_batch(&mut ax_ops, now);
                             eui_started = true;
                         }
-                        eui.apply_size_pos_size(&mut ax_ops, entry.handle, 0, target_rect, now)
+                        if crate::recovery::is_fitted_restore(entry, live_frame, target_rect) {
+                            let current = || {
+                                Instant::now() < deadline
+                                    && self.driver.process_start_time_us(pid) == live_start
+                            };
+                            crate::recovery::FittedRestore::position(
+                                &mut ax_ops,
+                                entry,
+                                live_frame,
+                                target_rect,
+                                current,
+                            )
+                            .is_some_and(|pending| pending.expand(&mut ax_ops, current))
+                        } else {
+                            let exec = eui.apply_size_pos_size(
+                                &mut ax_ops,
+                                entry.handle,
+                                0,
+                                target_rect,
+                                now,
+                            );
+                            crate::recovery::verified_restore(&exec, entry, live_start, &monitors)
+                        }
                     } else {
-                        AxGeometryExecOutcome::TransientFailure
+                        false
                     };
-                    if crate::recovery::verified_restore(&exec, entry, live_start, &monitors) {
+                    if restored {
                         summary.restored += 1;
                     } else {
                         summary.failed += 1;
@@ -2596,6 +2788,9 @@ mod tests {
         fn set_login_item(&self, enabled: bool) -> Result<bool, PlatformError> {
             Ok(enabled)
         }
+        fn minimized(&self, _pid: u32, _handle: PlatformWindowHandle) -> Option<bool> {
+            Some(false)
+        }
         fn process_start_time_us(&self, pid: u32) -> Option<u64> {
             self.start_times
                 .lock()
@@ -2715,6 +2910,89 @@ mod tests {
     }
 
     #[test]
+    fn fitted_hide_cannot_target_replacement_process_after_wal_delay() {
+        let TestEngineHarness { engine, driver, .. } = setup_test_engine();
+        engine.set_resize_park_display(1);
+        let epoch = engine.on_display_reconfigured(&[
+            RawMacOsDisplay {
+                cg_display_id: 1,
+                name: "laptop".into(),
+                appkit_frame: AppKitRect::new(0., 0., 1512., 982.),
+                appkit_visible_frame: AppKitRect::new(0., 0., 1512., 949.),
+                backing_scale_factor: 2.,
+            },
+            RawMacOsDisplay {
+                cg_display_id: 2,
+                name: "external".into(),
+                appkit_frame: AppKitRect::new(1512., -98., 1920., 1080.),
+                appkit_visible_frame: AppKitRect::new(1512., -98., 1920., 1050.),
+                backing_scale_factor: 2.,
+            },
+        ]);
+        let handle = PlatformWindowHandle(8100);
+        let frame = Rect::new(1520, 38, 1904, 1033);
+        if let Ok(mut g) = driver.layers.lock() {
+            g.push((8100, 0));
+        }
+        if let Ok(mut g) = driver.frames.lock() {
+            g.insert(handle, frame);
+        }
+        let discover = |pid, start| {
+            if let Ok(mut g) = driver.start_times.lock() {
+                g.insert(pid, start);
+            }
+            assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+                pid,
+                app_id: "com.google.Chrome".into(),
+                app_name: "Chrome".into(),
+                title: "Test".into(),
+                frame,
+                app_is_hidden: false,
+                snapshot: standard_snapshot(8100, "com.google.Chrome"),
+                tab_fingerprint: None,
+            }));
+        };
+        discover(810, 42);
+        let mut hide = WindowHideOp {
+            handle,
+            tx_gen: 1,
+            topology_epoch: epoch,
+            method: aero_platform::HideMethod::CornerPark,
+            park_position: Some(Point::new(-1199, 981)),
+            resize_park: Some(aero_platform::backend::ResizePark {
+                size: Size::new(1200, 800),
+                pid: 810,
+                process_start_time: 42,
+                previous: None,
+            }),
+            restore_rect: frame,
+        };
+        engine.on_window_destroyed(810, handle);
+        discover(811, 43);
+        engine.dispatch_hide_and_focus(1, vec![hide.clone()], None);
+        let observed = || {
+            driver
+                .frames
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&handle).copied())
+        };
+        assert_eq!(observed(), Some(frame));
+        hide.tx_gen = 2;
+        if let Some(p) = &mut hide.resize_park {
+            p.pid = 811;
+        }
+        engine.dispatch_hide_and_focus(2, vec![hide.clone()], None);
+        assert_eq!(observed(), Some(frame));
+        hide.tx_gen = 3;
+        if let Some(p) = &mut hide.resize_park {
+            p.process_start_time = 43;
+        }
+        engine.dispatch_hide_and_focus(3, vec![hide], None);
+        assert_eq!(observed(), Some(Rect::new(-1199, 981, 1200, 800)));
+    }
+
+    #[test]
     fn parking_avoids_spilling_onto_taller_neighbors_or_the_screen_below() {
         let mut h = setup_test_engine();
         let engine = h.engine.with_standard_title_bar(32.0);
@@ -2730,7 +3008,7 @@ mod tests {
         let left = screen("left", Rect::new(-2560, 0, 2560, 1440));
         let above = screen("above", Rect::new(0, -1440, 2560, 1440));
         let plan = |source, screens: &[MonitorInfo], size| {
-            engine.plan_corner_park_position(source, screens, size, "fixture")
+            engine.plan_corner_park_position(source, screens, size, "fixture", false)
         };
         let size = Size::new(744, 932);
         let mut screens = [left, laptop.clone(), right];
@@ -2738,7 +3016,7 @@ mod tests {
         screens.reverse();
         assert_eq!(plan(&laptop, &screens, size), Some(Point::new(3431, 1048)));
         assert_eq!(
-            engine.plan_corner_park_position(&laptop, &screens, size, ZOOM_BUNDLE_ID),
+            engine.plan_corner_park_position(&laptop, &screens, size, ZOOM_BUNDLE_ID, false),
             Some(Point::new(3432, 1080))
         );
         // A right-side Dock leaves a wide strip inside the full display.
@@ -2768,8 +3046,13 @@ mod tests {
             ..lower.clone()
         };
         let screens = [upper.clone(), lower];
-        let target =
-            engine.plan_corner_park_position(&upper, &screens, Size::new(1268, 1393), "fixture");
+        let target = engine.plan_corner_park_position(
+            &upper,
+            &screens,
+            Size::new(1268, 1393),
+            "fixture",
+            false,
+        );
         assert_eq!(target, Some(Point::new(-1267, -1410)));
     }
 
@@ -2781,7 +3064,7 @@ mod tests {
         monitor.work_area = Rect::new(0, 39, 1800, 1040);
         let plan = |app| {
             h.engine
-                .plan_corner_park_position(&monitor, &[], Size::new(888, 1023), app)
+                .plan_corner_park_position(&monitor, &[], Size::new(888, 1023), app, false)
         };
         assert_eq!(
             plan("io.aerogrid.test.fixture"),
@@ -2803,6 +3086,7 @@ mod tests {
                 std::slice::from_ref(&monitor),
                 Size::new(width, 600),
                 "app",
+                false,
             )
         };
         let engine = h.engine.with_standard_title_bar(28.0);
@@ -2857,7 +3141,8 @@ mod tests {
                 &initial_monitors[0],
                 &initial_monitors,
                 Size::new(800, 600),
-                ZOOM_BUNDLE_ID
+                ZOOM_BUNDLE_ID,
+                false
             ),
             Some(Point::new(1920, 1080))
         );
@@ -2922,6 +3207,7 @@ mod tests {
             restore_rect: Rect::new(8, 33, 800, 600),
             parked_corner_pos: Some(Point::new(1919, 1048)),
             hide_method: HideMethod::CornerPark,
+            parked_size: None,
             taskbar_removed: false,
         };
         for (start, failures) in [(None, 1), (Some(42_000), 1), (Some(99_000), 0)] {
@@ -2955,6 +3241,7 @@ mod tests {
             restore_rect: target,
             parked_corner_pos: Some(Point::new(parked.x, parked.y)),
             hide_method: HideMethod::CornerPark,
+            parked_size: None,
             taskbar_removed: false,
         });
         driver
@@ -3074,6 +3361,7 @@ mod tests {
                 restore_rect: Rect::new(0, 25, 960, 1054),
                 parked_corner_pos: Some(Point::new(1919, 1079)),
                 hide_method: HideMethod::CornerPark,
+                parked_size: None,
                 taskbar_removed: false,
             }],
             Duration::from_secs(1),
@@ -3352,6 +3640,7 @@ mod tests {
                 tx_gen: 3,
                 topology_epoch: 1,
                 method: aero_platform::HideMethod::CornerPark,
+                resize_park: None,
                 park_position: Some(Point::new(1919, 1079)),
                 restore_rect: Rect::new(20, 40, 920, 720),
             }],

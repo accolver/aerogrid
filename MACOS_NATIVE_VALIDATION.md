@@ -2,6 +2,304 @@
 
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
 
+## Resize before parking on the built-in display
+
+Tested `5927caa` on an M4 Pro running macOS 27.2.1 in disposable Aqua.
+The built-in display was 1512×982 at 2×. The two external displays were
+1920×1080 at 2× and 1440×2560 at 1×. The signed daemon SHA-256 was
+`0198f9bdb9e294e7a7adc626348a7e25bf5884beaddbe0e9748faccdbd35bd12`.
+The [trial](tests/e2e/macos/README.md#resize-before-parking-on-the-built-in-display)
+used `AEROGRID_EXPERIMENTAL_RESIZE_PARK=1` with native minimization off.
+The watchdog retains its existing exit behavior.
+
+### What failed during development
+
+The original planner selected the external corner. Regression tests now
+check the reduced anchor, preservation of original dimensions, failed
+re-anchoring, changed identity, newly covered positions and journal
+checksums. A first native attempt restored a 1424×2513 tile at 1424×1081
+twice. AppKit still constrained expansion to the old screen immediately
+after a move. Moving first and expanding immediately also yielded
+1904×944 instead of 1904×1033. Exact verification retained these failed
+records. The fix verifies the intermediate frame and allows one 100 ms
+settling interval per process inside the existing recovery deadline.
+Independent design and implementation reviews led to additional identity
+and live display checks before writes. The final review found no remaining
+high or critical issues.
+
+### Final signed build
+
+| Test | Result | Native evidence |
+| --- | --- | --- |
+| Workspace return | PASS 6/6 | Three cycles per orientation. The tile parked at (−1199,950) at 1200×800 and returned to its original frame with ownership cleared. |
+| Connected SIGKILL | PASS 10/10 | Five portrait and five landscape trials restored the exact original frame at (3440,−99,1424,2513) or (1520,38,1904,1033). Three visible controls stayed unchanged each time. |
+| Physical disconnect, SIGKILL and reconnect | PASS 2/2 for reachability | One per orientation. Recovery restored the stranded sibling, preserved visible controls, cleared the journal and exited before reconnect. All four remained reachable. |
+| Keeping the reduced tile hidden through unplug | FAIL 2/2 | AppKit exposed the tile at (0,182,1200,800) before SIGKILL. Recovery preserved it there. It stayed reduced after reconnect. See [#59](https://github.com/accolver/aerogrid/issues/59). |
+
+The preceding build passed six physical reconnect trials including two
+rapid sibling transfers. Those runs preceded the final pre-move display
+check and are excluded from the table. Keep [#8](https://github.com/accolver/aerogrid/issues/8)
+and [#9](https://github.com/accolver/aerogrid/issues/9) open. The trial is
+opt-in. A crash between resizing and parking can leave a visible reduced
+window. Third-party apps and other screen arrangements remain unverified.
+
+Ran `cargo xtask check`, `cargo xtask security`, `cargo machete`,
+`cargo xtask bundle-macos --release --out-dir "$PWD/target/fit/fit8"`,
+`bash tests/e2e/macos/build_fixture.sh "$PWD/target/fit" --multi` and
+`python3 -B tests/e2e/macos/test_unplug.py` (3/3). All passed, including
+the bundle signing and link audits. Local security skipped cargo-audit
+and zizmor because they were unavailable. An earlier concurrent build
+hit [#56](https://github.com/accolver/aerogrid/issues/56). Three isolated
+repeats and the final workspace check passed. Instrumented libFuzzer
+smoke runs completed 25,000 iterations each for shell, configuration
+and IPC framing. The native runs used the staged bundle via LaunchServices
+and `python3 -Bu tests/e2e/macos/unplug.py` with an isolated directory
+per trial and the runbook flags. All 14 final trials shut down cleanly.
+
+## Landscape tiles and operator ownership
+
+Tested on the M4 Pro in foreground disposable Aqua on macOS 27.2.1.
+The laptop was 1512×982 at 2×, the middle landscape screen 1920×1080
+at 2× and the right portrait screen 1440×2560 at 1×. The isolated
+configuration used 8-point gaps. All trials used signed bundles launched
+through LaunchServices. Recovery kept its existing exit behavior.
+
+| Trial | Result | Native evidence |
+| --- | --- | --- |
+| Baseline landscape selection on 5fd54ba | FAIL | A 1904×1033 tile fit neither alternative. Height alone allowed corner parking because the portrait display was tall enough. |
+| Landscape corner control | FAIL | Recovery exited with four reachable windows and a cleared journal. Reconnection stranded one at (−391,1048,1904,1033). An earlier wrong-cable attempt stopped before SIGKILL and is excluded. |
+| Landscape cable removal on 2e449c7 | PASS 3/3 | After the confirmed minimize, the sibling moved to the same monitor. All four windows were reachable while disconnected and after reconnect. |
+| Immediate sibling transfer | PASS 3/3 | The same checks passed when moving the sibling immediately after the workspace switch. |
+| Dock restore and yellow-button minimize with responsive daemon | PASS 2/2 | Portrait on 5fd54ba and landscape on 2e449c7 stayed minimized after SIGKILL. No matching record remained before the crash. |
+| Same operator actions between SIGSTOP and SIGKILL | FAIL 2/2 | Both orientations retained a confirmed record despite the user's second minimize. Recovery reopened the same window. On landscape it became key at (1520,38,1904,1033). The control remained at (8,41,1496,932). |
+
+On successful landscape cable trials, AppKit and the journal agreed on
+the minimized window. The laptop controls stayed at (8,41,744,932)
+and (760,41,744,932). The journal cleared and recovery exited before
+reconnect. Both external windows returned to (1520,38,1904,1033).
+They overlapped. Reachability does not guarantee separate tiling.
+
+The regression test `minimize_requires_no_single_alternative_work_area_to_fit_the_tile`
+failed with CornerPark before the fix. The new rule checks both dimensions
+on each individual display and accepts exact fits. Independent review found
+no new high or medium findings. The manual reproducer in d747183 keeps
+the suspended failure visible. A manager hide and an unobserved restore
+followed by a user minimize leave identical ownership evidence. Restoring
+both histories overrides user intent in one. Skipping both strands the
+manager-hidden window in the other. Keep the experiment opt-in pending
+[#58](https://github.com/accolver/aerogrid/issues/58) and
+[#8](https://github.com/accolver/aerogrid/issues/8).
+
+Verification for [PR #57](https://github.com/accolver/aerogrid/pull/57)
+used `cargo xtask check`, `cargo xtask security`, `cargo machete` and
+`cargo xtask bundle-macos --release --out-dir "$PWD/target/ownership/min8"`.
+All passed, including signing and link audits. Local security ran cargo-deny,
+Semgrep and Gitleaks. CI covers cargo-audit and zizmor, unavailable locally.
+Instrumented shell, config and IPC fuzz targets completed 25,000 runs each.
+The release executable SHA-256 was
+`1cff91f887ce70e6b8b7cdd20d9defd977396ae7c30328e484307de6d8928cc6`.
+Native commands followed the [operator runbook](tests/e2e/macos/README.md)
+using `unplug.py` and `reminimize.py` against that unchanged bundle.
+Local evidence is under `target/ownership/evidence/`.
+
+## Docking follow-up on 6519274
+
+**Release blocked by [#8](https://github.com/accolver/aerogrid/issues/8).**
+Release candidate `docking6` was built from
+`6519274ded1ddd2935f2917e80bb10cf4e093d5b` plus the changes on
+`fix/macos-docking-recovery`. The daemon SHA-256 was
+`3bd506047b7611a2d36c67514dbfdf9a43cbefcc190b51984acfabe5627c53bc`.
+The foreground disposable account ran macOS 27.2.1 (26B131), arm64.
+The laptop at (0,0) was 1512×982 at 2×. The 270° portrait panel at
+(1512,−137) was 1440×2560 at 1×. The landscape panel at (2952,0)
+was 1920×1080 at 2×. A process-scoped arrangement restored the starting
+layout after each trial. The isolated fixture bundle ID avoided
+[#51](https://github.com/accolver/aerogrid/issues/51). Checks used private
+configuration and IPC paths over SSH. The signed bundle stayed unchanged.
+
+| Native check | Result | Evidence |
+| --- | --- | --- |
+| Connected `--multi` | PASS 3/3 | Nested layout, visible controls and six-window parking with original sizes. Two forced crashes per run. |
+| Ordinary `--multi-unplug` | PASS 3/3 | Six hidden instances matched the WAL at (3431,1048). Each exposed one column, including widths 502 and 1424. Four original windows remained reachable per reconnect. |
+| Full-height `--multi-unplug` | FAIL 0/1 on reconnect | Waiting for (1520,−99,1424,2513) before hiding exposed the failure. Both parked windows matched their WAL at (3431,1048), with widths 502 and 752. After recovery exited, reconnect moved one to (4871,2391,1424,2513), exposing one column. |
+| Disconnected recovery | PASS 4/4 | Both hidden windows returned to (1520,30,1424,1050) on the remaining external display. They overlapped. Both controls stayed unchanged. WAL cleared and recovery exited before reconnect. |
+
+Ran `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh` with
+`--multi` followed by `--multi-unplug` three times. The extra trial ran a
+test copy with an additional exact-frame observation before workspace 12,
+now available via `AEROGRID_SETTLED_UNPLUG=1`. No tolerances changed.
+Local evidence is under `target/native-evidence/docking-6519274/` including
+per-trial logs, the failed journal snapshot and first inaccessible frame.
+
+The old left-edge target used a width of 1424. AppKit shrank it to 502
+and exposed 40 columns. A clear far-right edge makes x independent of
+width. On display changes the candidate renews the journal before issuing
+position requests. A verified smaller park can trigger one new target.
+Moving a settled tall window to a shorter screen instead shrank it from
+2513 to 1050 in three earlier builds, including both AX correction orders.
+The candidate preserves that settled window's size on the original screen.
+Moving and recovering a window after unplug did not prevent later replay.
+There is no post-exit helper or additional permission request.
+
+A separate AppKit process moved only its own windows. Moving from the
+portrait panel to either exterior edge reduced the height to 949 on the
+laptop or 1050 on the landscape panel. Nine intermediate paths also failed
+to preserve height. AppKit reported AXPosition and AXSize as settable and
+AXFrame as read-only. In three temporary display rearrangements, the
+first main-queue action scheduled by the CoreGraphics begin notification
+ran after the window had already shifted from x=4871 to x=2951.
+
+### Physical notification timing
+
+Two operator-assisted portrait cable cycles reproduced the replay using
+only a standalone AppKit process and two test windows. AeroGrid was absent.
+The first trial's control moved before the queued callback action, so it
+does not establish a timing comparison. The second trial explicitly waited
+for that action and delayed the control by at least one second.
+
+In the ordered trial the first CoreGraphics begin notification arrived at
+278763.133668 seconds of system uptime. The removal notification followed
+38.6 ms later. The main-queue action scheduled at begin ran after removal,
+when the window was already at (400,500,350,432). Before reconnect, fresh
+AppKit reads showed the two windows at (120,182,600,450) and
+(740,182,600,450). Two seconds after the third display returned, both
+were at (4871,2391,1424,2513), with one column on the portrait display.
+Neither timing prevented replay. This tests a queued AppKit action, not
+a synchronous callback or a cross-process AX write. Both trials restored
+the original layout and ended with zero layer-zero windows. Logs and
+probe sources are in the local evidence folder under
+`docking6/timing{2,3}.{log,m}`.
+
+[Upstream parking](https://github.com/nikitabobko/AeroSpace/blob/1bca9751bc9ba24da7b7e068231ef4a54f89965f/Sources/AppBundle/tree/MacWindow.swift#L140-L173)
+at both `a35cf19` and `1bca975` reads live width for left parking and
+moves without resizing. [Layout refresh](https://github.com/nikitabobko/AeroSpace/blob/1bca9751bc9ba24da7b7e068231ef4a54f89965f/Sources/AppBundle/layout/refresh.swift#L165-L206)
+revisits hidden windows. Its [termination handler](https://github.com/nikitabobko/AeroSpace/blob/1bca9751bc9ba24da7b7e068231ef4a54f89965f/Sources/AppBundle/util/appBundleUtil.swift#L26-L41)
+runs inside the app. The live comparison below used the installed release.
+
+Automated gates passed on the Mac with `cargo xtask check`,
+`cargo xtask security`, `cargo machete` and
+`cargo xtask bundle-macos --release --out-dir "$OUT"`. Security skipped
+locally absent cargo-audit and zizmor. Instrumented shell, configuration
+and IPC frame fuzz targets each completed 25,000 runs. Independent reviews
+led to regressions for obsolete display epochs, interrupted journal writes,
+superseded hides, and the virtual display fallback. Additional review
+findings remain in [#52](https://github.com/accolver/aerogrid/issues/52),
+[#53](https://github.com/accolver/aerogrid/issues/53) and
+[#54](https://github.com/accolver/aerogrid/issues/54).
+
+### Manual drag, minimize and zoom
+
+Three more physical portrait cable cycles used four standalone AppKit
+windows per cycle with AeroGrid absent. Each control received the same
+programmatic move to the laptop after unplugging and no further treatment.
+All three controls replayed at (4871,2391,1424,2513), exposing one column.
+Each drag generated a native move notification. The probe checked native
+minimize and zoom state, then measured the frames after reconnect.
+
+| Cycle | Intervention | Reachable after reconnect |
+| --- | --- | --- |
+| 1 | Drag by the title bar on the laptop, minimize then restore, zoom then unzoom | FAIL for all three |
+| 2 | Drag to the surviving landscape display or leave zoomed through reconnect | FAIL for both. Zoom cleared on reconnect. |
+| 2 and 3 | Minimize on the laptop while disconnected, restore after reconnect | PASS 2/2 at (775,232,540,260). Needs restoration after reconnect. |
+| 3 | Minimize at the parked corner before unplugging, restore while disconnected | FAIL. The parked corner replayed. |
+| 3 | Minimize at the visible full-height frame before unplugging, restore while disconnected | PASS 1/1. The frame moved from the laptop back to (3440,−99,1424,2513) on the portrait display. |
+
+The last case supports testing native minimization in place of parking
+for oversized windows. It does not establish that minimization alone
+caused the result. The pre-unplug frame was also different. The fixture
+used its own AppKit methods. The follow-up below tests cross-process
+minimization and SIGKILL separately from automatic restoration.
+All three cycles restored the original display arrangement and ended with
+zero layer-zero windows. Local sources and logs are under
+`target/native-evidence/docking-6519274/docking6/drag{1,2,3}.{m,log}`.
+
+### Managed drag and physical crash comparison
+
+The signed docking6 binary matched the SHA-256 above. Each scenario ran
+once in the disposable login. Physical cable prompts appeared in the
+fixtures. Local scripts, logs and frames are in
+`target/native-evidence/docking-6519274/docking6/compare/`.
+
+* **PASS · managed drag** (`python3 -Bu compare.py d3`). With the original
+  screen arrangement, dragging the right laptop tile by its title bar to
+  the empty landscape display changed its AppKit frame from (760,41,744,932)
+  to (1520,38,1904,1033). The other tile expanded to (8,41,1496,932).
+  Both matched the expected work areas with 8-point gaps exactly. The
+  CLI reported the same two native IDs on workspaces and monitors 1 and 2.
+* **FAIL · official AeroSpace** (`python3 -Bu official.py o3`). A separate
+  signed copy of 0.22.1-Beta (`381b3e2`) used a private config with
+  workspace 12 assigned to monitor 2. Of four windows, the full-height
+  portrait tile parked at (2951,2391,1424,2513). After unplug it was
+  at (3431,1048,1126,941). We sent SIGKILL to the verified test server,
+  confirmed exit and reconnected. It returned to (4871,2391,1424,2513)
+  with one column visible. This release reproduced the failure in #8.
+* **PASS · native minimize and assisted restore** (`python3 -Bu mini.py m1`).
+  AeroGrid's `macos-native-minimize` minimized a visible portrait tile at
+  (1520,−99,1424,2513) before unplug. AppKit confirmed miniaturization.
+  We verified the watchdog, killed the daemon with SIGKILL and waited
+  for exit. The window stayed minimized with no WAL entry, as expected
+  for a user command. The fixture then called `deminiaturize` while
+  disconnected. The frame was (1520,30,1424,1050) and became
+  (3440,−99,1424,2513) on reconnect. The laptop control stayed unchanged.
+  **Automatic restoration remains unverified.** A future implementation
+  must distinguish manager-owned minimization from a user's own action.
+
+Earlier setup attempts hit IPC directory permissions, fixture startup
+timeout, incompatible upstream filtering flags and an incorrect workspace
+assignment. These ended before any cable or crash step. Final cleanup
+confirmed the original three-display arrangement, zero layer-zero windows,
+no test managers, watchdog or fixtures and no outstanding test WAL.
+
+### Experimental manager-owned minimization
+
+The `min7` release candidate at `d931c07466454102a67910f3590836b133622f8e`
+([PR #57](https://github.com/accolver/aerogrid/pull/57)) has daemon SHA-256
+`d503c326d398d926f3a96b5cd2d2e308150d4b28b5e3e8176614958c247814ee`.
+The trial targets a settled portrait tile taller than every surviving
+work area. It does not address a wide landscape tile. The default
+strategy stays unchanged. See the [manual runbook](tests/e2e/macos/README.md#operator-assisted-unplug-and-crash-recovery).
+
+| Check | Status | Evidence |
+| --- | --- | --- |
+| Ownership and journal faults | PASS | The old implementation emitted CornerPark. The first implementation lost the confirmation on one failed write. The L4 test now verifies a stale generation, success, one failed write and two failed writes. Two failures retain pending intent. |
+| Automated gates | PASS | `cargo xtask check`, `cargo xtask security`, `cargo machete`, release bundle signing and link verification, `python3 -B tests/e2e/macos/test_unplug.py`. Local security skipped absent cargo-audit and zizmor. Shell, config and IPC fuzz targets each ran 25,000 inputs with coverage instrumentation. |
+| min2 native confirmation | FAIL | AppKit minimized but the immediate AX read missed the change. The WAL remained pending. No cable pull. |
+| min3 settled unplug, SIGKILL and reconnect | PASS 3/3 | AppKit confirmed minimization and the WAL recorded ownership before transferring the second portrait tile. Both recovered windows overlapped at (1520,30,1424,1050) while disconnected and (3440,−99,1424,2513) on return. No helper remained before reconnect. The two laptop controls never moved. |
+| min3 normal workspace switch | PASS 3/3 | Verified minimize, return to full portrait size and removal of the record. |
+| Immediate transfer to the same application's other window | FAIL 4/4 on min3 | Height stopped at 1081 instead of 2513. The corner control passed. Extending the first deadline (min4) and releasing on the first AX confirmation (min5) each failed as well. See [#55](https://github.com/accolver/aerogrid/issues/55). |
+| min7 immediate transfers | PASS 10/10 | After the workspace command, immediately transfer the sibling. Require the second tile at (1520,−99,1424,2513), AppKit miniaturization of the first and a confirmed recovery record. Each setup-only run exited cleanly before the cable prompt. |
+| min7 physical unplug, SIGKILL, exit, reconnect | PASS 3/3 | Immediate transfers. Each trial restored the minimized tile and a corner-parked tile without intervention. Both laptop controls kept their exact frames. No stale journal, remaining helper or first-inaccessible sample. All 12 window observations reachable after reconnect. The recovered pair overlapped at the same coordinates as min3. |
+| min7 workspace return | PASS 3/3 | Native unminimization, exact full-height frame and journal pruning. |
+
+The physical runs launched `python3 -Bu tests/e2e/macos/unplug.py` with
+private per-run directories, the staged app's MacOS directory and the
+multi-display fixture. The disposable, experimental and rapid-transfer
+flags were set for the final three trials. The setup-only and switch
+probes are archived alongside the local logs. All test processes stopped,
+the original three-display layout returned and the desktop was empty.
+
+The first AX read can predate native minimization. The per-PID worker
+now checks the result of a single write until confirmed or a 600 ms
+polling budget expires. An in-flight AX call can take longer. The Brain
+holds a competing transfer to the same screen for up to 200 ms after
+confirmation, capped at 950 ms from the original hide. It recomputes
+the layout using current state. A simulated retry cleared the previous
+frame and bypassed the initial hold. The regression test now covers that
+case and expiry without confirmation. No geometry tolerance changed.
+
+One concurrent verification run hit an unrelated
+[exec dispatcher timeout](https://github.com/accolver/aerogrid/issues/56).
+Five targeted reruns and subsequent workspace checks passed unchanged.
+Local evidence is under `target/native-evidence/docking-6519274/minimize/`.
+
+Independent review identified the need to consume recovery authority
+after worker shutdown and an Accessibility check, verify the minimized
+attribute independently of geometry and retry a failed confirmation write.
+The revised experiment passed static re-review. A crash during an
+unconfirmed transition may still require manual restoration. External
+re-minimization remains ambiguous. Keep [#8](https://github.com/accolver/aerogrid/issues/8)
+open until unattended recovery is proven safe.
+
 ## Three physical displays
 
 The disposable foreground Aqua login on an M4 Pro running macOS 27.2.1

@@ -577,6 +577,45 @@ pub(crate) fn ax_set_native_window_state(
     }
 }
 
+/// Manager-owned minimization requires a strict pre-read and a verified transition.
+pub(crate) fn manager_minimize(win: &AXUIElement, desired: bool) -> bool {
+    let Ok(before) = ax_copy_bool_attr(win, "AXMinimized").value else {
+        return false;
+    };
+    if before == desired {
+        return !desired;
+    }
+    let attr = CFString::from_str("AXMinimized");
+    let value = CFBoolean::new(desired);
+    // SAFETY: The owning per-PID AX or fresh recovery worker holds the live window,
+    // string and boolean through this synchronous call. No callbacks or borrowed
+    // pointers escape. Reject AX errors and verify the resulting attribute.
+    let result = unsafe { win.set_attribute_value(&attr, value.as_ref()) };
+    if result != AXError::Success {
+        eprintln!("manager minimize AX write failed: {result:?}");
+        return false;
+    }
+    // AppKit can acknowledge the write before its Dock animation has
+    // changed AXMinimized. Never repeat the write or pump the worker run loop.
+    let until = Instant::now() + Duration::from_millis(600);
+    let (_guard, tick) = std::sync::mpsc::sync_channel::<()>(0);
+    loop {
+        if ax_copy_bool_attr(win, "AXMinimized").value == Ok(desired) {
+            return true;
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = tick.recv_timeout(remaining.min(Duration::from_millis(12)));
+        if Instant::now() >= until {
+            break;
+        }
+    }
+    eprintln!("manager minimize AX readback timed out (desired={desired})");
+    false
+}
+
 /// Presses `AXCloseButton` on a window element (`TDD.md §6.2.2`, `C1`).
 pub(crate) fn ax_press_close_button(win: &AXUIElement) -> AxCallResult<bool> {
     let btn_res = ax_copy_element_attr(win, "AXCloseButton");
@@ -868,15 +907,96 @@ pub fn recover_macos_entries_parallel(
     total
 }
 
-fn recover_single_pid(
-    pid: u32,
-    entries: &[&RecoveryEntry],
-    monitors: &[MacOsRecoveryMonitor],
-    deadline: Instant,
-) -> MacOsRecoveryOutcome {
-    let mut out = MacOsRecoveryOutcome::default();
-    let live_start = process_start_time_us(pid);
+fn recovery_frame(win: &AXUIElement, entry: &RecoveryEntry, frame: Rect) -> Option<Rect> {
+    use aero_platform::HideMethod::{MacMinimizePending, MacMinimized};
+    if !matches!(entry.hide_method, MacMinimized | MacMinimizePending) {
+        return Some(frame);
+    }
+    match ax_copy_bool_attr(win, "AXMinimized").value.ok()? {
+        false => Some(frame),
+        true if entry.hide_method == MacMinimized && manager_minimize(win, false) => {
+            ax_get_frame(win).value.ok()
+        }
+        true => None,
+    }
+}
 
+// A single checkpoint per PID lets AppKit finish its display change before
+// expansion. The main queue may be joining these workers. The callback
+// holds no AX values and cannot write anything after recovery exits.
+fn settle_fitted_batch(deadline: Instant) -> bool {
+    use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
+    let interval = Duration::from_millis(100);
+    if deadline.saturating_duration_since(Instant::now()) <= interval {
+        return false;
+    }
+    let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+        DispatchQoS::UserInitiated,
+    ));
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let when = DispatchTime::NOW.time(i64::try_from(interval.as_nanos()).unwrap_or(i64::MAX));
+    queue
+        .after(when, move || {
+            let _ = tx.try_send(());
+        })
+        .is_ok()
+        && rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+}
+
+fn expand_fitted_batch(
+    ops: &mut FreshRecoveryAxOps<'_>,
+    pending: &[crate::recovery::FittedRestore],
+    pid: u32,
+    live_start: Option<u64>,
+    deadline: Instant,
+    out: &mut MacOsRecoveryOutcome,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    if !settle_fitted_batch(deadline) {
+        out.failed += pending.len();
+        return;
+    }
+    for tile in pending {
+        let current = || {
+            Instant::now() < deadline
+                && process_start_time_us(pid) == live_start
+                && cg_fallback_recovery_monitors()
+                    .iter()
+                    .any(|m| m.rect.contains_rect(tile.target()))
+                && Instant::now() < deadline
+        };
+        if tile.expand(ops, current) {
+            out.restored += 1;
+        } else {
+            out.failed += 1;
+        }
+    }
+}
+
+// Enumeration can block in AX while displays change under the worker.
+fn fitted_position_current(
+    pid: u32,
+    start: Option<u64>,
+    deadline: Instant,
+    live: Rect,
+    target: Rect,
+) -> bool {
+    Instant::now() < deadline
+        && process_start_time_us(pid) == start
+        && crate::recovery::can_position_fitted(live, target, &cg_fallback_recovery_monitors())
+        && Instant::now() < deadline
+}
+
+fn verified_entries<'a>(
+    pid: u32,
+    entries: &[&'a RecoveryEntry],
+    live_start: Option<u64>,
+    out: &mut MacOsRecoveryOutcome,
+) -> Vec<&'a RecoveryEntry> {
     // Filter recycled/dead PIDs strictly BEFORE any AX IPC (`M1`).
     let mut verified: Vec<&RecoveryEntry> = Vec::new();
     for &entry in entries {
@@ -890,6 +1010,19 @@ fn recover_single_pid(
             verified.push(entry);
         }
     }
+    verified
+}
+
+fn recover_single_pid(
+    pid: u32,
+    entries: &[&RecoveryEntry],
+    monitors: &[MacOsRecoveryMonitor],
+    deadline: Instant,
+) -> MacOsRecoveryOutcome {
+    let mut out = MacOsRecoveryOutcome::default();
+    let live_start = process_start_time_us(pid);
+
+    let verified = verified_entries(pid, entries, live_start, &mut out);
     if verified.is_empty() {
         return out;
     }
@@ -916,6 +1049,7 @@ fn recover_single_pid(
     let mut eui = EuiSessionState::new();
     let mut eui_started = false;
     let mut sim_tick = 1u64;
+    let mut pending = Vec::new();
 
     for (idx, &entry) in verified.iter().enumerate() {
         if Instant::now() >= deadline {
@@ -941,6 +1075,10 @@ fn recover_single_pid(
             out.failed += 1;
             continue;
         }
+        let Some(live_frame) = recovery_frame(win, entry, live_frame) else {
+            out.failed += 1;
+            continue;
+        };
         match decide_macos_recovery_action(entry, live_start, live_frame, monitors) {
             MacOsRecoveryDecision::SkipStaleProcess => out.skipped_stale_pid += 1,
             MacOsRecoveryDecision::SkipAlreadyVisible => out.skipped_visible += 1,
@@ -950,6 +1088,23 @@ fn recover_single_pid(
                 if !eui_started {
                     eui.begin_frame_batch(&mut ax_ops, now);
                     eui_started = true;
+                }
+                if crate::recovery::is_fitted_restore(entry, live_frame, target_rect) {
+                    let current = || {
+                        fitted_position_current(pid, live_start, deadline, live_frame, target_rect)
+                    };
+                    if let Some(tile) = crate::recovery::FittedRestore::position(
+                        &mut ax_ops,
+                        entry,
+                        live_frame,
+                        target_rect,
+                        current,
+                    ) {
+                        pending.push(tile);
+                    } else {
+                        out.failed += 1;
+                    }
+                    continue;
                 }
                 let result =
                     eui.apply_size_pos_size(&mut ax_ops, entry.handle, 0, target_rect, now);
@@ -962,6 +1117,7 @@ fn recover_single_pid(
         }
     }
 
+    expand_fitted_batch(&mut ax_ops, &pending, pid, live_start, deadline, &mut out);
     if eui_started {
         let _ = eui.maybe_restore(&mut ax_ops, SimInstant(sim_tick + 1_000_000), true);
     }

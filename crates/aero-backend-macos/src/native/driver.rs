@@ -270,6 +270,12 @@ impl MacOsSystemDriver for LiveMacOsDriver {
         tls_ax_dump_debug(pid, handle)
     }
 
+    fn minimized(&self, pid: u32, handle: PlatformWindowHandle) -> Option<bool> {
+        super::worker::tls_minimized(pid, handle)
+    }
+    fn manager_minimize(&self, pid: u32, handle: PlatformWindowHandle, desired: bool) -> bool {
+        super::worker::tls_manager_minimize(pid, handle, desired)
+    }
     fn ax_set_native_window_state(
         &self,
         pid: u32,

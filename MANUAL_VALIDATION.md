@@ -27,6 +27,13 @@ Keep a second login or SSH connection available to collect evidence.
    A setup timeout is inconclusive. Preserve the failure directory, including
    `parked.json` and `first-inaccessible.json` if present. Record which phase
    failed. Repeat three complete trials after each fix.
+   Repeat step 3 with `AEROGRID_SETTLED_UNPLUG=1` on a portrait middle
+   panel taller than both neighbors. Require the same results after the
+   full-height frame settles before hiding. Track failures in [#8](https://github.com/accolver/aerogrid/issues/8).
+   For the opt-in minimize trial, follow the [physical test instructions](tests/e2e/macos/README.md#operator-assisted-unplug-and-crash-recovery).
+   Require the original portrait frame and a confirmed minimized record
+   before unplug. Retain the one-column assertion for corner-parked windows.
+   Repeat with `AEROGRID_RAPID_TRANSFER=1` for [#55](https://github.com/accolver/aerogrid/issues/55).
 5. In a separate live session change primary, move the Dock to a side, then
    sleep/wake with a workspace hidden. Restore the original settings. Confirm
    workspace assignments, usable areas, shortcuts and one adoption per ID.

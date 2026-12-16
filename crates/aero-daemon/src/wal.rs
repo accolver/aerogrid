@@ -512,9 +512,26 @@ mod tests {
                 restore_rect: Rect::new(100, 100, 800, 600),
                 parked_corner_pos: Some(Point::new(1919, 1079)),
                 hide_method: HideMethod::CornerPark,
+                parked_size: None,
                 taskbar_removed: false,
             }],
         }
+    }
+
+    #[test]
+    fn legacy_wal_bytes_survive_and_fitted_size_is_authenticated() -> Result<(), WalError> {
+        let legacy = r#"{"schema_version":1,"daemon_pid":4242,"os_boot_id":"boot-abc","wal_seq":1,"updated_at_ms":1700000000,"monitors":[{"display_id":"m1","visible_rect":{"x":0,"y":0,"width":1920,"height":1080}}],"entries":[{"handle":7,"pid":9001,"process_start_time":123456,"restore_rect":{"x":100,"y":100,"width":800,"height":600},"parked_corner_pos":{"x":1919,"y":1079},"hide_method":"CornerPark","taskbar_removed":false}]}"#;
+        let mut payload: WalPayload = serde_json::from_str(legacy)?;
+        assert_eq!(
+            compute_payload_blake3_hex(&payload)?,
+            blake3::hash(legacy.as_bytes()).to_hex().to_string()
+        );
+        payload.entries[0].parked_size = Some(aero_platform::Size::new(640, 480));
+        let mut doc = WalDocument::seal(payload)?;
+        doc.verify()?;
+        doc.payload.entries[0].parked_size = None;
+        assert!(matches!(doc.verify(), Err(WalError::ChecksumMismatch)));
+        Ok(())
     }
 
     #[test]

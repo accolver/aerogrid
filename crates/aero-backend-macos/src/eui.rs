@@ -1,5 +1,5 @@
 //! Batch-scoped `AXEnhancedUserInterface` 3-state FSM, `Size -> Position -> Size` sequencer,
-//! position-only corner hiding, and `750 ms` hung-app error discriminator (`TDD.md §7.3.3`, `H6`).
+//! corner hiding, and `750 ms` hung-app error discriminator (`TDD.md §7.3.3`, `H6`).
 
 use aero_platform::{ApplyOutcome, PlatformWindowHandle, Point, Rect, SimInstant, Size};
 
@@ -299,6 +299,113 @@ impl EuiSessionState {
         }
     }
 
+    /// WAL-backed experimental size-before-position hide. A superseding
+    /// transaction owns cleanup from the instant the generation changes.
+    pub(crate) fn resize_and_park(
+        &mut self,
+        ops: &mut impl AxFrameOps,
+        hide: &aero_platform::WindowHideOp,
+        target: Rect,
+        now: SimInstant,
+        current: impl Fn() -> bool,
+    ) -> AxGeometryExecOutcome {
+        let h = hide.handle;
+        let original = hide.restore_rect;
+        let intermediate = Rect::new(original.x, original.y, target.width, target.height);
+        let fail = AxGeometryExecOutcome::TransientFailure;
+        let Ok(live) = ops.get_window_frame(h).value else {
+            return fail;
+        };
+        if !current() {
+            return fail;
+        }
+        if let Some(previous) = hide.resize_park.and_then(|p| p.previous) {
+            if live != target
+                && (live != previous || live.width != target.width || live.height != target.height)
+            {
+                return fail;
+            }
+        } else if live == original {
+            let result = ops.set_window_size(h, Size::new(target.width, target.height));
+            if result.value.is_err()
+                || !current()
+                || ops.get_window_frame(h).value != Ok(intermediate)
+                || !current()
+            {
+                return fail;
+            }
+        } else if live != intermediate && live != target {
+            return fail;
+        }
+        let point = Point::new(target.x, target.y);
+        if live != target {
+            let outcome = self.apply_corner_hide(ops, h, hide.tx_gen, point, now);
+            if !matches!(
+                outcome,
+                AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { .. })
+            ) {
+                if current() && ops.get_window_frame(h).value == Ok(intermediate) && current() {
+                    let _ = ops.set_window_size(h, Size::new(original.width, original.height));
+                }
+                return outcome;
+            }
+        }
+        if !current() {
+            return fail;
+        }
+        let frame = ops.get_window_frame(h).value;
+        if frame != Ok(target) || !current() {
+            if frame == Ok(intermediate) && current() {
+                let _ = ops.set_window_size(h, Size::new(original.width, original.height));
+            }
+            return fail;
+        }
+        AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden {
+            handle: h,
+            tx_gen: hide.tx_gen,
+        })
+    }
+
+    /// `AppKit` can clamp y on the first move to a shorter display. Reassert
+    /// the same WAL point at most once while x is still at the exterior edge.
+    pub(crate) fn park_across_screens(
+        &mut self,
+        ops: &mut impl AxFrameOps,
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        point: Point,
+        now: SimInstant,
+        current: impl Fn() -> bool,
+    ) -> AxGeometryExecOutcome {
+        for attempt in 0..2 {
+            let outcome = self.apply_corner_hide(ops, handle, tx_gen, point, now);
+            if !matches!(
+                outcome,
+                AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { .. })
+            ) {
+                return outcome;
+            }
+            let read = ops.get_window_frame(handle);
+            match read.value {
+                Ok(r) if r.x == point.x && r.y == point.y => return outcome,
+                Ok(r) if r.x == point.x && attempt == 0 && current() => (),
+                _ => {
+                    return match read.disposition() {
+                        AxErrorDisposition::WindowGone => {
+                            AxGeometryExecOutcome::Apply(ApplyOutcome::WindowGone {
+                                handle,
+                                tx_gen,
+                            })
+                        }
+                        AxErrorDisposition::HungTimeout => AxGeometryExecOutcome::HungTimeout,
+                        _ => AxGeometryExecOutcome::TransientFailure,
+                    };
+                }
+            }
+        }
+        AxGeometryExecOutcome::TransientFailure
+    }
+
     /// Executes a position-only corner-park hide (`MacWindow.swift:172`, `H6`) under the active EUI
     /// guard — NEVER altering window size while hiding!
     pub fn apply_corner_hide<O: AxFrameOps>(
@@ -384,6 +491,7 @@ mod tests {
         frame: Rect,
         drift_on_first_move: bool,
         size_unsupported: bool,
+        clamp_on_move: Option<Rect>,
     }
 
     impl AxFrameOps for FakeAxOps {
@@ -420,6 +528,9 @@ mod tests {
             self.pos_calls.push(origin);
             self.frame.x = origin.x;
             self.frame.y = origin.y;
+            if let Some(frame) = self.clamp_on_move.take() {
+                self.frame = frame;
+            }
             if self.drift_on_first_move {
                 self.drift_on_first_move = false;
                 self.frame.width = self.frame.width.saturating_sub(20);
@@ -429,6 +540,186 @@ mod tests {
 
         fn get_window_frame(&mut self, _h: PlatformWindowHandle) -> AxCallResult<Rect> {
             AxCallResult::ok(self.frame, 100)
+        }
+    }
+
+    #[test]
+    fn fitted_restore_moves_small_frame_first_and_refuses_changed_geometry() {
+        let live = Rect::new(-1199, 950, 1200, 800);
+        let target = Rect::new(3440, -99, 1424, 2513);
+        let entry = aero_platform::RecoveryEntry {
+            handle: PlatformWindowHandle(1),
+            pid: 11,
+            process_start_time: 123,
+            restore_rect: target,
+            parked_corner_pos: Some(Point::new(live.x, live.y)),
+            parked_size: Some(Size::new(1200, 800)),
+            hide_method: aero_platform::HideMethod::CornerPark,
+            taskbar_removed: false,
+        };
+        assert!(crate::recovery::is_fitted_restore(&entry, live, target));
+        let changed = Rect::new(3440, -99, 1424, 1081);
+        let mut ops = FakeAxOps {
+            frame: live,
+            ..FakeAxOps::default()
+        };
+        let Some(pending) =
+            crate::recovery::FittedRestore::position(&mut ops, &entry, live, target, || true)
+        else {
+            panic!("expected deferred expansion")
+        };
+        assert_eq!(ops.frame, Rect::new(3440, -99, 1200, 800));
+        assert!(!pending.expand(&mut ops, || false));
+        ops.frame.x += 1;
+        assert!(!pending.expand(&mut ops, || true));
+        assert_eq!(ops.size_calls, [] as [Size; 0]);
+        for (start, drift, active, expected) in [
+            (live, None, true, target),
+            (changed, None, true, changed),
+            (live, Some(changed), true, changed),
+            (live, None, false, live),
+        ] {
+            let mut ops = FakeAxOps {
+                frame: start,
+                clamp_on_move: drift,
+                ..FakeAxOps::default()
+            };
+            let ok =
+                crate::recovery::FittedRestore::position(&mut ops, &entry, live, target, || active)
+                    .is_some_and(|pending| pending.expand(&mut ops, || active));
+            assert_eq!(ok, expected == target);
+            assert_eq!(ops.frame, expected);
+            assert_eq!(ops.size_calls.len(), usize::from(ok));
+        }
+    }
+
+    #[test]
+    fn fitted_park_requires_current_exact_size_before_and_after_move() {
+        let original = Rect::new(1520, 38, 1904, 1033);
+        let target = Rect::new(-1199, 950, 1200, 800);
+        let intermediate = Rect::new(1520, 38, 1200, 800);
+        let mut hide = aero_platform::WindowHideOp {
+            handle: PlatformWindowHandle(1),
+            tx_gen: 3,
+            topology_epoch: 1,
+            method: aero_platform::HideMethod::CornerPark,
+            park_position: Some(Point::new(target.x, target.y)),
+            resize_park: Some(aero_platform::backend::ResizePark {
+                size: Size::new(1200, 800),
+                pid: 11,
+                process_start_time: 123,
+                previous: Some(Rect::new(-1199, 915, 1200, 800)),
+            }),
+            restore_rect: original,
+        };
+        for frame in [
+            original,
+            intermediate,
+            Rect::new(9, 9, 1200, 800),
+            Rect::new(-1199, 915, 1200, 800),
+        ] {
+            let mut ops = FakeAxOps {
+                frame,
+                ..FakeAxOps::default()
+            };
+            let result = EuiSessionState::new().resize_and_park(
+                &mut ops,
+                &hide,
+                target,
+                SimInstant(0),
+                || true,
+            );
+            if frame.x == -1199 {
+                assert_eq!(ops.frame, target);
+                assert!(matches!(
+                    result,
+                    AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { .. })
+                ));
+            } else {
+                assert_eq!(ops.frame, frame);
+                assert_eq!(ops.size_calls, [] as [Size; 0]);
+                assert_eq!(ops.pos_calls, [] as [Point; 0]);
+                assert!(matches!(result, AxGeometryExecOutcome::TransientFailure));
+            }
+        }
+        if let Some(p) = &mut hide.resize_park {
+            p.previous = None;
+        }
+        for (frame, unsupported, drift, stale, expected) in [
+            (original, false, false, false, target),
+            (original, true, false, false, original),
+            (original, false, false, true, intermediate),
+            (intermediate, false, false, false, target),
+            (target, false, false, false, target),
+            (
+                original,
+                false,
+                true,
+                false,
+                Rect::new(-1199, 950, 1180, 800),
+            ),
+            (
+                Rect::new(9, 9, 1200, 800),
+                false,
+                false,
+                false,
+                Rect::new(9, 9, 1200, 800),
+            ),
+        ] {
+            let mut ops = FakeAxOps {
+                frame,
+                size_unsupported: unsupported,
+                drift_on_first_move: drift,
+                ..FakeAxOps::default()
+            };
+            let first = std::cell::Cell::new(true);
+            let result = EuiSessionState::new().resize_and_park(
+                &mut ops,
+                &hide,
+                target,
+                SimInstant(0),
+                || !stale || first.replace(false),
+            );
+            assert_eq!(ops.frame, expected);
+            assert_eq!(
+                matches!(
+                    result,
+                    AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { .. })
+                ),
+                expected == target
+            );
+            if stale || unsupported || frame == target {
+                assert_eq!(ops.pos_calls, [] as [Point; 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn docking_reasserts_journaled_origin_without_resizing_after_appkit_clamp() {
+        for (x, active, expected_y) in [(4871, true, 1048), (4871, false, 30), (100, true, 30)] {
+            let mut ops = FakeAxOps {
+                frame: Rect::new(1520, -99, 1424, 2513),
+                clamp_on_move: Some(Rect::new(x, 30, 502, 941)),
+                ..FakeAxOps::default()
+            };
+            let p = Point::new(4871, 1048);
+            let result = EuiSessionState::new().park_across_screens(
+                &mut ops,
+                PlatformWindowHandle(1),
+                2,
+                p,
+                SimInstant(1),
+                || active,
+            );
+            assert_eq!(ops.frame, Rect::new(x, expected_y, 502, 941));
+            assert_eq!(ops.size_calls, [] as [Size; 0]);
+            assert_eq!(
+                matches!(
+                    result,
+                    AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { .. })
+                ),
+                expected_y == 1048
+            );
         }
     }
 

@@ -640,6 +640,61 @@ fn run_recover_only(flags: &DaemonCliFlags, holds_lock_exclusively: bool) -> u8 
 }
 
 #[cfg(target_os = "macos")]
+fn shutdown_entries(
+    coordinator: &aero_daemon::PlanCoordinator,
+    path: &Path,
+) -> Vec<aero_platform::RecoveryEntry> {
+    use aero_platform::HideMethod;
+    let mut entries = coordinator.current_recovery_entries();
+    if entries
+        .iter()
+        .any(|e| e.hide_method == HideMethod::MacMinimized)
+    {
+        let ok = read_and_verify_wal(path).ok().flatten().is_some_and(|doc| {
+            doc.payload.entries == entries && consume_minimize_authority(path, &doc.payload).is_ok()
+        });
+        if !ok {
+            for entry in &mut entries {
+                if entry.hide_method == HideMethod::MacMinimized {
+                    entry.hide_method = HideMethod::MacMinimizePending;
+                }
+            }
+        }
+    }
+    entries
+}
+
+#[cfg(target_os = "macos")]
+fn consume_minimize_authority(
+    path: &Path,
+    payload: &aero_daemon::WalPayload,
+) -> Result<(), String> {
+    use aero_daemon::{DiskWalWriter, WalDocument, WalWriter};
+    use aero_platform::HideMethod;
+    if !payload
+        .entries
+        .iter()
+        .any(|e| e.hide_method == HideMethod::MacMinimized)
+    {
+        return Ok(());
+    }
+    if !aero_backend_macos::native::is_accessibility_trusted(false) {
+        return Err("Accessibility required before consuming minimized window recovery".to_owned());
+    }
+    let mut next = payload.clone();
+    next.wal_seq = next.wal_seq.saturating_add(1);
+    for e in &mut next.entries {
+        if e.hide_method == HideMethod::MacMinimized {
+            e.hide_method = HideMethod::MacMinimizePending;
+        }
+    }
+    let doc = WalDocument::seal(next).map_err(|e| e.to_string())?;
+    DiskWalWriter::new(path.to_owned())
+        .write_wal(&doc)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
 fn execute_macos_wal_recovery(
     wal_path: &Path,
     payload: &aero_daemon::wal::WalPayload,
@@ -648,6 +703,9 @@ fn execute_macos_wal_recovery(
 
     use aero_backend_macos::native::recover_macos_windows_from_wal;
 
+    if let Err(reason) = consume_minimize_authority(wal_path, payload) {
+        return RecoveryStatusReport::error(Some(payload.wal_seq), 0, 0, 0, 1, reason);
+    }
     match recover_macos_windows_from_wal(&payload.entries, &[], Duration::from_millis(1500)) {
         Ok(outcome) => {
             if outcome.all_restored() {
@@ -2251,6 +2309,7 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
         let held_socket_guard_for_quiesce = Arc::clone(&held_socket_guard);
         let rt_handle_for_quiesce = rt_handle;
 
+        let shutdown_path = wal_path.clone();
         let quiesce_daemon = Box::new(move || {
             let _ = server_shutdown_tx.send(true);
             let maybe_task = ipc_task_slot.lock().ok().and_then(|mut s| s.take());
@@ -2263,7 +2322,8 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
             // C4 Step 2–3: stop Brain without restore, mark coordinator shutting down & await idle (`H1`).
             rt_handle_for_quiesce.block_on(handle.stop_actor_without_restore());
             rt_handle_for_quiesce.block_on(coordinator.wait_in_flight_idle());
-            coordinator.current_recovery_entries()
+            Box::new(move || shutdown_entries(&coordinator, &shutdown_path))
+                as aero_backend_macos::native::app::ShutdownSnapshot
         });
 
         let finalize_after_restore =
@@ -2340,6 +2400,7 @@ mod tests {
                 restore_rect: Rect::new(0, 0, 800, 600),
                 parked_corner_pos: None,
                 hide_method: HideMethod::CornerPark,
+                parked_size: None,
                 taskbar_removed: false,
             }],
         })?;

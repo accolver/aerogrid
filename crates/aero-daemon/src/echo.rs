@@ -532,7 +532,8 @@ impl GeometryEchoFsm {
                 observed_rect,
                 min_size,
             } => self.reduce_clamped(*handle, *tx_gen, *observed_rect, *min_size),
-            ApplyOutcome::Hidden { handle, tx_gen } => {
+            ApplyOutcome::ParkSizeChanged { handle, tx_gen, .. }
+            | ApplyOutcome::Hidden { handle, tx_gen } => {
                 // Only update if the window is STILL logically `Hidden` and `tx_gen` is non-stale;
                 // never allow a delayed `Hidden` outcome to clobber a newer `Applying`/`Idle` state!
                 if let Some(entry) = self.windows.get_mut(handle) {

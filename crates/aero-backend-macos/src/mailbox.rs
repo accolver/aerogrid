@@ -142,6 +142,17 @@ impl WorkerMailbox {
         self.stopped.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn hide_is_current(&self, op: &WindowHideOp) -> bool {
+        !self.is_stopped()
+            && self.latest_geo_order.get(&op.handle) == Some(&(op.topology_epoch, op.tx_gen))
+            && !self.show_move.contains_key(&op.handle)
+            && !self.control.iter().any(|pending| {
+                matches!(pending,
+                WorkerControlOp::Close {handle,..} | WorkerControlOp::SetNativeState {handle,..}
+                    if *handle == op.handle)
+            })
+    }
+
     /// Enqueues a Bucket 1 (`Show`/`Move`) op, dropping regressions in `(topology_epoch, tx_gen)`
     /// and canceling any superseded Bucket 2 (`Hide`) op for the same handle.
     pub fn push_show_move(&mut self, op: WindowShowMoveOp) -> bool {
@@ -362,9 +373,29 @@ mod tests {
             tx_gen: tx,
             topology_epoch: epoch,
             method: HideMethod::CornerPark,
+            resize_park: None,
             park_position: Some(Point::new(1919, 1079)),
             restore_rect: Rect::new(0, 25, 800, 600),
         }
+    }
+
+    #[test]
+    fn docking_drained_hide_loses_write_authority_after_show_remap_or_stop() {
+        let mut mb = WorkerMailbox::new();
+        let op = hide(1, 2, 3);
+        assert!(mb.push_hide(op.clone()));
+        assert_eq!(mb.drain_batch().hides, std::slice::from_ref(&op));
+        assert!(mb.hide_is_current(&op));
+        assert!(mb.push_show_move(show(1, 2, 4)));
+        assert!(!mb.hide_is_current(&op));
+        let newer = hide(1, 2, 5);
+        assert!(mb.push_hide(newer.clone()));
+        mb.remap_handle(newer.handle, PlatformWindowHandle(2));
+        assert!(!mb.hide_is_current(&newer));
+        let remapped = hide(2, 2, 5);
+        assert!(mb.hide_is_current(&remapped));
+        mb.mark_stopped();
+        assert!(!mb.hide_is_current(&remapped));
     }
 
     #[test]

@@ -592,6 +592,7 @@ mod tests {
                 tx_gen: 1,
                 topology_epoch: 1,
                 method: HideMethod::CornerPark,
+                resize_park: None,
                 park_position: Some(Point { x: 1919, y: 1079 }),
                 restore_rect: r2,
             }],
@@ -619,6 +620,7 @@ mod tests {
                     restore_rect: r2,
                     parked_corner_pos: Some(Point { x: 1919, y: 1079 }),
                     hide_method: HideMethod::CornerPark,
+                    parked_size: None,
                     taskbar_removed: false,
                 },
                 RecoveryEntry {
@@ -628,6 +630,7 @@ mod tests {
                     restore_rect: r1,
                     parked_corner_pos: None,
                     hide_method: HideMethod::CornerPark,
+                    parked_size: None,
                     taskbar_removed: false,
                 },
             ],

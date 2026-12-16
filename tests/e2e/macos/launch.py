@@ -20,8 +20,13 @@ class AquaDaemon:
         self.socket = os.environ["AEROSPACE_SOCKET"]
         app = Path(self.args[0]).parents[2]
         log = work / "daemon.log"
+        extra = []
+        if os.environ.get("AEROGRID_EXPERIMENTAL_MINIMIZE") == "1":
+            extra = ["--env", "AEROGRID_EXPERIMENTAL_MINIMIZE=1"]
+        if os.environ.get("AEROGRID_EXPERIMENTAL_RESIZE_PARK") == "1":
+            extra.extend(["--env", "AEROGRID_EXPERIMENTAL_RESIZE_PARK=1"])
         try:
-            subprocess.run(["/usr/bin/open", "-g", "-n", "--stderr", log, "--stdout",
+            subprocess.run(["/usr/bin/open", "-g", "-n", *extra, "--stderr", log, "--stdout",
                             work / "daemon.out", app, "--args", *args[1:]], check=True, timeout=10)
             self.pid = self.discover(log)
             # LaunchServices owns the child. Get the real wait status from the kernel.

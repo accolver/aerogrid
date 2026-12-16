@@ -860,6 +860,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             tx_gen: 5,
             topology_epoch: 1,
             method: HideMethod::WaylandMinimize,
+            resize_park: None,
             park_position: None,
             restore_rect: Rect::new(0, 0, 800, 600),
         }],

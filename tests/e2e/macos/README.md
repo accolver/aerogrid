@@ -210,6 +210,32 @@ does not change system settings or exercise cable disconnection.
 
 ### Operator-assisted unplug and crash recovery
 
+Run both the ordinary transfer and a second transfer with
+`AEROGRID_SETTLED_UNPLUG=1` in the same disposable setup. The second
+waits for the exact single-tile AppKit frame on the middle screen before
+hiding. A tall portrait display between shorter displays exposes a
+[reconnect regression](https://github.com/accolver/aerogrid/issues/8)
+that the ordinary fast transfer can miss. Keep the same recovery and
+visibility assertions for both timings.
+
+For the experimental oversized-tile recovery trial, add
+`AEROGRID_EXPERIMENTAL_MINIMIZE=1` to the disposable `--multi-unplug`
+invocation below. Use a middle display whose full tile cannot fit either surviving
+work area. Test both a tall portrait and a wide landscape display. The
+harness waits for the full tile, AppKit's native
+minimized flag and a confirmed `MacMinimized` record with no corner.
+Leave the Dock and test windows untouched. The helper must exit before
+reconnect, with the entire fixture visible and the journal cleared.
+An unconfirmed `MacMinimizePending` record cannot authorize restoration.
+Keep the failure directory if that happens. Do not enable this experiment
+in a personal session. A second user minimization can be indistinguishable
+from one owned by the manager.
+
+Repeat with `AEROGRID_RAPID_TRANSFER=1` as well. This sends the sibling
+transfer immediately after the workspace change. Both timings require
+the same full-height control frame, native minimized flag and confirmed
+journal record before the disconnect prompt.
+
 With the main display on the left and a detachable display in the middle,
 run `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug`.
 Use the disposable desktop only. Disconnect the center display when the
@@ -224,3 +250,58 @@ the daemon. It verifies recovery and exit while the display is absent,
 then requires all four original windows to stay reachable after reconnect.
 A setup timeout is inconclusive for crash recovery. Preserve the failure
 directory and compare BEFORE, RESTORED and the final frames.
+
+
+### Operator re-minimization during crash recovery
+
+Use the same disposable three-screen setup, authorized bundle and multi
+fixture as the cable test. Keep all cables attached. Choose the monitor
+number of the oversized tile. Run once with `live`, then with `suspended`
+and a fresh private work directory.
+
+```sh
+WORK=$(mktemp -d "$HOME/ag-remin.XXXXXX")
+AEROGRID_DISPOSABLE_AQUA=1 AEROGRID_EXPERIMENTAL_MINIMIZE=1 \
+  python3 -Bu tests/e2e/macos/reminimize.py "$WORK" \
+  "$APP/Contents/MacOS" "$FIXTURE" 2 live
+```
+
+Set `APP` to the signed app bundle and `FIXTURE` to the multi fixture
+executable. Follow the other window's prompts. Restore the minimized
+window from the Dock and wait for the yellow-button prompt before
+minimizing it again. The suspended variant stops only the private daemon
+after confirming the journal entry. Both runs require the same window
+to stay minimized after SIGKILL, the visible control to stay unchanged
+and recovery to exit with no journal. The suspended case currently
+fails [#58](https://github.com/accolver/aerogrid/issues/58).
+
+### Resize before parking on the built-in display
+
+Use a disposable foreground Aqua login with three extended screens, the
+built-in display on the left and a clear left edge. Stage and authorize
+the signed app once. Keep the native minimization experiment disabled.
+Choose the spatial number of an external monitor where the full tile
+exceeds at least one dimension of each alternative work area.
+
+```sh
+export AEROGRID_DISPOSABLE_AQUA=1 AEROGRID_EXPERIMENTAL_RESIZE_PARK=1
+export AEROGRID_UNPLUG_MONITOR=2
+AEROGRID_RETURN_ONLY=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug
+AEROGRID_CONNECTED_CRASH=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug
+bash tests/e2e/macos/run_e2e.sh --multi-unplug
+AEROGRID_RAPID_TRANSFER=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug
+```
+
+Repeat with monitor 3 if eligible. Leave all screens attached until the
+fixture requests a disconnect. The first command verifies three workspace
+returns. The second kills the daemon with screens attached and requires
+the full original frame. The last two kill it during a physical unplug,
+then wait for all recovery processes to exit before reconnecting.
+Inspect the recorded temporary size, original restore rectangle and exact
+one-column anchor. A tile already brought onscreen by AppKit during
+unplug becomes a visible control. Report that separately from a tile
+restored by the watchdog. Require every window to remain reachable after
+reconnect. Overlap is possible when recovering to a smaller work area.
+
+Keep the same build available until all trial journals are cleared. An
+older reader cannot authenticate a journal containing `parked_size`.
