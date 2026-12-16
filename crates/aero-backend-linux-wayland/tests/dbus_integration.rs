@@ -883,7 +883,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     // Simulate dropped D-Bus reply: re-polling with stale `last_ack_seq == resp.seq` MUST replay
     // the exact unacked `HideAndFocus` command (`R1-C4`)!
     let replay_json: String = proxy
-        .call("PollCommands", &(poll_req_json,))
+        .call("PollCommands", &(poll_req_json.clone(),))
         .await
         .expect("replay PollCommands");
     let replay_env: KWinPollResponse = serde_json::from_str(&replay_json).unwrap();
@@ -939,11 +939,26 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             },
         ],
     };
-    let ok: bool = proxy
-        .call("PushEventBatch", &(serde_json::to_string(&batch).unwrap(),))
-        .await
-        .expect("PushEventBatch");
-    assert!(ok);
+    let push = async |request: &KWinEventBatchRequest| {
+        proxy
+            .call::<_, _, bool>(
+                "PushEventBatch",
+                &(serde_json::to_string(request).unwrap(),),
+            )
+            .await
+            .expect("PushEventBatch")
+    };
+    let mut stale_epoch = batch.clone();
+    stale_epoch.daemon_epoch += 1;
+    let mut other = batch.clone();
+    other.bridge_id = "kwin-test-2".into();
+    let count = events.lock().unwrap().len();
+    assert!(!push(&stale_epoch).await, "accepted obsolete daemon epoch");
+    assert!(!push(&other).await, "accepted inactive script");
+    stale_epoch.daemon_epoch = 0;
+    assert!(!push(&stale_epoch).await, "accepted uninitialized epoch");
+    assert_eq!(events.lock().unwrap().len(), count);
+    assert!(push(&batch).await);
     assert!(events.lock().unwrap().iter().any(|e| matches!(
         e,
         PlatformEvent::ApplyOutcome {
@@ -951,6 +966,65 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             ..
         }
     )));
+
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::FocusApplied { focus_gen: 2, .. },
+            ..
+        }
+    )));
+    let mut replacement = init_req.clone();
+    replacement.bridge_id.clone_from(&other.bridge_id);
+    let accepted: String = proxy
+        .call(
+            "PollCommands",
+            &(serde_json::to_string(&replacement).unwrap(),),
+        )
+        .await
+        .unwrap();
+    let accepted: KWinPollResponse = serde_json::from_str(&accepted).unwrap();
+    backend.request_full_refresh(87);
+    let count = events.lock().unwrap().len();
+    assert!(!push(&batch).await, "retired bridge reclaimed event stream");
+    let late: String = proxy.call("PollCommands", &(poll_req_json,)).await.unwrap();
+    let late: KWinPollResponse = serde_json::from_str(&late).unwrap();
+    assert!(
+        late.superseded && late.commands.is_empty(),
+        "retired poll became active"
+    );
+    let replay: String = proxy
+        .call(
+            "PollCommands",
+            &(serde_json::to_string(&init_req).unwrap(),),
+        )
+        .await
+        .unwrap();
+    let replay: KWinPollResponse = serde_json::from_str(&replay).unwrap();
+    assert!(
+        replay.superseded && replay.commands.is_empty(),
+        "retired snapshot reclaimed ownership"
+    );
+    let current = KWinPollRequest {
+        bridge_id: other.bridge_id.clone(),
+        daemon_epoch: accepted.daemon_epoch,
+        last_ack_seq: accepted.seq,
+        monitors: None,
+        windows: None,
+    };
+    let queued: String = proxy
+        .call("PollCommands", &(serde_json::to_string(&current).unwrap(),))
+        .await
+        .unwrap();
+    let queued: KWinPollResponse = serde_json::from_str(&queued).unwrap();
+    assert!(matches!(
+        queued.commands.as_slice(),
+        [aero_backend_linux_wayland::protocol::KWinCommand::RequestFullRefresh { epoch: 87 }]
+    ));
+    assert!(!push(&batch).await);
+    assert_eq!(events.lock().unwrap().len(), count);
+    assert!(push(&other).await);
+    assert_eq!(events.lock().unwrap().len(), count + 2);
 
     // 4. `recover_kde_via_kwin_scripting` creates exclusive 0600 script, runs & unloads it, and deletes temp file (`R2-C5`).
     let tmp = tempfile::tempdir().unwrap();
