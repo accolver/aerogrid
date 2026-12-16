@@ -1279,16 +1279,13 @@ async fn gnome_modal_replay_only_current_failure_exits() {
     }
     binding_reply(&mut peer, 0, "second", false).await;
     binding_reply(&mut peer, 0, "second", false).await;
-    assert!(matches!(
-        next().await,
-        PlatformEvent::TrayAction {
-            action: TrayAction::ExitModeToMain,
-            ..
-        }
-    ));
+    let PlatformEvent::GnomeBindingReplayFailed { permit: stale, .. } = next().await else {
+        panic!("expected rollback");
+    };
 
     // Repeated reconnect on one socket: same mode, distinct receipts.
     let a = modal_replay(&mut peer, "third").await;
+    assert!(!stale.claim(), "new replay must revoke queued failure");
     let b = modal_replay(&mut peer, "third").await;
     assert!((1 << 52) <= a && a < b && b < (1 << 53));
     for _ in 0..2 {
@@ -1317,13 +1314,31 @@ async fn gnome_modal_replay_only_current_failure_exits() {
         PlatformEvent::BridgeReconnected { .. }
     ));
     binding_reply(&mut peer, current, "third", false).await;
+    let PlatformEvent::GnomeBindingReplayFailed { permit, .. } = next().await else {
+        panic!("expected current rollback");
+    };
+    peer.write_all(refresh).await.unwrap();
     assert!(matches!(
         next().await,
-        PlatformEvent::TrayAction {
-            action: TrayAction::ExitModeToMain,
-            ..
-        }
+        PlatformEvent::BridgeReconnected { .. }
     ));
+    assert!(permit.claim());
+    assert!(!permit.claim());
+    let last = modal_replay(&mut peer, "third").await;
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    binding_reply(&mut peer, last, "third", false).await;
+    let PlatformEvent::GnomeBindingReplayFailed { permit, .. } = next().await else {
+        panic!("expected pending rollback");
+    };
+    let _replacement = UnixStream::connect(backend.socket_path()).await.unwrap();
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeDragCancelled { .. }
+    ));
+    assert!(!permit.claim());
     backend.shutdown();
 }
 

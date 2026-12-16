@@ -3337,6 +3337,39 @@ async fn private_gnome_reaps_bus_before_runtime_shutdown() -> Result<(), Box<dyn
 }
 
 #[cfg(target_os = "linux")]
+#[path = "l4_adversarial/gnome_mode.rs"]
+mod gnome_mode;
+
+#[cfg(target_os = "linux")]
+struct PrivateGnome {
+    _dir: tempfile::TempDir,
+    _bus: PrivateBus,
+    backend: Arc<aero_backend_linux_wayland::gnome::GnomeBackend>,
+    events: tokio::sync::mpsc::Receiver<PlatformEvent>,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+    write: tokio::net::unix::OwnedWriteHalf,
+}
+
+#[cfg(target_os = "linux")]
+async fn connected_gnome() -> Result<PrivateGnome, Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (bus, dir, backend, mut events) = private_gnome().await?;
+    let mut socket = tokio::net::UnixStream::connect(backend.socket_path()).await?;
+    gnome_hello(&mut socket, &mut events, 1, None).await?;
+    let (read, write) = socket.into_split();
+    let lines = BufReader::new(read).lines();
+    Ok(PrivateGnome {
+        _dir: dir,
+        _bus: bus,
+        backend,
+        events,
+        lines,
+        write,
+    })
+}
+
+#[cfg(target_os = "linux")]
 async fn private_gnome() -> Result<
     (
         PrivateBus,

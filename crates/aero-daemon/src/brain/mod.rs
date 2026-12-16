@@ -1693,6 +1693,12 @@ impl DaemonBrain {
                     self.option_press = None;
                 }
             }
+            PlatformEvent::GnomeBindingReplayFailed { permit, at } => {
+                self.advance_now(at);
+                if permit.claim() {
+                    self.urgent_exit_mode_to_main();
+                }
+            }
             PlatformEvent::TrayAction { action, at } => {
                 self.advance_now(at);
                 self.handle_tray_action(action);

@@ -32,8 +32,8 @@ use aero_backend_linux_common::fs_sec::linux::{
 use aero_platform::{
     ApplyOutcome, BackendCapabilities, CommandToken, CompiledKeymap, FocusOp, NativeWindowStateOp,
     PlatformBackend, PlatformError, PlatformEvent, PlatformWindowHandle, Point, PointerHit,
-    RecoveryEntry, RestoreSummary, RpcPayload, RuntimeBackendConfig, SimInstant, TrayAction,
-    TrayMenuState, VolumeOp, WindowHideOp, WindowShowMoveOp,
+    RecoveryEntry, RestoreSummary, RpcPayload, RuntimeBackendConfig, SimInstant, TrayMenuState,
+    VolumeOp, WindowHideOp, WindowShowMoveOp, backend::OneShotPermit,
 };
 
 use crate::WaylandError;
@@ -149,13 +149,25 @@ impl GnomeSender {
 struct BindingReplay {
     next_token: u64,
     pending: Option<(u64, String)>,
+    rollback: Option<OneShotPermit>,
 }
 
 impl BindingReplay {
-    fn consume(&mut self, token: u64, mode: &str) -> bool {
+    fn revoke(&mut self) {
+        if let Some(permit) = self.rollback.take() {
+            permit.cancel();
+        }
+    }
+
+    fn consume(&mut self, token: u64, mode: &str, ok: bool) -> Option<OneShotPermit> {
         self.pending
-            .take_if(|(id, expected)| *id == token && expected == mode)
-            .is_some()
+            .take_if(|(id, expected)| *id == token && expected == mode)?;
+        if ok || mode == "main" {
+            return None;
+        }
+        let permit = OneShotPermit::default();
+        self.rollback = Some(permit.clone());
+        Some(permit)
     }
 }
 
@@ -173,18 +185,24 @@ struct GnomeSharedState {
 }
 
 impl GnomeSharedState {
-    fn enqueue_bindings(&self, token: u64) -> bool {
+    fn enqueue_bindings(&mut self, token: u64) -> bool {
         let (Some((_, tx)), Some((mode, keymap))) = (&self.outbound, &self.cache.active_bindings)
         else {
             return false;
         };
-        tx.0.try_send(Outbound::Bindings {
+        let Ok(slot) = tx.0.try_reserve() else {
+            return false;
+        };
+        // The writer can run concurrently: revoke after successful reservation
+        // but before the newer binding frame becomes visible.
+        self.binding_replay.revoke();
+        slot.send(Outbound::Bindings {
             token,
             mode: mode.clone(),
             keymap: Arc::clone(keymap),
             use_physical: self.cache.runtime_config.use_physical_preset,
-        })
-        .is_ok()
+        });
+        true
     }
 
     fn replay(&mut self) {
@@ -1201,6 +1219,7 @@ impl Drop for GnomeClientLease {
             g.ready = false;
             g.configure_tracker.clear();
             g.pending_restore.clear();
+            g.binding_replay.revoke();
             g.binding_replay = BindingReplay::default();
             std::mem::take(&mut g.pending_rpcs)
         };
@@ -1553,12 +1572,9 @@ fn handle_gnome_incoming_msg(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .binding_replay
-                    .consume(token, &mode);
-                if current && !ok && mode != "main" {
-                    (sink)(PlatformEvent::TrayAction {
-                        action: TrayAction::ExitModeToMain,
-                        at: now,
-                    });
+                    .consume(token, &mode, ok);
+                if let Some(permit) = current {
+                    (sink)(PlatformEvent::GnomeBindingReplayFailed { permit, at: now });
                 }
             } else if let Some(cmd_tok) = take_pending_rpc(shared, token) {
                 let result = if ok {
