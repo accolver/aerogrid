@@ -53,12 +53,20 @@ EOF
 gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
 gsettings set org.gnome.desktop.interface enable-animations false
 outputs=(--virtual-monitor 1280x800)
-if [[ ${AEROGRID_MIXED:-0} == 1 ]]; then
+if [[ ${AEROGRID_MIXED:-0} != 0 ]]; then
+    case "$AEROGRID_MIXED" in
+        1|occupied|pending) ;;
+        *) echo "AEROGRID_MIXED must be 0, 1, occupied or pending" >&2; exit 2 ;;
+    esac
     gsettings set org.gnome.mutter experimental-features "['scale-monitor-framebuffer']"
     outputs+=(--virtual-monitor 2560x1600)
 fi
 gnome-shell --version
-gnome-shell --wayland --no-x11 --headless "${outputs[@]}" --wayland-display aerogrid-test \
+debug=()
+if [[ ${AEROGRID_MIXED:-0} == pending ]]; then
+    debug=(WAYLAND_DEBUG=server)
+fi
+env "${debug[@]}" gnome-shell --wayland --no-x11 --headless "${outputs[@]}" --wayland-display aerogrid-test \
     >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
 else
     observer="$XDG_DATA_HOME/kwin/scripts/ag-observer"

@@ -370,12 +370,22 @@ export default class AeroGridGnomeBridge extends Extension {
                 pointer: { x: Math.round(px), y: Math.round(py) },
             });
         });
-        this._connectSignal(Main.layoutManager, 'monitors-changed', () => {
-            this._send({
-                type: 'MonitorsChanged',
-                monitors: extractGnomeMonitors(global, Main.layoutManager),
-            });
-        });
+        // Mutter can publish the panel's new strut after monitors-changed.
+        // Ignore duplicate work-area signals: a topology event cancels a drag.
+        const updateMonitors = () => {
+            if (!this._connection || this._destroyed) {
+                return;
+            }
+            const monitors = extractGnomeMonitors(global, Main.layoutManager);
+            const signature = JSON.stringify(monitors);
+            if (signature === this._monitorSignature) {
+                return;
+            }
+            this._monitorSignature = signature;
+            this._send({ type: 'MonitorsChanged', monitors });
+        };
+        this._connectSignal(Main.layoutManager, 'monitors-changed', updateMonitors);
+        this._connectSignal(global.display, 'workareas-changed', updateMonitors);
         this._connectSignal(global.workspace_manager, 'active-workspace-changed', () => {
             if (!this._wmActive) {
                 return;
@@ -662,11 +672,13 @@ export default class AeroGridGnomeBridge extends Extension {
         for (const entry of this._trackedWindows.values()) {
             windows.push(extractGnomeWindowSnapshot(entry.win, Meta));
         }
+        const monitors = extractGnomeMonitors(global, Main.layoutManager);
+        this._monitorSignature = JSON.stringify(monitors);
         this._send({
             type: 'Hello',
             protocol_version: 1,
             gnome_shell_version: Config.PACKAGE_VERSION,
-            monitors: extractGnomeMonitors(global, Main.layoutManager),
+            monitors,
             windows,
             is_reconnect: true,
         });
@@ -765,6 +777,8 @@ export default class AeroGridGnomeBridge extends Extension {
         if (this._writeQueue.length >= 256) {
             // Bounded outbound queue (`AGENTS.md §5.2`).
             this._writeQueue.shift();
+            // The evicted frame may have carried the latest monitor snapshot.
+            this._monitorSignature = null;
         }
         this._writeQueue.push(new GLib.Bytes(bytes));
         if (!this._writing) {
@@ -857,11 +871,13 @@ export default class AeroGridGnomeBridge extends Extension {
                     windows.push(extractGnomeWindowSnapshot(entry.win, Meta));
                 }
                 // `is_reconnect: false` so Rust does NOT reset active bindings/modal grabs (`R1-M7`).
+                const monitors = extractGnomeMonitors(global, Main.layoutManager);
+                this._monitorSignature = JSON.stringify(monitors);
                 this._send({
                     type: 'Hello',
                     protocol_version: 1,
                     gnome_shell_version: Config.PACKAGE_VERSION,
-                    monitors: extractGnomeMonitors(global, Main.layoutManager),
+                    monitors,
                     windows,
                     is_reconnect: false,
                 });

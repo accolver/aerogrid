@@ -77,7 +77,8 @@ def run(work, daemon, cli, fixture_cmd):
                     or os.environ.get("WAYLAND_DISPLAY") != "aerogrid-test"):
         raise RuntimeError("bridge lifecycle requires the private compositor runner")
     outputs = None
-    if not mac and not kde and os.environ.get("AEROGRID_MIXED") == "1":
+    mixed = os.environ.get("AEROGRID_MIXED")
+    if not mac and not kde and mixed in ("1", "occupied", "pending"):
         from mutter import VirtualOutputs
         outputs = VirtualOutputs(int(os.environ["AEROGRID_SHELL_PID"]))
         outputs.configure(False)
@@ -233,6 +234,13 @@ outer.bottom = 8
                 outputs.configure(True)
                 wait("daemon sees two monitors", lambda: query("list-monitors", "--count") == "2", children)
                 wait("two displays with original tiles", lambda: stable_on_primary(2), children)
+                if mixed in ("occupied", "pending"):
+                    from mutter import occupied
+                    close(subscriber)
+                    children.remove(subscriber)
+                    return occupied(outputs, snapshot, query, wait, children, manager, wal,
+                                    fixture, other, current, ids[str(handles[current])],
+                                    pending=mixed == "pending")
                 outputs.configure(False)
                 wait("original tiles after disabling 2x output",
                      lambda: connected() and stable_on_primary(1), children)

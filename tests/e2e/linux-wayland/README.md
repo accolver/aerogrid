@@ -26,6 +26,8 @@ This directory provides reproducible headless verification for `aero-backend-lin
    bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_MIXED=occupied bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_MIXED=pending bash tests/e2e/linux-wayland/run-compositor.sh gnome
    ```
    Requires GNOME Shell, Mesa software rendering, D-Bus, Python GI and GTK 3.
    The Qt run requires `python3-pyqt6` and `qt6-wayland` on either compositor.
@@ -75,11 +77,37 @@ observer remains enabled. This exercises bridge reload, not screen lock.
 
 The Debian GNOME GTK job requests 1280×800 at 1× and 2560×1600 at 2×.
 It uses temporary Mutter configurations addressed to the verified private
-Shell process. The pair stays on the primary while the second output is
+Shell process. In `AEROGRID_MIXED=1` the pair stays on the primary while the second output is
 enabled and disabled. Recovery runs with that output disabled, followed by
-re-enabling it after daemon death. Disabling a logical output does not test
-physical connector removal, daemon layout on the 2× panel or migration of
-windows from a removed panel.
+re-enabling it after daemon death.
+
+`AEROGRID_MIXED=occupied` moves the unfocused window to the 2× output.
+It switches primary from 1× to 2× and back without changing logical origins.
+For each primary, two fresh compositor observations must agree with the
+daemon's monitor and window assignments, including exact 8-point outer gaps
+inside each current work area. Disabling the occupied 2× output must move
+its workspace to the survivor, hide and journal only that window, and leave
+the visible control in place. After `SIGKILL`, both original native IDs must
+be unminimized and fully on-screen before and after re-enabling the output.
+
+`AEROGRID_MIXED=pending` pauses the owned fixture process before moving
+one window. The CLI must report the move to 2×, and the private compositor's
+`WAYLAND_DEBUG=server` trace must show a new `xdg_toplevel.configure` for
+the target size on the fixture surface identified by its unique title.
+A fresh native sample must still show the previous size. The test disables that output and verifies
+workspace reassignment before resuming the fixture. It then checks the same
+single-window journal, crash recovery and reconnect conditions. This tests
+an outstanding client resize without assuming a particular protocol serial.
+
+**Regression evidence (#28):** On GNOME 48.7 with `ab2078c`, making 2×
+primary moved the panel but left both GTK windows at `x=8`. The bridge now
+reports the subsequent work-area change. On the same virtual displays the
+control and moved window changed from `(8,40,1264,752)` and `(1288,8,1264,784)`
+to `(8,8,1264,784)` and `(1288,40,1264,752)`, then back. The recovered
+window was at `(8,32,1264,768)` on the surviving output; the control stayed
+at `(8,40,1264,752)`. These are logical coordinates from the independent
+Shell observer. Both the occupied and pending scenarios passed locally with
+GTK 3.24.49 and Qt 6.8.2. Logical disable is not physical connector removal.
 
 ### Local matrix (Linux x86-64, production binaries built from `2c2512c`)
 
@@ -94,7 +122,7 @@ commands above, not hosted workflow results.
 | GNOME Shell 46 | Hosted job configured | Hosted job configured | Ubuntu 24.04 was not run locally. |
 
 The mixed-output run observed logical positions `(0,0)` and `(1280,0)`
-at 1× and 2× respectively. Other compositor releases, primary reassignment,
+at 1× and 2× respectively. Other compositor releases,
 physical hotplug, screen lock, suspend and browser/IDE interactions remain
 separate validation tasks ([#28](https://github.com/accolver/aerogrid/issues/28),
 [#29](https://github.com/accolver/aerogrid/issues/29),
