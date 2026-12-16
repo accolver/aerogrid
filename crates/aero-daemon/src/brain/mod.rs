@@ -1823,7 +1823,12 @@ impl DaemonBrain {
             }
             self.last_dispatched_rects.clear();
         }
-        self.emit_layout_plan();
+        if !self.enabled && !self.pending_x11_shows.is_empty() {
+            // Old-epoch receipts can no longer release the restore journal.
+            self.emit_enable_off_unhide_plan();
+        } else {
+            self.emit_layout_plan();
+        }
         self.publish_state_diff_events();
     }
 
@@ -4731,8 +4736,9 @@ impl DaemonBrain {
                 }
             }
             for op in &plan.hides {
-                self.pending_x11_shows.remove(&op.handle);
-                let retry = self.pending_x11_hides.contains_key(&op.handle);
+                // A superseded show may never have mapped the previously hidden client.
+                let retry = self.pending_x11_shows.remove(&op.handle).is_some()
+                    || self.pending_x11_hides.contains_key(&op.handle);
                 self.pending_x11_hides.insert(op.handle, (op.tx_gen, retry));
             }
         }

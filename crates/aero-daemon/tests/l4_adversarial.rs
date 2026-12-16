@@ -573,8 +573,7 @@ async fn x11_focus_only_replacement_must_not_lose_unhide() {
     );
 }
 
-#[tokio::test]
-async fn x11_disable_restores_an_unstarted_show() {
+async fn x11_with_confirmed_hide() -> L4Harness {
     let mut h =
         L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
     let tile = PlatformWindowHandle(10);
@@ -585,6 +584,7 @@ async fn x11_disable_restores_an_unstarted_show() {
         .take_pending_async_plans()
         .pop()
         .unwrap_or_else(|| panic!("missing setup"));
+    let tx_gen = setup.plan.hides[0].tx_gen;
     assert_eq!(
         Arc::clone(&h.coordinator)
             .execute_plan_async(setup.plan, setup.monitors, setup.now_ms)
@@ -592,6 +592,112 @@ async fn x11_disable_restores_an_unstarted_show() {
         []
     );
     assert!(h.backend.is_hidden(tile));
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Hidden {
+            handle: tile,
+            tx_gen,
+        },
+        at,
+    });
+    h.brain.drain_all(at);
+    h
+}
+
+#[tokio::test]
+async fn x11_failed_rehide_after_cancelled_show_retains_restore_ownership() {
+    let mut h = x11_with_confirmed_hide().await;
+    let tile = PlatformWindowHandle(10);
+    h.run_ipc_sync(&["workspace", "1"]);
+    h.run_ipc_sync(&["workspace", "2"]);
+    h.wal.fail_next_writes(1, "disk full");
+    let mut failed = false;
+    for packet in h.brain.take_pending_async_plans() {
+        for outcome in Arc::clone(&h.coordinator)
+            .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+            .await
+        {
+            assert!(matches!(outcome, ApplyOutcome::WalFailed { .. }));
+            failed = true;
+            let at = h.clock.advance_ms(1);
+            h.brain
+                .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+            h.brain.drain_all(at);
+        }
+    }
+    assert!(failed && h.backend.is_hidden(tile));
+    h.run_ipc_sync(&["enable", "off"]);
+    for packet in h.brain.take_pending_async_plans() {
+        assert_eq!(
+            Arc::clone(&h.coordinator)
+                .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+                .await,
+            []
+        );
+    }
+    assert!(!h.backend.is_hidden(tile));
+}
+
+#[tokio::test]
+async fn x11_disabled_topology_renews_restore_evidence() {
+    let mut h = x11_with_confirmed_hide().await;
+    h.run_ipc_sync(&["enable", "off"]);
+    let old = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing restore"));
+    let previous = old.plan.show_and_move[0].clone();
+    assert_eq!(
+        Arc::clone(&h.coordinator)
+            .execute_plan_async(old.plan, old.monitors, old.now_ms)
+            .await,
+        []
+    );
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 10,
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let new = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing renewed restore"));
+    let current = new.plan.show_and_move[0].clone();
+    assert!(current.topology_epoch > previous.topology_epoch);
+    assert_eq!(
+        Arc::clone(&h.coordinator)
+            .execute_plan_async(new.plan, new.monitors, new.now_ms)
+            .await,
+        []
+    );
+    for (op, remaining) in [(previous, 1), (current, 0)] {
+        h.brain.push_platform_event(PlatformEvent::X11Viewable {
+            handle: op.handle,
+            tx_gen: op.tx_gen,
+            topology_epoch: op.topology_epoch,
+            pid: 100,
+            start: 1100,
+        });
+        h.brain.drain_all(h.clock.advance_ms(1));
+        for op in h.brain.take_pending_coordinator_ops() {
+            if let aero_daemon::PendingCoordinatorOp::ConfirmShow(receipt) = op {
+                Arc::clone(&h.coordinator).confirm_show_async(receipt).await;
+            }
+        }
+        assert_eq!(
+            h.wal.latest().map(|d| d.payload.entries.len()),
+            Some(remaining)
+        );
+    }
+}
+
+#[tokio::test]
+async fn x11_disable_restores_an_unstarted_show() {
+    let mut h = x11_with_confirmed_hide().await;
+    let tile = PlatformWindowHandle(10);
     h.run_ipc_sync(&["workspace", "1"]);
     h.run_ipc_sync(&["enable", "off"]);
     let plans = h.brain.take_pending_async_plans();
