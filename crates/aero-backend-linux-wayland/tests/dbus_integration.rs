@@ -841,9 +841,12 @@ except (BrokenPipeError, ConnectionResetError):
     drop(write_half);
     drop(reader);
     wait_until(Duration::from_secs(2), || {
-        events.lock().unwrap().iter().any(|event| matches!(event,
-            PlatformEvent::BridgeReconnected { gnome: Some(snapshot), .. } if snapshot.epoch == 2))
-    }).await;
+        events.lock().unwrap().iter().any(|event| {
+            matches!(event,
+            PlatformEvent::BridgeReconnected { gnome: Some(snapshot), .. } if snapshot.epoch == 2)
+        })
+    })
+    .await;
     // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
     let before_eof = events.lock().unwrap().len();
     drop(next);
