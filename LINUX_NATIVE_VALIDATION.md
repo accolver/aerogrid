@@ -19,6 +19,11 @@ These checks used separate PR heads, not a single release artifact.
   A later [minimize race](https://github.com/accolver/aerogrid/issues/136)
   did not recur in 32 ordinary reruns. A deterministic Xvfb test used a sibling
   configure to confirm that a stale show restored a client after minimize.
+  The isolated `b1cb79f` follow-up also reproduced a dock reclassification
+  bypass and [false focus receipt](https://github.com/accolver/aerogrid/issues/146#issuecomment-7782240981).
+  All 15 reversal controls passed after the fixes. A separate
+  [drag cancellation](https://github.com/accolver/aerogrid/issues/149)
+  finding requires a held-button test on both failure and success.
 - **Wayland:** [GNOME 48 at `b4e09e6`](https://github.com/accolver/aerogrid/actions/runs/49835575202/job/153554976141)
   passed 1× → 2× → 1× primary changes, removal of an occupied virtual output,
   an outstanding client configure and crash recovery. GNOME 46 and KWin
@@ -71,6 +76,11 @@ These checks used separate PR heads, not a single release artifact.
   journal was captured. The timeout did not recur in 19 private lifecycles
   or either hosted KWin job at `9e2f734`; an induced failure verified capture
   before CLI queries.
+  [Combined `163bb9d`](https://github.com/accolver/aerogrid/issues/124#issuecomment-7782374451)
+  passed eight private KWin configure tests on Rust 1.85. Fresh and
+  pre-existing GTK clients on KWin 6.3.6 passed re-hide and SIGKILL recovery.
+  The first launch used a GNOME-only root without `kwin_wayland`; the
+  successful runs used the extracted KWin runtime.
 - **Two-window release benchmark:** [408 transitions at `79ef5e2`](https://github.com/accolver/aerogrid/issues/32#issuecomment-7779116624)
   included warmups. Worst-direction CLI p95 was 1.369 ms on GNOME 48.7
   and 1.744 ms on KWin 6.3.6. Peak sampled private memory was 8,204 and
@@ -85,6 +95,14 @@ These checks used separate PR heads, not a single release artifact.
   with stable focus. CLI p95 was 1.323 ms entering workspace 2 and 1.385 ms
   returning to workspace 1 (100 timed switches each). The 100 ms observer
   samples provide upper bounds only.
+  On KWin 6.3.6, `0edcfd5` preserved focus across 102 round trips in
+  each launch mode. [Pre-mapped CLI p95](https://github.com/accolver/aerogrid/issues/147)
+  missed the 5 ms budget in both directions (6.976/8.606 ms), despite
+  1.728/2.135 ms after concurrent launch. These timings are from a shared host.
+  Combined `dbeb088` passed both native recovery scenarios and concurrent
+  launch with 50 exact tiles. CLI p95 was 1.918/2.079 ms, peak sampled private
+  memory 10,072 KiB and idle CPU zero ticks over 60 seconds. This run did
+  not inject nested minimize notifications or refused activation (#150, #151).
 - **Applications:** [#87](https://github.com/accolver/aerogrid/pull/87) ran
   Firefox ESR four times on private Xvfb, including tab detachment. Hosted
   [Google Chrome 158](https://github.com/accolver/aerogrid/actions/runs/49836545338)
