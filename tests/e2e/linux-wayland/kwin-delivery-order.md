@@ -72,3 +72,26 @@ The 1,000-run smoke, four JavaScript cases, 19 Wayland library tests and
 six private-bus integration cases passed. ESLint, shexli and the dynamic-link
 audit passed. `qmllint` and `kwin_wayland` were unavailable locally; native
 adoption and SIGKILL restoration still require the hosted KWin scenarios.
+
+## Lost drag boundaries (#83)
+
+On `956237d`, `node --test tests/e2e/linux-wayland/kwin-retry.test.mjs`
+failed three cases: after queue eviction, four failed sends, or a rejected
+push, the next hotkey escaped before a snapshot. The repaired script
+waits for the current poll to complete (up to the 12-second server heartbeat),
+then sends a fresh floor and snapshot. It blocks pushes through acceptance.
+Another loss during capture requests another snapshot. Repeated failure
+of ordinary frame feedback does not trigger a snapshot.
+
+Independent review also found that an empty poll reply released queued
+events. The regression failed through the actual QML callback before the fix.
+Empty, malformed and invalid envelopes now take the reconnect path.
+
+After the fix, 10/10 QML JavaScript tests and 9/9 private-bus `delivery_tests`
+passed. `only_a_fresh_same_script_floor_cancels_the_live_grab` verifies
+that a stale floor leaves the first grab intact, a valid floor cancels the
+second even with its window still live, and a third grab completes. Neither
+the abandoned end nor a later copy above the new floor produces a drop.
+The six integration cases, ESLint, shexli and dynamic-link audit passed.
+The isolated compositor runner stopped at missing `kwin_wayland`; hosted
+KWin validation remains pending.

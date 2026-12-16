@@ -219,6 +219,63 @@ async fn lost_batch_reply_does_not_reconcile_a_drag_twice() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn only_a_fresh_same_script_floor_cancels_the_live_grab() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let (_backend, proxy) = start(&bus, Arc::new(move |ev| log.lock().unwrap().push(ev))).await;
+        let rect = aero_platform::Rect::new(7, 8, 300, 200);
+        let reconnect = async |floor: u64| {
+            let req = json!({"bridge_id":"one", "batch_floor":floor, "monitors":[], "windows":[{
+                "internal_id":"a", "pid":42, "resource_class":"konsole",
+                "normal_window":true, "frame":rect
+            }]});
+            proxy
+                .call::<_, _, String>("PollCommands", &(req.to_string(),))
+                .await
+        };
+        let first: KWinPollResponse = serde_json::from_str(&reconnect(1).await.unwrap()).unwrap();
+        let gesture = async |seq: u64, id: u64, kind: &str| {
+            let raw = json!({"bridge_id":"one", "daemon_epoch":first.daemon_epoch, "batch_seq":seq,
+                "events":[{"type":kind,"internal_id":"a","gesture_id":id,"final_rect":rect}]});
+            proxy
+                .call::<_, _, bool>("PushEventBatch", &(raw.to_string(),))
+                .await
+                .unwrap()
+        };
+        assert!(gesture(2, 1, "UserDragStarted").await);
+        assert!(reconnect(2).await.is_err());
+        assert!(gesture(3, 1, "UserDragEnded").await);
+        assert!(gesture(4, 2, "UserDragStarted").await);
+        // Sequence 5 is the abandoned end. The new snapshot must cancel
+        // manipulation even if the window stays live and its end arrives late.
+        reconnect(6).await.unwrap();
+        assert!(!gesture(5, 2, "UserDragEnded").await);
+        assert!(gesture(7, 2, "UserDragEnded").await);
+        assert!(gesture(8, 3, "UserDragStarted").await);
+        assert!(gesture(9, 3, "UserDragEnded").await);
+        let log = events.lock().unwrap();
+        assert!(
+            matches!(log.as_slice(), [
+            PlatformEvent::BridgeReconnected { live_windows: first, .. },
+            PlatformEvent::UserDragStarted { handle: start, .. },
+            PlatformEvent::UserDragEnded { handle: end, .. },
+            PlatformEvent::UserDragStarted { handle: cancelled, .. },
+            PlatformEvent::BridgeReconnected { live_windows: next, .. },
+            PlatformEvent::UserDragStarted { handle: fresh, .. },
+            PlatformEvent::UserDragEnded { handle: drop_handle, .. }
+        ] if first.len() == 1 && next.len() == 1 && first[0].handle == *start
+            && next[0].handle == *start && start == end && end == cancelled
+            && cancelled == fresh && fresh == drop_handle),
+            "{log:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
 async fn unseen_ack(count: u64) {
     let bus = PrivateDbus::start().await;
     let (backend, proxy) = start(&bus, Arc::new(|_| {})).await;

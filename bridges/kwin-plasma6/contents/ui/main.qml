@@ -29,6 +29,8 @@ Item {
     property double batchSerial: 0
     property double snapshotFloor: 0
     property string inFlightBatch: ""
+    property bool inFlightGrabRisk: false
+    property bool reconcilePending: false
     property int pushFailCount: 0
     property var pendingEvents: []
     property double gestureSerial: 0
@@ -55,33 +57,38 @@ Item {
 
         onFinished: (replyArgs) => {
             root.pollInFlight = false;
-            disconnectRestoreTimer.stop();
-            root.connected = true;
-
-            if (replyArgs && replyArgs.length > 0 && typeof replyArgs[0] === "string") {
+            let envelope = null;
+            if (replyArgs && typeof replyArgs[0] === "string") {
                 try {
-                    const envelope = JSON.parse(replyArgs[0]);
-                    if (envelope.superseded) {
-                        root.connected = false;
-                        reconnectTimer.start();
-                        return;
-                    }
-                    root.handlePollEnvelope(envelope);
+                    envelope = JSON.parse(replyArgs[0]);
                 } catch (err) {
                     console.warn("AeroGrid KWin bridge failed to parse PollCommands JSON:", err);
                 }
             }
+            // A transport success alone does not acknowledge a snapshot.
+            if (!envelope || !Number.isSafeInteger(envelope.daemon_epoch) || envelope.daemon_epoch <= 0 ||
+                    !Number.isSafeInteger(envelope.seq) || envelope.seq < 0 ||
+                    typeof envelope.superseded !== "boolean" || typeof envelope.resync_required !== "boolean" ||
+                    !Array.isArray(envelope.commands)) {
+                root.pollFailed();
+                return;
+            }
+            disconnectRestoreTimer.stop();
+            if (envelope.superseded) {
+                root.connected = false;
+                reconnectTimer.start();
+                return;
+            }
+            root.connected = true;
+            try {
+                root.handlePollEnvelope(envelope);
+            } catch (err) {
+                console.warn("AeroGrid KWin bridge failed to process PollCommands:", err);
+            }
             Qt.callLater(root.startPoll);
         }
 
-        onFailed: () => {
-            root.pollInFlight = false;
-            root.connected = false;
-            if (!disconnectRestoreTimer.running) {
-                disconnectRestoreTimer.start();
-            }
-            reconnectTimer.start();
-        }
+        onFailed: () => root.pollFailed()
     }
 
     KWin.DBusCall {
@@ -91,8 +98,12 @@ Item {
         dbusInterface: "org.aerospace_rs.KWinBridge"
         method: "PushEventBatch"
 
-        onFinished: () => {
+        onFinished: (replyArgs) => {
             root.pushInFlight = false;
+            if (root.inFlightGrabRisk && replyArgs && replyArgs[0] === false) {
+                root.reconcilePending = true;
+            }
+            root.inFlightGrabRisk = false;
             root.inFlightBatch = "";
             root.pushFailCount = 0;
             if (root.pendingEvents.length > 0) {
@@ -104,9 +115,13 @@ Item {
             root.pushInFlight = false;
             // A lost reply may follow successful delivery. Keep the exact
             // serialized payload separate from events queued during the call.
-            if (root.connected && root.inFlightBatch.length > 0 && root.pushFailCount < 3) {
+            if (root.connected && !root.reconcilePending && root.inFlightBatch.length > 0 && root.pushFailCount < 3) {
                 root.pushFailCount++;
             } else {
+                if (root.inFlightGrabRisk) {
+                    root.reconcilePending = true;
+                }
+                root.inFlightGrabRisk = false;
                 root.inFlightBatch = "";
                 root.pushFailCount = 0;
             }
@@ -318,7 +333,7 @@ Item {
         }
 
         function onWindowRemoved(win) {
-            if (!win || !win.internalId) {
+            if (!win || !win.internalId || win.internalWindow) {
                 return;
             }
             const id = String(win.internalId);
@@ -716,6 +731,15 @@ Item {
         }
     }
 
+    function pollFailed() {
+        root.pollInFlight = false;
+        root.connected = false;
+        if (!disconnectRestoreTimer.running) {
+            disconnectRestoreTimer.start();
+        }
+        reconnectTimer.start();
+    }
+
     function startPoll() {
         if (root.pollInFlight) {
             return;
@@ -726,7 +750,11 @@ Item {
             daemon_epoch: root.daemonEpoch,
             last_ack_seq: root.lastAckSeq
         };
-        if (!root.connected) {
+        if (!root.connected || root.reconcilePending) {
+            // The existing poll cycle owns recovery. Do not let a newer
+            // push race ahead of the snapshot and invalidate its floor.
+            root.connected = false;
+            root.reconcilePending = false;
             // Reserve a unique fence, even for consecutive snapshots. Any
             // outstanding push still owns its D-Bus slot until its callback.
             root.snapshotFloor = ++root.batchSerial;
@@ -737,6 +765,7 @@ Item {
             root.preModalWindow = null;
             root.closeModalOverlay();
             root.inFlightBatch = "";
+            root.inFlightGrabRisk = false;
             root.pushFailCount = 0;
             root.pendingEvents = [];
             req.monitors = root.snapshotMonitors();
@@ -754,9 +783,20 @@ Item {
         pollCall.call();
     }
 
+    function affectsGrab(ev) {
+        return ev.type === "UserDragStarted" || ev.type === "UserDragEnded" ||
+            ev.type === "WindowDestroyed";
+    }
+
     function queueEvent(ev) {
+        if (root.reconcilePending) {
+            return;
+        }
         if (root.pendingEvents.length >= 2048) {
-            root.pendingEvents.shift();
+            if (root.affectsGrab(root.pendingEvents.shift())) {
+                root.reconcilePending = true;
+                return;
+            }
         }
         root.pendingEvents.push(ev);
         if (!eventBatchTimer.running) {
@@ -765,16 +805,18 @@ Item {
     }
 
     function flushEvents() {
-        if (!root.connected || root.daemonEpoch === 0 ||
+        if (!root.connected || root.reconcilePending || root.daemonEpoch === 0 ||
                 root.pushInFlight || (!root.inFlightBatch && root.pendingEvents.length === 0)) {
             return;
         }
         if (!root.inFlightBatch) {
+            const events = root.pendingEvents.splice(0, 256);
+            root.inFlightGrabRisk = events.some(root.affectsGrab);
             root.inFlightBatch = JSON.stringify({
                 bridge_id: root.bridgeId,
                 daemon_epoch: root.daemonEpoch,
                 batch_seq: ++root.batchSerial,
-                events: root.pendingEvents.splice(0, 256)
+                events: events
             });
         }
         root.pushInFlight = true;
@@ -810,6 +852,7 @@ Item {
                 // Snapshot capture already fenced the old queue. Preserve
                 // events observed since then, including newly mapped windows.
                 root.inFlightBatch = "";
+                root.inFlightGrabRisk = false;
                 root.pushFailCount = 0;
                 root.lastAckSeq = 0;
             }
