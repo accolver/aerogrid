@@ -10,7 +10,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,63 +44,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, Value};
-use zbus::{Connection, Proxy, connection, interface};
+use zbus::{Proxy, interface};
 
-struct PrivateDbus {
-    _dir: tempfile::TempDir,
-    address: String,
-    child: Child,
-}
-
-impl PrivateDbus {
-    async fn start() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("session-bus.sock");
-        let address = format!("unix:path={}", sock.display());
-        let child = Command::new("dbus-daemon")
-            .args([
-                "--session",
-                "--nofork",
-                "--nopidfile",
-                &format!("--address={address}"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("dbus-daemon must be installed to run live Wayland D-Bus tests");
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !sock.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "dbus-daemon failed to bind {}",
-                sock.display()
-            );
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        Self {
-            _dir: dir,
-            address,
-            child,
-        }
-    }
-
-    async fn connect(&self) -> Connection {
-        connection::Builder::address(self.address.as_str())
-            .expect("valid D-Bus address")
-            .build()
-            .await
-            .expect("connect to private dbus-daemon")
-    }
-}
-
-impl Drop for PrivateDbus {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+mod support;
+use support::PrivateDbus;
 
 fn sample_monitor() -> WaylandMonitorWire {
     WaylandMonitorWire {
@@ -824,27 +771,29 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     .unwrap();
     let p1_proxy = proxy.clone();
     let p1_json = poll_req_json.clone();
-    let poll1 = tokio::spawn(async move {
+    let mut poll1 = tokio::spawn(async move {
         p1_proxy
             .call::<_, _, String>("PollCommands", &(p1_json,))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
-
-    // Launch Poll 2 concurrently while Poll 1 is parked -> Poll 1 MUST immediately wake as
-    // `superseded: true` with ZERO commands (never stealing Poll 2's commands!)!
+    // Authentication can finish in either order. Wait for the superseded
+    // reply before dispatching a command to the remaining poll.
     let p2_proxy = proxy.clone();
     let p2_json = poll_req_json.clone();
-    let poll2 = tokio::spawn(async move {
+    let mut poll2 = tokio::spawn(async move {
         p2_proxy
             .call::<_, _, String>("PollCommands", &(p2_json,))
             .await
     });
-    let p1_res = tokio::time::timeout(Duration::from_millis(500), poll1)
-        .await
-        .expect("poll1 must wake immediately upon supersession by poll2")
-        .unwrap()
-        .expect("poll1 ok");
+    let (superseded, pending) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::select! {
+            reply = &mut poll1 => (reply, poll2),
+            reply = &mut poll2 => (reply, poll1),
+        }
+    })
+    .await
+    .expect("one poll must wake immediately upon supersession");
+    let p1_res = superseded.unwrap().expect("superseded poll");
     let p1_env: KWinPollResponse = serde_json::from_str(&p1_res).unwrap();
     assert!(p1_env.superseded, "poll1 MUST report superseded=true");
     assert!(
@@ -870,7 +819,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             raise: true,
         }),
     );
-    let p2_res = tokio::time::timeout(Duration::from_millis(500), poll2)
+    let p2_res = tokio::time::timeout(Duration::from_millis(500), pending)
         .await
         .expect("poll2 must wake immediately on command push")
         .unwrap()
