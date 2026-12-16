@@ -67,6 +67,9 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/bridge-tools" --ignore-scripts --no-audit --no-fund eslint@9.39.5
           export PATH="$RUNNER_TEMP/bridge-tools/node_modules/.bin:$PATH"
           bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh
+      - name: Replay GNOME gesture failure diagnostics
+        if: matrix.desktop == 'gnome'
+        run: python3 -B tests/e2e/test_gnome_failure.py
       - name: Run native Wayland clients and verify Shell crash restoration
         if: matrix.desktop == 'gnome'
         run: |

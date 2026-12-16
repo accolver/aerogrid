@@ -77,6 +77,16 @@ This directory provides reproducible headless verification for `aero-backend-lin
    `after_queries` is for comparison only. Missing or unreadable sources are
    reported separately. No diagnostic observation can satisfy a test assertion.
 
+   For GTK gestures (#139), `gesture.expected` identifies the pending native
+   window, aim point and command serial before button-down. `gesture.probes`
+   keeps the last eight distinct observer ticks read while aiming, including
+   stale serials and ticks without two distinct fixture IDs (`fixture_valid`
+   is false). Compare the reactive `hit` and raw window `owner` with
+   `target`, which also requires normal Shell mode and a hidden overview.
+   `native.input` is a separate pre-query sample. Never infer the failed
+   pick from `frames.json` after cleanup. Replay the diagnostic checks with
+   `python3 -B tests/e2e/test_gnome_failure.py`.
+
 4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):
    ```bash
    cargo build --locked --bin aerospaced --bin aerospace
