@@ -54,9 +54,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install GNOME Shell, software renderer and GTK
         if: matrix.desktop == 'gnome'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gnome-shell dbus-daemon libgl1-mesa-dri python3-gi gir1.2-gtk-3.0
+        run: bash .github/scripts/install-ubuntu-packages.sh gnome-shell dbus-daemon libgl1-mesa-dri python3-gi gir1.2-gtk-3.0
       - run: cargo build --locked --bin aerospaced --bin aerospace
       - name: Lint GNOME sources and the installed extension
         if: matrix.desktop == 'gnome'
