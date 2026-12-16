@@ -59,45 +59,8 @@ pub const GNOME_RECOVERY_DBUS_IFACE: &str = "org.aerospace_rs.GnomeBridge";
 /// Bounded outbound command queue to the connected GNOME extension (`AGENTS.md §5.2`).
 const MAX_OUTBOUND_BRIDGE_MSGS: usize = 256;
 
-// Reserve the upper half of JS's exact positive integers for legacy liveness
-// checks. Even an expired reply must never complete an unrelated Brain RPC.
-const PROBE_TOKEN_BASE: u64 = 1 << 52;
-
-#[derive(Default)]
-struct GoneProbes {
-    sequence: u64,
-    pending: BTreeMap<u64, (u64, SimInstant)>,
-}
-
-impl GoneProbes {
-    fn request(&mut self, window_id: u64, now: SimInstant, shared: &Mutex<GnomeSharedState>) {
-        self.pending.retain(|_, (_, deadline)| now < *deadline);
-        if self.pending.len() >= MAX_OUTBOUND_BRIDGE_MSGS
-            || self.pending.values().any(|&(id, _)| id == window_id)
-            || self.sequence >= PROBE_TOKEN_BASE
-        {
-            return;
-        }
-        let token = PROBE_TOKEN_BASE + self.sequence;
-        self.sequence += 1;
-        let msg = DaemonToGnomeBridge::FetchTitles {
-            token,
-            window_ids: vec![window_id],
-        };
-        if shared.lock().is_ok_and(|g| {
-            g.outbound
-                .as_ref()
-                .is_some_and(|(_, tx)| tx.try_send(msg).is_ok())
-        }) {
-            self.pending
-                .insert(token, (window_id, now.saturating_add_us(1_500_000)));
-        }
-    }
-
-    fn cancel(&mut self, window_id: u64) {
-        self.pending.retain(|_, (id, _)| *id != window_id);
-    }
-}
+mod probes;
+use probes::{GoneProbes, PROBE_TOKEN_BASE};
 
 /// Event delivery callback invoked by [`GnomeBackend`].
 pub type WaylandEventSink = Arc<dyn Fn(PlatformEvent) + Send + Sync>;
@@ -843,6 +806,7 @@ async fn run_gnome_accept_loop(
     event_sink: WaylandEventSink,
     clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync>,
 ) {
+    let mut client = tokio::task::JoinSet::new();
     loop {
         let Ok((stream, _addr)) = listener.accept().await else {
             break;
@@ -853,6 +817,9 @@ async fn run_gnome_accept_loop(
             continue;
         }
 
+        // Retire both halves, including any blocked partial write, before
+        // publishing a new epoch. Dropping the accept loop also aborts them.
+        client.shutdown().await;
         let epoch = {
             let mut current = conn_epoch
                 .lock()
@@ -860,8 +827,7 @@ async fn run_gnome_accept_loop(
             *current += 1;
             *current
         };
-        let (out_tx, mut out_rx) =
-            tokio_mpsc::channel::<DaemonToGnomeBridge>(MAX_OUTBOUND_BRIDGE_MSGS);
+        let (out_tx, out_rx) = tokio_mpsc::channel::<DaemonToGnomeBridge>(MAX_OUTBOUND_BRIDGE_MSGS);
         // Fail any orphaned RPCs from the superseded connection immediately (`R1-H6`).
         let superseded_rpcs: Vec<CommandToken> = {
             let mut g = match shared.lock() {
@@ -882,31 +848,12 @@ async fn run_gnome_accept_loop(
             });
         }
 
-        let (read_half, mut write_half) = stream.into_split();
-        let writer_task = tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                let Ok(mut json) = serde_json::to_vec(&msg) else {
-                    continue;
-                };
-                json.push(b'\n');
-                if write_half.write_all(&json).await.is_err() {
-                    break;
-                }
-            }
-        });
-
         let r_shared = Arc::clone(&shared);
         let r_epoch = Arc::clone(&conn_epoch);
         let r_sink = Arc::clone(&event_sink);
         let r_clock = Arc::clone(&clock_now);
-        tokio::spawn(run_gnome_client_reader(
-            read_half,
-            writer_task,
-            epoch,
-            r_shared,
-            r_epoch,
-            r_sink,
-            r_clock,
+        client.spawn(run_gnome_client(
+            stream, out_rx, epoch, r_shared, r_epoch, r_sink, r_clock,
         ));
     }
 }
@@ -966,23 +913,55 @@ fn spawn_gnome_configure_reaper(
     })
 }
 
-async fn run_gnome_client_reader(
-    read_half: tokio::net::unix::OwnedReadHalf,
-    writer_task: JoinHandle<()>,
+async fn run_gnome_client(
+    stream: UnixStream,
+    mut out_rx: tokio_mpsc::Receiver<DaemonToGnomeBridge>,
     epoch: u64,
     r_shared: Arc<Mutex<GnomeSharedState>>,
     r_epoch: Arc<Mutex<u64>>,
     r_sink: WaylandEventSink,
     r_clock: Arc<dyn Fn() -> SimInstant + Send + Sync>,
 ) {
+    let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
-    let mut probes = GoneProbes::default();
+    let probes = GoneProbes::default();
+    // Keep a single writer pinned across reads: neither a probe wakeup nor
+    // inbound traffic may cancel a partial NDJSON frame.
+    let writer = async {
+        loop {
+            let (msg, probe) = tokio::select! {
+                msg = out_rx.recv() => match msg {
+                    Some(msg) => (msg, None),
+                    None => break,
+                },
+                (token, id) = probes.next() => (
+                    DaemonToGnomeBridge::FetchTitles { token, window_ids: vec![id] },
+                    Some(token),
+                ),
+            };
+            let Ok(mut json) = serde_json::to_vec(&msg) else {
+                break;
+            };
+            json.push(b'\n');
+            if write_half.write_all(&json).await.is_err() {
+                break;
+            }
+            if let Some(token) = probe {
+                probes.sent(token);
+            }
+        }
+    };
+    tokio::pin!(writer);
     loop {
         line_buf.clear();
         // Allow up to `MAX_BRIDGE_FRAME_BYTES` JSON body PLUS `\r\n` (`R1-L2`).
         let mut limited = (&mut reader).take((MAX_BRIDGE_FRAME_BYTES as u64) + 3);
-        match limited.read_until(b'\n', &mut line_buf).await {
+        let read = tokio::select! {
+            () = &mut writer => break,
+            read = limited.read_until(b'\n', &mut line_buf) => read,
+        };
+        match read {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 let trimmed_len = line_buf
@@ -1004,12 +983,7 @@ async fn run_gnome_client_reader(
                             break;
                         }
                         handle_gnome_incoming_msg(
-                            msg,
-                            epoch,
-                            &r_shared,
-                            &r_sink,
-                            &r_clock,
-                            &mut probes,
+                            msg, epoch, &r_shared, &r_sink, &r_clock, &probes,
                         );
                     }
                     Err(err) => {
@@ -1021,7 +995,6 @@ async fn run_gnome_client_reader(
         }
     }
 
-    writer_task.abort();
     // Bridge EOF NEVER emits `WindowDestroyed` (`R2-C1`)!
     // Fail only pending in-flight RPC tokens so Brain transactions don't stall for 1.5s.
     let disconnected_at = (r_clock)();
@@ -1065,21 +1038,16 @@ fn handle_gnome_incoming_msg(
     shared: &Arc<Mutex<GnomeSharedState>>,
     sink: &WaylandEventSink,
     clock_now: &Arc<dyn Fn() -> SimInstant + Send + Sync>,
-    probes: &mut GoneProbes,
+    probes: &GoneProbes,
 ) {
     let now = (clock_now)();
     // Older extensions used WindowGone both for absent entries and for
     // exceptions on live windows. Confirm absence without a destructive Hello.
     let msg = match msg {
         GnomeBridgeToDaemon::TitlesResult { token, entries } if token >= PROBE_TOKEN_BASE => {
-            let Some((window_id, deadline)) = probes.pending.remove(&token) else {
+            let Some(window_id) = probes.confirm(token, &entries) else {
                 return;
             };
-            if now >= deadline
-                || !matches!(entries.as_slice(), [entry] if entry.window_id == window_id && entry.title.is_none())
-            {
-                return;
-            }
             GnomeBridgeToDaemon::WindowDestroyed { window_id }
         }
         other => other,
@@ -1091,7 +1059,7 @@ fn handle_gnome_incoming_msg(
             is_reconnect,
             ..
         } => {
-            probes.pending.clear();
+            probes.clear();
             let mon_infos: Vec<_> = monitors
                 .iter()
                 .map(crate::protocol::WaylandMonitorWire::to_monitor_info)
@@ -1358,7 +1326,7 @@ fn handle_gnome_incoming_msg(
             });
         }
         GnomeBridgeToDaemon::WindowGone { window_id, .. } => {
-            probes.request(window_id, now, shared);
+            probes.request(window_id);
         }
         GnomeBridgeToDaemon::FocusApplied {
             focus_gen,

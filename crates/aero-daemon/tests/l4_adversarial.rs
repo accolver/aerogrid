@@ -2390,15 +2390,18 @@ fn geometry_clamp_circuit_breaker_suppresses_loops_and_clears_on_hide_show_and_b
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn gnome_delayed_gone() -> Result<(), Box<dyn std::error::Error>> {
+async fn private_gnome() -> Result<
+    (
+        tokio::process::Child,
+        tempfile::TempDir,
+        Arc<aero_backend_linux_wayland::gnome::GnomeBackend>,
+        tokio::sync::mpsc::Receiver<PlatformEvent>,
+    ),
+    Box<dyn std::error::Error>,
+> {
     use aero_backend_linux_wayland::gnome::{GnomeBackend, GnomeBackendConfig};
-    use aero_backend_linux_wayland::protocol::{
-        DaemonToGnomeBridge, GnomeBridgeToDaemon, GnomeTitleEntryWire,
-    };
-    use aero_platform::{CompiledKeymap, PlatformBackend};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use aero_platform::CompiledKeymap;
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
     let wait = Duration::from_secs(3);
     let mut bus = tokio::process::Command::new("dbus-daemon")
@@ -2427,7 +2430,7 @@ async fn gnome_delayed_gone() -> Result<(), Box<dyn std::error::Error>> {
     cfg.include_system_lock_bus = false;
     conn.request_name(cfg.expected_shell_bus_name.clone())
         .await?;
-    let (tx, mut events) = tokio::sync::mpsc::channel(32);
+    let (tx, events) = tokio::sync::mpsc::channel(32);
     let backend = GnomeBackend::start(
         cfg,
         conn,
@@ -2435,6 +2438,251 @@ async fn gnome_delayed_gone() -> Result<(), Box<dyn std::error::Error>> {
             assert!(tx.try_send(event).is_ok());
         }),
     )?;
+    Ok((bus, dir, backend, events))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gnome_probe_saturation() -> Result<(), Box<dyn std::error::Error>> {
+    gnome_probe_recovery(256).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gnome_probe_expiry() -> Result<(), Box<dyn std::error::Error>> {
+    gnome_probe_recovery(0).await
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
+async fn gnome_probe_recovery(live_count: u64) -> Result<(), Box<dyn std::error::Error>> {
+    use aero_backend_linux_wayland::protocol::{DaemonToGnomeBridge, GnomeBridgeToDaemon};
+    use aero_platform::PlatformBackend;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (_bus, _dir, backend, mut events) = private_gnome().await?;
+    let socket = tokio::net::UnixStream::connect(backend.socket_path()).await?;
+    let (read, mut write) = socket.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
+    h.spawn_window(1, 300, "untitled");
+    h.spawn_window(500, 301, "missing");
+    let show = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::ShowAndMove { ops, .. } => ops
+                .into_iter()
+                .find(|op| op.handle == PlatformWindowHandle(1)),
+            _ => None,
+        })
+        .ok_or("missing unrelated configure")?;
+    let wait = Duration::from_secs(4);
+    let mut reports = String::new();
+    for id in (1..=live_count).chain([500]) {
+        use std::fmt::Write;
+        writeln!(
+            reports,
+            r#"{{"type":"WindowGone","window_id":{id},"tx_gen":1}}"#
+        )?;
+    }
+    // Fence the entire burst before draining replies, so #257 really hits the cap.
+    reports.push_str("{\"type\":\"WindowTitleChanged\",\"window_id\":1,\"title\":\"ready\"}\n");
+    write.write_all(reports.as_bytes()).await?;
+    assert!(matches!(
+        tokio::time::timeout(wait, events.recv()).await?,
+        Some(PlatformEvent::WindowTitleChanged { .. })
+    ));
+    let reply = |token: u64, id: u64, title: &str| {
+        format!(
+            "{{\"type\":\"TitlesResult\",\"token\":{token},\"entries\":[{{\"window_id\":{id},\"title\":{title}}}]}}\n"
+        )
+    };
+    let mut expired = None;
+    for id in (1..=live_count).chain([500]) {
+        let line = tokio::time::timeout(wait, lines.next_line())
+            .await??
+            .ok_or("EOF")?;
+        let DaemonToGnomeBridge::FetchTitles { token, window_ids } = serde_json::from_str(&line)?
+        else {
+            return Err("expected targeted probe".into());
+        };
+        assert_eq!(window_ids, [id]);
+        if id != 500 {
+            write.write_all(reply(token, id, "\"\"").as_bytes()).await?;
+        } else if live_count == 0 {
+            expired = Some(token);
+        } else {
+            backend.dispatch_show_and_move(99, vec![show.clone()]);
+            let command = tokio::time::timeout(wait, lines.next_line())
+                .await??
+                .ok_or("EOF")?;
+            assert!(matches!(
+                serde_json::from_str(&command)?,
+                DaemonToGnomeBridge::ShowAndMove { .. }
+            ));
+            write.write_all(reply(token, id, "null").as_bytes()).await?;
+        }
+    }
+    if let Some(old) = expired {
+        let retry = tokio::time::timeout(wait, lines.next_line()).await;
+        write.write_all(reply(old, 500, "null").as_bytes()).await?;
+        write
+            .write_all(b"{\"type\":\"WindowTitleChanged\",\"window_id\":1,\"title\":\"late\"}\n")
+            .await?;
+        assert!(matches!(
+            tokio::time::timeout(wait, events.recv()).await?,
+            Some(PlatformEvent::WindowTitleChanged { .. })
+        ));
+        let line = retry.map_err(|_| "no retry after expiry")??.ok_or("EOF")?;
+        let DaemonToGnomeBridge::FetchTitles { token, window_ids } = serde_json::from_str(&line)?
+        else {
+            return Err("expected fresh probe".into());
+        };
+        assert_eq!(window_ids, [500]);
+        assert_ne!(old, token);
+        write
+            .write_all(reply(token, 500, "null").as_bytes())
+            .await?;
+    }
+    let event = tokio::time::timeout(wait, events.recv())
+        .await?
+        .ok_or("no retirement")?;
+    assert!(matches!(
+        event,
+        PlatformEvent::WindowDestroyed {
+            handle: PlatformWindowHandle(500),
+            ..
+        }
+    ));
+    h.brain.push_platform_event(event);
+    h.brain.drain_all(h.clock.advance_ms(1));
+    if live_count > 0 {
+        for observed_rect in [Rect::new(0, 0, 20, 20), show.target_rect] {
+            let frame = GnomeBridgeToDaemon::FrameApplied {
+                window_id: 1,
+                tx_gen: show.tx_gen,
+                observed_rect,
+            };
+            write
+                .write_all(format!("{}\n", serde_json::to_string(&frame)?).as_bytes())
+                .await?;
+        }
+        assert!(matches!(tokio::time::timeout(wait, events.recv()).await?,
+            Some(PlatformEvent::ApplyOutcome {outcome: ApplyOutcome::Applied {handle: PlatformWindowHandle(1), tx_gen, observed_rect}, ..})
+            if observed_rect == show.target_rect && tx_gen == show.tx_gen));
+    }
+    assert!(
+        h.brain
+            .world()
+            .window_by_handle(PlatformWindowHandle(500))
+            .is_none()
+    );
+    assert!(
+        h.brain
+            .world()
+            .window_by_handle(PlatformWindowHandle(1))
+            .is_some()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gnome_probe_stall_and_replacement() -> Result<(), Box<dyn std::error::Error>> {
+    use aero_backend_linux_wayland::protocol::DaemonToGnomeBridge;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    use tokio::time::{advance, pause, resume, timeout};
+
+    async fn token(stream: &mut BufReader<UnixStream>) -> Result<u64, Box<dyn std::error::Error>> {
+        let mut line = String::new();
+        timeout(Duration::from_secs(3), stream.read_line(&mut line)).await??;
+        let DaemonToGnomeBridge::FetchTitles { token, window_ids } = serde_json::from_str(&line)?
+        else {
+            return Err("unexpected refresh or command".into());
+        };
+        assert_eq!(window_ids, [7]);
+        Ok(token)
+    }
+
+    let (_bus, _dir, backend, mut events) = private_gnome().await?;
+    let gone = b"{\"type\":\"WindowGone\",\"window_id\":7,\"tx_gen\":1}\n";
+    let reply = |t| {
+        format!(
+            "{{\"type\":\"TitlesResult\",\"token\":{t},\"entries\":[{{\"window_id\":7,\"title\":null}}]}}\n"
+        )
+    };
+    let mut old = BufReader::new(UnixStream::connect(backend.socket_path()).await?);
+    old.write_all(gone).await?;
+    let first = token(&mut old).await?;
+    pause();
+    advance(Duration::from_secs(2)).await;
+    resume();
+    let retry = token(&mut old).await?;
+    assert_ne!(retry, first);
+    // Neither reply was read in time. Only the last late null earns one
+    // fresh query. Keep a partial inbound line across the timer wakeup.
+    let late = reply(first);
+    old.write_all(&late.as_bytes()[..10]).await?;
+    pause();
+    advance(Duration::from_secs(2)).await;
+    resume();
+    old.write_all(&late.as_bytes()[10..]).await?;
+    old.write_all(reply(retry).as_bytes()).await?;
+    let last = token(&mut old).await?;
+    assert_ne!(last, retry);
+    pause();
+    advance(Duration::from_secs(2)).await;
+    resume();
+    old.write_all(reply(last).as_bytes()).await?;
+    old.write_all(b"{\"type\":\"WindowTitleChanged\",\"window_id\":7,\"title\":\"ready\"}\n")
+        .await?;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), events.recv()).await?,
+        Some(PlatformEvent::WindowTitleChanged { .. })
+    ));
+    let mut current = BufReader::new(UnixStream::connect(backend.socket_path()).await?);
+    current.write_all(gone).await?;
+    let fresh = token(&mut current).await?;
+    assert_ne!(fresh, first);
+    assert_eq!(
+        timeout(Duration::from_secs(3), old.read_line(&mut String::new())).await??,
+        0
+    );
+    current.write_all(reply(first).as_bytes()).await?;
+    current
+        .write_all(b"{\"type\":\"WindowTitleChanged\",\"window_id\":7,\"title\":\"new\"}\n")
+        .await?;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), events.recv()).await?,
+        Some(PlatformEvent::WindowTitleChanged { .. })
+    ));
+    current.write_all(reply(fresh).as_bytes()).await?;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), events.recv()).await?,
+        Some(PlatformEvent::WindowDestroyed {
+            handle: PlatformWindowHandle(7),
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn gnome_delayed_gone() -> Result<(), Box<dyn std::error::Error>> {
+    use aero_backend_linux_wayland::protocol::{
+        DaemonToGnomeBridge, GnomeBridgeToDaemon, GnomeTitleEntryWire,
+    };
+    use aero_platform::PlatformBackend;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let wait = Duration::from_secs(3);
+    let (mut bus, _dir, backend, mut events) = private_gnome().await?;
     let socket = tokio::net::UnixStream::connect(backend.socket_path()).await?;
     let (read, mut write) = socket.into_split();
     let mut lines = BufReader::new(read).lines();
