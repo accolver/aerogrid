@@ -4500,6 +4500,7 @@ impl DaemonBrain {
                 tx_gen,
                 topology_epoch: self.topology_epoch,
                 method: HideMethod::X11Unmap,
+                resize_park: None,
                 park_position: None,
                 restore_rect,
             });
@@ -4510,6 +4511,7 @@ impl DaemonBrain {
                 restore_rect,
                 parked_corner_pos: None,
                 hide_method: HideMethod::X11Unmap,
+                parked_size: None,
                 taskbar_removed: false,
             });
         }
@@ -4720,13 +4722,7 @@ impl DaemonBrain {
                     },
                     |p| p.op.restore_rect,
                 );
-                let hide_method = if let Some(p) = prior {
-                    if p.op.method == HideMethod::MacMinimizePending && !p.pending {
-                        continue;
-                    }
-                    p.op.method
-                } else if self.experimental_minimize
-                    && self.profile == TargetProfile::MacOs
+                let oversized = self.profile == TargetProfile::MacOs
                     && matches!(win.placement(), WindowPlacement::Tiling { .. })
                     && self.last_dispatched_rects.contains_key(&handle)
                     && mon_info.work_area.contains_rect(restore_rect)
@@ -4736,12 +4732,18 @@ impl DaemonBrain {
                         m == self.world.workspaces()[ws].monitor()
                             || area.width < restore_rect.width
                             || area.height < restore_rect.height
-                    })
-                {
+                    });
+                let hide_method = if let Some(p) = prior {
+                    if p.op.method == HideMethod::MacMinimizePending && !p.pending {
+                        continue;
+                    }
+                    p.op.method
+                } else if self.experimental_minimize && oversized {
                     HideMethod::MacMinimizePending
                 } else {
                     hide_method
                 };
+                let mut park_size = None;
                 let park_pos = if hide_method == HideMethod::CornerPark {
                     let all_monitors: Vec<MonitorInfo> = self
                         .world
@@ -4756,22 +4758,41 @@ impl DaemonBrain {
                         ),
                         _ => aero_platform::Size::new(restore_rect.width, restore_rect.height),
                     };
-                    Some(
-                        self.backend
-                            .plan_corner_park_position(
-                                mon_info,
-                                &all_monitors,
-                                win_size,
-                                &win.app_id,
-                                prior.is_some_and(|p| p.shrank),
-                            )
-                            .unwrap_or_else(|| {
-                                Point::new(
-                                    mon_info.work_area.right().saturating_sub(1),
-                                    mon_info.work_area.bottom().saturating_sub(1),
+                    let resize = prior.map_or(
+                        oversized && win.manageability == Manageability::Managed,
+                        |p| p.op.resize_park.is_some(),
+                    );
+                    if let Some(target) = resize
+                        .then(|| {
+                            self.backend
+                                .plan_resized_park(&all_monitors, restore_rect, &win.app_id)
+                        })
+                        .flatten()
+                    {
+                        park_size = Some(aero_platform::Size::new(target.width, target.height));
+                        Some(Point::new(target.x, target.y))
+                    } else if prior.is_some_and(|p| p.op.resize_park.is_some()) {
+                        // Never downgrade an existing fitted hide to an unguarded
+                        // position write when the built-in target disappears.
+                        continue;
+                    } else {
+                        Some(
+                            self.backend
+                                .plan_corner_park_position(
+                                    mon_info,
+                                    &all_monitors,
+                                    win_size,
+                                    &win.app_id,
+                                    prior.is_some_and(|p| p.shrank),
                                 )
-                            }),
-                    )
+                                .unwrap_or_else(|| {
+                                    Point::new(
+                                        mon_info.work_area.right().saturating_sub(1),
+                                        mon_info.work_area.bottom().saturating_sub(1),
+                                    )
+                                }),
+                        )
+                    }
                 } else {
                     None
                 };
@@ -4783,6 +4804,19 @@ impl DaemonBrain {
                     topology_epoch: self.topology_epoch,
                     method: hide_method,
                     park_position: park_pos,
+                    resize_park: park_size.map(|size| aero_platform::backend::ResizePark {
+                        size,
+                        pid: win_pid,
+                        process_start_time: win_process_start_time,
+                        previous: prior.and_then(|p| {
+                            let old = p.op.resize_park?;
+                            if p.pending {
+                                return old.previous;
+                            }
+                            let pos = p.op.park_position?;
+                            Some(Rect::new(pos.x, pos.y, old.size.width, old.size.height))
+                        }),
+                    }),
                     restore_rect,
                 };
                 let entry = RecoveryEntry {
@@ -4792,10 +4826,13 @@ impl DaemonBrain {
                     restore_rect,
                     parked_corner_pos: park_pos,
                     hide_method,
+                    parked_size: park_size,
                     taskbar_removed: hide_method == HideMethod::Win32Cloak,
                 };
                 if let Some(p) = prior {
-                    if p.op.topology_epoch == self.topology_epoch && p.op.park_position == park_pos
+                    if p.op.topology_epoch == self.topology_epoch
+                        && p.op.park_position == park_pos
+                        && p.op.resize_park.map(|r| r.size) == park_size
                     {
                         if p.pending {
                             diff.retry_parks.push((op, entry));

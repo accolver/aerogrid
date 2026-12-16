@@ -23,6 +23,8 @@ class AquaDaemon:
         extra = []
         if os.environ.get("AEROGRID_EXPERIMENTAL_MINIMIZE") == "1":
             extra = ["--env", "AEROGRID_EXPERIMENTAL_MINIMIZE=1"]
+        if os.environ.get("AEROGRID_EXPERIMENTAL_RESIZE_PARK") == "1":
+            extra.extend(["--env", "AEROGRID_EXPERIMENTAL_RESIZE_PARK=1"])
         try:
             subprocess.run(["/usr/bin/open", "-g", "-n", *extra, "--stderr", log, "--stdout",
                             work / "daemon.out", app, "--args", *args[1:]], check=True, timeout=10)

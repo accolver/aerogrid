@@ -274,3 +274,34 @@ after confirming the journal entry. Both runs require the same window
 to stay minimized after SIGKILL, the visible control to stay unchanged
 and recovery to exit with no journal. The suspended case currently
 fails [#58](https://github.com/accolver/aerogrid/issues/58).
+
+### Resize before parking on the built-in display
+
+Use a disposable foreground Aqua login with three extended screens, the
+built-in display on the left and a clear left edge. Stage and authorize
+the signed app once. Keep the native minimization experiment disabled.
+Choose the spatial number of an external monitor where the full tile
+exceeds at least one dimension of each alternative work area.
+
+```sh
+export AEROGRID_DISPOSABLE_AQUA=1 AEROGRID_EXPERIMENTAL_RESIZE_PARK=1
+export AEROGRID_UNPLUG_MONITOR=2
+AEROGRID_RETURN_ONLY=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug
+AEROGRID_CONNECTED_CRASH=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug
+bash tests/e2e/macos/run_e2e.sh --multi-unplug
+AEROGRID_RAPID_TRANSFER=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug
+```
+
+Repeat with monitor 3 if eligible. Leave all screens attached until the
+fixture requests a disconnect. The first command verifies three workspace
+returns. The second kills the daemon with screens attached and requires
+the full original frame. The last two kill it during a physical unplug,
+then wait for all recovery processes to exit before reconnecting.
+Inspect the recorded temporary size, original restore rectangle and exact
+one-column anchor. A tile already brought onscreen by AppKit during
+unplug becomes a visible control. Report that separately from a tile
+restored by the watchdog. Require every window to remain reachable after
+reconnect. Overlap is possible when recovering to a smaller work area.
+
+Keep the same build available until all trial journals are cleared. An
+older reader cannot authenticate a journal containing `parked_size`.

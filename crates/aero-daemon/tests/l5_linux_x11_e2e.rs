@@ -942,6 +942,7 @@ async fn x11_startup_refuses_overwriting_unresolved_journal() {
             restore_rect: aero_platform::Rect::new(50, 50, 400, 300),
             parked_corner_pos: None,
             hide_method: aero_platform::HideMethod::X11Unmap,
+            parked_size: None,
             taskbar_removed: false,
         }],
     })
@@ -988,6 +989,7 @@ async fn x11_replay_requires_identity_and_actual_mapping() {
         restore_rect: aero_platform::Rect::new(50, 50, 400, 300),
         parked_corner_pos: None,
         hide_method: aero_platform::HideMethod::X11Unmap,
+        parked_size: None,
         taskbar_removed: false,
     };
     let replay = |e| recover_x11_windows_from_wal(Some(&xvfb.display), &[e]);

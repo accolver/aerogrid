@@ -54,6 +54,16 @@ pub struct WindowShowMoveOp {
     pub cross_dpi_move: bool,
 }
 
+/// Temporary frame and journaled process identity for macOS resize-before-park.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResizePark {
+    pub size: Size,
+    pub pid: u32,
+    pub process_start_time: u64,
+    /// Only a previously confirmed park may be re-anchored after a display change.
+    pub previous: Option<Rect>,
+}
+
 /// Phase 3 workspace-hiding operation (dispatched ONLY after WAL confirms `wal_seq`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowHideOp {
@@ -63,6 +73,9 @@ pub struct WindowHideOp {
     pub method: HideMethod,
     /// Target corner anchor when `method == HideMethod::CornerPark`.
     pub park_position: Option<Point>,
+    /// Temporary size for a verified macOS built-in park. Never used for restoration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_park: Option<ResizePark>,
     /// Safe visible rect persisted to WAL for crash-recovery restoration.
     pub restore_rect: Rect,
 }
@@ -209,6 +222,9 @@ pub struct RecoveryEntry {
     pub parked_corner_pos: Option<Point>,
     pub hide_method: HideMethod,
     pub taskbar_removed: bool,
+    /// Exact temporary size committed before a fitted macOS park.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_size: Option<Size>,
 }
 
 /// Result returned by bounded synchronous clean-shutdown restoration (TDD.md §10.2 Layer 3).
@@ -530,6 +546,16 @@ pub enum PlatformEvent {
 /// actor and `PlanCoordinator` never stall on OS IPC.
 pub trait PlatformBackend: Send + Sync {
     fn capabilities(&self) -> BackendCapabilities;
+
+    /// Optional built-in-display park. Like the ordinary planner, never performs OS RPCs.
+    fn plan_resized_park(
+        &self,
+        _screens: &[MonitorInfo],
+        _restore: Rect,
+        _app_id: &str,
+    ) -> Option<Rect> {
+        None
+    }
 
     /// Pure zero-RPC corner-park coordinate planner (`TDD.md §6.1, §7.3.4`).
     ///

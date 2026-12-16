@@ -269,6 +269,55 @@ pub fn plan_macos_corner_park_position(
     plan_with_inset(monitor, all_monitors, window_size, app_id, 1, false)
 }
 
+/// Only an exterior horizontal edge preserves one exposed column if `AppKit`
+/// later adjusts the vertical position. Reject side Docks and mirrored layouts.
+pub(crate) fn resized_park(
+    screens: &[MonitorInfo],
+    builtin: u32,
+    restore: Rect,
+    inset: i32,
+) -> Option<Rect> {
+    if builtin == 0 || screens.len() < 2 {
+        return None;
+    }
+    let mut matches = screens
+        .iter()
+        .filter(|m| crate::audio_math::parse_macos_monitor_cg_id(&m.id) == Some(builtin));
+    let laptop = matches.next()?;
+    let r = laptop.rect;
+    let a = laptop.work_area;
+    if matches.next().is_some()
+        || r.contains_rect(restore)
+        || !r.contains_rect(a)
+        || screens.iter().any(|m| {
+            m.id != laptop.id
+                && m.rect.x < r.right()
+                && m.rect.right() > r.x
+                && m.rect.y < r.bottom()
+                && m.rect.bottom() > r.y
+        })
+    {
+        return None;
+    }
+    let width = restore.width.min(1200).min(a.width);
+    let height = restore.height.min(800).min(a.height);
+    if width <= 1
+        || height <= inset
+        || a.height <= inset
+        || (width, height) == (restore.width, restore.height)
+    {
+        return None;
+    }
+    let x = if a.x == r.x && screens.iter().all(|s| s.rect.x >= r.x) {
+        r.x.checked_sub(width - 1)?
+    } else if a.right() == r.right() && screens.iter().all(|s| s.rect.right() <= r.right()) {
+        r.right().checked_sub(1)?
+    } else {
+        return None;
+    };
+    Some(Rect::new(x, a.bottom().checked_sub(inset)?, width, height))
+}
+
 fn preferred_corner(monitor: &MonitorInfo, all_monitors: &[MonitorInfo]) -> OptimalHideCorner {
     all_monitors
         .iter()
@@ -439,6 +488,29 @@ mod tests {
                 false,
             ),
         ]
+    }
+
+    #[test]
+    fn fitted_park_uses_hardware_not_primary_and_rejects_unsafe_edges() {
+        let panel = |id, x, w, primary| {
+            let r = Rect::new(x, 0, w, 982);
+            mon(id, r, r, primary)
+        };
+        let left = panel("cg-display-2", 0, 1920, true);
+        let laptop = panel("cg-display-1", 1920, 1512, false);
+        let right = panel("cg-display-3", 3432, 1600, false);
+        let restore = Rect::new(8, 41, 1904, 924);
+        let plan = |screens: &[MonitorInfo]| resized_park(screens, 1, restore, 32);
+        assert_eq!(
+            plan(&[left.clone(), laptop.clone()]),
+            Some(Rect::new(3431, 950, 1200, 800))
+        );
+        assert_eq!(plan(&[left.clone(), right.clone()]), None);
+        assert_eq!(plan(&[left.clone(), laptop.clone(), right]), None);
+        assert_eq!(plan(&[left.clone(), laptop.clone(), laptop.clone()]), None);
+        let mut dock = laptop;
+        dock.work_area.width -= 40;
+        assert_eq!(plan(&[left, dock]), None);
     }
 
     #[test]

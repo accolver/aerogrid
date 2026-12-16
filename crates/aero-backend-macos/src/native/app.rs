@@ -528,6 +528,33 @@ pub fn read_macos_version() -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+// Identify hardware on the main thread only. A synthetic NSScreen fallback
+// number must never select the built-in screen for a cross-display move.
+fn resize_park_display(mtm: MainThreadMarker) -> u32 {
+    if std::env::var("AEROGRID_EXPERIMENTAL_RESIZE_PARK").as_deref() != Ok("1") {
+        return 0;
+    }
+    let screens = NSScreen::screens(mtm);
+    let mut found = 0;
+    for idx in 0..screens.count() {
+        let desc = screens.objectAtIndex(idx).deviceDescription();
+        let Some(number) = desc
+            .objectForKey(ns_string!("NSScreenNumber"))
+            .and_then(|v| v.downcast::<NSNumber>().ok())
+        else {
+            return 0;
+        };
+        let id = number.unsignedIntValue();
+        if objc2_core_graphics::CGDisplayIsBuiltin(id) {
+            if found != 0 {
+                return 0;
+            }
+            found = id;
+        }
+    }
+    found
+}
+
 /// Enumerates all live displays strictly via `NSScreen::screens(mtm)` (NEVER `NSScreen::mainScreen`,
 /// `AGENTS.md §4`).
 #[must_use]
@@ -827,6 +854,7 @@ fn build_live_engine(
                     *h = primary_screen_height_from_raw(&raw);
                 }
                 if let Some(eng) = eng_slot.lock().ok().and_then(|g| g.clone()) {
+                    eng.set_resize_park_display(resize_park_display(mtm_inner));
                     let _ = eng.on_display_reconfigured(&raw);
                 }
                 enumerate_all_regular_apps_on_main(self_pid, &pool_ref);
@@ -897,6 +925,7 @@ fn build_live_engine(
         )
         .with_standard_title_bar(decoration.size.height),
     );
+    engine.set_resize_park_display(resize_park_display(mtm));
     let engine_dyn: Arc<dyn PidWorkerEngineCallbacks> = engine.clone();
     pool.attach_engine(Arc::downgrade(&engine_dyn));
     if let Ok(mut g) = engine_slot_for_refresh.lock() {
@@ -1525,6 +1554,7 @@ fn register_display_param_observer(
                 if let Ok(mut h) = primary_screen_height.lock() {
                     *h = primary_screen_height_from_raw(&raw);
                 }
+                eng_ref.set_resize_park_display(resize_park_display(mtm_inner));
                 let _ = eng_ref.on_display_reconfigured(&raw);
             }
         }));

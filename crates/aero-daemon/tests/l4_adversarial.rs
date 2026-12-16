@@ -2232,6 +2232,7 @@ fn make_switch_plan(
             tx_gen: plan_id,
             topology_epoch: 1,
             method: HideMethod::CornerPark,
+            resize_park: None,
             park_position: None,
             restore_rect: rect,
         }],
@@ -2242,6 +2243,7 @@ fn make_switch_plan(
             restore_rect: rect,
             parked_corner_pos: None,
             hide_method: HideMethod::CornerPark,
+            parked_size: None,
             taskbar_removed: false,
         }],
         focus: Some(FocusOp {
@@ -3094,6 +3096,19 @@ fn docking_brain_with_right(
     Arc<FaultWalWriter>,
     Arc<PlanCoordinator>,
 ) {
+    docking_brain_with_park(width, height, 0)
+}
+
+fn docking_brain_with_park(
+    width: i32,
+    height: i32,
+    builtin: u32,
+) -> (
+    DaemonBrain,
+    Arc<SimClock>,
+    Arc<FaultWalWriter>,
+    Arc<PlanCoordinator>,
+) {
     use aero_backend_macos::{MacOsEngine, MacOsEngineConfig};
     use aero_classify::macos::MacosHiddenAppPolicy;
     let clock = Arc::new(SimClock::new(1000));
@@ -3101,7 +3116,7 @@ fn docking_brain_with_right(
     middle.rect.y = -137;
     middle.work_area = middle.rect;
     let monitors = vec![
-        test_monitor("left", 0, 1512, 982, 2.0),
+        test_monitor("cg-display-1", 0, 1512, 982, 2.0),
         middle,
         test_monitor("right", 2952, width, height, 2.0),
     ];
@@ -3116,6 +3131,7 @@ fn docking_brain_with_right(
             initial_monitors: monitors.clone(),
         },
     ));
+    engine.set_resize_park_display(builtin);
     let wal = Arc::new(FaultWalWriter::new());
     let coord = Arc::new(PlanCoordinator::new(
         engine.clone(),
@@ -3359,6 +3375,73 @@ fn verify_minimize_promotion(failures: usize, expected: HideMethod) {
         assert_eq!(entry.parked_corner_pos, None);
         assert_eq!(wal.latest().map(|d| d.payload.entries), Some(vec![entry]));
     }
+}
+
+#[test]
+fn resize_park_commits_laptop_edge_and_original_external_frame() {
+    let (mut brain, clock, wal, coord) = docking_brain_with_park(1920, 1080, 1);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(1, 111, "Client"),
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    for (id, args) in [
+        (1, vec!["move-node-to-monitor", "2"]),
+        (2, vec!["focus-monitor", "2"]),
+        (3, vec!["workspace", "12"]),
+        // Supersede show before any native acknowledgement can arrive.
+        (4, vec!["workspace", "2"]),
+        (5, vec!["workspace", "12"]),
+    ] {
+        brain.submit_ipc_request(
+            id,
+            ClientRequest::new(
+                args.into_iter().map(str::to_owned).collect(),
+                String::new(),
+                None,
+                None,
+            ),
+            false,
+            clock.advance_ms(1),
+        );
+        brain.drain_all(clock.now());
+        assert_eq!(brain.take_completed_ipc()[0].answer.exit_code, 0);
+    }
+    let original = coord.current_recovery_entries()[0].clone();
+    assert_eq!(original.restore_rect, Rect::new(1512, -137, 1440, 2560));
+    assert_eq!(original.parked_corner_pos, Some(Point::new(-1199, 981)));
+    assert_eq!(
+        wal.latest().map(|w| w.payload.entries),
+        Some(vec![original.clone()])
+    );
+    let handle = PlatformWindowHandle(1);
+    let Some(GeometryState::Hidden { expected_gen }) = brain.geometry_fsm().state(handle).cloned()
+    else {
+        panic!("missing fitted hide")
+    };
+    brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Hidden {
+            handle,
+            tx_gen: expected_gen,
+        },
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    // Losing the built-in screen must not authorize an ordinary unguarded
+    // position write against a window AppKit may already have made visible.
+    brain.push_platform_event(PlatformEvent::MonitorTopologyChanged {
+        epoch: 2,
+        monitors: vec![
+            test_monitor("middle", 0, 1440, 2560, 1.0),
+            test_monitor("right", 1440, 1920, 1080, 2.0),
+        ],
+    });
+    brain.drain_all(clock.advance_ms(1));
+    assert_eq!(coord.current_recovery_entries(), vec![original]);
+    assert_eq!(
+        brain.geometry_fsm().state(handle),
+        Some(&GeometryState::Hidden { expected_gen })
+    );
 }
 
 #[test]
@@ -3817,6 +3900,7 @@ async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_resto
                     tx_gen: 999,
                     topology_epoch: 1,
                     method: HideMethod::CornerPark,
+                    resize_park: None,
                     park_position: Some(Point::new(1919, 1079)),
                     restore_rect: Rect::new(0, 25, 800, 600),
                 }],
@@ -3827,6 +3911,7 @@ async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_resto
                     restore_rect: Rect::new(0, 25, 800, 600),
                     parked_corner_pos: Some(Point::new(1919, 1079)),
                     hide_method: HideMethod::CornerPark,
+                    parked_size: None,
                     taskbar_removed: false,
                 }],
                 focus: None,
@@ -5379,6 +5464,7 @@ esc = 'mode main'
             tx_gen: 1,
             topology_epoch: 1,
             method: HideMethod::CornerPark,
+            resize_park: None,
             park_position: Some(Point::new(999, 799)),
             restore_rect: Rect::new(0, 0, 500, 800),
         }],
@@ -5389,6 +5475,7 @@ esc = 'mode main'
             restore_rect: Rect::new(0, 0, 500, 800),
             parked_corner_pos: Some(Point::new(999, 799)),
             hide_method: HideMethod::CornerPark,
+            parked_size: None,
             taskbar_removed: false,
         }],
         focus: None,
@@ -6468,6 +6555,7 @@ persistent-workspaces = ['1', '2']
             tx_gen: 1,
             topology_epoch: 1,
             method: HideMethod::CornerPark,
+            resize_park: None,
             park_position: Some(Point::new(999, 799)),
             restore_rect: Rect::new(0, 0, 500, 800),
         }],
@@ -6478,6 +6566,7 @@ persistent-workspaces = ['1', '2']
             restore_rect: Rect::new(0, 0, 500, 800),
             parked_corner_pos: Some(Point::new(999, 799)),
             hide_method: HideMethod::CornerPark,
+            parked_size: None,
             taskbar_removed: false,
         }],
         focus: None,

@@ -373,6 +373,7 @@ mod tests {
             tx_gen: tx,
             topology_epoch: epoch,
             method: HideMethod::CornerPark,
+            resize_park: None,
             park_position: Some(Point::new(1919, 1079)),
             restore_rect: Rect::new(0, 25, 800, 600),
         }

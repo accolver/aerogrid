@@ -28,18 +28,54 @@ def run(s):
     initial = topology(s, errors)
     require(not errors, str(errors))
     require(initial[0]["main"] and not initial[1]["main"], "main must be leftmost")
-    surviving = {initial[0]["id"], initial[2]["id"]}
+    fitted = os.environ.get("AEROGRID_EXPERIMENTAL_RESIZE_PARK") == "1"
+    number = int(os.environ.get("AEROGRID_UNPLUG_MONITOR", "2"))
+    require(number in (2, 3), "choose an external monitor")
+    source = initial[number - 1]
+    surviving = {m["id"] for m in initial if m != source}
+    if fitted:
+        require(initial[0]["builtin"] and not source["builtin"], "expected leftmost laptop")
+        require(os.environ.get("AEROGRID_EXPERIMENTAL_MINIMIZE") != "1", "conflicting experiments")
     s.add_pair()
     s.cli("balance-sizes")
     a, b, c, d = s.tiles(4, 1)
-    s.cli("move-node-to-monitor", "--window-id", s.ids[c], 2)
-    s.cli("focus-monitor", 2)
+    s.cli("move-node-to-monitor", "--window-id", s.ids[c], number)
+    s.cli("focus-monitor", number)
     minimize = os.environ.get("AEROGRID_EXPERIMENTAL_MINIMIZE") == "1"
     excluded = [c] if minimize else []
-    if minimize or os.environ.get("AEROGRID_SETTLED_UNPLUG") == "1":
-        s.observe("settled full tile", lambda: s.frames[c] == partition(initial[1]["area"], 1, 1)[0])
+    if minimize or fitted or os.environ.get("AEROGRID_SETTLED_UNPLUG") == "1":
+        s.observe("settled full tile", lambda: s.frames[c] == partition(source["area"], 1, 1)[0])
         print("BEFORE settled", s.frames[c], flush=True)
+    original = partition(source["area"], 1, 1)[0]
+
+    def fitted_hide():
+        journal = json.loads(s.wal.read_bytes())
+        entry = next((e for e in journal["entries"] if e["handle"] == c), None)
+        if not entry or not entry["parked_corner_pos"]:
+            return False
+        x, y, width, height = initial[0]["area"]
+        w, h = min(width, original[2], 1200), min(height, original[3], 800)
+        target = [x - w + 1, y + height - s.records[c]["titleBar"], w, h]
+        return (journal["daemon_pid"] == s.children[0].pid
+                and entry["pid"] == s.records[c]["pid"]
+                and entry["hide_method"] == "CornerPark"
+                and entry["restore_rect"] == dict(zip(("x", "y", "width", "height"), original))
+                and entry["parked_size"] == {"width": w, "height": h}
+                and entry["parked_corner_pos"] == {"x": target[0], "y": target[1]}
+                and s.frames[c] == target and not s.records[c]["miniaturized"])
+
+    if fitted and os.environ.get("AEROGRID_RETURN_ONLY") == "1":
+        for _ in range(3):
+            s.cli("workspace", 12)
+            s.observe("exact reduced laptop park", fitted_hide)
+            s.cli("workspace", number)
+            s.observe("original size and cleared ownership", lambda: s.frames[c] == original
+                      and (not s.wal.exists() or not json.loads(s.wal.read_bytes())["entries"]))
+        return
+
     s.cli("workspace", 12)
+    if fitted and os.environ.get("AEROGRID_RAPID_TRANSFER") != "1":
+        s.observe("exact reduced laptop park", fitted_hide)
     if minimize and os.environ.get("AEROGRID_RAPID_TRANSFER") != "1":
         def settled():
             if not s.wal.exists():
@@ -50,7 +86,7 @@ def run(s):
                             for e in records))
 
         s.observe("committed minimize before next command", settled, excluded)
-    s.cli("move-node-to-monitor", "--window-id", s.ids[d], 2)
+    s.cli("move-node-to-monitor", "--window-id", s.ids[d], number)
     s.cli("focus-monitor", 1)
     s.cli("balance-sizes")
 
@@ -87,29 +123,58 @@ def run(s):
 
     def ready():
         records = entries()
-        if set(records) != {c}:
+        if set(records) != {c} or (fitted and not fitted_hide()):
             return False
         if minimize:
             return (records[c]["hide_method"] == "MacMinimized"
                     and records[c]["parked_corner_pos"] is None
                     and s.records[c]["miniaturized"]
-                    and s.records[c]["frame"] == partition(initial[1]["area"], 1, 1)[0]
-                    and s.frames[d] == partition(initial[1]["area"], 1, 1)[0]
+                    and s.records[c]["frame"] == partition(source["area"], 1, 1)[0]
+                    and s.frames[d] == partition(source["area"], 1, 1)[0]
                     and sorted([s.frames[a], s.frames[b]]) == partition(initial[0]["area"], 2, 1))
         pos = records[c]["parked_corner_pos"]
-        return (s.frames[d] == partition(initial[1]["area"], 1, 1)[0]
+        return (s.frames[d] == partition(source["area"], 1, 1)[0]
                 and sorted([s.frames[a], s.frames[b]]) == partition(initial[0]["area"], 2, 1)
                 and s.frames[c][:2] == [pos["x"], pos["y"]]
-                and valid_anchor(s.frames[c], initial, initial[1], pos, s.records[c]["titleBar"])
+                and valid_anchor(s.frames[c], initial, source, pos, s.records[c]["titleBar"])
                 and sum(visible_width(s.frames[c], m["frame"]) for m in initial) == 1)
 
     s.observe("verified hide and visible controls", ready, excluded)
+    if fitted:
+        (s.work / "fitted.json").write_bytes(s.wal.read_bytes())
+        print("FITTED", s.frames[c], flush=True)
     if minimize:
         print("CONFIRMED", entries(), s.records[c], flush=True)
         (s.work / "minimized.json").write_bytes(s.wal.read_bytes())
-    width, height = initial[1]["area"][2:]
+
+    def crash(parked, screens):
+        subprocess.run(["pgrep", "-P", str(daemon.pid), "-f", "/aerospaced-watchdog"],
+                       check=True, timeout=2)
+        foreground()
+        require(daemon.peer() == daemon.pid and read_topology() == screens
+                and entries() == parked, "session changed")
+        daemon.kill()
+        require(daemon.wait(5) == -9, "wrong exit")
+        s.children.remove(daemon)
+
+    def wait_for_exit():
+        wait("recovery exited", lambda: subprocess.run(
+            ["pgrep", "-u", str(os.getuid()), "-ix", "AeroSpaceRS|aerospaced-watchdog"],
+            stdout=subprocess.DEVNULL, timeout=2).returncode == 1, s.children, 12)
+
+    if fitted and os.environ.get("AEROGRID_CONNECTED_CRASH") == "1":
+        notify("Testing recovery. Keep all displays connected.")
+        controls = {w: s.frames[w] for w in (a, b, d)}
+        crash(entries(), initial)
+        wait_for_exit()
+        s.observe("exact fitted crash restoration", lambda: snapshot() == initial
+                  and not s.wal.exists() and s.frames[c] == original
+                  and all(s.frames[w] == frame for w, frame in controls.items()))
+        return
+
+    width, height = source["area"][2:]
     orientation = "landscape" if width > height else "portrait" if height > width else "square"
-    notify(f"Disconnect screen 2 ({orientation}, {width} × {height} usable) now")
+    notify(f"Disconnect screen {number} ({orientation}, {width} × {height} usable) now")
     try:
         wait("display removed", lambda: 0 < len(read_topology()) < 3, s.children, 180)
         notify("Wait for recovery")
@@ -153,20 +218,18 @@ def run(s):
                 print(errors[-1], flush=True)
         (s.work / "parked.json").write_bytes(s.wal.read_bytes())
         print("BEFORE", before, "journal", entries(), flush=True)
-        subprocess.run(["pgrep", "-P", str(daemon.pid), "-f", "/aerospaced-watchdog"],
-                       check=True, timeout=2)
-        foreground()
-        require(daemon.peer() == daemon.pid and read_topology() == screens
-                and entries() == parked, "session changed")
-        daemon.kill()
-        require(daemon.wait(5) == -9, "wrong exit")
-        s.children.remove(daemon)
+        if fitted:
+            require(c in parked and parked[c]["restore_rect"] ==
+                    dict(zip(("x", "y", "width", "height"), original)), "lost original frame")
+            print("FITTED AT CRASH", "visible control" if c in controls else "parked",
+                  before[c], flush=True)
+            if c not in controls:
+                require(fitted_hide(), "reduced tile moved to an unexpected anchor")
+        crash(parked, screens)
         s.observe("recovered while disconnected", lambda: snapshot() == screens and not s.wal.exists()
                   and all(visible(w, screens) for w in s.ids)
                   and all(s.frames[w] == frame for w, frame in controls.items()))
-        wait("recovery exited", lambda: subprocess.run(
-            ["pgrep", "-u", str(os.getuid()), "-ix", "AeroSpaceRS|aerospaced-watchdog"],
-            stdout=subprocess.DEVNULL, timeout=2).returncode == 1, s.children, 12)
+        wait_for_exit()
         require(read_topology() == screens, "reconnected before recovery exit")
         # The last successful sample can predate the recovery application's
         # exit. Establish a fresh baseline with no possible recovery writer.

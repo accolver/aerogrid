@@ -10,6 +10,102 @@
 
 use aero_platform::{Point, RecoveryEntry, Rect};
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn can_position_fitted(
+    live: Rect,
+    target: Rect,
+    monitors: &[MacOsRecoveryMonitor],
+) -> bool {
+    monitors.iter().any(|m| m.rect.contains_rect(target))
+        && !is_comfortably_visible_on_monitors(live, monitors)
+}
+
+/// Move a reduced tile onto its original display before expanding. Growing
+/// it on a shorter display first can leave a visible but truncated window.
+#[derive(Clone, Copy)]
+pub(crate) struct FittedRestore {
+    handle: aero_platform::PlatformWindowHandle,
+    moved: Rect,
+    target: Rect,
+}
+
+impl FittedRestore {
+    pub(crate) fn position(
+        ops: &mut impl crate::eui::AxFrameOps,
+        entry: &RecoveryEntry,
+        live: Rect,
+        target: Rect,
+        current: impl Fn() -> bool,
+    ) -> Option<Self> {
+        let handle = entry.handle;
+        let moved = Rect::new(target.x, target.y, live.width, live.height);
+        if !current() || ops.get_window_frame(handle).value != Ok(live) || !current() {
+            return None;
+        }
+        ops.set_window_position(handle, Point::new(target.x, target.y))
+            .value
+            .ok()?;
+        if !current() {
+            return None;
+        }
+        let at = ops.get_window_frame(handle).value.ok()?;
+        if at != moved && at != target {
+            return None;
+        }
+        Some(Self {
+            handle,
+            moved: at,
+            target,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn target(&self) -> Rect {
+        self.target
+    }
+
+    pub(crate) fn expand(
+        &self,
+        ops: &mut impl crate::eui::AxFrameOps,
+        current: impl Fn() -> bool,
+    ) -> bool {
+        if !current() {
+            return false;
+        }
+        let frame = ops.get_window_frame(self.handle).value;
+        if !current() {
+            return false;
+        }
+        if frame == Ok(self.target) {
+            return true;
+        }
+        if frame != Ok(self.moved) {
+            return false;
+        }
+        ops.set_window_size(
+            self.handle,
+            aero_platform::Size::new(self.target.width, self.target.height),
+        )
+        .value
+        .is_ok()
+            && current()
+            && ops.get_window_frame(self.handle).value == Ok(self.target)
+            && current()
+    }
+}
+
+pub(crate) fn is_fitted_restore(entry: &RecoveryEntry, live: Rect, target: Rect) -> bool {
+    entry.hide_method == aero_platform::HideMethod::CornerPark
+        && entry.parked_size == Some(aero_platform::Size::new(live.width, live.height))
+        && entry.parked_corner_pos == Some(Point::new(live.x, live.y))
+        && target == entry.restore_rect
+        && live.width > 0
+        && live.height > 0
+        && live.width <= target.width
+        && live.height <= target.height
+        && (live.width < target.width || live.height < target.height)
+}
+
 /// AX may acknowledge a write while the actual position remains at the anchor.
 pub(crate) fn verified_restore(
     result: &crate::eui::AxGeometryExecOutcome,
@@ -144,7 +240,9 @@ pub fn decide_macos_recovery_action(
         .parked_corner_pos
         .is_some_and(|park| is_near_point(Point::new(live_frame.x, live_frame.y), park));
 
-    if !near_parked && is_comfortably_visible_on_monitors(live_frame, monitors) {
+    if (!near_parked || entry.parked_size.is_some())
+        && is_comfortably_visible_on_monitors(live_frame, monitors)
+    {
         return MacOsRecoveryDecision::SkipAlreadyVisible;
     }
 
@@ -358,8 +456,57 @@ mod tests {
             restore_rect: restore,
             parked_corner_pos: parked,
             hide_method: HideMethod::CornerPark,
+            parked_size: None,
             taskbar_removed: false,
         }
+    }
+
+    #[test]
+    fn fitted_restore_rechecks_display_loss_and_newly_covered_anchor() {
+        let live = Rect::new(-1199, 950, 1200, 800);
+        let target = Rect::new(3440, -99, 1424, 2513);
+        let panel = |rect| MacOsRecoveryMonitor {
+            display_id: "cg".into(),
+            rect,
+            is_visible_work_area: false,
+        };
+        let source = panel(Rect::new(3432, -137, 1440, 2560));
+        let laptop = panel(Rect::new(0, 0, 1512, 982));
+        let covered = panel(Rect::new(-1440, 900, 1440, 1080));
+        assert!(can_position_fitted(
+            live,
+            target,
+            &[laptop.clone(), source.clone()]
+        ));
+        assert!(!can_position_fitted(live, target, &[laptop]));
+        assert!(!can_position_fitted(live, target, &[source, covered]));
+    }
+
+    #[test]
+    fn fitted_park_crash_preserves_visible_intermediate_but_restores_hidden_tile() {
+        let monitors = [
+            MacOsRecoveryMonitor {
+                display_id: "external".into(),
+                rect: Rect::new(1512, 30, 1920, 1050),
+                is_visible_work_area: true,
+            },
+            MacOsRecoveryMonitor {
+                display_id: "laptop".into(),
+                rect: Rect::new(0, 33, 1512, 949),
+                is_visible_work_area: true,
+            },
+        ];
+        let original = Rect::new(1520, 38, 1904, 1033);
+        let entry = sample_entry(original, Some(Point::new(-1199, 950)), 123);
+        let decide = |frame| decide_macos_recovery_action(&entry, Some(123), frame, &monitors);
+        assert_eq!(
+            decide(Rect::new(1520, 38, 1200, 800)),
+            MacOsRecoveryDecision::SkipAlreadyVisible
+        );
+        assert_eq!(
+            decide(Rect::new(-1199, 950, 1200, 800)),
+            MacOsRecoveryDecision::RestoreTo(original)
+        );
     }
 
     #[test]

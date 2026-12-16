@@ -71,7 +71,7 @@ final class MultiFixture: NSObject, NSApplicationDelegate {
             return [x, y, Int(r.maxX.rounded()) - x, Int((main.frame.maxY - r.minY).rounded()) - y]
         }
         let displays: [[String: Any]] = ordered.map { s in
-            ["id": id(s), "frame": rect(s.frame), "area": rect(s.visibleFrame),
+            ["id": id(s), "builtin": CGDisplayIsBuiltin(id(s)) != 0, "frame": rect(s.frame), "area": rect(s.visibleFrame),
              "scale": s.backingScaleFactor, "main": s === main, "rotation": CGDisplayRotation(id(s)),
              "index": (NSScreen.screens.firstIndex(of: s) ?? -1) + 1]
         }

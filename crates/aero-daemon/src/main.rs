@@ -2400,6 +2400,7 @@ mod tests {
                 restore_rect: Rect::new(0, 0, 800, 600),
                 parked_corner_pos: None,
                 hide_method: HideMethod::CornerPark,
+                parked_size: None,
                 taskbar_removed: false,
             }],
         })?;
