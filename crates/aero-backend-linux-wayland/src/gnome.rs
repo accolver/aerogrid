@@ -141,7 +141,7 @@ pub struct GnomeBackend {
     expected_shell_bus_name: String,
     shared: Arc<Mutex<GnomeSharedState>>,
     configure_notify: Arc<Notify>,
-    conn_epoch: Arc<Mutex<u64>>,
+    conn_epoch: Arc<AtomicU64>,
     next_internal_token: AtomicU64,
     event_sink: WaylandEventSink,
     clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync>,
@@ -154,7 +154,7 @@ impl std::fmt::Debug for GnomeBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GnomeBackend")
             .field("socket_path", &self.socket_guard.path)
-            .field("conn_epoch", &self.conn_epoch)
+            .field("conn_epoch", &self.conn_epoch.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
 }
@@ -212,7 +212,7 @@ impl GnomeBackend {
             max_scale_ceil: 1,
         }));
         let configure_notify = Arc::new(Notify::new());
-        let conn_epoch = Arc::new(Mutex::new(0));
+        let conn_epoch = Arc::new(AtomicU64::new(0));
         let runtime = TokioHandle::current();
 
         // Mark `refresh_pending` on `SessionUnlocked` if extension is still reconnecting (`R2-C1`).
@@ -429,10 +429,8 @@ impl PlatformBackend for GnomeBackend {
         };
 
         let msg = build_gnome_set_bindings_msg(token.0, mode, &keymap, use_physical);
-        if tx.try_send(msg).is_err() {
-            if let Ok(mut g) = self.shared.lock() {
-                let _ = g.pending_rpcs.remove(&token.0);
-            }
+        // Teardown can already have completed this token while we built the keymap.
+        if tx.try_send(msg).is_err() && take_pending_rpc(&self.shared, token.0).is_some() {
             self.fail_rpc_disconnected(token);
         }
     }
@@ -797,20 +795,46 @@ async fn verify_gnome_peer(
     Ok(peer_pid)
 }
 
+async fn accept_gnome_peer(listener: &UnixListener) -> Option<UnixStream> {
+    use rustix::io::Errno;
+    let mut delay = Duration::from_millis(25);
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => return Some(stream),
+            Err(err) => {
+                if matches!(
+                    Errno::from_io_error(&err),
+                    Some(Errno::BADF | Errno::INVAL | Errno::NOTSOCK | Errno::OPNOTSUPP)
+                ) {
+                    eprintln!("ERROR: GNOME bridge listener unusable: {err}");
+                    return None;
+                }
+                // EMFILE can leave the listener continuously readable. Yield even
+                // on repeated errors, logging only once per failure episode.
+                if delay == Duration::from_millis(25) {
+                    eprintln!("WARN: GNOME bridge accept failed, retrying: {err}");
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(500));
+            }
+        }
+    }
+}
+
 async fn run_gnome_accept_loop(
     listener: UnixListener,
     dbus_conn: Connection,
     expected_shell_bus_name: String,
     shared: Arc<Mutex<GnomeSharedState>>,
-    conn_epoch: Arc<Mutex<u64>>,
+    conn_epoch: Arc<AtomicU64>,
     event_sink: WaylandEventSink,
     clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync>,
 ) {
+    // Serialize reader publication (including Hello and EOF) with ownership
+    // transfer. Never hold the backend state lock while calling the sink.
+    let publication = Arc::new(Mutex::new(None));
     let mut client = tokio::task::JoinSet::new();
-    loop {
-        let Ok((stream, _addr)) = listener.accept().await else {
-            break;
-        };
+    while let Some(stream) = accept_gnome_peer(&listener).await {
         if let Err(reason) = verify_gnome_peer(&stream, &dbus_conn, &expected_shell_bus_name).await
         {
             eprintln!("WARN: GNOME bridge auth rejected connection: {reason}");
@@ -820,42 +844,33 @@ async fn run_gnome_accept_loop(
         // Retire both halves, including any blocked partial write, before
         // publishing a new epoch. Dropping the accept loop also aborts them.
         client.shutdown().await;
-        let epoch = {
-            let mut current = conn_epoch
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *current += 1;
-            *current
-        };
+        let mut owner = publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (out_tx, out_rx) = tokio_mpsc::channel::<DaemonToGnomeBridge>(MAX_OUTBOUND_BRIDGE_MSGS);
-        // Fail any orphaned RPCs from the superseded connection immediately (`R1-H6`).
-        let superseded_rpcs: Vec<CommandToken> = {
+        let epoch = {
             let mut g = match shared.lock() {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
-            g.outbound = Some((epoch, out_tx.clone()));
+            let epoch = conn_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            g.outbound = Some((epoch, out_tx));
             g.configure_tracker.clear();
-            let tokens = g.pending_rpcs.values().copied().collect();
-            g.pending_rpcs.clear();
-            tokens
+            *owner = Some(epoch);
+            epoch
         };
-        for token in superseded_rpcs {
-            (event_sink)(PlatformEvent::RpcResult {
-                token,
-                result: Err(PlatformError::BridgeDisconnected),
-                at: (clock_now)(),
-            });
-        }
-
-        let r_shared = Arc::clone(&shared);
-        let r_epoch = Arc::clone(&conn_epoch);
-        let r_sink = Arc::clone(&event_sink);
-        let r_clock = Arc::clone(&clock_now);
-        client.spawn(run_gnome_client(
-            stream, out_rx, epoch, r_shared, r_epoch, r_sink, r_clock,
-        ));
+        drop(owner);
+        // Capture ownership before spawn: even an unpolled task must clean up.
+        let lease = GnomeClientLease {
+            epoch,
+            shared: Arc::clone(&shared),
+            publication: Arc::clone(&publication),
+            sink: Arc::clone(&event_sink),
+            clock: Arc::clone(&clock_now),
+        };
+        client.spawn(run_gnome_client(stream, out_rx, lease));
     }
+    client.shutdown().await;
 }
 
 fn spawn_gnome_configure_reaper(
@@ -913,14 +928,18 @@ fn spawn_gnome_configure_reaper(
     })
 }
 
+struct GnomeClientLease {
+    epoch: u64,
+    shared: Arc<Mutex<GnomeSharedState>>,
+    publication: Arc<Mutex<Option<u64>>>,
+    sink: WaylandEventSink,
+    clock: Arc<dyn Fn() -> SimInstant + Send + Sync>,
+}
+
 async fn run_gnome_client(
     stream: UnixStream,
     mut out_rx: tokio_mpsc::Receiver<DaemonToGnomeBridge>,
-    epoch: u64,
-    r_shared: Arc<Mutex<GnomeSharedState>>,
-    r_epoch: Arc<Mutex<u64>>,
-    r_sink: WaylandEventSink,
-    r_clock: Arc<dyn Fn() -> SimInstant + Send + Sync>,
+    lease: GnomeClientLease,
 ) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -976,14 +995,20 @@ async fn run_gnome_client(
                     Ok(msg) => {
                         // Serialize dispatch (including sink publication) with epoch
                         // replacement. Never hold the gate across socket I/O.
-                        let current = r_epoch
+                        let current = lease
+                            .publication
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *current != epoch {
+                        if *current != Some(lease.epoch) {
                             break;
                         }
                         handle_gnome_incoming_msg(
-                            msg, epoch, &r_shared, &r_sink, &r_clock, &probes,
+                            msg,
+                            lease.epoch,
+                            &lease.shared,
+                            &lease.sink,
+                            &lease.clock,
+                            &probes,
                         );
                     }
                     Err(err) => {
@@ -994,40 +1019,41 @@ async fn run_gnome_client(
             }
         }
     }
+}
 
-    // Bridge EOF NEVER emits `WindowDestroyed` (`R2-C1`)!
-    // Fail only pending in-flight RPC tokens so Brain transactions don't stall for 1.5s.
-    let disconnected_at = (r_clock)();
-    let stale_rpcs: Vec<CommandToken> = {
-        let mut g = match r_shared.lock() {
-            Ok(guard) => guard,
-            Err(p) => p.into_inner(),
-        };
-        if g.outbound.as_ref().is_some_and(|(e, _)| *e == epoch) {
-            g.outbound = None;
-            let tokens = g.pending_rpcs.values().copied().collect();
-            g.pending_rpcs.clear();
-            tokens
-        } else {
-            // A newer authenticated reader already owns the bridge.
+impl Drop for GnomeClientLease {
+    fn drop(&mut self) {
+        // EOF and cancellation share one retirement path. Never emit WindowDestroyed.
+        let mut current = self
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current != Some(self.epoch) {
             return;
         }
-    };
-    if *r_epoch
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        == epoch
-    {
-        (r_sink)(PlatformEvent::BridgeDragCancelled {
-            at: disconnected_at,
-        });
-    }
-    for token in stale_rpcs {
-        (r_sink)(PlatformEvent::RpcResult {
-            token,
-            result: Err(PlatformError::BridgeDisconnected),
-            at: (r_clock)(),
-        });
+        let stale_rpcs = {
+            let mut g = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.outbound.as_ref().is_none_or(|(e, _)| *e != self.epoch) {
+                return;
+            }
+            g.outbound = None;
+            g.configure_tracker.clear();
+            g.pending_restore.clear();
+            std::mem::take(&mut g.pending_rpcs)
+        };
+        *current = None;
+        (self.sink)(PlatformEvent::BridgeDragCancelled { at: (self.clock)() });
+        drop(current);
+        for token in stale_rpcs.into_values() {
+            (self.sink)(PlatformEvent::RpcResult {
+                token,
+                result: Err(PlatformError::BridgeDisconnected),
+                at: (self.clock)(),
+            });
+        }
     }
 }
 
