@@ -8,10 +8,12 @@ Use the [Aqua runbook](tests/e2e/macos/README.md) in a disposable foreground acc
 
 GitHub: [reconnect](https://github.com/accolver/aerogrid/issues/8) · [parking](https://github.com/accolver/aerogrid/issues/9) · [partial startup](https://github.com/accolver/aerogrid/issues/10) · [disk full](https://github.com/accolver/aerogrid/issues/11) · [watchdog](https://github.com/accolver/aerogrid/issues/12)
 
-**Next action** — Resolve the [physical reconnect failure](MACOS_NATIVE_VALIDATION.md#physical-disconnection) before signing off docking workflows.
+**Next action** — Before enabling [native minimization](MACOS_NATIVE_VALIDATION.md#experimental-manager-owned-minimization) by default, verify recovery across interrupted ownership changes and user deminiaturization followed by re-minimization. Test a wide landscape tile separately. Preserve the existing exit behavior. Track [reconnect](https://github.com/accolver/aerogrid/issues/8) and [rapid sibling transfers](https://github.com/accolver/aerogrid/issues/55).
+
+- [ ] Verify [show requests with zero displays](https://github.com/accolver/aerogrid/issues/52), [superseded shows](https://github.com/accolver/aerogrid/issues/53) and [refused corner moves](https://github.com/accolver/aerogrid/issues/54).
 
 - [ ] **Reconnect after recovery.** On `4e11018`, the watchdog restored reachability while disconnected. Once all processes exited, reconnecting the display returned a window to its previous parked frame. Preserve the existing recovery exit behavior. Repeat `--multi-unplug` from `34597f2` and require every original window to stay reachable without clobbering visible controls.
-- [ ] **Post-unplug parking.** Investigate an observed 502-point-wide window parked at x=−462 against a journaled x=−2543. Reconcile size changes during topology updates without exposing a wider strip or dropping recovery evidence.
+- [x] **Post-unplug parking on the tested layout.** [Four cable tests](MACOS_NATIVE_VALIDATION.md#docking-follow-up-on-6519274) passed exact one-column placement before SIGKILL. The original failure involved a 502-point-wide window parked at x=−462 against a journaled x=−2543.
 
 Test recovery replacement races and incomplete enumeration on a live process. See the [fullscreen candidate results](MACOS_NATIVE_VALIDATION.md#fullscreen-candidate-results) for the latest release measurements.
 The [PR #4 release run](MACOS_NATIVE_VALIDATION.md#pr-4-release-build) on f238c12
