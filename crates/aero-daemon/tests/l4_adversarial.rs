@@ -1251,6 +1251,141 @@ fn x11_minimize_restore_survives_superseding_activation() {
 }
 
 #[test]
+fn x11_retirement_releases_current_hide_without_a_command() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxX11, false);
+    let handle = PlatformWindowHandle(10);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::X11WindowCreated {
+            info: Box::new(test_window(10, 100, "Editor")),
+            lifetime: [1; 4],
+            at,
+        });
+    h.brain.drain_all(at);
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    assert!(h.backend.is_hidden(handle));
+    h.wal.fail_next_prunes(2, "transient retirement failure");
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::X11Minimized {
+        handle,
+        previous: [1; 4],
+        lifetime: [2; 4],
+        at,
+    });
+    h.brain.drain_all(at);
+    h.brain
+        .push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle, at });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert!(!h.backend.is_hidden(handle));
+    h.spawn_window(20, 200, "Sibling");
+    // Explicit activation restored the client onto the current workspace (2).
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    let marker = |h: &L4Harness| {
+        h.wal.latest().and_then(|d| {
+            d.payload
+                .entries
+                .iter()
+                .find(|entry| entry.handle == handle)
+                .map(|entry| entry.hide_method)
+        })
+    };
+    for ms in [101, 499] {
+        h.brain.drain_all(h.clock.advance_ms(ms));
+        assert_eq!(
+            marker(&h),
+            Some(aero_platform::HideMethod::X11UnmapMarked([1; 4]))
+        );
+        assert!(!h.backend.is_hidden(handle));
+    }
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert!(
+        h.backend.is_hidden(handle),
+        "retirement stranded the restored client"
+    );
+    assert!(h.backend.is_hidden(PlatformWindowHandle(20)));
+    assert_eq!(
+        marker(&h),
+        Some(aero_platform::HideMethod::X11UnmapMarked([2; 4]))
+    );
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(2));
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
+fn x11_retirement_final_drop_unblocks_never_hidden_client_after_thaw() {
+    use aero_daemon::PendingCoordinatorOp::RetireX11;
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+    let handle = PlatformWindowHandle(10);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::X11WindowCreated {
+            info: Box::new(test_window(10, 100, "Editor")),
+            lifetime: [1; 4],
+            at,
+        });
+    h.brain.drain_all(at);
+    h.brain.push_platform_event(PlatformEvent::X11Minimized {
+        handle,
+        previous: [1; 4],
+        lifetime: [2; 4],
+        at,
+    });
+    h.brain.drain_all(at);
+    let retirement = |h: &mut L4Harness| {
+        h.brain
+            .take_pending_coordinator_ops()
+            .into_iter()
+            .find_map(|op| match op {
+                RetireX11(r, ack) if r.lifetime == Some([1; 4]) => Some(ack),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing retirement"))
+    };
+    drop(retirement(&mut h));
+    h.brain
+        .push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle, at });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    let hides = |h: &mut L4Harness| {
+        h.brain
+            .take_pending_async_plans()
+            .into_iter()
+            .flat_map(|p| p.plan.hides)
+            .map(|op| (op.handle, op.method))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hides(&mut h), []);
+    h.brain.drain_all(h.clock.advance_ms(100));
+    drop(retirement(&mut h));
+    h.brain.drain_all(h.clock.advance_ms(500));
+    let outstanding = retirement(&mut h);
+    h.brain.drain_all(h.clock.advance_ms(2000));
+    assert_eq!(hides(&mut h), []);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionLocked { at });
+    h.brain.drain_all(at);
+    drop(outstanding);
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionUnlocked { at });
+    h.brain.drain_all(at);
+    assert!(h.brain.world().is_lock_frozen());
+    assert_eq!(hides(&mut h), []);
+    h.brain.drain_all(h.clock.advance_ms(1501));
+    assert!(!h.brain.world().is_lock_frozen());
+    assert_eq!(
+        hides(&mut h),
+        [(handle, aero_platform::HideMethod::X11UnmapMarked([2; 4]))]
+    );
+    h.brain.drain_all(h.clock.advance_ms(2000));
+    assert_eq!(hides(&mut h), []);
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
 fn x11_minimize_retries_dropped_retirement_while_locked() {
     use aero_daemon::PendingCoordinatorOp::RetireX11;
     let mut h =

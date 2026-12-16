@@ -744,6 +744,19 @@ Ignore fullscreen while minimized, including stale RPC results; only explicit ac
 Treat recovery retirement completion (or proven token mismatch/absence) as
 positive acknowledgement. Keep bounded retry state until then; a matching
 conflict must still block the entire WAL-dependent hide batch.
+
+**Dependent hides (#155).** While an earlier minimize retirement is pending,
+defer that handle's next hide before staging geometry, ownership or WAL entries.
+Track the current successor token, not a cached hide. Independent siblings
+can still hide. Count overlapping retirements per handle and check both new
+and carried hides. After the last attempt, retain its receipt until success
+or until the coordinator releases its last reference. Dropped work is not an
+acknowledgement: terminal failure only permits a fresh ordinary solve, still
+subject to the exact-token WAL conflict check. Coalesce releases into a timer
+solve, preserving unrelated retry budgets. Revalidate the current successor
+and live layout after thaw; discard obsolete intent on reversal, destruction,
+another minimize or disable. Keep retirement bookkeeping bounded even when
+admission fails.
 On reaching the map verification scan limit, defer rather than discard the
 request. Coalesce by XID, cancel on destruction (even before the adoption
 boundary), and revalidate after the FIFO drains with a fresh server grab.

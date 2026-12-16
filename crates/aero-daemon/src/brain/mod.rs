@@ -394,6 +394,8 @@ struct X11Handoffs {
     activations: BTreeMap<WindowId, [u32; 4]>,
     deferred: BTreeSet<WindowId>,
     retirements: VecDeque<X11Retirement>,
+    outstanding: BTreeMap<PlatformWindowHandle, usize>,
+    blocked_hides: BTreeMap<PlatformWindowHandle, [u32; 4]>,
 }
 
 struct X11Retirement {
@@ -403,7 +405,7 @@ struct X11Retirement {
     start: u64,
     done: Arc<AtomicBool>,
     deadline: SimInstant,
-    retried: bool,
+    retries: u8,
 }
 
 struct MacPark {
@@ -1293,15 +1295,16 @@ impl DaemonBrain {
             }
         }
 
-        self.retry_x11_retirements();
+        let released = self.retry_x11_retirements();
 
         // A storage fault must not need a second user command to converge.
         if !self.world.is_lock_frozen()
-            && self
-                .x11_wal_retries
-                .values()
-                .flatten()
-                .any(|&at| self.now >= at)
+            && (released
+                || self
+                    .x11_wal_retries
+                    .values()
+                    .flatten()
+                    .any(|&at| self.now >= at))
         {
             for deadline in self.x11_wal_retries.values_mut() {
                 if deadline.is_some_and(|at| self.now >= at) {
@@ -2102,6 +2105,7 @@ impl DaemonBrain {
     }
 
     fn forget_non_corner(&mut self, handle: PlatformWindowHandle) {
+        self.x11_handoffs.blocked_hides.remove(&handle);
         self.x11_wal_retries.remove(&handle);
         self.mac_parks.remove(&handle);
         self.pending_x11_hides.remove(&handle);
@@ -2138,13 +2142,14 @@ impl DaemonBrain {
             start: win.process_start_time,
             done: Arc::default(),
             deadline: self.now.plus_millis(100),
-            retried: false,
+            retries: 0,
         };
         self.cancel_x11_activation(win.id);
         self.dispatch_x11_retirement(&retirement);
         if self.x11_handoffs.retirements.len() < MAX_X11_RETIREMENT_RETRIES
             && !retirement.done.load(Ordering::Acquire)
         {
+            *self.x11_handoffs.outstanding.entry(handle).or_default() += 1;
             self.x11_handoffs.retirements.push_back(retirement);
         }
         self.hidden_handles.remove(&handle);
@@ -2175,25 +2180,49 @@ impl DaemonBrain {
         }
     }
 
-    fn retry_x11_retirements(&mut self) {
+    fn retry_x11_retirements(&mut self) -> bool {
         // Bound per-turn work even when a stalled coordinator drops a whole burst.
         for _ in 0..self.x11_handoffs.retirements.len().min(16) {
             let Some(mut retry) = self.x11_handoffs.retirements.pop_front() else {
                 break;
             };
-            if retry.done.load(Ordering::Acquire) {
-                continue;
-            }
-            if retry.deadline <= self.now {
+            if retry.retries < 2
+                && retry.deadline <= self.now
+                && !retry.done.load(Ordering::Acquire)
+            {
                 self.dispatch_x11_retirement(&retry);
-                if retry.retried || retry.done.load(Ordering::Acquire) {
-                    continue;
-                }
-                retry.retried = true;
+                retry.retries += 1;
                 retry.deadline = self.now.plus_millis(500);
             }
-            self.x11_handoffs.retirements.push_back(retry);
+            // No new worker can acquire this receipt after the final dispatch.
+            // Losing the last worker releases only the scheduling hold, never
+            // the journal entry: the ordinary WAL gate still checks identity.
+            let finished = retry.retries == 2 && Arc::strong_count(&retry.done) == 1;
+            if !retry.done.load(Ordering::Acquire) && !finished {
+                self.x11_handoffs.retirements.push_back(retry);
+                continue;
+            }
+            let counts = &mut self.x11_handoffs.outstanding;
+            if let Some(count) = counts.get_mut(&retry.handle) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&retry.handle);
+                }
+            }
         }
+        if self.world.is_lock_frozen() {
+            return false;
+        }
+        let mut released = false;
+        self.x11_handoffs.blocked_hides.retain(|handle, token| {
+            if self.x11_lifetimes.get(handle) != Some(token) {
+                return false;
+            }
+            let waiting = self.x11_handoffs.outstanding.contains_key(handle);
+            released |= !waiting;
+            waiting
+        });
+        released
     }
 
     fn confirm_managed_destroy(&mut self, handle: PlatformWindowHandle) {
@@ -4722,6 +4751,11 @@ impl DaemonBrain {
 
     fn carry_x11_hides(&mut self, diff: &mut LayoutDiffBatch, tx_gen: u64) {
         for &handle in self.pending_x11_hides.keys() {
+            if self.x11_handoffs.outstanding.contains_key(&handle)
+                || self.x11_handoffs.blocked_hides.contains_key(&handle)
+            {
+                continue;
+            }
             if self.world.is_lock_frozen() && self.x11_wal_retries.contains_key(&handle) {
                 continue;
             }
@@ -4862,6 +4896,7 @@ impl DaemonBrain {
             let tol = self.tolerance_for_handle(Some(handle));
 
             if visible {
+                self.x11_handoffs.blocked_hides.remove(&handle);
                 self.x11_wal_retries.remove(&handle);
                 let (target_rect, is_floating, is_native_fullscreen) = match win.placement() {
                     WindowPlacement::Tiling { .. } => (
@@ -4954,6 +4989,15 @@ impl DaemonBrain {
                 && (!self.hidden_handles.contains(&handle) || self.mac_parks.contains_key(&handle))
                 && !win.is_pending_native_transition()
             {
+                if self.x11_handoffs.outstanding.contains_key(&handle) {
+                    if let Some(&token) = self.x11_lifetimes.get(&handle) {
+                        self.x11_handoffs.blocked_hides.insert(handle, token);
+                        continue;
+                    }
+                }
+                if self.x11_handoffs.blocked_hides.contains_key(&handle) {
+                    continue;
+                }
                 let prior = self.mac_parks.get(&handle);
                 if self.world.is_lock_frozen() && self.x11_wal_retries.contains_key(&handle) {
                     continue;
@@ -5112,6 +5156,7 @@ impl DaemonBrain {
     pub(super) fn emit_enable_off_unhide_plan(&mut self) {
         self.x11_handoffs.activations.clear();
         self.x11_handoffs.deferred.clear();
+        self.x11_handoffs.blocked_hides.clear();
         self.x11_wal_retries.clear();
         self.tx_gen = self.tx_gen.saturating_add(1);
         let tx_gen = self.tx_gen;
