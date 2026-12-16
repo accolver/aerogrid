@@ -1,0 +1,73 @@
+name: GNOME 51 validation
+on:
+  push:
+    paths:
+      - '.github/workflows/gnome-current.yml'
+      - '.cargo/**'
+      - 'Cargo.*'
+      - 'bridges/gnome-shell/**'
+      - 'crates/**'
+      - 'tests/e2e/**'
+  pull_request:
+    paths:
+      - '.github/workflows/gnome-current.yml'
+      - '.cargo/**'
+      - 'Cargo.*'
+      - 'bridges/gnome-shell/**'
+      - 'crates/**'
+      - 'tests/e2e/**'
+  workflow_dispatch:
+permissions: {}
+
+jobs:
+  gnome51:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked --bin aerospaced --bin aerospace
+      - name: Build Ubuntu 26.10 fixture
+        run: |
+          docker build --build-arg FIXTURE_UID="$(id -u)" -t aerogrid-gnome51 - \
+            < tests/e2e/linux-wayland/Containerfile.gnome-current
+      - name: Verify GTK lifecycle and native grabs in independent headless sessions
+        run: |
+          status=0
+          mkdir "$RUNNER_TEMP/gnome51-evidence"
+          for scenario in lifecycle gestures; do
+            echo "GNOME 51: $scenario"
+            gestures=0
+            if [[ $scenario == gestures ]]; then gestures=1; fi
+            diagnostics="$RUNNER_TEMP/gnome51/$scenario"
+            mkdir -p "$diagnostics"
+            docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+              -e AEROGRID_GESTURES="$gestures" \
+              -v "$diagnostics:/diagnostics" \
+              -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
+              -v "$PWD/target/debug/aerospaced:/workspace/target/debug/aerospaced:ro" \
+              -v "$PWD/target/debug/aerospace:/workspace/target/debug/aerospace:ro" \
+              aerogrid-gnome51 || status=1
+            # Stage only regular reports after the container exits. Never
+            # give the artifact uploader the container-writable directory.
+            for report in failure.json frames.json; do
+              if [[ -f "$diagnostics/$report" && ! -L "$diagnostics/$report" ]]; then
+                cp "$diagnostics/$report" "$RUNNER_TEMP/gnome51-evidence/$scenario-$report" || status=1
+              fi
+            done
+          done
+          exit "$status"
+      - name: Retain failed compositor observations
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gnome51-diagnostics
+          path: ${{ runner.temp }}/gnome51-evidence
+          retention-days: 3
