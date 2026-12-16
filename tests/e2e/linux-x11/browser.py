@@ -1,0 +1,331 @@
+"""#29: real browser lifecycle on a disposable authenticated X server."""
+
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import signal
+import subprocess as sp
+import tempfile
+import time
+
+from Xlib import X, XK, display, error
+from Xlib.ext import xtest
+
+
+def wait(label, probe):
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if result := probe():
+            print(label, flush=True)
+            return result
+        time.sleep(0.05)
+    raise RuntimeError(f"timeout: {label}")
+
+
+def stop(child):
+    child.terminate()
+    try:
+        child.wait(timeout=5)
+    except sp.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=3)
+    # Each child leads a private session. Only clean up surviving helpers
+    # after the leader's normal shutdown (or the completed watchdog test).
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            os.killpg(child.pid, 0)
+            time.sleep(0.05)
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def start(stack, *args, **kwargs):
+    child = sp.Popen(args, start_new_session=True, **kwargs)
+    stack.callback(stop, child)
+    return child
+
+
+def ready(child):
+    if not select.select([child.stdout], [], [], 5)[0]:
+        raise RuntimeError("server startup timeout")
+    value = child.stdout.readline().decode().strip()
+    if not value:
+        raise RuntimeError("server startup failed")
+    return value
+
+
+def isolate(stack, home):
+    # Keep only paths needed for user-extracted Debian libraries and fonts.
+    paths = {key: os.environ[key] for key in (
+        "PATH", "LD_LIBRARY_PATH", "FONTCONFIG_FILE", "XDG_DATA_DIRS",
+        "GSETTINGS_SCHEMA_DIR", "GDK_PIXBUF_MODULE_FILE"
+    ) if key in os.environ}
+    os.environ.clear()
+    os.environ.update(paths, HOME=str(home), XDG_RUNTIME_DIR=str(home),
+                      LANG="C.UTF-8", GDK_BACKEND="x11", NO_AT_BRIDGE="1",
+                      TMPDIR=str(home), XAUTHORITY=str(home / ".Xauthority"))
+    os.chdir(home)
+    cookie = secrets.token_hex(16)
+
+    def authorize(name):
+        sp.run(["xauth", "-q"], input=f"add {name} . {cookie}\n",
+               text=True, check=True, timeout=3)
+
+    # Xvfb loads cookies irrespective of display number; add the client
+    # record for the allocated number only after -displayfd reports it.
+    authorize(":0")
+    server = start(stack, "Xvfb", "-displayfd", "1", "-auth", os.environ["XAUTHORITY"],
+                   "-screen", "0", "1920x1080x24", "-nolisten", "tcp", "-noreset",
+                   stdout=sp.PIPE)
+    name = f":{int(ready(server))}"
+    os.environ["DISPLAY"] = name
+    authorize(name)
+    x = display.Display()
+    stack.callback(x.close)
+    auth = os.environ["XAUTHORITY"]
+    os.environ["XAUTHORITY"] = os.devnull
+    try:
+        display.Display().close()
+    except error.DisplayConnectionError:
+        pass
+    else:
+        raise RuntimeError("Xvfb accepts unauthenticated clients")
+    finally:
+        os.environ["XAUTHORITY"] = auth
+    bus = start(stack, "dbus-daemon", "--session", "--nofork", "--print-address=1",
+                stdout=sp.PIPE)
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = ready(bus)
+    return x
+
+
+def launch(stack, args, profile):
+    profile.mkdir()
+    page = profile / "blank.html"
+    page.write_text(f"<!doctype html><title>{profile.name}</title>")
+    if args.browser == "firefox":
+        prefs = {
+            "ui.prefersReducedMotion": 1, "browser.tabs.allowTabDetach": True,
+            "browser.startup.homepage_override.mstone": "ignore",
+            "browser.startup.page": 0, "browser.newtabpage.enabled": False,
+            "browser.shell.checkDefaultBrowser": False, "browser.aboutwelcome.enabled": False,
+            "browser.startup.firstrunSkipsHomepage": True,
+            "datareporting.policy.dataSubmissionEnabled": False,
+            "network.proxy.type": 1, "network.proxy.http": "127.0.0.1",
+            "network.proxy.http_port": 1, "network.proxy.ssl": "127.0.0.1",
+            "network.proxy.ssl_port": 1, "widget.use-xdg-desktop-portal.file-picker": 0,
+        }
+        (profile / "user.js").write_text("".join(
+            f'user_pref("{key}", {json.dumps(value)});\n' for key, value in prefs.items()))
+        flags = ["--no-remote", "--profile", profile]
+    else:
+        flags = ["--ozone-platform=x11", f"--user-data-dir={profile}", "--no-first-run",
+                 "--no-default-browser-check", "--disable-background-networking",
+                 "--proxy-server=127.0.0.1:1", "--disable-sync", "--password-store=basic"]
+    return start(stack, args.binary, *flags, page.as_uri())
+
+
+def exercise(stack, args, home, x):
+    cfg = home / ".aerospace.toml"
+    cfg.write_text("""config-version = 2
+[mode.main.binding]
+alt-1 = 'workspace 1'
+alt-2 = 'workspace 2'
+alt-h = 'focus left'
+alt-l = 'focus right'
+alt-shift-2 = 'move-node-to-workspace 2'
+""")
+    wal = home / "state/recovery.json"
+    daemon = start(stack, args.daemon, "--backend", "x11", "--display", os.environ["DISPLAY"],
+                   "--config-path", cfg, "--socket", home / "run/s.sock", "--wal-path", wal)
+    root = x.screen().root
+    atom = x.intern_atom
+
+    def prop(w, key):
+        p = w.get_full_property(atom(key), X.AnyPropertyType)
+        return list(p.value) if p else []
+
+    def clients():
+        return [x.create_resource_object("window", i) for i in prop(root, "_NET_CLIENT_LIST")]
+
+    def discover(matches):
+        for w in clients():
+            try:
+                if matches(w):
+                    return w
+            except error.BadWindow:
+                # The client list can lag transient destruction. Never mask
+                # errors on an established client outside discovery.
+                continue
+        return None
+
+    def raw(w):
+        g = w.get_geometry()
+        return g.x, g.y, g.width, g.height
+
+    def frame(w):
+        left, top, width, height = raw(w)
+        l, r, t, b = prop(w, "_GTK_FRAME_EXTENTS") or [0] * 4
+        return left + l, top + t, width - l - r, height - t - b
+
+    def visible(w, show=True):
+        return (w.get_attributes().map_state == (X.IsViewable if show else X.IsUnmapped)
+                and prop(w, "WM_STATE")[:1] == [1 if show else 3]
+                and (atom("_NET_WM_STATE_HIDDEN") in prop(w, "_NET_WM_STATE")) != show)
+
+    def focused(w):
+        f = x.get_input_focus().focus
+        while f not in (root, X.NONE, X.PointerRoot):
+            if f == w:
+                return prop(root, "_NET_ACTIVE_WINDOW") == [w.id] and visible(w)
+            f = f.query_tree().parent
+        return False
+
+    def key(*names):
+        codes = [x.keysym_to_keycode(XK.string_to_keysym(name)) for name in names]
+        if not all(codes):
+            raise RuntimeError(names)
+        for code in codes:
+            xtest.fake_input(x, X.KeyPress, code)
+        for code in reversed(codes):
+            xtest.fake_input(x, X.KeyRelease, code)
+        x.sync()
+
+    def open_window(label):
+        child = launch(stack, args, home / label)
+
+        def find():
+            if child.poll() is not None:
+                raise RuntimeError(f"browser exited: {child.returncode}")
+            return discover(lambda w: prop(w, "_NET_WM_PID") == [child.pid]
+                            and label.encode() in bytes(prop(w, "_NET_WM_NAME")) and focused(w))
+
+        return child, wait(label, find)
+
+    full = (0, 0, 1920, 1080)
+    wait("WM ready", lambda: prop(root, "_NET_SUPPORTING_WM_CHECK"))
+    first, a = open_window("blank-A")
+    wait("A full", lambda: frame(a) == full)
+    second, b = open_window("blank-B")
+
+    def split():
+        return frame(a) == (0, 0, 960, 1080) and frame(b) == (960, 0, 960, 1080)
+
+    wait("split", split)
+    marker = prop(a, "_AEROGRID_WINDOW_LIFETIME")
+    control = prop(b, "_AEROGRID_WINDOW_LIFETIME")
+
+    def same_clients():
+        return (len(marker) == len(control) == 4 and marker != control
+                and prop(a, "_AEROGRID_WINDOW_LIFETIME") == marker
+                and prop(b, "_AEROGRID_WINDOW_LIFETIME") == control)
+
+    key("Alt_L", "h")
+    wait("focus A", lambda: focused(a))
+
+    def tabs(detach=False):
+        key("Control_L", "t")
+        wait("new tab", lambda: focused(a) and (title := bytes(prop(a, "_NET_WM_NAME")))
+             and b"blank-A" not in title)
+        if detach:
+            # Firefox ESR, fresh default horizontal tab strip at 1x. XTEST
+            # timestamps pace the pointer gesture; verify the actual new XID.
+            xtest.fake_input(x, X.MotionNotify, x=350, y=21)
+            xtest.fake_input(x, X.ButtonPress, 1, time=80)
+            for y in range(21, 600, 8):
+                xtest.fake_input(x, X.MotionNotify, x=350 + y // 2, y=y, time=16)
+            xtest.fake_input(x, X.ButtonRelease, 1)
+            x.sync()
+
+            def detached(w):
+                return (w not in (a, b) and focused(w)
+                        and prop(w, "_NET_WM_PID") == [first.pid])
+
+            tab = wait("detached tab", lambda: b"blank-A" in bytes(prop(a, "_NET_WM_NAME"))
+                       and discover(detached))
+            wait("three tiles", lambda: sorted(map(frame, (a, b, tab))) ==
+                 [(i * 640, 0, 640, 1080) for i in range(3)])
+        key("Control_L", "w")
+        if detach:
+            wait("detached window closed", lambda: tab not in clients() and split())
+        wait("original tab", lambda: focused(a) and b"blank-A" in bytes(prop(a, "_NET_WM_NAME")))
+
+    tabs(detach=args.browser == "firefox")
+    key("Control_L", "o")
+    dialog = wait("file chooser", lambda: split() and discover(
+        lambda w: prop(w, "WM_TRANSIENT_FOR") == [a.id] and focused(w)))
+    print("dialog frame", frame(dialog))
+    key("Escape")
+    wait("dismiss", lambda: dialog not in clients() and focused(a))
+    # Signal only our unreaped Popen child, never an X property-derived PID.
+    try:
+        first.send_signal(signal.SIGSTOP)
+        wait("A stopped", lambda: "\nState:\tT" in Path(f"/proc/{first.pid}/status").read_text())
+        key("Alt_L", "l")
+        wait("focus B during stall", lambda: focused(b))
+    finally:
+        first.send_signal(signal.SIGCONT)
+    key("Alt_L", "Shift_L", "2")
+    wait("move B", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False))
+    key("Alt_L", "2")
+    wait("remap B", lambda: same_clients() and focused(b) and frame(b) == full and visible(a, False))
+    key("Alt_L", "1")
+    wait("remap A", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False))
+    tabs()
+    key("Alt_L", "2")
+    # /proc field 22, counting from the state after the parenthesized command.
+    birth = int(Path(f"/proc/{first.pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+
+    def journaled():
+        if not (focused(b) and visible(a, False) and frame(a) == frame(b) == full
+                and same_clients()):
+            return False
+        try:
+            doc = json.loads(wal.read_text())
+        except FileNotFoundError:
+            return False
+        entries = doc["entries"]
+        return (doc["daemon_pid"] == daemon.pid and len(entries) == 1
+                and entries[0]["handle"] == a.id and entries[0]["pid"] == first.pid
+                and entries[0]["process_start_time"] == birth
+                and entries[0]["hide_method"] == {"X11UnmapMarked": marker})
+
+    wait("A hidden and journaled", journaled)
+    baseline = raw(b)
+    b.change_attributes(event_mask=X.StructureNotifyMask | X.PropertyChangeMask)
+    x.sync()
+    daemon.kill()
+    if daemon.wait(timeout=3) != -signal.SIGKILL:
+        raise RuntimeError("daemon was not killed")
+    wait("watchdog restore", lambda: not wal.exists() and visible(a) and visible(b)
+         and first.poll() is None and second.poll() is None
+         and same_clients() and frame(a) == frame(b) == full)
+    while x.pending_events():
+        event = x.next_event()
+        if (event.type == X.UnmapNotify
+                or (event.type == X.PropertyNotify and event.atom in
+                    (atom("WM_STATE"), atom("_NET_WM_STATE")))
+                or (event.type == X.ConfigureNotify and
+                    (event.x, event.y, event.width, event.height) != baseline)):
+            raise RuntimeError("visible control disturbed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("browser", choices=("firefox", "chromium"))
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("daemon", type=Path)
+    options = parser.parse_args()
+    options.binary = options.binary.absolute()
+    options.daemon = options.daemon.absolute()
+    if not os.getuid():
+        parser.error("requires a non-root account")
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as resources:
+        base = Path(directory)
+        exercise(resources, options, base, isolate(resources, base))
