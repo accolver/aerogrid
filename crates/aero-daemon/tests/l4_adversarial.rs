@@ -321,6 +321,169 @@ fn docking_hides_never_borrow_the_next_mac_display_epoch() {
 }
 
 #[test]
+fn macos_tray_tracks_each_visible_workspace_in_spatial_order() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::MacOs, false);
+    let at = h.clock.advance_ms(5);
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 2,
+            monitors: vec![
+                test_monitor("m1", 0, 1920, 1080, 1.0),
+                test_monitor("middle", 1920, 1920, 1080, 1.0),
+                test_monitor("end", 3840, 1920, 1080, 1.0),
+            ],
+        });
+    h.brain.drain_all(at);
+    for n in ["1", "2", "3"] {
+        h.run_ipc_sync(&["focus-monitor", n]);
+        h.run_ipc_sync(&["workspace", n]);
+    }
+    let read = || {
+        h.backend
+            .last_tray_state()
+            .unwrap_or_else(|| panic!("tray"))
+    };
+    let state = read();
+    assert_eq!(
+        state.visible_workspaces,
+        vec![
+            ("m1".into(), "1".into()),
+            ("middle".into(), "2".into()),
+            ("end".into(), "3".into())
+        ]
+    );
+    assert_eq!(state.focused_monitor_id.as_deref(), Some("end"));
+    h.run_ipc_sync(&["focus-monitor", "2"]);
+    h.run_ipc_sync(&["workspace", "A"]);
+    let state = h
+        .backend
+        .last_tray_state()
+        .unwrap_or_else(|| panic!("tray"));
+    assert_eq!(
+        state.visible_workspaces,
+        vec![
+            ("m1".into(), "1".into()),
+            ("middle".into(), "A".into()),
+            ("end".into(), "3".into())
+        ]
+    );
+    assert_eq!(state.focused_monitor_id.as_deref(), Some("middle"));
+}
+
+fn settle_macos_tiles(h: &mut L4Harness) {
+    for (id, x) in [(1, 0), (2, 960)] {
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowGeometryObserved {
+                handle: PlatformWindowHandle(id),
+                rect: Rect::new(x, 0, 960, 1080),
+                left_mouse_down: false,
+                at,
+            });
+        h.brain.drain_all(at);
+    }
+    h.brain.drain_all(h.clock.advance_ms(600));
+}
+
+#[test]
+fn macos_titlebar_release_only_ax_motion() {
+    for (alt, frame_first, delay, drift, accepted, cancel) in [
+        (false, false, 12, 0, true, false),
+        (false, true, 12, 0, true, false),
+        (true, false, 12, 0, true, false),
+        (true, true, 12, 0, true, false),
+        (false, false, 400, 0, false, false),
+        (true, true, 400, 0, false, false),
+        (false, false, 12, 400, false, false),
+        (true, true, 12, 400, false, false),
+        (true, true, 12, 0, false, true),
+        (true, false, 12, 0, false, true),
+    ] {
+        let mut h = L4Harness::new("config-version = 2", TargetProfile::MacOs, false);
+        h.spawn_window(1, 111, "Target");
+        h.spawn_window(2, 222, "Source");
+        let handle = PlatformWindowHandle(2);
+        let wk = h
+            .brain
+            .world()
+            .window_by_handle(handle)
+            .unwrap_or_else(|| panic!("source"));
+        let start = h.brain.world().windows()[wk]
+            .last_physical_rect
+            .unwrap_or_else(|| panic!("frame"));
+        let end = Rect::new(100, 0, start.width, start.height);
+        settle_macos_tiles(&mut h);
+        let at = h.clock.advance_ms(10);
+        h.brain.push_platform_event(PlatformEvent::WindowFocused {
+            handle: Some(handle),
+            explicit_user_click: true,
+            at,
+        });
+        h.brain.drain_all(at);
+        let at = h.clock.advance_ms(10);
+        h.brain.push_platform_event(PlatformEvent::LeftMouseDown {
+            point: Point::new(start.x + 30, 10),
+            alt,
+            at,
+        });
+        h.brain.drain_all(at);
+        for frame in [frame_first, !frame_first] {
+            let at = h
+                .clock
+                .advance_ms(if frame == frame_first { 600 } else { delay });
+            h.brain.push_platform_event(if frame {
+                PlatformEvent::WindowGeometryObserved {
+                    handle,
+                    rect: end,
+                    left_mouse_down: false,
+                    at,
+                }
+            } else {
+                PlatformEvent::LeftMouseUp {
+                    point: Point::new(end.x + 30 + drift, 10),
+                    at,
+                }
+            });
+            h.brain.drain_all(at);
+            if cancel && frame == frame_first {
+                let at = h.clock.advance_ms(1);
+                h.brain.push_platform_event(if frame {
+                    PlatformEvent::WindowGeometryObserved {
+                        handle,
+                        rect: start,
+                        left_mouse_down: false,
+                        at,
+                    }
+                } else {
+                    PlatformEvent::WindowFocused {
+                        handle: None,
+                        explicit_user_click: true,
+                        at,
+                    }
+                });
+                h.brain.drain_all(at);
+            }
+        }
+        let world = h.brain.world();
+        world.assert_invariants(true, true);
+        let win = &world.windows()[wk];
+        assert_eq!(
+            matches!(win.placement(), aero_core::WindowPlacement::Floating { .. }),
+            accepted && alt
+        );
+        if accepted && alt {
+            assert_eq!(win.floating_rect, Some(end));
+        } else {
+            assert_eq!(
+                win.last_physical_rect.map(|r| r.x),
+                Some(if accepted { 0 } else { start.x }),
+                "alt={alt} frame_first={frame_first} delay={delay} drift={drift}"
+            );
+        }
+    }
+}
+
+#[test]
 fn option_move_detaches_only_the_dragged_tile_after_real_motion() {
     for (dx, dw, should_float) in [
         (0, 0, false),

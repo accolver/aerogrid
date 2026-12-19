@@ -87,9 +87,13 @@ flowchart TB
 
 ---
 
+### macOS menu bar
+
+The menu bar shows one workspace per display from left to right, for example 1 | **2** | A. Bold text marks the focused display. Switching workspaces changes the corresponding label. Click the text for the existing menu.
+
 ### Drag a tile into floating mode
 
-Hold **Option** (macOS) or **Alt** (X11 or GNOME) before starting a title-bar move. Drag the window to the desired position and release. It stays floating, and the other tiles fill the gap. Use `aerospace layout tiling` to put the focused window back. Plain dragging still swaps tiles. Resizing or clicking without a move does not detach a tile.
+Hold **Option** (macOS) or **Alt** (X11 or GNOME) before starting a title-bar move. Drag the window to the desired position. On macOS release Option before releasing the mouse button to avoid [native half-screen snapping](https://github.com/accolver/aerogrid/issues/61). It stays floating, and the other tiles fill the gap. Use `aerospace layout tiling` to put the focused window back. Plain dragging still swaps tiles. Resizing or clicking without a move does not detach a tile.
 
 For browsers, use the browser's own tab strip to combine tabs. AeroGrid changes window placement, not tab ownership. The gesture needs a native window move; on GNOME, install the updated bridge. [Plasma's QML bridge](https://github.com/accolver/aerogrid/issues/38) lacks reliable modifier information and retains ordinary dragging.
 
