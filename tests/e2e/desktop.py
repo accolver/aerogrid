@@ -193,6 +193,7 @@ outer.bottom = 8
     gesture = {}
     last_rehide_probe = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
+    soak = None if mac else os.environ.get("AEROGRID_WAYLAND_SOAK_SECONDS")
     try:
         if budget in ("loaded", "loaded-live"):
             from wayland_budgets import adopt, launch, measure
@@ -304,6 +305,10 @@ outer.bottom = 8
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
             raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
+        if soak:
+            from wayland_soak import endure
+            endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkpoints, int(soak))
+            return
         if budget == "1":
             from wayland_budgets import measure
             measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
@@ -502,7 +507,7 @@ outer.bottom = 8
                 data if (data := snapshot()) and len(data["outputs"]) == 2 else None), children)
             wait("same recovered frames after re-enabling 2x output", restored, children)
     except Exception:
-        if budget in ("1", "loaded", "loaded-live"):
+        if soak or budget in ("1", "loaded", "loaded-live"):
             # Preserve evidence before fixture teardown prunes the journal.
             (work / "budget-checkpoints.json").write_text(json.dumps(checkpoints))
             if wal.exists():

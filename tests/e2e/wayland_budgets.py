@@ -159,6 +159,17 @@ def adopt(work, identities, children, query, kde, wait):
     return before
 
 
+def journal_generation(work, pid, expected, minimum):
+    journal = json.loads((work / "recovery.json").read_bytes())
+    entries = journal["entries"]
+    if (journal["daemon_pid"] == pid and journal["wal_seq"] >= minimum
+            and len(entries) == len(expected)
+            and {(e["handle"], e["pid"]) for e in entries} == expected
+            and all(e["hide_method"] == "WaylandMinimize" for e in entries)):
+        return journal["wal_seq"]
+    return None
+
+
 def measure(work, manager, clients, cli, query, before, kde, checkpoints):
     proc = Path("/proc") / str(manager.pid)
     original = {w["id"]: w for w in before["windows"]}
@@ -203,14 +214,10 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints):
         # advance it. Read before any CLI probes can cause another layout.
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            journal = json.loads((work / "recovery.json").read_bytes())
-            entries = journal["entries"]
             expected = handles if name == "2" else set()
-            if (journal["daemon_pid"] == manager.pid and journal["wal_seq"] >= wal_seq + int(name == "2")
-                    and len(entries) == len(expected)
-                    and {(e["handle"], e["pid"]) for e in entries} == expected
-                    and all(e["hide_method"] == "WaylandMinimize" for e in entries)):
-                wal_seq = journal["wal_seq"]
+            generation = journal_generation(work, manager.pid, expected, wal_seq + int(name == "2"))
+            if generation is not None:
+                wal_seq = generation
                 break
             time.sleep(0.005)
         else:
