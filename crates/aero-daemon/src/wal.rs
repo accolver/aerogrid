@@ -750,6 +750,35 @@ mod tests {
     }
 
     #[test]
+    fn gnome_wal_collision_stops_before_open() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("state/recovery.json");
+        let writer = DiskWalWriter::new(path.clone());
+        let doc = WalDocument::seal(sample_payload(1)).unwrap_or_else(|e| panic!("{e}"));
+        writer.write_wal(&doc)?;
+        let collision = path.with_file_name(format!(".recovery.json.tmp.{}.2", std::process::id()));
+        fs::write(&collision, b"reserved")?;
+        let trace = WalPublication {
+            gnome: Some(GnomePreparation::default()),
+            ..WalPublication::default()
+        };
+        let next = WalDocument::seal(sample_payload(2)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            writer
+                .write_observed(&next, &trace)
+                .is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        let p = trace.gnome.as_ref().unwrap_or_else(|| panic!("no trace"));
+        assert!(p.dir_ready.get().is_some() && p.encoded.get().is_some());
+        assert!(p.opened.get().is_none() && p.write_done.get().is_none());
+        assert!(p.closed.get().is_none() && trace.rename.get().is_none());
+        assert!(trace.result.get().is_none());
+        assert_eq!(fs::read(&collision)?, b"reserved");
+        assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(doc));
+        Ok(())
+    }
+
+    #[test]
     fn disk_wal_atomic_roundtrip_and_blake3_tamper_detection() {
         let Ok(tmp) = tempfile::tempdir() else {
             panic!("failed to create tempdir");
