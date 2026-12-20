@@ -1644,7 +1644,8 @@ fn reduce_kwin_event(
             tx_gen,
         } => {
             if let Some(handle) = g.handles.handle_for(&internal_id) {
-                g.configure_tracker.remove(handle);
+                // KWin may have polled a newer show before flushing this batch.
+                g.configure_tracker.remove_through(handle, tx_gen);
                 out.push(PlatformEvent::ApplyOutcome {
                     outcome: ApplyOutcome::Hidden { handle, tx_gen },
                     at: now,
