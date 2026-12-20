@@ -988,12 +988,13 @@ test('KWin cross-output staging centers oversized, fractional and negative frame
         const below = {name: 'DP-3', geometry: {x: 1280, y: 400, width: 640, height: 400}, devicePixelRatio: 1};
         const fx = stagingFixture([primary, secondary, below]);
         const a = fx.managed('a', {x: 0, y: 0, width: 1280, height: 800});
+        a.skipPager = false;
         fx.hide('a');
         fx.resetTrace(a);
         a.onMaximize = () => a.setFrame(F_RED);
         fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
         assert.deepEqual(a.trace, [
-            'minimized:false', 'skipTaskbar:false', 'skipSwitcher:false', 'skipPager:true',
+            'minimized:false', 'skipTaskbar:false', 'skipSwitcher:false', 'skipPager:false',
             'desktops', 'tile', 'setMaximize:false,false', 'frame', 'frame',
         ]);
         assert.deepEqual(a.writes, [P_RED, T_RED]);
@@ -1242,6 +1243,8 @@ test('KWin staging requires a strict rounded size delta greater than 18', () => 
         ['height delta 18', {x: 8, y: 8, width: 624, height: 402}, false],
         ['both deltas 18', {x: 8, y: 8, width: 642, height: 402}, false],
         ['raw 18.4 rounds to 18', {x: 8, y: 8, width: 642.4, height: 384}, false],
+        // round(605.5) = 606, unlike rounding the absolute delta 18.5 to 19.
+        ['grow tie rounds dimensions first', {x: 8, y: 8, width: 605.5, height: 384}, false],
         ['width shrink delta 19', {x: 8, y: 8, width: 643, height: 384}, true],
         ['width grow delta 19', {x: 8, y: 8, width: 605, height: 384}, true],
         ['height shrink delta 19', {x: 8, y: 8, width: 624, height: 403}, true],
@@ -1641,7 +1644,7 @@ test('KWin authority fences (focusFence, snapshotFloor, teardown, newer show/hid
                 fx.hide('a');
             }
             fx.resetTrace(a, b);
-            let fired = false;
+            let fired = false, afterInterrupt;
             const inject = () => {
                 if (fired) return;
                 fired = true;
@@ -1659,6 +1662,7 @@ test('KWin authority fences (focusFence, snapshotFloor, teardown, newer show/hid
                 } else if (fault === 'teardown') {
                     fx.root.lifetime.live = false;
                 }
+                afterInterrupt = a.trace.slice();
             };
             if (boundary === 'restore') a.onMinimized = value => { if (!value) inject(); };
             else if (boundary === 'skipTaskbar') a.onSkipTaskbar = () => inject();
@@ -1677,7 +1681,12 @@ test('KWin authority fences (focusFence, snapshotFloor, teardown, newer show/hid
             assert.deepEqual(fx.applied('a'), [], tag);
             assert.deepEqual(b.writes, [], `${tag} touched sibling`);
             assert.deepEqual(fx.applied('b'), [], `${tag} confirmed sibling`);
-            if (boundary === 'restore') {
+            // A nested RestoreAll must finish the saved flags itself. Nothing
+            // in the interrupted attempt may write after that call returns.
+            assert.deepEqual(a.trace, afterInterrupt, tag);
+            if (fault === 'restoreAll' && boundary.startsWith('skip')) {
+                assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true], tag);
+            } else if (boundary === 'restore') {
                 if (fault !== 'restoreAll') {
                     assert.equal(a.trace.some(s => s.startsWith('skip')), false, tag);
                 }
