@@ -14,6 +14,8 @@
 > - **macOS (`v0.3.0` Beta):** Build, linkage-audit, and inside-out sign `AeroSpaceRS.app` via `cargo xtask bundle-macos --release` (supports `--universal <arm64-dir> <x64-dir>`, `--notarize <keychain-profile>`, `--dmg`, `--cask-out`). Run the [watchdog recovery test](./tests/e2e/macos/README.md) only in an Accessibility-authorized disposable Aqua login.
 > - **Linux X11 (`v0.4.0`):** Run `cargo run --bin aerospaced -- --backend x11 --display :0` (or against `Xvfb`/`Xephyr`), then control it with `cargo run --bin aerospace -- list-monitors`.
 > - **Linux Wayland (`v0.5.0`):** Install the GNOME 46–51 or KDE Plasma 6 bridge via `cargo run --bin aerospace -- install-bridge gnome` (or `kde`), launch `aerospaced` (auto-detects GNOME/KDE via Session D-Bus before `DISPLAY`, or force `--backend gnome` / `--backend kde`), and run the headless Wayland verification suite via `bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh`.
+>
+> **Wayland upgrades and rollbacks:** Save your work, stop the daemon and disable the bridge before switching versions. [Refresh the per-user bridge](tests/e2e/linux-package/README.md#operator-notes) with the matching CLI, then log out and back in before enabling the bridge and starting the daemon. GNOME and KWin can keep running the previous code after an in-session toggle.
 
 ---
 
