@@ -1,0 +1,15 @@
+# Ubuntu 26.10 (Stonking) release series; accept point updates within Shell 51.
+FROM ubuntu:26.10@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
+ARG FIXTURE_UID=1000
+# dbus-run-session comes from dbus-daemon in Universe, not dbus-broker.
+RUN grep -q '^Components: .*universe' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        gnome-shell dbus-daemon libglib2.0-bin libgl1-mesa-dri fonts-dejavu-core \
+        python3-gi gir1.2-gtk-3.0 \
+    && rm -rf /var/lib/apt/lists/* \
+    && test "$FIXTURE_UID" -gt 0 \
+    && if [ "$(id -u ubuntu)" != "$FIXTURE_UID" ]; then usermod -u "$FIXTURE_UID" ubuntu; fi
+WORKDIR /workspace
+USER ubuntu
+CMD ["bash", "-eo", "pipefail", "-c", "test \"$(id -u)\" -ne 0; test -w /diagnostics; dpkg-query -W gnome-shell libmutter-51-0; gnome-shell --version | grep -E '^GNOME Shell 51[.][0-9]+([.][0-9]+)*$'; exec bash tests/e2e/linux-wayland/run-compositor.sh gnome"]
