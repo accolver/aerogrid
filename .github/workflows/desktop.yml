@@ -37,7 +37,8 @@ jobs:
         run: bash tests/e2e/macos/wal_enospc.sh
   wayland:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Six private KWin sessions (120s each plus kill grace) and both builds.
+    timeout-minutes: ${{ matrix.desktop == 'kde' && 20 || 15 }}
     strategy:
       fail-fast: false
       matrix:
