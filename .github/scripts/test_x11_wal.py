@@ -9,6 +9,41 @@ import x11_wal
 
 
 class Diagnostic(unittest.TestCase):
+    def test_workspace_requires_complete_named_x11_target(self):
+        header = ('\x1b[1m\x1b[92m     Running\x1b[0m tests/l5_linux_x11_e2e.rs '
+                  '(target/debug/deps/l5_linux_x11_e2e-abc123)\n')
+        count = '\nrunning 49 tests\n'
+        ok = ('test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; '
+              '0 filtered out; finished in 1.23s\n')
+        x11 = header + count + ok
+        other = x11.replace('l5_linux_x11_e2e', 'unrelated')
+        success = subprocess.CompletedProcess([], 0, other + x11 + other)
+        with patch('subprocess.run', return_value=success) as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(x11_wal.main('x11-workspace'), 0)
+            cmd = ['cargo', 'test', '--locked', '--workspace', '--all-targets']
+            self.assertEqual([call.args[0] for call in run.call_args_list], [cmd] * 3)
+        deadline = 'x11_last_wal_error: plan=10 seq=12 failure=Deadline'
+        unrelated = other + deadline.replace('seq=12', 'seq=99') + '\n'
+        failed = subprocess.CompletedProcess([], 101, unrelated + header + count + deadline)
+        with patch('subprocess.run', return_value=failed) as run, \
+                contextlib.redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(x11_wal.main('x11-workspace'), 101)
+            self.assertEqual(run.call_count, 1)
+            self.assertIn(deadline, log.getvalue())
+            self.assertNotIn('seq=99', log.getvalue())
+        for code, text in [(101, x11 + other), (0, other), (0, x11 * 2),
+                           (0, header + count + other), (0, x11 + ok),
+                           (0, header + ok), (0, header + ok + count),
+                           (0, x11.replace('49 passed', '48 passed')),
+                           (0, x11 + other.replace(ok, '')), (0, x11.replace('0 ignored', '1 ignored'))]:
+            failed = subprocess.CompletedProcess([], code, text + 'private')
+            with self.subTest(text=text), patch('subprocess.run', side_effect=[success, failed]) as run, \
+                    contextlib.redirect_stdout(io.StringIO()) as log:
+                self.assertEqual(x11_wal.main('x11-workspace'), code or 1)
+                self.assertEqual(run.call_count, 2)
+                self.assertNotIn('private', log.getvalue())
+
     def test_pending_retry_states(self):
         for state in ['Scheduled(SimInstant(7))', 'TimeoutScheduled(SimInstant(101))',
                       'Dispatched', 'FinalDispatched', 'Exhausted']:
