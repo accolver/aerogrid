@@ -3278,6 +3278,301 @@ fn geometry_clamp_circuit_breaker_suppresses_loops_and_clears_on_hide_show_and_b
     ));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn gnome_delayed_gone() -> Result<(), Box<dyn std::error::Error>> {
+    use aero_backend_linux_wayland::gnome::{GnomeBackend, GnomeBackendConfig};
+    use aero_backend_linux_wayland::protocol::{
+        DaemonToGnomeBridge, GnomeBridgeToDaemon, GnomeTitleEntryWire,
+    };
+    use aero_platform::{CompiledKeymap, PlatformBackend};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let wait = Duration::from_secs(3);
+    let mut bus = tokio::process::Command::new("dbus-daemon")
+        .args(["--session", "--nofork", "--print-address=1"])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut address = String::new();
+    tokio::time::timeout(
+        wait,
+        BufReader::new(bus.stdout.take().ok_or("no bus stdout")?).read_line(&mut address),
+    )
+    .await??;
+    let conn = zbus::connection::Builder::address(address.trim())?
+        .build()
+        .await?;
+    let dir = tempfile::tempdir()?;
+    let mut cfg = GnomeBackendConfig::new(
+        dir.path().join("state"),
+        CompiledKeymap {
+            mode: "main".into(),
+            bindings: vec![],
+        },
+    );
+    cfg.expected_shell_bus_name = "io.aerogrid.test.MockGnomeShell".into();
+    cfg.include_system_lock_bus = false;
+    conn.request_name(cfg.expected_shell_bus_name.clone())
+        .await?;
+    let (tx, mut events) = tokio::sync::mpsc::channel(32);
+    let backend = GnomeBackend::start(
+        cfg,
+        conn,
+        Arc::new(move |event| {
+            assert!(tx.try_send(event).is_ok());
+        }),
+    )?;
+    let socket = tokio::net::UnixStream::connect(backend.socket_path()).await?;
+    let (read, mut write) = socket.into_split();
+    let mut lines = BufReader::new(read).lines();
+    write
+        .write_all(b"{\"type\":\"Hello\",\"protocol_version\":1}\n")
+        .await?;
+    assert!(matches!(
+        tokio::time::timeout(wait, events.recv()).await?,
+        Some(PlatformEvent::BridgeReconnected { gnome: Some(snapshot), .. })
+            if snapshot.epoch == 1
+    ));
+    let runtime = tokio::time::timeout(wait, lines.next_line())
+        .await??
+        .ok_or("missing runtime config")?;
+    assert!(matches!(
+        serde_json::from_str(&runtime)?,
+        DaemonToGnomeBridge::UpdateRuntimeConfig {
+            wm_active: true,
+            ..
+        }
+    ));
+    let bindings = tokio::time::timeout(wait, lines.next_line())
+        .await??
+        .ok_or("missing bindings")?;
+    assert!(matches!(
+        serde_json::from_str(&bindings)?,
+        DaemonToGnomeBridge::SetBindings { token: 0, .. }
+    ));
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
+    let handle = PlatformWindowHandle(100);
+    h.spawn_window(100, 300, "live");
+    write
+        .write_all(b"{\"type\":\"WindowTitleChanged\",\"window_id\":100,\"title\":\"ready\"}\n")
+        .await?;
+    assert!(matches!(
+        tokio::time::timeout(wait, events.recv()).await?,
+        Some(PlatformEvent::WindowTitleChanged { .. })
+    ));
+    let mut shows = Vec::new();
+    for id in [100, 200] {
+        if id == 200 {
+            h.spawn_window(200, 301, "other");
+        }
+        let op = h
+            .backend
+            .dispatches()
+            .into_iter()
+            .rev()
+            .find_map(|d| match d {
+                MockDispatch::ShowAndMove { ops, .. } => {
+                    ops.into_iter().find(|op| op.handle == handle)
+                }
+                _ => None,
+            })
+            .ok_or("missing move")?;
+        backend.dispatch_show_and_move(id, vec![op.clone()]);
+        let line = tokio::time::timeout(wait, lines.next_line())
+            .await??
+            .ok_or("EOF")?;
+        assert!(
+            matches!(serde_json::from_str(&line)?, DaemonToGnomeBridge::ShowAndMove { ops } if ops[0].tx_gen == op.tx_gen)
+        );
+        shows.push(op);
+    }
+    let old = &shows[0];
+    let new = &shows[1];
+    assert!(old.tx_gen < new.tx_gen);
+    for reply in [
+        GnomeBridgeToDaemon::WindowGone {
+            window_id: 100,
+            tx_gen: old.tx_gen,
+        },
+        GnomeBridgeToDaemon::FrameApplied {
+            window_id: 100,
+            tx_gen: new.tx_gen,
+            observed_rect: old.target_rect,
+        },
+        GnomeBridgeToDaemon::WindowGeometryObserved {
+            window_id: 100,
+            rect: new.target_rect,
+            left_mouse_down: false,
+        },
+    ] {
+        write
+            .write_all(format!("{}\n", serde_json::to_string(&reply)?).as_bytes())
+            .await?;
+    }
+    let mut outcomes = Vec::new();
+    loop {
+        let event = tokio::time::timeout(wait, events.recv())
+            .await?
+            .ok_or("no event")?;
+        if let PlatformEvent::ApplyOutcome { outcome, .. } = &event {
+            outcomes.push(outcome.clone());
+        }
+        let done = matches!(event, PlatformEvent::WindowGeometryObserved { .. });
+        h.brain.push_platform_event(event);
+        h.brain.drain_all(h.clock.advance_ms(1));
+        if done {
+            break;
+        }
+    }
+    assert!(h.brain.world().window_by_handle(handle).is_some());
+    assert_eq!(
+        outcomes,
+        [ApplyOutcome::Applied {
+            handle,
+            tx_gen: new.tx_gen,
+            observed_rect: new.target_rect
+        }]
+    );
+    // Old extensions use null exclusively for a missing entry. Even an
+    // untitled window is live. A duplicate reply must not complete probe #2.
+    let title = |token, title| -> Result<String, serde_json::Error> {
+        serde_json::to_string(&GnomeBridgeToDaemon::TitlesResult {
+            token,
+            entries: vec![GnomeTitleEntryWire {
+                window_id: 100,
+                title,
+            }],
+        })
+        .map(|s| s + "\n")
+    };
+    let read_probe = |line: String| -> Result<u64, Box<dyn std::error::Error>> {
+        let DaemonToGnomeBridge::FetchTitles { token, window_ids } = serde_json::from_str(&line)?
+        else {
+            return Err("expected a liveness probe".into());
+        };
+        assert_eq!(window_ids, [100]);
+        Ok(token)
+    };
+    let first = read_probe(
+        tokio::time::timeout(wait, lines.next_line())
+            .await??
+            .ok_or("EOF")?,
+    )?;
+    write
+        .write_all(title(first, Some(String::new()))?.as_bytes())
+        .await?;
+    // A genuinely missing window must retire even with a newer move armed.
+    backend.dispatch_show_and_move(3, vec![new.clone()]);
+    let line = tokio::time::timeout(wait, lines.next_line())
+        .await??
+        .ok_or("EOF")?;
+    assert!(matches!(
+        serde_json::from_str(&line)?,
+        DaemonToGnomeBridge::ShowAndMove { .. }
+    ));
+    write
+        .write_all(b"{\"type\":\"WindowGone\",\"window_id\":100,\"tx_gen\":0}\n")
+        .await?;
+    let second = read_probe(
+        tokio::time::timeout(wait, lines.next_line())
+            .await??
+            .ok_or("EOF")?,
+    )?;
+    assert_ne!(first, second);
+    write.write_all(title(first, None)?.as_bytes()).await?;
+    write
+        .write_all(
+            b"{\"type\":\"WindowTitleChanged\",\"window_id\":100,\"title\":\"still live\"}\n",
+        )
+        .await?;
+    assert!(matches!(
+        tokio::time::timeout(wait, events.recv()).await?,
+        Some(PlatformEvent::WindowTitleChanged { .. })
+    ));
+    write.write_all(title(second, None)?.as_bytes()).await?;
+    let destroyed = tokio::time::timeout(wait, events.recv())
+        .await?
+        .ok_or("no retirement")?;
+    assert!(matches!(
+        destroyed,
+        PlatformEvent::WindowDestroyed {
+            handle: PlatformWindowHandle(100),
+            ..
+        }
+    ));
+    h.brain.push_platform_event(destroyed);
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert!(h.brain.world().window_by_handle(handle).is_none());
+    assert!(h.brain.geometry_fsm().state(handle).is_none());
+    assert!(
+        h.brain
+            .world()
+            .window_by_handle(PlatformWindowHandle(200))
+            .is_some()
+    );
+    // An unmanaged event fences outstanding probes. A later reply cannot
+    // retire the same ID in a new lifetime, or follow a remapped handle.
+    write
+        .write_all(b"{\"type\":\"WindowGone\",\"window_id\":100,\"tx_gen\":1}\n")
+        .await?;
+    let third = read_probe(
+        tokio::time::timeout(wait, lines.next_line())
+            .await??
+            .ok_or("EOF")?,
+    )?;
+    write
+        .write_all(b"{\"type\":\"WindowDestroyed\",\"window_id\":100}\n")
+        .await?;
+    let event = tokio::time::timeout(wait, events.recv())
+        .await?
+        .ok_or("no destroy")?;
+    assert!(matches!(
+        event,
+        PlatformEvent::WindowDestroyed {
+            handle: PlatformWindowHandle(100),
+            ..
+        }
+    ));
+    h.brain.push_platform_event(event);
+    h.brain.drain_all(h.clock.advance_ms(1));
+    h.spawn_window(100, 302, "replacement");
+    write.write_all(title(third, None)?.as_bytes()).await?;
+    write
+        .write_all(
+            b"{\"type\":\"WindowTitleChanged\",\"window_id\":100,\"title\":\"replacement\"}\n",
+        )
+        .await?;
+    assert!(matches!(
+        tokio::time::timeout(wait, events.recv()).await?,
+        Some(PlatformEvent::WindowTitleChanged { .. })
+    ));
+    h.brain
+        .push_platform_event(PlatformEvent::WindowHandleRemapped {
+            old_handle: handle,
+            new_handle: PlatformWindowHandle(101),
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    write
+        .write_all(b"{\"type\":\"WindowDestroyed\",\"window_id\":100}\n")
+        .await?;
+    h.brain.push_platform_event(
+        tokio::time::timeout(wait, events.recv())
+            .await?
+            .ok_or("no destroy")?,
+    );
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert!(
+        h.brain
+            .world()
+            .window_by_handle(PlatformWindowHandle(101))
+            .is_some()
+    );
+    bus.kill().await?;
+    Ok(())
+}
+
 #[test]
 fn window_gone_ignores_remapped_handle_and_access_denied_marks_unmanageable() {
     let mut h = L4Harness::new("config-version = 2\n", TargetProfile::Windows, false);

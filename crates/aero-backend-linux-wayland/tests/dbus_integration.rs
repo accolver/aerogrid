@@ -452,15 +452,39 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     })
     .await;
 
-    // Test `AsyncConfigureTracker` (`R1-C3`): non-fullscreen resize receives stale pre-configure
-    // `FrameApplied` (MUST be suppressed!) and settles immediately on matching `WindowGeometryObserved`.
-    backend.dispatch_show_and_move(
+    // #107: the bridge has read the hide, but its acknowledgement is still in flight
+    // when a newer show arms the async configure tracker.
+    let start = events.lock().unwrap().len();
+    backend.dispatch_hide_and_focus(
         2,
+        vec![WindowHideOp {
+            handle: PlatformWindowHandle(102),
+            tx_gen: 11,
+            topology_epoch: 1,
+            method: HideMethod::WaylandMinimize,
+            resize_park: None,
+            park_position: None,
+            restore_rect: Rect::new(0, 0, 400, 400),
+        }],
+        None,
+    );
+    let mut hide_line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut hide_line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str(&hide_line).unwrap(),
+        DaemonToGnomeBridge::HideAndFocus { hides, .. }
+            if hides.len() == 1 && hides[0].window_id == 102 && hides[0].tx_gen == 11
+    ));
+    backend.dispatch_show_and_move(
+        3,
         vec![WindowShowMoveOp {
             handle: PlatformWindowHandle(102),
             tx_gen: 12,
             topology_epoch: 1,
-            unhide: false,
+            unhide: true,
             target_rect: Rect::new(960, 32, 960, 1048),
             is_floating: false,
             is_native_fullscreen: false,
@@ -475,49 +499,63 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     .await
     .expect("read ShowAndMove 2")
     .expect("read ShowAndMove 2");
-    let mut stale_ack = serde_json::to_vec(&GnomeBridgeToDaemon::FrameApplied {
-        window_id: 102,
-        tx_gen: 12,
-        observed_rect: Rect::new(0, 0, 400, 400),
-    })
-    .unwrap();
-    stale_ack.push(b'\n');
-    write_half.write_all(&stale_ack).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        !events.lock().unwrap().iter().any(|e| matches!(
-            e,
-            PlatformEvent::ApplyOutcome {
-                outcome: ApplyOutcome::Applied { tx_gen: 12, .. },
-                ..
-            }
-        )),
-        "stale pre-configure FrameApplied MUST be suppressed by AsyncConfigureTracker (`R1-C3`)"
-    );
-    let mut commit_geom = serde_json::to_vec(&GnomeBridgeToDaemon::WindowGeometryObserved {
-        window_id: 102,
-        rect: Rect::new(960, 32, 960, 1048),
-        left_mouse_down: false,
-    })
-    .unwrap();
-    commit_geom.push(b'\n');
-    write_half.write_all(&commit_geom).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str(&second_show_line).unwrap(),
+        DaemonToGnomeBridge::ShowAndMove { ops }
+            if ops.len() == 1 && ops[0].window_id == 102 && ops[0].tx_gen == 12 && ops[0].unhide
+    ));
+    let target = Rect::new(960, 32, 960, 1048);
+    let mut replies = Vec::new();
+    for reply in [
+        GnomeBridgeToDaemon::WindowHidden {
+            window_id: 102,
+            tx_gen: 11,
+        },
+        GnomeBridgeToDaemon::FrameApplied {
+            window_id: 102,
+            tx_gen: 12,
+            observed_rect: Rect::new(0, 0, 400, 400),
+        },
+        GnomeBridgeToDaemon::WindowGeometryObserved {
+            window_id: 102,
+            rect: target,
+            left_mouse_down: false,
+        },
+    ] {
+        serde_json::to_writer(&mut replies, &reply).unwrap();
+        replies.push(b'\n');
+    }
+    write_half.write_all(&replies).await.unwrap();
+    // Geometry is forwarded after settlement, so it fences both earlier replies.
     wait_until(Duration::from_secs(2), || {
-        events.lock().unwrap().iter().any(|e| {
-            matches!(
-                e,
-                PlatformEvent::ApplyOutcome {
-                    outcome: ApplyOutcome::Applied {
-                        tx_gen: 12,
-                        observed_rect,
-                        ..
-                    },
-                    ..
-                } if *observed_rect == Rect::new(960, 32, 960, 1048)
-            )
-        })
+        events.lock().unwrap()[start..].iter().any(|e| matches!(
+            e,
+            PlatformEvent::WindowGeometryObserved { handle: PlatformWindowHandle(102), rect, .. }
+                if *rect == target
+        ))
     })
     .await;
+    let outcomes: Vec<_> = events.lock().unwrap()[start..]
+        .iter()
+        .filter_map(|e| match e {
+            PlatformEvent::ApplyOutcome { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ApplyOutcome::Hidden {
+                handle: PlatformWindowHandle(102),
+                tx_gen: 11,
+            },
+            ApplyOutcome::Applied {
+                handle: PlatformWindowHandle(102),
+                tx_gen: 12,
+                observed_rect: target,
+            },
+        ]
+    );
 
     // Overflow recovery (#86): the same authenticated stream publishes the
     // surviving window and changed strut without replaying reconnect commands.
