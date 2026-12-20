@@ -56,6 +56,23 @@ class GestureFailure(unittest.TestCase):
         self.assertFalse({"seconds", "seq", "workspace", "switches", "compositor"} & report.keys())
         self.assertEqual(report["native"]["seq"], 58)
 
+    def test_state_journal_ignores_runtime_decoy(self):
+        wal = self.work / "state" / "aerospace-rs" / "recovery.json"
+        wal.parent.mkdir(parents=True)
+        for path, seq in ((wal, 3), (self.work / "recovery.json", 99)):
+            path.write_text(json.dumps(dict(wal_seq=seq, daemon_pid=43, entries=[])))
+        desktop.save_gnome_failure(self.work, self.work / "missing-cli", 42, 43, {}, wal=wal)
+        report = json.loads((self.work / "failure.json").read_text())
+        for snapshot in (report, report["after_queries"]):
+            self.assertEqual(snapshot["journal"]["wal_seq"], 3)
+
+    def test_open_sampler_is_opt_in_and_requires_timings(self):
+        flag = "AEROGRID_GNOME_OPEN_SCHED"
+        self.assertNotIn(flag, desktop.build_daemon_env({}, timings=True))
+        self.assertEqual(desktop.build_daemon_env({flag: "1"}, timings=True)[flag], "1")
+        with self.assertRaises(RuntimeError):
+            desktop.build_daemon_env({flag: "1"}, timings=False)
+
     def test_loaded_scope_and_pre_query_snapshot(self):
         windows = [dict(self.windows[0], id=i, pid=100 + i % 15) for i in range(50)]
         entries = [dict(pid=w["pid"], handle=w["id"], hide_method="WaylandMinimize")
