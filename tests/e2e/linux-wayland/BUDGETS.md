@@ -145,7 +145,9 @@ After two warmup pairs, the runner measures 100 alternating pairs of fresh
 the original native IDs, PID, visibility, KWin flags, restored frames and
 focus, logical workspace, and a same-daemon journal with exactly the original
 `(handle, PID)` pairs on hide (two or 50, new generation) or no entries on show
-(pruning can reuse that generation). Numbers are nearest-rank:
+(KWin requires a newer generation; GNOME can reuse the hide generation).
+Repeated checks of settled state, including after idle, allow equality.
+Numbers are nearest-rank:
 
 - **CLI** starts before spawn and ends after successful exit, including
   scheduler and pidfd wait overhead. `/bin/true` uses the same path as a

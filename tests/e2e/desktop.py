@@ -354,6 +354,7 @@ def run(work, daemon, cli, fixture_cmd):
     outputs = None
     priority = kde and os.environ.get("AEROGRID_KWIN_PRIORITY") == "1"
     occupied_kde = kde and os.environ.get("AEROGRID_KWIN_OCCUPIED") in ("1", "equal")
+    delta_probe = occupied_kde and "AEROGRID_KWIN_DELTA" in os.environ
     if occupied_kde:
         from kwin_occupied import configure, run_occupied
         configure(work, True)
@@ -430,6 +431,9 @@ def run(work, daemon, cli, fixture_cmd):
             verify_chords_free(work, shell_pid)
         if service:
             service.free()
+        if delta_probe:
+            from kwin_delta import start_panel, traced_fixture
+            start_panel(work, children, wait)
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
@@ -516,7 +520,8 @@ def run(work, daemon, cli, fixture_cmd):
                     chords=pinned_actions, shell_pid=shell_pid, service=service)
             return
         if not existing:
-            fixture = subprocess.Popen(fixture_cmd)
+            fixture = (traced_fixture(work, children, fixture_cmd) if delta_probe
+                       else subprocess.Popen(fixture_cmd))
             children.append(fixture)
 
         def adopted():

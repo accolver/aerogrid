@@ -501,11 +501,11 @@ def adopt(work, identities, children, query, kde, wait, *, chords=None, service=
     return before
 
 
-def journal_matches(journal, pid, previous, name, handles, *, exact, service):
+def journal_matches(journal, pid, previous, name, handles, *, exact, service, recheck=False):
     expected = handles if name == "2" else set()
     # Both exact modes publish one prune per confirmed release.
-    generation = previous + int(name == "2")
-    if exact and name == "1":
+    generation = previous + int(name == "2" and not recheck)
+    if exact and name == "1" and not recheck:
         generation += len(handles)
     current = journal["wal_seq"]
     entries = journal["entries"]
@@ -517,8 +517,9 @@ def journal_matches(journal, pid, previous, name, handles, *, exact, service):
         raise RuntimeError("KWin journal identity or generation changed")
     if service:
         members = {(e["handle"], e["pid"]) for e in entries}
-        remaining = (len(handles) - (current - previous) if name == "1"
-                     else len(handles) if current > previous else 0)
+        remaining = len(expected) if recheck else (
+            len(handles) - (current - previous) if name == "1"
+            else len(handles) if current > previous else 0)
         if (len(entries) != remaining or len(members) != remaining or not members <= handles
                 or any(e.get("hide_method") != "WaylandMinimize" for e in entries)):
             raise RuntimeError("inconsistent KWin release journal")
@@ -541,6 +542,39 @@ def journal_generation(work, pid, expected, minimum):
     return None
 
 
+class WorkspaceJournal:
+    """Consume each transition only after the on-disk journal settles."""
+
+    def __init__(self, work, pid, handles, kde, *, service=False):
+        self.work = work
+        self.pid = pid
+        self.handles = handles
+        self.kde = kde
+        self.service = service
+        self.hidden = False
+        self.generation = 1 if service else 0
+
+    def observe(self, hidden, *, exact=False):
+        if exact or self.service:
+            from loaded_timings import unique
+            raw = (self.work / "recovery.json").read_bytes()
+            journal = json.loads(raw, object_pairs_hook=unique if self.service else None)
+            if not journal_matches(journal, self.pid, self.generation, "2" if hidden else "1",
+                                   self.handles, exact=True, service=self.service,
+                                   recheck=hidden == self.hidden):
+                return False
+            generation = journal["wal_seq"]
+        else:
+            advance = hidden != self.hidden and (hidden or self.kde)
+            generation = journal_generation(self.work, self.pid, self.handles if hidden else set(),
+                                            self.generation + int(advance))
+            if generation is None:
+                return False
+        self.hidden = hidden
+        self.generation = generation
+        return True
+
+
 def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
             chords=None, shell_pid=None, dbus_owner=None, service=None):
     proc = Path("/proc") / str(manager.pid)
@@ -549,7 +583,7 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
     handles = {(w["handle"], w["pid"]) for w in original.values()}
     logical = sorted((w["handle"], w["pid"], w["title"]) for w in original.values())
     seq = before["seq"]
-    wal_seq = 1 if service else -1  # KWin's initial snapshot advances 0 -> 1.
+    journal = WorkspaceJournal(work, manager.pid, handles, kde, service=bool(service))
     probes = []
     pre_mapped = os.environ["AEROGRID_BUDGETS"] == "loaded"
     if chords is not None and (kde or not pre_mapped or not loaded or shell_pid is None):
@@ -591,7 +625,6 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
         raise TimeoutError(f"native hidden={hidden}, last frame={seq}")
 
     def verify(name, focused, *, exact_wal_seq=False):
-        nonlocal wal_seq
         # The show packet reuses the hide sequence. Advance the baseline only
         # once the final receipt has settled, never on an intermediate prune.
         # Read before any CLI probes can cause another layout.
@@ -599,19 +632,11 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
         while time.monotonic() < deadline:
             if manager.poll() is not None or any(client.poll() is not None for client in clients):
                 raise RuntimeError("lost daemon or fixture")
-            raw = (work / "recovery.json").read_bytes()
-            if service:
-                from loaded_timings import unique
-                journal = json.loads(raw, object_pairs_hook=unique)
-            else:
-                journal = json.loads(raw)
-            if journal_matches(journal, manager.pid, wal_seq, name, handles,
-                               exact=exact_wal_seq, service=bool(service)):
-                wal_seq = journal["wal_seq"]
+            if journal.observe(hidden=name == "2", exact=exact_wal_seq):
                 break
             time.sleep(0.005)
         else:
-            raise TimeoutError(f"workspace {name} journal after {wal_seq}")
+            raise TimeoutError(f"workspace {name} journal after {journal.generation}")
         if query("list-workspaces", "--focused", "--format", "%{workspace}") != name:
             raise RuntimeError("wrong logical workspace")
         if loaded and logical_windows(query) != logical:
@@ -650,7 +675,7 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
             raise RuntimeError("unexpected journal before first KWin hide")
     for pair in range(102):
         for name in ("2", "1"):
-            checkpoints.update(phase="ipc", pair=pair, workspace=int(name), previous_seq=seq, previous_wal=wal_seq)
+            checkpoints.update(phase="ipc", pair=pair, workspace=int(name), previous_seq=seq, previous_wal=journal.generation)
             if service:
                 offset = service.frames.fence()
             start, elapsed = timed([cli, "workspace", name])
@@ -675,7 +700,7 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
         for pair in range(100):
             for name in ("2", "1"):
                 checkpoints.update(phase="service", pair=pair, workspace=int(name),
-                                   previous_seq=seq, previous_wal=wal_seq)
+                                   previous_seq=seq, previous_wal=journal.generation)
                 start, offset, deadline = service.invoke(name, original, children)
                 observed = settle(service.frames, offset, original, name == "2", children, probes, deadline)
                 seq = service.frames.last["seq"]
@@ -693,7 +718,7 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
             for name in ("2", "1"):
                 checkpoints.update(
                     phase="chord", pair=pair, workspace=int(name),
-                    serial=serial + 1, previous_seq=seq, previous_wal=wal_seq,
+                    serial=serial + 1, previous_seq=seq, previous_wal=journal.generation,
                 )
                 if manager.poll() is not None or any(client.poll() is not None for client in clients):
                     raise RuntimeError("lost daemon or fixture")
