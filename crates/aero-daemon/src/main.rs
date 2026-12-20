@@ -994,6 +994,15 @@ fn run_wayland_recover_only(
     finish_recover_only(flags, &rep)
 }
 
+/// The serving task owns the lock between taking `unserved` and returning
+/// `served`. On either shutdown path the lock outlives the runtime.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandSession {
+    unserved: Option<aero_ipc::server::IpcServer>,
+    served: Option<aero_ipc::unix_sec::HardenedSocketDir>,
+}
+
 #[cfg(unix)]
 fn run_tokio_daemon(flags: DaemonCliFlags, mode: UnixRuntimeMode) -> u8 {
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -1011,15 +1020,27 @@ fn run_tokio_daemon(flags: DaemonCliFlags, mode: UnixRuntimeMode) -> u8 {
         #[cfg(target_os = "linux")]
         UnixRuntimeMode::X11 => rt.block_on(async move { run_x11_daemon_async(flags).await }),
         #[cfg(target_os = "linux")]
-        UnixRuntimeMode::Gnome => rt.block_on(async move {
-            run_wayland_daemon_async(flags, aero_backend_linux_wayland::WaylandBackendKind::Gnome)
-                .await
-        }),
-        #[cfg(target_os = "linux")]
-        UnixRuntimeMode::Kde => rt.block_on(async move {
-            run_wayland_daemon_async(flags, aero_backend_linux_wayland::WaylandBackendKind::Kde)
-                .await
-        }),
+        UnixRuntimeMode::Gnome | UnixRuntimeMode::Kde => {
+            use aero_backend_linux_wayland::WaylandBackendKind;
+
+            let kind = if mode == UnixRuntimeMode::Gnome {
+                WaylandBackendKind::Gnome
+            } else {
+                WaylandBackendKind::Kde
+            };
+            let mut session = WaylandSession::default();
+            let status = rt.block_on(run_wayland_daemon_async(flags, kind, &mut session));
+            #[cfg(test)]
+            let probe = runtime_lock_test::arm(&rt);
+            // A blocking reload can still be waiting for EOF after actor
+            // shutdown. Its only destination is the closed actor mailbox.
+            // Bound the wait here, at process exit, after the WAL fence.
+            rt.shutdown_timeout(std::time::Duration::from_millis(500));
+            #[cfg(test)]
+            runtime_lock_test::verify(probe);
+            drop(session);
+            status
+        }
     }
 }
 
@@ -1449,10 +1470,69 @@ async fn wayland_shutdown_step<T>(step: impl Future<Output = T>) -> T {
 }
 
 #[cfg(target_os = "linux")]
+fn gnome_signals() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn run_until_shutdown(
+    preempt_startup: bool,
+    shutdown: impl Future<Output = ()>,
+    attach: impl Future<Output = ()>,
+    startup: impl Future<Output = ()>,
+) {
+    // A constantly refilled FIFO need never finish attaching. A latched
+    // GNOME Quit must win even when startup could complete in one poll.
+    tokio::pin!(shutdown);
+    tokio::select! {
+        biased;
+        () = &mut shutdown, if preempt_startup => return,
+        () = attach => {}
+    }
+    // Recheck after draining: Quit may have arrived during the final batch.
+    tokio::select! {
+        biased;
+        () = &mut shutdown, if preempt_startup => {}
+        () = startup => shutdown.await,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gnome_event_sink(
+    sink: std::sync::Arc<aero_daemon::FifoPlatformEventSink>,
+    quit: std::sync::Arc<tokio::sync::Notify>,
+) -> aero_backend_linux_wayland::gnome::WaylandEventSink {
+    use aero_platform::{PlatformEvent, TrayAction};
+    std::sync::Arc::new(move |ev| {
+        if matches!(
+            ev,
+            PlatformEvent::TrayAction {
+                action: TrayAction::Quit,
+                ..
+            }
+        ) {
+            // One sticky permit even before attachment, independent of FIFO eviction.
+            quit.notify_one();
+        } else {
+            sink.push(ev);
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines)]
 async fn run_wayland_daemon_async(
     flags: DaemonCliFlags,
     kind: aero_backend_linux_wayland::WaylandBackendKind,
+    session: &mut WaylandSession,
 ) -> u8 {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -1499,20 +1579,42 @@ async fn run_wayland_daemon_async(
         return 2;
     }
 
-    // Acquire `s.lock` via `IpcServer::bind` STRICTLY BEFORE binding `gnome-bridge.sock` or
-    // claiming `org.aerospace_rs.KWinBridge` (`R2-C2`).
-    let server = match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub), false).await {
-        Ok(s) => s,
+    let gnome = kind == WaylandBackendKind::Gnome;
+    let signals = match gnome.then(gnome_signals).transpose() {
+        Ok(signals) => signals,
         Err(err) => {
-            eprintln!("ERROR: failed to bind IPC server: {err}");
+            eprintln!("ERROR: cannot register GNOME termination signals: {err}");
             return 2;
         }
     };
+    let termination = async {
+        if let Some(signals) = signals {
+            signals.await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(termination);
+    // Acquire `s.lock` via `IpcServer::bind` STRICTLY BEFORE binding `gnome-bridge.sock` or
+    // claiming `org.aerospace_rs.KWinBridge` (`R2-C2`).
+    session.unserved =
+        match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub), false).await {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("ERROR: failed to bind IPC server: {err}");
+                return 2;
+            }
+        };
 
     // Wayland uses compositor-side 3s auto-restore + `systemd` `RestartSec=5s` (NO X11 `--watchdog`, `R2-C5`).
     install_aborting_panic_hook();
 
-    let dbus_conn = match zbus::Connection::session().await {
+    let connection = tokio::select! {
+        biased;
+        () = &mut termination => return 0,
+        result = zbus::Connection::session() => result,
+    };
+    let dbus_conn = match connection {
         Ok(c) => c,
         Err(err) => {
             eprintln!("ERROR: cannot connect to Session D-Bus for Wayland backend: {err}");
@@ -1534,8 +1636,7 @@ async fn run_wayland_daemon_async(
     // Tokio worker threads, which panics & `SIGABRT`s on the first causal event, `R2-C1`)!
     let deferred_sink = aero_daemon::FifoPlatformEventSink::new();
     let sink_for_worker = Arc::clone(&deferred_sink);
-    let event_sink: Arc<dyn Fn(aero_platform::PlatformEvent) + Send + Sync> =
-        Arc::new(move |ev| sink_for_worker.push(ev));
+    let quit = Arc::new(tokio::sync::Notify::new());
 
     let mut backend: Arc<dyn PlatformBackend> = match kind {
         WaylandBackendKind::Gnome => {
@@ -1547,6 +1648,7 @@ async fn run_wayland_daemon_async(
             g_cfg.use_physical_preset = synthesized.linux.use_physical_preset;
             g_cfg.read_only = flags.read_only;
             g_cfg.clock_origin = Some(clock_origin);
+            let event_sink = gnome_event_sink(sink_for_worker, Arc::clone(&quit));
             match GnomeBackend::start(g_cfg, dbus_conn.clone(), event_sink) {
                 Ok(b) => b,
                 Err(err) => {
@@ -1561,6 +1663,7 @@ async fn run_wayland_daemon_async(
             k_cfg.kde_modal_overlay = synthesized.linux.kde.modal_overlay;
             k_cfg.read_only = flags.read_only;
             k_cfg.clock_origin = Some(clock_origin);
+            let event_sink = Arc::new(move |ev| sink_for_worker.push(ev));
             match KdeBackend::start(k_cfg, dbus_conn.clone(), event_sink).await {
                 Ok(b) => b,
                 Err(err) => {
@@ -1610,28 +1713,49 @@ async fn run_wayland_daemon_async(
         true,
     );
     let handle_for_shutdown = handle.clone();
-    deferred_sink
-        .attach(
-            handle.clone(),
-            tokio::runtime::Handle::current(),
-            Arc::new(move || handle_for_shutdown.request_shutdown()),
-        )
-        .await;
-
     let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
-    let daemon_shutdown_rx = handle.subscribe_shutdown();
-    let handle_for_ipc = Arc::new(handle.clone());
-    let ipc_task = tokio::spawn(async move {
-        server
-            .serve_returning_guard(handle_for_ipc, server_shutdown_rx)
-            .await
-    });
-    handle.trigger_after_startup().await;
-
-    wait_for_termination_signal(daemon_shutdown_rx).await;
+    let mut daemon_shutdown = handle.subscribe_shutdown();
+    let shutdown = async {
+        if gnome {
+            tokio::select! {
+                () = quit.notified() => {}
+                () = &mut termination => {}
+                _ = daemon_shutdown.wait_for(|shutdown| *shutdown) => {}
+            }
+            handle.request_shutdown();
+        } else {
+            wait_for_termination_signal(daemon_shutdown).await;
+        }
+    };
+    let mut ipc_task = None;
+    let attach = deferred_sink.attach(
+        handle.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(move || handle_for_shutdown.request_shutdown()),
+    );
+    let startup = async {
+        if let Some(server) = session.unserved.take() {
+            let handle_for_ipc = Arc::new(handle.clone());
+            ipc_task = Some(tokio::spawn(async move {
+                server
+                    .serve_returning_guard(handle_for_ipc, server_shutdown_rx)
+                    .await
+            }));
+        }
+        handle.trigger_after_startup().await;
+    };
+    run_until_shutdown(gnome, shutdown, attach, startup).await;
     let _ = server_shutdown_tx.send(true);
-    let Ok(Ok(socket_guard)) = wayland_shutdown_step(ipc_task).await else {
-        std::process::exit(2);
+    session.served = match ipc_task {
+        Some(task) => {
+            let Ok(Ok(guard)) = wayland_shutdown_step(task).await else {
+                eprintln!("ERROR: lost Wayland IPC guard before restoration");
+                std::process::exit(2);
+            };
+            Some(guard)
+        }
+        None if session.unserved.is_some() => None,
+        _ => unreachable!("IPC ownership must be unique"),
     };
 
     wayland_shutdown_step(async {
@@ -1681,7 +1805,6 @@ async fn run_wayland_daemon_async(
         let _ = dbus_conn.close().await;
     })
     .await;
-    drop(socket_guard);
     if matches!(finalized, Ok(Ok(_))) {
         0
     } else {
@@ -2461,9 +2584,69 @@ fn main() -> StdExitCode {
     StdExitCode::from(run_args(&args))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod runtime_lock_test;
+
 #[cfg(test)]
 mod tests {
     use super::{RequestedBackend, parse_daemon_flags, run_args};
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn gnome_tray_quit_survives_startup_overflow() {
+        use aero_platform::{PlatformEvent, SimInstant, TrayAction};
+        use std::sync::Arc;
+        let quit = Arc::new(tokio::sync::Notify::new());
+        let send =
+            super::gnome_event_sink(aero_daemon::FifoPlatformEventSink::new(), Arc::clone(&quit));
+        for _ in 0..2 {
+            send(PlatformEvent::TrayAction {
+                action: TrayAction::Quit,
+                at: SimInstant(1),
+            });
+        }
+        // More causal events than the 2048-slot bootstrap FIFO can retain.
+        for epoch in 1..=4096 {
+            send(PlatformEvent::FullRefreshRequested { epoch });
+        }
+        super::run_until_shutdown(
+            true,
+            quit.notified(),
+            async { panic!("attached despite buffered Quit") },
+            async { panic!("served IPC or submitted startup commands despite Quit") },
+        )
+        .await;
+        tokio::select! {
+            biased;
+            () = quit.notified() => panic!("duplicate shutdown"),
+            () = std::future::ready(()) => {}
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn gnome_quit_during_attachment_preempts_ipc_and_startup()
+    -> Result<(), tokio::time::error::Elapsed> {
+        for stall in [false, true] {
+            let quit = tokio::sync::Notify::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                super::run_until_shutdown(
+                    true,
+                    quit.notified(),
+                    async {
+                        quit.notify_one();
+                        if stall {
+                            std::future::pending::<()>().await;
+                        }
+                    },
+                    async { panic!("served IPC or submitted startup commands despite Quit") },
+                ),
+            )
+            .await?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn recovery_evidence_startup_preserves_partial_unknown_and_corrupt_journals()
