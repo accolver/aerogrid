@@ -523,6 +523,15 @@ impl PlanCoordinator {
         }
     }
 
+    fn minimize_wal_failure(plan: &DesiredLayoutPlan) -> ApplyOutcome {
+        ApplyOutcome::WalFailed {
+            kind: WalFailure::Write,
+            plan_id: plan.plan_id,
+            wal_seq: plan.wal_seq,
+            reason: "cannot consume minimize ownership".into(),
+        }
+    }
+
     fn consume_minimized(
         &self,
         plan: &DesiredLayoutPlan,
@@ -748,12 +757,7 @@ impl PlanCoordinator {
         let mut outcomes = Vec::new();
         let has_hides = !plan.hides.is_empty();
         if !self.consume_minimized(&plan, &monitors, now_ms) {
-            return vec![ApplyOutcome::WalFailed {
-                kind: WalFailure::Write,
-                plan_id: plan.plan_id,
-                wal_seq: plan.wal_seq,
-                reason: "cannot consume minimize ownership".into(),
-            }];
+            return vec![Self::minimize_wal_failure(&plan)];
         }
         let unhidden_handles = self.stage_shows(&mut plan);
         let focus_lifetime = plan.focus_lifetime();
@@ -903,12 +907,7 @@ impl PlanCoordinator {
         let has_shows = !plan.show_and_move.is_empty();
         let has_hides = !plan.hides.is_empty();
         if !self.consume_minimized(&plan, &monitors, now_ms) {
-            return vec![ApplyOutcome::WalFailed {
-                kind: WalFailure::Write,
-                plan_id: plan.plan_id,
-                wal_seq: plan.wal_seq,
-                reason: "cannot consume minimize ownership".into(),
-            }];
+            return vec![Self::minimize_wal_failure(&plan)];
         }
         let unhidden_handles = if packet.gnome_epoch.is_some() {
             Vec::new()

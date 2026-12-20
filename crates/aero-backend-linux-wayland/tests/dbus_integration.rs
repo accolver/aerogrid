@@ -208,7 +208,7 @@ async fn assert_retired(events: &mut tokio::sync::mpsc::Receiver<PlatformEvent>,
 async fn exercise_accept_pressure(address: &str) {
     use aero_platform::{CommandToken, RpcPayload};
     use rustix::process::{Resource, getrlimit, setrlimit};
-    let connect = || connection::Builder::address(address).unwrap().build();
+    let connect = || zbus::connection::Builder::address(address).unwrap().build();
     let shell = connect().await.unwrap();
     let name = "io.aerogrid.test.AcceptPressure";
     shell.request_name(name).await.unwrap();
