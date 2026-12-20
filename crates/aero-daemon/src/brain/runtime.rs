@@ -120,6 +120,17 @@ impl DaemonHandle {
         defer_shutdown_restore: bool,
     ) -> Self {
         cfg.sync_plan_execution = false;
+        if let Some(store) = &coordinator.loaded {
+            if cfg.profile == aero_config::TargetProfile::LinuxX11 {
+                let _ = store.x11_origin.set(started_at);
+            } else if matches!(
+                cfg.profile,
+                aero_config::TargetProfile::LinuxGnome | aero_config::TargetProfile::LinuxKde
+            ) && store.dispatch_enabled()
+            {
+                let _ = store.wayland_origin.set(started_at);
+            }
+        }
         let (tx, rx) = mpsc::channel(ACTOR_INBOX_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -497,6 +508,9 @@ async fn run_actor_loop(
             }
         }
     }
+    // Both autonomous shutdown and StopWithoutRestore reach this point.
+    // Publish before receiver destruction releases stop_actor_without_restore.
+    brain.handoff_loaded();
     drop(coord_dispatcher);
     drop(watcher.active_handle);
 }

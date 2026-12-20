@@ -94,7 +94,7 @@ def measure(daemon, env, cli):
         raise RuntimeError("idle CPU or memory exceeds TDD §12 budget")
 
 
-def run(home, benchmark=measure):
+def run(home, benchmark=measure, *, probe=None):
     binaries = Path(__file__).resolve().parents[3] / "target/release"
     env = dict(PATH="/usr/bin:/bin", HOME=str(home), XDG_RUNTIME_DIR=str(home),
                DBUS_SESSION_BUS_ADDRESS=os.environ["DBUS_SESSION_BUS_ADDRESS"],
@@ -112,18 +112,24 @@ def run(home, benchmark=measure):
             env["DISPLAY"] = ":" + number
             with subprocess.Popen([binaries / "aerospaced", "--backend", "x11",
                                    "--socket", env["AEROSPACE_SOCKET"], "--wal-path",
-                                   home / "state/recovery.json"], env=env) as daemon:
+                                   home / "state/recovery.json"],
+                                  env=dict(env, **probe.env) if probe else env) as daemon:
                 try:
                     benchmark(daemon, env, binaries / "aerospace")
                 finally:
-                    daemon.terminate()
                     try:
-                        status = daemon.wait(timeout=6)
-                    except subprocess.TimeoutExpired:
-                        daemon.kill()
-                        raise
-                    if status:
-                        raise RuntimeError(f"daemon exit {status}")
+                        daemon.terminate()
+                        try:
+                            status = daemon.wait(timeout=6)
+                        except subprocess.TimeoutExpired:
+                            daemon.kill()
+                            daemon.wait(timeout=5)
+                            raise
+                        if status:
+                            raise RuntimeError(f"daemon exit {status}")
+                    finally:
+                        if probe:
+                            probe.finish(daemon.pid)
         finally:
             display.terminate()
             try:

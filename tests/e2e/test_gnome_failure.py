@@ -56,6 +56,23 @@ class GestureFailure(unittest.TestCase):
         self.assertFalse({"seconds", "seq", "workspace", "switches", "compositor"} & report.keys())
         self.assertEqual(report["native"]["seq"], 58)
 
+    def test_state_journal_ignores_runtime_decoy(self):
+        wal = self.work / "state" / "aerospace-rs" / "recovery.json"
+        wal.parent.mkdir(parents=True)
+        for path, seq in ((wal, 3), (self.work / "recovery.json", 99)):
+            path.write_text(json.dumps(dict(wal_seq=seq, daemon_pid=43, entries=[])))
+        desktop.save_gnome_failure(self.work, self.work / "missing-cli", 42, 43, {}, wal=wal)
+        report = json.loads((self.work / "failure.json").read_text())
+        for snapshot in (report, report["after_queries"]):
+            self.assertEqual(snapshot["journal"]["wal_seq"], 3)
+
+    def test_open_sampler_is_opt_in_and_requires_timings(self):
+        flag = "AEROGRID_GNOME_OPEN_SCHED"
+        self.assertNotIn(flag, desktop.build_daemon_env({}, timings=True))
+        self.assertEqual(desktop.build_daemon_env({flag: "1"}, timings=True)[flag], "1")
+        with self.assertRaises(RuntimeError):
+            desktop.build_daemon_env({flag: "1"}, timings=False)
+
     def test_loaded_scope_and_pre_query_snapshot(self):
         windows = [dict(self.windows[0], id=i, pid=100 + i % 15) for i in range(50)]
         entries = [dict(pid=w["pid"], handle=w["id"], hide_method="WaylandMinimize")
@@ -183,20 +200,30 @@ esac
     def test_collision_requires_two_authorized_hides_and_no_failed_dispatch(self):
         def row(seq, start, verdict, dispatch):
             failed = verdict == "write_error"
-            rename = "rename=None renamed=None" if failed else "rename=Some(4) renamed=Some((80000, true))"
+            rename = ("opened=None write_done=None closed=None rename=None renamed=None" if failed else
+                      "opened=Some(4) write_done=Some(4) closed=Some(4) rename=Some(4) renamed=Some((80000, true))")
             status = "write_error" if failed else "ok"
             end = 51000 if verdict == "deadline" else 81000
             return (f'gnome_wal_us: plan={seq} submitted_us={start} seq={seq} queue=Some(1) locked=Some(2) '
-                    f'{rename} returned=Some((80001, "{status}")) wait=Some(3) '
+                    f'dir_ready=Some(3) encoded=Some(3) opening=Some(4) {rename} returned=Some((80001, "{status}")) wait=Some(3) '
                     f'verdict=Some(({end}, "{verdict}")) hide_dispatch={dispatch}')
 
         rows = [row(2, 0, "deadline", "None"), row(3, 160000, "ack", "Some(82000)"),
                 row(5, 500000, "write_error", "None"), row(6, 700000, "ack", "Some(82000)")]
         desktop.verify_collision(desktop.gnome_wal_lines("\n".join(rows)), 3, True)
+        suffix = (" open_sched=complete pre_ns=100 post_ns=200 bracket_ns=500 "
+                  "schedstat=unavailable switches=unavailable")
+        sampled = [line + suffix for line in rows]
+        desktop.verify_collision(desktop.gnome_wal_lines("\n".join(sampled)), 3, True)
+        release = [line.replace(" opening=Some(4)", "") for line in rows]
+        desktop.verify_collision(desktop.gnome_wal_lines("\n".join(release)), 3, True)
         desktop.verify_collision([row(2, 0, "ack", "Some(82000)"), row(4, 500000, "write_error", "None"),
                                   row(5, 700000, "ack", "Some(82000)")], 2, False)
         for index, old, new in ((0, "80000", "51000"), (0, "dispatch=None", "dispatch=Some(6)"),
                                 (1, "Some(82000)", "None"), (2, "rename=None", "rename=Some(4)"),
+                                (2, "opened=None", "opened=Some(4)"), (2, "encoded=Some(3)", "encoded=None"),
+                                (2, "opening=Some(4)", "opening=None"),
+                                (2, "opening=Some(4) ", ""),
                                 (2, "dispatch=None", "dispatch=Some(6)"), (3, "seq=6", "seq=7")):
             bad = rows.copy()
             bad[index] = bad[index].replace(old, new)
@@ -206,7 +233,8 @@ esac
     def test_deadlines_after_publication_are_separate_from_frozen_evidence(self):
         rows = [
             f'gnome_wal_us: plan={seq + 10} submitted_us={start} seq={seq} queue=Some(1) '
-            'locked=Some(2) rename=Some(51000) renamed=Some((52000, true)) '
+            'locked=Some(2) dir_ready=Some(4) encoded=Some(5) opening=Some(5) opened=Some(6) '
+            'write_done=Some(7) closed=Some(8) rename=Some(51000) renamed=Some((52000, true)) '
             'returned=Some((53000, "ok")) wait=Some(3) verdict=Some((50500, "deadline")) '
             'hide_dispatch=None'
             for seq, start in ((9, 0), (10, 151000))
@@ -233,7 +261,30 @@ case "$1" in
         self.assertEqual(evidence["wal_timings"], rows)
         pending = rows[1].replace("151000", "0").replace('Some((50500, "deadline"))', "None")
         self.assertEqual(desktop.gnome_wal_lines(rows[0] + "\n" + pending), [rows[0], pending])
+        prefix = rows[0] + " open_sched=complete pre_ns=100 post_ns=200 bracket_ns=1300 "
+        sampled = prefix + "cpu_ns=0 rq_ns=12 slices=1 voluntary=0 involuntary=1"
+        self.assertEqual(desktop.gnome_wal_lines("\n".join([sampled] * 6)), [sampled] * 6)
+        for counters in ("schedstat=unavailable voluntary=0 involuntary=1",
+                         "cpu_ns=0 rq_ns=0 slices=0 switches=unavailable"):
+            self.assertEqual(desktop.gnome_wal_lines(prefix + counters), [prefix + counters])
+        inflight = (rows[0].split(" opened=")[0] + " opened=None write_done=None closed=None "
+                    "rename=None renamed=None returned=None wait=Some(3) verdict=None "
+                    "hide_dispatch=None open_sched=incomplete")
+        self.assertEqual(desktop.gnome_wal_lines(inflight), [inflight])
+        for bad in (sampled + " private", sampled.replace("open_sched", "sched"),
+                    sampled.replace("opening=Some(5) ", ""), sampled.replace("rq_ns=12", "rq_ns=-1"),
+                    sampled.replace("bracket_ns=1300", "bracket_ns=299"),
+                    sampled.replace("bracket_ns=1300", "bracket_ns=2300"), prefix,
+                    rows[0] + " open_sched=incomplete", rows[0].replace("opening=Some(5)", "opening=None"),
+                    rows[0].replace("opening=Some(5)", "opening=Some(7)"),
+                    rows[0] + "\n" + rows[1].replace("opening=Some(5) ", "")):
+            self.assertFalse(desktop.gnome_wal_lines(bad), bad)
         for bad in ("private\n" + rows[0], rows[0] + " private", rows[0].replace("ok", "private"),
+                    rows[0].replace("opened=Some(6)", "opened=private"),
+                    rows[0].replace("encoded=Some(5) ", ""),
+                    rows[0].replace("closed=Some(8)", "closed=None"),
+                    rows[0].replace("rename=Some(51000)", "rename=None"),
+                    rows[0].replace("write_done=Some(7)", "write_done=Some(9)"),
                     rows[1], "\n".join([*rows, pending]), rows[0].replace("submitted_us=0 ", ""),
                     rows[0].replace("Some(1)", "Some(" + "1" * 100 + ")"),
                     "\n".join(rows * 4), "x" * 65537 + "\n" + rows[0]):

@@ -212,6 +212,22 @@ This directory provides reproducible headless verification for `aero-backend-lin
    or `AEROGRID_GNOME_TRACE=keep` with an existing `AEROGRID_DIAGNOSTICS`
    directory to retain the live trace on success.
 
+   To compare temporary-file creation in the observer directory (`0`) and
+   `$XDG_STATE_HOME/aerospace-rs` (`1`) on the same filesystem, use one
+   debug build for both private Qt sessions:
+
+   ```bash
+   for state in 0 1; do
+       AEROGRID_TOOLKIT=qt AEROGRID_GNOME_OPEN_SCHED=1 AEROGRID_GNOME_STATE_WAL=$state \
+           bash tests/e2e/linux-wayland/run-compositor.sh gnome || exit 1
+   done
+   ```
+
+   These are diagnostic runs only. Compare the worker counters with the open
+   interval; elapsed time alone does not establish directory contention.
+   Both failure snapshots read the selected journal. Collision injection,
+   release benchmarks and soak runs are separate.
+
    The private trace also sets `AEROGRID_GNOME_WAL_TIMINGS=1` on the GNOME
    daemon outside budget runs. After freezing native, journal and bridge
    evidence, the first query (bare `debug-windows`) reads a local snapshot

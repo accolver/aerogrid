@@ -187,29 +187,70 @@ def gnome_wal_lines(text):
 
     writer = result('"ok"|"cancelled"|"prepare_error"|"write_error"')
     verdict = result('"ack"|"superseded"|"write_error"|"join_error"|"deadline"')
+    # Linux debug builds add opening. Require a single format across the snapshot.
+    debug = " opening=" in lines[0]
+    stages = ("queue", "locked", "dir_ready", "encoded")
+    if debug:
+        stages += ("opening",)
+    stages += ("opened", "write_done", "closed", "rename")
+    scheduler = re.compile(
+        rf"complete pre_ns=({number}) post_ns=({number}) bracket_ns=({number}) "
+        rf"(?:schedstat=unavailable|cpu_ns={number} rq_ns={number} slices={number}) "
+        rf"(?:switches=unavailable|voluntary={number} involuntary={number})"
+    )
+    publication = " ".join(rf"{key}=(?:None|Some\(({number})\))" for key in stages)
     row = re.compile(
-        rf"gnome_wal_us: plan={number} submitted_us=({number}) seq={number} queue={stamp} locked={stamp} "
-        rf"rename={stamp} renamed={result('true|false')} returned={writer} "
+        rf"gnome_wal_us: plan={number} submitted_us=({number}) seq={number} {publication} "
+        rf"renamed=(?:None|Some\(\(({number}), (?:true|false)\)\)) returned={writer} "
         rf"wait={stamp} verdict={verdict} hide_dispatch={stamp}"
     )
     previous = None
     for line in lines:
-        match = row.fullmatch(line)
+        timing, separator, sample = line.partition(" open_sched=")
+        match = row.fullmatch(timing)
         if not match:
             return []
         start = int(match[1])
         if (previous is None and start != 0) or (previous is not None and start < previous):
             return []
+        # A concurrent snapshot can end at any stage. Wait and verdict run independently.
+        offsets = match.groups()[1:]
+        for earlier, later in zip(offsets, offsets[1:]):
+            if later is not None and (earlier is None or int(later) < int(earlier)):
+                return []
+        if separator:
+            if not debug or offsets[stages.index("encoded")] is None:
+                return []
+            stamps = dict(zip(stages, offsets))
+            if sample == "incomplete":
+                if stamps["write_done"] is not None or " returned=None " not in timing:
+                    return []
+            else:
+                report = scheduler.fullmatch(sample)
+                if not report or stamps["opening"] is None:
+                    return []
+                pre, post, bracket = map(int, report.groups())
+                duration = bracket - pre - post
+                if duration < 0:
+                    return []
+                if stamps["opened"] is not None:
+                    # The two offsets are independently truncated to microseconds.
+                    elapsed = int(stamps["opened"]) - int(stamps["opening"])
+                    if abs(duration - elapsed * 1000) >= 1000:
+                        return []
         previous = start
     return lines
 
 
 def verify_collision(rows, visible_seq, delayed):
+    if not rows or gnome_wal_lines("\n".join(rows)) != rows:
+        raise RuntimeError("malformed GNOME WAL collision snapshot")
+
     def attempt(seq):
         matches = [line for line in rows if f" seq={seq} " in line]
         if len(matches) != 1:
             raise RuntimeError(f"expected one GNOME WAL attempt for sequence {seq}")
-        return matches[0]
+        return matches[0].partition(" open_sched=")[0]
 
     for seq in (visible_seq, visible_seq + 3):
         row = attempt(seq)
@@ -217,7 +258,8 @@ def verify_collision(rows, visible_seq, delayed):
                 and '"ok")) wait=' in row and '"ack")) hide_dispatch=Some(' in row):
             raise RuntimeError(f"missing GNOME WAL authorization for hide {seq}")
     failed = attempt(visible_seq + 2)
-    if not ('rename=None renamed=None returned=Some(' in failed
+    if not (re.search(r'encoded=Some\([0-9]+\) (?:opening=Some\([0-9]+\) )?opened=None write_done=None closed=None '
+                      r'rename=None renamed=None returned=Some\(', failed)
             and '"write_error")) wait=' in failed
             and failed.endswith('"write_error")) hide_dispatch=None')):
         raise RuntimeError("missing GNOME WAL collision timing evidence")
@@ -239,7 +281,7 @@ def gnome_wal_snapshot(cli):
 
 
 def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None,
-                       *, timings=False, last_mid_show=None):
+                       *, timings=False, last_mid_show=None, wal=None):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
 
     from wayland_failure import checkpoint_summary, logical_summary
@@ -301,7 +343,7 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
         }
 
     def capture():
-        result = {"native": sample("frames.json", native), "journal": sample("recovery.json", journal)}
+        result = {"native": sample("frames.json", native), "journal": sample(wal or "recovery.json", journal)}
         if os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1":
             result["warning"] = sample("wal-warning.json", lambda data: {
                 "seq": int(data["seq"]),
@@ -339,11 +381,67 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
     publish()
 
 
+def build_config(*, chords=False):
+    config = """config-version = 2
+persistent-workspaces = ['1', '2']
+default-root-container-orientation = 'horizontal'
+[gaps]
+inner.horizontal = 8
+inner.vertical = 8
+outer.left = 8
+outer.right = 8
+outer.top = 8
+outer.bottom = 8
+"""
+    if chords:
+        config += """[mode.main.binding]
+alt-2 = 'workspace 2'
+alt-1 = 'workspace 1'
+"""
+    return config
+
+
+def build_daemon_env(base_env, *, timings, probe=None, chords=False, kwin_service=False):
+    env = {k: v for k, v in base_env.items() if not k.startswith("AEROGRID_")}
+    env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
+    env["AEROGRID_X11_WAL_TIMINGS"] = "0"
+    if base_env.get("AEROGRID_GNOME_OPEN_SCHED") == "1":
+        if not timings or probe is not None:
+            raise RuntimeError("GNOME open sampling requires a traced debug session")
+        env["AEROGRID_GNOME_OPEN_SCHED"] = "1"
+    if probe is not None:
+        env.update(probe.env)
+        if kwin_service:
+            if (chords or "AEROGRID_LOADED_TIMINGS" not in env
+                    or env.get("AEROGRID_KWIN_SERVICE_TIMINGS") != "1"):
+                raise RuntimeError("missing or conflicting KWin service timings")
+        elif "AEROGRID_KWIN_SERVICE_TIMINGS" in env:
+            raise RuntimeError("unexpected KWin service timings")
+        if chords:
+            if "AEROGRID_LOADED_TIMINGS" not in env or env.get("AEROGRID_GNOME_CHORD_TIMINGS") != "1":
+                raise RuntimeError(
+                    "measured GNOME chords require AEROGRID_LOADED_TIMINGS and AEROGRID_GNOME_CHORD_TIMINGS=1"
+                )
+        elif "AEROGRID_GNOME_CHORD_TIMINGS" in env:
+            raise RuntimeError("unexpected AEROGRID_GNOME_CHORD_TIMINGS outside GNOME chords")
+    return env
+
+
 def run(work, daemon, cli, fixture_cmd):
     mac = sys.platform == "darwin"
+    raw_service = os.getenv("AEROGRID_KWIN_LOADED_SERVICE", "0")
+    if raw_service not in ("0", "1"):
+        raise RuntimeError("AEROGRID_KWIN_LOADED_SERVICE must be 0 or 1")
+    kwin_service = raw_service == "1"
     if mac and os.environ.get("AEROGRID_DISPOSABLE_AQUA") != "1":
         raise RuntimeError("requires a dedicated disposable Aqua login")
     kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
+    if kwin_service and (not kde or os.getenv("AEROGRID_BUDGETS") != "loaded"
+                         or "AEROGRID_KWIN_DELTA" in os.environ
+                         or any(os.getenv("AEROGRID_KWIN_" + key, "0") != "0"
+                                for key in ("REVERSE", "DRAW", "OCCUPIED", "REPLACEMENT", "MID_SHOW"))
+                         or fixture_cmd != ["/usr/bin/python3", "tests/e2e/linux-wayland/fixture.py"]):
+        raise RuntimeError("KWin service requires the private KDE loaded GTK runner")
     existing = kde and os.environ.get("AEROGRID_KWIN_EXISTING") == "1"
     mid_show = kde and os.environ.get("AEROGRID_KWIN_MID_SHOW") in (
         "before", "live", "partial", "partial-before", "no-receipt")
@@ -355,6 +453,7 @@ def run(work, daemon, cli, fixture_cmd):
     outputs = None
     priority = kde and os.environ.get("AEROGRID_KWIN_PRIORITY") == "1"
     occupied_kde = kde and os.environ.get("AEROGRID_KWIN_OCCUPIED") in ("1", "equal")
+    delta_probe = occupied_kde and "AEROGRID_KWIN_DELTA" in os.environ
     if occupied_kde:
         from kwin_occupied import configure, run_occupied
         configure(work, True)
@@ -368,25 +467,17 @@ def run(work, daemon, cli, fixture_cmd):
         outputs = VirtualOutputs(int(os.environ["AEROGRID_SHELL_PID"]))
         outputs.configure(False)
     wal = work / "recovery.json"
+    open_sched = os.getenv("AEROGRID_GNOME_OPEN_SCHED") == "1"
+    if os.getenv("AEROGRID_GNOME_STATE_WAL") == "1":
+        state = work.parent / "state"
+        if (not open_sched or mac or kde or os.getenv("AEROGRID_TOOLKIT") != "qt"
+                or os.getenv("XDG_STATE_HOME") != str(state) or state.resolve() != state
+                or state.stat().st_dev != work.stat().st_dev):
+            raise RuntimeError("expected the private Qt state directory on the runtime filesystem")
+        wal = state / "aerospace-rs" / "recovery.json"
     report = work / "frames.json"
     socket = os.environ["AEROSPACE_SOCKET"]
     cfg = work / "aerospace.toml"
-    shortcut = kde and os.environ.get("AEROGRID_KWIN_SHORTCUT") == "1"
-    if shortcut:
-        from kwin_shortcut import private_owner
-        wait("private virtual KWin owns KGlobalAccel", lambda: private_owner(work), [])
-    cfg.write_text("""config-version = 2
-persistent-workspaces = ['1', '2']
-default-root-container-orientation = 'horizontal'
-[gaps]
-inner.horizontal = 8
-inner.vertical = 8
-outer.left = 8
-outer.right = 8
-outer.top = 8
-outer.bottom = 8
-""" + ("[mode.main.binding]\nctrl-alt-shift-9 = 'workspace 2'\n" if shortcut else ""))
-    delta_probe = occupied_kde and "AEROGRID_KWIN_DELTA" in os.environ
 
     def query(*args):
         return subprocess.check_output(
@@ -403,7 +494,37 @@ outer.bottom = 8
     last_rehide_probe = None
     last_mid_show = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
+    raw_chords = os.environ.get("AEROGRID_GNOME_LOADED_CHORDS", "0")
+    if raw_chords not in ("", "0", "1"):
+        raise RuntimeError("AEROGRID_GNOME_LOADED_CHORDS must be 0 or 1")
+    raw_measure = os.environ.get("AEROGRID_MEASURE_LOADED", "0")
+    if raw_measure not in ("", "0", "1"):
+        raise RuntimeError("AEROGRID_MEASURE_LOADED must be 0 or 1")
+    chords = raw_chords == "1"
+    if chords and (mac or kde or budget != "loaded"):
+        raise RuntimeError("AEROGRID_GNOME_LOADED_CHORDS=1 requires the private GNOME loaded runner")
+    shell_pid = None
+    pinned_actions = None
+    if chords:
+        from wayland_budgets import verify_chords_free, verify_private_gnome_session, wait_chords_registered
+        shell_pid = int(os.environ["AEROGRID_SHELL_PID"])
+        verify_private_gnome_session(work, shell_pid)
+    service = None
+    if kwin_service:
+        from kwin_service import Service
+        service = Service(work)
     soak = None if mac else os.environ.get("AEROGRID_WAYLAND_SOAK_SECONDS")
+    shortcut = kde and os.environ.get("AEROGRID_KWIN_SHORTCUT") == "1"
+    config = build_config(chords=chords or kwin_service)
+    if shortcut:
+        from kwin_shortcut import private_owner
+        wait("private virtual KWin owns KGlobalAccel", lambda: private_owner(work), [])
+        config += "[mode.main.binding]\nctrl-alt-shift-9 = 'workspace 2'\n"
+    cfg.write_text(config)
+    instrument = not mac and raw_measure == "1"
+    if instrument and (budget != "loaded" or os.getenv("AEROGRID_GNOME_TRACE") != "0"):
+        raise RuntimeError("loaded timings require the untraced loaded compositor runner")
+    probe = None
     timings = (not mac and not kde and budget in (None, "0")
                and os.getenv("AEROGRID_GNOME_TRACE") != "0")
     inject = not mac and not kde and os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1"
@@ -412,7 +533,11 @@ outer.bottom = 8
         if budget in ("loaded", "loaded-live"):
             from wayland_budgets import adopt, launch, measure
             if budget == "loaded":
-                clients, identities = launch(work, fixture_cmd, children, kde, wait)
+                clients, identities = launch(work, fixture_cmd, children, kde, wait, service=service)
+        if chords:
+            verify_chords_free(work, shell_pid)
+        if service:
+            service.free()
         if delta_probe:
             from kwin_delta import start_panel, traced_fixture
             start_panel(work, children, wait)
@@ -435,10 +560,16 @@ outer.bottom = 8
                 env=dict(os.environ, AEROGRID_LOCK_PROBE_ARGS=json.dumps(list(map(str, args[1:])))),
             )
         else:
-            env = os.environ.copy()
-            env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
+            if instrument:
+                from loaded_timings import Probe
+                probe = (Probe(work, "kde", kwin_service=True) if service
+                         else Probe(work, "gnome", gnome_chords=True) if chords
+                         else Probe(work, "kde" if kde else "gnome"))
+            env = build_daemon_env(os.environ, timings=timings, probe=probe, chords=chords,
+                                   kwin_service=kwin_service)
             if inject:
                 env["LD_PRELOAD"] = str(work.parent / "collision.so")
+                env["AEROGRID_GNOME_WAL_DELAY"] = "1" if delayed else "0"
             manager = subprocess.Popen(args, env=env)
         children.append(manager)
 
@@ -480,6 +611,17 @@ outer.bottom = 8
                            check=True, timeout=5)
 
         wait("two KWin displays" if priority or occupied_kde else "real single display", connected, children, 30)
+        if service:
+            deadline = time.monotonic() + 5
+            wait("both KWin service actions registered", service.registered, children, 5)
+            if time.monotonic() > deadline:
+                raise TimeoutError("KWin shortcut registration")
+        if chords:
+            pinned_actions = wait_chords_registered(work, shell_pid, children, wait)
+        if chords or service:
+            for target in ("2", "1"):
+                if query("config", "--get", f"mode.main.binding.alt-{target}") != f"workspace {target}":
+                    raise RuntimeError(f"unexpected live Alt+{target} binding")
         if mac and query("list-windows", "--all", "--count") != "0":
             raise RuntimeError("expected an empty disposable Aqua login")
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
@@ -488,8 +630,9 @@ outer.bottom = 8
         if budget in ("loaded", "loaded-live"):
             if budget == "loaded-live":
                 clients, identities = launch(work, fixture_cmd, children, kde, wait)
-            before = adopt(work, identities, children, query, kde, wait)
-            measure(work, manager, clients, cli, query, before, kde, checkpoints)
+            before = adopt(work, identities, children, query, kde, wait, chords=pinned_actions, service=service)
+            measure(work, manager, clients, cli, query, before, kde, checkpoints,
+                    chords=pinned_actions, shell_pid=shell_pid, service=service)
             return
         if not existing:
             fixture = (traced_fixture(work, children, fixture_cmd) if delta_probe
@@ -850,6 +993,11 @@ outer.bottom = 8
             switch("2")
             parked = wait("fresh journal and native re-hide", rehidden, children)
         (work / "hidden.json").write_text(json.dumps(parked))
+        if open_sched:
+            rows = gnome_wal_snapshot(cli)
+            if not rows or any(" open_sched=complete " not in row for row in rows):
+                raise RuntimeError("missing or incomplete GNOME WAL open diagnostics")
+            print("GNOME WAL open diagnostics", *rows, sep="\n", flush=True)
         if mac:
             subprocess.run(["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"],
                            check=True, timeout=3)
@@ -995,13 +1143,17 @@ outer.bottom = 8
                     save_kwin_failure(work, cli, owners, daemon_pid, checkpoints, last_rehide_probe)
                 else:
                     save_gnome_failure(work, cli, owners, daemon_pid, checkpoints, gesture,
-                                       last_mid_show=last_mid_show, timings=timings)
+                                       last_mid_show=last_mid_show, timings=timings, wal=wal)
             except Exception as error:
                 print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
         raise
     finally:
-        for child in reversed(children):
-            close(child)
+        try:
+            for child in reversed(children):
+                close(child)
+        finally:
+            if probe and manager:
+                probe.finish(manager.pid)
 
 
 def set_bridge(enabled, children):

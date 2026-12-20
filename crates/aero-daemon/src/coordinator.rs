@@ -17,9 +17,137 @@ use std::time::{Duration, Instant};
 
 mod timing;
 
+#[cfg(test)]
+mod loaded_x11;
+
 struct WalJob {
     handle: tokio::task::JoinHandle<Result<WalDocument, String>>,
     trace: Option<Arc<timing::Attempt>>,
+    sample: Option<Arc<crate::loaded::Attempt>>,
+}
+
+struct ActiveDispatch {
+    slot: Arc<crate::loaded::DispatchSlot>,
+    counts: crate::loaded::DispatchCounts,
+}
+
+impl ActiveDispatch {
+    fn kwin_return(&self, current: impl FnOnce() -> bool) {
+        let end = Instant::now();
+        self.slot.finish_kwin_return(self.counts, end, current());
+    }
+
+    fn observe(
+        active: Option<&Self>,
+        admit: impl Fn() -> bool,
+        dispatch: impl FnOnce(&dyn Fn() -> bool) -> bool,
+        current: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(active) = active else {
+            return dispatch(&admit);
+        };
+        // The backend borrows the callback only for this synchronous call.
+        let witness = std::cell::Cell::new(None);
+        let accepted = dispatch(&|| {
+            let ok = admit();
+            if witness.replace(Some(ok)).is_some() {
+                active.slot.invalidate();
+            }
+            ok
+        });
+        let end = Instant::now();
+        let current = current();
+        let admit = crate::loaded::AdmitState {
+            called: witness.get().is_some(),
+            ok: witness.get() == Some(true),
+        };
+        active
+            .slot
+            .finish_return(active.counts, admit, accepted, current, end);
+        accepted
+    }
+}
+
+#[test]
+fn disabled_dispatch_observer_forwards_admission_without_sampling_authority() {
+    for allowed in [true, false] {
+        let result = ActiveDispatch::observe(
+            None,
+            || allowed,
+            |admit| admit(),
+            || panic!("disabled probe read return authority"),
+        );
+        assert_eq!(result, allowed);
+    }
+}
+
+#[test]
+fn inconsistent_admission_invalidates_the_probe_without_changing_backend_results() {
+    for (calls, accepted) in [(2, true), (1, false), (0, true)] {
+        let (store, _) = crate::loaded::Store::with_gnome_chords(true);
+        assert!(store.wayland_origin.set(Instant::now()).is_ok());
+        let active = ActiveDispatch {
+            slot: store
+                .reserve_dispatch(206, 1, 1, 1)
+                .unwrap_or_else(|| panic!("slot")),
+            counts: crate::loaded::DispatchCounts {
+                hides: 50,
+                ..Default::default()
+            },
+        };
+        let result = ActiveDispatch::observe(
+            Some(&active),
+            || true,
+            |admit| {
+                for _ in 0..calls {
+                    assert!(admit());
+                }
+                accepted
+            },
+            || true,
+        );
+        assert_eq!(result, accepted);
+        assert!(store.is_invalid(), "calls={calls} accepted={accepted}");
+    }
+}
+
+enum StageDispatch {
+    None,
+    Show(ActiveDispatch),
+    Hide(ActiveDispatch),
+}
+
+impl StageDispatch {
+    fn show(&self) -> Option<&ActiveDispatch> {
+        match self {
+            Self::Show(active) => Some(active),
+            Self::None | Self::Hide(_) => None,
+        }
+    }
+
+    fn hide(&self) -> Option<&ActiveDispatch> {
+        match self {
+            Self::Hide(active) => Some(active),
+            Self::None | Self::Show(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FinishTelemetry<'a> {
+    trace: Option<&'a timing::Attempt>,
+    sample: Option<&'a crate::loaded::Attempt>,
+    hide_dispatch: Option<&'a ActiveDispatch>,
+}
+
+struct StagedPlanState {
+    plan: DesiredLayoutPlan,
+    gnome_epoch: Option<u64>,
+    focus_lifetime: Option<[u32; 4]>,
+    monitors: Vec<WalMonitorEntry>,
+    now_ms: u64,
+    unhidden_handles: Vec<PlatformWindowHandle>,
+    staged_dispatch: StageDispatch,
 }
 
 use aero_platform::{
@@ -119,6 +247,7 @@ pub struct RetirementReceipt {
 /// rapid workspace switches can NEVER overtake each other, hide a newly visible window, or
 /// overwrite `recovery.json` with a stale `wal_seq`.
 pub struct PlanCoordinator {
+    pub(crate) loaded: Option<Arc<crate::loaded::Store>>,
     timings: Option<timing::History>,
     backend: Arc<dyn PlatformBackend>,
     wal: Arc<dyn WalWriter>,
@@ -154,6 +283,7 @@ impl PlanCoordinator {
         config: PlanCoordinatorConfig,
     ) -> Self {
         Self {
+            loaded: None,
             timings: None,
             backend,
             wal,
@@ -170,6 +300,12 @@ impl PlanCoordinator {
     #[must_use]
     pub fn with_wal_timings(mut self) -> Self {
         self.timings = Some(timing::History::default());
+        self
+    }
+
+    #[must_use]
+    pub fn with_gnome_wal_timings(mut self) -> Self {
+        self.timings = Some(timing::History::gnome());
         self
     }
 
@@ -649,7 +785,15 @@ impl PlanCoordinator {
             self.confirm_minimized(&receipt);
             return;
         }
-        let entries = {
+        #[cfg(target_os = "linux")]
+        let release = self.loaded.as_ref().and_then(|store| {
+            store.begin_release(
+                receipt.handle,
+                receipt.wal_seq,
+                matches!(receipt.evidence, ShowEvidence::KWinRestored { .. }),
+            )
+        });
+        let (entries, park_seq) = {
             let Ok(g) = self.hidden_entries.lock() else {
                 return;
             };
@@ -715,14 +859,24 @@ impl PlanCoordinator {
             {
                 return;
             }
-            g.values()
+            let entries = g
+                .values()
                 .filter(|t| t.entry.handle != receipt.handle)
                 .map(|t| t.entry.clone())
-                .collect()
+                .collect();
+            (entries, t.park_seq)
         };
-        if self.write_pruned_snapshot(entries, receipt.wal_seq, receipt.monitors, receipt.now_ms) {
+        let published =
+            self.write_pruned_snapshot(entries, receipt.wal_seq, receipt.monitors, receipt.now_ms);
+        if published {
             self.forget_handle(receipt.handle);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(release) = release {
+            release.finish(park_seq, published);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = park_seq;
     }
 
     pub async fn confirm_show_async(self: Arc<Self>, receipt: ShowReceipt) {
@@ -899,6 +1053,7 @@ impl PlanCoordinator {
             plan.focus,
             focus_lifetime,
             hides_allowed,
+            None,
         );
 
         // Stage C: Pointer warp after target frame/focus dispatch.
@@ -933,6 +1088,7 @@ impl PlanCoordinator {
             monitors,
             now_ms,
             gnome_shows: BTreeMap::new(),
+            loaded_dispatch: None,
             after_plan_native_states: Vec::new(),
         })
         .await
@@ -959,24 +1115,70 @@ impl PlanCoordinator {
         }
     }
 
+    fn classify_dispatch(
+        &self,
+        dispatch: Option<Arc<crate::loaded::DispatchSlot>>,
+        plan: &DesiredLayoutPlan,
+        gnome: bool,
+        restore_only: bool,
+    ) -> StageDispatch {
+        let Some(slot) = dispatch else {
+            return StageDispatch::None;
+        };
+        let counts = crate::loaded::DispatchCounts::from_plan(plan);
+        if !gnome
+            && self
+                .loaded
+                .as_ref()
+                .is_some_and(|s| s.gnome_chords_enabled())
+        {
+            slot.finish_early("no_hello", counts);
+            StageDispatch::None
+        } else if restore_only {
+            slot.finish_early("restore_only", counts);
+            StageDispatch::None
+        } else if counts.shows > 0 && counts.hides > 0 {
+            slot.finish_early("mixed", counts);
+            StageDispatch::None
+        } else if (counts.shows == 0 && counts.hides == 0)
+            || (counts.shows > 0 && counts.unhides == 0)
+        {
+            slot.finish_early("filtered", counts);
+            StageDispatch::None
+        } else if counts.shows > 0 && counts.unhides < counts.shows {
+            slot.finish_early("partial", counts);
+            StageDispatch::None
+        } else if counts.shows > 0 {
+            StageDispatch::Show(ActiveDispatch { slot, counts })
+        } else {
+            StageDispatch::Hide(ActiveDispatch { slot, counts })
+        }
+    }
+
     fn dispatch_stage_a(
         &self,
         plan: &mut DesiredLayoutPlan,
         gnome_epoch: Option<u64>,
         restore_only: bool,
+        show_dispatch: Option<&ActiveDispatch>,
     ) -> bool {
         let ops = std::mem::take(&mut plan.show_and_move);
         if let Some(epoch) = gnome_epoch {
             if self.latest_plan_id.load(Ordering::Acquire) != plan.plan_id {
+                if let Some(active) = show_dispatch {
+                    active.slot.finish_early("superseded", active.counts);
+                }
                 return false;
             }
             let generations: Vec<_> = ops.iter().map(|op| (op.handle, op.tx_gen)).collect();
-            return self.backend.dispatch_gnome_show(
-                epoch,
-                plan.plan_id,
-                ops,
-                restore_only,
-                &|| self.admit_gnome(plan.plan_id, epoch, &generations, true),
+            return ActiveDispatch::observe(
+                show_dispatch,
+                || self.admit_gnome(plan.plan_id, epoch, &generations, true),
+                |admit| {
+                    self.backend
+                        .dispatch_gnome_show(epoch, plan.plan_id, ops, restore_only, admit)
+                },
+                || self.current_plan(plan.plan_id),
             );
         }
         self.backend.dispatch_show_with_lifetimes(
@@ -984,6 +1186,9 @@ impl PlanCoordinator {
             ops,
             std::mem::take(&mut plan.x11_show_lifetimes),
         );
+        if let Some(active) = show_dispatch {
+            active.kwin_return(|| self.current_plan(plan.plan_id));
+        }
         true
     }
 
@@ -992,37 +1197,161 @@ impl PlanCoordinator {
             || self.latest_plan_id.load(Ordering::Acquire) > plan_id
     }
 
+    fn skipped_wal(&self, plan: &DesiredLayoutPlan, reason: &'static str) {
+        if let Some(intent) = self.loaded.as_ref().and_then(|s| s.intent(plan)) {
+            intent.finish(reason);
+        }
+    }
+
+    fn handle_stage_a_abort(
+        &self,
+        plan: &DesiredLayoutPlan,
+        gnome_epoch: Option<u64>,
+        has_hides: bool,
+        outcomes: &mut Vec<ApplyOutcome>,
+    ) {
+        // Only GNOME can refuse Stage A, before its writer is reserved.
+        // Use the same authority decision as the actual rejection event.
+        if let Some(epoch) = gnome_epoch.filter(|_| has_hides && self.current_plan(plan.plan_id)) {
+            self.skipped_wal(plan, "stage_a_rejected");
+            outcomes.push(ApplyOutcome::GnomeHideRejected {
+                plan_id: plan.plan_id,
+                epoch,
+                cancelled_at_show: true,
+            });
+        } else {
+            self.skipped_wal(plan, "superseded");
+        }
+    }
+
+    fn abort_early_dispatch(
+        &self,
+        plan: &DesiredLayoutPlan,
+        dispatch: Option<Arc<crate::loaded::DispatchSlot>>,
+        reason: &'static str,
+        counts: crate::loaded::DispatchCounts,
+    ) {
+        self.skipped_wal(plan, reason);
+        if let Some(d) = dispatch {
+            d.finish_early(reason, counts);
+        }
+    }
+
+    async fn finalize_wal_after_plan(
+        self: Arc<Self>,
+        stage_guard: tokio::sync::OwnedMutexGuard<()>,
+        wal_seq: u64,
+        monitors: Vec<WalMonitorEntry>,
+        now_ms: u64,
+        rollback_gnome: bool,
+        unhidden_handles: Vec<PlatformWindowHandle>,
+    ) {
+        if rollback_gnome {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = stage_guard;
+                self.rollback_unadmitted(wal_seq, monitors, now_ms);
+            })
+            .await;
+            return;
+        }
+        if !unhidden_handles.is_empty() && !self.shutting_down.load(Ordering::SeqCst) {
+            let _ = tokio::task::spawn_blocking(move || {
+                self.prune_handles_and_write(&unhidden_handles, wal_seq, monitors, now_ms);
+            })
+            .await;
+        }
+    }
+
+    async fn await_wal_and_finish_plan(
+        self: Arc<Self>,
+        stage_guard: tokio::sync::OwnedMutexGuard<()>,
+        mut plan_state: StagedPlanState,
+        wal_future: Option<WalJob>,
+        wal_cancelled: &AtomicBool,
+        outcomes: &mut Vec<ApplyOutcome>,
+    ) {
+        let gnome = plan_state.gnome_epoch.is_some();
+        let has_hides = !plan_state.plan.hides.is_empty();
+        // A superseded GNOME writer can still publish. Await its WAL verdict
+        // and compensate any unadmitted hide under stage_lock before the next plan.
+        let superseded = !gnome && self.superseded(plan_state.plan.plan_id);
+        let trace = wal_future.as_ref().and_then(|job| job.trace.clone());
+        let sample = wal_future.as_ref().and_then(|job| job.sample.clone());
+        let hides_allowed = self
+            .await_wal_stage_async(
+                wal_future,
+                wal_cancelled,
+                superseded,
+                (plan_state.plan.plan_id, plan_state.plan.wal_seq, gnome),
+                &plan_state.plan.recovery_entries,
+                outcomes,
+            )
+            .await;
+        let wal_seq = plan_state.plan.wal_seq;
+        let admitted = self.finish_plan(
+            plan_state.plan,
+            plan_state.gnome_epoch,
+            plan_state.focus_lifetime,
+            hides_allowed,
+            FinishTelemetry {
+                trace: trace.as_deref(),
+                sample: sample.as_deref(),
+                hide_dispatch: plan_state.staged_dispatch.hide(),
+            },
+            outcomes,
+        );
+        self.finalize_wal_after_plan(
+            stage_guard,
+            wal_seq,
+            std::mem::take(&mut plan_state.monitors),
+            plan_state.now_ms,
+            !admitted && hides_allowed && has_hides && gnome,
+            std::mem::take(&mut plan_state.unhidden_handles),
+        )
+        .await;
+    }
+
     pub async fn execute_packet_async(
         self: Arc<Self>,
         mut packet: crate::DispatchedPlanPacket,
     ) -> Vec<ApplyOutcome> {
+        let mut loaded_dispatch = packet.loaded_dispatch.take();
         if packet.requires_gnome_hello && packet.gnome_epoch.is_none() {
+            let zero = crate::loaded::DispatchCounts::default();
+            self.abort_early_dispatch(&packet.plan, loaded_dispatch.take(), "no_hello", zero);
             return Vec::new();
         }
         self.mark_latest_plan_id(packet.plan.plan_id);
         let stage_guard = self.stage_lock.clone().lock_owned().await;
         if self.superseded(packet.plan.plan_id) {
+            let zero = crate::loaded::DispatchCounts::default();
+            self.abort_early_dispatch(&packet.plan, loaded_dispatch.take(), "superseded", zero);
             return Vec::new();
         }
         self.recheck_gnome_shows(&mut packet);
         let (mut plan, monitors, now_ms) = (packet.plan, packet.monitors, packet.now_ms);
         self.rewrite_plan_for_recent_remaps(&mut plan);
-
         let mut outcomes = Vec::new();
-        let has_shows = !plan.show_and_move.is_empty();
-        let has_hides = !plan.hides.is_empty();
+        let (has_shows, has_hides) = (!plan.show_and_move.is_empty(), !plan.hides.is_empty());
         if !self.consume_minimized(&plan, &monitors, now_ms) {
+            let counts = loaded_dispatch
+                .as_ref()
+                .map(|_| crate::loaded::DispatchCounts::from_plan(&plan))
+                .unwrap_or_default();
+            self.abort_early_dispatch(&plan, loaded_dispatch.take(), "minimize_failed", counts);
             return vec![Self::minimize_wal_failure(&plan)];
         }
-        let unhidden_handles = if packet.gnome_epoch.is_some() {
+        let gnome = packet.gnome_epoch.is_some();
+        let unhidden_handles = if gnome {
             Vec::new()
         } else {
             self.stage_shows(&mut plan)
         };
         let focus_lifetime = plan.focus_lifetime();
-
+        let staged_dispatch =
+            self.classify_dispatch(loaded_dispatch, &plan, gnome, packet.restore_only);
         let wal_cancelled = Arc::new(AtomicBool::new(false));
-        let mut wal_future = (has_hides && packet.gnome_epoch.is_none()).then(|| {
+        let mut wal_future = (has_hides && !gnome).then(|| {
             self.start_wal(
                 &plan,
                 &monitors,
@@ -1031,23 +1360,20 @@ impl PlanCoordinator {
                 packet.x11_retry,
             )
         });
-
-        if has_shows && !self.dispatch_stage_a(&mut plan, packet.gnome_epoch, packet.restore_only) {
+        if has_shows
+            && !self.dispatch_stage_a(
+                &mut plan,
+                packet.gnome_epoch,
+                packet.restore_only,
+                staged_dispatch.show(),
+            )
+        {
             wal_cancelled.store(true, Ordering::Release);
-            if let Some(epoch) = packet
-                .gnome_epoch
-                .filter(|_| has_hides && self.current_plan(plan.plan_id))
-            {
-                outcomes.push(ApplyOutcome::GnomeHideRejected {
-                    plan_id: plan.plan_id,
-                    epoch,
-                    cancelled_at_show: true,
-                });
-            }
+            self.handle_stage_a_abort(&plan, packet.gnome_epoch, has_hides, &mut outcomes);
             return outcomes;
         }
-
-        if has_hides && packet.gnome_epoch.is_some() {
+        self.observe_show_return(wal_future.as_ref(), plan.plan_id, has_shows);
+        if has_hides && gnome {
             wal_future =
                 Some(self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled), false));
         }
@@ -1058,50 +1384,34 @@ impl PlanCoordinator {
         {
             tokio::time::sleep(self.config.arrival_barrier).await;
         }
-
-        // A superseded GNOME write still needs the serialized compensating
-        // prune below. finish_plan checks current authority independently.
-        let gnome = packet.gnome_epoch.is_some();
-        let superseded = !gnome && self.superseded(plan.plan_id);
-        let trace = wal_future.as_ref().and_then(|job| job.trace.clone());
-        let hides_allowed = self
-            .await_wal_stage_async(
-                wal_future,
-                &wal_cancelled,
-                superseded,
-                (plan.plan_id, plan.wal_seq, gnome),
-                &plan.recovery_entries,
-                &mut outcomes,
-            )
-            .await;
-
-        let wal_seq = plan.wal_seq;
-        let admitted = self.finish_plan(
+        let state = StagedPlanState {
             plan,
-            packet.gnome_epoch,
+            gnome_epoch: packet.gnome_epoch,
             focus_lifetime,
-            hides_allowed,
-            trace.as_deref(),
+            monitors,
+            now_ms,
+            unhidden_handles,
+            staged_dispatch,
+        };
+        self.await_wal_and_finish_plan(
+            stage_guard,
+            state,
+            wal_future,
+            &wal_cancelled,
             &mut outcomes,
-        );
-        if !admitted && hides_allowed && has_hides && packet.gnome_epoch.is_some() {
-            let this = self.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _guard = stage_guard;
-                this.rollback_unadmitted(wal_seq, monitors, now_ms);
-            })
-            .await;
-            return outcomes;
-        }
-        if !unhidden_handles.is_empty() && !self.shutting_down.load(Ordering::SeqCst) {
-            let this = Arc::clone(&self);
-            let _ = tokio::task::spawn_blocking(move || {
-                this.prune_handles_and_write(&unhidden_handles, wal_seq, monitors, now_ms);
-            })
-            .await;
-        }
-
+        )
+        .await;
         outcomes
+    }
+
+    fn observe_show_return(&self, job: Option<&WalJob>, plan_id: u64, has_shows: bool) {
+        if let Some(times) = job
+            .filter(|_| has_shows)
+            .and_then(|job| job.sample.as_ref())
+            .and_then(|sample| sample.x11.as_ref())
+        {
+            times.returned(true, || self.current_plan(plan_id));
+        }
     }
 
     fn finish_plan(
@@ -1110,20 +1420,37 @@ impl PlanCoordinator {
         gnome_epoch: Option<u64>,
         focus_lifetime: Option<[u32; 4]>,
         hides_allowed: bool,
-        trace: Option<&timing::Attempt>,
+        telemetry: FinishTelemetry<'_>,
         outcomes: &mut Vec<ApplyOutcome>,
     ) -> bool {
-        let admitted = if !self.current_plan(plan.plan_id) {
+        let FinishTelemetry {
+            trace,
+            sample,
+            hide_dispatch,
+        } = telemetry;
+        let current = self.current_plan(plan.plan_id);
+        let admitted = if !current {
+            if let Some(active) = hide_dispatch {
+                active.slot.finish_early("superseded", active.counts);
+            }
             false
         } else if let Some(epoch) = gnome_epoch {
             // A focus-only packet can succeed even after a WAL deadline.
             let has_authorized_hides = hides_allowed && !plan.hides.is_empty();
+            let active_hide_dispatch = if has_authorized_hides {
+                hide_dispatch
+            } else {
+                if let Some(active) = hide_dispatch {
+                    active.slot.finish_early("blocked_wal", active.counts);
+                }
+                None
+            };
             let admitted = self.dispatch_gnome_stage_b(
-                epoch,
-                plan.plan_id,
+                (epoch, plan.plan_id),
                 plan.hides,
                 plan.focus,
                 hides_allowed,
+                active_hide_dispatch,
                 outcomes,
             );
             if let Some(t) = trace.filter(|_| admitted && has_authorized_hides) {
@@ -1138,15 +1465,31 @@ impl PlanCoordinator {
             if let Some(t) = trace.filter(|_| hides_allowed) {
                 let _ = t.dispatch.set(Instant::now());
             }
+            let hide_return = sample
+                .and_then(|s| s.x11.as_ref())
+                .filter(|_| hides_allowed && !plan.hides.is_empty());
             self.dispatch_stage_b(
                 plan.plan_id,
                 plan.hides,
                 plan.focus,
                 focus_lifetime,
                 hides_allowed,
+                hide_dispatch,
             );
+            if let Some(times) = hide_return {
+                times.returned(false, || self.current_plan(plan.plan_id));
+            }
             true
         };
+        if let Some(sample) = sample {
+            // GNOME can lose authority inside dispatch, after `current`.
+            // Only a still-current refusal produced a rejection outcome.
+            let rejected = matches!(outcomes.last(), Some(ApplyOutcome::GnomeHideRejected {
+                plan_id, cancelled_at_show: false, ..
+            }) if *plan_id == plan.plan_id);
+            let retained = current && (!hides_allowed || admitted || rejected);
+            sample.admit(retained, hides_allowed, admitted, gnome_epoch);
+        }
         if admitted {
             if gnome_epoch.is_some() {
                 self.last_gnome_flush.store(plan.plan_id, Ordering::Release);
@@ -1185,6 +1528,8 @@ impl PlanCoordinator {
         let wal = Arc::clone(&self.wal);
         let trace = self.timings.as_ref().and_then(|h| h.begin(plan));
         let worker = trace.clone();
+        let sample = self.loaded.as_ref().and_then(|store| store.reserve(plan));
+        let physical = sample.clone();
         let handle = tokio::task::spawn_blocking(move || {
             if let Some(t) = &worker {
                 let _ = t.worker.set(Instant::now());
@@ -1194,12 +1539,27 @@ impl PlanCoordinator {
                     let _ = t.returned.set((Instant::now(), status));
                 }
             };
-            let doc = doc.inspect_err(|_| finish("prepare_error"))?;
+            let doc = doc.inspect_err(|_| {
+                if let Some(s) = &physical {
+                    s.complete("prepare_error", None);
+                }
+                finish("prepare_error");
+            })?;
             if cancelled.load(Ordering::Acquire) {
+                if let Some(s) = &physical {
+                    s.complete("cancelled", None);
+                }
                 finish("cancelled");
                 return Err("WAL commit cancelled after timeout".to_owned());
             }
-            let written = if x11_retry {
+            // A measured publication must still time a physical write, never a readback.
+            let written = if let Some(s) = &physical {
+                let start = Instant::now();
+                let result = wal.write_wal(&doc);
+                let ns = start.elapsed().as_nanos();
+                s.complete(if result.is_ok() { "ok" } else { "write_error" }, Some(ns));
+                result
+            } else if x11_retry {
                 wal.write_x11_retry(&doc, worker.as_ref().map(|t| &t.disk))
             } else if let Some(t) = &worker {
                 wal.write_observed(&doc, &t.disk)
@@ -1210,7 +1570,11 @@ impl PlanCoordinator {
             written.map_err(|e| e.to_string())?;
             Ok(doc)
         });
-        WalJob { handle, trace }
+        WalJob {
+            handle,
+            trace,
+            sample,
+        }
     }
 
     fn rollback_unadmitted(&self, seq: u64, monitors: Vec<WalMonitorEntry>, now_ms: u64) {
@@ -1232,11 +1596,11 @@ impl PlanCoordinator {
 
     fn dispatch_gnome_stage_b(
         &self,
-        epoch: u64,
-        plan_id: u64,
+        (epoch, plan_id): (u64, u64),
         mut hides: Vec<aero_platform::WindowHideOp>,
         focus: Option<aero_platform::FocusOp>,
         authorized: bool,
+        hide_dispatch: Option<&ActiveDispatch>,
         outcomes: &mut Vec<ApplyOutcome>,
     ) -> bool {
         if !authorized {
@@ -1246,11 +1610,15 @@ impl PlanCoordinator {
             return true;
         }
         let generations: Vec<_> = hides.iter().map(|op| (op.handle, op.tx_gen)).collect();
-        let admitted = self
-            .backend
-            .dispatch_gnome_hide(epoch, plan_id, hides, focus, &|| {
-                self.admit_gnome(plan_id, epoch, &generations, false)
-            });
+        let admitted = ActiveDispatch::observe(
+            hide_dispatch,
+            || self.admit_gnome(plan_id, epoch, &generations, false),
+            |admit| {
+                self.backend
+                    .dispatch_gnome_hide(epoch, plan_id, hides, focus, admit)
+            },
+            || self.current_plan(plan_id),
+        );
         if !admitted && !generations.is_empty() && self.current_plan(plan_id) {
             outcomes.push(ApplyOutcome::GnomeHideRejected {
                 plan_id,
@@ -1268,15 +1636,22 @@ impl PlanCoordinator {
         focus: Option<aero_platform::FocusOp>,
         lifetime: Option<[u32; 4]>,
         authorized: bool,
+        hide_dispatch: Option<&ActiveDispatch>,
     ) {
         // Failed WAL gates hides, but must not starve focus.
         if !authorized {
+            if let Some(active) = hide_dispatch {
+                active.slot.finish_early("blocked_wal", active.counts);
+            }
             hides.clear();
         }
         if !hides.is_empty() || focus.is_some() {
             self.track_minimize(&hides);
             self.backend
                 .dispatch_hide_with_focus_lifetime(plan_id, hides, focus, lifetime);
+            if let Some(active) = hide_dispatch.filter(|_| authorized) {
+                active.kwin_return(|| self.current_plan(plan_id));
+            }
         }
     }
 
@@ -1290,7 +1665,11 @@ impl PlanCoordinator {
         outcomes: &mut Vec<ApplyOutcome>,
     ) -> bool {
         let trace = wal_future.as_ref().and_then(|job| job.trace.clone());
+        let sample = wal_future.as_ref().and_then(|job| job.sample.clone());
         let record = |kind| {
+            if let Some(s) = &sample {
+                s.verdict(kind);
+            }
             if let Some(t) = &trace {
                 let _ = t.verdict.set((Instant::now(), kind));
             }

@@ -1629,6 +1629,7 @@ async fn run_wayland_daemon_async(
     let quit = Arc::new(tokio::sync::Notify::new());
     let event_sink = wayland_event_sink(Arc::clone(&deferred_sink), Arc::clone(&quit));
 
+    let loaded = aero_daemon::LoadedProbe::from_env(profile);
     let mut backend: Arc<dyn PlatformBackend> = match kind {
         WaylandBackendKind::Gnome => {
             let Some(state_dir) = socket_path.parent().map(Path::to_path_buf) else {
@@ -1653,7 +1654,16 @@ async fn run_wayland_daemon_async(
             k_cfg.kde_modal_overlay = synthesized.linux.kde.modal_overlay;
             k_cfg.read_only = flags.read_only;
             k_cfg.clock_origin = Some(clock_origin);
-            match KdeBackend::start(k_cfg, dbus_conn.clone(), event_sink).await {
+            let started = match loaded
+                .as_ref()
+                .and_then(aero_daemon::LoadedProbe::kwin_witness)
+            {
+                Some(witness) => {
+                    KdeBackend::start_observed(k_cfg, dbus_conn.clone(), event_sink, witness).await
+                }
+                None => KdeBackend::start(k_cfg, dbus_conn.clone(), event_sink).await,
+            };
+            match started {
                 Ok(b) => b,
                 Err(err) => {
                     eprintln!("ERROR: failed starting KDE Plasma 6 Wayland backend: {err}");
@@ -1680,16 +1690,27 @@ async fn run_wayland_daemon_async(
         tiling_height_inset: 0,
     }];
 
-    let wal = Arc::new(DiskWalWriter::new(wal_path));
+    let gnome_timings = loaded.is_none()
+        && matches!(kind, WaylandBackendKind::Gnome)
+        && std::env::var_os("AEROGRID_GNOME_WAL_TIMINGS").is_some_and(|v| v == "1");
+    let writer = DiskWalWriter::new(wal_path);
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    let writer = if gnome_timings
+        && std::env::var_os("AEROGRID_GNOME_OPEN_SCHED").is_some_and(|v| v == "1")
+    {
+        writer.with_gnome_open_scheduler()
+    } else {
+        writer
+    };
+    let wal = Arc::new(writer);
     let mut coordinator = PlanCoordinator::new(
         Arc::clone(&backend),
         wal.clone(),
         PlanCoordinatorConfig::default(),
     );
-    if matches!(kind, WaylandBackendKind::Gnome)
-        && std::env::var_os("AEROGRID_GNOME_WAL_TIMINGS").is_some_and(|v| v == "1")
-    {
-        coordinator = coordinator.with_wal_timings();
+    let export = loaded.map(|probe| probe.attach(&mut coordinator));
+    if gnome_timings {
+        coordinator = coordinator.with_gnome_wal_timings();
     }
     let coordinator = Arc::new(coordinator);
     let handle = DaemonHandle::spawn_with_clock_origin_and_options(
@@ -1799,6 +1820,9 @@ async fn run_wayland_daemon_async(
         let _ = dbus_conn.close().await;
     })
     .await;
+    if let Some(export) = export {
+        export(matches!(finalized, Ok(Ok(true))));
+    }
     if matches!(finalized, Ok(Ok(_))) {
         0
     } else {
@@ -2000,7 +2024,8 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
         wal.clone(),
         PlanCoordinatorConfig::default(),
     );
-    if std::env::var_os("AEROGRID_X11_WAL_TIMINGS").is_some_and(|v| v == "1") {
+    let export = aero_daemon::configure_loaded_probe(&mut coordinator, profile);
+    if export.is_none() && std::env::var_os("AEROGRID_X11_WAL_TIMINGS").is_some_and(|v| v == "1") {
         coordinator = coordinator.with_wal_timings();
     }
     let coordinator = Arc::new(coordinator);
@@ -2045,7 +2070,11 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
     }
     deferred_sink.attach(handle.clone()).await;
 
-    serve_x11_until_shutdown(server, handle, coordinator, backend, watchdog, wal).await;
+    let restored =
+        serve_x11_until_shutdown(server, handle, coordinator, backend, watchdog, wal).await;
+    if let Some(export) = export {
+        export(restored);
+    }
     0
 }
 
@@ -2057,7 +2086,7 @@ async fn serve_x11_until_shutdown(
     backend: std::sync::Arc<aero_backend_linux_x11::X11Backend>,
     watchdog: Option<WatchdogChild>,
     wal: std::sync::Arc<aero_daemon::DiskWalWriter>,
-) {
+) -> bool {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -2114,8 +2143,8 @@ async fn serve_x11_until_shutdown(
 
     // C4/H3 Step 5: on complete restore, remove WAL & signal clean exit BEFORE dropping `s.lock`;
     // on partial/failed restore, drop `s.lock` FIRST so the watchdog can acquire `s.lock` on EOF!
-    if summary.all_restored() {
-        let _ = remove_wal_if_present(&wal_path);
+    let clean = x11_clean_shutdown(summary, &wal_path);
+    if clean {
         if let Some(wd) = watchdog {
             let _ = tokio::task::spawn_blocking(move || wd.signal_clean_exit()).await;
         }
@@ -2124,6 +2153,19 @@ async fn serve_x11_until_shutdown(
         drop(socket_guard);
         drop(watchdog);
     }
+    clean
+}
+
+#[cfg(target_os = "linux")]
+fn x11_clean_shutdown(summary: aero_platform::RestoreSummary, path: &std::path::Path) -> bool {
+    if !summary.all_restored() {
+        return false;
+    }
+    if let Err(err) = remove_wal_if_present(path) {
+        eprintln!("ERROR: X11 WAL cleanup failed: {err}");
+        return false;
+    }
+    true
 }
 
 #[cfg(unix)]
@@ -2637,6 +2679,25 @@ mod tests {
             )
             .await?;
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_clean_exit_requires_restoration_and_journal_cleanup() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("recovery.json");
+        let mut summary = aero_platform::RestoreSummary::default();
+        std::fs::create_dir(&path)?;
+        assert!(!super::x11_clean_shutdown(summary, &path));
+        std::fs::remove_dir(&path)?;
+        std::fs::write(&path, b"retained")?;
+        summary.failed = 1;
+        assert!(!super::x11_clean_shutdown(summary, &path));
+        assert_eq!(std::fs::read(&path)?, b"retained");
+        summary.failed = 0;
+        assert!(super::x11_clean_shutdown(summary, &path));
+        assert!(!path.try_exists()?);
         Ok(())
     }
 

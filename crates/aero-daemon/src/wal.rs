@@ -255,10 +255,24 @@ pub fn is_linux_pid_alive(pid: u32) -> bool {
 pub struct WalPublication {
     pub(crate) reused: OnceLock<bool>,
     pub(crate) locked: OnceLock<Instant>,
+    pub(crate) gnome: Option<GnomePreparation>,
     pub(crate) rename: OnceLock<Instant>,
     pub(crate) result: OnceLock<(Instant, bool)>,
     #[cfg(all(target_os = "linux", debug_assertions))]
     pub(crate) scheduler: OnceLock<OnceLock<scheduler::Report>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GnomePreparation {
+    pub dir_ready: OnceLock<Instant>,
+    pub encoded: OnceLock<Instant>,
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    pub opening: OnceLock<Instant>,
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    pub open_scheduler: OnceLock<OnceLock<scheduler::Report>>,
+    pub opened: OnceLock<Instant>,
+    pub write_done: OnceLock<Instant>,
+    pub closed: OnceLock<Instant>,
 }
 
 /// Abstraction over the 2-phase WAL writer so L4 tests can inject deterministic write/timeout faults
@@ -333,6 +347,8 @@ pub struct DiskWalWriter {
     publication: Mutex<Option<PublicationState>>,
     #[cfg(all(target_os = "linux", debug_assertions))]
     sample_scheduler: bool,
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    sample_open: bool,
     #[cfg(target_os = "linux")]
     closing: std::sync::atomic::AtomicBool,
     #[cfg(all(test, target_os = "linux"))]
@@ -370,6 +386,8 @@ impl DiskWalWriter {
             })),
             #[cfg(all(target_os = "linux", debug_assertions))]
             sample_scheduler: false,
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sample_open: false,
             #[cfg(target_os = "linux")]
             closing: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(test, target_os = "linux"))]
@@ -383,6 +401,13 @@ impl DiskWalWriter {
     #[must_use]
     pub fn with_x11_scheduler(mut self) -> Self {
         self.sample_scheduler = true;
+        self
+    }
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[must_use]
+    pub fn with_gnome_open_scheduler(mut self) -> Self {
+        self.sample_open = true;
         self
     }
 
@@ -535,9 +560,16 @@ impl DiskWalWriter {
             ));
         };
         ensure_private_dir(parent)?;
+        let preparation = trace.and_then(|t| t.gnome.as_ref());
+        if let Some(p) = preparation {
+            let _ = p.dir_ready.set(Instant::now());
+        }
 
         let bytes = serde_json::to_vec(doc)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if let Some(p) = preparation {
+            let _ = p.encoded.set(Instant::now());
+        }
         let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
         let file_name = self
             .path
@@ -553,10 +585,36 @@ impl DiskWalWriter {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
+        #[cfg(all(target_os = "linux", debug_assertions))]
+        let probe = preparation.filter(|_| self.sample_open).map(|p| {
+            let slot = p.open_scheduler.get_or_init(OnceLock::new);
+            (slot, scheduler::Sample::begin())
+        });
+        #[cfg(all(target_os = "linux", debug_assertions))]
+        if let Some(p) = preparation {
+            let _ = p.opening.set(Instant::now());
+        }
+        let file = opts.open(&tmp_path);
+        if let Some(p) = preparation {
+            let opened = file.as_ref().ok().map(|_| Instant::now());
+            if let Some(end) = opened {
+                let _ = p.opened.set(end);
+            }
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            if let (Some((slot, sample)), Some(start)) = (probe, p.opening.get()) {
+                let _ = slot.set(sample.finish(*start, opened.unwrap_or_else(Instant::now)));
+            }
+        }
         // Only clean up a temporary file we successfully created.
-        let mut file = opts.open(&tmp_path)?;
+        let mut file = file?;
         let write_result = file.write_all(&bytes).and_then(|()| file.flush());
+        if let Some(p) = preparation {
+            let _ = p.write_done.set(Instant::now());
+        }
         drop(file);
+        if let Some(p) = preparation {
+            let _ = p.closed.set(Instant::now());
+        }
 
         if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp_path);
@@ -761,12 +819,12 @@ impl WalWriter for FaultWalWriter {
 mod retry_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use aero_platform::{HideMethod, PlatformWindowHandle, Point};
 
     use super::*;
 
-    pub(super) fn sample_payload(seq: u64) -> WalPayload {
+    pub(crate) fn sample_payload(seq: u64) -> WalPayload {
         WalPayload {
             schema_version: WAL_SCHEMA_VERSION,
             daemon_pid: 4242,
@@ -1129,6 +1187,43 @@ mod tests {
             fs::read(&collision).ok().as_deref(),
             Some(&b"other writer"[..])
         );
+    }
+
+    #[test]
+    fn gnome_wal_collision_stops_at_exclusive_creation() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("state/recovery.json");
+        let writer = DiskWalWriter::new(path.clone());
+        let doc = WalDocument::seal(sample_payload(1)).unwrap_or_else(|e| panic!("{e}"));
+        writer.write_wal(&doc)?;
+        let collision = path.with_file_name(format!(".recovery.json.tmp.{}.2", std::process::id()));
+        fs::write(&collision, b"reserved")?;
+        let trace = WalPublication {
+            gnome: Some(GnomePreparation::default()),
+            ..WalPublication::default()
+        };
+        #[cfg(all(target_os = "linux", debug_assertions))]
+        let writer = writer.with_gnome_open_scheduler();
+        let next = WalDocument::seal(sample_payload(2)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            writer
+                .write_observed(&next, &trace)
+                .is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        let p = trace.gnome.as_ref().unwrap_or_else(|| panic!("no trace"));
+        assert!(p.dir_ready.get().is_some() && p.encoded.get().is_some());
+        #[cfg(all(target_os = "linux", debug_assertions))]
+        {
+            assert!(p.opening.get().is_some());
+            assert!(p.open_scheduler.get().and_then(OnceLock::get).is_some());
+            assert!(trace.scheduler.get().is_none());
+        }
+        assert!(p.opened.get().is_none() && p.write_done.get().is_none());
+        assert!(p.closed.get().is_none() && trace.rename.get().is_none());
+        assert!(trace.result.get().is_none());
+        assert_eq!(fs::read(&collision)?, b"reserved");
+        assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(doc));
+        Ok(())
     }
 
     #[test]
