@@ -9,10 +9,19 @@ on:
       - 'Cargo.*'
   pull_request:
   workflow_dispatch:
+    inputs:
+      diagnostic:
+        description: Desktop validation mode
+        type: choice
+        default: normal
+        options:
+          - normal
+          - gnome48-refresh
 permissions: {}
 
 jobs:
   appkit:
+    if: github.event_name != 'workflow_dispatch' || inputs.diagnostic != 'gnome48-refresh'
     runs-on: macos-15
     timeout-minutes: 10
     permissions:
@@ -36,6 +45,7 @@ jobs:
       - name: Exercise real journal ENOSPC on an isolated disk image
         run: bash tests/e2e/macos/wal_enospc.sh
   wayland:
+    if: github.event_name != 'workflow_dispatch' || inputs.diagnostic != 'gnome48-refresh'
     runs-on: ubuntu-24.04
     # Six private KWin sessions (120s each plus kill grace) and both builds.
     timeout-minutes: ${{ matrix.desktop == 'kde' && 20 || 15 }}
@@ -121,4 +131,32 @@ jobs:
         with:
           name: ${{ matrix.desktop }}-diagnostics
           path: ${{ runner.temp }}/desktop-diagnostics
+          retention-days: 3
+
+  gnome48-refresh:
+    if: github.event_name == 'workflow_dispatch' && inputs.diagnostic == 'gnome48-refresh'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - run: python3 -B tests/e2e/test_gnome48_refresh.py
+      - run: cargo build --locked --bin aerospaced --bin aerospace
+      - name: Repeat the GTK refresh and recovery sequence in fresh containers
+        run: |
+          docker build --target gnome48 --build-arg FIXTURE_UID="$(id -u)" -t aerogrid-gnome48 -f tests/e2e/linux-wayland/Containerfile.desktop tests/e2e/linux-wayland
+          python3 -B tests/e2e/gnome48_refresh.py "$RUNNER_TEMP/gnome48-refresh"
+      - name: Retain only the failed attempt's filtered report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gnome48-refresh-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gnome48-refresh/attempt-*/failure.json
+          if-no-files-found: ignore
           retention-days: 3
