@@ -1682,7 +1682,7 @@ async fn run_wayland_daemon_async(
     })
     .await;
     drop(socket_guard);
-    if matches!(finalized, Ok(Ok(()))) {
+    if matches!(finalized, Ok(Ok(_))) {
         0
     } else {
         eprintln!("ERROR: Wayland WAL finalization failed: {finalized:?}");
