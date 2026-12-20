@@ -114,10 +114,12 @@ passed the same checks. Neither run reproduced the original #185 timeout.
 
 [Full local packages](https://github.com/accolver/aerogrid/issues/34#issuecomment-7884841132)
 passed `66e5a0b` → `35586c9` → rollback → remove → purge and a separate
-fresh install and direct purge in disposable Debian 13 roots. The four
-[installed X11 starts](https://github.com/accolver/aerogrid/issues/44#issuecomment-7884841137)
-verified dotfile discovery, reload, `cmd-h = []` and mode switching.
-Package operations preserved both users' TOML and per-user bridge files.
+fresh install and direct purge in disposable Debian 13 roots. The final
+[#225 harness](https://github.com/accolver/aerogrid/pull/225) also reinstalled
+from `config-files` after removal. [Six installed X11 starts](https://github.com/accolver/aerogrid/issues/34#issuecomment-7884942591)
+across three profiles verified dotfile discovery, reload, `cmd-h = []` and
+mode switching. Skipping the helper state update on upgrade failed the
+check as expected. Package operations preserved user TOML and bridge files.
 Run `install-bridge` again after upgrade or rollback to refresh user copies.
 Dependency records were seeded; these unsigned builds do not verify apt
 resolution, historical releases or live desktop login.
