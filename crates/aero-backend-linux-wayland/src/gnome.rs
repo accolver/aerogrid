@@ -827,12 +827,15 @@ impl PlatformBackend for GnomeBackend {
                 let _ = g.pending_restore.remove(&tok);
             }
         }
+        // The shell may own hidden windows even when the coordinator has
+        // no entries. Only a confirmed restore may authorize WAL removal.
+        let unconfirmed = RestoreSummary {
+            restored: 0,
+            failed: entries.len().max(1),
+        };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return RestoreSummary {
-                restored: 0,
-                failed: entries.len(),
-            };
+            return unconfirmed;
         }
         // Fallback: direct D-Bus recovery call to GNOME Shell's exported `/org/aerospace_rs/GnomeBridge`.
         let conn = self.dbus_conn.clone();
@@ -848,10 +851,7 @@ impl PlatformBackend for GnomeBackend {
                 restored: usize::try_from(restored).unwrap_or(usize::MAX),
                 failed: 0,
             },
-            _ => RestoreSummary {
-                restored: 0,
-                failed: entries.len(),
-            },
+            _ => unconfirmed,
         }
     }
 }
