@@ -70,6 +70,16 @@ gesture cancellation on a fresh snapshot. [Native KWin](https://github.com/accol
 passed repeated unload and crash recovery. A later [unload timeout](https://github.com/accolver/aerogrid/issues/212)
 on `f08a857` ended with no observer samples after tick 22.
 
+### Plasma mixed-scale display priority
+
+On `35586c9`, KWin 6.3.6 changed output priority while AeroGrid kept the
+[old primary for five seconds](https://github.com/accolver/aerogrid/issues/28#issuecomment-7886632890).
+At `e3369e1`, both [PR](https://github.com/accolver/aerogrid/actions/runs/50626816580/job/156216499609)
+and [push](https://github.com/accolver/aerogrid/actions/runs/50626796214/job/156216437059)
+KDE jobs verified reversed startup and 2× → 1× → 2× priority changes.
+KScreen, KWin and AeroGrid agreed twice per state. Monitor IDs, GTK
+identities, frames and focus stayed stable. No output was disconnected.
+
 ### Loaded X11 controls
 
 At [`3be17a4`](https://github.com/accolver/aerogrid/pull/210) the baseline
