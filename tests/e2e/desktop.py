@@ -260,6 +260,7 @@ outer.right = 8
 outer.top = 8
 outer.bottom = 8
 """)
+    delta_probe = occupied_kde and "AEROGRID_KWIN_DELTA" in os.environ
 
     def query(*args):
         return subprocess.check_output(
@@ -280,6 +281,9 @@ outer.bottom = 8
             from wayland_budgets import adopt, launch, measure
             if budget == "loaded":
                 clients, identities = launch(work, fixture_cmd, children, kde, wait)
+        if delta_probe:
+            from kwin_delta import start_panel, traced_fixture
+            start_panel(work, children, wait)
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
@@ -341,7 +345,8 @@ outer.bottom = 8
             measure(work, manager, clients, cli, query, before, kde, checkpoints)
             return
         if not existing:
-            fixture = subprocess.Popen(fixture_cmd)
+            fixture = (traced_fixture(work, children, fixture_cmd) if delta_probe
+                       else subprocess.Popen(fixture_cmd))
             children.append(fixture)
 
         def adopted():

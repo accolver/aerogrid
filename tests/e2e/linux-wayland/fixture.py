@@ -31,6 +31,11 @@ for index in indices:
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scroll.add(editor)
         window.add(scroll)
+    if index == 1 and sys.argv[1:] == ["--draw-migrant"]:
+        def redraw(widget, _clock):
+            widget.queue_draw()
+            return True
+        window.add_tick_callback(redraw)
     window.show_all()
     if gestures:
         # GDK 3 can leave the single drag motion queued behind Button1
