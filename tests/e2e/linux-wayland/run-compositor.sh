@@ -38,6 +38,12 @@ if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
     export AEROGRID_GNOME_TRACE=0
 fi
 outputs_kde=()
+if [[ -v AEROGRID_KWIN_DELTA || ${AEROGRID_KWIN_REVERSE:-0} != 0 || ${AEROGRID_KWIN_DRAW:-0} != 0 ]]; then
+    [[ $soak == 0 && ${AEROGRID_KWIN_OCCUPIED:-0} == equal &&
+        ${AEROGRID_KWIN_DELTA:-} =~ ^(0|1|2|18|19)$ &&
+        ${AEROGRID_KWIN_REVERSE:-0} =~ ^[01]$ && ${AEROGRID_KWIN_DRAW:-0} =~ ^[01]$ ]] ||
+        { echo 'Expected equal occupied outputs, delta 0/1/2/18/19 and binary reverse/draw flags' >&2; exit 2; }
+fi
 if [[ ${AEROGRID_KWIN_SHORTCUT:-0} != 0 ]]; then
     [[ $soak == 0 && $AEROGRID_KWIN_SHORTCUT == 1 && $1 == kde && $fixture == fixture.py &&
        ${AEROGRID_KWIN_OCCUPIED:-0} == 0 &&

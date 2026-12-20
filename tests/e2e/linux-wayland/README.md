@@ -195,6 +195,10 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_KWIN_OCCUPIED=equal bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_OCCUPIED=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    ```
+   The optional [KWin small-resize reproducer](kwin-delta.md) adds a static
+   panel and client/bridge tracing. Its extra dependencies are only needed
+   for that probe.
+
    Use `Containerfile.desktop` (`--target kde` or `--target gnome48`) and the
    read-only mounts in [desktop.yml](../../../.github/workflows/desktop.yml)
    on hosts without these compositors.
