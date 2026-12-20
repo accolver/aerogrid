@@ -404,6 +404,27 @@ impl GeometryEchoFsm {
         self.windows.get(&handle).map(|w| &w.state)
     }
 
+    /// Transfer an unstarted show, not a new attempt. Preserve the original
+    /// deadline and mismatch count, even if the last attempt timed out in queue.
+    pub(crate) fn transfer_queued_show(&mut self, op: &aero_platform::WindowShowMoveOp) -> bool {
+        match self
+            .windows
+            .get_mut(&op.handle)
+            .map(|entry| &mut entry.state)
+        {
+            Some(GeometryState::Applying {
+                expected_gen,
+                req_rect,
+                ..
+            }) if *req_rect == op.target_rect => {
+                *expected_gen = op.tx_gen;
+                true
+            }
+            Some(GeometryState::Clamped { last_req_rect, .. }) => *last_req_rect == op.target_rect,
+            _ => false,
+        }
+    }
+
     /// True iff any tracked window has an active `Applying` or `Settling` deadline.
     #[must_use]
     pub fn has_active_deadlines(&self) -> bool {

@@ -651,6 +651,306 @@ async fn docking_superseded_first_hide_does_not_claim_recovery_after_disk_failur
     assert!(!h.brain.is_window_hidden(handle));
 }
 
+fn change_other_work_area(h: &mut L4Harness, epoch: u64) {
+    let mut other = test_monitor("m2", 1920, 1280, 800, 1.0);
+    other.work_area.height -= i32::try_from(epoch).unwrap_or_default();
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch,
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0), other],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+}
+
+async fn queued_mac_restore() -> L4Harness {
+    let mut h = L4Harness::with_execution("config-version = 2", TargetProfile::MacOs, false, false);
+    change_other_work_area(&mut h, 2);
+    h.spawn_window(1, 111, "Parked");
+    assert_eq!(h.run_ipc_sync(&["focus-monitor", "2"]).exit_code, 0);
+    h.spawn_window(2, 222, "Other");
+    assert_eq!(h.run_ipc_sync(&["focus-monitor", "1"]).exit_code, 0);
+    assert_eq!(h.run_ipc_sync(&["workspace", "12"]).exit_code, 0);
+    for packet in h.brain.take_pending_async_plans() {
+        assert_eq!(h.execute(packet).await, []);
+    }
+    assert!(h.backend.is_hidden(PlatformWindowHandle(1)));
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    h
+}
+
+#[tokio::test]
+async fn docking_queued_show_only_transfers_before_stage_a() {
+    for staged in [false, true] {
+        let mut h = queued_mac_restore().await;
+        let handle = PlatformWindowHandle(1);
+        let packet = h.brain.take_pending_async_plans().remove(0);
+        let first = packet.plan.show_and_move[0].clone();
+        let mut queued = Some(packet);
+        if staged {
+            assert_eq!(
+                h.execute(queued.take().unwrap_or_else(|| panic!("show")))
+                    .await,
+                []
+            );
+        }
+        assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+        assert!(h.brain.take_pending_async_plans().is_empty());
+        assert_eq!(h.run_ipc_sync(&["focus-monitor", "2"]).exit_code, 0);
+        let mut next = h.brain.take_pending_async_plans();
+        assert_eq!(next.len(), 1);
+        let replacement = next.remove(0);
+        assert_eq!(
+            replacement.plan.focus.and_then(|f| f.target),
+            Some(PlatformWindowHandle(2))
+        );
+        if let Some(old) = queued {
+            assert_eq!(h.execute(old).await, []);
+            assert!(h.backend.is_hidden(handle));
+        }
+        assert_eq!(replacement.plan.show_and_move.len(), usize::from(!staged));
+        assert_eq!(h.execute(replacement).await, []);
+        let show = h.last_unhide();
+        assert_eq!(show.handle, handle);
+        assert_eq!(show.tx_gen == first.tx_gen, staged);
+        if !staged {
+            h.report_frame(&first, first.target_rect);
+            assert_eq!(h.coordinator.current_recovery_entries().len(), 1);
+        }
+        h.report_frame(&show, show.target_rect);
+        h.run_disable_queue().await;
+        assert_eq!(h.coordinator.current_recovery_entries(), []);
+    }
+}
+
+#[tokio::test]
+async fn docking_queued_show_remaps_before_stage_a() {
+    for via_outcome in [false, true] {
+        let mut h = queued_mac_restore().await;
+        let old_handle = PlatformWindowHandle(1);
+        let new_handle = PlatformWindowHandle(3);
+        let desired = if via_outcome {
+            assert_eq!(h.run_ipc_sync(&["focus-monitor", "2"]).exit_code, 0);
+            PlatformWindowHandle(2)
+        } else {
+            new_handle
+        };
+        let start = h.backend.dispatches().len();
+        let at = h.clock.advance_ms(20);
+        h.brain.push_platform_event(if via_outcome {
+            PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::HandleRemapped {
+                    old_handle,
+                    new_handle,
+                },
+                at,
+            }
+        } else {
+            PlatformEvent::WindowHandleRemapped {
+                old_handle,
+                new_handle,
+            }
+        });
+        h.brain.drain_all(at);
+        for op in h.brain.take_pending_coordinator_ops() {
+            match op {
+                aero_daemon::PendingCoordinatorOp::ExecutePlan(packet) => {
+                    if packet
+                        .plan
+                        .show_and_move
+                        .iter()
+                        .any(|op| op.handle == new_handle)
+                    {
+                        assert_eq!(packet.plan.focus.and_then(|f| f.target), Some(desired));
+                    }
+                    assert_eq!(h.execute(*packet).await, []);
+                }
+                aero_daemon::PendingCoordinatorOp::RemapHandle(r) => {
+                    h.coordinator
+                        .clone()
+                        .remap_handle_async(
+                            r.watermark_plan_id,
+                            r.old_handle,
+                            r.new_handle,
+                            r.wal_seq,
+                            r.monitors,
+                            r.now_ms,
+                        )
+                        .await;
+                }
+                other => panic!("unexpected remap operation: {other:?}"),
+            }
+        }
+        let moves: Vec<_> = h
+            .backend
+            .dispatches()
+            .into_iter()
+            .skip(start)
+            .filter_map(|d| match d {
+                MockDispatch::ShowAndMove { ops, .. } => Some(ops),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(moves.len(), 1);
+        let show = &moves[0];
+        assert!(show.unhide);
+        assert_eq!(show.handle, new_handle);
+        assert_eq!(
+            h.coordinator.current_recovery_entries()[0].handle,
+            new_handle
+        );
+        assert!(matches!(h.brain.geometry_fsm().state(new_handle),
+            Some(GeometryState::Applying { expected_gen, .. }) if *expected_gen == show.tx_gen));
+        h.report_frame(show, show.target_rect);
+        h.run_disable_queue().await;
+        assert!(h.wal.latest().is_some_and(|d| d.payload.entries.is_empty()));
+    }
+}
+
+#[tokio::test]
+async fn docking_queued_show_native_takeover_cancels_only_one_disable_restore() {
+    let mut h = L4Harness::with_execution("config-version = 2", TargetProfile::MacOs, false, false);
+    h.spawn_window(1, 111, "Native");
+    h.spawn_window(2, 222, "Sibling");
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    let hide = h.next_hide();
+    assert_eq!(h.execute(hide).await, []);
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    let old = h.brain.take_pending_async_plans().remove(0);
+    assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0);
+    let restore = h.brain.take_pending_async_plans().remove(0);
+    assert_eq!(restore.plan.show_and_move.len(), 2);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowStateChanged {
+            handle: PlatformWindowHandle(1),
+            is_native_fullscreen: None,
+            is_minimized: Some(true),
+            is_app_hidden: None,
+            at,
+        });
+    h.brain.drain_all(at);
+    assert!(h.brain.take_pending_async_plans().is_empty());
+    assert_eq!(h.execute(old).await, []);
+    assert_eq!(h.execute(restore).await, []);
+    assert!(h.backend.is_hidden(PlatformWindowHandle(1)));
+    let show = h.last_unhide();
+    assert_eq!(show.handle, PlatformWindowHandle(2));
+    h.report_frame(&show, show.target_rect);
+    h.run_disable_queue().await;
+    let entries = h.coordinator.current_recovery_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].handle, PlatformWindowHandle(1));
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries), Some(entries));
+}
+
+#[tokio::test]
+async fn docking_queued_show_reclaimed_on_display_loss_before_disable() {
+    let mut h = queued_mac_restore().await;
+    let handle = PlatformWindowHandle(1);
+    let old = h.brain.take_pending_async_plans().remove(0);
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 3,
+            monitors: vec![],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert_eq!(h.execute(old).await, []);
+    assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0);
+    assert!(h.brain.take_pending_async_plans().is_empty());
+    assert!(h.brain.is_window_hidden(handle));
+    assert!(h.backend.is_hidden(handle));
+    change_other_work_area(&mut h, 4);
+    let mut restores = h.brain.take_pending_async_plans();
+    assert_eq!(restores.len(), 1);
+    assert_eq!(h.execute(restores.remove(0)).await, []);
+    let show = h.last_unhide();
+    assert_eq!((show.handle, show.topology_epoch), (handle, 4));
+    assert_eq!(h.coordinator.current_recovery_entries().len(), 1);
+    h.report_frame(&show, show.target_rect);
+    h.run_disable_queue().await;
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+}
+
+#[tokio::test]
+async fn docking_queued_show_survives_supersession_through_clamp() {
+    let mut h = queued_mac_restore().await;
+    let handle = PlatformWindowHandle(1);
+    let original = h.coordinator.current_recovery_entries();
+    assert_eq!(original.len(), 1);
+    let start = h.backend.dispatches().len();
+    let mut packets = h.brain.take_pending_async_plans();
+    assert_eq!(packets.len(), 1);
+    let first = packets[0].plan.show_and_move[0].clone();
+    assert!(first.unhide);
+    let deadline = |h: &L4Harness| match h.brain.geometry_fsm().state(handle) {
+        Some(GeometryState::Applying {
+            settle_deadline,
+            mismatch_count,
+            ..
+        }) => (*settle_deadline, *mismatch_count),
+        other => panic!("unexpected restore state: {other:?}"),
+    };
+    let initial = deadline(&h);
+    assert_eq!(initial, (h.clock.now().plus_millis(350), 0));
+    for epoch in [3, 4] {
+        h.clock.advance_ms(100);
+        change_other_work_area(&mut h, epoch);
+        packets.extend(h.brain.take_pending_async_plans());
+        assert_eq!(deadline(&h), initial);
+    }
+    h.brain
+        .expire_deadlines(h.clock.advance_us(initial.0.0 - h.clock.now().0));
+    packets.extend(h.brain.take_pending_async_plans());
+    let retry = deadline(&h);
+    assert_eq!(retry, (initial.0.plus_millis(350), 1));
+    change_other_work_area(&mut h, 5);
+    packets.extend(h.brain.take_pending_async_plans());
+    assert_eq!(deadline(&h), retry);
+    h.brain
+        .expire_deadlines(h.clock.advance_us(retry.0.0 - h.clock.now().0));
+    assert!(matches!(
+        h.brain.geometry_fsm().state(handle),
+        Some(GeometryState::Clamped { .. })
+    ));
+    packets.extend(h.brain.take_pending_async_plans());
+    change_other_work_area(&mut h, 6);
+    packets.extend(h.brain.take_pending_async_plans());
+    for packet in packets {
+        assert_eq!(h.execute(packet).await, []);
+    }
+    let restores: Vec<_> = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .skip(start)
+        .filter_map(|d| match d {
+            MockDispatch::ShowAndMove { ops, .. } => Some(ops),
+            _ => None,
+        })
+        .flatten()
+        .filter(|op| op.handle == handle)
+        .collect();
+    assert_eq!(restores.len(), 1);
+    let show = &restores[0];
+    assert!(show.unhide && show.tx_gen > first.tx_gen);
+    assert_eq!(show.topology_epoch, 6);
+    assert_eq!(show.target_rect, Rect::new(0, 0, 1920, 1080));
+    assert!(!h.backend.is_hidden(handle));
+    h.report_frame(&first, first.target_rect);
+    h.report_frame(show, Rect::new(1919, 1047, 1920, 1080));
+    h.run_disable_queue().await;
+    assert_eq!(h.coordinator.current_recovery_entries(), original);
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries), Some(original));
+    h.report_frame(show, show.target_rect);
+    h.run_disable_queue().await;
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    assert!(h.wal.latest().is_some_and(|d| d.payload.entries.is_empty()));
+    change_other_work_area(&mut h, 7);
+    assert!(!h.pending_moves().iter().any(|op| op.handle == handle));
+    h.brain.world().assert_invariants(true, true);
+}
+
 #[test]
 fn docking_zero_displays_does_not_park_against_a_virtual_fallback() {
     let mut h = L4Harness::new("config-version = 2", TargetProfile::MacOs, false);
@@ -13358,9 +13658,8 @@ persistent-workspaces = ['1', '2']
                 Arc::clone(&coord2).confirm_show_async(receipt).await;
             }
             aero_daemon::PendingCoordinatorOp::ExecutePlan(pkt) => {
-                let _ = Arc::clone(&coord2)
-                    .execute_plan_async(pkt.plan, pkt.monitors, pkt.now_ms)
-                    .await;
+                // Preserve the worker's Stage A claim when replaying the FIFO.
+                let _ = Arc::clone(&coord2).execute_packet_async(*pkt).await;
             }
             aero_daemon::PendingCoordinatorOp::RemapHandle(remap) => {
                 Arc::clone(&coord2)

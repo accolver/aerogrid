@@ -201,6 +201,7 @@ pub(super) struct GnomePointerOrigin {
 /// Outbound plan queued for async Tokio `PlanCoordinator::execute_packet_async`.
 #[derive(Debug, Clone)]
 pub struct DispatchedPlanPacket {
+    pub(crate) mac_shows: BTreeMap<PlatformWindowHandle, Arc<AtomicBool>>,
     pub(crate) x11_retry: bool,
     pub(crate) gnome_epoch: Option<u64>,
     /// Distinguish pre-Hello GNOME from backends without stream epochs.
@@ -484,6 +485,12 @@ impl X11Retry {
     }
 }
 
+/// Exactly one of Stage A and a successor solve can claim an unstarted restore.
+struct QueuedMacShow {
+    claimed: Arc<AtomicBool>,
+    park: MacPark,
+}
+
 struct MacPark {
     transfer_deadline: SimInstant,
     held: bool,
@@ -627,6 +634,7 @@ pub struct DaemonBrain {
     pub(super) handle_last_plan_id: BTreeMap<PlatformWindowHandle, u64>,
     experimental_minimize: bool,
     mac_parks: BTreeMap<PlatformWindowHandle, MacPark>,
+    queued_mac_shows: BTreeMap<PlatformWindowHandle, QueuedMacShow>,
     mac_geometry_generation: BTreeMap<PlatformWindowHandle, (u64, u64)>,
     /// Fired `[[on-window-detected]]` callback indices per window (for 500ms title-hydration gate).
     pub(super) fired_window_callbacks: BTreeMap<WindowId, BTreeSet<usize>>,
@@ -760,6 +768,7 @@ impl DaemonBrain {
             handle_last_plan_id: BTreeMap::new(),
             experimental_minimize: false,
             mac_parks: BTreeMap::new(),
+            queued_mac_shows: BTreeMap::new(),
             mac_geometry_generation: BTreeMap::new(),
             fired_window_callbacks: BTreeMap::new(),
             lock_frozen_handles: BTreeSet::new(),
@@ -2521,6 +2530,7 @@ impl DaemonBrain {
         if self.mac_without_display() {
             // An empty diff won't supersede a queued Stage A or focus packet.
             // Keep park ownership and rollback bookkeeping for in-flight WAL writes.
+            self.reclaim_mac_shows();
             self.plan_id = self.plan_id.saturating_add(1);
             self.coordinator.mark_latest_plan_id(self.plan_id);
             self.pending_warp_pointer = None;
@@ -2713,6 +2723,7 @@ impl DaemonBrain {
     }
 
     fn forget_non_corner(&mut self, handle: PlatformWindowHandle) {
+        self.take_mac_show(handle);
         let retiring = !self.enabled && self.gnome_retries.obligations.contains_key(&handle);
         let frozen = self.enabled
             && self.async_gnome()
@@ -2941,7 +2952,12 @@ impl DaemonBrain {
         {
             return;
         }
-        let was_hidden = self.hidden_handles.remove(&old_handle);
+        // The old packet precedes the WAL remap in the coordinator FIFO. Move
+        // its unclaimed park with the tab, then solve after queuing the remap.
+        let queued = self.take_mac_show(old_handle);
+        let renew_mac = queued.is_some();
+        let was_hidden = self.hidden_handles.remove(&old_handle) || renew_mac;
+        self.take_mac_show(new_handle);
         if self.gnome_retries.obligations.remove(&old_handle).is_some()
             && self.world.window_by_handle(new_handle).is_some_and(|wk| {
                 let win = &self.world.windows()[wk];
@@ -2965,7 +2981,7 @@ impl DaemonBrain {
                 .insert(new_handle, PendingGnomeHide::Interrupted);
         }
         self.mac_parks.remove(&new_handle);
-        if let Some(mut park) = self.mac_parks.remove(&old_handle) {
+        if let Some(mut park) = self.mac_parks.remove(&old_handle).or(queued) {
             park.op.handle = new_handle;
             self.mac_parks.insert(new_handle, park);
         }
@@ -3004,7 +3020,10 @@ impl DaemonBrain {
         if let Some(floating) = self.last_dispatched_floating.remove(&old_handle) {
             self.last_dispatched_floating.insert(new_handle, floating);
         }
-        if self.last_dispatched_focus == Some(old_handle) {
+        if renew_mac {
+            // Superseding the packet also cancels focus, possibly for a sibling.
+            self.last_dispatched_focus = None;
+        } else if self.last_dispatched_focus == Some(old_handle) {
             self.last_dispatched_focus = Some(new_handle);
         }
         if self.last_observed_native_focus == Some(old_handle) {
@@ -3089,7 +3108,9 @@ impl DaemonBrain {
                     now_ms,
                 }));
         }
-        if renew_gnome {
+        if renew_mac && !self.enabled {
+            self.emit_enable_off_unhide_plan();
+        } else if renew_gnome || renew_mac {
             self.emit_layout_plan();
         }
         self.sync_ewmh_desktops();
@@ -3242,6 +3263,12 @@ impl DaemonBrain {
             .unwrap_or(self.world.global_focus().workspace);
         let cur_placement = self.world.windows()[wk].placement();
 
+        if is_native_fullscreen == Some(true)
+            || is_minimized == Some(true)
+            || is_app_hidden == Some(true)
+        {
+            self.take_mac_show(handle);
+        }
         if is_native_fullscreen == Some(true) {
             // Idempotent when already `NativeFullscreen` (prevents follow-up OS event from
             // clobbering `restore_to` after `RpcResult`, `C1`).
@@ -4089,6 +4116,10 @@ impl DaemonBrain {
                 new_handle,
             } => {
                 self.handle_window_remapped(old_handle, new_handle);
+                if self.queued_mac_shows.contains_key(&new_handle) {
+                    // The replacement already owns the new generation.
+                    return;
+                }
                 // Transition interrupted `Applying` geometry FSM cleanly to `Idle` (`TDD.md §6.3 B`, `H5`)
                 // and invalidate `last_dispatched_rects` so the next layout pass re-applies `new_handle`.
                 let tol = self.tolerance_for_handle(Some(new_handle));
@@ -4581,6 +4612,7 @@ impl DaemonBrain {
         }
         self.mac_move = None;
         self.world.set_window_user_manipulating(wk, true);
+        self.take_mac_show(handle);
         self.gnome_retries.pointer_generation += 1;
         if self.profile == TargetProfile::LinuxX11 {
             self.pending_native_shows.remove(&handle);
@@ -5813,6 +5845,54 @@ impl DaemonBrain {
         }
     }
 
+    fn take_mac_show(&mut self, handle: PlatformWindowHandle) -> Option<MacPark> {
+        let queued = self.queued_mac_shows.remove(&handle)?;
+        (!queued.claimed.swap(true, Ordering::AcqRel)).then_some(queued.park)
+    }
+
+    fn reclaim_mac_shows(&mut self) {
+        for (handle, queued) in std::mem::take(&mut self.queued_mac_shows) {
+            if !queued.claimed.swap(true, Ordering::AcqRel) {
+                self.hidden_handles.insert(handle);
+                self.mac_parks.insert(handle, queued.park);
+            }
+        }
+    }
+
+    fn carry_mac_shows(&mut self, diff: &mut LayoutDiffBatch) -> bool {
+        let mut carried = false;
+        // A real move (including the 350ms retry) already has a new generation.
+        for op in &mut diff.show_and_move {
+            if let Some(park) = self.take_mac_show(op.handle) {
+                op.unhide = true;
+                self.mac_parks.insert(op.handle, park);
+                carried = true;
+            }
+        }
+        for op in diff.mac_replacements.drain(..) {
+            if let Some(park) = self.take_mac_show(op.handle) {
+                if self.geometry_fsm.transfer_queued_show(&op) {
+                    self.mac_parks.insert(op.handle, park);
+                    diff.show_and_move.push(op);
+                    carried = true;
+                }
+            }
+        }
+        carried
+    }
+
+    fn needs_show_epoch_refresh(&self, diff: &LayoutDiffBatch) -> bool {
+        diff.mac_replacements.iter().any(|op| {
+            self.mac_geometry_generation
+                .get(&op.handle)
+                .is_some_and(|&(_, epoch)| epoch != self.topology_epoch)
+        }) || diff.retry_shows.iter().any(|(_, op)| {
+            self.pending_native_shows
+                .get(&op.handle)
+                .is_some_and(|&(_, epoch)| epoch != self.topology_epoch)
+        })
+    }
+
     fn emit_layout_plan_inner(&mut self, retry_hide: bool) {
         if !self.enabled || (self.async_gnome() && self.gnome_retry_frozen()) {
             return;
@@ -5841,17 +5921,15 @@ impl DaemonBrain {
             .window
             .and_then(|wk| self.world.windows().get(wk))
             .and_then(aero_core::WindowNode::platform_handle);
+        let mut carried_mac = false;
         if retry_hide
             || !diff.show_and_move.is_empty()
             || !diff.hides.is_empty()
             || desired_focus != self.last_dispatched_focus
             || self.pending_warp_pointer.is_some()
-            || diff.retry_shows.iter().any(|(_, op)| {
-                self.pending_native_shows
-                    .get(&op.handle)
-                    .is_some_and(|&(_, epoch)| epoch != self.topology_epoch)
-            })
+            || self.needs_show_epoch_refresh(&diff)
         {
+            carried_mac = !self.queued_mac_shows.is_empty() && self.carry_mac_shows(&mut diff);
             for (op, entry) in diff.carry_hides.drain(..) {
                 self.geometry_fsm.on_hide(op.handle, tx_gen);
                 if diff.suppress_focus_from_hiding.len() < 8 {
@@ -5870,6 +5948,7 @@ impl DaemonBrain {
         let focus_op = if desired_focus.is_some_and(|h| diff.held_transfers.contains(&h)) {
             None
         } else if desired_focus != self.last_dispatched_focus
+            || carried_mac
             || !diff.hides.is_empty()
             || diff
                 .show_and_move
@@ -6248,7 +6327,12 @@ impl DaemonBrain {
                         continue;
                     }
                 }
-                if changed || retry {
+                let queued_mac = !changed
+                    && self
+                        .queued_mac_shows
+                        .get(&handle)
+                        .is_some_and(|show| !show.claimed.load(Ordering::Acquire));
+                if changed || retry || queued_mac {
                     let request = SetFrameRequest {
                         handle,
                         tx_gen,
@@ -6263,13 +6347,15 @@ impl DaemonBrain {
                         handle,
                         tx_gen,
                         topology_epoch: self.topology_epoch,
-                        unhide: was_hidden || retry,
+                        unhide: was_hidden || retry || queued_mac,
                         target_rect,
                         is_floating,
                         is_native_fullscreen,
                         cross_dpi_move: false,
                     };
-                    if let Some(generation) = gnome_retry.filter(|_| !move_required) {
+                    if queued_mac {
+                        diff.mac_replacements.push(op);
+                    } else if let Some(generation) = gnome_retry.filter(|_| !move_required) {
                         // Only one copy can run. Keep its original geometry generation
                         // so a filtered duplicate cannot invalidate the real response.
                         if matches!(
@@ -6292,7 +6378,11 @@ impl DaemonBrain {
                         }
                     } else if !changed {
                         diff.retry_shows.push((Some(request), op));
-                    } else if self.geometry_fsm.prepare_set_frame(request) {
+                    } else if (was_hidden
+                        && self.profile == TargetProfile::MacOs
+                        && self.geometry_fsm.transfer_queued_show(&op))
+                        || self.geometry_fsm.prepare_set_frame(request)
+                    {
                         self.hidden_handles.remove(&handle);
                         self.last_dispatched_rects.insert(handle, target_rect);
                         self.last_dispatched_floating.insert(handle, is_floating);
@@ -6542,6 +6632,7 @@ impl DaemonBrain {
     }
 
     pub(super) fn emit_enable_off_unhide_plan(&mut self) {
+        self.reclaim_mac_shows();
         if self.mac_without_display() {
             return;
         }
@@ -6828,11 +6919,22 @@ impl DaemonBrain {
         self.plan_id = plan.plan_id;
         self.coordinator.mark_latest_plan_id(plan.plan_id);
         self.record_mac_generations(&plan);
+        self.queued_mac_shows.clear();
+        let mut mac_shows = BTreeMap::new();
         for op in &plan.show_and_move {
             if self.async_gnome() && self.enabled && op.unhide {
                 self.gnome_retries.restore.insert(op.handle, op.tx_gen);
             }
-            self.mac_parks.remove(&op.handle);
+            if let Some(mut park) = self.mac_parks.remove(&op.handle) {
+                if op.unhide && !self.sync_plan_execution {
+                    park.pending = false;
+                    park.held = false;
+                    let claimed = Arc::new(AtomicBool::new(false));
+                    mac_shows.insert(op.handle, Arc::clone(&claimed));
+                    self.queued_mac_shows
+                        .insert(op.handle, QueuedMacShow { claimed, park });
+                }
+            }
             self.pending_x11_hides.remove(&op.handle);
             self.handle_last_plan_id.insert(op.handle, plan.plan_id);
         }
@@ -6886,6 +6988,7 @@ impl DaemonBrain {
             self.pending_coordinator_ops
                 .push_back(PendingCoordinatorOp::ExecutePlan(Box::new(
                     DispatchedPlanPacket {
+                        mac_shows,
                         x11_retry: self.profile == TargetProfile::LinuxX11
                             && !plan.hides.is_empty()
                             && plan
@@ -7203,6 +7306,7 @@ enum FrameStepControl {
 
 #[derive(Default)]
 struct LayoutDiffBatch {
+    mac_replacements: Vec<WindowShowMoveOp>,
     gnome_shows: BTreeMap<PlatformWindowHandle, GnomeShowGuard>,
     held_transfers: Vec<PlatformWindowHandle>,
     carry_hides: Vec<(WindowHideOp, RecoveryEntry)>,
