@@ -170,6 +170,30 @@ def journal_generation(work, pid, expected, minimum):
     return None
 
 
+class WorkspaceJournal:
+    """Track the last accepted workspace journal across switches and rechecks."""
+
+    def __init__(self, work, pid, handles, kde):
+        self.work = work
+        self.pid = pid
+        self.handles = handles
+        self.kde = kde
+        self.hidden = False
+        self.generation = 0
+
+    def observe(self, hidden):
+        # KWin commits a fresh release proof on show; GNOME may prune in
+        # place. Only a successful observation consumes the transition.
+        advance = hidden != self.hidden and (hidden or self.kde)
+        generation = journal_generation(self.work, self.pid, self.handles if hidden else set(),
+                                        self.generation + int(advance))
+        if generation is None:
+            return False
+        self.hidden = hidden
+        self.generation = generation
+        return True
+
+
 def measure(work, manager, clients, cli, query, before, kde, checkpoints):
     proc = Path("/proc") / str(manager.pid)
     original = {w["id"]: w for w in before["windows"]}
@@ -177,7 +201,7 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints):
     handles = {(w["handle"], w["pid"]) for w in original.values()}
     logical = sorted((w["handle"], w["pid"], w["title"]) for w in original.values())
     seq = before["seq"]
-    wal_seq = -1
+    journal = WorkspaceJournal(work, manager.pid, handles, kde)
     probes = []
 
     def native(hidden, expected_focus=None):
@@ -209,19 +233,14 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints):
         raise TimeoutError(f"native hidden={hidden}, last frame={seq}")
 
     def verify(name, focused):
-        nonlocal wal_seq
-        # A show prunes the preceding hide's generation. Only hides must
-        # advance it. Read before any CLI probes can cause another layout.
+        # Read before any CLI probes can cause another layout.
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            expected = handles if name == "2" else set()
-            generation = journal_generation(work, manager.pid, expected, wal_seq + int(name == "2"))
-            if generation is not None:
-                wal_seq = generation
+            if journal.observe(hidden=name == "2"):
                 break
             time.sleep(0.005)
         else:
-            raise TimeoutError(f"workspace {name} journal after {wal_seq}")
+            raise TimeoutError(f"workspace {name} journal after {journal.generation}")
         if query("list-workspaces", "--focused", "--format", "%{workspace}") != name:
             raise RuntimeError("wrong logical workspace")
         if loaded and logical_windows(query) != logical:
@@ -249,7 +268,7 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints):
         raise RuntimeError("initial focus mismatch")
     for pair in range(102):
         for name in ("2", "1"):
-            checkpoints.update(pair=pair, workspace=int(name), previous_seq=seq, previous_wal=wal_seq)
+            checkpoints.update(pair=pair, workspace=int(name), previous_seq=seq, previous_wal=journal.generation)
             start, elapsed = timed([cli, "workspace", name])
             observed, focus = native(name == "2", initial_focus if name == "1" else None)
             if pre_mapped:
