@@ -498,6 +498,19 @@ def adopt(work, identities, children, query, kde, wait, *, chords=None):
     return before
 
 
+def journal_generation(work, pid, expected, minimum, *, exact=False):
+    journal = json.loads((work / "recovery.json").read_bytes())
+    entries = journal["entries"]
+    if exact and journal["daemon_pid"] == pid and journal["wal_seq"] > minimum:
+        raise RuntimeError(f"unexpected wal_seq {journal['wal_seq']}, expected {minimum}")
+    if (journal["daemon_pid"] == pid and journal["wal_seq"] >= minimum
+            and len(entries) == len(expected)
+            and {(e["handle"], e["pid"]) for e in entries} == expected
+            and all(e["hide_method"] == "WaylandMinimize" for e in entries)):
+        return journal["wal_seq"]
+    return None
+
+
 def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
             chords=None, shell_pid=None, dbus_owner=None):
     proc = Path("/proc") / str(manager.pid)
@@ -553,18 +566,10 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
         while time.monotonic() < deadline:
             if manager.poll() is not None or any(client.poll() is not None for client in clients):
                 raise RuntimeError("lost daemon or fixture")
-            journal = json.loads((work / "recovery.json").read_bytes())
-            entries = journal["entries"]
             expected = handles if name == "2" else set()
-            if exact_wal_seq and journal["daemon_pid"] == manager.pid and journal["wal_seq"] > expected_wal:
-                raise RuntimeError(f"unexpected wal_seq {journal['wal_seq']}, expected {expected_wal}")
-            seq_ok = (journal["wal_seq"] == expected_wal if exact_wal_seq
-                      else journal["wal_seq"] >= expected_wal)
-            if (journal["daemon_pid"] == manager.pid and seq_ok
-                    and len(entries) == len(expected)
-                    and {(e["handle"], e["pid"]) for e in entries} == expected
-                    and all(e["hide_method"] == "WaylandMinimize" for e in entries)):
-                wal_seq = journal["wal_seq"]
+            generation = journal_generation(work, manager.pid, expected, expected_wal, exact=exact_wal_seq)
+            if generation is not None:
+                wal_seq = generation
                 break
             time.sleep(0.005)
         else:
