@@ -227,6 +227,10 @@ def run(work, daemon, cli, fixture_cmd):
     report = work / "frames.json"
     socket = os.environ["AEROSPACE_SOCKET"]
     cfg = work / "aerospace.toml"
+    shortcut = kde and os.environ.get("AEROGRID_KWIN_SHORTCUT") == "1"
+    if shortcut:
+        from kwin_shortcut import private_owner
+        wait("private virtual KWin owns KGlobalAccel", lambda: private_owner(work), [])
     cfg.write_text("""config-version = 2
 persistent-workspaces = ['1', '2']
 default-root-container-orientation = 'horizontal'
@@ -237,7 +241,7 @@ outer.left = 8
 outer.right = 8
 outer.top = 8
 outer.bottom = 8
-""")
+""" + ("[mode.main.binding]\nctrl-alt-shift-9 = 'workspace 2'\n" if shortcut else ""))
 
     def query(*args):
         return subprocess.check_output(
@@ -373,7 +377,10 @@ outer.bottom = 8
             return
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
-            subscriber = subprocess.Popen([cli, "subscribe", "focused-workspace-changed"], stdout=out)
+            topics = ["focused-workspace-changed"]
+            if shortcut:
+                topics.append("binding-triggered")
+            subscriber = subprocess.Popen([cli, "subscribe", *topics], stdout=out)
         children.append(subscriber)
 
         def observed(name, offset=0):
@@ -442,8 +449,9 @@ outer.bottom = 8
             from kwin_reload import active, replace_script
             last_focus = wait("KWin native and CLI focus agree",
                               lambda: active(snapshot(), query, handles), children)
-        query("workspace", "2")
-        wait("workspace change event", lambda: observed("2"), children)
+        if not shortcut:
+            query("workspace", "2")
+            wait("workspace change event", lambda: observed("2"), children)
 
         def hidden(after_seq=None):
             nonlocal last_rehide_probe
@@ -477,7 +485,9 @@ outer.bottom = 8
 
         if kde:
             replace_script(work, wait, children, snapshot, hidden, query, events,
-                           before, last_focus, manager.pid)
+                           before, last_focus, manager.pid, shortcut)
+            if shortcut:
+                return
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
         if refresh:
