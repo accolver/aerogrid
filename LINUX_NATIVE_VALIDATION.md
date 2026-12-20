@@ -156,6 +156,14 @@ the same leg at 406 ms merged. With quarter-duration browser animations,
 an 84 ms press completing at 182 ms also merged. This supports sensitivity
 to browser animation at press time. The two default early cases still fail.
 
+The [independent Chrome 158 run at `327db48`](https://github.com/accolver/aerogrid/actions/runs/50622423129/job/156202834456)
+used a private Xvfb display without AeroGrid or a move handler. The caption
+control requested a native move and the late press transferred the document.
+Direct (86 ms) and early-held (84 ms) presses both emitted direction 8 at
+(1422, 21) and left the document on the source. At quarter animation duration
+the 85 ms press transferred it. Chrome can therefore request a window move
+without AeroGrid. This does not verify a managed merge or watchdog recovery.
+
 All eight `browser_properties.py` checks passed on `66e5a0b` with
 `-Walways::ResourceWarning` and no resource warnings. They cover shrinking
 titles, startup timeouts, cleanup, renderer identification and failure snapshots.
