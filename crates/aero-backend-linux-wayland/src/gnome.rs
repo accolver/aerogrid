@@ -197,6 +197,7 @@ struct GnomeSharedState {
     binding_replay: BindingReplay,
     foreground: Option<ForegroundBindings>,
     pending_rpcs: BTreeMap<u64, PendingRpc>,
+    last_pointer_query: Option<u64>,
     pending_restore: BTreeMap<u64, std_mpsc::SyncSender<RestoreSummary>>,
     configure_tracker: AsyncConfigureTracker,
     xwayland_handles: BTreeSet<PlatformWindowHandle>,
@@ -490,6 +491,37 @@ impl GnomeBackend {
         }
     }
 
+    fn submit_pointer_query(&self, epoch: u64, token: CommandToken, serialized: bool) -> bool {
+        let Ok(mut g) = self.shared.lock() else {
+            return false;
+        };
+        let Some((_, tx)) = g
+            .outbound
+            .as_ref()
+            .filter(|(current, _)| g.ready && *current == epoch)
+        else {
+            return false;
+        };
+        if g.pending_rpcs.contains_key(&token.0) {
+            return false;
+        }
+        let Ok(permit) = tx.clone().try_reserve_owned() else {
+            return false;
+        };
+        // The Brain serializes lazy moves. An older unanswered query timed
+        // out; retire it even if this stream stays connected indefinitely.
+        if serialized {
+            if let Some(old) = g.last_pointer_query.replace(token.0) {
+                if g.pending_rpcs.get(&old) == Some(&PendingRpc::Pointer) {
+                    g.pending_rpcs.remove(&old);
+                }
+            }
+        }
+        g.pending_rpcs.insert(token.0, PendingRpc::Pointer);
+        permit.send(DaemonToGnomeBridge::QueryPointer { token: token.0 });
+        true
+    }
+
     fn fail_rpc_disconnected(&self, token: CommandToken) {
         (self.event_sink)(PlatformEvent::RpcResult {
             token,
@@ -633,8 +665,40 @@ impl PlatformBackend for GnomeBackend {
         true
     }
 
-    fn dispatch_warp_pointer(&self, _plan_id: u64, point: Point) {
-        let _ = self.send_to_bridge(DaemonToGnomeBridge::WarpPointer { point });
+    fn dispatch_warp_pointer(&self, plan_id: u64, point: Point) {
+        self.dispatch_gnome_warp(
+            self.conn_epoch.load(Ordering::Acquire),
+            plan_id,
+            point,
+            &|| true,
+        );
+    }
+
+    fn dispatch_gnome_warp(
+        &self,
+        epoch: u64,
+        _plan_id: u64,
+        point: Point,
+        admit: &dyn Fn() -> bool,
+    ) -> bool {
+        let Ok(g) = self.shared.lock() else {
+            return false;
+        };
+        let Some((_, tx)) = g
+            .outbound
+            .as_ref()
+            .filter(|(current, _)| g.ready && *current == epoch)
+        else {
+            return false;
+        };
+        let Ok(permit) = tx.clone().try_reserve_owned() else {
+            return false;
+        };
+        if !admit() {
+            return false;
+        }
+        permit.send(DaemonToGnomeBridge::WarpPointer { point });
+        true
     }
 
     fn set_active_bindings_async(
@@ -778,28 +842,13 @@ impl PlatformBackend for GnomeBackend {
     }
 
     fn query_pointer_position_async(&self, token: CommandToken) {
-        let sent = {
-            let mut g = match self.shared.lock() {
-                Ok(guard) => guard,
-                Err(p) => p.into_inner(),
-            };
-            if let Some((_, tx)) = &g.outbound {
-                if tx
-                    .try_send(DaemonToGnomeBridge::QueryPointer { token: token.0 })
-                    .is_ok()
-                {
-                    g.pending_rpcs.insert(token.0, PendingRpc::Pointer);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if !sent {
+        if !self.submit_pointer_query(self.conn_epoch.load(Ordering::Acquire), token, false) {
             self.fail_rpc_disconnected(token);
         }
+    }
+
+    fn query_gnome_pointer(&self, epoch: u64, token: CommandToken) -> bool {
+        self.submit_pointer_query(epoch, token, true)
     }
 
     fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp) {
@@ -1308,6 +1357,7 @@ impl Drop for GnomeClientLease {
             g.ready = false;
             g.configure_tracker.clear();
             g.pending_restore.clear();
+            g.last_pointer_query = None;
             g.foreground = None;
             g.binding_replay.revoke();
             g.binding_replay = BindingReplay::default();

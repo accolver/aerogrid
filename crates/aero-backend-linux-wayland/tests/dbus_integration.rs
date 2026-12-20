@@ -443,6 +443,9 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
+    let point = aero_platform::Point::new(137, 9);
+    assert!(!backend.query_gnome_pointer(1, aero_platform::CommandToken(137)));
+    assert!(!backend.dispatch_gnome_warp(1, 1, point, &|| panic!("not ready")));
     let hello = GnomeBridgeToDaemon::Hello {
         protocol_version: 1,
         gnome_shell_version: "50.0".to_owned(),
@@ -566,6 +569,19 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
         replayed[1],
         DaemonToGnomeBridge::SetBindings { .. }
     ));
+
+    assert!(!backend.dispatch_gnome_warp(2, 2, point, &|| panic!("wrong epoch")));
+    assert!(!backend.dispatch_gnome_warp(1, 2, aero_platform::Point::new(9, 9), &|| false));
+    assert!(backend.dispatch_gnome_warp(1, 3, point, &|| true));
+    let mut warp = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut warp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&warp).unwrap(),
+        DaemonToGnomeBridge::WarpPointer { point }
+    );
 
     // Dispatch `ShowAndMove` with `is_native_fullscreen: true` and `HideAndFocus`.
     backend.dispatch_show_and_move(
@@ -943,6 +959,47 @@ except (BrokenPipeError, ConnectionResetError):
     assert!(!backend.dispatch_gnome_show(1, 118, restore(), true, &|| true));
     assert!(!backend.dispatch_gnome_hide(1, 118, vec![], None, &|| true));
     assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_warp(1, 137, point, &|| panic!("old stream")));
+    assert!(!backend.query_gnome_pointer(1, aero_platform::CommandToken(137)));
+    backend.query_pointer_position_async(aero_platform::CommandToken(140));
+    assert_eq!(
+        read_command(&mut replacement).await,
+        DaemonToGnomeBridge::QueryPointer { token: 140 }
+    );
+    assert!(backend.query_gnome_pointer(3, aero_platform::CommandToken(138)));
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::QueryPointer { token: 138 }
+    );
+    // Lane 2 serializes lazy moves. A newer query means the previous RPC expired.
+    assert!(backend.query_gnome_pointer(3, aero_platform::CommandToken(139)));
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::QueryPointer { token: 139 }
+    );
+    for token in [138, 140, 139] {
+        replacement.get_mut().write_all(format!("{{\"type\":\"PointerPosition\",\"token\":{token},\"point\":{{\"x\":4,\"y\":5}}}}\n").as_bytes()).await.unwrap();
+    }
+    let answered = |id| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::RpcResult {token, ..} if token.0 == id))
+    };
+    wait_until(Duration::from_secs(2), || answered(139)).await;
+    assert!(answered(140));
+    assert!(!answered(138));
     assert!(!backend.dispatch_gnome_hide(2, 118, vec![], None, &|| true));
     assert!(!backend.dispatch_gnome_show(3, 118, restore(), true, &|| false));
     assert!(backend.dispatch_gnome_show(3, 118, restore(), true, &admit));

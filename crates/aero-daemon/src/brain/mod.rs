@@ -92,6 +92,12 @@ pub struct PendingWalRemap {
 /// Strictly FIFO coordinator operation emitted by the Brain in async mode (`H2`, `M1`).
 #[derive(Debug, Clone)]
 pub enum PendingCoordinatorOp {
+    QueryGnomePointer {
+        epoch: u64,
+        plan_id: u64,
+        flushed: bool,
+        token: CommandToken,
+    },
     ConfirmDestroy(crate::coordinator::DestroyReceipt),
     ConfirmShow(crate::coordinator::ShowReceipt),
     ExecutePlan(Box<DispatchedPlanPacket>),
@@ -164,10 +170,20 @@ pub(crate) struct GnomeShowGuard {
     pub move_required: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GnomePointerOrigin {
+    epoch: u64,
+    plan_id: u64,
+    topology: u64,
+    generation: u64,
+}
+
 /// Outbound plan queued for async Tokio `PlanCoordinator::execute_packet_async`.
 #[derive(Debug, Clone)]
 pub struct DispatchedPlanPacket {
     pub(crate) gnome_epoch: Option<u64>,
+    /// Distinguish pre-Hello GNOME from backends without stream epochs.
+    pub(crate) requires_gnome_hello: bool,
     pub(crate) restore_only: bool,
     pub(crate) gnome_shows: BTreeMap<PlatformWindowHandle, GnomeShowGuard>,
     pub plan: DesiredLayoutPlan,
@@ -218,6 +234,7 @@ pub(super) enum PendingRpcKind {
     QueryPointerForMoveMouse {
         target: aero_cli_args::MouseTarget,
         fail_if_noop: bool,
+        gnome_origin: Option<GnomePointerOrigin>,
     },
     FetchTitlesThenResume {
         cmd: CmdArgs,
@@ -420,6 +437,7 @@ enum GnomeRestore {
 
 #[derive(Default)]
 struct GnomeHideRetries {
+    pointer_generation: u64,
     epoch: Option<u64>,
     /// Preserve lifetime-checked responsibility even when an enabled refresh
     /// is immediately superseded by disable before its layout can run.
@@ -794,6 +812,9 @@ impl DaemonBrain {
     /// A lock or epoch boundary can produce an empty diff. Supersede the
     /// coordinator's authorization even when no replacement packet follows.
     fn fence_gnome_hides(&mut self) {
+        self.pending_warp_pointer = None;
+        self.bg_pointer_moved = None;
+        self.last_pointer_pos = None;
         self.plan_id = self.plan_id.saturating_add(1);
         self.coordinator.mark_latest_plan_id(self.plan_id);
         self.plan_hidden_handles.clear();
@@ -1912,10 +1933,15 @@ impl DaemonBrain {
 
     fn handle_session_unlocked(&mut self, at: SimInstant) {
         self.advance_now(at);
+        if self.async_gnome() && !self.gnome_retries.locked {
+            self.handle_session_locked(self.now);
+        }
         self.gnome_retries.locked = false;
         // Request a full OS refresh first and hold `lock_frozen` for the 1.5s unlock settle grace
         // so reappearing windows restore before `Dead` tombstones are pruned (`TDD.md §6.4`).
-        self.unlock_prune_deadline = Some(at.saturating_add_us(PENDING_TRANSITION_TIMEOUT_US));
+        let grace_start = if self.async_gnome() { self.now } else { at };
+        self.unlock_prune_deadline =
+            Some(grace_start.saturating_add_us(PENDING_TRANSITION_TIMEOUT_US));
         self.backend.request_full_refresh(self.topology_epoch);
         self.emit_layout_plan();
     }
@@ -2732,6 +2758,9 @@ impl DaemonBrain {
         let prev_focus = self.world.global_focus().window;
         let prev_mon = self.world.workspaces()[self.world.global_focus().workspace].monitor();
         if self.world.focus_window(wk, false) {
+            if effective_click || prev_focus != Some(wk) {
+                self.gnome_retries.pointer_generation += 1;
+            }
             self.last_dispatched_focus = Some(h);
             let new_focus = self.world.global_focus().window;
             let new_mon = self.world.workspaces()[self.world.global_focus().workspace].monitor();
@@ -3864,6 +3893,7 @@ impl DaemonBrain {
             return;
         }
         self.world.set_window_user_manipulating(wk, true);
+        self.gnome_retries.pointer_generation += 1;
         self.pending_x11_shows.remove(&handle);
         if self
             .active_user_drag
@@ -4439,12 +4469,13 @@ impl DaemonBrain {
             }
             CmdStepOutcome::Suspend {
                 token,
-                kind,
+                mut kind,
                 pid_hint,
             } => {
                 // Flush accumulated layout diff BEFORE suspending (`TDD.md §6.2.2`).
                 self.emit_layout_plan();
                 self.publish_state_diff_events();
+                self.queue_pointer_query(&mut kind, token);
                 tx.suspended = Some(SuspendedRpc {
                     token,
                     kind,
@@ -4453,6 +4484,25 @@ impl DaemonBrain {
                 });
                 FrameStepControl::Suspended
             }
+        }
+    }
+
+    fn queue_pointer_query(&mut self, kind: &mut PendingRpcKind, token: CommandToken) {
+        // A focus hook's own layout flush is not a superseding command.
+        if let PendingRpcKind::QueryPointerForMoveMouse {
+            gnome_origin: Some(origin),
+            ..
+        } = kind
+        {
+            let flushed = origin.plan_id != self.plan_id;
+            origin.plan_id = self.plan_id;
+            self.pending_coordinator_ops
+                .push_back(PendingCoordinatorOp::QueryGnomePointer {
+                    epoch: origin.epoch,
+                    plan_id: origin.plan_id,
+                    flushed,
+                    token,
+                });
         }
     }
 
@@ -4605,6 +4655,20 @@ impl DaemonBrain {
         self.active_tx = Some(tx);
     }
 
+    fn gnome_pointer_origin(&self) -> Option<GnomePointerOrigin> {
+        self.gnome_retries
+            .epoch
+            .filter(|_| {
+                self.async_gnome() && !self.gnome_retry_frozen() && self.active_user_drag.is_none()
+            })
+            .map(|epoch| GnomePointerOrigin {
+                epoch,
+                plan_id: self.plan_id,
+                topology: self.topology_epoch,
+                generation: self.gnome_retries.pointer_generation,
+            })
+    }
+
     fn apply_rpc_payload(
         &mut self,
         tx: &mut ActiveTransaction,
@@ -4653,10 +4717,17 @@ impl DaemonBrain {
                 PendingRpcKind::QueryPointerForMoveMouse {
                     target,
                     fail_if_noop,
+                    gnome_origin,
                 },
                 Ok(RpcPayload::PointerPosition(pt)),
             ) => {
-                self.last_pointer_pos = Some(pt);
+                if self.async_gnome()
+                    && (gnome_origin.is_none() || gnome_origin != self.gnome_pointer_origin())
+                {
+                    record_cmd_output(tx, ExitCode::Error.as_i32(), "", "Pointer query superseded");
+                    return;
+                }
+                self.last_pointer_pos = (!self.async_gnome()).then_some(pt);
                 let (code, err) =
                     self.apply_move_mouse_with_pointer(target, fail_if_noop, Some(pt));
                 record_cmd_output(tx, code, "", &err);
@@ -5039,7 +5110,8 @@ impl DaemonBrain {
 
         let warp_pointer = self.pending_warp_pointer.take();
         if let Some(p) = warp_pointer {
-            self.last_pointer_pos = Some(p);
+            // Admission can still fail; only a new observation can locate the pointer.
+            self.last_pointer_pos = (!self.async_gnome()).then_some(p);
         }
         if !diff.show_and_move.is_empty()
             || !diff.hides.is_empty()
@@ -5813,9 +5885,7 @@ impl DaemonBrain {
             }
             self.plan_hidden_handles.insert(plan.plan_id, handles);
             while self.plan_hidden_handles.len() > 64 {
-                if let Some(&oldest) = self.plan_hidden_handles.keys().next() {
-                    let _ = self.plan_hidden_handles.remove(&oldest);
-                }
+                self.plan_hidden_handles.pop_first();
             }
         }
         let monitors = self.wal_monitor_entries();
@@ -5833,6 +5903,7 @@ impl DaemonBrain {
                 .push_back(PendingCoordinatorOp::ExecutePlan(Box::new(
                     DispatchedPlanPacket {
                         gnome_epoch: self.gnome_retries.epoch,
+                        requires_gnome_hello: self.async_gnome(),
                         restore_only: !self.enabled,
                         gnome_shows,
                         plan,

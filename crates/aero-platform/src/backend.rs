@@ -654,6 +654,16 @@ pub trait PlatformBackend: Send + Sync {
     ) -> bool {
         false
     }
+    /// Reserve on the originating ready sender before invoking `admit`.
+    fn dispatch_gnome_warp(
+        &self,
+        _epoch: u64,
+        _plan_id: u64,
+        _point: Point,
+        _admit: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
     /// Preserve the originating X11 lifetime across asynchronous dispatch.
     fn dispatch_show_with_lifetimes(
         &self,
@@ -720,6 +730,10 @@ pub trait PlatformBackend: Send + Sync {
     fn fetch_window_titles_async(&self, token: CommandToken, handles: Vec<PlatformWindowHandle>);
     fn dump_window_debug_info_async(&self, token: CommandToken, handle: PlatformWindowHandle);
     fn query_pointer_position_async(&self, token: CommandToken);
+    /// Register the RPC only on the ready stream that originated the command.
+    fn query_gnome_pointer(&self, _epoch: u64, _token: CommandToken) -> bool {
+        false
+    }
     fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp);
     fn set_login_item_async(&self, token: CommandToken, enabled: bool);
     fn set_native_window_state_async(
@@ -854,6 +868,7 @@ pub mod mock {
         capabilities: BackendCapabilities,
         state: Mutex<MockState>,
         before_show: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        before_warp: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl std::fmt::Debug for MockPlatformBackend {
@@ -865,6 +880,11 @@ pub mod mock {
     }
 
     impl MockPlatformBackend {
+        pub fn before_next_gnome_warp(&self, hook: impl FnOnce() + Send + 'static) {
+            if let Ok(mut slot) = self.before_warp.lock() {
+                *slot = Some(Box::new(hook));
+            }
+        }
         pub fn before_next_gnome_show(&self, hook: impl FnOnce() + Send + 'static) {
             if let Ok(mut slot) = self.before_show.lock() {
                 *slot = Some(Box::new(hook));
@@ -885,6 +905,7 @@ pub mod mock {
                 capabilities,
                 state: Mutex::new(MockState::default()),
                 before_show: Mutex::new(None),
+                before_warp: Mutex::new(None),
             }
         }
 
@@ -1031,6 +1052,34 @@ pub mod mock {
             }
         }
 
+        fn dispatch_gnome_warp(
+            &self,
+            epoch: u64,
+            plan_id: u64,
+            point: Point,
+            admit: &dyn Fn() -> bool,
+        ) -> bool {
+            if let Some(hook) = self
+                .before_warp
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                hook();
+            }
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            if state.gnome_queue_full || state.gnome_epoch.is_some_and(|e| e != epoch) || !admit() {
+                return false;
+            }
+            state.pointer = point;
+            state
+                .dispatches
+                .push(MockDispatch::WarpPointer { plan_id, point });
+            true
+        }
+
         fn dispatch_warp_pointer(&self, plan_id: u64, point: Point) {
             if let Ok(mut guard) = self.state.lock() {
                 guard.pointer = point;
@@ -1096,6 +1145,17 @@ pub mod mock {
                     .dispatches
                     .push(MockDispatch::DumpDebugInfo { token, handle });
             }
+        }
+
+        fn query_gnome_pointer(&self, epoch: u64, token: CommandToken) -> bool {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            if state.gnome_queue_full || state.gnome_epoch != Some(epoch) {
+                return false;
+            }
+            state.dispatches.push(MockDispatch::QueryPointer { token });
+            true
         }
 
         fn query_pointer_position_async(&self, token: CommandToken) {
