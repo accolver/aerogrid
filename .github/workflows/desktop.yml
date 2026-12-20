@@ -33,7 +33,10 @@ jobs:
       - name: Check recorded reconnect geometry
         run: python3 -B tests/e2e/macos/test_unplug.py
       - name: Compile and verify the Cocoa fixture (no Accessibility grant)
-        run: bash tests/e2e/macos/build_fixture.sh "$RUNNER_TEMP"
+        run: |
+          bash tests/e2e/macos/build_fixture.sh "$RUNNER_TEMP/single"
+          bash tests/e2e/macos/build_fixture.sh "$RUNNER_TEMP/multi" --multi
+          python3 -B tests/e2e/macos/check_rejection.py "$RUNNER_TEMP" single
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
@@ -41,7 +44,7 @@ jobs:
         run: |
           cargo build --locked -p aero-backend-macos --example observe_fixture
           python3 -B tests/e2e/macos/hosted.py \
-            "$RUNNER_TEMP/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" target/debug/examples/observe_fixture
+            "$RUNNER_TEMP/single/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" target/debug/examples/observe_fixture
       - name: Exercise real journal ENOSPC on an isolated disk image
         run: bash tests/e2e/macos/wal_enospc.sh
   wayland:

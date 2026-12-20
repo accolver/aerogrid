@@ -9,9 +9,16 @@ final class MultiFixture: NSObject, NSApplicationDelegate {
     private let prompt = URL(fileURLWithPath: CommandLine.arguments[1])
         .deletingLastPathComponent().appendingPathComponent("prompt")
 
+    private static func validateLaunch(_ displays: [NSScreen]) {
+        guard CommandLine.arguments.count == 2, displays.count == 3 else {
+            FileHandle.standardError.write(Data("Fixture requires 3 screen(s) and a report path\n".utf8))
+            exit(2)
+        }
+    }
+
     static func main() {
         let app = NSApplication.shared
-        guard CommandLine.arguments.count == 2, NSScreen.screens.count == 3 else { exit(2) }
+        validateLaunch(NSScreen.screens)
         if CommandLine.arguments[1] == "--empty-desktop" {
             guard let rows = CGWindowListCopyWindowInfo(
                 [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
@@ -26,7 +33,9 @@ final class MultiFixture: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let first = screens()[0].visibleFrame
+        let ordered = screens()
+        Self.validateLaunch(ordered)
+        let first = ordered[0].visibleFrame
         for i in 0..<2 {
             let window = NSWindow(
                 contentRect: NSRect(x: first.minX + 40, y: first.minY + 60, width: 320, height: 240),

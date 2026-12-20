@@ -188,8 +188,14 @@ extended displays in advance and keep them connected throughout the run.
 Start with the laptop on the left, then repeat with another screen on the
 left, one above and an external primary. Record the actual AppKit coordinates.
 Use a mix of Retina and 1× screens to check scaling.
+For #51, reject the single-screen fixture first. In the same login, require
+the subsequent multi-screen run to start without a restoration prompt.
 
 ```bash
+stage=$(mktemp -d)
+bash tests/e2e/macos/build_fixture.sh "$stage/single"
+bash tests/e2e/macos/build_fixture.sh "$stage/multi" --multi
+python3 -B tests/e2e/macos/check_rejection.py "$stage" multi
 AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi
 ```
 
