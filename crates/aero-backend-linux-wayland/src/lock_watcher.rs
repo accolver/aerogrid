@@ -103,6 +103,48 @@ impl LockStateEmitter {
     }
 }
 
+// zbus's default blocking connect can outlive cancellation and prevent
+// runtime teardown if an optional bus stops accepting connections.
+async fn optional_bus(address: zbus::Address) -> Option<Connection> {
+    let stream = tokio::net::UnixStream::connect(crate::unix_bus_path(&address)?)
+        .await
+        .ok()?;
+    let conn = zbus::connection::Builder::unix_stream(stream)
+        .build()
+        .await
+        .ok()?;
+    if address
+        .guid()
+        .is_some_and(|guid| guid != conn.server_guid().inner())
+    {
+        return None;
+    }
+    Some(conn)
+}
+
+/// X11 has no required D-Bus connection. Poll both independent watches in
+/// one task so a mask transition and its synchronous callback cannot be
+/// overtaken by the other source. Dropping this future stops both watches.
+pub async fn watch_x11_session(emitter: LockStateEmitter) {
+    let session = emitter.clone();
+    tokio::join!(
+        async move {
+            if let Ok(address) = zbus::Address::session() {
+                if let Some(conn) = optional_bus(address).await {
+                    let _ = watch_session_screensaver(conn, session).await;
+                }
+            }
+        },
+        async move {
+            if let Ok(address) = zbus::Address::system() {
+                if let Some(conn) = optional_bus(address).await {
+                    let _ = watch_login1_system_bus(conn, emitter).await;
+                }
+            }
+        }
+    );
+}
+
 /// Spawns session-bus (`org.gnome.ScreenSaver` + `org.freedesktop.ScreenSaver`) and best-effort
 /// system-bus (`org.freedesktop.login1`) lock/sleep watcher tasks on the current Tokio runtime.
 pub fn spawn_lock_watchers(

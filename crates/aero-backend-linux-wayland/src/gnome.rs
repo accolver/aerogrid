@@ -278,21 +278,8 @@ struct RecoveryBus {
 
 impl RecoveryBus {
     fn new(address: &zbus::Address, conn: &Connection) -> Option<Self> {
-        use zbus::address::{Transport, transport::UnixSocket};
-        let Transport::Unix(unix) = address.transport() else {
-            return None;
-        };
-        let path = match unix.path() {
-            UnixSocket::File(path) => path.clone(),
-            UnixSocket::Abstract(name) => {
-                let mut path = std::ffi::OsString::from("\0");
-                path.push(name);
-                PathBuf::from(path)
-            }
-            _ => return None,
-        };
         Some(Self {
-            path,
+            path: crate::unix_bus_path(address)?,
             guid: conn.server_guid().clone(),
         })
     }
