@@ -10,7 +10,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,63 +44,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, Value};
-use zbus::{Connection, Proxy, connection, interface};
+use zbus::{Proxy, interface};
 
-struct PrivateDbus {
-    _dir: tempfile::TempDir,
-    address: String,
-    child: Child,
-}
-
-impl PrivateDbus {
-    async fn start() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("session-bus.sock");
-        let address = format!("unix:path={}", sock.display());
-        let child = Command::new("dbus-daemon")
-            .args([
-                "--session",
-                "--nofork",
-                "--nopidfile",
-                &format!("--address={address}"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("dbus-daemon must be installed to run live Wayland D-Bus tests");
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !sock.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "dbus-daemon failed to bind {}",
-                sock.display()
-            );
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        Self {
-            _dir: dir,
-            address,
-            child,
-        }
-    }
-
-    async fn connect(&self) -> Connection {
-        connection::Builder::address(self.address.as_str())
-            .expect("valid D-Bus address")
-            .build()
-            .await
-            .expect("connect to private dbus-daemon")
-    }
-}
-
-impl Drop for PrivateDbus {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+mod support;
+use support::PrivateDbus;
 
 fn assert_gesture_order(events: &[PlatformEvent], alt: bool, same_tick: bool) {
     let mut trace = Vec::new();
@@ -261,7 +208,7 @@ async fn assert_retired(events: &mut tokio::sync::mpsc::Receiver<PlatformEvent>,
 async fn exercise_accept_pressure(address: &str) {
     use aero_platform::{CommandToken, RpcPayload};
     use rustix::process::{Resource, getrlimit, setrlimit};
-    let connect = || connection::Builder::address(address).unwrap().build();
+    let connect = || zbus::connection::Builder::address(address).unwrap().build();
     let shell = connect().await.unwrap();
     let name = "io.aerogrid.test.AcceptPressure";
     shell.request_name(name).await.unwrap();
@@ -1132,6 +1079,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     // 1. Initial `PollCommands(s)->s` carries monitors + 1 normal window + 1 `internal_window: true`
     //    overlay (which MUST be dropped by `classify_kde_wire_window`!).
     let init_req = KWinPollRequest {
+        batch_floor: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: 0,
         last_ack_seq: 0,
@@ -1244,6 +1192,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     // 2. TRUE concurrent Poll 1 + Poll 2 `&self` non-stealing supersession + `last_ack_seq`
     //    replay buffer verification (`R2-C3`, `R1-C4`, `R1-H8`)!
     let poll_req_json = serde_json::to_string(&KWinPollRequest {
+        batch_floor: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: resp.daemon_epoch,
         last_ack_seq: resp.seq,
@@ -1253,27 +1202,29 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     .unwrap();
     let p1_proxy = proxy.clone();
     let p1_json = poll_req_json.clone();
-    let poll1 = tokio::spawn(async move {
+    let mut poll1 = tokio::spawn(async move {
         p1_proxy
             .call::<_, _, String>("PollCommands", &(p1_json,))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
-
-    // Launch Poll 2 concurrently while Poll 1 is parked -> Poll 1 MUST immediately wake as
-    // `superseded: true` with ZERO commands (never stealing Poll 2's commands!)!
+    // Authentication can finish in either order. Wait for the superseded
+    // reply before dispatching a command to the remaining poll.
     let p2_proxy = proxy.clone();
     let p2_json = poll_req_json.clone();
-    let poll2 = tokio::spawn(async move {
+    let mut poll2 = tokio::spawn(async move {
         p2_proxy
             .call::<_, _, String>("PollCommands", &(p2_json,))
             .await
     });
-    let p1_res = tokio::time::timeout(Duration::from_millis(500), poll1)
-        .await
-        .expect("poll1 must wake immediately upon supersession by poll2")
-        .unwrap()
-        .expect("poll1 ok");
+    let (superseded, pending) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::select! {
+            reply = &mut poll1 => (reply, poll2),
+            reply = &mut poll2 => (reply, poll1),
+        }
+    })
+    .await
+    .expect("one poll must wake immediately upon supersession");
+    let p1_res = superseded.unwrap().expect("superseded poll");
     let p1_env: KWinPollResponse = serde_json::from_str(&p1_res).unwrap();
     assert!(p1_env.superseded, "poll1 MUST report superseded=true");
     assert!(
@@ -1299,7 +1250,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             raise: true,
         }),
     );
-    let p2_res = tokio::time::timeout(Duration::from_millis(500), poll2)
+    let p2_res = tokio::time::timeout(Duration::from_millis(500), pending)
         .await
         .expect("poll2 must wake immediately on command push")
         .unwrap()
@@ -1355,6 +1306,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
 
     // 3. `PushEventBatch(s)->b` delivers `WindowHidden` & `FocusApplied` cleanly.
     let batch = KWinEventBatchRequest {
+        batch_seq: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: resp.daemon_epoch,
         events: vec![
@@ -1493,6 +1445,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
         "retired snapshot reclaimed ownership"
     );
     let current = KWinPollRequest {
+        batch_floor: None,
         bridge_id: other.bridge_id.clone(),
         daemon_epoch: accepted.daemon_epoch,
         last_ack_seq: accepted.seq,
