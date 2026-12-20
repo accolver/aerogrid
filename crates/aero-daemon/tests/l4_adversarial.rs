@@ -5512,7 +5512,7 @@ async fn runtime_reload_config_dynamically_starts_and_stops_auto_reload_watcher(
     // 4. Chained `trigger-binding` (`esc = ['reload-config', 'mode main']`) runs off-Brain and switches mode!
     assert_eq!(send_ipc(&["mode", "re_enabled"]).await.exit_code, 0);
     atomic_write(
-        "config-version = 2\nauto-reload-config = false\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.stopped.binding]\nesc = 'mode main'\n",
+        "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.chained.binding]\nesc = ['reload-config', 'mode main']\n",
         "chained",
     );
     assert_eq!(
@@ -5521,6 +5521,18 @@ async fn runtime_reload_config_dynamically_starts_and_stops_auto_reload_watcher(
     );
     let trig = send_ipc(&["trigger-binding", "--mode", "re_enabled", "esc"]).await;
     assert_eq!(trig.exit_code, 0, "chained esc reload failed: {trig:?}");
+    assert_eq!(send_ipc(&["list-modes", "--current"]).await.stdout, "main");
+    assert!(send_ipc(&["list-modes"]).await.stdout.contains("chained"));
+
+    // Exercise the chain with watching enabled too. Preserve its binding in
+    // both revisions so either delivery order must run the same command.
+    assert_eq!(send_ipc(&["mode", "chained"]).await.exit_code, 0);
+    atomic_write(
+        "config-version = 2\nauto-reload-config = false\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.chained.binding]\nesc = ['reload-config', 'mode main']\n[mode.stopped.binding]\nesc = 'mode main'\n",
+        "stop",
+    );
+    let stop = send_ipc(&["trigger-binding", "--mode", "chained", "esc"]).await;
+    assert_eq!(stop.exit_code, 0, "chained watcher stop failed: {stop:?}");
     assert_eq!(send_ipc(&["list-modes", "--current"]).await.stdout, "main");
     assert!(send_ipc(&["list-modes"]).await.stdout.contains("stopped"));
 
