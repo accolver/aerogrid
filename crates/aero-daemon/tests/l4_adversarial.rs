@@ -5422,19 +5422,24 @@ async fn gnome_unobserved_show_does_not_discharge_restore() {
         false,
     );
     let handle = PlatformWindowHandle(100);
+    empty_gnome_snapshot(&mut h);
     h.spawn_window(100, 300, "live");
     h.run_ipc_sync(&["workspace", "2"]);
     let hide = h.next_hide();
     assert_eq!(h.execute(hide).await, []);
+    assert!(h.backend.is_hidden(handle));
     h.run_ipc_sync(&["workspace", "1"]);
     // Neither unhide is delivered to the compositor.
     for _ in 0..2 {
         let shows = h.pending_moves();
         assert_eq!(shows.len(), 1);
+        assert_eq!(shows[0].handle, handle);
         assert!(shows[0].unhide);
         h.brain.expire_deadlines(h.clock.advance_ms(501));
     }
+    assert_eq!(h.pending_moves(), []);
     assert!(h.backend.is_hidden(handle));
+    assert_eq!(h.wal.latest().map(|doc| doc.payload.entries.len()), Some(1));
     assert!(matches!(
         h.brain.geometry_fsm().state(handle),
         Some(GeometryState::Idle {
