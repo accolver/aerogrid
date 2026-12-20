@@ -643,6 +643,30 @@ rename cannot change a deadline verdict. `hide_dispatch` marks Stage B hide
 submission, not native completion. The Brain only reads a nonblocking snapshot
 on request. These measurements do not participate in scheduling or recovery.
 
+**X11 scheduler diagnostic (#200).** In the existing X11 Chrome manual dispatch,
+`suite=x11-workspace-sched` adds accounting to the `x11-workspace` workload
+(the same three-run limit, default features, 49-test gate and first-failure stop).
+The runner reports the fixture temp parent's filesystem and selected flags,
+plus the process's own cgroup v2 `cpu.max` (quota and period in µs, not an
+effective limit across ancestors), once. Missing metadata is `unavailable`.
+The L5 harness translates `AEROGRID_L5_X11_SCHED=1` into `AEROGRID_X11_WAL_SCHED=1`
+only on its debug X11 test daemons. No samples on plain writes, prunes or
+loaded probes. When combining with #231/#243, keep this opt-in on the X11
+`write_observed` path behind `export.is_none()`; never enable it on GNOME's
+shared history or the loaded collector's physical `write_wal` path.
+
+On that worker only, bounded `/proc/thread-self/{schedstat,status}` reads
+surround, but are outside, the existing `rename`/`renamed` timestamps.
+`bracket_ns` spans both samples and the call, including `pre_ns` and `post_ns`
+sampling overhead. The `sched=complete` suffix reports nondecreasing counter
+deltas: `cpu_ns`, runnable queue `rq_ns`, timeslices and voluntary/involuntary
+switches. Missing, truncated or regressing counter groups are `unavailable`,
+not zero. `sched=incomplete` is an in-flight observation, not a final result.
+The counters are sampled at different instants and CPU accounting can lag;
+the residual is unattributed, **not** a filesystem latency measurement.
+Probes can themselves affect deadlines; compare against `x11-workspace`.
+Only validated fields are retained in bounded failure logs, never raw proc data.
+
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 
 For X11, match native viewability by marker as well as topology, transaction
