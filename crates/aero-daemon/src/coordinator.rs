@@ -779,7 +779,15 @@ impl PlanCoordinator {
             self.confirm_minimized(&receipt);
             return;
         }
-        let entries = {
+        #[cfg(target_os = "linux")]
+        let release = self.loaded.as_ref().and_then(|store| {
+            store.begin_release(
+                receipt.handle,
+                receipt.wal_seq,
+                matches!(receipt.evidence, ShowEvidence::KWinRestored { .. }),
+            )
+        });
+        let (entries, park_seq) = {
             let Ok(g) = self.hidden_entries.lock() else {
                 return;
             };
@@ -845,14 +853,24 @@ impl PlanCoordinator {
             {
                 return;
             }
-            g.values()
+            let entries = g
+                .values()
                 .filter(|t| t.entry.handle != receipt.handle)
                 .map(|t| t.entry.clone())
-                .collect()
+                .collect();
+            (entries, t.park_seq)
         };
-        if self.write_pruned_snapshot(entries, receipt.wal_seq, receipt.monitors, receipt.now_ms) {
+        let published =
+            self.write_pruned_snapshot(entries, receipt.wal_seq, receipt.monitors, receipt.now_ms);
+        if published {
             self.forget_handle(receipt.handle);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(release) = release {
+            release.finish(park_seq, published);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = park_seq;
     }
 
     pub async fn confirm_show_async(self: Arc<Self>, receipt: ShowReceipt) {

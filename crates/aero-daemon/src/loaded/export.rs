@@ -47,6 +47,10 @@ impl Owner {
                     "verdict":a.verdict.get().copied().unwrap_or("unfinished"),
                     "admission":a.admission.get().copied().unwrap_or("unfinished")
                 });
+                #[cfg(target_os = "linux")]
+                if let Some(releases) = &store.releases {
+                    row["release_prunes"] = json!(releases.count(idx));
+                }
                 if let Some(times) = &a.x11 {
                     row["show_us"] = json!(times.show.get());
                     row["hide_us"] = json!(times.hide.get());

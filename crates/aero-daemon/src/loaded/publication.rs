@@ -484,6 +484,8 @@ pub(crate) struct Store {
     gnome_chords: bool,
     #[cfg(target_os = "linux")]
     pub(super) kwin: Option<Arc<super::KdeServiceWitness>>,
+    #[cfg(target_os = "linux")]
+    pub(super) releases: Option<Box<super::releases::Releases>>,
     // Taken once, before spawning the actor. Never locked in the actor loop.
     sender: Mutex<Option<oneshot::Sender<Records>>>,
     pub(super) closed: Arc<AtomicBool>,
@@ -535,6 +537,8 @@ impl Store {
                 x11_origin: OnceLock::new(),
                 wayland_origin: OnceLock::new(),
                 gnome_chords,
+                #[cfg(target_os = "linux")]
+                releases: kwin.as_ref().map(|_| Box::default()),
                 #[cfg(target_os = "linux")]
                 kwin,
                 sender: Mutex::new(Some(tx)),

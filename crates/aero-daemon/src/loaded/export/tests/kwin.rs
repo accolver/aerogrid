@@ -5,6 +5,8 @@ use super::super::LoadedProbe;
 use super::*;
 use crate::loaded::KdeServiceWitness;
 
+mod releases;
+
 #[tokio::test]
 async fn service_requires_fresh_private_kde_opt_in_and_uses_backend_origin()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -229,6 +231,7 @@ fn assert_service_rows(data: &serde_json::Value, scenario: &str) {
         usize::from(scenario == "normal")
     );
     assert_eq!(data["attempts"].as_array().map(Vec::len), Some(1));
+    assert_eq!(data["attempts"][0]["release_prunes"], 0);
     assert_eq!(
         data["attempts"][0]["admission"],
         if scenario == "blocked" {
