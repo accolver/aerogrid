@@ -690,6 +690,9 @@ during convergence.
 **X11 scheduler diagnostic (#200).** In the existing X11 Chrome manual dispatch,
 `suite=x11-workspace-sched` adds accounting to the `x11-workspace` workload
 (the same three-run limit, default features, 49-test gate and first-failure stop).
+Only the daemon's exact `runtime_lock_test::blocked_reload_daemon` launcher
+may count as ignored in workspace output; the private compositor runs it
+separately (#191). All 49 X11 tests must pass with zero ignores or filters.
 The runner reports the fixture temp parent's filesystem and selected flags,
 plus the process's own cgroup v2 `cpu.max` (quota and period in µs, not an
 effective limit across ancestors), once. Missing metadata is `unavailable`.
