@@ -52,7 +52,7 @@ async fn staged() -> (
             } else {
                 shows = packet.plan.show_and_move.clone();
             }
-            assert!(coord.clone().execute_packet_async(packet).await.is_empty());
+            assert_eq!(coord.clone().execute_packet_async(packet).await, []);
         }
     }
     assert_eq!(shows.len(), 50);
@@ -145,7 +145,7 @@ async fn verified_publications_only_and_failed_prune_cannot_be_repaired() {
             }
             coord.confirm_show(receipt);
         }
-        assert!(coord.current_recovery_entries().is_empty());
+        assert_eq!(coord.current_recovery_entries(), []);
         assert_eq!(writer.recorded_prunes().len(), 50);
         assert_eq!(writer.recorded_writes().len(), 1);
         assert_eq!(owner.store.is_invalid(), fail);
@@ -163,7 +163,7 @@ async fn stale_receipt_does_not_publish_and_freeze_excludes_late_completion() {
     let mut stale = receipts[0].clone();
     stale.tx_gen += 1;
     coord.confirm_show(stale);
-    assert!(writer.recorded_prunes().is_empty());
+    assert_eq!(writer.recorded_prunes(), []);
     assert_eq!(coord.current_recovery_entries().len(), 50);
     assert!(
         !owner
