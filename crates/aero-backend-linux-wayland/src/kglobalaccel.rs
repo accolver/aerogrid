@@ -24,6 +24,7 @@ use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
 use aero_platform::{CompiledBinding, PlatformEvent, SimInstant};
 
+use crate::kde::service::StreamGuard;
 use crate::keymap::{KGLOBALACCEL_FLAGS_SET_PRESENT_NO_AUTOLOADING, encode_kde_binding};
 
 /// Wire type for `org.kde.KGlobalAccel.setShortcutKeys` (`D-Bus signature "a(ai)"`, `R1-C1`).
@@ -219,6 +220,17 @@ pub fn spawn_kglobalaccel_listener(
     event_sink: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
     clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync>,
 ) -> JoinHandle<()> {
+    spawn_listener(conn, service_name, action_map, event_sink, clock_now, None)
+}
+
+pub(crate) fn spawn_listener(
+    conn: Connection,
+    service_name: String,
+    action_map: Arc<Mutex<BTreeMap<String, u32>>>,
+    event_sink: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
+    clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync>,
+    observation: Option<StreamGuard>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let Ok(dbus) = zbus::fdo::DBusProxy::new(&conn).await else {
             return;
@@ -308,10 +320,11 @@ pub fn spawn_kglobalaccel_listener(
                 .ok()
                 .and_then(|g| g.get(&action_unique).copied());
             if let Some(id) = binding_id {
-                (event_sink)(PlatformEvent::HotkeyTriggered {
-                    binding_id: id,
-                    at: (clock_now)(),
-                });
+                let at = (clock_now)();
+                let _guard = observation
+                    .as_ref()
+                    .and_then(|stream| stream.0.begin().inspect(|_| stream.0.ingress(id, at)));
+                (event_sink)(PlatformEvent::HotkeyTriggered { binding_id: id, at });
             }
         }
     })

@@ -63,9 +63,7 @@ def check_shell_owner(shell_pid, *, dbus_owner=None):
         raise RuntimeError(f"Unexpected Shell owner: {owner}")
 
 
-def verify_private_gnome_session(work, shell_pid, *, env=None, proc_root=Path("/proc"), dbus_owner=None):
-    """Fail closed unless running inside the isolated private GNOME loaded session."""
-    env = os.environ if env is None else env
+def verify_private_loaded_session(work, shell_pid, env, selector):
     work = Path(work)
     if work != work.resolve() or not PRIVATE_RUN_RE.fullmatch(str(work)):
         raise RuntimeError(f"expected canonical private runtime dir, got {work}")
@@ -75,21 +73,21 @@ def verify_private_gnome_session(work, shell_pid, *, env=None, proc_root=Path("/
     _check_owner_dir(root)
     _check_owner_dir(work)
 
-    if env.get("AEROGRID_GNOME_LOADED_CHORDS") != "1" or env.get("AEROGRID_BUDGETS") != "loaded":
-        raise RuntimeError("GNOME chords require AEROGRID_GNOME_LOADED_CHORDS=1 and AEROGRID_BUDGETS=loaded")
+    if env.get(selector) != "1" or env.get("AEROGRID_BUDGETS") != "loaded":
+        raise RuntimeError(f"expected {selector}=1 and AEROGRID_BUDGETS=loaded")
     if env.get("AEROGRID_MEASURE_LOADED", "0") not in ("", "0", "1"):
         raise RuntimeError("AEROGRID_MEASURE_LOADED must be 0 or 1")
     if env.get("AEROGRID_TOOLKIT", "gtk") != "gtk":
-        raise RuntimeError("GNOME chords require the GTK fixture")
+        raise RuntimeError("loaded shortcuts require the GTK fixture")
     for key in ("AEROGRID_GNOME_TRACE", "AEROGRID_GNOME_WAL_TIMINGS", "AEROGRID_X11_WAL_TIMINGS"):
         if env.get(key) != "0":
-            raise RuntimeError(f"{key} must be 0 for GNOME loaded chords")
+            raise RuntimeError(f"{key} must be 0 for loaded shortcuts")
     for key in FORBIDDEN_CHORD_FLAGS:
         if env.get(key, "0") not in ("", "0"):
-            raise RuntimeError(f"concurrent flag {key} is forbidden with GNOME loaded chords")
+            raise RuntimeError(f"concurrent flag {key} is forbidden with loaded shortcuts")
     for key, value in env.items():
         if key.startswith("AEROGRID_EXPERIMENTAL_") and value not in ("", "0"):
-            raise RuntimeError(f"experimental override {key} is forbidden with GNOME loaded chords")
+            raise RuntimeError(f"experimental override {key} is forbidden with loaded shortcuts")
 
     if (env.get("GSETTINGS_BACKEND") != "keyfile"
             or env.get("HOME") != str(root / "home")
@@ -103,10 +101,15 @@ def verify_private_gnome_session(work, shell_pid, *, env=None, proc_root=Path("/
             or env.get("WAYLAND_SOCKET")
             or not env.get("DBUS_SESSION_BUS_ADDRESS")
             or env.get("DBUS_SYSTEM_BUS_ADDRESS") != env.get("DBUS_SESSION_BUS_ADDRESS")):
-        raise RuntimeError("GNOME chords require an isolated private session environment")
+        raise RuntimeError("loaded shortcuts require an isolated private session environment")
 
     if env.get("AEROGRID_SHELL_PID") != str(shell_pid):
         raise RuntimeError("AEROGRID_SHELL_PID mismatch")
+
+
+def verify_private_gnome_session(work, shell_pid, *, env=None, proc_root=Path("/proc"), dbus_owner=None):
+    verify_private_loaded_session(work, shell_pid, os.environ if env is None else env,
+                                  "AEROGRID_GNOME_LOADED_CHORDS")
     cmdline = (proc_root / str(shell_pid) / "cmdline").read_bytes().decode(errors="replace").split("\0")
     if ("--wayland" not in cmdline or "--headless" not in cmdline or "--no-x11" not in cmdline
             or not _has_single_flag_pair(cmdline, "--virtual-monitor", "8016x800")
@@ -426,7 +429,7 @@ def logical_windows(query):
                   for handle, pid, title in (row.split("|", 2) for row in rows))
 
 
-def launch(work, fixture_cmd, children, kde, wait):
+def launch(work, fixture_cmd, children, kde, wait, *, service=None):
     clients = []
     owners = {}
     for index in range(15):
@@ -437,7 +440,7 @@ def launch(work, fixture_cmd, children, kde, wait):
             owners[f"AeroGridFixture-{number}"] = client.pid
 
     def mapped():
-        data = latest(work, kde)
+        data = service.frames.latest() if service else latest(work, kde)
         if not data or len(data["windows"]) != 50:
             return None
         windows = data["windows"]
@@ -449,12 +452,12 @@ def launch(work, fixture_cmd, children, kde, wait):
     return clients, wait("all GTK documents mapped", mapped, children, 30)
 
 
-def adopt(work, identities, children, query, kde, wait, *, chords=None):
+def adopt(work, identities, children, query, kde, wait, *, chords=None, service=None):
     previous = None
 
     def adopted():
         nonlocal previous
-        data = latest(work, kde)
+        data = service.frames.latest() if service else latest(work, kde)
         if not data:
             return None
         if chords is not None:
@@ -498,19 +501,43 @@ def adopt(work, identities, children, query, kde, wait, *, chords=None):
     return before
 
 
+def journal_matches(journal, pid, previous, name, handles, *, exact, service):
+    expected = handles if name == "2" else set()
+    # KDE pre-#206 bulk Phase 2 reuses H; GNOME confirms one handle at a time.
+    generation = previous + int(name == "2")
+    if exact and name == "1" and not service:
+        generation += len(handles)
+    current = journal["wal_seq"]
+    if service and (journal["daemon_pid"] != pid or type(current) is not int or current < previous):
+        raise RuntimeError("KWin journal identity or generation changed")
+    if exact and journal["daemon_pid"] == pid and current > generation:
+        raise RuntimeError(f"unexpected wal_seq {current}, expected {generation}")
+    entries = journal["entries"]
+    return (journal["daemon_pid"] == pid and (current == generation if exact else current >= generation)
+            and len(entries) == len(expected)
+            and {(e["handle"], e["pid"]) for e in entries} == expected
+            and all(e["hide_method"] == "WaylandMinimize" for e in entries))
+
+
 def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
-            chords=None, shell_pid=None, dbus_owner=None):
+            chords=None, shell_pid=None, dbus_owner=None, service=None):
     proc = Path("/proc") / str(manager.pid)
     original = {w["id"]: w for w in before["windows"]}
     loaded = len(clients) > 1
     handles = {(w["handle"], w["pid"]) for w in original.values()}
     logical = sorted((w["handle"], w["pid"], w["title"]) for w in original.values())
     seq = before["seq"]
-    wal_seq = -1
+    wal_seq = 1 if service else -1  # KWin's initial snapshot advances 0 -> 1.
     probes = []
     pre_mapped = os.environ["AEROGRID_BUDGETS"] == "loaded"
     if chords is not None and (kde or not pre_mapped or not loaded or shell_pid is None):
         raise RuntimeError("GNOME chords require the pre-mapped 50-window GNOME loaded runner")
+    if service:
+        from kwin_service import settle
+        if not kde or not pre_mapped or len(handles) != 50 or len(clients) != 15:
+            raise RuntimeError("KWin service requires the pre-mapped KDE loaded runner")
+        service.frames.original = original
+        children = [manager, *clients]
 
     def native(hidden, expected_focus=None):
         nonlocal seq
@@ -519,7 +546,7 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
             if manager.poll() is not None or any(client.poll() is not None for client in clients):
                 raise RuntimeError("lost daemon or fixture")
             start = time.monotonic_ns()
-            data = latest(work, kde)
+            data = service.frames.latest() if service else latest(work, kde)
             probes.append(time.monotonic_ns() - start)
             if chords is not None:
                 check_chord_frame_meta(work, data, pinned=chords, expected_serial=0)
@@ -547,23 +574,12 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
         # frame advances the on-disk prune generation (confirm_gnome_frame).
         # Read before any CLI probes can cause another layout.
         deadline = time.monotonic() + 5
-        expected_wal = wal_seq + int(name == "2")
-        if exact_wal_seq and name == "1":
-            expected_wal += len(handles)
         while time.monotonic() < deadline:
             if manager.poll() is not None or any(client.poll() is not None for client in clients):
                 raise RuntimeError("lost daemon or fixture")
             journal = json.loads((work / "recovery.json").read_bytes())
-            entries = journal["entries"]
-            expected = handles if name == "2" else set()
-            if exact_wal_seq and journal["daemon_pid"] == manager.pid and journal["wal_seq"] > expected_wal:
-                raise RuntimeError(f"unexpected wal_seq {journal['wal_seq']}, expected {expected_wal}")
-            seq_ok = (journal["wal_seq"] == expected_wal if exact_wal_seq
-                      else journal["wal_seq"] >= expected_wal)
-            if (journal["daemon_pid"] == manager.pid and seq_ok
-                    and len(entries) == len(expected)
-                    and {(e["handle"], e["pid"]) for e in entries} == expected
-                    and all(e["hide_method"] == "WaylandMinimize" for e in entries)):
+            if journal_matches(journal, manager.pid, wal_seq, name, handles,
+                               exact=exact_wal_seq, service=bool(service)):
                 wal_seq = journal["wal_seq"]
                 break
             time.sleep(0.005)
@@ -588,7 +604,7 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
         cpu = idle_cpu(manager, proc)
         memory_samples.append(memory(proc))
         print(f"before/after idle private/PSS/RSS KiB {memory_samples}", flush=True)
-        post_idle = latest(work, kde)
+        post_idle = service.frames.latest() if service else latest(work, kde)
         if chords is not None:
             check_chord_frame_meta(work, post_idle, pinned=chords, expected_serial=0)
             if post_idle["seq"] < seq:
@@ -601,20 +617,47 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
     _, initial_focus = native(False, adopted_focus)
     if query("list-windows", "--focused", "--format", "%{window-id-native}") != str(initial_focus):
         raise RuntimeError("initial focus mismatch")
+    if service:
+        service.registered()
+        if os.path.lexists(work / "recovery.json"):
+            raise RuntimeError("unexpected journal before first KWin hide")
     for pair in range(102):
         for name in ("2", "1"):
             checkpoints.update(phase="ipc", pair=pair, workspace=int(name), previous_seq=seq, previous_wal=wal_seq)
+            if service:
+                offset = service.frames.fence()
             start, elapsed = timed([cli, "workspace", name])
-            observed, focus = native(name == "2", initial_focus if name == "1" else None)
-            if pre_mapped:
-                # Separate settled switches from the faster loaded-live stress
-                # case. Keep the first observation timestamp, never time validation.
-                native(name == "2", focus)
-            verify(name, focus)
+            if service:
+                observed = settle(service.frames, offset, original, name == "2", children,
+                                  probes, time.monotonic() + 5)
+                seq = service.frames.last["seq"]
+                focus = initial_focus if name == "1" else None
+            else:
+                observed, focus = native(name == "2", initial_focus if name == "1" else None)
+                if pre_mapped:
+                    # Keep the first observation timestamp, never time validation.
+                    native(name == "2", focus)
+            verify(name, focus, exact_wal_seq=bool(service))
             memory_samples.append(memory(proc))
             if pair >= 2:
                 samples[name].append(elapsed)
                 observations[name].append(observed - start)
+
+    if service:
+        service_observations = {"2": [], "1": []}
+        for pair in range(100):
+            for name in ("2", "1"):
+                checkpoints.update(phase="service", pair=pair, workspace=int(name),
+                                   previous_seq=seq, previous_wal=wal_seq)
+                start, offset, deadline = service.invoke(name, original, children)
+                observed = settle(service.frames, offset, original, name == "2", children, probes, deadline)
+                seq = service.frames.last["seq"]
+                service.registered()
+                verify(name, initial_focus if name == "1" else None, exact_wal_seq=True)
+                memory_samples.append(memory(proc))
+                service_observations[name].append(observed - start)
+        for name, values in service_observations.items():
+            report(f"service workspace {name} sampled native upper bound (100 ms observer)", values)
 
     if chords is not None:
         serial = 0
@@ -681,6 +724,9 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
     manager.terminate()
     if manager.wait(timeout=10):
         raise RuntimeError("daemon SIGTERM failed")
+    if service:
+        service.restored(original, clients, probes)
+        print("PASS: KWin restoration, shortcut release and journal removal", flush=True)
     if chords is not None:
         verify_post_exit_restore(work, shell_pid, clients, original, dbus_owner=dbus_owner)
         print("PASS: post-exit restoration, Mutter action ungrab, and journal removal", flush=True)

@@ -57,7 +57,15 @@ def read_export(path):
         raise Invalid("invalid timing JSON") from None
 
 
-def schedule(backend, gnome_chords=False):
+def check_mode(backend, gnome_chords, kwin_service):
+    require(backend in ("x11", "gnome", "kde"), "unknown backend")
+    require(type(gnome_chords) is bool and (not gnome_chords or backend == "gnome"),
+            "gnome chords require gnome backend")
+    require(type(kwin_service) is bool and (not kwin_service or backend == "kde"),
+            "kwin service requires kde backend")
+
+
+def schedule(backend, gnome_chords=False, kwin_service=False):
     # origin, target, expected hides, expected shows, scored
     yield "ipc", 1, 0, 0, False
     if backend == "x11":
@@ -71,22 +79,23 @@ def schedule(backend, gnome_chords=False):
         for pair in range(102):
             yield "ipc", 2, 50, 0, pair >= 2
             yield "ipc", 1, 0, 50, pair >= 2
-        if gnome_chords:
+        if gnome_chords or kwin_service:
             for _ in range(100):
                 yield "hotkey", 2, 50, 0, True
                 yield "hotkey", 1, 0, 50, True
 
 
-def validate(data, backend, pid, gnome_chords=False):
-    require(backend in ("x11", "gnome", "kde"), "unknown backend")
-    require(type(gnome_chords) is bool and (not gnome_chords or backend == "gnome"),
-            "gnome chords require gnome backend")
-    capacities = CAPACITY_V2 if gnome_chords else CAPACITY
-    header = dict(version=2 if gnome_chords else 1, backend=backend, pid=pid,
+def validate(data, backend, pid, gnome_chords=False, kwin_service=False):
+    check_mode(backend, gnome_chords, kwin_service)
+    v2 = gnome_chords or kwin_service
+    capacities = CAPACITY_V2 if v2 else CAPACITY
+    header = dict(version=2 if v2 else 1, backend=backend, pid=pid,
                   restored=True, handoff=True, capacities=capacities,
                   overflow=dict.fromkeys(capacities, 0), suspended=0, resumed=0)
     if gnome_chords:
         header.update(hellos=1, cancellations=0, unexpected_packets=0, invalid=False)
+    if kwin_service:
+        header.update(snapshots=1, continuity_faults=0, unexpected_packets=0, invalid=False)
     require(isinstance(data, dict) and all(key in data for key in capacities),
             "wrong run, restoration, handoff, bounds or exclusions")
     arrays = {key: data[key] for key in capacities}
@@ -94,10 +103,10 @@ def validate(data, backend, pid, gnome_chords=False):
     actual = {k: v for k, v in data.items() if k not in arrays}
     require(json.dumps(actual, sort_keys=True) == json.dumps(header, sort_keys=True),
             "wrong run, restoration, handoff, bounds or exclusions")
-    expected = list(schedule(backend, gnome_chords))
+    expected = list(schedule(backend, gnome_chords, kwin_service))
     writes = sum(bool(row[2]) for row in expected)
     counts = [("transactions", len(expected)), ("intents", writes), ("attempts", writes)]
-    if gnome_chords:
+    if v2:
         counts.append(("dispatches", sum(row[0] == "hotkey" for row in expected)))
     for key, count in counts:
         require(type(arrays[key]) is list and len(arrays[key]) == count, f"wrong {key} count")
@@ -117,6 +126,9 @@ def validate(data, backend, pid, gnome_chords=False):
         else:
             require(plan > last_plan and (seq > last_seq if hides else seq == last_seq),
                     f"invalid packet identity at transaction {ordinal}")
+            if kwin_service and hides:
+                # Pre-#206: initial snapshot consumes 1, bulk restore reuses H.
+                require(seq == index + 2, f"invalid hide generation at transaction {ordinal}")
         last_plan, last_seq = plan, seq
         ingress = number(tx.get("ingress_us")) if origin == "hotkey" else None
         check_row(tx, "transaction", ordinal=ordinal, origin=origin, target=target,
@@ -145,24 +157,27 @@ def validate(data, backend, pid, gnome_chords=False):
                       ns=duration, verdict="ack", admission=admission, **returns)
             if scored:
                 samples[origin, target, "wal"].append(duration)
-        if gnome_chords and origin == "hotkey":
+        if v2 and origin == "hotkey":
             dispatch = arrays["dispatches"][dispatch_index]
             dispatch_index += 1
             require(isinstance(dispatch, dict), f"invalid dispatch at plan {plan}")
-            epoch = number(dispatch.get("epoch"))
-            require(epoch > 0, f"invalid epoch at plan {plan}")
-            if expected_epoch is None:
-                expected_epoch = epoch
+            if kwin_service:
+                proof = dict(bridge_gen=1, dispatched=True, status="returned")
             else:
-                require(epoch == expected_epoch, f"epoch changed at plan {plan}")
+                epoch = number(dispatch.get("epoch"))
+                require(epoch > 0, f"invalid epoch at plan {plan}")
+                if expected_epoch is None:
+                    expected_epoch = epoch
+                else:
+                    require(epoch == expected_epoch, f"epoch changed at plan {plan}")
+                proof = dict(epoch=expected_epoch, admit_called=True, admit_ok=True,
+                             accepted=True, status="ok")
             ret = number(dispatch.get("return_us"))
-            require(last_return is None or last_return < ingress, f"overlapping chords at plan {plan}")
+            require(last_return is None or last_return < ingress, f"overlapping hotkeys at plan {plan}")
             require(ingress <= ret, f"reversed dispatch at plan {plan}")
             last_return = ret
             check_row(dispatch, "dispatch", ordinal=ordinal, plan=plan, seq=seq,
-                      epoch=expected_epoch, shows=shows, unhides=shows, hides=hides,
-                      admit_called=True, admit_ok=True, accepted=True, current=True,
-                      status="ok", return_us=ret)
+                      shows=shows, unhides=shows, hides=hides, current=True, return_us=ret, **proof)
             samples[origin, target, "dispatch"].append(ret - ingress)
     return samples
 
@@ -187,7 +202,8 @@ def dispatch_summary(values):
 
 def save_failure(data, reason, scores):
     # Even a rejected or superseded write can have a successful physical duration.
-    v2 = type(data.get("version")) is int and data["version"] == 2 and data["backend"] == "gnome"
+    v2 = type(data.get("version")) is int and data["version"] == 2 and data["backend"] in ("gnome", "kde")
+    kde = data["backend"] == "kde"
     capacities = CAPACITY_V2 if v2 else CAPACITY
     attempts = []
     if isinstance(data.get("attempts"), list):
@@ -213,24 +229,27 @@ def save_failure(data, reason, scores):
         ]
     if v2 and isinstance(data.get("dispatches"), list):
         dispatches = []
+        generation = "bridge_gen" if kde else "epoch"
+        flags = ("dispatched", "current") if kde else ("admit_called", "admit_ok", "accepted", "current")
         for row in data["dispatches"][:CAPACITY_V2["dispatches"]]:
             if isinstance(row, dict):
-                safe = {k: row[k] for k in ("ordinal", "plan", "seq", "epoch",
+                safe = {k: row[k] for k in ("ordinal", "plan", "seq", generation,
                                             "shows", "unhides", "hides", "return_us")
                         if type(row.get(k)) is int and 0 <= row[k] < 2**64}
                 if "return_us" in row and row["return_us"] is None:
                     safe["return_us"] = None
-                for k in ("admit_called", "admit_ok", "accepted", "current"):
+                for k in flags:
                     if type(row.get(k)) is bool:
                         safe[k] = row[k]
                 status = row.get("status")
-                if status in DISPATCH_STATUS:
+                if status in DISPATCH_STATUS or (kde and status == "returned"):
                     safe["status"] = status
                 dispatches.append(safe)
         report["dispatches"] = dispatches
     top_keys = ("restored", "handoff", "suspended", "resumed")
     if v2:
-        top_keys += ("hellos", "cancellations", "unexpected_packets", "invalid")
+        top_keys += ("snapshots", "continuity_faults") if kde else ("hellos", "cancellations")
+        top_keys += ("unexpected_packets", "invalid")
     for key in top_keys:
         expected = bool if key in ("restored", "handoff", "invalid") else int
         if type(data.get(key)) is expected and 0 <= data[key] < 2**64:
@@ -250,12 +269,11 @@ def save_failure(data, reason, scores):
 
 
 class Probe:
-    def __init__(self, work, backend, gnome_chords=False):
-        require(backend in ("x11", "gnome", "kde"), "unknown backend")
-        require(type(gnome_chords) is bool and (not gnome_chords or backend == "gnome"),
-                "gnome chords require gnome backend")
+    def __init__(self, work, backend, gnome_chords=False, kwin_service=False):
+        check_mode(backend, gnome_chords, kwin_service)
         self.backend = backend
         self.gnome_chords = gnome_chords
+        self.kwin_service = kwin_service
         self.path = work.resolve() / "loaded-timings.json"
         info = self.path.parent.stat()
         require(info.st_uid == os.getuid() and not info.st_mode & 0o077
@@ -264,6 +282,8 @@ class Probe:
                         AEROGRID_X11_WAL_TIMINGS="0", AEROGRID_GNOME_WAL_TIMINGS="0")
         if gnome_chords:
             self.env["AEROGRID_GNOME_CHORD_TIMINGS"] = "1"
+        if kwin_service:
+            self.env["AEROGRID_KWIN_SERVICE_TIMINGS"] = "1"
 
     def finish(self, pid):
         """Called in finally after shutdown. Never mask an existing fixture failure."""
@@ -271,7 +291,7 @@ class Probe:
         scores = {}
         current = None
         reason = "fixture failed" if failed else None
-        expected_version = 2 if self.gnome_chords else 1
+        expected_version = 2 if self.gnome_chords or self.kwin_service else 1
         try:
             data = read_export(self.path)
             require(isinstance(data, dict) and data.get("backend") == self.backend
@@ -279,7 +299,8 @@ class Probe:
                     and number(data.get("pid")) == pid,
                     "foreign timing export")
             current = data
-            samples = validate(data, self.backend, pid, gnome_chords=self.gnome_chords)
+            samples = validate(data, self.backend, pid, gnome_chords=self.gnome_chords,
+                               kwin_service=self.kwin_service)
             misses = []
             for (origin, target, metric), values in samples.items():
                 if metric in ("first_show", "final_hide", "dispatch"):

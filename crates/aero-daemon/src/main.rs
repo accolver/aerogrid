@@ -1525,6 +1525,7 @@ async fn run_wayland_daemon_async(
     let event_sink: Arc<dyn Fn(aero_platform::PlatformEvent) + Send + Sync> =
         Arc::new(move |ev| sink_for_worker.push(ev));
 
+    let loaded = aero_daemon::LoadedProbe::from_env(profile);
     let backend: Arc<dyn PlatformBackend> = match kind {
         WaylandBackendKind::Gnome => {
             let Some(state_dir) = socket_path.parent().map(Path::to_path_buf) else {
@@ -1549,7 +1550,16 @@ async fn run_wayland_daemon_async(
             k_cfg.kde_modal_overlay = synthesized.linux.kde.modal_overlay;
             k_cfg.read_only = flags.read_only;
             k_cfg.clock_origin = Some(clock_origin);
-            match KdeBackend::start(k_cfg, dbus_conn, event_sink).await {
+            let started = match loaded
+                .as_ref()
+                .and_then(aero_daemon::LoadedProbe::kwin_witness)
+            {
+                Some(witness) => {
+                    KdeBackend::start_observed(k_cfg, dbus_conn, event_sink, witness).await
+                }
+                None => KdeBackend::start(k_cfg, dbus_conn, event_sink).await,
+            };
+            match started {
                 Ok(b) => b,
                 Err(err) => {
                     eprintln!("ERROR: failed starting KDE Plasma 6 Wayland backend: {err}");
@@ -1576,7 +1586,7 @@ async fn run_wayland_daemon_async(
     let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
     let mut coordinator =
         PlanCoordinator::new(Arc::clone(&backend), wal, PlanCoordinatorConfig::default());
-    let export = aero_daemon::configure_loaded_probe(&mut coordinator, profile);
+    let export = loaded.map(|probe| probe.attach(&mut coordinator));
     if export.is_none()
         && matches!(kind, WaylandBackendKind::Gnome)
         && std::env::var_os("AEROGRID_GNOME_WAL_TIMINGS").is_some_and(|v| v == "1")

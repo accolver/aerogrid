@@ -26,12 +26,17 @@ struct WalJob {
     sample: Option<Arc<crate::loaded::Attempt>>,
 }
 
-struct ActiveGnomeDispatch {
-    slot: Arc<crate::loaded::GnomeDispatch>,
+struct ActiveDispatch {
+    slot: Arc<crate::loaded::DispatchSlot>,
     counts: crate::loaded::DispatchCounts,
 }
 
-impl ActiveGnomeDispatch {
+impl ActiveDispatch {
+    fn kwin_return(&self, current: impl FnOnce() -> bool) {
+        let end = Instant::now();
+        self.slot.finish_kwin_return(self.counts, end, current());
+    }
+
     fn observe(
         active: Option<&Self>,
         admit: impl Fn() -> bool,
@@ -66,7 +71,7 @@ impl ActiveGnomeDispatch {
 #[test]
 fn disabled_dispatch_observer_forwards_admission_without_sampling_authority() {
     for allowed in [true, false] {
-        let result = ActiveGnomeDispatch::observe(
+        let result = ActiveDispatch::observe(
             None,
             || allowed,
             |admit| admit(),
@@ -80,17 +85,17 @@ fn disabled_dispatch_observer_forwards_admission_without_sampling_authority() {
 fn inconsistent_admission_invalidates_the_probe_without_changing_backend_results() {
     for (calls, accepted) in [(2, true), (1, false), (0, true)] {
         let (store, _) = crate::loaded::Store::with_gnome_chords(true);
-        assert!(store.gnome_origin.set(Instant::now()).is_ok());
-        let active = ActiveGnomeDispatch {
+        assert!(store.wayland_origin.set(Instant::now()).is_ok());
+        let active = ActiveDispatch {
             slot: store
-                .reserve_gnome_dispatch(206, 1, 1, 1)
+                .reserve_dispatch(206, 1, 1, 1)
                 .unwrap_or_else(|| panic!("slot")),
             counts: crate::loaded::DispatchCounts {
                 hides: 50,
                 ..Default::default()
             },
         };
-        let result = ActiveGnomeDispatch::observe(
+        let result = ActiveDispatch::observe(
             Some(&active),
             || true,
             |admit| {
@@ -106,21 +111,21 @@ fn inconsistent_admission_invalidates_the_probe_without_changing_backend_results
     }
 }
 
-enum StageGnomeDispatch {
+enum StageDispatch {
     None,
-    Show(ActiveGnomeDispatch),
-    Hide(ActiveGnomeDispatch),
+    Show(ActiveDispatch),
+    Hide(ActiveDispatch),
 }
 
-impl StageGnomeDispatch {
-    fn show(&self) -> Option<&ActiveGnomeDispatch> {
+impl StageDispatch {
+    fn show(&self) -> Option<&ActiveDispatch> {
         match self {
             Self::Show(active) => Some(active),
             Self::None | Self::Hide(_) => None,
         }
     }
 
-    fn hide(&self) -> Option<&ActiveGnomeDispatch> {
+    fn hide(&self) -> Option<&ActiveDispatch> {
         match self {
             Self::Hide(active) => Some(active),
             Self::None | Self::Show(_) => None,
@@ -132,7 +137,7 @@ impl StageGnomeDispatch {
 struct FinishTelemetry<'a> {
     trace: Option<&'a timing::Attempt>,
     sample: Option<&'a crate::loaded::Attempt>,
-    hide_dispatch: Option<&'a ActiveGnomeDispatch>,
+    hide_dispatch: Option<&'a ActiveDispatch>,
 }
 
 struct StagedPlanState {
@@ -142,7 +147,7 @@ struct StagedPlanState {
     monitors: Vec<WalMonitorEntry>,
     now_ms: u64,
     unhidden_handles: Vec<PlatformWindowHandle>,
-    staged_dispatch: StageGnomeDispatch,
+    staged_dispatch: StageDispatch,
 }
 
 use aero_platform::{
@@ -980,6 +985,7 @@ impl PlanCoordinator {
             plan.focus,
             focus_lifetime,
             hides_allowed,
+            None,
         );
 
         // Stage C: Pointer warp after target frame/focus dispatch.
@@ -1013,7 +1019,7 @@ impl PlanCoordinator {
             monitors,
             now_ms,
             gnome_shows: BTreeMap::new(),
-            gnome_dispatch: None,
+            loaded_dispatch: None,
             after_plan_native_states: Vec::new(),
         })
         .await
@@ -1040,36 +1046,43 @@ impl PlanCoordinator {
         }
     }
 
-    fn classify_gnome_dispatch(
-        dispatch: Option<Arc<crate::loaded::GnomeDispatch>>,
-        counts: Option<crate::loaded::DispatchCounts>,
-        has_epoch: bool,
+    fn classify_dispatch(
+        &self,
+        dispatch: Option<Arc<crate::loaded::DispatchSlot>>,
+        plan: &DesiredLayoutPlan,
+        gnome: bool,
         restore_only: bool,
-    ) -> StageGnomeDispatch {
-        let (Some(slot), Some(counts)) = (dispatch, counts) else {
-            return StageGnomeDispatch::None;
+    ) -> StageDispatch {
+        let Some(slot) = dispatch else {
+            return StageDispatch::None;
         };
-        if !has_epoch {
+        let counts = crate::loaded::DispatchCounts::from_plan(plan);
+        if !gnome
+            && self
+                .loaded
+                .as_ref()
+                .is_some_and(|s| s.gnome_chords_enabled())
+        {
             slot.finish_early("no_hello", counts);
-            StageGnomeDispatch::None
+            StageDispatch::None
         } else if restore_only {
             slot.finish_early("restore_only", counts);
-            StageGnomeDispatch::None
+            StageDispatch::None
         } else if counts.shows > 0 && counts.hides > 0 {
             slot.finish_early("mixed", counts);
-            StageGnomeDispatch::None
+            StageDispatch::None
         } else if (counts.shows == 0 && counts.hides == 0)
             || (counts.shows > 0 && counts.unhides == 0)
         {
             slot.finish_early("filtered", counts);
-            StageGnomeDispatch::None
+            StageDispatch::None
         } else if counts.shows > 0 && counts.unhides < counts.shows {
             slot.finish_early("partial", counts);
-            StageGnomeDispatch::None
+            StageDispatch::None
         } else if counts.shows > 0 {
-            StageGnomeDispatch::Show(ActiveGnomeDispatch { slot, counts })
+            StageDispatch::Show(ActiveDispatch { slot, counts })
         } else {
-            StageGnomeDispatch::Hide(ActiveGnomeDispatch { slot, counts })
+            StageDispatch::Hide(ActiveDispatch { slot, counts })
         }
     }
 
@@ -1078,7 +1091,7 @@ impl PlanCoordinator {
         plan: &mut DesiredLayoutPlan,
         gnome_epoch: Option<u64>,
         restore_only: bool,
-        show_dispatch: Option<&ActiveGnomeDispatch>,
+        show_dispatch: Option<&ActiveDispatch>,
     ) -> bool {
         let ops = std::mem::take(&mut plan.show_and_move);
         if let Some(epoch) = gnome_epoch {
@@ -1089,7 +1102,7 @@ impl PlanCoordinator {
                 return false;
             }
             let generations: Vec<_> = ops.iter().map(|op| (op.handle, op.tx_gen)).collect();
-            return ActiveGnomeDispatch::observe(
+            return ActiveDispatch::observe(
                 show_dispatch,
                 || self.admit_gnome(plan.plan_id, epoch, &generations, true),
                 |admit| {
@@ -1104,6 +1117,9 @@ impl PlanCoordinator {
             ops,
             std::mem::take(&mut plan.x11_show_lifetimes),
         );
+        if let Some(active) = show_dispatch {
+            active.kwin_return(|| self.current_plan(plan.plan_id));
+        }
         true
     }
 
@@ -1142,7 +1158,7 @@ impl PlanCoordinator {
     fn abort_early_dispatch(
         &self,
         plan: &DesiredLayoutPlan,
-        dispatch: Option<Arc<crate::loaded::GnomeDispatch>>,
+        dispatch: Option<Arc<crate::loaded::DispatchSlot>>,
         reason: &'static str,
         counts: crate::loaded::DispatchCounts,
     ) {
@@ -1230,17 +1246,17 @@ impl PlanCoordinator {
         self: Arc<Self>,
         mut packet: crate::DispatchedPlanPacket,
     ) -> Vec<ApplyOutcome> {
-        let mut gnome_dispatch = packet.gnome_dispatch.take();
+        let mut loaded_dispatch = packet.loaded_dispatch.take();
         if packet.requires_gnome_hello && packet.gnome_epoch.is_none() {
             let zero = crate::loaded::DispatchCounts::default();
-            self.abort_early_dispatch(&packet.plan, gnome_dispatch.take(), "no_hello", zero);
+            self.abort_early_dispatch(&packet.plan, loaded_dispatch.take(), "no_hello", zero);
             return Vec::new();
         }
         self.mark_latest_plan_id(packet.plan.plan_id);
         let stage_guard = self.stage_lock.clone().lock_owned().await;
         if self.superseded(packet.plan.plan_id) {
             let zero = crate::loaded::DispatchCounts::default();
-            self.abort_early_dispatch(&packet.plan, gnome_dispatch.take(), "superseded", zero);
+            self.abort_early_dispatch(&packet.plan, loaded_dispatch.take(), "superseded", zero);
             return Vec::new();
         }
         self.recheck_gnome_shows(&mut packet);
@@ -1248,12 +1264,12 @@ impl PlanCoordinator {
         self.rewrite_plan_for_recent_remaps(&mut plan);
         let mut outcomes = Vec::new();
         let (has_shows, has_hides) = (!plan.show_and_move.is_empty(), !plan.hides.is_empty());
-        let gnome_counts = gnome_dispatch
-            .as_ref()
-            .map(|_| crate::loaded::DispatchCounts::from_plan(&plan));
         if !self.consume_minimized(&plan, &monitors, now_ms) {
-            let counts = gnome_counts.unwrap_or_default();
-            self.abort_early_dispatch(&plan, gnome_dispatch.take(), "minimize_failed", counts);
+            let counts = loaded_dispatch
+                .as_ref()
+                .map(|_| crate::loaded::DispatchCounts::from_plan(&plan))
+                .unwrap_or_default();
+            self.abort_early_dispatch(&plan, loaded_dispatch.take(), "minimize_failed", counts);
             return vec![Self::minimize_wal_failure(&plan)];
         }
         let gnome = packet.gnome_epoch.is_some();
@@ -1263,12 +1279,8 @@ impl PlanCoordinator {
             self.stage_shows(&mut plan)
         };
         let focus_lifetime = plan.focus_lifetime();
-        let staged_dispatch = Self::classify_gnome_dispatch(
-            gnome_dispatch.take(),
-            gnome_counts,
-            gnome,
-            packet.restore_only,
-        );
+        let staged_dispatch =
+            self.classify_dispatch(loaded_dispatch, &plan, gnome, packet.restore_only);
         let wal_cancelled = Arc::new(AtomicBool::new(false));
         let mut wal_future = (has_hides && !gnome)
             .then(|| self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled)));
@@ -1381,6 +1393,7 @@ impl PlanCoordinator {
                 plan.focus,
                 focus_lifetime,
                 hides_allowed,
+                hide_dispatch,
             );
             if let Some(times) = hide_return {
                 times.returned(false, || self.current_plan(plan.plan_id));
@@ -1502,7 +1515,7 @@ impl PlanCoordinator {
         mut hides: Vec<aero_platform::WindowHideOp>,
         focus: Option<aero_platform::FocusOp>,
         authorized: bool,
-        hide_dispatch: Option<&ActiveGnomeDispatch>,
+        hide_dispatch: Option<&ActiveDispatch>,
         outcomes: &mut Vec<ApplyOutcome>,
     ) -> bool {
         if !authorized {
@@ -1512,7 +1525,7 @@ impl PlanCoordinator {
             return true;
         }
         let generations: Vec<_> = hides.iter().map(|op| (op.handle, op.tx_gen)).collect();
-        let admitted = ActiveGnomeDispatch::observe(
+        let admitted = ActiveDispatch::observe(
             hide_dispatch,
             || self.admit_gnome(plan_id, epoch, &generations, false),
             |admit| {
@@ -1538,15 +1551,22 @@ impl PlanCoordinator {
         focus: Option<aero_platform::FocusOp>,
         lifetime: Option<[u32; 4]>,
         authorized: bool,
+        hide_dispatch: Option<&ActiveDispatch>,
     ) {
         // Failed WAL gates hides, but must not starve focus.
         if !authorized {
+            if let Some(active) = hide_dispatch {
+                active.slot.finish_early("blocked_wal", active.counts);
+            }
             hides.clear();
         }
         if !hides.is_empty() || focus.is_some() {
             self.track_minimize(&hides);
             self.backend
                 .dispatch_hide_with_focus_lifetime(plan_id, hides, focus, lifetime);
+            if let Some(active) = hide_dispatch.filter(|_| authorized) {
+                active.kwin_return(|| self.current_plan(plan_id));
+            }
         }
     }
 

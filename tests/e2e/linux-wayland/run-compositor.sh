@@ -3,7 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 umask 077
-unset AEROGRID_LOADED_TIMINGS AEROGRID_GNOME_CHORD_TIMINGS
+unset AEROGRID_LOADED_TIMINGS AEROGRID_GNOME_CHORD_TIMINGS AEROGRID_KWIN_SERVICE_TIMINGS
+case "${AEROGRID_KWIN_LOADED_SERVICE-0}" in
+    0|1) ;;
+    *) echo 'AEROGRID_KWIN_LOADED_SERVICE must be 0 or 1' >&2; exit 2 ;;
+esac
 case "${AEROGRID_GNOME_LOADED_CHORDS:-0}" in
     0|1) ;;
     *) echo 'AEROGRID_GNOME_LOADED_CHORDS must be 0 or 1' >&2; exit 2 ;;
@@ -21,16 +25,26 @@ reject_experimental_overrides() {
         }
     done
 }
-if [[ ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 1 ]]; then
-    [[ ${1:-} == gnome && ${AEROGRID_BUDGETS:-0} == loaded &&
+service=${AEROGRID_KWIN_LOADED_SERVICE:-0}
+if [[ $service == 1 ]]; then
+    [[ ${1:-} == kde && ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 0 &&
+        ${AEROGRID_KWIN_SHORTCUT:-0} == 0 && ${AEROGRID_KWIN_PRIORITY:-0} == 0 &&
+        ${AEROGRID_KWIN_RELOAD:-0} == 0 ]] || {
+        echo 'AEROGRID_KWIN_LOADED_SERVICE=1 requires the private kde loaded runner alone' >&2
+        exit 2
+    }
+    unset KDE_FULL_SESSION KDE_SESSION_VERSION KDE_SESSION_UID XDG_CONFIG_DIRS
+fi
+if [[ ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 1 || $service == 1 ]]; then
+    [[ ( ${1:-} == gnome || $service == 1 ) && ${AEROGRID_BUDGETS:-0} == loaded &&
         ${AEROGRID_TOOLKIT:-gtk} == gtk && ${AEROGRID_MODAL:-0} == 0 &&
         ${AEROGRID_GESTURES:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_KWIN_EXISTING:-0} == 0 &&
         ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 ]] || {
-        echo 'AEROGRID_GNOME_LOADED_CHORDS=1 requires gnome with AEROGRID_BUDGETS=loaded and GTK alone' >&2
+        echo 'Loaded shortcuts require the matching compositor with AEROGRID_BUDGETS=loaded and GTK alone' >&2
         exit 2
     }
-    reject_experimental_overrides AEROGRID_GNOME_LOADED_CHORDS=1
+    reject_experimental_overrides 'loaded shortcuts'
     export AEROGRID_GNOME_TRACE=0 AEROGRID_GNOME_WAL_TIMINGS=0 AEROGRID_X11_WAL_TIMINGS=0
 fi
 if [[ ${AEROGRID_MEASURE_LOADED:-0} == 1 ]]; then
@@ -68,7 +82,7 @@ if [[ ${AEROGRID_BUDGETS:-0} != 0 ]]; then
     if [[ $AEROGRID_BUDGETS == loaded* ]]; then
         width=8016
         limit=360
-        if [[ ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 1 ]]; then
+        if [[ ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 1 || $service == 1 ]]; then
             limit=480
         fi
     fi
@@ -90,6 +104,12 @@ if [[ $# == 1 ]]; then
         rm -rf "$work"
     else
         echo "$1 test failed; diagnostics retained in $work" >&2
+        if [[ $service == 1 ]]; then
+            if [[ -d ${AEROGRID_DIAGNOSTICS:-/diagnostics} && -f $work/run/budget-checkpoints.json ]]; then
+                cp "$work/run/budget-checkpoints.json" "${AEROGRID_DIAGNOSTICS:-/diagnostics}/"
+            fi
+            exit 1
+        fi
         grep -v 'AG-FRAMES:' "$work/run/shell.log" | uniq | tail -100 >&2 || true
         tail -2 "$work/run/shell.log" >&2 || true
         if [[ -s $work/run/frames.json ]]; then cat "$work/run/frames.json" >&2; fi
@@ -102,9 +122,9 @@ if [[ $# == 1 ]]; then
     exit
 fi
 [[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
-if [[ ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 1 ]]; then
+if [[ ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 1 || $service == 1 ]]; then
     root=${XDG_RUNTIME_DIR%/run}
-    [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_BUDGETS:-0} == loaded &&
+    [[ ( $1 == gnome || $service == 1 ) && $fixture == fixture.py && ${AEROGRID_BUDGETS:-0} == loaded &&
         ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
         ${AEROGRID_MIXED:-0} == 0 && ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 &&
         ${AEROGRID_KWIN_EXISTING:-0} == 0 && ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 &&

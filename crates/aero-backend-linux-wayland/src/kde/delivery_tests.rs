@@ -105,6 +105,206 @@ async fn replace_awake(id: &str, future_ack: bool) {
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+async fn observed(
+    bus: &PrivateDbus,
+) -> (
+    Arc<KdeBackend>,
+    Proxy<'static>,
+    Arc<KdeServiceWitness>,
+    KWinPollResponse,
+) {
+    let client = bus.connect().await;
+    client.request_name(KDE_KWIN_BUS_NAME).await.unwrap();
+    client.request_name(KGLOBALACCEL_BUS_NAME).await.unwrap();
+    let mut cfg = KdeBackendConfig::new(CompiledKeymap::default());
+    cfg.include_system_lock_bus = false;
+    let witness = Arc::new(KdeServiceWitness::new());
+    let backend =
+        KdeBackend::start_observed(cfg, bus.connect().await, Arc::new(|_| {}), witness.clone())
+            .await
+            .unwrap();
+    let proxy = Proxy::new_owned(
+        client,
+        KWIN_BRIDGE_BUS_NAME,
+        KWIN_BRIDGE_OBJECT_PATH,
+        KWIN_BRIDGE_BUS_NAME,
+    )
+    .await
+    .unwrap();
+    let mut req = snapshot("script");
+    req.windows = Some(
+        (1..=50)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "internal_id": i.to_string(), "pid": 42, "resource_class": "konsole",
+                    "normal_window": true, "frame": Rect::new(0, 0, 800, 600)
+                }))
+                .unwrap()
+            })
+            .collect(),
+    );
+    let first = poll(proxy.clone(), req).await;
+    (backend, proxy, witness, first)
+}
+
+#[tokio::test]
+async fn service_checks_translated_sets_and_seals_before_teardown() {
+    let bus = PrivateDbus::start().await;
+    let (backend, proxy, witness, first) = observed(&bus).await;
+    let rect = Rect::new(0, 0, 800, 600);
+    for index in 0..200 {
+        let plan = u64::try_from(index).unwrap() + 10;
+        let at = SimInstant(plan * 100);
+        let binding = if index % 2 == 0 { 2 } else { 1 };
+        witness.ingress(binding, at);
+        assert_eq!(witness.consume_ingress(binding, at), Some(1));
+        assert!(witness.reserve(index, plan, 1));
+        if binding == 2 {
+            backend.dispatch_hide_and_focus(
+                plan,
+                (1..=50)
+                    .map(|i| WindowHideOp {
+                        handle: PlatformWindowHandle(i),
+                        tx_gen: plan,
+                        topology_epoch: 1,
+                        method: HideMethod::WaylandMinimize,
+                        resize_park: None,
+                        park_position: None,
+                        restore_rect: rect,
+                    })
+                    .collect(),
+                None,
+            );
+            assert_eq!(witness.batch(index), Some((0, 0, 50)));
+        } else {
+            backend.dispatch_show_and_move(
+                plan,
+                (1..=50)
+                    .rev()
+                    .map(|i| WindowShowMoveOp {
+                        handle: PlatformWindowHandle(i),
+                        tx_gen: plan,
+                        topology_epoch: 1,
+                        unhide: true,
+                        target_rect: rect,
+                        is_floating: false,
+                        is_native_fullscreen: false,
+                        cross_dpi_move: false,
+                    })
+                    .collect(),
+            );
+            backend.dispatch_hide_and_focus(
+                plan,
+                vec![],
+                Some(FocusOp {
+                    target: Some(PlatformWindowHandle(1)),
+                    focus_gen: plan,
+                    raise: true,
+                }),
+            );
+            assert_eq!(witness.batch(index), Some((50, 50, 0)));
+        }
+        if index == 99 {
+            let reply = poll(
+                proxy.clone(),
+                KWinPollRequest {
+                    bridge_id: "script".into(),
+                    daemon_epoch: first.daemon_epoch,
+                    last_ack_seq: first.seq,
+                    monitors: None,
+                    windows: None,
+                    batch_floor: None,
+                },
+            )
+            .await;
+            assert_eq!(reply.commands.len(), 150);
+            backend.request_full_refresh(1);
+            let ack = poll(
+                proxy.clone(),
+                KWinPollRequest {
+                    bridge_id: "script".into(),
+                    daemon_epoch: first.daemon_epoch,
+                    last_ack_seq: reply.seq,
+                    monitors: None,
+                    windows: None,
+                    batch_floor: None,
+                },
+            )
+            .await;
+            assert_eq!(ack.commands.len(), 1);
+        }
+    }
+    assert_ne!(witness.summary().1, 0); // missing actor handoff
+    witness.freeze();
+    assert_eq!(witness.summary(), (1, 0));
+    poll(proxy, snapshot("script")).await;
+    backend.shutdown();
+    assert_eq!(witness.summary(), (1, 0));
+}
+
+#[tokio::test]
+async fn service_rejects_duplicate_uuid_even_on_full_count_and_later_retry() {
+    let bus = PrivateDbus::start().await;
+    let (backend, _proxy, witness, _) = observed(&bus).await;
+    witness.ingress(2, SimInstant(7));
+    assert_eq!(witness.consume_ingress(2, SimInstant(7)), Some(1));
+    assert!(witness.reserve(0, 41, 1));
+    let mut hides: Vec<_> = (1..=50)
+        .map(|i| WindowHideOp {
+            handle: PlatformWindowHandle(i),
+            tx_gen: 41,
+            topology_epoch: 1,
+            method: HideMethod::WaylandMinimize,
+            resize_park: None,
+            park_position: None,
+            restore_rect: Rect::new(0, 0, 800, 600),
+        })
+        .collect();
+    hides[0].handle = PlatformWindowHandle(2);
+    backend.dispatch_hide_and_focus(41, hides.clone(), None);
+    assert_ne!(witness.summary().1 & service::TRANSLATION, 0);
+    hides[0].handle = PlatformWindowHandle(1);
+    backend.dispatch_hide_and_focus(41, hides, None);
+    assert_eq!(witness.batch(0), None);
+    assert_eq!(witness.consume_ingress(2, SimInstant(7)), None);
+    assert!(!witness.reserve(1, 41, 1));
+}
+
+#[tokio::test]
+async fn service_latches_replays_qml_and_same_script_reconnect() {
+    let bus = PrivateDbus::start().await;
+    let (_backend, proxy, witness, first) = observed(&bus).await;
+    let replay = poll(
+        proxy.clone(),
+        KWinPollRequest {
+            bridge_id: "script".into(),
+            daemon_epoch: first.daemon_epoch,
+            last_ack_seq: 0,
+            monitors: None,
+            windows: None,
+            batch_floor: None,
+        },
+    )
+    .await;
+    assert_eq!(replay.seq, first.seq);
+    assert_ne!(witness.summary().1 & service::REPLAY, 0);
+    let batch = json!({"bridge_id":"script","daemon_epoch":first.daemon_epoch,"batch_seq":1,
+        "events":[{"type":"HotkeyTriggered","binding_id":2}]});
+    assert!(
+        proxy
+            .call::<_, _, bool>("PushEventBatch", &(batch.to_string(),))
+            .await
+            .unwrap()
+    );
+    assert_ne!(witness.summary().1 & service::BATCH, 0);
+    let mut next = snapshot("script");
+    next.batch_floor = Some(2);
+    poll(proxy, next).await;
+    witness.freeze();
+    assert_eq!(witness.summary().0, 2);
+    assert_ne!(witness.summary().1 & service::AUTHORITY, 0);
+}
+
 #[tokio::test]
 async fn focus_receipt_distinguishes_missing_window_from_desktop() {
     let bus = PrivateDbus::start().await;

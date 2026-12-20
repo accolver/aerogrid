@@ -1,7 +1,6 @@
 //! Private loaded-fixture measurements (TDD §12.2). No control or recovery
 //! decision may depend on this observer, including when its storage fills.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use aero_cli_args::{CmdArgs, Shell, WorkspaceTarget};
@@ -10,9 +9,11 @@ use serde::Serialize;
 use tokio::sync::oneshot;
 
 use crate::brain::{QueuedTransaction, TransactionOrigin};
+#[cfg(target_os = "linux")]
+use aero_backend_linux_wayland::kde::KdeServiceWitness;
 
 mod publication;
-pub(crate) use publication::{AdmitState, Attempt, DispatchCounts, GnomeDispatch, Store};
+pub(crate) use publication::{AdmitState, Attempt, DispatchCounts, DispatchSlot, Store};
 
 const TRANSACTIONS: usize = 1024;
 #[cfg(any(target_os = "linux", test))]
@@ -22,7 +23,7 @@ const ATTEMPTS: usize = 2048;
 #[cfg(any(target_os = "linux", test))]
 const DISPATCHES: usize = 256;
 
-// Only the chord probe requires an epoch. A missing value is invalid there
+// Only the Wayland dispatch probes require an epoch. A missing value is invalid there
 // and ignored elsewhere, so no separate discriminator is needed in the queue.
 pub(crate) type HotkeyEpoch = Option<std::num::NonZeroU64>;
 
@@ -62,8 +63,7 @@ pub(crate) struct Actor {
     active: Option<Transaction>,
     started: Option<Instant>,
     continuation: bool,
-    gnome_chords: bool,
-    invalid: Arc<AtomicBool>,
+    store: Arc<Store>,
     intake_epoch: Option<u64>,
     pending_hellos: usize,
     active_enqueue_epoch: Option<u64>,
@@ -73,7 +73,18 @@ pub(crate) struct Actor {
 
 impl Actor {
     pub(crate) fn observe_intake(&mut self, event: &PlatformEvent) {
-        if !self.gnome_chords {
+        #[cfg(target_os = "linux")]
+        if self.store.kwin.is_some() {
+            if let PlatformEvent::BridgeReconnected { gnome, .. } = event {
+                self.records.hellos += 1;
+                self.pending_hellos += 1;
+                if gnome.is_some() || self.records.hellos != 1 {
+                    self.store.mark_invalid();
+                }
+            }
+            return;
+        }
+        if !self.store.gnome_chords_enabled() {
             return;
         }
         match event {
@@ -92,14 +103,34 @@ impl Actor {
         }
     }
 
-    pub(crate) fn hello_reduced(&mut self) {
-        if self.gnome_chords {
+    pub(crate) fn hello_reduced(&mut self, gnome: bool) {
+        if self.store.dispatch_enabled() && gnome == self.store.gnome_chords_enabled() {
             self.pending_hellos = self.pending_hellos.saturating_sub(1);
         }
     }
 
-    pub(crate) fn capture_hotkey_epoch(&self, brain_epoch: Option<u64>) -> HotkeyEpoch {
-        if !self.gnome_chords || self.pending_hellos > 0 || self.intake_epoch != brain_epoch {
+    pub(crate) fn capture_hotkey_epoch(
+        &self,
+        brain_epoch: Option<u64>,
+        binding_id: u32,
+        at: aero_platform::SimInstant,
+    ) -> HotkeyEpoch {
+        #[cfg(target_os = "linux")]
+        if let Some(witness) = &self.store.kwin {
+            let epoch = witness
+                .consume_ingress(binding_id, at)
+                .and_then(std::num::NonZeroU64::new);
+            if self.records.hellos != 1 || self.pending_hellos != 0 || epoch.is_none() {
+                self.store.mark_invalid();
+            }
+            return epoch;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (binding_id, at);
+        if !self.store.gnome_chords_enabled()
+            || self.pending_hellos > 0
+            || self.intake_epoch != brain_epoch
+        {
             return None;
         }
         brain_epoch.and_then(std::num::NonZeroU64::new)
@@ -107,11 +138,11 @@ impl Actor {
 
     fn note_hotkey_epoch(&mut self, epoch: u64) {
         if epoch == 0 {
-            self.invalid.store(true, Ordering::Release);
+            self.store.mark_invalid();
             return;
         }
         if self.first_hotkey_epoch.is_some_and(|first| first != epoch) {
-            self.invalid.store(true, Ordering::Release);
+            self.store.mark_invalid();
         } else {
             self.first_hotkey_epoch.get_or_insert(epoch);
         }
@@ -145,18 +176,39 @@ impl Actor {
             _ => return,
         };
         let ordinal = self.records.transactions.len() + self.records.overflow + 1;
-        if self.gnome_chords {
+        #[cfg(target_os = "linux")]
+        if self.store.kwin.is_some() {
+            if self.records.hellos != 1 || self.pending_hellos != 0 {
+                self.store.mark_invalid();
+            }
+            if let TransactionOrigin::Hotkey {
+                mode,
+                binding_label,
+                ..
+            } = &queued.origin
+            {
+                let expected = if ordinal % 2 == 0 {
+                    (2, "alt-2")
+                } else {
+                    (1, "alt-1")
+                };
+                if mode != "main" || (target, binding_label.as_str()) != expected {
+                    self.store.mark_invalid();
+                }
+            }
+        }
+        if self.store.dispatch_enabled() {
             if ordinal >= 2 {
                 self.track_unexpected = true;
             }
             if origin == "hotkey" {
-                match queued.gnome_epoch {
+                match queued.hotkey_epoch {
                     Some(ep) if self.pending_hellos == 0 => {
                         self.active_enqueue_epoch = Some(ep.get());
                         self.note_hotkey_epoch(ep.get());
                     }
                     _ => {
-                        self.invalid.store(true, Ordering::Release);
+                        self.store.mark_invalid();
                     }
                 }
             }
@@ -187,24 +239,23 @@ impl Actor {
     pub(crate) fn packet(
         &mut self,
         plan: &DesiredLayoutPlan,
-        store: Option<&Store>,
         gnome_epoch: Option<u64>,
         async_plan: bool,
-    ) -> Option<Arc<GnomeDispatch>> {
+    ) -> Option<Arc<DispatchSlot>> {
         let Some(tx) = &mut self.active else {
-            if self.gnome_chords && self.track_unexpected {
+            if self.store.dispatch_enabled() && self.track_unexpected {
                 self.records.unexpected_packets += 1;
             }
             return None;
         };
         if tx.kind != "none" {
             tx.kind = "multiple";
-            if self.gnome_chords {
+            if self.store.dispatch_enabled() {
                 if self.track_unexpected {
                     self.records.unexpected_packets += 1;
                 }
                 if tx.origin == "hotkey" {
-                    self.invalid.store(true, Ordering::Release);
+                    self.store.mark_invalid();
                 }
             }
             return None;
@@ -222,26 +273,33 @@ impl Actor {
         };
         let is_hotkey = tx.origin == "hotkey";
         let ordinal = tx.ordinal;
-        if self.gnome_chords && is_hotkey && async_plan {
+        if self.store.dispatch_enabled() && is_hotkey && async_plan {
+            #[cfg(target_os = "linux")]
+            if self.store.kwin.is_some() {
+                return self.store.reserve_dispatch(
+                    ordinal,
+                    plan.plan_id,
+                    plan.wal_seq,
+                    self.active_enqueue_epoch.unwrap_or(0),
+                );
+            }
             let matches_enqueue = self
                 .active_enqueue_epoch
                 .is_some_and(|ep| ep != 0 && Some(ep) == gnome_epoch);
             if self.pending_hellos > 0 || !matches_enqueue {
-                self.invalid.store(true, Ordering::Release);
+                self.store.mark_invalid();
             }
             if let Some(ep) = gnome_epoch {
                 self.note_hotkey_epoch(ep);
             } else {
-                self.invalid.store(true, Ordering::Release);
+                self.store.mark_invalid();
             }
-            return store.and_then(|s| {
-                s.reserve_gnome_dispatch(
-                    ordinal,
-                    plan.plan_id,
-                    plan.wal_seq,
-                    gnome_epoch.unwrap_or(0),
-                )
-            });
+            return self.store.reserve_dispatch(
+                ordinal,
+                plan.plan_id,
+                plan.wal_seq,
+                gnome_epoch.unwrap_or(0),
+            );
         }
         None
     }
@@ -271,6 +329,20 @@ impl Actor {
     }
 
     pub(crate) fn handoff(self) {
+        #[cfg(target_os = "linux")]
+        if let Some(witness) = &self.store.kwin {
+            if self.records.hellos != 1
+                || self.pending_hellos != 0
+                || self
+                    .store
+                    .dispatches
+                    .iter()
+                    .any(|d| d.identity().is_some() && d.outcome().is_none())
+            {
+                self.store.mark_invalid();
+            }
+            witness.freeze();
+        }
         let _ = self.sender.send(self.records);
     }
 }
@@ -278,4 +350,4 @@ impl Actor {
 #[cfg(any(target_os = "linux", test))]
 mod export;
 #[cfg(target_os = "linux")]
-pub use export::configure_loaded_probe;
+pub use export::{LoadedProbe, configure_loaded_probe};
