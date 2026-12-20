@@ -173,7 +173,10 @@ class RunnerGuardTests(unittest.TestCase):
         # Only one GNOME chords private-session guard block, strictly before WAYLAND_DISPLAY is exported
         # and before exec_ready.
         wayland_export = text.index("export WAYLAND_DISPLAY=aerogrid-test")
-        exec_ready = text.index("[[ ${exec_ready:-0} == 1 ]]")
+        exec_ready = text.index("if [[ ${exec_ready:-0} != 1 ]]; then")
+        launch = text.index("/usr/bin/python3 -B tests/e2e/desktop.py")
+        self.assertLess(exec_ready, launch)
+        self.assertIn("\n    exit 1\nfi", text[exec_ready:launch])
         guard_marker = "${AEROGRID_GNOME_TRACE:-} == 0 && ${AEROGRID_GNOME_WAL_TIMINGS:-} == 0"
         self.assertEqual(text.count(guard_marker), 1)
         guard_pos = text.index(guard_marker)
