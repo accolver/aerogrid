@@ -2739,6 +2739,12 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
     // 1. Bare `j` refused with warning; `super-1` conflicted & unregistered -> 2 warnings total, 1 registered (`R1-L4`).
     assert_eq!(report.registered, 1);
     assert_eq!(report.action_to_binding.len(), 1);
+    let action = format!(
+        "_k_session:{}{}:mode-main-id-1",
+        client_conn.server_guid(),
+        client_conn.unique_name().unwrap()
+    );
+    assert_eq!(report.action_to_binding.get(&action), Some(&1));
     assert_eq!(report.warnings.len(), 2, "warnings: {:?}", report.warnings);
     assert!(report.warnings.iter().any(|w| w.contains("bare key 'j'")));
     assert!(report.warnings.iter().any(|w| w.contains("conflicted")));
@@ -2794,7 +2800,7 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
     MockKGlobalAccelComponent::global_shortcut_pressed(
         spoof_iface.signal_emitter(),
         KGLOBALACCEL_COMPONENT,
-        "mode-main-id-1",
+        &action,
         111_i64,
     )
     .await
@@ -2813,7 +2819,7 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
     MockKGlobalAccelComponent::global_shortcut_pressed(
         iface_ref.signal_emitter(),
         KGLOBALACCEL_COMPONENT,
-        "mode-main-id-1",
+        &action,
         987_654_321_i64,
     )
     .await

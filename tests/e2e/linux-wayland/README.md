@@ -316,12 +316,15 @@ This directory provides reproducible headless verification for `aero-backend-lin
    and the still-published two-entry original must retain their inodes and bytes
    through disconnect recovery. A missing rename or unrelated write fails the run.
 
-   The opt-in GTK shortcut check (#30) verifies Ctrl+Alt+Shift+9 through
+   The opt-in GTK shortcut check (#30, #269) verifies Ctrl+Alt+Shift+9 through
    KGlobalAccel `shortcutKeys` and calls `invokeShortcut` on the private
    virtual KWin's verified bus connection before and after script replacement.
    Each invocation must switch to workspace 2 with a fresh subscriber event,
    exact native frames, focus and visibility checks, and both WAL entries.
-   This tests service dispatch, not physical key recognition or #32 latency.
+   It then kills the daemon and requires the old action to lose its keys
+   before restart. The replacement daemon must register a distinct action
+   and switch workspaces on invocation. This tests service dispatch, not
+   physical key recognition or #32 latency.
 
    The KDE job also runs the priority regression (#237) with KWin 6.3.6, `kscreen-doctor`
    (`libkscreen-bin` on Debian), Qt 6 Wayland and the GTK fixture dependencies.
