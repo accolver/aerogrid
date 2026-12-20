@@ -3,12 +3,43 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 umask 077
-unset AEROGRID_LOADED_TIMINGS
+unset AEROGRID_LOADED_TIMINGS AEROGRID_GNOME_CHORD_TIMINGS
+case "${AEROGRID_GNOME_LOADED_CHORDS:-0}" in
+    0|1) ;;
+    *) echo 'AEROGRID_GNOME_LOADED_CHORDS must be 0 or 1' >&2; exit 2 ;;
+esac
+case "${AEROGRID_MEASURE_LOADED:-0}" in
+    0|1) ;;
+    *) echo 'AEROGRID_MEASURE_LOADED must be 0 or 1' >&2; exit 2 ;;
+esac
+reject_experimental_overrides() {
+    local var
+    for var in $(compgen -v AEROGRID_EXPERIMENTAL_ || true); do
+        [[ -z ${!var} || ${!var} == 0 ]] || {
+            echo "Experimental override $var is forbidden with $1" >&2
+            exit 2
+        }
+    done
+}
+if [[ ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 1 ]]; then
+    [[ ${1:-} == gnome && ${AEROGRID_BUDGETS:-0} == loaded &&
+        ${AEROGRID_TOOLKIT:-gtk} == gtk && ${AEROGRID_MODAL:-0} == 0 &&
+        ${AEROGRID_GESTURES:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 &&
+        ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_KWIN_EXISTING:-0} == 0 &&
+        ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 ]] || {
+        echo 'AEROGRID_GNOME_LOADED_CHORDS=1 requires gnome with AEROGRID_BUDGETS=loaded and GTK alone' >&2
+        exit 2
+    }
+    reject_experimental_overrides AEROGRID_GNOME_LOADED_CHORDS=1
+    export AEROGRID_GNOME_TRACE=0 AEROGRID_GNOME_WAL_TIMINGS=0 AEROGRID_X11_WAL_TIMINGS=0
+fi
 if [[ ${AEROGRID_MEASURE_LOADED:-0} == 1 ]]; then
-    [[ ${AEROGRID_BUDGETS:-0} == loaded && ${AEROGRID_MODAL:-0} == 0 ]] || {
+    [[ ${AEROGRID_BUDGETS:-0} == loaded && ${AEROGRID_MODAL:-0} == 0 &&
+        ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 ]] || {
         echo 'AEROGRID_MEASURE_LOADED=1 requires AEROGRID_BUDGETS=loaded alone' >&2
         exit 2
     }
+    reject_experimental_overrides AEROGRID_MEASURE_LOADED=1
     export AEROGRID_GNOME_TRACE=0 AEROGRID_GNOME_WAL_TIMINGS=0 AEROGRID_X11_WAL_TIMINGS=0
 fi
 case "${1:-}" in
@@ -26,9 +57,9 @@ limit=120
 width=1280
 if [[ ${AEROGRID_BUDGETS:-0} != 0 ]]; then
     [[ ( $AEROGRID_BUDGETS == 1 || $AEROGRID_BUDGETS == loaded || $AEROGRID_BUDGETS == loaded-live ) &&
-        $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+        $fixture == fixture.py && ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
-        ${AEROGRID_KWIN_EXISTING:-0} == 0 ]] || {
+        ${AEROGRID_KWIN_EXISTING:-0} == 0 && ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 ]] || {
         echo 'Set AEROGRID_BUDGETS=1, loaded or loaded-live alone with the GTK fixture' >&2
         exit 2
     }
@@ -37,6 +68,9 @@ if [[ ${AEROGRID_BUDGETS:-0} != 0 ]]; then
     if [[ $AEROGRID_BUDGETS == loaded* ]]; then
         width=8016
         limit=360
+        if [[ ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 1 ]]; then
+            limit=480
+        fi
     fi
 fi
 if [[ $# == 1 ]]; then
@@ -68,6 +102,21 @@ if [[ $# == 1 ]]; then
     exit
 fi
 [[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
+if [[ ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 1 ]]; then
+    root=${XDG_RUNTIME_DIR%/run}
+    [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_BUDGETS:-0} == loaded &&
+        ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
+        ${AEROGRID_MIXED:-0} == 0 && ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 &&
+        ${AEROGRID_KWIN_EXISTING:-0} == 0 && ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 &&
+        ${AEROGRID_GNOME_TRACE:-} == 0 && ${AEROGRID_GNOME_WAL_TIMINGS:-} == 0 &&
+        ${AEROGRID_X11_WAL_TIMINGS:-} == 0 && $GSETTINGS_BACKEND == keyfile &&
+        $root =~ ^/tmp/aerogrid-test\.[[:alnum:]]{8}$ && -O $root &&
+        $(realpath "$root") == "$root" && $(stat -c %a "$root") == 700 &&
+        $HOME == "$root/home" && $XDG_DATA_HOME == "$root/data" && $XDG_CONFIG_HOME == "$root/config" &&
+        $XDG_CACHE_HOME == "$root/cache" && $XDG_STATE_HOME == "$root/state" &&
+        $(readlink "/proc/$PPID/exe") == */dbus-run-session && -n $DBUS_SESSION_BUS_ADDRESS &&
+        -z ${DISPLAY:-}${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-} ]]
+fi
 if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
     [[ ${AEROGRID_GESTURES:-0} == 0 ]]
     root=${XDG_RUNTIME_DIR%/run}

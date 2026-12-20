@@ -246,6 +246,42 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
     (work / "failure.json").write_text(json.dumps(evidence))
 
 
+def build_config(*, chords=False):
+    config = """config-version = 2
+persistent-workspaces = ['1', '2']
+default-root-container-orientation = 'horizontal'
+[gaps]
+inner.horizontal = 8
+inner.vertical = 8
+outer.left = 8
+outer.right = 8
+outer.top = 8
+outer.bottom = 8
+"""
+    if chords:
+        config += """[mode.main.binding]
+alt-2 = 'workspace 2'
+alt-1 = 'workspace 1'
+"""
+    return config
+
+
+def build_daemon_env(base_env, *, timings, probe=None, chords=False):
+    env = {k: v for k, v in base_env.items() if not k.startswith("AEROGRID_")}
+    env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
+    env["AEROGRID_X11_WAL_TIMINGS"] = "0"
+    if probe is not None:
+        env.update(probe.env)
+        if chords:
+            if "AEROGRID_LOADED_TIMINGS" not in env or env.get("AEROGRID_GNOME_CHORD_TIMINGS") != "1":
+                raise RuntimeError(
+                    "measured GNOME chords require AEROGRID_LOADED_TIMINGS and AEROGRID_GNOME_CHORD_TIMINGS=1"
+                )
+        elif "AEROGRID_GNOME_CHORD_TIMINGS" in env:
+            raise RuntimeError("unexpected AEROGRID_GNOME_CHORD_TIMINGS outside GNOME chords")
+    return env
+
+
 def run(work, daemon, cli, fixture_cmd):
     mac = sys.platform == "darwin"
     if mac and os.environ.get("AEROGRID_DISPOSABLE_AQUA") != "1":
@@ -267,17 +303,6 @@ def run(work, daemon, cli, fixture_cmd):
     report = work / "frames.json"
     socket = os.environ["AEROSPACE_SOCKET"]
     cfg = work / "aerospace.toml"
-    cfg.write_text("""config-version = 2
-persistent-workspaces = ['1', '2']
-default-root-container-orientation = 'horizontal'
-[gaps]
-inner.horizontal = 8
-inner.vertical = 8
-outer.left = 8
-outer.right = 8
-outer.top = 8
-outer.bottom = 8
-""")
 
     def query(*args):
         return subprocess.check_output(
@@ -292,7 +317,23 @@ outer.bottom = 8
     gesture = {}
     last_rehide_probe = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
-    instrument = not mac and os.getenv("AEROGRID_MEASURE_LOADED") == "1"
+    raw_chords = os.environ.get("AEROGRID_GNOME_LOADED_CHORDS", "0")
+    if raw_chords not in ("", "0", "1"):
+        raise RuntimeError("AEROGRID_GNOME_LOADED_CHORDS must be 0 or 1")
+    raw_measure = os.environ.get("AEROGRID_MEASURE_LOADED", "0")
+    if raw_measure not in ("", "0", "1"):
+        raise RuntimeError("AEROGRID_MEASURE_LOADED must be 0 or 1")
+    chords = raw_chords == "1"
+    if chords and (mac or kde or budget != "loaded"):
+        raise RuntimeError("AEROGRID_GNOME_LOADED_CHORDS=1 requires the private GNOME loaded runner")
+    shell_pid = None
+    pinned_actions = None
+    if chords:
+        from wayland_budgets import verify_chords_free, verify_private_gnome_session, wait_chords_registered
+        shell_pid = int(os.environ["AEROGRID_SHELL_PID"])
+        verify_private_gnome_session(work, shell_pid)
+    cfg.write_text(build_config(chords=chords))
+    instrument = not mac and raw_measure == "1"
     if instrument and (budget != "loaded" or os.getenv("AEROGRID_GNOME_TRACE") != "0"):
         raise RuntimeError("loaded timings require the untraced loaded compositor runner")
     probe = manager = None
@@ -303,17 +344,17 @@ outer.bottom = 8
             from wayland_budgets import adopt, launch, measure
             if budget == "loaded":
                 clients, identities = launch(work, fixture_cmd, children, kde, wait)
+        if chords:
+            verify_chords_free(work, shell_pid)
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
         else:
-            env = os.environ.copy()
-            env.pop("AEROGRID_LOADED_TIMINGS", None)
-            env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
             if instrument:
                 from loaded_timings import Probe
-                probe = Probe(work, "kde" if kde else "gnome")
-                env.update(probe.env)
+                probe = (Probe(work, "gnome", gnome_chords=True) if chords
+                         else Probe(work, "kde" if kde else "gnome"))
+            env = build_daemon_env(os.environ, timings=timings, probe=probe, chords=chords)
             manager = subprocess.Popen(args, env=env)
         children.append(manager)
 
@@ -347,6 +388,8 @@ outer.bottom = 8
                            check=True, timeout=5)
 
         wait("real single display", connected, children, 30)
+        if chords:
+            pinned_actions = wait_chords_registered(work, shell_pid, children, wait)
         if mac and query("list-windows", "--all", "--count") != "0":
             raise RuntimeError("expected an empty disposable Aqua login")
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
@@ -355,8 +398,9 @@ outer.bottom = 8
         if budget in ("loaded", "loaded-live"):
             if budget == "loaded-live":
                 clients, identities = launch(work, fixture_cmd, children, kde, wait)
-            before = adopt(work, identities, children, query, kde, wait)
-            measure(work, manager, clients, cli, query, before, kde, checkpoints)
+            before = adopt(work, identities, children, query, kde, wait, chords=pinned_actions)
+            measure(work, manager, clients, cli, query, before, kde, checkpoints,
+                    chords=pinned_actions, shell_pid=shell_pid)
             return
         if not existing:
             fixture = subprocess.Popen(fixture_cmd)

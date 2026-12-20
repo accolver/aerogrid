@@ -39,6 +39,37 @@ including late or rejected writes. Set `AEROGRID_DIAGNOSTICS` to an existing
 directory (default `/diagnostics` if present, else system temp). Keep these with the run
 log; never treat this list as a passing sample. See TDD §12.2 for intervals.
 
+### GNOME loaded native chords
+
+Run this pair separately, with the same release binaries and no other scenario
+flags. Use the private runner below, never a logged-in Shell. Allow eight
+minutes plus cleanup **per run**. Save both outputs, including failures.
+
+```sh
+AEROGRID_BUDGETS=loaded AEROGRID_GNOME_LOADED_CHORDS=1 AEROGRID_MEASURE_LOADED=0 \
+  bash tests/e2e/linux-wayland/run-compositor.sh gnome
+AEROGRID_BUDGETS=loaded AEROGRID_GNOME_LOADED_CHORDS=1 AEROGRID_MEASURE_LOADED=1 \
+  bash tests/e2e/linux-wayland/run-compositor.sh gnome
+```
+
+Both runs disable competing traces and append 100 Alt+2, Alt+1 pairs to the
+existing IPC schedule. The private Shell observer injects one Clutter chord
+at a time. Two fresh matching native frames, journal and logical checks are
+required before advancing. The first matching frame gives a sampled upper
+bound; neither the 100 ms observer cadence nor the second settling frame is a
+daemon latency measurement. Compare these external observations and CLI
+timings across runs. Use the first run for resource claims.
+
+The measured run requires 405 transactions, 202 Phase 1 writes including
+warmups and 200 accepted dispatch returns in its private v2 export. From
+daemon hotkey ingress, Alt+2 includes the WAL gate through hide acceptance;
+Alt+1 ends at show acceptance before focus and pruning. Neither plan mixes
+shows and hides, so neither takes the arrival barrier. Each direction must
+have 100 samples with nearest-rank p95 strictly below 16,000 µs. This interval
+excludes physical input and Shell-to-daemon delivery. Keep Brain and WAL
+populations separate by input source. Require both runs to exit cleanly and
+verify native restoration, journal removal and accelerator release.
+
 ### Fixture modes
 
 Both modes replace the crash test and use a private bus, temporary home,
