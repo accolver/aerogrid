@@ -56,6 +56,14 @@ dispatch. WAL 5 acknowledgment/dispatch offsets were 278/329 µs and
 606/658 µs respectively. Both verified native re-hide before querying
 timings. Neither reproduced the double deadline.
 
+On Shell 48 at `5c38fa9`, [same-stream refresh](https://github.com/accolver/aerogrid/issues/230)
+left both tiles visible after WAL 9 and 10 timed out. Shell received
+the warnings 2.476 ms apart; the archive lacks daemon timestamps. With
+relative submission times and fresh frame and journal checks at `f7fec65`,
+both [PR](https://github.com/accolver/aerogrid/actions/runs/50618263159/job/156189859729)
+and [push](https://github.com/accolver/aerogrid/actions/runs/50618243901/job/156189799748)
+runs passed re-hide, disable and recovery. The original delay remains unexplained.
+
 On `323389c` (same tree as `b2a1ac9`), [KWin delivery tests](https://github.com/accolver/aerogrid/actions/runs/50600327404/job/156133667124)
 verified stale epoch rejection, ACK limits, lost reply deduplication and
 gesture cancellation on a fresh snapshot. [Native KWin](https://github.com/accolver/aerogrid/actions/runs/50600327421/job/156133566788)
@@ -112,6 +120,11 @@ long-term resource stability.
   Xvfb runs](https://github.com/accolver/aerogrid/issues/48#issuecomment-7883040215)
   each ran churn with watchdog recovery, fullscreen lifecycle and first-write
   collision concurrently. All 300 cases passed without retries.
+  At `221910d`, [two Ubuntu attempts](https://github.com/accolver/aerogrid/issues/200#issuecomment-7885612927)
+  recorded churn deadlines with matching marked records. The standalone
+  instrumented Xvfb suites at `51f6ac7` passed 245/245 with [default features](https://github.com/accolver/aerogrid/actions/runs/50618459454/job/156190467137)
+  and 245/245 with [all features](https://github.com/accolver/aerogrid/actions/runs/50618782006/job/156191438565).
+  The standalone runs omit the preceding workspace CI workload.
 
 ### X11 application fixtures
 
@@ -127,6 +140,13 @@ back immediately after detachment. At 82 ms the button was down. A direction
 8 `_NET_WM_MOVERESIZE` request preceded a tile swap; the source retained
 the document and focus. The single- and multi-tab controls with a spare-tab
 preflight merged successfully. The trace does not reveal Chrome's hit test.
+
+On [Chrome 158 at `69b7e2a`](https://github.com/accolver/aerogrid/actions/runs/50618299524/job/156189976247),
+both 83 ms presses produced direction 8 and a swap, even when the first
+motion leg finished at 408 ms instead of 186 ms. A 324 ms press completing
+the same leg at 406 ms merged. With quarter-duration browser animations,
+an 84 ms press completing at 182 ms also merged. This supports sensitivity
+to browser animation at press time. The two default early cases still fail.
 
 All eight `browser_properties.py` checks passed on `66e5a0b` with
 `-Walways::ResourceWarning` and no resource warnings. They cover shrinking
