@@ -305,3 +305,25 @@ reconnect. Overlap is possible when recovering to a smaller work area.
 
 Keep the same build available until all trial journals are cleared. An
 older reader cannot authenticate a journal containing `parked_size`.
+
+### Physical title-bar dragging
+
+Use the foreground disposable three-display setup with the laptop on the left.
+Build the multi-display fixture, stage and authorize the signed app, and close
+unrelated windows. From the repo root use a new short work path.
+
+```sh
+work=$(mktemp -d)
+AEROGRID_DISPOSABLE_AQUA=1 python3 -Bu tests/e2e/macos/titlebar.py "$work" \
+  "$stage/AeroSpaceRS.app/Contents/MacOS" \
+  "$stage/AeroGridFixture.app/Contents/MacOS/AeroGridFixture"
+```
+
+Drag by the native title bar. Swap the right tile onto the left. Hold Option
+before grabbing the same window, drag it down and release Option before
+mouse-up. Move the floating window to the right, then press Option-Shift-;
+and release all modifiers before F. Drag the indicated tile to the middle
+display. Check the menu bar for three visible workspace names, vertical
+separators and bold focus. Record visual confirmation and physical key
+delivery separately from frame assertions. An IPC trigger cannot prove
+that the keyboard shortcut reached the app.

@@ -23,6 +23,9 @@ import {
 // Run the actual extension with a deterministic Gio write scheduler. Only the
 // compositor and transport boundary are supplied here; no session bus or display.
 function heldBridge() {
+    const timers = new Map();
+    let sourceId = 0;
+    const actors = [];
     const source = readFileSync(new URL('../extension.js', import.meta.url), 'utf8');
     const layoutManager = { monitors: [{ width: 900, height: 600 }] };
     class Bytes extends Uint8Array {
@@ -33,12 +36,21 @@ function heldBridge() {
         source.slice(source.indexOf('const BRIDGE_DBUS_PATH')).replace('export default ', '') +
         '\nAeroGridGnomeBridge', {
             ...compat, BoundedNdjsonReader, encodeNdjsonLine, console, READ_CHUNK_BYTES: 65536,
-            Extension: class {}, GLib: { Bytes, timeout_add: (_, delay) => delay },
             Gio: { DBus: {}, DBusExportedObject: {
                 wrapJSObject: (_, impl) => ({ ...impl, export() {} }),
             } },
+            Extension: class {}, GLib: {
+                Bytes, Source: { remove: id => timers.delete(id) },
+                timeout_add(_, delay, callback) {
+                    if (delay !== 250) return delay;
+                    const id = ++sourceId;
+                    timers.set(id, () => { timers.delete(id); callback(); });
+                    return id;
+                },
+            },
             Config: { PACKAGE_VERSION: '46' },
-            global: { get_pointer: () => [1, 2, 8], get_current_time: () => 1 }, Main: { layoutManager },
+            global: { get_pointer: () => [1, 2, 8], get_current_time: () => 1,
+                get_window_actors: () => actors }, Main: { layoutManager },
             Meta: { GrabOp: { MOVING: 1 } }, Clutter: { ModifierType: { MOD1_MASK: 8 } },
         });
     const bridge = new Bridge();
@@ -48,6 +60,10 @@ function heldBridge() {
     bridge._reader = new BoundedNdjsonReader();
     bridge._closeSocket();
     bridge._trackedWindows = new Map();
+    bridge._firstFrameTimers = new Map();
+    bridge._firstFrameSignals = new Map();
+    bridge._pendingMinimizeOps = new Map();
+    bridge._globalSignals = [];
     bridge._grabbedActions = new Map([[7, { bindingId: 88 }]]);
     bridge._hiddenByAerospace = new Set();
     bridge._reconnectAttempt = 0;
@@ -80,8 +96,166 @@ function heldBridge() {
         return new TextDecoder().decode(Uint8Array.from(wire.flatMap(b => [...b])))
             .trim().split('\n').map(line => JSON.parse(line));
     }
-    return { bridge, layoutManager, signals, retries, drain, step: n => complete(n) };
+    return { bridge, layoutManager, signals, retries, drain, step: n => complete(n), timers, actors };
 }
+
+function mappingWindow(id, width = 0, hasActor = true) {
+    const callbacks = {};
+    const frame = { x: 0, y: 0, width, height: 240 };
+    const actor = {
+        get_meta_window: () => win,
+        connect(name, cb) { callbacks[name] = cb; return 1; },
+        disconnect() {}, // Keep stale callbacks callable to exercise lifetime checks.
+    };
+    const win = {
+        get_id: () => id, get_title: () => `editor-${id}`, get_frame_rect: () => frame,
+        get_compositor_private: () => hasActor ? actor : null,
+        connect: actor.connect, disconnect() {},
+    };
+    return { callbacks, win, frame, actor };
+}
+
+test('enable during mapping and offline readiness preserve established and minimized lifetimes', async () => {
+    const { bridge, actors, drain } = heldBridge();
+    const mapping = mappingWindow(1);
+    const established = mappingWindow(2, 360);
+    const minimized = mappingWindow(3);
+    minimized.win.minimized = true;
+    actors.push(mapping.actor, established.actor, minimized.actor);
+    bridge._adoptExistingWindows();
+    established.frame.width = 0;
+    bridge._hiddenByAerospace.add(3);
+    const ids = reconnect => Array.from(bridge._snapshot(reconnect).windows, w => w.window_id);
+    assert.deepEqual(ids(true), [2, 3]);
+    assert.deepEqual(ids(false), [2, 3]);
+    bridge._cmdFetchTitles(12, [1]);
+    assert.equal((await drain())[0].entries[0].title, 'editor-1');
+    bridge._closeSocket();
+    mapping.frame.width = 360;
+    mapping.callbacks['first-frame']();
+    assert.deepEqual(ids(true), [1, 2, 3]);
+});
+
+test('repeated overflow samples only admitted windows, including creation lost during refresh', async () => {
+    const { bridge, drain, signals } = heldBridge();
+    const client = mappingWindow(1, 360);
+    signals['window-created'](null, client.win);
+    const overflow = () => {
+        for (let i = 0; i < 258; i++) signals['accelerator-activated'](null, 7);
+        assert.equal(bridge._refreshPending, true);
+    };
+    overflow();
+    assert.deepEqual((await drain()).at(-1).windows, []);
+    overflow();
+    client.callbacks['first-frame']();
+    const frames = await drain();
+    assert.deepEqual(frames.map(f => f.type), ['HotkeyTriggered', 'Hello', 'HotkeyTriggered', 'Hello']);
+    assert.equal(frames.at(-1).windows[0].window_id, 1);
+    const other = mappingWindow(2, 360);
+    signals['window-created'](null, other.win);
+    overflow();
+    assert.equal((await drain()).at(-1).windows.length, 1);
+    other.callbacks['first-frame']();
+    assert.equal((await drain()).at(-1).window.window_id, 2);
+});
+
+test('empty fallback waits for usable geometry, even without an actor or first-frame signal', async () => {
+    const { bridge, drain, timers } = heldBridge();
+    let afterPublication;
+    for (const id of [1, 2, 3]) {
+        const { win, callbacks, frame, actor } = mappingWindow(id, 0, id !== 1);
+        if (id === 2) actor.connect = () => { throw new Error('no first-frame signal'); };
+        bridge._onWindowCreated(win, true);
+        const timeout = [...timers.values()][0];
+        if (id === 3) callbacks['first-frame']();
+        timeout();
+        assert.equal(bridge._snapshot(false).windows.length, id - 1);
+        frame.width = 360;
+        bridge._pinWindowToWorkspace0 = () => {
+            assert.equal(bridge._snapshot(false).windows.length, id);
+            callbacks['position-changed']();
+        };
+        callbacks['size-changed']();
+        afterPublication = callbacks['size-changed'];
+        callbacks['first-frame']?.();
+        timeout();
+    }
+    const created = await drain();
+    assert.deepEqual(created.map(f => f.type), Array(3).fill('WindowCreated'));
+    assert.deepEqual(created.map(f => [f.window.window_id, f.window.frame.width]), [[1, 360], [2, 360], [3, 360]]);
+    afterPublication();
+    const observed = (await drain()).at(-1);
+    assert.equal(observed.type, 'WindowGeometryObserved');
+    assert.equal(observed.window_id, 3);
+});
+
+test('minimize admits a pending client and zero geometry cannot withdraw ownership', async () => {
+    const { bridge, timers, drain } = heldBridge();
+    const { win, callbacks } = mappingWindow(1);
+    bridge._onWindowCreated(win, true);
+    win.minimized = true;
+    callbacks['notify::minimized']();
+    assert.equal(timers.size, 0);
+    callbacks['first-frame']();
+    const frames = await drain();
+    assert.deepEqual(frames.map(f => f.type), ['WindowCreated']);
+    assert.equal(frames[0].window.is_minimized, true);
+    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerospace, false);
+    bridge._hiddenByAerospace.add(1);
+    assert.equal(bridge._snapshot(true).windows[0].hidden_by_aerospace, true);
+});
+
+test('unmanaged, replaced and disabled callbacks cannot admit or cancel another lifetime', async () => {
+    const { bridge, drain, timers } = heldBridge();
+    const old = mappingWindow(1, 360);
+    bridge._onWindowCreated(old.win, true);
+    const timeout = [...timers.values()][0];
+    old.callbacks.unmanaged();
+    const next = mappingWindow(1, 360);
+    bridge._onWindowCreated(next.win, true);
+    old.callbacks['first-frame']();
+    old.callbacks.unmanaged();
+    timeout();
+    assert.equal(timers.size, 1);
+    const current = [...timers.values()][0];
+    current();
+    assert.deepEqual((await drain()).map(f => f.type), ['WindowDestroyed', 'WindowCreated']);
+    const pending = mappingWindow(2, 360);
+    bridge._onWindowCreated(pending.win, true);
+    const late = [...timers.values()][0];
+    bridge._grabbedActions.clear();
+    bridge.disable();
+    pending.callbacks['first-frame']();
+    pending.callbacks['size-changed']();
+    late();
+    assert.equal(bridge._trackedWindows.size, 0);
+    assert.equal(timers.size, 0);
+});
+
+test('skipped or re-minimized focus targets never receive FocusApplied', async () => {
+    const { bridge, drain } = heldBridge();
+    const focus = focus_gen => bridge._cmdHideAndFocus([], { window_id: 42, focus_gen });
+    focus(1); // Already unmanaged.
+    const win = { minimized: true, activate() { assert.fail('activated minimized window'); } };
+    bridge._trackedWindows.set(42, { win });
+    focus(2);
+    win.minimized = false;
+    win.activate = () => { win.minimized = true; };
+    focus(3);
+    win.minimized = false;
+    win.activate = () => { bridge._trackedWindows.set(42, { win }); };
+    focus(4);
+    let activated = false;
+    win.activate = () => { activated = true; };
+    focus(5);
+    assert.equal(activated, true);
+    bridge._cmdHideAndFocus([], { focus_gen: 6 });
+    bridge._cmdHideAndFocus([], { window_id: null, focus_gen: 7 });
+    assert.deepEqual(await drain(), [
+        { type: 'FocusApplied', window_id: 42, focus_gen: 5 },
+        { type: 'FocusApplied', window_id: null, focus_gen: 7 },
+    ]);
+});
 
 test('a delayed workspace hide, show and focus cannot claim a native minimize', () => {
     const { bridge } = heldBridge();

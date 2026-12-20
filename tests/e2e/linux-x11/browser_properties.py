@@ -1,0 +1,317 @@
+"""Private Xvfb isolation, readiness and property regressions (#111, #114, #120)."""
+
+from contextlib import ExitStack, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from Xlib import X, XK, error
+from Xlib.ext import xtest
+
+import browser
+from browser import isolate, property_snapshot
+
+
+class StartupReadiness(unittest.TestCase):
+    def test_partial_line_deadline(self):
+        # Keep stdout open even after a second fragment. The child's alarm
+        # bounds the regression if ready() blocks waiting for a newline.
+        writer = """
+import os, signal
+os.write(1, b'unix:')
+signal.signal(signal.SIGALRM, lambda *_: os.write(1, b'path='))
+signal.alarm(3)
+signal.pause()
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.alarm(6)
+signal.pause()
+"""
+        with ExitStack() as stack:
+            child = browser.start(stack, sys.executable, "-I", "-c", writer,
+                                  stdout=subprocess.PIPE, env={})
+            started = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "server startup timeout"):
+                browser.ready(child)
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 5)
+            self.assertLess(elapsed, 7)
+            self.assertIsNone(child.poll())
+        self.assertEqual(child.returncode, -signal.SIGTERM)
+        self.assertTrue(child.stdout.closed)
+
+    def test_line_limits(self):
+        for data, failure in (("", "failed"), ("42", "failed"), (" \n", "failed"),
+                              ("x" * 4097, "too long"), ("x" * 4097 + "\n", "too long"),
+                              ("x" * 4096 + "\n", None)):
+            with self.subTest(length=len(data), newline=data.endswith("\n")):
+                with ExitStack() as stack:
+                    child = browser.start(stack, sys.executable, "-I", "-c",
+                                          "import sys; sys.stdout.write(sys.argv[1])", data,
+                                          stdout=subprocess.PIPE, env={})
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, "server startup " + failure):
+                            browser.ready(child)
+                    else:
+                        self.assertEqual(browser.ready(child), data[:-1])
+                self.assertIsNotNone(child.returncode)
+                self.assertTrue(child.stdout.closed)
+
+
+class RendererSandbox(unittest.TestCase):
+    def test_process_type_boundaries(self):
+        exe = b"/usr/lib/chromium/chromium"
+        self.assertEqual(browser.renderer_form(exe + b"\0--type=renderer\0--lang=en\0"), "argv")
+        self.assertEqual(browser.renderer_form(b"/proc/self/exe --type=renderer\0\0"), "title")
+        for suffix in (b" --type=renderer-helper", b" --type=utility --type=renderer",
+                       b" --type=renderer\0--lang=en", b"\0--label= --type=renderer\0",
+                       b"\t--type=renderer", b" --type=renderer\t--lang=en"):
+            self.assertIsNone(browser.renderer_form(exe + suffix))
+        self.assertIsNone(browser.renderer_form(b"other --type=renderer"))
+
+    def test_flattened_renderer_still_requires_isolation(self):
+        # Present a single argv[0] like Chromium's setproctitle, using a real
+        # unsandboxed descendant. It must reach, and fail, the kernel checks.
+        self.check_renderer_failure("/usr/lib/chromium/chromium --type=renderer --lang=en-US",
+                                    "lacks sandbox evidence", 1)
+
+    def test_unknown_renderer_title_cannot_be_skipped(self):
+        self.check_renderer_failure("/opt/chromium --type=renderer --lang=en-US",
+                                    "unrecognized renderer", 0)
+
+    def check_renderer_failure(self, title, message, recognized):
+        parent = """
+import subprocess, sys
+with subprocess.Popen([sys.argv[1]], executable="/bin/cat", stdin=subprocess.PIPE):
+    print("ready", flush=True)
+    sys.stdin.buffer.read(1)
+"""
+        with subprocess.Popen([sys.executable, "-I", "-c", parent, title],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(browser.ready(child), "ready")
+                counts = {}
+                with self.assertRaisesRegex(RuntimeError, message):
+                    browser.wait("renderer detection", lambda: browser.renderer_sandbox(child, counts),
+                                 timeout=1)
+                self.assertEqual((counts["markers"], counts["title"], counts["verified"]),
+                                 (1, recognized, 0))
+            finally:
+                child.stdin.close()
+                child.wait(timeout=3)
+
+
+class BrowserIsolation(unittest.TestCase):
+    def test_teardown(self):
+        for failure in (None, "Xvfb", "probe", "dbus-daemon"):
+            with self.subTest(failure=failure):
+                self.check_teardown(failure)
+
+    def check_teardown(self, failure):
+        # Retain real objects so implicit finalization cannot mask a leak.
+        sockets = []
+        peers = []
+        children = []
+        start = browser.start
+
+        class TrackedSocket(socket.socket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                sockets.append(self)
+
+            def connect(self, address):
+                super().connect(address)
+                peers.append(self.getpeername())
+                if failure == "probe" and len(peers) == 2:
+                    # EOF is not proof that the X server rejected credentials.
+                    self.shutdown(socket.SHUT_RD)
+
+        def launch(stack, command, *args, **kwargs):
+            if command == failure:
+                # A real EOF before the display number or bus address.
+                command, args = "/bin/false", ()
+            child = start(stack, command, *args, **kwargs)
+            children.append(child)
+            return child
+
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as scope:
+            scope.callback(os.chdir, Path.cwd())
+            scope.callback(os.environ.update, os.environ.copy())
+            scope.callback(os.environ.clear)
+            scope.enter_context(patch.object(socket, "socket", TrackedSocket))
+            scope.enter_context(patch.object(browser, "start", launch))
+            if failure == "probe":
+                scope.enter_context(self.assertRaisesRegex(RuntimeError, "incomplete Xvfb setup"))
+            elif failure:
+                scope.enter_context(self.assertRaisesRegex(RuntimeError, "server startup failed"))
+            with ExitStack() as resources:
+                x = isolate(resources, Path(directory))
+                x.sync()
+                self.assertTrue(os.environ["DBUS_SESSION_BUS_ADDRESS"].startswith("unix:"))
+                self.assertTrue(all(child.poll() is None for child in children))
+
+        self.assertEqual(len(children), 1 if failure in ("Xvfb", "probe") else 2)
+        if failure != "Xvfb":
+            self.assertEqual(len(peers), 2)
+            self.assertEqual(peers[0], peers[1])
+        with self.subTest(resource="sockets"):
+            self.assertEqual([sock.fileno() for sock in sockets], [-1] * len(sockets))
+        for child in children:
+            self.assertIsNotNone(child.returncode)
+            with self.subTest(resource=child.args[0]):
+                self.assertTrue(child.stdout.closed)
+
+
+class RemapDiagnostics(unittest.TestCase):
+    def test_missing_move_and_switch_before_cleanup(self):
+        binary = Path(__file__).resolve().parents[3] / "target/debug/aerospaced"
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.callback(os.chdir, Path.cwd())
+            stack.callback(os.environ.update, os.environ.copy())
+            stack.callback(os.environ.clear)
+            home = Path(directory)
+            x = isolate(stack, home)
+            root = x.screen().root
+            atom = x.intern_atom
+            cfg = home / "test.toml"
+            cfg.write_text("config-version = 2\n[mode.main.binding]\n"
+                           "alt-shift-2 = 'move-node-to-workspace 2'\n")
+            wal = home / "state/recovery.json"
+            daemon = browser.start(stack, binary, "--backend", "x11", "--display",
+                                   os.environ["DISPLAY"], "--config-path", cfg, "--socket",
+                                   home / "run/s.sock", "--wal-path", wal)
+            active = atom("_NET_ACTIVE_WINDOW")
+            lifetime = atom("_AEROGRID_WINDOW_LIFETIME")
+            browser.wait("WM", lambda: property_snapshot(root, atom("_NET_SUPPORTING_WM_CHECK")))
+            targets = {}
+            for label in ("A", "B"):
+                w = root.create_window(0, 0, 400, 300, 0, X.CopyFromParent)
+                w.set_wm_class("fixture", "Fixture")
+                w.change_property(atom("_NET_WM_NAME"), atom("UTF8_STRING"), 8, b"PRIVATE-TITLE")
+                w.change_property(atom("_NET_WM_PID"), atom("CARDINAL"), 32, [os.getpid()])
+                w.map()
+                browser.wait(label, lambda: property_snapshot(root, active) == [w.id])
+                targets[label] = (w.id, os.getpid(), property_snapshot(w, lifetime))
+
+            def failure(path, probe=None, stage="remap B"):
+                def broken():
+                    raise RuntimeError("original")
+
+                output = io.StringIO()
+                expected = f"^timeout: {stage}$" if probe else "^original$"
+                with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, expected):
+                    browser.wait_for_b(stage, probe or broken, path, daemon, targets, timeout=0.1)
+                line = output.getvalue()
+                self.assertEqual(len(line.splitlines()), 1)
+                self.assertNotIn("PRIVATE", line)
+                self.assertNotIn(directory, line)
+                self.assertNotIn(str(targets["B"][2]), line)
+                prefix = f"{stage} snapshot daemon alive True "
+                self.assertTrue(line.startswith(prefix), line)
+                return line.removeprefix(prefix).strip()
+
+            # Withhold Alt+Shift+2: B stays focused in the original split.
+            report = json.loads(failure(wal, lambda: w.get_attributes().map_state == X.IsUnmapped,
+                                        "move B"))
+            self.assertEqual(report["input"], "B")
+            self.assertTrue(report["B"]["active"])
+            for label in targets:
+                self.assertEqual(report[label]["mapped"], X.IsViewable)
+                self.assertTrue(report[label]["lifetime"])
+                self.assertEqual(report[label]["frame"][2:], [960, 1080])
+            self.assertEqual(report["wal"], "absent")
+
+            keys = [x.keysym_to_keycode(XK.string_to_keysym(k)) for k in ("Alt_L", "Shift_L", "2")]
+            for code in keys:
+                xtest.fake_input(x, X.KeyPress, code)
+            for code in reversed(keys):
+                xtest.fake_input(x, X.KeyRelease, code)
+            x.sync()
+            browser.wait("B parked", lambda: w.get_attributes().map_state == X.IsUnmapped
+                         and property_snapshot(root, active) == [targets["A"][0]])
+
+            # Withhold Alt+2: B cannot become viewable.
+            report = json.loads(failure(wal, lambda: w.get_attributes().map_state == X.IsViewable))
+            self.assertEqual(report["input"], "A")
+            self.assertTrue(report["A"]["active"])
+            self.assertEqual(report["A"]["frame"], [0, 0, 1920, 1080])
+            self.assertEqual(report["B"]["mapped"], X.IsUnmapped)
+            self.assertTrue(report["B"]["hidden"] and report["B"]["lifetime"])
+            self.assertTrue(report["wal"]["B"]["identity"])
+            self.assertFalse(report["wal"]["A"]["identity"])
+            bad = home / "PRIVATE"
+            bad.write_bytes(b"x" * 65537)
+            self.assertEqual(json.loads(failure(bad))["wal"], "oversized")
+            bad.write_text("PRIVATE-WAL")
+            w.destroy()
+            x.sync()
+            report = json.loads(failure(bad))
+            self.assertEqual(report["B"]["window"], "vanished")
+            self.assertEqual(report["wal"], "invalid")
+            x.grab_server()
+            x.sync()
+            try:
+                self.assertEqual(failure(wal), "timeout")
+            finally:
+                x.ungrab_server()
+                x.sync()
+
+
+class BrowserProperties(unittest.TestCase):
+    def test_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.callback(os.chdir, Path.cwd())
+            stack.callback(os.environ.update, os.environ.copy())
+            stack.callback(os.environ.clear)
+            x = isolate(stack, Path(directory))
+            window = x.screen().root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
+            name = x.intern_atom("_NET_WM_NAME")
+            utf8 = x.intern_atom("UTF8_STRING")
+            self.assertEqual(property_snapshot(window, name), [])
+            original = b"x" * 96
+            window.change_property(name, utf8, 8, original)
+            get = window.get_property
+            offsets = []
+
+            def shrink(prop, kind, offset, length, *args, **kwargs):
+                offsets.append(offset)
+                reply = get(prop, kind, offset, length, *args, **kwargs)
+                if len(offsets) == 1:
+                    # A second request at python-xlib's default offset of
+                    # ten words would now start beyond the new end.
+                    window.change_property(name, utf8, 8, b"short")
+                    x.sync()
+                return reply
+
+            window.get_property = shrink
+            self.assertEqual(bytes(property_snapshot(window, name)), original)
+            self.assertEqual(offsets, [0])
+            self.assertEqual(bytes(property_snapshot(window, name)), b"short")
+            self.assertEqual(offsets, [0, 0])
+
+            limit = b"x" * 65536
+            window.change_property(name, utf8, 8, limit)
+            self.assertEqual(bytes(property_snapshot(window, name)), limit)
+            window.change_property(name, utf8, 8, limit + b"x")
+            with self.assertRaisesRegex(RuntimeError, "bytes_after=1$"):
+                property_snapshot(window, name)
+            self.assertEqual(offsets, [0] * 4)
+            lifetime = x.intern_atom("_AEROGRID_WINDOW_LIFETIME")
+            words = [0, 1, 0x80000000, 0xffffffff]
+            window.change_property(lifetime, x.intern_atom("CARDINAL"), 32, words)
+            self.assertEqual(property_snapshot(window, lifetime), words)
+            window.destroy()
+            with self.assertRaises(error.BadWindow):
+                property_snapshot(window, name)
+
+
+if __name__ == "__main__":
+    unittest.main()
