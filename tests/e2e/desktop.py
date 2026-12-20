@@ -144,6 +144,8 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
             "windows": [
                 {"id": int(w["id"]), "frame": list(map(int, w["frame"])),
                  **({"changes": int(w["changes"])} if "changes" in w else {}),
+                 **({"flags": [v if isinstance(v, bool) else None for v in w["flags"][:5]]}
+                    if "flags" in w else {}),
                  "minimized": w["minimized"] is True, "focused": w["focused"] is True}
                 for w in data["windows"] if w["pid"] == fixture_pid
             ],
@@ -153,7 +155,10 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
                 key: value for key, value in cut.items()
                 if key in ("id", "hide", "show", "connected", "disconnected", "armed",
                            "armedUs", "firedUs", "timerRestored", "timerFailed",
-                           "shownUs", "nowUs", "offlineUs", "restores", "cleanDisconnect")
+                           "shownUs", "nowUs", "offlineUs", "restores", "cleanDisconnect",
+                           "streams", "stream", "firstStream", "firstHide", "hides", "disabled",
+                           "visibleHello", "withheld", "arms", "fires", "enables", "fresh",
+                           "hellos", "stateChanges")
                 and (value is None or isinstance(value, int))
             }
             result["midShow"]["owned"] = [int(i) for i in cut["owned"][:2]]
@@ -391,7 +396,7 @@ outer.bottom = 8
         (work / "before.json").write_text(json.dumps(before))
         if not mac and not kde and os.getenv("AEROGRID_MID_SHOW") == "1":
             from gnome_mid_show import interrupt
-            return interrupt(before, manager, fixture, wal, snapshot, query, wait, children)
+            return interrupt(before, manager, fixture, wal, snapshot, query, wait, children, set_bridge)
         if priority:
             return verify(work, adopted, query, wait, children, handles)
         if budget == "1":

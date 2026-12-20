@@ -16,6 +16,10 @@ esac
 bin="$PWD/target/debug"
 limit=120
 width=1280
+if [[ ${AEROGRID_GNOME_REPLACE:-0} == 1 ]]; then
+    [[ ${AEROGRID_GNOME_PRUNE:-0} == 0 && ${AEROGRID_KWIN_EXISTING:-0} == 0 ]]
+    export AEROGRID_MID_SHOW=1
+fi
 if [[ ${AEROGRID_GNOME_PRUNE:-0} == 1 ]]; then
     export AEROGRID_MID_SHOW=1
 fi
@@ -118,7 +122,17 @@ if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
         /^                        this\._recoverAllHiddenSync();$/i\                        this._firedUs = GLib.get_monotonic_time();
         s/^                        this\._recoverAllHiddenSync();$/                        this._timerResult = this._recoverAllHiddenSync();/
     ' "$bridge"
-    cat tests/e2e/linux-wayland/mid-show.js >> "$bridge"
+    if [[ ${AEROGRID_GNOME_REPLACE:-0} == 1 ]]; then
+        [[ $(grep -c '\.unminimize();$' "$bridge") == 2 ]]
+        sed -i '
+            /\.unminimize();$/i\                global.aeroReplacement.restores++;
+            /this\._armedUs =/i\            global.aeroReplacement.arms++;
+            /this\._firedUs =/i\                        global.aeroReplacement.fires++;
+        ' "$bridge"
+        cat tests/e2e/linux-wayland/replacement.js >> "$bridge"
+    else
+        cat tests/e2e/linux-wayland/mid-show.js >> "$bridge"
+    fi
 fi
 if [[ ${AEROGRID_MINIMIZE_REFRESH:-0} == 1 ]]; then
     # Fault injection only in the disposable installed copy.
@@ -151,7 +165,8 @@ cp tests/e2e/linux-wayland/virtual-input.js "$observer/"
 cat > "$observer/metadata.json" <<'EOF'
 {"uuid":"observer@aerogrid.test","name":"AeroGrid test observer","description":"Observe fixture frames","shell-version":["46","47","48","49","50","51"]}
 EOF
-if [[ ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MODAL:-0} == 1 ]]; then
+if [[ ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MODAL:-0} == 1 ||
+      ${AEROGRID_GNOME_REPLACE:-0} == 1 ]]; then
     # Let Shell finish startup before installing the bridge's panel actor.
     # Load the virtual seat owner first so it survives bridge disable.
     observer_first=1
