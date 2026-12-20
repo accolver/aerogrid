@@ -203,6 +203,24 @@ Compare with [ordinary managed selection after adoption](https://github.com/acco
 different runner loads and caches prevent attributing the miss to startup.
 No drag-back occurred in the failed `direct` step.
 
+For a first-launch comparison without AeroGrid, dispatch
+`suite=chrome-cold-independent`. The [previous independent run](https://github.com/accolver/aerogrid/actions/runs/50624686692/job/156209899006)
+started with `caption`, then `late-press`, so its `direct` was not cold.
+The new mode reads the package version without launching Chrome and runs
+`direct` first on a fresh hosted runner. Cold means first invocation in
+this job, not guaranteed empty OS caches. Each probe uses sandboxed Chrome
+on its own private display, bus, home and profiles.
+
+After setup succeeds, separate `caption` (native move request) and
+`late-press` (verified document transfer) controls follow even if `direct`
+or the preceding control fails. Each failure stays red. Compare the **first**
+`selection click` with managed `chrome-immediate`. A matching miss would
+show the symptom can occur without AeroGrid; a pass cannot rule out an
+intermittent miss. A selection timeout supplies no drag-back evidence.
+If either control fails, treat the gesture comparison as inconclusive.
+As in `chrome-independent`, a verified move or transfer is evidence for
+`direct`; only the managed immediate suite requires a merge.
+
 Each selection click logs one `selection click` JSON line. Offsets are
 monotonic milliseconds from just before XTEST press, not browser event
 times. A deferred pointer query checks Button1 alone, coordinates and root

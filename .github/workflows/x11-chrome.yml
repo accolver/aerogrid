@@ -16,13 +16,13 @@ on:
         description: Chrome smoke, strict immediate merges, or independent X11 diagnostic
         type: choice
         default: chrome
-        options: [chrome, chrome-immediate, chrome-independent]
+        options: [chrome, chrome-immediate, chrome-independent, chrome-cold-independent]
 
 permissions: {}
 
 jobs:
   chrome-independent:
-    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'chrome-independent'
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'chrome-independent' || inputs.suite == 'chrome-cold-independent')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -32,12 +32,20 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare isolated X11 comparison without AeroGrid
+        id: prepare
+        env:
+          SUITE: ${{ inputs.suite }}
         run: |
           git rev-parse HEAD
-          /opt/google/chrome/chrome --version
+          if [[ "$SUITE" == chrome-cold-independent ]]; then
+            dpkg-query -W google-chrome-stable
+          else
+            /opt/google/chrome/chrome --version
+          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb xauth dbus-daemon python3-xlib
       - name: Require caption and document controls before comparing early gestures
+        if: inputs.suite == 'chrome-independent'
         run: |
           probe() {
             timeout -s INT -k 20s 150s /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_independent.py \
@@ -50,6 +58,21 @@ jobs:
             probe "$mode" || failed=1
           done
           exit "$failed"
+      - name: Cold direct selection without AeroGrid
+        if: inputs.suite == 'chrome-cold-independent'
+        run: |
+          timeout -s INT -k 20s 150s /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_independent.py \
+            /opt/google/chrome/chrome direct
+      - name: Caption control after cold direct
+        if: ${{ !cancelled() && inputs.suite == 'chrome-cold-independent' && steps.prepare.outcome == 'success' }}
+        run: |
+          timeout -s INT -k 20s 150s /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_independent.py \
+            /opt/google/chrome/chrome caption
+      - name: Late-press document control after cold direct
+        if: ${{ !cancelled() && inputs.suite == 'chrome-cold-independent' && steps.prepare.outcome == 'success' }}
+        run: |
+          timeout -s INT -k 20s 150s /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_independent.py \
+            /opt/google/chrome/chrome late-press
 
   chrome-immediate:
     if: github.event_name == 'workflow_dispatch' && inputs.suite == 'chrome-immediate'
