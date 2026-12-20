@@ -1027,16 +1027,22 @@ export default class AeroGridGnomeBridge extends Extension {
             this._send({ type: 'WindowHidden', window_id: winId, tx_gen: h.tx_gen });
         }
         if (focus) {
-            if (focus.window_id !== null && focus.window_id !== undefined) {
-                const entry = this._trackedWindows.get(Number(focus.window_id));
-                if (entry && !entry.win.minimized) {
-                    entry.win.activate(global.get_current_time());
+            if (focus.window_id !== null) {
+                const winId = Number(focus.window_id);
+                const entry = this._trackedWindows.get(winId);
+                if (!entry || entry.win.minimized) {
+                    return;
+                }
+                entry.win.activate(global.get_current_time());
+                // Activation can synchronously retire or re-minimize the target.
+                if (this._trackedWindows.get(winId) !== entry || entry.win.minimized) {
+                    return;
                 }
             }
             this._send({
                 type: 'FocusApplied',
                 focus_gen: focus.focus_gen,
-                window_id: focus.window_id ?? null,
+                window_id: focus.window_id,
             });
         }
     }
