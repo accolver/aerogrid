@@ -956,15 +956,6 @@ impl PlanCoordinator {
         }
     }
 
-    fn rejected_stage_a(&self, plan: &DesiredLayoutPlan, job: Option<&WalJob>) {
-        if let Some(sample) = job.and_then(|job| job.sample.as_ref()) {
-            sample.verdict("stage_a_rejected");
-            let _ = sample.admission.set("rejected");
-        } else {
-            self.skipped_wal(plan, "stage_a_rejected");
-        }
-    }
-
     pub async fn execute_packet_async(
         self: Arc<Self>,
         mut packet: crate::DispatchedPlanPacket,
@@ -1003,16 +994,20 @@ impl PlanCoordinator {
 
         if has_shows && !self.dispatch_stage_a(&mut plan, packet.gnome_epoch, packet.restore_only) {
             wal_cancelled.store(true, Ordering::Release);
-            self.rejected_stage_a(&plan, wal_future.as_ref());
+            // Only GNOME can refuse Stage A, before its writer is reserved.
+            // Use the same authority decision as the actual rejection event.
             if let Some(epoch) = packet
                 .gnome_epoch
                 .filter(|_| has_hides && self.current_plan(plan.plan_id))
             {
+                self.skipped_wal(&plan, "stage_a_rejected");
                 outcomes.push(ApplyOutcome::GnomeHideRejected {
                     plan_id: plan.plan_id,
                     epoch,
                     cancelled_at_show: true,
                 });
+            } else {
+                self.skipped_wal(&plan, "superseded");
             }
             return outcomes;
         }
@@ -1115,7 +1110,13 @@ impl PlanCoordinator {
             true
         };
         if let Some(sample) = sample {
-            sample.admit(current, hides_allowed, admitted, gnome_epoch);
+            // GNOME can lose authority inside dispatch, after `current`.
+            // Only a still-current refusal produced a rejection outcome.
+            let rejected = matches!(outcomes.last(), Some(ApplyOutcome::GnomeHideRejected {
+                plan_id, cancelled_at_show: false, ..
+            }) if *plan_id == plan.plan_id);
+            let retained = current && (!hides_allowed || admitted || rejected);
+            sample.admit(retained, hides_allowed, admitted, gnome_epoch);
         }
         if admitted {
             if gnome_epoch.is_some() {

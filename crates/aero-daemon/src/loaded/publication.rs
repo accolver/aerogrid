@@ -19,7 +19,7 @@ pub(crate) struct Attempt {
     closed: Arc<AtomicBool>,
     published: AtomicBool,
     pub(super) verdict: OnceLock<&'static str>,
-    pub(crate) admission: OnceLock<&'static str>,
+    pub(super) admission: OnceLock<&'static str>,
 }
 
 impl Attempt {
@@ -45,8 +45,9 @@ impl Attempt {
     }
 
     pub(crate) fn complete(&self, status: &'static str, ns: Option<u128>) {
-        // A writer descheduled between returning and publishing must not
-        // backdate its completion into an already-started snapshot.
+        // Eligibility linearizes at the closed load, after the immutable
+        // result is complete. A concurrent snapshot may conservatively report
+        // unfinished if it observes the slot before the release store.
         if self.worker.set((status, ns)).is_ok() && !self.closed.load(Ordering::SeqCst) {
             self.published.store(true, Ordering::Release);
         }

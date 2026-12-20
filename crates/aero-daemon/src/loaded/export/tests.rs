@@ -19,9 +19,25 @@ fn fixture() -> (
     Arc<MockPlatformBackend>,
     Arc<PlanCoordinator>,
 ) {
-    let profile = TargetProfile::LinuxGnome;
+    linux_fixture(
+        TargetProfile::LinuxGnome,
+        "",
+        Arc::new(FaultWalWriter::new()),
+    )
+}
+
+fn linux_fixture(
+    profile: TargetProfile,
+    settings: &str,
+    writer: Arc<dyn crate::WalWriter>,
+) -> (
+    Owner,
+    BrainConfig,
+    Arc<MockPlatformBackend>,
+    Arc<PlanCoordinator>,
+) {
     let parsed = parse_config_str(
-        "config-version = 2\npersistent-workspaces = ['1','2']",
+        &format!("config-version = 2\npersistent-workspaces = ['1','2']\n{settings}"),
         &ParseOptions {
             active_profile: profile,
             inherited_env: std::collections::BTreeMap::new(),
@@ -55,7 +71,7 @@ fn fixture() -> (
     let (store, receiver) = Store::new();
     let mut coord = PlanCoordinator::new(
         backend.clone(),
-        Arc::new(FaultWalWriter::new()),
+        writer,
         crate::PlanCoordinatorConfig::default(),
     );
     coord.loaded = Some(store.clone());
@@ -63,7 +79,11 @@ fn fixture() -> (
         Owner {
             store,
             receiver,
-            backend: "gnome",
+            backend: if profile == TargetProfile::LinuxX11 {
+                "x11"
+            } else {
+                "gnome"
+            },
         },
         cfg,
         backend,
@@ -122,9 +142,71 @@ fn window(id: u32) -> WindowCreationInfo {
     }
 }
 
+#[test]
+fn real_hotkey_focus_hook_suspends_without_measuring_its_rpc() {
+    let (owner, cfg, backend, coord) = linux_fixture(
+        TargetProfile::LinuxX11,
+        "on-focus-changed = ['mode service']\n[mode.main.binding]\nalt-2 = 'workspace 2'\n[mode.service.binding]\nesc = 'mode main'",
+        Arc::new(FaultWalWriter::new()),
+    );
+    let clock = SimClock::new(0);
+    let mut brain = DaemonBrain::new(
+        cfg,
+        backend.clone(),
+        coord,
+        SubscriberHub::new(),
+        clock.now(),
+    );
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: window(10),
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    assert!(!brain.has_active_transaction());
+    brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+        binding_id: 1,
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    assert!(brain.has_active_transaction());
+    let token = backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            aero_platform::mock::MockDispatch::SetActiveBindings { token, mode, .. }
+                if mode == "service" =>
+            {
+                Some(token)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("focus hook did not dispatch"));
+    brain.push_platform_event(PlatformEvent::RpcResult {
+        token,
+        result: Ok(aero_platform::RpcPayload::BindingsApplied {
+            mode: "service".into(),
+            warnings: vec![],
+        }),
+        at: clock.advance_ms(100),
+    });
+    brain.drain_all(clock.now());
+    assert_eq!(brain.active_mode(), Some("service"));
+    assert!(!brain.has_active_transaction());
+    brain.handoff_loaded();
+    let data = owner.snapshot(true);
+    assert_eq!(data["suspended"], 1);
+    assert_eq!(data["resumed"], 1);
+    assert_eq!(data["transactions"][0]["origin"], "hotkey");
+    assert_eq!(data["transactions"][0]["kind"], "hide");
+    assert_eq!(data["transactions"][0]["outcome"], "suspended");
+    assert!(data["transactions"][0]["ns"].is_null());
+    assert!(data["transactions"][1].is_null());
+}
+
 #[tokio::test]
 async fn rejected_show_has_no_worker_and_rejected_hide_keeps_physical_success() {
-    for mixed in [true, false] {
+    for (mixed, supersede) in [(true, true), (true, false), (false, false)] {
         let (owner, cfg, backend, coord) = fixture();
         let clock = SimClock::new(0);
         let monitors = cfg.monitors.clone();
@@ -167,17 +249,28 @@ async fn rejected_show_has_no_worker_and_rejected_hide_keeps_physical_success() 
             brain.submit_ipc_request(2, request("1"), false, clock.advance_ms(1));
             brain.drain_all(clock.now());
         }
-        backend.set_gnome_queue_full(true);
         let packet = brain
             .take_pending_async_plans()
             .pop()
             .unwrap_or_else(|| panic!("missing switch"));
         let id = packet.plan.plan_id;
         let seq = packet.plan.wal_seq;
+        if supersede {
+            let newer = coord.clone();
+            backend.before_next_gnome_show(move || newer.mark_latest_plan_id(id + 1));
+        } else {
+            backend.set_gnome_queue_full(true);
+        }
         let outcomes = coord.execute_packet_async(packet).await;
-        assert!(
-            matches!(outcomes.as_slice(),[ApplyOutcome::GnomeHideRejected{cancelled_at_show,..}] if *cancelled_at_show == mixed)
-        );
+        if supersede {
+            assert_eq!(outcomes, []);
+        } else {
+            assert!(
+                matches!(outcomes.as_slice(), [ApplyOutcome::GnomeHideRejected {
+                cancelled_at_show, ..
+            }] if *cancelled_at_show == mixed)
+            );
+        }
         brain.handoff_loaded();
         let data = owner.snapshot(true);
         let index = usize::from(mixed);
@@ -193,7 +286,9 @@ async fn rejected_show_has_no_worker_and_rejected_hide_keeps_physical_success() 
         assert_eq!(intent["seq"], seq);
         assert_eq!(
             intent["disposition"],
-            if mixed {
+            if supersede {
+                "superseded"
+            } else if mixed {
                 "stage_a_rejected"
             } else {
                 "submitted"
@@ -320,6 +415,102 @@ fn detached_completion_is_independent_of_deadline_and_snapshot() {
     assert_eq!(data["attempts"][0]["admission"], "blocked");
     assert_eq!(data["attempts"][1]["worker"], "unfinished");
     assert!(data["attempts"][1]["ns"].is_null());
+}
+
+struct GatedWriter {
+    disk: crate::DiskWalWriter,
+    entered: tokio::sync::Notify,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl crate::WalWriter for GatedWriter {
+    fn write_wal(&self, doc: &crate::WalDocument) -> std::io::Result<()> {
+        self.entered.notify_one();
+        self.release
+            .lock()
+            .map_err(|_| std::io::Error::other("gate"))?
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(std::io::Error::other)?;
+        self.disk.write_wal(doc)
+    }
+
+    fn prune_wal(&self, doc: &crate::WalDocument) -> std::io::Result<()> {
+        self.disk.prune_wal(doc)
+    }
+}
+
+#[test]
+fn coordinator_drain_does_not_fence_timed_out_writer() -> Result<(), Box<dyn std::error::Error>> {
+    // A single blocking worker makes a subsequent test-only barrier a
+    // deterministic witness that the detached closure has returned.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        for late in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (release, rx) = std::sync::mpsc::sync_channel(1);
+            let gate = Arc::new(GatedWriter {
+                disk: crate::DiskWalWriter::new(dir.path().join("state/recovery.json")),
+                entered: tokio::sync::Notify::new(),
+                release: std::sync::Mutex::new(rx),
+            });
+            let (owner, cfg, backend, coord) =
+                linux_fixture(TargetProfile::LinuxX11, "", gate.clone());
+            let clock = SimClock::new(0);
+            let mut brain = DaemonBrain::new(
+                cfg,
+                backend.clone(),
+                coord.clone(),
+                SubscriberHub::new(),
+                clock.now(),
+            );
+            brain.push_platform_event(PlatformEvent::WindowCreated {
+                info: window(10),
+                at: clock.advance_ms(1),
+            });
+            brain.drain_all(clock.now());
+            brain.submit_ipc_request(1, request("2"), false, clock.advance_ms(1));
+            brain.drain_all(clock.now());
+            let packet = brain.take_pending_async_plans().pop().ok_or("no packet")?;
+            assert_eq!(packet.plan.hides.len(), 1);
+            let job = tokio::spawn(coord.clone().execute_packet_async(packet));
+            gate.entered.notified().await;
+            tokio::time::advance(
+                crate::PlanCoordinatorConfig::default().wal_timeout
+                    + std::time::Duration::from_millis(1),
+            )
+            .await;
+            assert!(matches!(
+                job.await?.as_slice(),
+                [ApplyOutcome::WalFailed {
+                    kind: aero_platform::backend::WalFailure::Deadline,
+                    ..
+                }]
+            ));
+            brain.handoff_loaded();
+            coord.wait_in_flight_idle().await;
+            assert!(!backend.is_hidden(PlatformWindowHandle(10)));
+            if !late {
+                release.send(())?;
+                tokio::task::spawn_blocking(|| ()).await?;
+            }
+            let data = owner.snapshot(true);
+            if late {
+                release.send(())?;
+                tokio::task::spawn_blocking(|| ()).await?;
+            }
+            assert!(crate::read_and_verify_wal(gate.disk.path())?.is_some());
+            let attempt = &data["attempts"][0];
+            assert_eq!(attempt["verdict"], "deadline");
+            assert_eq!(attempt["admission"], "blocked");
+            assert_eq!(attempt["worker"], if late { "unfinished" } else { "ok" });
+            assert_eq!(attempt["ns"].is_null(), late);
+        }
+        Ok(())
+    })
 }
 
 #[cfg(target_os = "linux")]
