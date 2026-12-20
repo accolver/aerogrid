@@ -2,6 +2,39 @@
 
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
 
+## Compact menu and physical title-bar movement
+
+Tested `ecca3de` on macOS 27.2.1 in a disposable foreground Aqua login with
+three mixed-scale displays. The signed executable SHA-256 was
+`8dbfda1de27f003de5e966a7a449701dee617cb7d2ea4e5b7dddde5ff95890bc`.
+The [physical test](tests/e2e/macos/README.md#physical-title-bar-dragging)
+used two standard AppKit windows and an isolated config.
+
+| Check | Outcome | Evidence |
+| --- | --- | --- |
+| Release-only AX motion | PASS in deterministic tests | The prior implementation left the dragged tile at x=960 instead of swapping to x=0. Both release orders now pass, including Option, cancellation and focus-loss controls. |
+| Menu snapshot and formatting | PASS in automated tests | Three spatially ordered workspace names, middle-only workspace change and bold UTF-16 ranges including emoji. |
+| Physical swap | PASS | Two swaps exchanged the native IDs at x=8 and x=760 with 744×932 frames. |
+| Option held through mouse-up | FAIL for free placement | The window ended at (0,33,756,949), consistent with native half-screen tiling. See [#61](https://github.com/accolver/aerogrid/issues/61). |
+| Release Option before mouse-up | PASS | The window stayed floating at (15,313,744,932). Its sibling expanded. A plain drag moved the floating window to (520,228). |
+| Physical service shortcut | FAIL | Option-Shift-semicolon then F did not re-tile. Another probe timed out. The command-line fallback triggered both bindings, re-tiled and returned to main. See [#16](https://github.com/accolver/aerogrid/issues/16). |
+| Drag after re-tiling | PASS | The dragged tile filled (1520,38,1904,1033) on the middle screen. The sibling filled (8,41,1496,932) on the laptop. Clean exit. |
+
+The first launch preceded Accessibility approval. The authorized build
+passed the physical drag checks above. Review identified stale cancelled
+moves and focus loss, both covered by regressions. Still open are
+[missing release under continuous geometry events](https://github.com/accolver/aerogrid/issues/60)
+and [browser-specific behavior](https://github.com/accolver/aerogrid/issues/39).
+A stuck window in another app may have a separate cause.
+
+`cargo xtask check`, `cargo xtask security`, `cargo machete` and
+`cargo xtask bundle-macos --release` passed. Local security skipped
+cargo-audit and zizmor. Shell, config and IPC fuzz smoke passed 25,000
+iterations each. During the upgrade the old app reported missing AX
+access. The new recovery-only pass preserved two visible windows,
+skipped one stale PID and cleared the journal before normal launch
+([#10](https://github.com/accolver/aerogrid/issues/10)).
+
 ## Resize before parking on the built-in display
 
 Tested `5927caa` on an M4 Pro running macOS 27.2.1 in disposable Aqua.

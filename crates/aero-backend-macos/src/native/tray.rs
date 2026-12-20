@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! macOS 2× Retina `NSStatusBar` menubar tray, lazy `NSMenuDelegate`, and safe post-restore
+//! macOS text-only `NSStatusBar` menubar tray, lazy `NSMenuDelegate`, and safe post-restore
 //! allowlisted `/usr/bin/tccutil reset Accessibility` flow (`TDD.md §7.3.4`, `C2`, `C3`).
 //!
 //! Hard invariants enforced here:
@@ -25,14 +25,16 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSBitmapImageRep,
-    NSControlStateValueOff, NSControlStateValueOn, NSDeviceRGBColorSpace, NSImage, NSMenu,
-    NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSControlStateValueOff,
+    NSControlStateValueOn, NSFont, NSFontAttributeName, NSMenu, NSMenuDelegate, NSMenuItem,
+    NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
-use objc2_core_foundation::CGSize;
-use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString, ns_string};
 
-use crate::audio_math::{format_tray_button_title, validate_tcc_reset_bundle};
+use objc2_foundation::{
+    NSBundle, NSMutableAttributedString, NSObject, NSObjectProtocol, NSRange, NSString, ns_string,
+};
+
+use crate::audio_math::{tray_label, validate_tcc_reset_bundle};
 use crate::native::ffi::configure_child_default_signals;
 
 /// Callback invoked when the user confirms `"Reset Accessibility Permission..."` (`C2`):
@@ -189,6 +191,7 @@ impl TrayMenuTarget {
                 active_mode: Some("main".to_owned()),
                 active_workspace: "1".to_owned(),
                 workspaces: vec!["1".to_owned()],
+                visible_workspaces: Vec::new(),
                 focused_monitor_id: None,
                 wal_warning: None,
                 login_item_warning: None,
@@ -466,60 +469,6 @@ pub(crate) fn run_post_restore_tcc_reset(bundle_id: &str) {
     }
 }
 
-/// Synthesizes a crisp 2× Retina (`36×36` px -> `18×18` pt) template tiling-grid menubar icon (`C3`).
-fn build_retina_template_icon() -> Option<Retained<NSImage>> {
-    const PX: isize = 36;
-    const BYTES_PER_ROW: isize = PX * 4;
-    // SAFETY: Allocates an RGBA 8-bpc 36×36 `NSBitmapImageRep` with NULL `planes` so AppKit owns
-    // and frees the pixel buffer safely.
-    let rep = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            std::ptr::null_mut(),
-            PX,
-            PX,
-            8,
-            4,
-            true,
-            false,
-            NSDeviceRGBColorSpace,
-            BYTES_PER_ROW,
-            32,
-        )
-    }?;
-
-    let raw = rep.bitmapData();
-    if raw.is_null() {
-        return None;
-    }
-    // SAFETY: Slice covers exact initialized RGBA pixel buffer (`36 * 36 * 4` bytes).
-    let buf = unsafe { std::slice::from_raw_parts_mut(raw, (PX * BYTES_PER_ROW) as usize) };
-    buf.fill(0);
-
-    // Draw crisp 2×2 AeroGrid asymmetric tiling panes inside 36×36 px with 4px outer margin & 3px gutters.
-    let mut fill_rect = |x0: usize, y0: usize, w: usize, h: usize| {
-        for y in y0..(y0 + h).min(36) {
-            for x in x0..(x0 + w).min(36) {
-                let off = (y * 36 + x) * 4;
-                buf[off] = 0;
-                buf[off + 1] = 0;
-                buf[off + 2] = 0;
-                buf[off + 3] = 255;
-            }
-        }
-    };
-    // Left master pane + two stacked right panes.
-    fill_rect(4, 5, 13, 26);
-    fill_rect(20, 5, 12, 11);
-    fill_rect(20, 19, 12, 12);
-
-    let img = NSImage::initWithSize(NSImage::alloc(), CGSize::new(18.0, 18.0));
-    img.addRepresentation(&rep);
-    img.setTemplate(true);
-    img.setAccessibilityDescription(Some(ns_string!("AeroGrid")));
-    Some(img)
-}
-
 /// Main-Thread-confined owner of the `NSStatusItem`, `NSMenu`, and `TrayMenuTarget` (`C3`).
 pub(crate) struct MacOsTrayManager {
     status_item: Retained<NSStatusItem>,
@@ -550,9 +499,6 @@ impl MacOsTrayManager {
         menu.setDelegate(Some(delegate));
 
         if let Some(button) = status_item.button(mtm) {
-            if let Some(img) = build_retina_template_icon() {
-                button.setImage(Some(&img));
-            }
             button.setTitle(ns_string!("1"));
             button.setToolTip(Some(ns_string!("AeroGrid")));
         }
@@ -568,25 +514,51 @@ impl MacOsTrayManager {
     /// Updates cached menu state and refreshes the menubar button title (`C3`).
     pub(crate) fn update_state(&self, mtm: MainThreadMarker, state: TrayMenuState) {
         let secure_active = self.target.ivars().secure_input_culprit.borrow().is_some();
-        let title = format_tray_button_title(&state, secure_active);
+        let title = tray_label(&state, secure_active);
         *self.target.ivars().state.borrow_mut() = state;
-        self.apply_button_title(mtm, &title);
+        self.apply_button_title(mtm, title);
     }
 
     /// Updates the Secure Input culprit indicator shown in the menubar title & menu.
     pub(crate) fn update_secure_input(&self, mtm: MainThreadMarker, culprit: Option<String>) {
         let title = {
             let state = self.target.ivars().state.borrow();
-            format_tray_button_title(&state, culprit.is_some())
+            tray_label(&state, culprit.is_some())
         };
         *self.target.ivars().secure_input_culprit.borrow_mut() = culprit;
-        self.apply_button_title(mtm, &title);
+        self.apply_button_title(mtm, title);
     }
 
-    fn apply_button_title(&self, mtm: MainThreadMarker, title: &str) {
+    fn apply_button_title(
+        &self,
+        mtm: MainThreadMarker,
+        (title, bold): (String, Option<(usize, usize)>),
+    ) {
         if let Some(button) = self.status_item.button(mtm) {
-            let ns = NSString::from_str(title);
-            button.setTitle(&ns);
+            let ns = NSString::from_str(&title);
+            let label =
+                NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &ns);
+            let size = NSFont::systemFontSize();
+            let regular = NSFont::systemFontOfSize(size);
+            let focused = NSFont::boldSystemFontOfSize(size);
+            // SAFETY: Main-thread only, no outstanding RefCell borrows or callbacks.
+            // NSFontAttributeName accepts live NSFont objects. Both UTF-16 ranges
+            // come from the exact unmodified string and cannot exceed its length.
+            unsafe {
+                label.addAttribute_value_range(
+                    NSFontAttributeName,
+                    &regular,
+                    NSRange::new(0, ns.len_utf16()),
+                );
+                if let Some((offset, len)) = bold {
+                    label.addAttribute_value_range(
+                        NSFontAttributeName,
+                        &focused,
+                        NSRange::new(offset, len),
+                    );
+                }
+            }
+            button.setAttributedTitle(&label);
         }
     }
 
