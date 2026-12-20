@@ -86,6 +86,10 @@ pub(crate) struct GnomeDispatch {
 }
 
 impl GnomeDispatch {
+    pub(crate) fn invalidate(&self) {
+        self.invalid.store(true, Ordering::Release);
+    }
+
     #[cfg(any(target_os = "linux", test))]
     fn preallocated(closed: Arc<AtomicBool>, invalid: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
@@ -141,8 +145,9 @@ impl GnomeDispatch {
         let checked_us = origin
             .and_then(|start| end.checked_duration_since(start))
             .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok());
-        if accepted && checked_us.is_none() {
-            self.invalid.store(true, Ordering::Release);
+        // A successful admission commits the send, and vice versa.
+        if accepted != (admit.called && admit.ok) || (accepted && checked_us.is_none()) {
+            self.invalidate();
         }
         let (status, return_us) = if admit.called && admit.ok && accepted && current {
             if let Some(us) = checked_us {
@@ -153,12 +158,8 @@ impl GnomeDispatch {
         } else if admit.called && admit.ok && accepted {
             ("superseded", None)
         } else if admit.called && !admit.ok {
-            if accepted {
-                self.invalid.store(true, Ordering::Release);
-            }
             ("admit_failed", None)
         } else if !admit.called && accepted {
-            self.invalid.store(true, Ordering::Release);
             ("admit_missing", None)
         } else {
             ("rejected", None)
@@ -496,6 +497,11 @@ impl Store {
 
     pub(crate) const fn gnome_chords_enabled(&self) -> bool {
         self.gnome_chords
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_invalid(&self) -> bool {
+        self.invalid.load(Ordering::Acquire)
     }
 
     pub(crate) fn mark_invalid(&self) {

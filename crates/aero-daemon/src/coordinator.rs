@@ -45,7 +45,9 @@ impl ActiveGnomeDispatch {
         let witness = std::cell::Cell::new(None);
         let accepted = dispatch(&|| {
             let ok = admit();
-            witness.set(Some(ok));
+            if witness.replace(Some(ok)).is_some() {
+                active.slot.invalidate();
+            }
             ok
         });
         let end = Instant::now();
@@ -71,6 +73,36 @@ fn disabled_dispatch_observer_forwards_admission_without_sampling_authority() {
             || panic!("disabled probe read return authority"),
         );
         assert_eq!(result, allowed);
+    }
+}
+
+#[test]
+fn inconsistent_admission_invalidates_the_probe_without_changing_backend_results() {
+    for (calls, accepted) in [(2, true), (1, false), (0, true)] {
+        let (store, _) = crate::loaded::Store::with_gnome_chords(true);
+        assert!(store.gnome_origin.set(Instant::now()).is_ok());
+        let active = ActiveGnomeDispatch {
+            slot: store
+                .reserve_gnome_dispatch(206, 1, 1, 1)
+                .unwrap_or_else(|| panic!("slot")),
+            counts: crate::loaded::DispatchCounts {
+                hides: 50,
+                ..Default::default()
+            },
+        };
+        let result = ActiveGnomeDispatch::observe(
+            Some(&active),
+            || true,
+            |admit| {
+                for _ in 0..calls {
+                    assert!(admit());
+                }
+                accepted
+            },
+            || true,
+        );
+        assert_eq!(result, accepted);
+        assert!(store.is_invalid(), "calls={calls} accepted={accepted}");
     }
 }
 
