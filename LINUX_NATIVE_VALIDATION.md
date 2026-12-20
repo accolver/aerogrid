@@ -49,6 +49,13 @@ expiry, authenticated replacement and stale modal replies. The first Shell 46
 attempt recorded deadlines for WAL 4 and 5 with both tiles still visible.
 The source of that delay remains open in [#92](https://github.com/accolver/aerogrid/issues/92).
 
+In a separate instrumented run at `b8d5091`, both [Shell 46 PR](https://github.com/accolver/aerogrid/actions/runs/50614516504/job/156178170031)
+and [push](https://github.com/accolver/aerogrid/actions/runs/50614502598/job/156178122766)
+jobs recorded the injected WAL 4 write failure before rename, with no hide
+dispatch. WAL 5 acknowledgment/dispatch offsets were 278/329 µs and
+606/658 µs respectively. Both verified native re-hide before querying
+timings. Neither reproduced the double deadline.
+
 On `323389c` (same tree as `b2a1ac9`), [KWin delivery tests](https://github.com/accolver/aerogrid/actions/runs/50600327404/job/156133667124)
 verified stale epoch rejection, ACK limits, lost reply deduplication and
 gesture cancellation on a fresh snapshot. [Native KWin](https://github.com/accolver/aerogrid/actions/runs/50600327421/job/156133566788)
@@ -114,6 +121,13 @@ passed cold adoption and both single- and multi-tab merges on the first
 attempt. All four merge scenarios verified document identity, the original
 pair after close, move and remap of B, and watchdog restoration.
 
+[Chrome at `6cbd2c2`](https://github.com/accolver/aerogrid/actions/runs/50614331237/job/156177567165)
+reproduced [#96](https://github.com/accolver/aerogrid/issues/96) when dragging
+back immediately after detachment. At 82 ms the button was down. A direction
+8 `_NET_WM_MOVERESIZE` request preceded a tile swap; the source retained
+the document and focus. The single- and multi-tab controls with a spare-tab
+preflight merged successfully. The trace does not reveal Chrome's hit test.
+
 All eight `browser_properties.py` checks passed on `66e5a0b` with
 `-Walways::ResourceWarning` and no resource warnings. They cover shrinking
 titles, startup timeouts, cleanup, renderer identification and failure snapshots.
@@ -133,8 +147,16 @@ across three profiles verified dotfile discovery, reload, `cmd-h = []` and
 mode switching. Skipping the helper state update on upgrade failed the
 check as expected. Package operations preserved user TOML and bridge files.
 Run `install-bridge` again after upgrade or rollback to refresh user copies.
-Dependency records were seeded; these unsigned builds do not verify apt
-resolution, historical releases or live desktop login.
+This first run used seeded dependency records.
+
+A [separate Debian 13.8 apt run](https://github.com/accolver/aerogrid/issues/34#issuecomment-7885293828)
+used the original guest package database and byte-identical rebuilds.
+With required dependencies already installed, apt 3.0.4 completed install,
+upgrade, downgrade, removal and purge using `--no-install-recommends`.
+All 11 payload checksums matched after each install. Apt rejected a missing
+dependency without changing dpkg state. Dependency selection from an empty
+database and the default 103-package plan were simulations using signed
+trixie metadata. Historical releases and live desktop login remain untested.
 
 ### Debian service opt-in
 
