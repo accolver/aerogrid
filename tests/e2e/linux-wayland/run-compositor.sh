@@ -110,6 +110,8 @@ if [[ ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 1 ]]; then
         ${AEROGRID_KWIN_EXISTING:-0} == 0 && ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 &&
         ${AEROGRID_GNOME_TRACE:-} == 0 && ${AEROGRID_GNOME_WAL_TIMINGS:-} == 0 &&
         ${AEROGRID_X11_WAL_TIMINGS:-} == 0 && $GSETTINGS_BACKEND == keyfile &&
+        -d $XDG_RUNTIME_DIR && -O $XDG_RUNTIME_DIR &&
+        $(realpath "$XDG_RUNTIME_DIR") == "$XDG_RUNTIME_DIR" && $(stat -c %a "$XDG_RUNTIME_DIR") == 700 &&
         $root =~ ^/tmp/aerogrid-test\.[[:alnum:]]{8}$ && -O $root &&
         $(realpath "$root") == "$root" && $(stat -c %a "$root") == 700 &&
         $HOME == "$root/home" && $XDG_DATA_HOME == "$root/data" && $XDG_CONFIG_HOME == "$root/config" &&

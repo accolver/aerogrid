@@ -390,6 +390,9 @@ def run(work, daemon, cli, fixture_cmd):
         wait("real single display", connected, children, 30)
         if chords:
             pinned_actions = wait_chords_registered(work, shell_pid, children, wait)
+            for target in ("2", "1"):
+                if query("config", "--get", f"mode.main.binding.alt-{target}") != f"workspace {target}":
+                    raise RuntimeError(f"unexpected live Alt+{target} binding")
         if mac and query("list-windows", "--all", "--count") != "0":
             raise RuntimeError("expected an empty disposable Aqua login")
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):

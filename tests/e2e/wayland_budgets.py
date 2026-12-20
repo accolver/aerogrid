@@ -130,7 +130,7 @@ def check_chord_frame_meta(work, data, *, pinned=None, expected_serial=None):
     chords = data.get("chords") if isinstance(data, dict) else None
     if not isinstance(chords, dict):
         raise RuntimeError("missing observer chords metadata")
-    if chords.get("observer_gen") != 1:
+    if type(chords.get("observer_gen")) is not int or chords["observer_gen"] != 1:
         raise RuntimeError(f"observer generation mismatch: {chords.get('observer_gen')!r}")
     if chords.get("error") is not None:
         raise RuntimeError(f"observer injection error: {chords.get('error')}")
@@ -262,6 +262,7 @@ def wait_chord_settled(
 
         receipt = chords.get("receipt")
         if (not isinstance(receipt, dict)
+                or type(receipt.get("serial")) is not int
                 or receipt.get("serial") != expected_serial
                 or receipt.get("target") != target
                 or type(receipt.get("press_us")) is not int
@@ -520,10 +521,12 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
             start = time.monotonic_ns()
             data = latest(work, kde)
             probes.append(time.monotonic_ns() - start)
+            if chords is not None:
+                check_chord_frame_meta(work, data, pinned=chords, expected_serial=0)
+                if data["seq"] < seq:
+                    raise RuntimeError("observer sequence regressed during IPC")
             if data and data["seq"] > seq:
                 seq = data["seq"]
-                if chords is not None:
-                    check_chord_frame_meta(work, data, pinned=chords, expected_serial=0)
                 windows = data["windows"]
                 _check_original_identities(windows, original)
                 active = [w for w in windows if w["focused"]]
@@ -585,7 +588,12 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
         cpu = idle_cpu(manager, proc)
         memory_samples.append(memory(proc))
         print(f"before/after idle private/PSS/RSS KiB {memory_samples}", flush=True)
-        seq = latest(work, kde)["seq"]
+        post_idle = latest(work, kde)
+        if chords is not None:
+            check_chord_frame_meta(work, post_idle, pinned=chords, expected_serial=0)
+            if post_idle["seq"] < seq:
+                raise RuntimeError("observer sequence regressed during idle")
+        seq = post_idle["seq"]
     report("process probe /bin/true", [timed(["/bin/true"])[1] for _ in range(100)])
     adopted_focus = None
     if loaded:

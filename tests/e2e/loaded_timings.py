@@ -232,7 +232,8 @@ def save_failure(data, reason, scores):
     if v2:
         top_keys += ("hellos", "cancellations", "unexpected_packets", "invalid")
     for key in top_keys:
-        if type(data.get(key)) in (int, bool) and 0 <= data[key] < 2**64:
+        expected = bool if key in ("restored", "handoff", "invalid") else int
+        if type(data.get(key)) is expected and 0 <= data[key] < 2**64:
             report[key] = data[key]
     report["counts"] = {k: len(data[k]) for k in capacities if isinstance(data.get(k), list)}
     overflow = data.get("overflow")

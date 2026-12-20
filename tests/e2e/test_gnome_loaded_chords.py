@@ -404,6 +404,18 @@ class ChordSettlingAndTeardownTests(unittest.TestCase):
 
     def test_rejects_regressing_serial_action_drift_and_observer_restart(self):
         receipt = {"serial": 1, "target": "2", "press_us": 1000, "release_us": 1010}
+        bad = make_frame(11, hidden=True, serial=1, receipt=receipt)
+        bad["chords"]["observer_gen"] = True
+        with self.assertRaisesRegex(RuntimeError, "generation"):
+            wayland_budgets.check_chord_frame_meta(self.work, bad)
+        invalid = iter([make_frame(i, hidden=True, serial=1, receipt=dict(receipt, serial=True))
+                        for i in (11, 12)])
+        with self.assertRaisesRegex(RuntimeError, "receipt"):
+            wayland_budgets.wait_chord_settled(
+                self.work, self.manager, self.clients, self.original, self.pinned,
+                expected_serial=1, target="2", expected_focus=None, pre_seq=10,
+                last_release_us=None, probes=[], reader=lambda: next(invalid), sleep=lambda _: None,
+            )
 
         # Regressing serial after receipt seen
         regressing = iter([

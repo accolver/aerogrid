@@ -82,6 +82,9 @@ class ChordInput {
             !sessionBus ||
             GLib.getenv('DBUS_SYSTEM_BUS_ADDRESS') !== sessionBus ||
             GLib.getenv('DISPLAY') ||
+            GLib.getenv('WAYLAND_SOCKET') ||
+            ![null, '', 'aerogrid-test'].includes(GLib.getenv('WAYLAND_DISPLAY')) ||
+            ![null, '', 'gtk'].includes(GLib.getenv('AEROGRID_TOOLKIT')) ||
             !headlessPid || !/^[1-9][0-9]*$/.test(headlessPid) ||
             GLib.file_read_link('/proc/self') !== headlessPid)
             throw new Error('Chord input requires an isolated private session');
