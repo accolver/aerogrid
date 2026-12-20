@@ -1867,7 +1867,17 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
     };
 
     let backend = x11_start.backend;
-    let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
+    let writer = DiskWalWriter::new(wal_path.clone());
+    #[cfg(debug_assertions)]
+    let writer = if std::env::var_os("AEROGRID_X11_WAL_SCHED").is_some_and(|v| v == "1")
+        && std::env::var_os("AEROGRID_LOADED_TIMINGS").is_none()
+        && std::env::var_os("AEROGRID_MEASURE_LOADED").is_none()
+    {
+        writer.with_x11_scheduler()
+    } else {
+        writer
+    };
+    let wal = Arc::new(writer);
     let mut coordinator = PlanCoordinator::new(
         backend.clone(),
         wal.clone(),

@@ -182,6 +182,8 @@ pub struct CoreSettings {
     pub default_root_orientation: DefaultRootOrientation,
     pub accordion_padding: i32,
     pub gaps: GapConfig,
+    /// Resolved logical gaps in `monitor_order` for this topology; empty for uniform gaps.
+    pub monitor_gaps: Vec<GapConfig>,
     pub persistent_workspaces: Vec<LogicalWorkspaceName>,
     pub force_assigned_workspaces: BTreeMap<LogicalWorkspaceName, usize>,
 }
@@ -195,6 +197,7 @@ impl Default for CoreSettings {
             default_root_orientation: DefaultRootOrientation::Auto,
             accordion_padding: 30,
             gaps: GapConfig::default(),
+            monitor_gaps: Vec::new(),
             persistent_workspaces: Vec::new(),
             force_assigned_workspaces: BTreeMap::new(),
         }
