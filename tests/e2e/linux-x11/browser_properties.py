@@ -614,8 +614,53 @@ class BrowserIsolation(unittest.TestCase):
 
 
 class RemapDiagnostics(unittest.TestCase):
+    def test_trailing_evidence_only(self):
+        prefix = ("x11_window: 0x00000012\napp_name: PRIVATE\ntitle: λ\n"
+                  "size_hints: None\nx11_worker: hide_gen=999 hide_result=none verified_show=None\n"
+                  "x11_plan: None pending_hide=None retry=None\nsize_hints: None\n")
+        worker = "x11_worker: hide_gen=1 hide_result=none verified_show=None"
+        plan = "x11_plan: Some(4) pending_hide=Some((4, true)) retry=Some(TimeoutScheduled(SimInstant(9)))"
+        error_row = "x11_last_wal_error: plan=4 seq=3 failure=Deadline"
+        timing = ('x11_wal_us: plan=4 seq=3 in_first32=true queue=Some(80) '
+                  'locked=Some(95) rename=Some(126) renamed=Some((60500, true)) '
+                  'returned=Some((60510, "ok")) wait=Some(11) '
+                  'verdict=Some((51000, "deadline")) hide_dispatch=None')
+
+        def trace(rows, xid=18):
+            return browser.trace_rows((prefix + "\n".join(rows) + "\n").encode(), xid)
+
+        for state in ("none", "unverified", "already-hidden", "property-failed",
+                      "unmap-failed", "unmapped", "minimized"):
+            row = worker.replace("=none", "=" + state)
+            self.assertEqual(trace([row, "geometry_fsm: PRIVATE", plan]), [row, plan])
+        for sample in ("x11_wal_us: busy", timing, timing + " sched=incomplete",
+                       timing + " sched=complete pre_ns=1 post_ns=2 bracket_ns=3 "
+                       "schedstat=unavailable switches=unavailable",
+                       timing + " sched=complete pre_ns=1 post_ns=2 bracket_ns=3 "
+                       "cpu_ns=1 rq_ns=2 slices=3 voluntary=0 involuntary=0"):
+            rows = [worker, sample, plan, error_row]
+            self.assertEqual(trace(rows), rows)
+        rows = [worker] + [timing] * 6 + [plan]
+        self.assertEqual(trace(rows), rows)
+        self.assertEqual(trace(rows, 19), [])
+        for invalid in ([worker, timing + " sched=complete", plan], rows + ["PRIVATE"],
+                        [worker, *rows[1:], "x11_last_wal_error: plan=4 seq=3 failure=PRIVATE"],
+                        [worker, timing, *rows[1:]], [worker, "x11_wal_us: busy", timing, plan],
+                        [worker.replace("none", "PRIVATE"), plan], [worker, plan + " PRIVATE"]):
+            self.assertEqual(trace(invalid), [])
+
+    def test_cli_limits(self):
+        for code, failure in (("import os; os.write(1, b'x'*65537)", ValueError),
+                              ("import signal; signal.pause()", TimeoutError),
+                              ("import os, signal; os.close(1); signal.pause()", subprocess.TimeoutExpired)):
+            with self.subTest(code=code), self.assertRaises(failure):
+                browser.cli_output(sys.executable, "/unused", time.monotonic() + 0.5, "-c", code)
+
     def test_missing_move_and_switch_before_cleanup(self):
-        binary = Path(__file__).resolve().parents[3] / "target/debug/aerospaced"
+        default = Path(__file__).resolve().parents[3] / "target/debug"
+        binaries = Path(os.environ.get("AEROGRID_REMAP_BIN_DIR", default)).absolute()
+        expect_timings = os.environ.get("AEROGRID_REMAP_REQUIRE_TIMINGS") == "1"
+        binary = binaries / "aerospaced"
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             stack.callback(os.chdir, Path.cwd())
             stack.callback(os.environ.update, os.environ.copy())
@@ -631,7 +676,8 @@ class RemapDiagnostics(unittest.TestCase):
             wal = home / "state/recovery.json"
             daemon = browser.start(stack, binary, "--backend", "x11", "--display",
                                    os.environ["DISPLAY"], "--config-path", cfg, "--socket",
-                                   home / "run/s.sock", "--wal-path", wal)
+                                   home / "run/s.sock", "--wal-path", wal,
+                                   env=dict(os.environ, AEROGRID_X11_WAL_TIMINGS="1"))
             active = atom("_NET_ACTIVE_WINDOW")
             lifetime = atom("_AEROGRID_WINDOW_LIFETIME")
             browser.wait("WM", lambda: property_snapshot(root, atom("_NET_SUPPORTING_WM_CHECK")))
@@ -722,6 +768,34 @@ class RemapDiagnostics(unittest.TestCase):
             self.assertTrue(report["A"]["hidden"] and report["A"]["lifetime"])
             self.assertTrue(report["wal"]["A"]["identity"])
             self.assertFalse(report["wal"]["B"]["identity"])
+
+            output = io.StringIO()
+            diagnostic = (binaries / "aerospace", home / "run/s.sock")
+            with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "^timeout: remap A$"):
+                browser.wait_for_workspace("remap A", lambda: a.get_attributes().map_state == X.IsViewable,
+                                           wal, daemon, targets, diagnostic=diagnostic, timeout=0.1)
+            lines = output.getvalue().splitlines()
+            self.assertTrue(lines[0].startswith("remap A snapshot daemon alive True "))
+            self.assertNotIn("PRIVATE", output.getvalue())
+            self.assertNotIn(directory, output.getvalue())
+            self.assertTrue(lines[1].startswith("remap A trace B x11_worker: "))
+            for label in "BA":
+                prefix = f"remap A trace {label} "
+                rows = [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
+                self.assertTrue(rows[0].startswith("x11_worker: "))
+                self.assertTrue(any(row.startswith("x11_plan: ") for row in rows))
+                if expect_timings:
+                    self.assertTrue(any(row.startswith("x11_wal_us: plan=") and
+                                        "in_first32=true" in row and '"ack"' in row for row in rows))
+
+            def broken():
+                raise RuntimeError("original")
+
+            output = io.StringIO()
+            with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "^original$"):
+                browser.wait_for_workspace("move B", broken, wal, daemon, targets,
+                                           diagnostic=(home / "PRIVATE", diagnostic[1]))
+            self.assertEqual(output.getvalue().splitlines()[1:], ["move B trace unavailable"])
 
             key("Alt_L", "1")
             browser.wait("A restored", lambda: a.get_attributes().map_state == X.IsViewable

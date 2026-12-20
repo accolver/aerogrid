@@ -73,6 +73,36 @@ Alt+Shift+2, Alt+2 and Alt+1 in turn. For the last timeout, B still owns
 input and fills the screen while A is hidden and journaled. These controls
 do not establish the hosted cause.
 
+At `0457252`, [managed Chrome](https://github.com/accolver/aerogrid/actions/runs/50631247783/job/156230307950)
+returned focus to full-screen-sized A, but B remained viewable despite being
+the sole marked journal entry. Publication alone does not prove hide dispatch.
+
+Pass `--diagnostic-cli target/debug/aerospace` to a managed merge or caption-swap run to
+request WAL timings from the fixture daemon and collect evidence **only on
+workspace failure**. After the snapshot, the CLI uses the private socket to
+match internal IDs to native XIDs and query the intended hide first (B, A,
+B respectively). The three calls share two seconds, with a 64 KiB stdout
+limit per call. Only validated worker, timing, plan and error rows are
+printed. These are later observations, not an atomic snapshot.
+
+For a matched comparison, keep this fixture fixed. In separate checkouts at
+`0457252` and `a5636fa` (#215), build both binaries with the command above.
+Run the following from the fixture checkout for each absolute `BIN` directory,
+setting `AEROGRID_REMAP_REQUIRE_TIMINGS=1` for the #215 control only:
+
+```sh
+AEROGRID_REMAP_BIN_DIR="$BIN" python3 -B tests/e2e/linux-x11/browser_properties.py RemapDiagnostics
+python3 tests/e2e/linux-x11/browser.py chromium "$BROWSER" "$BIN/aerospaced" \
+  --diagnostic-cli "$BIN/aerospace" --merge-source single
+```
+
+Repeat with `multi` and record both revisions and browser version. The
+baseline ignores `AEROGRID_X11_WAL_TIMINGS=1`; #215 retains six attempts.
+Match `in_first32=true`, plan and sequence before interpreting the verdict
+and `hide_dispatch`. History and last error are daemon-wide. Offsets are
+microseconds from submission, not durations to add. The parser also accepts
+#247 scheduler suffixes; the browser fixture does not enable scheduler sampling.
+
 ### Property snapshot regression (#111)
 
 On `0ba57be` [Chrome restored the multi-tab split](https://github.com/accolver/aerogrid/actions/runs/49854054531/job/153620884198)

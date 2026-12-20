@@ -401,7 +401,107 @@ def remap_snapshot():
     return report
 
 
-def wait_for_workspace(stage, probe, wal, daemon, targets, **options):
+# Strict subset of the X11 WAL evidence grammar (#215, #247). The Debian
+# fixture is staged alone. Never search arbitrary window text for matches.
+NUMBER = r"[0-9]{1,20}"
+STAMP = rf"(?:None|Some\({NUMBER}\))"
+BOOL = r"(?:true|false)"
+
+
+def attempt_result(values):
+    return rf"(?:None|Some\(\({NUMBER}, (?:{values})\)\))"
+
+
+WRITER = attempt_result('"ok"|"cancelled"|"prepare_error"|"write_error"')
+VERDICT = attempt_result('"ack"|"superseded"|"write_error"|"join_error"|"deadline"')
+RETRY = (rf"(?:None|Some\((?:Exhausted|(?:Final)?Dispatched|"
+         rf"(?:Timeout)?Scheduled\(SimInstant\({NUMBER}\)\))\))")
+SCHED = (
+    rf" sched=(?:incomplete|complete pre_ns={NUMBER} post_ns={NUMBER} bracket_ns={NUMBER} "
+    rf"(?:schedstat=unavailable|cpu_ns={NUMBER} rq_ns={NUMBER} slices={NUMBER}) "
+    rf"(?:switches=unavailable|voluntary={NUMBER} involuntary={NUMBER}))"
+)
+TIMING = (
+    rf"x11_wal_us: plan={NUMBER} seq={NUMBER} in_first32={BOOL} queue={STAMP} "
+    rf"locked={STAMP} rename={STAMP} renamed={attempt_result(BOOL)} returned={WRITER} "
+    rf"wait={STAMP} verdict={VERDICT} hide_dispatch={STAMP}(?:{SCHED})?"
+)
+TRACE = re.compile(
+    rf"(?P<worker>x11_worker: hide_gen={NUMBER} hide_result=(?:none|unverified|already-hidden|"
+    rf"property-failed|unmap-failed|unmapped|minimized) verified_show={STAMP})\n"
+    r"(?:manageability: [^\n]*\n)?(?:geometry_fsm: [^\n]*\n)?"
+    rf"(?P<brain>(?:x11_wal_us: busy\n|(?:{TIMING}\n){{0,6}})"
+    rf"x11_plan: {STAMP} pending_hide={attempt_result(BOOL)} retry={RETRY}"
+    rf"(?:\nx11_last_wal_error: plan={NUMBER} seq={NUMBER} failure=(?:Deadline|Write|Worker))?)\n?"
+)
+
+
+def trace_rows(data, xid):
+    if not data.startswith(f"x11_window: 0x{xid:08x}\n".encode()):
+        return []
+    # Titles may contain newlines, forged rows and non-ASCII text.
+    _, marker, tail = data.rpartition(b"\nsize_hints: ")
+    if not marker:
+        return []
+    match = TRACE.fullmatch(tail.partition(b"\n")[2].decode("ascii", errors="replace"))
+    return [match["worker"], *match["brain"].split("\n")] if match else []
+
+
+def cli_output(cli, sock, deadline, *args):
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        return left
+
+    remaining()
+    child = sp.Popen([cli, *args], env=dict(os.environ, AEROSPACE_SOCKET=str(sock)),
+                     stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL)
+    try:
+        data = bytearray()
+        while len(data) <= 65536:
+            if not select.select([child.stdout], [], [], remaining())[0]:
+                raise TimeoutError
+            chunk = os.read(child.stdout.fileno(), 65537 - len(data))
+            if not chunk:
+                if child.wait(timeout=remaining()) != 0:
+                    raise ValueError
+                return bytes(data)
+            data.extend(chunk)
+        raise ValueError
+    finally:
+        child.stdout.close()
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=0.2)
+
+
+def workspace_trace(stage, targets, cli, sock):
+    deadline = time.monotonic() + 2
+    listing = cli_output(cli, sock, deadline, "list-windows", "--all", "--format",
+                         "%{window-id} %{window-id-native}")
+    ids = {}
+    seen = set()
+    for row in listing.splitlines():
+        if not re.fullmatch(rb"[0-9]{1,20} +[0-9]{1,10}", row):
+            raise ValueError
+        internal, native = map(int, row.split())
+        if native in ids or internal in seen:
+            raise ValueError
+        ids[native] = internal
+        seen.add(internal)
+    # Ask about the intended hide first, before another RPC can change state.
+    for label in ("AB" if stage == "remap B" else "BA"):
+        xid = targets[label][0]
+        rows = []
+        if xid in ids:
+            data = cli_output(cli, sock, deadline, "debug-windows", "--window-id", str(ids[xid]))
+            rows = trace_rows(data, xid)
+        for row in rows or ["unavailable"]:
+            print(stage, "trace", label, row, flush=True)
+
+
+def wait_for_workspace(stage, probe, wal, daemon, targets, *, diagnostic=None, **options):
     try:
         return wait(stage, probe, **options)
     except Exception:
@@ -424,6 +524,13 @@ def wait_for_workspace(stage, probe, wal, daemon, targets, **options):
             print(stage, "snapshot daemon alive", daemon.poll() is None, summary, flush=True)
         except Exception:
             pass  # Diagnostic failures must not replace the original failure.
+        if diagnostic:
+            try:
+                workspace_trace(stage, targets, *diagnostic)
+            except Exception as exc:
+                status = "timeout" if isinstance(exc, (TimeoutError, sp.TimeoutExpired)) else "unavailable"
+                with suppress(Exception):
+                    print(stage, "trace", status, flush=True)
         raise
 
 
@@ -560,8 +667,11 @@ alt-shift-2 = 'move-node-to-workspace 2'
 """ + ("alt-shift-h = 'move left'\n" if managed_caption else ""))
     wal = home / "state/recovery.json"
     if fixture is None:
+        sock = home / "run/s.sock"
+        diagnostic = (args.diagnostic_cli, sock) if args.diagnostic_cli else None
+        env = dict(os.environ, AEROGRID_X11_WAL_TIMINGS="1") if diagnostic else None
         daemon = start(stack, args.daemon, "--backend", "x11", "--display", os.environ["DISPLAY"],
-                       "--config-path", cfg, "--socket", home / "run/s.sock", "--wal-path", wal)
+                       "--config-path", cfg, "--socket", sock, "--wal-path", wal, env=env)
     lifetime_key = fixture.marker if fixture else "_AEROGRID_WINDOW_LIFETIME"
     root = x.screen().root
     atom = x.intern_atom
@@ -1183,13 +1293,13 @@ alt-shift-2 = 'move-node-to-workspace 2'
     targets = {"A": (a.id, first.pid, marker), "B": (b.id, second.pid, control)}
     key("Alt_L", "Shift_L", "2")
     wait_for_workspace("move B", lambda: same_clients() and focused(a) and frame(a) == full
-                       and visible(b, False), wal, daemon, targets)
+                       and visible(b, False), wal, daemon, targets, diagnostic=diagnostic)
     key("Alt_L", "2")
     wait_for_workspace("remap B", lambda: same_clients() and focused(b) and frame(b) == full
-                       and visible(a, False), wal, daemon, targets)
+                       and visible(a, False), wal, daemon, targets, diagnostic=diagnostic)
     key("Alt_L", "1")
     wait_for_workspace("remap A", lambda: same_clients() and focused(a) and frame(a) == full
-                       and visible(b, False), wal, daemon, targets)
+                       and visible(b, False), wal, daemon, targets, diagnostic=diagnostic)
     tabs()
     key("Alt_L", "2")
     # /proc field 22, counting from the state after the parenthesized command.
@@ -1234,6 +1344,8 @@ if __name__ == "__main__":
     parser.add_argument("browser", choices=("firefox", "chromium"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("daemon", type=Path)
+    parser.add_argument("--diagnostic-cli", type=Path,
+                        help="matching aerospace binary for bounded workspace failure traces")
     parser.add_argument("--require-renderer-sandbox", action="store_true",
                         help="require Chromium renderer isolation in a private PID namespace")
     scenario = parser.add_mutually_exclusive_group()
@@ -1251,6 +1363,8 @@ if __name__ == "__main__":
         parser.error("renderer sandbox check requires Chromium")
     options.binary = options.binary.absolute()
     options.daemon = options.daemon.absolute()
+    if options.diagnostic_cli:
+        options.diagnostic_cli = options.diagnostic_cli.absolute()
     if not os.getuid():
         parser.error("requires a non-root account")
     with tempfile.TemporaryDirectory() as directory, ExitStack() as resources:

@@ -96,19 +96,19 @@ jobs:
         with:
           toolchain: stable
       - id: build
-        run: cargo build --locked --bin aerospaced
+        run: cargo build --locked --bin aerospaced --bin aerospace
       - name: Direct first-gesture merge required
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source direct
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source direct --diagnostic-cli target/debug/aerospace
       - name: Early-held first-gesture merge required
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source early-held
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source early-held --diagnostic-cli target/debug/aerospace
 
   chrome:
     if: github.event_name != 'workflow_dispatch' || !inputs.suite || inputs.suite == 'chrome'
@@ -132,7 +132,7 @@ jobs:
         with:
           toolchain: stable
       - id: build
-        run: cargo build --locked --bin aerospaced
+        run: cargo build --locked --bin aerospaced --bin aerospace
       - name: Cold browser adoption, rendering and clean exit
         timeout-minutes: 2
         run: |
@@ -143,7 +143,7 @@ jobs:
         timeout-minutes: 4
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source multi
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source multi --diagnostic-cli target/debug/aerospace
       - name: Single-tab source merge and browser lifecycle
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
@@ -151,25 +151,25 @@ jobs:
         # Use the browser executable directly so the UI PID belongs to the harness.
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced
+            /opt/google/chrome/chrome target/debug/aerospaced --diagnostic-cli target/debug/aerospace
       - name: Settled caption must move and swap the end tiles
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --caption-swap
+            /opt/google/chrome/chrome target/debug/aerospaced --caption-swap --diagnostic-cli target/debug/aerospace
       - name: Late press immediately before matched drag motion
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source late-press
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source late-press --diagnostic-cli target/debug/aerospace
       - name: Direct drag with quarter-duration animations in browser A
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source direct-short
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source direct-short --diagnostic-cli target/debug/aerospace
       - name: Verify X11 property snapshots and merge timing
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 1
