@@ -11,7 +11,7 @@ import unittest
 from desktop import build_daemon_env
 from kwin_service import APP, COMPONENT, Frames, Signals, check_free, registration, settle
 from loaded_timings import Probe
-from wayland_budgets import journal_matches
+from wayland_budgets import WorkspaceJournal, journal_matches
 
 
 class Selection(unittest.TestCase):
@@ -158,6 +158,29 @@ class Observer(unittest.TestCase):
 
 
 class Journal(unittest.TestCase):
+    def test_partial_release_and_rechecks_do_not_advance_baseline(self):
+        handles = {(i, 500 + i) for i in range(50)}
+        entries = [dict(handle=h, pid=p, hide_method="WaylandMinimize") for h, p in handles]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            tracker = WorkspaceJournal(work, 42, handles, kde=True, service=True)
+
+            def publish(seq, rows):
+                (work / "recovery.json").write_text(json.dumps(
+                    dict(daemon_pid=42, wal_seq=seq, entries=rows)))
+
+            publish(2, entries)
+            self.assertTrue(tracker.observe(True))
+            self.assertTrue(tracker.observe(True))
+            publish(51, entries[-1:])
+            self.assertFalse(tracker.observe(False))
+            self.assertEqual(tracker.generation, 2)
+            publish(52, [])
+            self.assertTrue(tracker.observe(False))
+            self.assertTrue(tracker.observe(False))
+            publish(53, entries)
+            self.assertTrue(tracker.observe(True))
+
     def test_malformed_service_journal(self):
         for pid, target, entries in (
             (42, "1", {}), (42, "1", ""), (42.0, "1", []),
