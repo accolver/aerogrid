@@ -6454,6 +6454,190 @@ async fn gnome_unobserved_show_does_not_discharge_restore() {
     assert!(!h.backend.is_hidden(handle));
 }
 
+async fn settle_kde_fixture(h: &mut L4Harness) {
+    let before = h.backend.dispatches().len();
+    for packet in h.brain.take_pending_async_plans() {
+        assert_eq!(h.execute(packet).await, []);
+    }
+    for dispatch in h.backend.dispatches().into_iter().skip(before) {
+        match dispatch {
+            MockDispatch::ShowAndMove { ops, .. } => {
+                for op in ops {
+                    h.report_frame(&op, op.target_rect);
+                }
+            }
+            MockDispatch::HideAndFocus { hides, focus, .. } => {
+                assert_eq!(hides, []);
+                if let Some(op) = focus {
+                    let at = h.clock.advance_ms(1);
+                    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+                        outcome: ApplyOutcome::FocusApplied {
+                            focus_gen: op.focus_gen,
+                            target: op.target,
+                        },
+                        at,
+                    });
+                    h.brain.drain_all(at);
+                }
+            }
+            other => panic!("unexpected fixture dispatch: {other:?}"),
+        }
+    }
+}
+
+async fn kde_mixed_scale_pair(
+    control: PlatformWindowHandle,
+    migrant: PlatformWindowHandle,
+) -> L4Harness {
+    // #242: match the two same-process GTK clients and desktop.py's logical gaps.
+    let mut h = L4Harness::with_execution(
+        "config-version = 2
+         persistent-workspaces = ['1', '2']
+         default-root-container-orientation = 'horizontal'
+         [gaps]
+         inner.horizontal = 8
+         inner.vertical = 8
+         outer.left = 8
+         outer.right = 8
+         outer.top = 8
+         outer.bottom = 8",
+        TargetProfile::LinuxKde,
+        false,
+        false,
+    );
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 1,
+            monitors: vec![
+                test_monitor("Virtual-0", 0, 1280, 800, 1.0),
+                test_monitor("Virtual-1", 1280, 640, 400, 2.0),
+            ],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    settle_kde_fixture(&mut h).await;
+    for (handle, title) in [
+        (control, "AeroGridFixture-0"),
+        (migrant, "AeroGridFixture-1"),
+    ] {
+        let mut info = test_window(handle.0, 300, title);
+        info.frame = Rect::new(0, 0, 360, 240);
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowCreated { info, at });
+        h.brain.drain_all(at);
+        settle_kde_fixture(&mut h).await;
+    }
+    assert_eq!(h.run_ipc_sync(&["focus", "--window-id", "1"]).exit_code, 0);
+    settle_kde_fixture(&mut h).await;
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    assert!(h.brain.focus_fsm().expectation().is_none());
+    for handle in [control, migrant] {
+        assert!(matches!(
+            h.brain.geometry_fsm().state(handle),
+            Some(GeometryState::Idle {
+                last_expected_rect: Some(_)
+            })
+        ));
+    }
+    if let Some(op) = h.brain.take_pending_coordinator_ops().into_iter().next() {
+        panic!("unexpected work after fixture settled: {op:?}");
+    }
+    h
+}
+
+#[tokio::test]
+async fn kde_unfocused_tile_move_dispatches_both_mixed_scale_frames() {
+    // Distinct logical and native IDs catch accidental use of one for the other.
+    let control = PlatformWindowHandle(101);
+    let migrant = PlatformWindowHandle(202);
+    let mut h = kde_mixed_scale_pair(control, migrant).await;
+    let world = h.brain.world();
+    let first = world
+        .window_by_handle(control)
+        .unwrap_or_else(|| panic!("control"));
+    let second = world
+        .window_by_handle(migrant)
+        .unwrap_or_else(|| panic!("migrant"));
+    assert_eq!(world.global_focus().window, Some(first));
+    assert_eq!(
+        world.windows()[first].last_physical_rect,
+        Some(Rect::new(8, 8, 628, 784))
+    );
+    assert_eq!(
+        world.windows()[second].last_physical_rect,
+        Some(Rect::new(644, 8, 628, 784))
+    );
+    world.assert_invariants(true, true);
+
+    let before = h.backend.dispatches().len();
+    let answer = h.run_ipc_sync(&[
+        "move-node-to-monitor",
+        "--window-id",
+        "2",
+        "--fail-if-noop",
+        "2",
+    ]);
+    assert_eq!(answer.exit_code, 0, "{answer:?}");
+    let [packet]: [_; 1] = h
+        .brain
+        .take_pending_async_plans()
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected one move plan"));
+    assert_eq!(packet.plan.hides, []);
+    assert_eq!(packet.plan.recovery_entries, []);
+    assert!(packet.plan.focus.is_none());
+    let epoch = packet.plan.topology_epoch;
+    assert_eq!(h.execute(packet).await, []);
+    let dispatches = h.backend.dispatches();
+    let [MockDispatch::ShowAndMove { ops, .. }] = &dispatches[before..] else {
+        panic!("unexpected dispatches: {:?}", &dispatches[before..]);
+    };
+    assert_eq!(ops.len(), 2);
+    let world = h.brain.world();
+    for (key, handle, expected) in [
+        (first, control, Rect::new(8, 8, 1264, 784)),
+        (second, migrant, Rect::new(1288, 8, 624, 384)),
+    ] {
+        let op = ops
+            .iter()
+            .find(|op| op.handle == handle)
+            .unwrap_or_else(|| panic!("missing tile {handle:?}"));
+        assert!(!op.unhide && !op.is_floating && !op.is_native_fullscreen);
+        assert_eq!(op.topology_epoch, epoch);
+        let prior = dispatches[..before].iter().rev().find_map(|d| match d {
+            MockDispatch::ShowAndMove { ops, .. } => ops.iter().find(|p| p.handle == handle),
+            _ => None,
+        });
+        assert!(prior.is_some_and(|p| p.tx_gen < op.tx_gen && p.topology_epoch == epoch));
+        assert!(matches!(
+            h.brain.geometry_fsm().state(handle),
+            Some(GeometryState::Applying { expected_gen, req_rect, .. })
+                if *expected_gen == op.tx_gen && *req_rect == expected
+        ));
+        assert_eq!(op.target_rect, expected);
+        assert_eq!(world.windows()[key].last_physical_rect, Some(expected));
+    }
+    assert_eq!(world.global_focus().window, Some(first));
+    world.assert_invariants(true, true);
+    let listing = h.run_ipc_sync(&[
+        "list-windows", "--monitor", "all", "--pid", "300", "--format",
+        "%{window-title}|%{window-id-native}|%{window-id}|%{workspace}|%{monitor-id}|%{window-layout}",
+    ]);
+    assert_eq!(listing.exit_code, 0, "{listing:?}");
+    let mut rows: Vec<_> = listing.stdout.lines().collect();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            "AeroGridFixture-0|101|1|1|1|h_tiles",
+            "AeroGridFixture-1|202|2|3|2|h_tiles"
+        ]
+    );
+    if let Some(op) = h.brain.take_pending_coordinator_ops().into_iter().next() {
+        panic!("unexpected work after move: {op:?}");
+    }
+}
+
 #[test]
 fn synchronous_kde_silence_still_clamps() {
     let mut h =
