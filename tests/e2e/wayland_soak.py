@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from wayland_budgets import journal_generation, latest, logical_windows, memory, ticks
+from wayland_budgets import WorkspaceJournal, latest, logical_windows, memory, ticks
 
 
 def capture(stream, path):
@@ -76,7 +76,7 @@ def endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkp
     children.append(subscriber)
     workspace_event(subscriber.stdout, "1", "1")
     seq = before["seq"]
-    generation = 0
+    wal = WorkspaceJournal(work, manager.pid, handles, kde)
     control = None
     focus = None
     logger = int(os.environ["AEROGRID_SOAK_LOG_PID"])
@@ -128,19 +128,15 @@ def endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkp
                 raise RuntimeError(f"native state regressed at {seq}")
         raise TimeoutError(f"native hidden={hidden}, recovered={recovered}, seq={seq}")
 
-    def journal(hidden, advance=False, strict=False):
-        nonlocal generation
+    def journal(hidden, strict=False):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            value = journal_generation(work, manager.pid, handles if hidden else set(),
-                                       generation + int(advance))
-            if value is not None:
-                generation = value
+            if wal.observe(hidden):
                 return
             if strict:
                 raise RuntimeError("settled journal ownership changed")
             time.sleep(0.01)
-        raise TimeoutError(f"journal hidden={hidden} after {generation}")
+        raise TimeoutError(f"journal hidden={hidden} after {wal.generation}")
 
     def verify(name):
         if (query("list-workspaces", "--focused", "--format", "%{workspace}") != name
@@ -153,11 +149,11 @@ def endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkp
 
     def switch(name):
         hidden = name == "2"
-        checkpoints.update(workspace=name, previous_seq=seq, previous_wal=generation)
+        checkpoints.update(workspace=name, previous_seq=seq, previous_wal=wal.generation)
         query("workspace", name)
         workspace_event(subscriber.stdout, "1" if hidden else "2", name)
         observe(hidden)
-        journal(hidden, hidden)
+        journal(hidden)
         verify(name)
         observe(hidden, strict=True)
         journal(hidden, strict=True)
@@ -187,7 +183,7 @@ def endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkp
         if ticks(Path("/proc") / str(shell))[0] != identity:
             raise RuntimeError("compositor replaced")
         checkpoints.update(seconds=time.monotonic() - start, switches=switches, seq=seq,
-                           wal_seq=generation, daemon=resources(manager.pid), compositor=resources(shell))
+                           wal_seq=wal.generation, daemon=resources(manager.pid), compositor=resources(shell))
         print("SOAK", json.dumps(checkpoints), flush=True)
 
     sample()
@@ -224,7 +220,7 @@ def endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkp
     observe(False, recovered=True)
     observe(False, recovered=True, strict=True)
     print(f"PASS: {switches} churn switches + final hide; SIGKILL recovered both originals "
-          f"and preserved focused control (seq={seq}, wal={generation})", flush=True)
+          f"and preserved focused control (seq={seq}, wal={wal.generation})", flush=True)
 
 
 if __name__ == "__main__":

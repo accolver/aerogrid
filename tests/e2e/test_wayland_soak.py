@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from wayland_budgets import journal_generation, latest
+from wayland_budgets import WorkspaceJournal, journal_generation, latest
 from wayland_soak import capture, tiles_match, workspace_event
 
 
@@ -50,6 +50,33 @@ class EnduranceEvidence(unittest.TestCase):
             out.flush()
             with self.assertRaisesRegex(RuntimeError, "wrong workspace event"):
                 workspace_event(stream, "1", "2")
+
+    def test_first_show_and_settled_rechecks(self):
+        entry = dict(handle=4, pid=16, hide_method="WaylandMinimize")
+
+        def publish(seq, entries):
+            (self.work / "recovery.json").write_text(json.dumps(
+                dict(daemon_pid=33, wal_seq=seq, entries=entries)))
+
+        for kde in (True, False):
+            with self.subTest(kde=kde):
+                journal = WorkspaceJournal(self.work, 33, {(4, 16)}, kde)
+                publish(9, [entry])
+                self.assertTrue(journal.observe(hidden=True))
+                self.assertTrue(journal.observe(hidden=True))  # settled hide
+                publish(9, [])
+                if kde:
+                    self.assertFalse(journal.observe(hidden=False))
+                    self.assertFalse(journal.observe(hidden=False))  # polling cannot consume the edge
+                    publish(10, [])
+                self.assertTrue(journal.observe(hidden=False))
+                self.assertTrue(journal.observe(hidden=False))  # post-idle verification
+                publish(8, [])
+                self.assertFalse(journal.observe(hidden=False))
+                publish(10 if kde else 9, [entry])
+                self.assertFalse(journal.observe(hidden=True))
+                publish(11, [entry])
+                self.assertTrue(journal.observe(hidden=True))
 
     def test_transient_unhide_while_control_is_still_mapping(self):
         original = {1: dict(frame=[8, 8, 628, 784]), 2: dict(frame=[644, 8, 628, 784])}
