@@ -177,6 +177,9 @@ pub async fn watch_session_screensaver(
     emitter: LockStateEmitter,
 ) -> Result<(), zbus::Error> {
     let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
+    // Activate the receiver before AddMatch: a signal may follow the
+    // first rule immediately, while the second RPC is still in flight.
+    let mut stream = MessageStream::from(&conn);
     for iface in ["org.gnome.ScreenSaver", "org.freedesktop.ScreenSaver"] {
         if let Ok(rule) = MatchRule::builder()
             .msg_type(MessageType::Signal)
@@ -188,7 +191,6 @@ pub async fn watch_session_screensaver(
         }
     }
 
-    let mut stream = MessageStream::from(&conn);
     while let Some(msg_res) = stream.next().await {
         let Ok(msg) = msg_res else {
             break;
@@ -215,84 +217,91 @@ pub async fn watch_session_screensaver(
     Ok(())
 }
 
-async fn subscribe_login1_rules(
+const LOGIN1_BUS: &str = "org.freedesktop.login1";
+
+fn session_rule(path: &OwnedObjectPath) -> zbus::Result<MatchRule<'_>> {
+    Ok(MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender(LOGIN1_BUS)?
+        .path(path.as_str())?
+        .interface("org.freedesktop.DBus.Properties")?
+        .member("PropertiesChanged")?
+        .arg(0, "org.freedesktop.login1.Session")?
+        .build())
+}
+
+async fn refresh_login1_session(
     conn: &Connection,
     dbus: &zbus::fdo::DBusProxy<'_>,
-    login1_bus: &str,
-) -> (Option<OwnedObjectPath>, Option<String>) {
+    previous: Option<OwnedObjectPath>,
+    owner: Option<&str>,
+) -> Option<OwnedObjectPath> {
+    // Retire the old path, never the lock bit. A replacement may reuse
+    // this path for another session, or assign our PID a different path.
+    if let Some(old) = previous {
+        if let Ok(rule) = session_rule(&old) {
+            let _ = dbus.remove_match_rule(rule).await;
+        }
+    }
     // Resolve our own session object path via `GetSessionByPID(getpid())` so other users'
-    // sessions or SSH TTYs NEVER toggle our Brain lock state (`R1-H1`)!
-    let my_session_path: Option<OwnedObjectPath> = match Proxy::new(
+    // sessions or SSH TTYs NEVER toggle our Brain lock state (`R1-H1`). Pin the
+    // RPC to the owner being processed, not the next service in a restart race.
+    let mgr = Proxy::new(
         conn,
-        login1_bus,
+        owner?,
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
     )
     .await
-    {
-        Ok(mgr) => mgr
-            .call("GetSessionByPID", &(std::process::id(),))
-            .await
-            .ok(),
-        Err(_) => None,
-    };
+    .ok()?;
+    let path: OwnedObjectPath = mgr
+        .call("GetSessionByPID", &(std::process::id(),))
+        .await
+        .ok()?;
+    dbus.add_match_rule(session_rule(&path).ok()?).await.ok()?;
+    Some(path)
+}
 
+async fn subscribe_login1_rules(dbus: &zbus::fdo::DBusProxy<'_>) -> Option<String> {
     // Pin match rules strictly to `.sender("org.freedesktop.login1")` so unprivileged local users
     // on the System D-Bus CANNOT spoof `PrepareForSleep` or `LockedHint` (`R1-H1`)!
     if let Ok(rule) = MatchRule::builder()
         .msg_type(MessageType::Signal)
-        .sender(login1_bus)
+        .sender(LOGIN1_BUS)
         .and_then(|b| b.interface("org.freedesktop.login1.Manager"))
         .and_then(|b| b.member("PrepareForSleep"))
         .map(zbus::match_rule::Builder::build)
     {
         let _ = dbus.add_match_rule(rule).await;
     }
-    if let Some(ref session_path) = my_session_path {
-        if let Ok(rule) = MatchRule::builder()
-            .msg_type(MessageType::Signal)
-            .sender(login1_bus)
-            .and_then(|b| b.path(session_path.as_str()))
-            .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
-            .and_then(|b| b.member("PropertiesChanged"))
-            .and_then(|b| b.arg(0, "org.freedesktop.login1.Session"))
-            .map(zbus::match_rule::Builder::build)
-        {
-            let _ = dbus.add_match_rule(rule).await;
-        }
-    }
     if let Ok(rule) = MatchRule::builder()
         .msg_type(MessageType::Signal)
         .sender("org.freedesktop.DBus")
         .and_then(|b| b.interface("org.freedesktop.DBus"))
         .and_then(|b| b.member("NameOwnerChanged"))
-        .and_then(|b| b.arg(0, login1_bus))
+        .and_then(|b| b.arg(0, LOGIN1_BUS))
         .map(zbus::match_rule::Builder::build)
     {
         let _ = dbus.add_match_rule(rule).await;
     }
 
-    let login1_owner = match BusName::try_from(login1_bus).ok() {
-        Some(bn) => dbus
-            .get_name_owner(bn.to_owned())
-            .await
-            .ok()
-            .map(|o| o.to_string()),
-        None => None,
-    };
-    (my_session_path, login1_owner)
+    dbus.get_name_owner(BusName::try_from(LOGIN1_BUS).ok()?)
+        .await
+        .ok()
+        .map(|o| o.to_string())
 }
 
 async fn watch_login1_system_bus(
     conn: Connection,
     emitter: LockStateEmitter,
 ) -> Result<(), zbus::Error> {
-    const LOGIN1_BUS: &str = "org.freedesktop.login1";
     let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
-    let (my_session_path, mut login1_owner) =
-        subscribe_login1_rules(&conn, &dbus, LOGIN1_BUS).await;
-
+    // Retain transitions received during match installation and owner lookup.
     let mut stream = MessageStream::from(&conn);
+    let mut login1_owner = subscribe_login1_rules(&dbus).await;
+    let mut my_session_path =
+        refresh_login1_session(&conn, &dbus, None, login1_owner.as_deref()).await;
+
     while let Some(msg_res) = stream.next().await {
         let Ok(msg) = msg_res else {
             break;
@@ -304,19 +313,29 @@ async fn watch_login1_system_bus(
         let iface = hdr.interface().map(zbus::names::InterfaceName::as_str);
         let member = hdr.member().map(zbus::names::MemberName::as_str);
 
-        if iface == Some("org.freedesktop.DBus") && member == Some("NameOwnerChanged") {
+        let sender = hdr.sender().map(zbus::names::UniqueName::as_str);
+        if sender == Some("org.freedesktop.DBus")
+            && iface == Some("org.freedesktop.DBus")
+            && member == Some("NameOwnerChanged")
+        {
             if let Ok((name, _old, new_owner)) =
                 msg.body().deserialize::<(String, String, String)>()
             {
-                if name == LOGIN1_BUS {
+                if name == LOGIN1_BUS && login1_owner.as_deref() != Some(new_owner.as_str()) {
                     login1_owner = (!new_owner.is_empty()).then_some(new_owner);
+                    my_session_path = refresh_login1_session(
+                        &conn,
+                        &dbus,
+                        my_session_path,
+                        login1_owner.as_deref(),
+                    )
+                    .await;
                 }
             }
             continue;
         }
 
         // Reject any System D-Bus signal not emitted by `org.freedesktop.login1`'s live owner!
-        let sender = hdr.sender().map(zbus::names::UniqueName::as_str);
         if sender.is_none() || sender != login1_owner.as_deref() {
             continue;
         }

@@ -21,6 +21,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 const LOGIN: &str = "org.freedesktop.login1";
 const MANAGER: &str = "/org/freedesktop/login1";
 const SESSION: &str = "/org/freedesktop/login1/session/test";
+const REPLACEMENT: &str = "/org/freedesktop/login1/session/replacement";
 const SAVER: &str = "org.freedesktop.ScreenSaver";
 const MISSING: &str = "unix:path=/dev/null/missing";
 
@@ -43,17 +44,26 @@ async fn launch(program: &str, args: &[&str]) -> (Child, String) {
     (child, line.trim().to_owned())
 }
 
-#[derive(Default)]
 struct Login {
+    path: &'static str,
     requested_pid: Option<u32>,
+    suspend_during_lookup: bool,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Login {
     #[zbus(name = "GetSessionByPID")]
-    fn session(&mut self, pid: u32) -> OwnedObjectPath {
+    async fn session(
+        &mut self,
+        pid: u32,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> OwnedObjectPath {
         self.requested_pid = Some(pid);
-        SESSION.try_into().unwrap()
+        if self.suspend_during_lookup {
+            // This signal precedes the method reply and final match rule.
+            suspend(conn, true).await;
+        }
+        self.path.try_into().unwrap()
     }
 }
 
@@ -82,7 +92,7 @@ impl Bus {
         }
     }
 
-    async fn subscribed(&self, member: &str) {
+    async fn subscribed(&self, member: &str, source: &str) {
         let stats = zbus::Proxy::new(
             &self.conn,
             "org.freedesktop.DBus",
@@ -95,14 +105,11 @@ impl Bus {
             loop {
                 let rules: std::collections::HashMap<String, Vec<String>> =
                     stats.call("GetAllMatchRules", &()).await.unwrap();
-                if rules.values().flatten().any(|rule| {
-                    rule.contains(member)
-                        && if member == SAVER {
-                            rule.contains("ActiveChanged")
-                        } else {
-                            rule.contains(SESSION)
-                        }
-                }) {
+                if rules
+                    .values()
+                    .flatten()
+                    .any(|rule| rule.contains(member) && rule.contains(source))
+                {
                     break;
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -125,12 +132,28 @@ impl Bus {
             .unwrap();
     }
 
-    async fn hint(&self, active: bool) {
+    async fn own_login(&self, path: &'static str, suspend_during_lookup: bool) {
+        self.conn
+            .object_server()
+            .at(
+                MANAGER,
+                Login {
+                    path,
+                    requested_pid: None,
+                    suspend_during_lookup,
+                },
+            )
+            .await
+            .unwrap();
+        self.conn.request_name(LOGIN).await.unwrap();
+    }
+
+    async fn hint(&self, path: &str, active: bool) {
         let changed = std::collections::HashMap::from([("LockedHint", Value::Bool(active))]);
         self.conn
             .emit_signal(
                 None::<&str>,
-                SESSION,
+                path,
                 "org.freedesktop.DBus.Properties",
                 "PropertiesChanged",
                 &(
@@ -142,19 +165,18 @@ impl Bus {
             .await
             .unwrap();
     }
+}
 
-    async fn suspend(&self, active: bool) {
-        self.conn
-            .emit_signal(
-                None::<&str>,
-                MANAGER,
-                "org.freedesktop.login1.Manager",
-                "PrepareForSleep",
-                &(active,),
-            )
-            .await
-            .unwrap();
-    }
+async fn suspend(conn: &zbus::Connection, active: bool) {
+    conn.emit_signal(
+        None::<&str>,
+        MANAGER,
+        "org.freedesktop.login1.Manager",
+        "PrepareForSleep",
+        &(active,),
+    )
+    .await
+    .unwrap();
 }
 
 struct Desktop {
@@ -185,6 +207,7 @@ impl Desktop {
         let daemon = Command::new(env!("CARGO_BIN_EXE_aerospaced"))
             .env("DBUS_SESSION_BUS_ADDRESS", session)
             .env("DBUS_SYSTEM_BUS_ADDRESS", system)
+            .arg("--no-watchdog")
             .args(["--backend", "x11", "--display", &display, "--socket"])
             .arg(&sock)
             .arg("--wal-path")
@@ -242,6 +265,10 @@ impl Desktop {
     }
 
     fn command(&self, args: &[&str]) -> bool {
+        self.query(args).is_some()
+    }
+
+    fn query(&self, args: &[&str]) -> Option<String> {
         IpcClient::new(IpcClientConfig::new(self.sock.clone()))
             .send_request(&ClientRequest::new(
                 args.iter().map(|s| (*s).to_owned()).collect(),
@@ -249,7 +276,30 @@ impl Desktop {
                 None,
                 None,
             ))
-            .is_ok_and(|a| a.exit_code == 0)
+            .ok()
+            .filter(|a| a.exit_code == 0)
+            .map(|a| a.stdout)
+    }
+
+    async fn wait_session(&self, expected: &str) {
+        let id = self
+            .query(&["list-windows", "--all", "--format", "%{window-id}"])
+            .unwrap();
+        let expected = format!("x11_session: {expected}");
+        timeout(LIMIT, async {
+            loop {
+                let snapshot = self
+                    .query(&["debug-windows", "--window-id", id.trim()])
+                    .unwrap();
+                assert_eq!(self.state(), MapState::VIEWABLE);
+                if snapshot.lines().any(|line| line == expected) {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Brain never reported {expected}"));
     }
 
     fn state(&self) -> MapState {
@@ -297,17 +347,12 @@ impl Desktop {
 async fn wake_while_locked_then_relock_during_grace() {
     let session = Bus::start().await;
     let system = Bus::start().await;
-    system
-        .conn
-        .object_server()
-        .at(MANAGER, Login::default())
-        .await
-        .unwrap();
-    system.conn.request_name(LOGIN).await.unwrap();
+    system.own_login(SESSION, true).await;
     session.conn.request_name(SAVER).await.unwrap();
     let d = Desktop::start(&session.address, &system.address).await;
-    session.subscribed("org.freedesktop.ScreenSaver").await;
-    system.subscribed("PropertiesChanged").await;
+    session.subscribed("ActiveChanged", SAVER).await;
+    system.subscribed("PropertiesChanged", SESSION).await;
+    system.subscribed("NameOwnerChanged", LOGIN).await;
     let login = system
         .conn
         .object_server()
@@ -315,16 +360,16 @@ async fn wake_while_locked_then_relock_during_grace() {
         .await
         .unwrap();
     assert_eq!(login.get().await.requested_pid, d.daemon.id());
-    system.suspend(true).await;
-    d.remains_visible(100).await;
+    d.wait_session("locked").await;
     assert!(d.command(&["workspace", "2"]));
     d.remains_visible(200).await;
-    system.hint(true).await;
-    system.suspend(false).await;
+    system.hint(SESSION, true).await;
+    suspend(&system.conn, false).await;
     d.remains_visible(1650).await;
-    system.hint(false).await;
-    d.remains_visible(300).await;
+    system.hint(SESSION, false).await;
+    d.wait_session("grace").await;
     session.saver(true).await;
+    d.wait_session("locked").await;
     d.remains_visible(1600).await;
     let unlock = Instant::now();
     session.saver(false).await;
@@ -336,16 +381,12 @@ async fn wake_while_locked_then_relock_during_grace() {
 #[tokio::test]
 async fn system_only_survives_login_service_replacement() {
     let bus = Bus::start().await;
-    bus.conn
-        .object_server()
-        .at(MANAGER, Login::default())
-        .await
-        .unwrap();
-    bus.conn.request_name(LOGIN).await.unwrap();
+    bus.own_login(SESSION, false).await;
     let d = Desktop::start(MISSING, &bus.address).await;
-    bus.subscribed("PropertiesChanged").await;
-    bus.hint(true).await;
-    d.remains_visible(100).await;
+    bus.subscribed("PropertiesChanged", SESSION).await;
+    bus.subscribed("NameOwnerChanged", LOGIN).await;
+    bus.hint(SESSION, true).await;
+    d.wait_session("locked").await;
     assert!(d.command(&["workspace", "2"]));
     bus.conn.release_name(LOGIN).await.unwrap();
     d.remains_visible(1650).await;
@@ -354,12 +395,17 @@ async fn system_only_survives_login_service_replacement() {
         .build()
         .await
         .unwrap();
-    replacement.request_name(LOGIN).await.unwrap();
     let replacement = Bus {
         conn: replacement,
         ..bus
     };
-    replacement.hint(false).await;
+    replacement.own_login(REPLACEMENT, false).await;
+    replacement
+        .subscribed("PropertiesChanged", REPLACEMENT)
+        .await;
+    replacement.hint(SESSION, false).await;
+    d.remains_visible(1650).await;
+    replacement.hint(REPLACEMENT, false).await;
     d.hides().await;
     d.stop().await;
 }
@@ -369,6 +415,10 @@ async fn missing_buses_and_absent_services_allow_normal_switches() {
     let bus = Bus::start().await;
     for address in [MISSING, &bus.address] {
         let d = Desktop::start(address, address).await;
+        if address != MISSING {
+            bus.subscribed("ActiveChanged", SAVER).await;
+            bus.subscribed("NameOwnerChanged", LOGIN).await;
+        }
         assert!(d.command(&["workspace", "2"]));
         d.hides().await;
         d.stop().await;
@@ -403,9 +453,9 @@ async fn loss_of_locker_and_bus_is_not_an_unlock() {
     let mut bus = Bus::start().await;
     bus.conn.request_name(SAVER).await.unwrap();
     let d = Desktop::start(&bus.address, MISSING).await;
-    bus.subscribed("org.freedesktop.ScreenSaver").await;
+    bus.subscribed("ActiveChanged", SAVER).await;
     bus.saver(true).await;
-    d.remains_visible(100).await;
+    d.wait_session("locked").await;
     assert!(d.command(&["workspace", "2"]));
     bus.conn.release_name(SAVER).await.unwrap();
     bus.child.kill().await.unwrap();

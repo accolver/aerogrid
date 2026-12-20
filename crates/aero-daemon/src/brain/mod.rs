@@ -5891,6 +5891,13 @@ impl DaemonBrain {
     }
 
     fn append_x11_debug(&self, handle: PlatformWindowHandle, out: &mut String) {
+        if self.world.is_lock_frozen() {
+            out.push_str(if self.unlock_prune_deadline.is_some() {
+                "\nx11_session: grace"
+            } else {
+                "\nx11_session: locked"
+            });
+        }
         self.coordinator.append_wal_timings(handle, out);
         let _ = write!(
             out,

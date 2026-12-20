@@ -917,6 +917,9 @@ neither is a startup prerequisite. Serialize source-mask changes and FIFO
 delivery using the Brain clock origin. Stop both watches before Brain shutdown.
 These are live signals, not an initial lock-state probe: `LockedHint` requires
 login1 to resolve the daemon PID to a session. Wake clears only the sleep bit.
+On login1 owner change, retire the old path rule and resolve the PID again
+against the new owner. Only its current session path may release `LockedHint`.
+While frozen, `debug-windows` reports `x11_session: locked` or `x11_session: grace`.
 Loss of a service or bus is not proof of unlock: keep any active bit until an
 explicit release. If the bus itself disappears or a replacement service cannot
 release the original source, restart AeroGrid after unlocking.

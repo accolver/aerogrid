@@ -503,6 +503,7 @@ TRACE = re.compile(
     rf"(?P<worker>x11_worker: hide_gen={NUMBER} hide_result=(?:none|unverified|already-hidden|"
     rf"property-failed|unmap-failed|unmapped|minimized) verified_show={STAMP})\n"
     r"(?:manageability: [^\n]*\n)?(?:geometry_fsm: [^\n]*\n)?"
+    r"(?:x11_session: (?:locked|grace)\n)?"
     rf"(?P<brain>(?:x11_wal_us: busy\n|(?:{TIMING}\n){{0,6}})"
     rf"x11_plan: {STAMP} pending_hide={attempt_result(BOOL)} retry={RETRY}"
     rf"(?:\nx11_last_wal_error: plan={NUMBER} seq={NUMBER} failure=(?:Deadline|Write|Worker))?)\n?"
