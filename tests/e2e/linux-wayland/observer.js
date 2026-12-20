@@ -85,17 +85,23 @@ export default class Observer extends Extension {
             const areas = outputs.map((_, i) => rect(ws.get_work_area_for_monitor(i)));
             if (GLib.getenv('AEROGRID_GNOME_WAL_COLLISION') === '1') {
                 let collision = null;
+                let timeout = null;
                 const items = Main.panel.statusArea['aerospace-rs']?.menu._getMenuItems() ?? [];
                 for (const item of items) {
                     const match = item.label?.text?.match(
                         /^WAL Warning: WAL commit failed \(plan=\d+, wal_seq=(\d+)\): .*\(os error 17\)/);
                     if (match)
                         collision = Number(match[1]);
+                    const late = item.label?.text?.match(
+                        /^WAL Warning: WAL commit failed \(plan=\d+, wal_seq=(\d+)\): WAL commit exceeded bounded timeout/);
+                    if (late)
+                        timeout = Number(late[1]);
                 }
                 // Publish only the failed WAL sequence, paired with the next frame.
                 const warning = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'wal-warning.json']);
                 GLib.file_set_contents(warning, JSON.stringify({
                     collision,
+                    timeout,
                     seq: seq + 1,
                 }));
             }

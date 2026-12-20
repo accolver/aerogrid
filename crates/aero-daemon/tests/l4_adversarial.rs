@@ -221,14 +221,15 @@ impl L4Harness {
         let backend = Arc::new(MockPlatformBackend::new(profile.default_capabilities()));
         let transport = transport.unwrap_or_else(|| backend.clone());
         let wal = Arc::new(FaultWalWriter::new());
-        let trace = writer.is_some() && profile == TargetProfile::LinuxX11;
+        let trace = writer.is_some()
+            && matches!(profile, TargetProfile::LinuxX11 | TargetProfile::LinuxGnome);
         let coordinator = PlanCoordinator::new(
             transport.clone(),
             writer.unwrap_or_else(|| wal.clone()),
             PlanCoordinatorConfig::default(),
         );
         let coordinator = Arc::new(if trace {
-            coordinator.with_x11_wal_timings()
+            coordinator.with_wal_timings()
         } else {
             coordinator
         });
@@ -2097,6 +2098,13 @@ mod late_wal {
     }
     impl WalWriter for Gate {
         fn write_wal(&self, doc: &WalDocument) -> std::io::Result<()> {
+            self.write_observed(doc, &aero_daemon::wal::WalPublication::default())
+        }
+        fn write_observed(
+            &self,
+            doc: &WalDocument,
+            trace: &aero_daemon::wal::WalPublication,
+        ) -> std::io::Result<()> {
             if self
                 .fail_first
                 .swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -2112,11 +2120,11 @@ mod late_wal {
                 self.entered.notify_one();
                 rx.recv_timeout(Duration::from_secs(5))
                     .map_err(std::io::Error::other)?;
-                let result = self.disk.write_wal(doc);
+                let result = self.disk.write_observed(doc, trace);
                 self.finished.notify_one();
                 return result;
             }
-            self.disk.write_wal(doc)
+            self.disk.write_observed(doc, trace)
         }
         fn prune_wal(&self, doc: &WalDocument) -> std::io::Result<()> {
             self.disk.prune_wal(doc)
@@ -2217,6 +2225,87 @@ async fn gnome_warp_during_wal_requires_fresh_hide_authorization()
 }
 
 #[tokio::test(start_paused = true)]
+async fn gnome_two_late_publications_preserve_both_deadlines_without_bridge_probes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let gate = Arc::new(late_wal::Gate {
+        disk: aero_daemon::DiskWalWriter::new(tmp.path().join("state/recovery.json")),
+        fail_first: false.into(),
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(None),
+        finished: tokio::sync::Notify::new(),
+    });
+    let mut h = L4Harness::with_writer(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+        Some(gate.clone()),
+    );
+    empty_gnome_snapshot(&mut h);
+    h.spawn_window(10, 100, "private");
+    h.spawn_window(20, 100, "private");
+    assert_eq!(h.run_ipc_sync(&["debug-windows"]).stdout, "");
+    h.run_ipc_sync(&["workspace", "2"]);
+    let mut sequences = Vec::new();
+    for _ in 0..2 {
+        let packet = h.next_hide();
+        sequences.push(packet.plan.wal_seq);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        *gate.release.lock().map_err(|_| "gate")? = Some(rx);
+        let task = tokio::spawn(h.coordinator.clone().execute_packet_async(packet));
+        gate.entered.notified().await;
+        tokio::time::advance(
+            PlanCoordinatorConfig::default().wal_timeout + Duration::from_millis(1),
+        )
+        .await;
+        let outcomes = task.await?;
+        assert!(matches!(
+            outcomes.as_slice(),
+            [ApplyOutcome::WalFailed {
+                kind: aero_platform::backend::WalFailure::Deadline,
+                ..
+            }]
+        ));
+        tx.send(())?;
+        gate.finished.notified().await;
+        let at = h.clock.advance_ms(1);
+        for outcome in outcomes {
+            h.brain
+                .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+        }
+        h.brain.drain_all(at);
+        h.brain.drain_all(h.clock.advance_ms(100));
+    }
+    h.brain.drain_all(h.clock.advance_ms(2000));
+    assert!(h.brain.take_pending_async_plans().is_empty());
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    for id in [10, 20] {
+        assert!(!h.backend.is_hidden(PlatformWindowHandle(id)));
+    }
+    let trace = h.run_ipc_sync(&["debug-windows"]).stdout;
+    assert!(!trace.contains("private"));
+    let lines: Vec<_> = trace.trim().lines().collect();
+    assert_eq!(lines.len(), 2);
+    // The fresh solve was submitted after the first deadline. Simulated
+    // retry intervals aren't wall-clock lower bounds on the measured gap.
+    let offset = |line: &str, key: &str| {
+        line.split_once(key)
+            .and_then(|(_, value)| value.split([' ', ',']).next())
+            .and_then(|digits| digits.parse::<u128>().ok())
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    assert_eq!(offset(lines[0], "submitted_us="), 0);
+    assert!(offset(lines[1], "submitted_us=") >= offset(lines[0], "verdict=Some(("));
+    for (line, seq) in lines.iter().zip(sequences) {
+        assert!(line.contains(&format!(" seq={seq} queue=Some(")));
+        assert!(line.contains("renamed=Some((") && line.contains(", true))"));
+        assert!(line.ends_with("\"deadline\")) hide_dispatch=None"));
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn gnome_late_wal_publication_cannot_authorize_stage_b()
 -> Result<(), Box<dyn std::error::Error>> {
     use aero_daemon::{DiskWalWriter, read_and_verify_wal};
@@ -2292,6 +2381,15 @@ async fn gnome_late_wal_publication_cannot_authorize_stage_b()
         for id in [10, 20] {
             assert!(h.backend.is_hidden(PlatformWindowHandle(id)));
         }
+        let trace = h.run_ipc_sync(&["debug-windows"]).stdout;
+        assert!(trace.lines().any(|l| l.starts_with("gnome_wal_us: ")
+            && l.contains(&format!("seq={seq} queue=Some("))
+            && l.contains("\"deadline\"")
+            && l.ends_with("hide_dispatch=None")));
+        assert!(trace.lines().any(|l| l.starts_with("gnome_wal_us: ")
+            && l.contains(&format!("seq={fresh} queue=Some("))
+            && l.contains("\"ack\"")
+            && l.contains("hide_dispatch=Some(")));
     }
     Ok(())
 }
@@ -2753,6 +2851,47 @@ async fn gnome_admission_remap_retains_disable_ownership() {
             .iter()
             .any(|op| op.handle == new_handle && op.unhide)
     }));
+}
+
+#[tokio::test]
+async fn gnome_wal_history_bounds_rejected_admissions_and_preserves_window_debug() {
+    let mut h = L4Harness::with_writer(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+        Some(Arc::new(FaultWalWriter::new())),
+    );
+    empty_gnome_snapshot(&mut h);
+    let window = h.spawn_window(10, 100, "private");
+    h.run_ipc_sync(&["workspace", "2"]);
+    h.backend.set_gnome_queue_full(true);
+    let mut sequences = Vec::new();
+    for attempt in 0..7 {
+        if attempt > 0 {
+            h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+        }
+        let packet = h.next_hide();
+        sequences.push(packet.plan.wal_seq);
+        assert!(matches!(
+            h.execute(packet).await.as_slice(),
+            [ApplyOutcome::GnomeHideRejected {
+                cancelled_at_show: false,
+                ..
+            }]
+        ));
+    }
+    assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+    let snapshot = h.run_ipc_sync(&["debug-windows"]).stdout;
+    let lines: Vec<_> = snapshot.trim().lines().collect();
+    assert_eq!(lines.len(), 6);
+    assert!(lines[0].contains(" submitted_us=0 "));
+    for (line, seq) in lines.iter().zip(&sequences[1..]) {
+        assert!(line.contains(&format!(" seq={seq} ")));
+        assert!(line.ends_with("\"ack\")) hide_dispatch=None"));
+    }
+    h.backend.set_gnome_queue_full(false);
+    assert!(!read_ack_trace(&mut h, &window.0.to_string()).contains("gnome_wal_us"));
 }
 
 #[tokio::test]
