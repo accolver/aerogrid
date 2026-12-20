@@ -1574,8 +1574,11 @@ async fn run_wayland_daemon_async(
     }];
 
     let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
-    let mut coordinator =
-        PlanCoordinator::new(Arc::clone(&backend), wal, PlanCoordinatorConfig::default());
+    let mut coordinator = PlanCoordinator::new(
+        Arc::clone(&backend),
+        wal.clone(),
+        PlanCoordinatorConfig::default(),
+    );
     let export = aero_daemon::configure_loaded_probe(&mut coordinator, profile);
     if export.is_none()
         && matches!(kind, WaylandBackendKind::Gnome)
@@ -1629,18 +1632,14 @@ async fn run_wayland_daemon_async(
     coordinator.wait_in_flight_idle().await;
     let recovery_entries = coordinator.current_recovery_entries();
     let backend_for_restore = Arc::clone(&backend);
-    let summary = tokio::task::spawn_blocking(move || {
-        backend_for_restore
-            .restore_all_windows_blocking(&recovery_entries, Duration::from_millis(1500))
+    let clean = tokio::task::spawn_blocking(move || {
+        let covered = kind != WaylandBackendKind::Kde || wal.finish_matching(&recovery_entries);
+        let summary = backend_for_restore
+            .restore_all_windows_blocking(&recovery_entries, Duration::from_millis(1500));
+        covered && summary.all_restored() && remove_wal_if_present(&wal_path).is_ok()
     })
     .await
-    .unwrap_or(aero_platform::RestoreSummary {
-        restored: 0,
-        failed: 1,
-    });
-    if summary.all_restored() {
-        let _ = remove_wal_if_present(&wal_path);
-    }
+    .unwrap_or(false);
     // Strictly shut down and drop `handle`, `coordinator`, and `backend` (off the Tokio worker via
     // `spawn_blocking`!) BEFORE releasing `s.lock` (`socket_guard`) so a restarting `aerospaced`
     // can never race `gnome-bridge.sock` unlink or KDE `NameAlreadyInUse` (`R2-H1`)!
@@ -1650,7 +1649,7 @@ async fn run_wayland_daemon_async(
     let _ = tokio::task::spawn_blocking(move || drop(backend)).await;
     drop(socket_guard);
     if let Some(export) = export {
-        export(summary.all_restored());
+        export(clean);
     }
     0
 }
@@ -1832,7 +1831,17 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
     };
 
     let backend = x11_start.backend;
-    let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
+    let writer = DiskWalWriter::new(wal_path.clone());
+    #[cfg(debug_assertions)]
+    let writer = if std::env::var_os("AEROGRID_X11_WAL_SCHED").is_some_and(|v| v == "1")
+        && std::env::var_os("AEROGRID_LOADED_TIMINGS").is_none()
+        && std::env::var_os("AEROGRID_MEASURE_LOADED").is_none()
+    {
+        writer.with_x11_scheduler()
+    } else {
+        writer
+    };
+    let wal = Arc::new(writer);
     let mut coordinator = PlanCoordinator::new(
         backend.clone(),
         wal.clone(),
@@ -1957,8 +1966,8 @@ async fn serve_x11_until_shutdown(
 
     // C4/H3 Step 5: on complete restore, remove WAL & signal clean exit BEFORE dropping `s.lock`;
     // on partial/failed restore, drop `s.lock` FIRST so the watchdog can acquire `s.lock` on EOF!
-    if summary.all_restored() {
-        let _ = remove_wal_if_present(&wal_path);
+    let clean = x11_clean_shutdown(summary, &wal_path);
+    if clean {
         if let Some(wd) = watchdog {
             let _ = tokio::task::spawn_blocking(move || wd.signal_clean_exit()).await;
         }
@@ -1967,7 +1976,19 @@ async fn serve_x11_until_shutdown(
         drop(socket_guard);
         drop(watchdog);
     }
-    summary.all_restored()
+    clean
+}
+
+#[cfg(target_os = "linux")]
+fn x11_clean_shutdown(summary: aero_platform::RestoreSummary, path: &std::path::Path) -> bool {
+    if !summary.all_restored() {
+        return false;
+    }
+    if let Err(err) = remove_wal_if_present(path) {
+        eprintln!("ERROR: X11 WAL cleanup failed: {err}");
+        return false;
+    }
+    true
 }
 
 #[cfg(unix)]
@@ -2425,6 +2446,25 @@ fn main() -> StdExitCode {
 #[cfg(test)]
 mod tests {
     use super::{RequestedBackend, parse_daemon_flags, run_args};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_clean_exit_requires_restoration_and_journal_cleanup() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("recovery.json");
+        let mut summary = aero_platform::RestoreSummary::default();
+        std::fs::create_dir(&path)?;
+        assert!(!super::x11_clean_shutdown(summary, &path));
+        std::fs::remove_dir(&path)?;
+        std::fs::write(&path, b"retained")?;
+        summary.failed = 1;
+        assert!(!super::x11_clean_shutdown(summary, &path));
+        assert_eq!(std::fs::read(&path)?, b"retained");
+        summary.failed = 0;
+        assert!(super::x11_clean_shutdown(summary, &path));
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn recovery_evidence_startup_preserves_partial_unknown_and_corrupt_journals()

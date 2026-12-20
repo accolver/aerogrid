@@ -76,6 +76,11 @@ struct TrackedEntry {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ShowEvidence {
+    KWinRestored {
+        hide_gen: u64,
+        pid: u32,
+        start: u64,
+    },
     GnomeFrame {
         pid: u32,
         start: u64,
@@ -430,21 +435,35 @@ impl PlanCoordinator {
         }
     }
 
-    /// Bulk pruning is never evidence of successful corner restoration.
+    pub(crate) fn kwin_receipts(&self) -> bool {
+        self.backend
+            .capabilities()
+            .contains(aero_platform::BackendCapabilities::KWIN_SHOW_RECEIPTS)
+    }
+
+    pub(crate) fn kwin_identity(&self, handle: PlatformWindowHandle) -> Option<(u32, u64)> {
+        let g = self.hidden_entries.lock().ok()?;
+        let e = &g.get(&handle)?.entry;
+        (e.hide_method == HideMethod::WaylandMinimize).then_some((e.pid, e.process_start_time))
+    }
+
+    fn requires_receipt(&self, method: HideMethod) -> bool {
+        matches!(
+            method,
+            HideMethod::CornerPark
+                | HideMethod::MacMinimized
+                | HideMethod::MacMinimizePending
+                | HideMethod::X11Unmap
+                | HideMethod::X11UnmapMarked(_)
+        ) || (method == HideMethod::WaylandMinimize && self.kwin_receipts())
+    }
+
+    /// Bulk pruning is never evidence of successful native restoration.
     pub fn prune_all_hidden(&self, wal_seq: u64, monitors: Vec<WalMonitorEntry>, now_ms: u64) {
         let handles = self
             .current_recovery_entries()
             .into_iter()
-            .filter(|e| {
-                !matches!(
-                    e.hide_method,
-                    HideMethod::CornerPark
-                        | HideMethod::MacMinimized
-                        | HideMethod::MacMinimizePending
-                        | HideMethod::X11Unmap
-                        | HideMethod::X11UnmapMarked(_)
-                )
-            })
+            .filter(|e| !self.requires_receipt(e.hide_method))
             .map(|e| e.handle)
             .collect::<Vec<_>>();
         self.prune_handles_and_write(&handles, wal_seq, monitors, now_ms);
@@ -502,22 +521,18 @@ impl PlanCoordinator {
         let mut immediate = Vec::new();
         for op in &mut plan.show_and_move {
             if let Some(t) = tracked.get_mut(&op.handle) {
-                if matches!(
-                    t.entry.hide_method,
-                    HideMethod::CornerPark
-                        | HideMethod::MacMinimized
-                        | HideMethod::MacMinimizePending
-                        | HideMethod::X11Unmap
-                        | HideMethod::X11UnmapMarked(_)
-                ) {
+                if self.requires_receipt(t.entry.hide_method) {
                     // Renew native verification if an earlier show was superseded.
                     op.unhide |= matches!(
                         t.entry.hide_method,
                         HideMethod::X11Unmap
+                            | HideMethod::WaylandMinimize
                             | HideMethod::X11UnmapMarked(_)
                             | HideMethod::MacMinimizePending
                     );
-                    t.pending_hide = None;
+                    if t.entry.hide_method != HideMethod::WaylandMinimize {
+                        t.pending_hide = None;
+                    }
                     t.pending_show = Some((op.tx_gen, op.topology_epoch));
                 } else if op.unhide {
                     immediate.push(op.handle);
@@ -534,10 +549,31 @@ impl PlanCoordinator {
         })
     }
 
+    pub(crate) fn kwin_hide_staged(&self, handle: PlatformWindowHandle, generation: u64) -> bool {
+        self.hidden_entries.lock().is_ok_and(|g| {
+            g.get(&handle)
+                .and_then(|t| t.pending_hide)
+                .is_some_and(|(tx_gen, _)| tx_gen == generation)
+        })
+    }
+
+    pub(crate) fn pending_kwin_hide(
+        &self,
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        epoch: u64,
+    ) -> Option<u64> {
+        let g = self.hidden_entries.lock().ok()?;
+        let tracked = g.get(&handle)?;
+        (tracked.pending_show == Some((tx_gen, epoch))).then_some(tracked.pending_hide?.0)
+    }
+
     fn track_minimize(&self, hides: &[aero_platform::WindowHideOp]) {
         if let Ok(mut g) = self.hidden_entries.lock() {
             for op in hides {
-                if op.method == HideMethod::MacMinimizePending {
+                if op.method == HideMethod::MacMinimizePending
+                    || (op.method == HideMethod::WaylandMinimize && self.kwin_receipts())
+                {
                     if let Some(t) = g.get_mut(&op.handle) {
                         t.pending_hide = Some((op.tx_gen, op.topology_epoch));
                     }
@@ -628,7 +664,21 @@ impl PlanCoordinator {
             };
             let verified = match (t.entry.hide_method, receipt.evidence) {
                 (HideMethod::WaylandMinimize, ShowEvidence::GnomeFrame { pid, start }) => {
-                    (pid, start) == (t.entry.pid, t.entry.process_start_time)
+                    !self.kwin_receipts()
+                        && (pid, start) == (t.entry.pid, t.entry.process_start_time)
+                }
+                (
+                    HideMethod::WaylandMinimize,
+                    ShowEvidence::KWinRestored {
+                        hide_gen,
+                        pid,
+                        start,
+                    },
+                ) => {
+                    self.kwin_receipts()
+                        && t.pending_hide
+                            .is_some_and(|(generation, _)| generation == hide_gen)
+                        && (pid, start) == (t.entry.pid, t.entry.process_start_time)
                 }
                 (
                     HideMethod::CornerPark | HideMethod::MacMinimizePending,
@@ -721,14 +771,8 @@ impl PlanCoordinator {
                 complete();
                 return;
             }
-            if !matches!(
-                t.entry.hide_method,
-                HideMethod::CornerPark
-                    | HideMethod::MacMinimized
-                    | HideMethod::MacMinimizePending
-                    | HideMethod::X11Unmap
-                    | HideMethod::X11UnmapMarked(_)
-            ) || t.park_seq >= receipt.wal_seq
+            if !self.requires_receipt(t.entry.hide_method)
+                || t.park_seq >= receipt.wal_seq
                 || matches!(t.entry.hide_method, HideMethod::X11UnmapMarked(token) if Some(token) != receipt.lifetime)
                 || (t.entry.pid, t.entry.process_start_time) != (receipt.pid, receipt.start)
             {
@@ -1111,6 +1155,10 @@ impl PlanCoordinator {
             }
             admitted
         } else {
+            // A superseded write must not replace the prior release token.
+            if !plan.hides.is_empty() && hides_allowed && self.kwin_receipts() {
+                self.commit_hidden_entries_in_memory(&plan.recovery_entries, plan.wal_seq);
+            }
             if let Some(t) = trace.filter(|_| hides_allowed) {
                 let _ = t.dispatch.set(Instant::now());
             }
@@ -1323,7 +1371,9 @@ impl PlanCoordinator {
                     if !gnome && self.latest_plan_id.load(Ordering::Acquire) > plan_id {
                         false
                     } else {
-                        self.commit_hidden_entries_in_memory(recovery_entries, wal_seq);
+                        if !self.kwin_receipts() {
+                            self.commit_hidden_entries_in_memory(recovery_entries, wal_seq);
+                        }
                         true
                     }
                 }
@@ -1412,12 +1462,13 @@ impl PlanCoordinator {
     fn commit_hidden_entries_in_memory(&self, new_entries: &[RecoveryEntry], park_seq: u64) {
         if let Ok(mut guard) = self.hidden_entries.lock() {
             for entry in new_entries {
-                // A committed replacement is not a dispatched hide. Keep the
-                // last accepted generation until Stage B actually replaces it.
+                // GNOME commits before admission. KWin commits at dispatch,
+                // so its new hide must invalidate any preceding show.
                 let (pending_hide, pending_show, gnome_admitted) = guard
                     .get(&entry.handle)
                     .filter(|old| {
                         entry.hide_method == HideMethod::WaylandMinimize
+                            && !self.kwin_receipts()
                             && old.entry.hide_method == entry.hide_method
                             && (old.entry.pid, old.entry.process_start_time)
                                 == (entry.pid, entry.process_start_time)

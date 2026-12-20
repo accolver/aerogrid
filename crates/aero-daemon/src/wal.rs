@@ -15,6 +15,9 @@ use aero_platform::{RecoveryEntry, Rect};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+mod scheduler;
+
 /// Current WAL JSON schema version.
 pub const WAL_SCHEMA_VERSION: u32 = 1;
 /// Hard cap on on-disk `recovery.json` file size (`16 MiB`, prevents OOM on corrupted files).
@@ -253,6 +256,8 @@ pub struct WalPublication {
     pub(crate) locked: OnceLock<Instant>,
     pub(crate) rename: OnceLock<Instant>,
     pub(crate) result: OnceLock<(Instant, bool)>,
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    pub(crate) scheduler: OnceLock<OnceLock<scheduler::Report>>,
 }
 
 /// Abstraction over the 2-phase WAL writer so L4 tests can inject deterministic write/timeout faults
@@ -279,6 +284,8 @@ pub struct DiskWalWriter {
     path: PathBuf,
     temp_seq: AtomicU64,
     last_written_seq: Mutex<Option<u64>>,
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    sample_scheduler: bool,
 }
 
 impl DiskWalWriter {
@@ -288,7 +295,18 @@ impl DiskWalWriter {
             path,
             temp_seq: AtomicU64::new(1),
             last_written_seq: Mutex::new(Some(0)),
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sample_scheduler: false,
         }
+    }
+
+    /// Only the diagnostic X11 fixture opts in. Plain writes and prunes
+    /// never have a publication trace, even on this writer.
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[must_use]
+    pub fn with_x11_scheduler(mut self) -> Self {
+        self.sample_scheduler = true;
+        self
     }
 
     #[must_use]
@@ -305,6 +323,26 @@ impl DiskWalWriter {
             .map_err(|_| io::Error::other("WAL write lock poisoned"))?;
         *guard = None;
         Ok(())
+    }
+
+    /// Fence late renames before deciding whether this daemon's native
+    /// restoration receipts can authorize removal of the on-disk journal.
+    #[must_use]
+    pub fn finish_matching(&self, entries: &[RecoveryEntry]) -> bool {
+        let Ok(mut guard) = self.last_written_seq.lock() else {
+            return false;
+        };
+        let Some(seq) = guard.take() else {
+            return false;
+        };
+        seq != 0
+            && read_and_verify_wal(&self.path).is_ok_and(|doc| {
+                doc.is_some_and(|doc| {
+                    doc.payload.daemon_pid == std::process::id()
+                        && doc.payload.wal_seq == seq
+                        && doc.payload.entries == entries
+                })
+            })
     }
 
     fn write_atomic(&self, doc: &WalDocument) -> io::Result<()> {
@@ -363,12 +401,22 @@ impl DiskWalWriter {
             return Err(err);
         }
 
+        #[cfg(all(target_os = "linux", debug_assertions))]
+        let probe = trace.filter(|_| self.sample_scheduler).map(|t| {
+            let slot = t.scheduler.get_or_init(OnceLock::new);
+            (slot, scheduler::Sample::begin())
+        });
         if let Some(t) = trace {
             let _ = t.rename.set(Instant::now());
         }
         let renamed = fs::rename(&tmp_path, &self.path);
         if let Some(t) = trace {
-            let _ = t.result.set((Instant::now(), renamed.is_ok()));
+            let end = Instant::now();
+            let _ = t.result.set((end, renamed.is_ok()));
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            if let (Some((slot, sample)), Some(start)) = (probe, t.rename.get()) {
+                let _ = slot.set(sample.finish(*start, end));
+            }
         }
         if let Err(err) = renamed {
             let _ = fs::remove_file(&tmp_path);
@@ -609,6 +657,23 @@ mod tests {
         assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(next));
         println!("verified ENOSPC, journal preservation and retry");
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_never_uses_current_receipts_for_prior_or_unmatched_disk_entries() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = tmp.path().join("state/recovery.json");
+        let mut payload = sample_payload(2);
+        payload.daemon_pid = std::process::id();
+        let doc = WalDocument::seal(payload).unwrap_or_else(|e| panic!("{e}"));
+        let writer = DiskWalWriter::new(path.clone());
+        assert!(writer.write_wal(&doc).is_ok());
+        assert!(!DiskWalWriter::new(path.clone()).finish_matching(&doc.payload.entries));
+        assert!(!writer.finish_matching(&[]));
+        assert!(writer.write_wal(&doc).is_err());
+        let current = DiskWalWriter::new(path);
+        assert!(current.write_wal(&doc).is_ok());
+        assert!(current.finish_matching(&doc.payload.entries));
     }
 
     #[test]

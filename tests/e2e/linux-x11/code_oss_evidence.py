@@ -30,9 +30,11 @@ class EditorEvidence(unittest.TestCase):
             cfg.write_text("config-version = 2\n[mode.main.binding]\n"
                            "alt-shift-2 = 'move-node-to-workspace 2'\nalt-2 = 'workspace 2'\n")
             wal = home / "state/recovery.json"
+            sock = home / "run/s.sock"
+            cli = binary.with_name("aerospace")
             wm = browser.start(stack, binary, "--backend", "x11", "--display",
                                os.environ["DISPLAY"], "--config-path", cfg, "--socket",
-                               home / "run/s.sock", "--wal-path", wal)
+                               sock, "--wal-path", wal, env=code_oss.daemon_env(cli))
 
             def prop(w, name):
                 return browser.property_snapshot(w, atom(name))
@@ -82,6 +84,21 @@ class EditorEvidence(unittest.TestCase):
             self.assertTrue(report["A"]["active"])
             self.assertEqual(report["B"]["mapped"], X.IsUnmapped)
             self.assertTrue(report["B"]["hidden"] and report["wal"]["B"]["identity"])
+
+            # Force a failed move assertion after an actual successful hide.
+            # The pre-query evidence must precede the allowlisted daemon trace.
+            output = io.StringIO()
+            transition = code_oss.transitions(wal, wm, targets, cli, sock, timeout=0.15)
+            with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "^timeout: move B$"):
+                transition("move B", lambda: w.get_attributes().map_state == X.IsViewable)
+            lines = output.getvalue().splitlines()
+            self.assertTrue(lines[0].startswith("move B snapshot daemon alive True "))
+            self.assertTrue(lines[1].startswith("move B trace B x11_worker: "))
+            self.assertTrue(any(row.startswith("move B trace B x11_wal_us: ")
+                                and "in_first32=true" in row and "hide_dispatch=Some(" in row
+                                for row in lines), lines)
+            for private in ("PRIVATE", directory, *(str(t[2]) for t in targets.values())):
+                self.assertNotIn(private, output.getvalue())
 
             press("Alt_L", "2")
             stage = "A hidden and journaled"
