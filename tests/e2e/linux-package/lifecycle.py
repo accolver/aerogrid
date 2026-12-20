@@ -162,10 +162,54 @@ def verify_bridges(home, source):
         check(not path.is_symlink() and path.read_bytes() == (source / src).read_bytes(), path)
 
 
-def lifecycle(work, old):
-    for src in BRIDGES.values():
-        if src.suffix == ".qml" or src.name == "extension.js":
-            check((old / src).read_bytes() != (CURRENT / src).read_bytes(), src)
+def deb_pair(root, debs):
+    packages = {}
+    versions = {}
+    for index, deb in enumerate(debs):
+        check(run("dpkg-deb", "-f", deb, "Package") == "aerogrid", deb)
+        depends = run("dpkg-deb", "-f", deb, "Depends")
+        check({"libc6", "libgcc-s1", "init-system-helpers"} <=
+              {term.strip().split()[0] for term in depends.split(",") if term.strip()}, depends)
+        run("dpkg-deb", "-I", deb, "postinst", "postrm")
+        version = run("dpkg-deb", "-f", deb, "Version")
+        if index:
+            run("dpkg", "--compare-versions", next(iter(versions)), "lt", version)
+        name = f"{index}.deb"
+        shutil.copy(deb, root / name)
+        packages[version] = "/" + name
+        # Recreate the source layout for the shared checks, using the actual
+        # stripped package binaries rather than the pre-debhelper Cargo output.
+        extracted = root.parent / f"expected-{index}"
+        run("dpkg-deb", "-x", deb, extracted)
+        for path, src in PAYLOAD.items():
+            (extracted / src).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(extracted / "usr" / path, extracted / src)
+        versions[version] = extracted
+    return packages, versions
+
+
+def transaction(dpkg, action, target):
+    if dpkg[0] == "dpkg":
+        print(run(*dpkg, action, target), flush=True)
+        return
+    # No X11 or session bus addresses in maintainer scripts. Paths are guest-local.
+    env = dict(PATH=os.environ["PATH"], LC_ALL="C", HOME="/root", TMPDIR="/tmp")
+    result = sp.run([*dpkg, action, target], text=True, capture_output=True, env=env, timeout=60)
+    print(result.stdout.strip(), flush=True)
+    print(result.stderr, end="", file=sys.stderr)
+    result.check_returncode()
+    # Generated scripts explicitly tolerate helper failure with `|| true`.
+    for line in result.stderr.splitlines():
+        check(line.startswith("dpkg: warning: downgrading aerogrid ") or
+              line in {f"dpkg: warning: while removing aerogrid, directory '/usr/{d}' "
+                       "not empty so not removed" for d in ("bin", "lib")}, line)
+
+
+def lifecycle(work, old, debs=()):
+    if debs:
+        from debhelper_root import prepare
+        proot = shutil.which("proot")
+        check(proot, "install proot first")
     root = work / "root"
     usr = root / "usr"
     db = root / "var/lib/dpkg"
@@ -174,6 +218,9 @@ def lifecycle(work, old):
     (db / "info").mkdir()
     arch = run("dpkg", "--print-architecture")
     dependencies = (f"libc6:{arch}", f"libgcc-s1:{arch}")
+    if debs:
+        check(arch == "amd64", arch)
+        dependencies += ("init-system-helpers",)
     (db / "status").write_text(run("dpkg-query", "-s", *dependencies) + "\n")
     for binary in dependencies:
         (db / "info" / f"{binary}.list").write_text("/.\n")
@@ -189,8 +236,32 @@ def lifecycle(work, old):
                       XDG_RUNTIME_DIR=str(runtime), XDG_STATE_HOME=str(home / ".local/state"),
                       DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/no-system-bus",
                       AEROSPACE_SOCKET=str(runtime / "s.sock"), LC_ALL="C", TMPDIR=str(work))
-    versions = {"0.1.0-1": old, "0.1.0-2": CURRENT}
-    packages = {v: package(src, work, v) for v, src in versions.items()}
+    if debs:
+        prepare(root)
+        dpkg = [proot, "-0", "-r", root, "-b", "/dev/null", "-w", "/", "/usr/bin/dpkg"]
+        packages, versions = deb_pair(root, debs)
+    else:
+        versions = {"0.1.0-1": old, "0.1.0-2": CURRENT}
+        packages = {v: package(src, work, v) for v, src in versions.items()}
+    old, current = versions.values()
+    for src in BRIDGES.values():
+        if src.suffix == ".qml" or src.name == "extension.js":
+            check((old / src).read_bytes() != (current / src).read_bytes(), src)
+    before, after = versions
+    initial = set(usr.rglob("*"))
+    state = root / "var/lib/systemd/deb-systemd-user-helper-enabled/aerospace-rs.service.dsh-also"
+    link = root / "etc/systemd/user/graphical-session.target.wants/aerospace-rs.service"
+    expected_state = f"/{link.relative_to(root)}\n"
+
+    def remove(profile, previous):
+        transaction(dpkg, "--remove", "aerogrid")
+        check(not any(p.is_file() or p.is_symlink() for p in set(usr.rglob("*")) - initial), usr)
+        check((profile / ".aerospace.toml").read_bytes() == CONFIG, profile)
+        verify_bridges(profile, previous)
+        if debs:
+            check(run(*query, "aerogrid") == f"deinstall ok config-files {before}", before)
+            check(state.read_text() == expected_state and not os.path.lexists(link), state)
+
     xauthority(runtime / "Xauthority")
     with process("dbus-daemon", "--session", "--nofork", "--print-address=1",
                  exits=(0, -signal.SIGTERM)) as bus, \
@@ -198,10 +269,13 @@ def lifecycle(work, old):
                     "-auth", os.environ["XAUTHORITY"]) as xvfb:
         os.environ["DBUS_SESSION_BUS_ADDRESS"] = ready_line(bus)
         os.environ["DISPLAY"] = f":{int(ready_line(xvfb))}"
-        for profile, sequence, action in (
-            (home, ("0.1.0-1", "0.1.0-2", "0.1.0-1"), "--remove"),
-            (root / "home/fresh", ("0.1.0-2",), "--purge"),
-        ):
+        cases = [
+            (home, (before, after, before), "--remove"),
+            (root / "home/fresh", (after,), "--purge"),
+        ]
+        if debs:
+            cases.append((root / "home/reinstall", (before, None, after), "--purge"))
+        for profile, sequence, action in cases:
             profile.mkdir(mode=0o700, exist_ok=True)
             os.environ.update(HOME=str(profile), XDG_STATE_HOME=str(profile / ".local/state"),
                               AEROSPACE_SOCKET=str(runtime / profile.name / "s.sock"))
@@ -209,20 +283,34 @@ def lifecycle(work, old):
             config.write_bytes(CONFIG)
             previous = None
             for version in sequence:
+                if version is None:
+                    remove(profile, previous)
+                    continue
                 source = versions[version]
-                print(run(*dpkg, "--install", packages[version]), flush=True)
+                prior = state.stat().st_ino if state.exists() else None
+                transaction(dpkg, "--install", packages[version])
                 check(run(*query, "aerogrid") == f"install ok installed {version}", version)
+                if debs:
+                    # Debian 13's update-state atomically renames a fresh tempfile.
+                    check(state.stat().st_ino != prior, "stale deb-systemd-helper state")
+                    check(state.read_text() == expected_state and not os.path.lexists(link), state)
                 verify_payload(usr, source)
+                check(config.read_bytes() == CONFIG, config)
                 if previous:
                     verify_bridges(profile, previous)
                 session(usr, profile, source)
                 check(config.read_bytes() == CONFIG, config)
                 previous = source
-            print(run(*dpkg, action, "aerogrid"))
-            check(not any(p.is_file() or p.is_symlink() for p in usr.rglob("*")), usr)
+            if action == "--remove":
+                remove(profile, previous)
+            if debs or action == "--purge":
+                transaction(dpkg, "--purge", "aerogrid")
+            check(not any(p.is_file() or p.is_symlink() for p in set(usr.rglob("*")) - initial), usr)
             check(config.read_bytes() == CONFIG, config)
             verify_bridges(profile, previous)
-    check(run(*query) == run(*query, *dependencies), "unexpected package records")
+            for tree in (root / "etc", root / "var/lib/systemd"):
+                check(not any(p.is_file() or p.is_symlink() for p in tree.rglob("*")), tree)
+            check(run(*query) == run(*query, *dependencies), "unexpected package records")
 
 
 def verify_payload(usr, source):
@@ -249,5 +337,9 @@ if __name__ == "__main__":
     check(os.geteuid() != 0, "run as an unprivileged user")
     signal.signal(signal.SIGTERM, interrupt)
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        lifecycle(Path(tmp), Path(sys.argv[1]).resolve(strict=True))
+        if sys.argv[1:] and sys.argv[1] == "--deb-pair":
+            check(len(sys.argv) == 4, "expected --deb-pair OLD.deb NEW.deb")
+            lifecycle(Path(tmp), None, [Path(arg).resolve(strict=True) for arg in sys.argv[2:]])
+        else:
+            lifecycle(Path(tmp), Path(sys.argv[1]).resolve(strict=True))
     print("PASS Debian install, upgrade, rollback, remove and purge")
