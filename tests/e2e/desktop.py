@@ -520,6 +520,71 @@ outer.bottom = 8
                            check=True, timeout=3)
         close(subscriber)
         children.remove(subscriber)
+        if not mac and os.getenv("AEROGRID_BLOCKED_RELOAD") == "1":
+            import errno
+
+            # Explicit reload only (the watcher defaults to off). A nonblocking
+            # writer can connect only once the daemon has opened the read end.
+            config = cfg.read_bytes()
+            cfg.unlink()
+            os.mkfifo(cfg, 0o600)
+            reload_cli = subprocess.Popen([cli, "reload-config"])
+            children.append(reload_cli)
+
+            def open_writer():
+                try:
+                    return os.open(cfg, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as error:
+                    if error.errno != errno.ENXIO:
+                        raise
+                    return None
+
+            writer = wait("daemon reading the reload FIFO", open_writer, children, 5)
+            try:
+                os.write(writer, b"config-version = 2\n")
+                manager.terminate()
+                children.remove(manager)
+                children.remove(reload_cli)
+                wait("native restoration during blocked reload", lambda: visible(False), children, 3)
+                try:
+                    status = manager.wait(timeout=3)
+                except subprocess.TimeoutExpired as error:
+                    os.write(writer, b"\n")
+                    raise RuntimeError(f"reload still reading after restore; "
+                                       f"journal={wal.exists()}, socket={Path(socket).exists()}") from error
+                if status != 0:
+                    raise RuntimeError("blocked reload changed shutdown status")
+                if wal.exists() or Path(socket).exists():
+                    raise RuntimeError("confirmed restore left a journal or IPC socket")
+            finally:
+                os.close(writer)
+                close(reload_cli)
+                close(manager)
+            cfg.unlink()
+            cfg.write_bytes(config)
+            manager = subprocess.Popen(args)
+            children.append(manager)
+            wait("successor authenticated on the same socket", connected, children)
+            successor = wait("successor owns both tiles", adopted, children)
+            handles = {w["id"]: w["handle"] for w in successor["windows"]}
+            if handles.keys() != original.keys():
+                raise RuntimeError("successor did not adopt the same windows")
+            query("workspace", "2")
+            parked = wait("successor journal and native hide", hidden, children)
+            # A new manager can enumerate the tiles in reverse order. Check
+            # the same two frames and restore each ID to its own second hide.
+            second = {w["id"]: w["frame"] for w in parked["windows"]}
+            if second.keys() != original.keys() or sorted(second.values()) != sorted(original.values()):
+                raise RuntimeError("successor changed the native tile geometry")
+            original = second
+            manager.terminate()
+            if manager.wait(timeout=3) != 0:
+                raise RuntimeError("normal successor shutdown failed")
+            children.remove(manager)
+            wait("successor restored both windows", lambda: visible(False), children, 3)
+            if wal.exists() or Path(socket).exists():
+                raise RuntimeError("successor cleanup failed")
+            return
         if not mac and not kde and os.getenv("AEROGRID_GNOME_TRAY_QUIT") == "1":
             request = work / "tray-quit"
             deadline = time.monotonic() + 2.9

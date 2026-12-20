@@ -106,6 +106,11 @@ This directory provides reproducible headless verification for `aero-backend-lin
 
 ## Native lifecycle evidence
 
+For #191, run `AEROGRID_BLOCKED_RELOAD=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome`
+and repeat with `kde`. The private fixture holds a reload FIFO open across
+SIGTERM, checks native restoration and bounded clean exit, then starts a
+successor on the same socket and journal for a normal hide and shutdown.
+
 The two native clients must tile with 8 logical pixel gaps. The runner transfers
 focus to the other tile and compares the CLI's native handle with Mutter's
 focus window or KWin's active UUID. It checks a fresh subscription event on

@@ -992,6 +992,15 @@ fn run_wayland_recover_only(
     finish_recover_only(flags, &rep)
 }
 
+/// The serving task owns the lock between taking `unserved` and returning
+/// `served`. On either shutdown path the lock outlives the runtime.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandSession {
+    unserved: Option<aero_ipc::server::IpcServer>,
+    served: Option<aero_ipc::unix_sec::HardenedSocketDir>,
+}
+
 #[cfg(unix)]
 fn run_tokio_daemon(flags: DaemonCliFlags, mode: UnixRuntimeMode) -> u8 {
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -1009,15 +1018,23 @@ fn run_tokio_daemon(flags: DaemonCliFlags, mode: UnixRuntimeMode) -> u8 {
         #[cfg(target_os = "linux")]
         UnixRuntimeMode::X11 => rt.block_on(async move { run_x11_daemon_async(flags).await }),
         #[cfg(target_os = "linux")]
-        UnixRuntimeMode::Gnome => rt.block_on(async move {
-            run_wayland_daemon_async(flags, aero_backend_linux_wayland::WaylandBackendKind::Gnome)
-                .await
-        }),
-        #[cfg(target_os = "linux")]
-        UnixRuntimeMode::Kde => rt.block_on(async move {
-            run_wayland_daemon_async(flags, aero_backend_linux_wayland::WaylandBackendKind::Kde)
-                .await
-        }),
+        UnixRuntimeMode::Gnome | UnixRuntimeMode::Kde => {
+            use aero_backend_linux_wayland::WaylandBackendKind;
+
+            let kind = if mode == UnixRuntimeMode::Gnome {
+                WaylandBackendKind::Gnome
+            } else {
+                WaylandBackendKind::Kde
+            };
+            let mut session = WaylandSession::default();
+            let status = rt.block_on(run_wayland_daemon_async(flags, kind, &mut session));
+            // A blocking reload can still be waiting for EOF after actor
+            // shutdown. Its only destination is the closed actor mailbox.
+            // Bound the wait here, at process exit, after the WAL fence.
+            rt.shutdown_timeout(std::time::Duration::from_millis(500));
+            drop(session);
+            status
+        }
     }
 }
 
@@ -1500,6 +1517,7 @@ fn gnome_event_sink(
 async fn run_wayland_daemon_async(
     flags: DaemonCliFlags,
     kind: aero_backend_linux_wayland::WaylandBackendKind,
+    session: &mut WaylandSession,
 ) -> u8 {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -1564,13 +1582,14 @@ async fn run_wayland_daemon_async(
     tokio::pin!(termination);
     // Acquire `s.lock` via `IpcServer::bind` STRICTLY BEFORE binding `gnome-bridge.sock` or
     // claiming `org.aerospace_rs.KWinBridge` (`R2-C2`).
-    let server = match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub), false).await {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("ERROR: failed to bind IPC server: {err}");
-            return 2;
-        }
-    };
+    session.unserved =
+        match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub), false).await {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("ERROR: failed to bind IPC server: {err}");
+                return 2;
+            }
+        };
 
     // Wayland uses compositor-side 3s auto-restore + `systemd` `RestartSec=5s` (NO X11 `--watchdog`, `R2-C5`).
     install_aborting_panic_hook();
@@ -1693,9 +1712,6 @@ async fn run_wayland_daemon_async(
             wait_for_termination_signal(daemon_shutdown).await;
         }
     };
-    // Cancellation before attachment leaves the unserved socket and s.lock
-    // here until teardown. Once serving, the task returns the guard instead.
-    let mut unserved = Some(server);
     let mut ipc_task = None;
     let attach = deferred_sink.attach(
         handle.clone(),
@@ -1703,7 +1719,7 @@ async fn run_wayland_daemon_async(
         Arc::new(move || handle_for_shutdown.request_shutdown()),
     );
     let startup = async {
-        if let Some(server) = unserved.take() {
+        if let Some(server) = session.unserved.take() {
             let handle_for_ipc = Arc::new(handle.clone());
             ipc_task = Some(tokio::spawn(async move {
                 server
@@ -1715,7 +1731,7 @@ async fn run_wayland_daemon_async(
     };
     run_until_shutdown(gnome, shutdown, attach, startup).await;
     let _ = server_shutdown_tx.send(true);
-    let served_guard = match ipc_task {
+    session.served = match ipc_task {
         Some(task) => {
             let Ok(Ok(guard)) = wayland_shutdown_step(task).await else {
                 eprintln!("ERROR: lost Wayland IPC guard before restoration");
@@ -1723,10 +1739,9 @@ async fn run_wayland_daemon_async(
             };
             Some(guard)
         }
-        None if unserved.is_some() => None,
+        None if session.unserved.is_some() => None,
         _ => unreachable!("IPC ownership must be unique"),
     };
-    let socket_guard = (served_guard, unserved);
 
     wayland_shutdown_step(async {
         handle.stop_actor_without_restore().await;
@@ -1770,7 +1785,6 @@ async fn run_wayland_daemon_async(
         let _ = dbus_conn.close().await;
     })
     .await;
-    drop(socket_guard);
     if matches!(finalized, Ok(Ok(()))) {
         0
     } else {
