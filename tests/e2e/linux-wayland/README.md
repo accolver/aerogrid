@@ -139,6 +139,8 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_PRIORITY=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_OCCUPIED=equal bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_OCCUPIED=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    ```
    Use `Containerfile.desktop` (`--target kde` or `--target gnome48`) and the
    read-only mounts in [desktop.yml](../../../.github/workflows/desktop.yml)
@@ -156,6 +158,17 @@ This directory provides reproducible headless verification for `aero-backend-lin
    with the 2× output first in priority, then switches to 1× and back without
    moving either output. Two fresh observations per state must agree on
    priority, stable IDs, focus and exact GTK frames.
+
+   The Debian KDE job runs both occupied-output cases (#242, #28) after
+   priority, each in a fresh private KWin 6.3.6 session with its own D-Bus
+   and verified Wayland socket. The 20-minute job budget includes both
+   builds and six individually bounded sessions. `equal` moves the unfocused
+   GTK tile to a 1× secondary and back. `1` repeats the round trip at 2×,
+   reoccupies that output, then disables it. Only the displaced tile may
+   be minimized and journaled.
+   With the daemon killed and the output still disabled, both windows must
+   be reachable with their original flags. Re-enabling the output must
+   preserve reachability and the stationary control's exact frame.
 
    The single-output GTK and Qt lifecycle runs replace the installed script while workspace 1 is hidden.
    The private compositor must report the script unloaded, restore both
