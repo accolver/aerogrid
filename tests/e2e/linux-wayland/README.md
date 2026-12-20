@@ -28,6 +28,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_MIXED=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=occupied bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=pending bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   bash tests/e2e/linux-wayland/test-gnome-teardown.sh
    ```
    Requires GNOME Shell, Mesa software rendering, D-Bus, Python GI and GTK 3.
    The Qt run requires `python3-pyqt6` and `qt6-wayland` on either compositor.
@@ -36,6 +37,9 @@ This directory provides reproducible headless verification for `aero-backend-lin
    test-only extension reports Mutter frames, focus and minimized state.
    Each invocation creates two native top levels in one fixture process.
    Missing prerequisites or a bridge that fails to load fail the test.
+   A passing fixture also requires Shell to exit normally on SIGTERM. The
+   Debian teardown control withholds SIGTERM to verify that forced cleanup
+   fails a passing run and preserves an earlier readiness failure.
 
 4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):
    ```bash
