@@ -20,6 +20,12 @@ class Diagnostic(unittest.TestCase):
         ok = 'test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.91s'
         x11 = '     Running tests/l5_linux_x11_e2e.rs (target/debug/deps/l5_linux_x11_e2e-abc)\nrunning 49 tests\n' + ok
         self.assertEqual(x11_wal.x11_summary(daemon + x11, True), ok)
+        launcher = daemon.splitlines(keepends=True)[2]
+        for invalid in (daemon.replace(launcher, '') + launcher,
+                        daemon.replace('blocked_reload_daemon', 'other') + launcher,
+                        daemon.replace('5 passed; 0 failed; 1 ignored', '6 passed; 0 failed; 0 ignored'),
+                        daemon.replace(launcher, launcher + 'test other ... ignored\n')):
+            self.assertIsNone(x11_wal.x11_summary(invalid + x11, True))
         for invalid in (daemon.replace('aerospaced-', 'other-'), daemon.replace('6 tests', '5 tests'),
                         daemon.replace('blocked_reload_daemon', 'other'), daemon.replace('1 ignored', '2 ignored'),
                         daemon.replace('0 filtered', '1 filtered'), daemon + daemon):
