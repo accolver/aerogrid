@@ -17,9 +17,13 @@ bin="$PWD/target/debug"
 limit=120
 width=1280
 outputs_kde=()
-if [[ ${AEROGRID_KWIN_PRIORITY:-0} == 1 || ${AEROGRID_KWIN_OCCUPIED:-0} == 1 ]]; then
+case ${AEROGRID_KWIN_OCCUPIED:-0} in
+    0) ;;
+    1|equal) [[ ${AEROGRID_KWIN_PRIORITY:-0} == 0 ]] ;;
+    *) echo 'AEROGRID_KWIN_OCCUPIED must be 0, 1 or equal' >&2; exit 2 ;;
+esac
+if [[ ${AEROGRID_KWIN_PRIORITY:-0} == 1 || ${AEROGRID_KWIN_OCCUPIED:-0} != 0 ]]; then
     [[ $1 == kde && $fixture == fixture.py && ${AEROGRID_KWIN_EXISTING:-0} == 0 &&
-       ${AEROGRID_KWIN_PRIORITY:-0} != "${AEROGRID_KWIN_OCCUPIED:-0}" &&
        ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
        ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 &&
        ${AEROGRID_BUDGETS:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 ]]
@@ -170,7 +174,7 @@ EOF
     fi
     export KWIN_COMPOSE=Q QT_QUICK_BACKEND=software
     kwin_wayland --version
-    if [[ ${AEROGRID_KWIN_OCCUPIED:-0} == 1 ]]; then
+    if [[ ${AEROGRID_KWIN_OCCUPIED:-0} != 0 ]]; then
         kwin_wayland --version | grep -Eq '^kwin(_wayland)? 6\.3\.6$'
     fi
     kwin_wayland --virtual "${outputs_kde[@]}" --width "$width" --height 800 --no-lockscreen --socket aerogrid-test \

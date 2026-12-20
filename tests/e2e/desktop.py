@@ -214,7 +214,7 @@ def run(work, daemon, cli, fixture_cmd):
         raise RuntimeError("bridge lifecycle requires the private compositor runner")
     outputs = None
     priority = kde and os.environ.get("AEROGRID_KWIN_PRIORITY") == "1"
-    occupied_kde = kde and os.environ.get("AEROGRID_KWIN_OCCUPIED") == "1"
+    occupied_kde = kde and os.environ.get("AEROGRID_KWIN_OCCUPIED") in ("1", "equal")
     if occupied_kde:
         from kwin_occupied import configure, run_occupied
         configure(work, True)

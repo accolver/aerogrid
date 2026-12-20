@@ -1,4 +1,4 @@
-"""Logical removal of an occupied 2× output on the private KWin 6.3.6 runner."""
+"""Cross-output moves and occupied 2× removal on the private KWin 6.3.6 runner."""
 
 import json
 import os
@@ -7,8 +7,11 @@ from kwin_priority import doctor
 from kwin_reload import active
 
 
-OUTPUTS = [["Virtual-0", 1, 0, 0, 1280, 800], ["Virtual-1", 2, 1280, 0, 640, 400]]
+SCALE = 1 if os.environ.get("AEROGRID_KWIN_OCCUPIED") == "equal" else 2
+OUTPUTS = [["Virtual-0", 1, 0, 0, 1280, 800], ["Virtual-1", SCALE, 1280, 0, 1280 // SCALE, 800 // SCALE]]
 FIXED = [8, 8, 1264, 784]
+SECONDARY = [1288, 8, 1264, 784] if SCALE == 1 else [1288, 8, 624, 384]
+PAIR = [[8, 8, 628, 784], [644, 8, 628, 784]]
 
 
 def configure(work, enabled):
@@ -24,12 +27,12 @@ def configure(work, enabled):
     read()
     if enabled:
         doctor(work, "output.Virtual-0.priority.1", "output.Virtual-1.enable",
-               "output.Virtual-1.scale.2", "output.Virtual-1.position.1280,0",
+               f"output.Virtual-1.scale.{SCALE}", "output.Virtual-1.position.1280,0",
                "output.Virtual-1.priority.2")
     else:
         doctor(work, "output.Virtual-1.disable")
     state = [(o["name"], o["scale"], o["priority"]) for o in read() if o["enabled"]]
-    if state != [("Virtual-0", 1, 1), ("Virtual-1", 2, 2)][:1 + enabled]:
+    if state != [("Virtual-0", 1, 1), ("Virtual-1", SCALE, 2)][:1 + enabled]:
         raise RuntimeError(f"unexpected KScreen configuration: {state}")
     print("Active KScreen outputs:", state, flush=True)
 
@@ -37,7 +40,7 @@ def configure(work, enabled):
 def run_occupied(work, before, snapshot, query, wait, children, manager, wal, pid):
     control, migrant = sorted(before["windows"], key=lambda w: w["flags"])
     handles = {w["id"]: w["handle"] for w in before["windows"]}
-    if sorted(w["frame"] for w in before["windows"]) != [[8, 8, 628, 784], [644, 8, 628, 784]]:
+    if sorted(w["frame"] for w in before["windows"]) != PAIR:
         raise RuntimeError("unexpected initial tiles")
     ids = dict(row.split("|") for row in query("list-windows", "--workspace", "1", "--pid",
                str(pid), "--format", "%{window-id-native}|%{window-id}").splitlines())
@@ -72,7 +75,7 @@ def run_occupied(work, before, snapshot, query, wait, children, manager, wal, pi
 
         return wait(label, probe, children, 7)
 
-    def membership(data, count):
+    def membership(data, count, monitor):
         rows = query("list-monitors", "--format", "%{monitor-id}|%{monitor-name}|%{monitor-is-main}")
         if (rows.splitlines() != ["1|Virtual-0|true", "2|Virtual-1|false"][:count]
                 or active(data, query, handles) != control["id"]):
@@ -83,21 +86,39 @@ def run_occupied(work, before, snapshot, query, wait, children, manager, wal, pi
         fixed = f"{ch}|{ids[ch]}|1|1"
         if len(rows) == 2 and fixed in rows:
             rows.remove(fixed)
-            handle, logical, ws, monitor = rows[0].split("|")
-            if (handle, logical, monitor) == (mh, ids[mh], str(count)) and ws != "1":
+            handle, logical, ws, monitor_id = rows[0].split("|")
+            if (handle, logical, monitor_id) == (mh, ids[mh], str(monitor)):
                 return ws
         return None
 
-    query("focus", "--window-id", ids[str(control["handle"])])
-    confirm("focused control", OUTPUTS, lambda data, c, m: active(data, query, handles))
-    query("move-node-to-monitor", "--window-id", ids[str(migrant["handle"])], "--fail-if-noop", "2")
+    def move(monitor):
+        query("move-node-to-monitor", "--window-id", ids[str(migrant["handle"])],
+              "--fail-if-noop", str(monitor))
+
+    def paired(data, c, m):
+        return (sorted([c["frame"], m["frame"]]) == PAIR and not m["minimized"]
+                and m["flags"] == migrant["flags"] and membership(data, 2, 1) == "1")
 
     def split(data, c, m):
-        return (c["frame"] == FIXED and m["frame"] == [1288, 8, 624, 384]
-                and not m["minimized"] and m["flags"] == migrant["flags"] and membership(data, 2))
+        if (c["frame"] == FIXED and m["frame"] == SECONDARY
+                and not m["minimized"] and m["flags"] == migrant["flags"]):
+            ws = membership(data, 2, 2)
+            return ws if ws != "1" else None
+        return None
 
     try:
-        workspace = confirm("occupied 2× secondary", OUTPUTS, split)
+        query("focus", "--window-id", ids[str(control["handle"])])
+        confirm("focused control", OUTPUTS, paired)
+        move(2)
+        workspace = confirm(f"occupied {SCALE}× secondary", OUTPUTS, split)
+        move(1)
+        confirm("both tiles back on primary", OUTPUTS,
+                lambda data, c, m: [c["frame"], m["frame"]] == PAIR and paired(data, c, m))
+        if SCALE == 1:
+            return
+        move(2)
+        if confirm("reoccupied 2× secondary", OUTPUTS, split) != workspace:
+            raise RuntimeError("secondary workspace changed")
     except TimeoutError:
         print("Monitors:", query("list-monitors", "--format",
                                 "%{monitor-id}|%{monitor-name}|%{monitor-is-main}"), flush=True)
@@ -111,7 +132,7 @@ def run_occupied(work, before, snapshot, query, wait, children, manager, wal, pi
 
     def hidden(data, c, m):
         if (c["frame"] != FIXED or not m["minimized"] or m["flags"] != [True] * 3
-                or membership(data, 1) != workspace):
+                or membership(data, 1, 1) != workspace):
             return False
         journal = json.loads(wal.read_text())
         entries = [(e["pid"], e["handle"], e["hide_method"]) for e in journal["entries"]]
