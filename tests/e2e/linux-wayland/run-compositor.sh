@@ -16,7 +16,30 @@ esac
 bin="$PWD/target/debug"
 limit=120
 width=1280
+if [[ ${AEROGRID_GNOME_REPLACE:-0} == 1 ]]; then
+    [[ ${AEROGRID_GNOME_PRUNE:-0} == 0 && ${AEROGRID_KWIN_EXISTING:-0} == 0 ]]
+    export AEROGRID_MID_SHOW=1
+fi
+if [[ ${AEROGRID_GNOME_PRUNE:-0} == 1 ]]; then
+    export AEROGRID_MID_SHOW=1
+fi
+if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
+    [[ $1 == gnome && ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
+        ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_BUDGETS:-0} == 0 &&
+        ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 ]]
+    bin="$PWD/target/release"
+    export AEROGRID_GNOME_TRACE=0
+fi
 outputs_kde=()
+if [[ ${AEROGRID_KWIN_SHORTCUT:-0} != 0 ]]; then
+    [[ $AEROGRID_KWIN_SHORTCUT == 1 && $1 == kde && $fixture == fixture.py &&
+       ${AEROGRID_KWIN_OCCUPIED:-0} == 0 &&
+       ${AEROGRID_KWIN_PRIORITY:-0} == 0 && ${AEROGRID_KWIN_EXISTING:-0} == 0 &&
+       ${AEROGRID_BUDGETS:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 &&
+       ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
+       ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 ]]
+    unset KDE_FULL_SESSION KDE_SESSION_VERSION KDE_SESSION_UID XDG_CONFIG_DIRS
+fi
 case ${AEROGRID_KWIN_OCCUPIED:-0} in
     0) ;;
     1|equal) [[ ${AEROGRID_KWIN_PRIORITY:-0} == 0 ]] ;;
@@ -61,6 +84,11 @@ if [[ $# == 1 ]]; then
         fi
         rm -rf "$work"
     else
+        status=$?
+        if [[ $1 == gnome ]]; then
+            # Diagnostic collection must not replace the private session's failure.
+            set +e
+        fi
         echo "$1 test failed; diagnostics retained in $work" >&2
         grep -v 'AG-FRAMES:' "$work/run/shell.log" | uniq | tail -100 >&2 || true
         tail -2 "$work/run/shell.log" >&2 || true
@@ -69,16 +97,18 @@ if [[ $# == 1 ]]; then
         if [[ -d $diagnostics ]]; then
             find "$work/run" -maxdepth 1 -type f -exec cp '{}' "$diagnostics/" \;
         fi
+        if [[ $1 == gnome ]]; then exit "$status"; fi
         exit 1
     fi
     exit
 fi
 [[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
 observer_first=0
-if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
+if [[ ${AEROGRID_MODAL:-0} == 1 || ${AEROGRID_KWIN_SHORTCUT:-0} == 1 ]]; then
     [[ ${AEROGRID_GESTURES:-0} == 0 ]]
+    [[ $1 == gnome || ${AEROGRID_KWIN_SHORTCUT:-0} == 1 ]]
     root=${XDG_RUNTIME_DIR%/run}
-    [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+    [[ $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && $GSETTINGS_BACKEND == keyfile &&
         $root =~ ^/tmp/aerogrid-test\.[[:alnum:]]{8}$ && -O $root &&
         $(realpath "$root") == "$root" && $(stat -c %a "$root") == 700 &&
@@ -87,7 +117,7 @@ if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
         $(readlink "/proc/$PPID/exe") == */dbus-run-session && -n $DBUS_SESSION_BUS_ADDRESS &&
         -z ${DISPLAY:-}${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-} ]]
 fi
-if [[ ${AEROGRID_GESTURES:-0} == 1 ]]; then
+if [[ ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
     root=${XDG_RUNTIME_DIR%/run}
     [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && $GSETTINGS_BACKEND == keyfile &&
@@ -102,6 +132,31 @@ export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
 export AEROSPACE_SOCKET="$XDG_RUNTIME_DIR/aerospace-rs/s.sock"
 "$bin/aerospaced" --install-bridge "$1"
 if [[ $1 == gnome ]]; then
+if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
+    bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
+    if [[ ${AEROGRID_GNOME_PRUNE:-0} == 1 ]]; then
+        cc -Wall -Wextra -Werror -shared -fPIC tests/e2e/linux-wayland/gnome-prune.c -o "$root/prune.so"
+        # Count even redundant native calls that emit no minimize signal.
+        sed -i '/\.unminimize();$/i\                this._nativeRestores = (this._nativeRestores ?? 0) + 1;' "$bridge"
+    fi
+    grep -Fxq '                        this._recoverAllHiddenSync();' "$bridge"
+    sed -i '
+        /this\._disconnectRestoreTimer = GLib.timeout_add(/i\            this._armedUs = GLib.get_monotonic_time();
+        /^                        this\._recoverAllHiddenSync();$/i\                        this._firedUs = GLib.get_monotonic_time();
+        s/^                        this\._recoverAllHiddenSync();$/                        this._timerResult = this._recoverAllHiddenSync();/
+    ' "$bridge"
+    if [[ ${AEROGRID_GNOME_REPLACE:-0} == 1 ]]; then
+        [[ $(grep -c '\.unminimize();$' "$bridge") == 2 ]]
+        sed -i '
+            /\.unminimize();$/i\                global.aeroReplacement.restores++;
+            /this\._armedUs =/i\            global.aeroReplacement.arms++;
+            /this\._firedUs =/i\                        global.aeroReplacement.fires++;
+        ' "$bridge"
+        cat tests/e2e/linux-wayland/replacement.js >> "$bridge"
+    else
+        cat tests/e2e/linux-wayland/mid-show.js >> "$bridge"
+    fi
+fi
 if [[ ${AEROGRID_MINIMIZE_REFRESH:-0} == 1 ]]; then
     # Fault injection only in the disposable installed copy.
     bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
@@ -133,7 +188,8 @@ cp tests/e2e/linux-wayland/virtual-input.js "$observer/"
 cat > "$observer/metadata.json" <<'EOF'
 {"uuid":"observer@aerogrid.test","name":"AeroGrid test observer","description":"Observe fixture frames","shell-version":["46","47","48","49","50","51"]}
 EOF
-if [[ ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MODAL:-0} == 1 ]]; then
+if [[ ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MODAL:-0} == 1 ||
+      ${AEROGRID_GNOME_REPLACE:-0} == 1 ]]; then
     # Let Shell finish startup before installing the bridge's panel actor.
     # Load the virtual seat owner first so it survives bridge disable.
     observer_first=1
@@ -185,13 +241,25 @@ fi
 shell_pid=$!
 export AEROGRID_SHELL_PID=$shell_pid
 stop_compositor() {
-    kill "$shell_pid" 2>/dev/null || true
+    local status=$? term_rc=0 shell_rc=0 i
+    kill "$shell_pid" 2>/dev/null || term_rc=$?
     for ((i=0; i<50; i++)); do
         kill -0 "$shell_pid" 2>/dev/null || break
         sleep 0.1
     done
-    kill -KILL "$shell_pid" 2>/dev/null || true
-    wait "$shell_pid" || true
+    if ((i == 50)) || [[ $XDG_CURRENT_DESKTOP == KDE ]]; then
+        kill -KILL "$shell_pid" 2>/dev/null || true
+    fi
+    wait "$shell_pid" || shell_rc=$?
+    if [[ $XDG_CURRENT_DESKTOP == GNOME ]] && ((term_rc || shell_rc)); then
+        echo "GNOME Shell teardown: TERM=$term_rc wait=$shell_rc" >&2
+        # Only override a passing fixture. Prefer the actual child status
+        # if Shell had already crashed before we could send TERM.
+        if ((status == 0)); then
+            if ((shell_rc)); then exit "$shell_rc"; fi
+            exit "$term_rc"
+        fi
+    fi
 }
 trap stop_compositor EXIT
 export WAYLAND_DISPLAY=aerogrid-test
