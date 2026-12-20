@@ -81,6 +81,16 @@ if [[ $soak != 0 || ${AEROGRID_BUDGETS:-0} != 0 ]]; then
         limit=360
     fi
 fi
+collision=${AEROGRID_GNOME_WAL_COLLISION:-0}
+[[ $collision == 0 || $collision == 1 ]] || exit 2
+[[ ${AEROGRID_GNOME_WAL_DELAY:-0} == 0 || ( $collision == 1 && $AEROGRID_GNOME_WAL_DELAY == 1 ) ]] || exit 2
+if [[ $collision == 1 ]]; then
+    [[ $1 == gnome && $soak == 0 && ${AEROGRID_BUDGETS:-0} == 0 &&
+        $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 && ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 &&
+        ${AEROGRID_GNOME_TRACE:-1} != 0 && ${AEROGRID_GESTURES:-0} == 0 &&
+        ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_BLOCKED_RELOAD:-0} == 0 &&
+        ${AEROGRID_GNOME_RESTORE_FAILURE:-0} == 0 && ${AEROGRID_GNOME_TRAY_QUIT:-0} == 0 ]] || exit 2
+fi
 replacement=${AEROGRID_KWIN_REPLACEMENT:-0}
 if [[ $replacement != 0 || ${AEROGRID_KWIN_MID_SHOW:-0} != 0 ]]; then
     [[ $soak == 0 && ${AEROGRID_KWIN_SHORTCUT:-0} == 0 ]] || exit 2
@@ -147,7 +157,7 @@ if [[ ${AEROGRID_MODAL:-0} == 1 || ${AEROGRID_KWIN_SHORTCUT:-0} == 1 ]]; then
         $(readlink "/proc/$PPID/exe") == */dbus-run-session && -n $DBUS_SESSION_BUS_ADDRESS &&
         -z ${DISPLAY:-}${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-} ]]
 fi
-if [[ $soak != 0 || ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MID_SHOW:-0} == 1 ||
+if [[ $collision == 1 || $soak != 0 || ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MID_SHOW:-0} == 1 ||
       ${AEROGRID_KWIN_MID_SHOW:-0} != 0 || $replacement == 1 ]]; then
     root=${XDG_RUNTIME_DIR%/run}
     [[ ( $soak != 0 || $1 == gnome || ${AEROGRID_KWIN_MID_SHOW:-0} != 0 || $replacement == 1 ) &&
@@ -171,6 +181,9 @@ else
     exec 3>"$XDG_RUNTIME_DIR/shell.log"
 fi
 if [[ $1 == gnome ]]; then
+if [[ $collision == 1 ]]; then
+    cc -Wall -Wextra -Werror -shared -fPIC tests/e2e/linux-wayland/gnome-collision.c -o "$root/collision.so"
+fi
 bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
 if [[ ${AEROGRID_GNOME_RESTORE_FAILURE:-0} == 1 ]]; then
     # Refuse one live window only in this disposable Shell. Log the actual UDS reply.

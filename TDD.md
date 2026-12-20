@@ -45,6 +45,11 @@
 
 ### 1.3 Upstream AeroSpace Practices Preserved vs. Intentional Divergence Allowlist
 
+**Private GNOME L5 diagnostics (#92, §6.2).** Only under explicit daemon
+opt-in, bare `debug-windows` returns local WAL timings instead of inspecting
+the focused client. This works without a responsive bridge or focused window
+and avoids retrieving client data. Explicit `--window-id` retains its meaning.
+
 **macOS built-in display parking trial (#8, §7.3.4).** In disposable
 Aqua only, `AEROGRID_EXPERIMENTAL_RESIZE_PARK=1` enables a position-only
 parking exception for previously laid out, managed external tiles too
@@ -642,6 +647,26 @@ and `wait` for acknowledgement delay. `None` means not observed; a late
 rename cannot change a deadline verdict. `hide_dispatch` marks Stage B hide
 submission, not native completion. The Brain only reads a nonblocking snapshot
 on request. These measurements do not participate in scheduling or recovery.
+
+**GNOME WAL diagnostics (#92).** The private L5 trace opts the GNOME daemon
+into `AEROGRID_GNOME_WAL_TIMINGS=1`. Bare `debug-windows` snapshots the last
+six submitted async writes locally before any RPC or layout flush, returning
+`gnome_wal_us` with the same offsets but no target membership. Plans stopped
+before WAL submission (e.g. Stage A rejection) are absent. Stamp `hide_dispatch` only after
+backend admission of nonempty WAL-authorized hides. Neither a focus-only
+success nor late publication counts. This is not evidence of native delivery.
+An absent stamp alone cannot distinguish rejection from supersession or a
+pending dispatch. Freeze failure observations before querying; retain only validated timing
+lines and correlate by WAL sequence, not the compositor's clock.
+
+For GNOME only, `submitted_us` is relative to the oldest retained submission
+in that snapshot (#230). Add it to each attempt-local offset to compare
+milestones within the snapshot. Eviction rebases the origin. Warning receipt
+spacing in Shell cannot measure the daemon's retry or deadline spacing.
+On same-stream refresh, sample the native and same-daemon WAL watermarks
+before switching away again. Require newer observations of both original
+clients and a newer journal, without waiting for pruning or probing via CLI
+during convergence.
 
 **X11 scheduler diagnostic (#200).** In the existing X11 Chrome manual dispatch,
 `suite=x11-workspace-sched` adds accounting to the `x11-workspace` workload

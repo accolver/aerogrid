@@ -1,4 +1,4 @@
-//! Opt-in X11 debug-windows evidence. Offsets are microseconds from submission
+//! Opt-in X11 and GNOME debug-windows evidence. Offsets are microseconds from submission
 //! to `spawn_blocking`, not durations to sum: the arrival barrier overlaps I/O.
 use std::collections::VecDeque;
 use std::fmt::Write;
@@ -25,7 +25,7 @@ fn in_flight_scheduler_sample_is_not_a_zero_delta() {
         .unwrap_or_else(|e| panic!("{e}"))
         .push_back(attempt);
     let mut out = String::new();
-    history.append(PlatformWindowHandle(1), &mut out);
+    history.append(Some(PlatformWindowHandle(1)), &mut out);
     assert!(out.contains("renamed=Some(("));
     assert!(out.ends_with(" sched=incomplete"));
     assert!(!out.contains("cpu_ns="));
@@ -61,16 +61,25 @@ impl History {
             recent.pop_front();
         }
         recent.push_back(attempt.clone());
+        // Publish the origin before a reader can see this attempt.
+        let _ = attempt.submitted.set(Instant::now());
         Some(attempt)
     }
 
-    pub fn append(&self, handle: PlatformWindowHandle, out: &mut String) {
+    pub fn append(&self, handle: Option<PlatformWindowHandle>, out: &mut String) {
+        let label = if handle.is_some() {
+            "x11_wal_us"
+        } else {
+            "gnome_wal_us"
+        };
         let Ok(recent) = self.0.try_lock() else {
-            out.push_str("\nx11_wal_us: busy");
+            let _ = write!(out, "\n{label}: busy");
             return;
         };
         let snapshot = recent.clone();
         drop(recent);
+        // One monotonic origin for this snapshot, even after ring eviction.
+        let mut origin = None;
         for t in snapshot {
             let Some(start) = t.submitted.get() else {
                 continue;
@@ -88,12 +97,18 @@ impl History {
             let rename = t.disk.rename.get().map(us);
             let locked = t.disk.locked.get().map(us);
             let queue = t.worker.get().map(us);
+            let _ = write!(out, "\n{label}: plan={}", t.plan);
+            if handle.is_none() {
+                let submitted = start.duration_since(*origin.get_or_insert(*start));
+                let _ = write!(out, " submitted_us={}", submitted.as_micros());
+            }
+            let _ = write!(out, " seq={}", t.seq);
+            if let Some(handle) = handle {
+                let _ = write!(out, " in_first32={}", t.targets.contains(&handle));
+            }
             let _ = write!(
                 out,
-                "\nx11_wal_us: plan={} seq={} in_first32={} queue={queue:?} locked={locked:?} rename={rename:?} renamed={renamed:?} returned={returned:?} wait={wait:?} verdict={verdict:?} hide_dispatch={dispatch:?}",
-                t.plan,
-                t.seq,
-                t.targets.contains(&handle),
+                " queue={queue:?} locked={locked:?} rename={rename:?} renamed={renamed:?} returned={returned:?} wait={wait:?} verdict={verdict:?} hide_dispatch={dispatch:?}"
             );
             #[cfg(all(target_os = "linux", debug_assertions))]
             if let Some(report) = sample {

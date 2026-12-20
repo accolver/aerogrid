@@ -30,6 +30,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_GNOME_WAL_COLLISION=1 AEROGRID_GNOME_WAL_DELAY=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_GNOME_RESTORE_FAILURE=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=occupied bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -136,6 +137,20 @@ This directory provides reproducible headless verification for `aero-backend-lin
    send a pre-hide visible Hello followed by both delayed Hidden replies
    (#117). Check native frames and disk WAL without CLI probes between
    disable and convergence. L4 holds Stage A to force cancellation ordering.
+   **Manual Debian 13 repeat (#260):** On a ref containing this diagnostic, run
+   `gh workflow run desktop.yml --ref BRANCH -f diagnostic=gnome48-refresh`.
+   This Linux-only job builds once and runs ten fresh GNOME 48 GTK containers.
+   It stops on the first failed or incomplete sequence through SIGKILL recovery.
+   Check `attempt-NN/failure.json` in the three-day failure artifact for the
+   passed checkpoints, filtered pre-query evidence, WAL timings and the
+   focused workspace reported by the subsequent CLI query, when available.
+   For #260 the last pass is `new workspace 2 event` **after** reload and prune.
+   Default dispatch, push and PR runs use the normal desktop suite.
+
+   For the second hide after the same-stream refresh (#230), retain the
+   returned visible frame sequence and the current same-daemon WAL sequence
+   before switching away. Both must advance. Do not wait for an empty journal
+   here: that would serialize the hide behind the preceding prune.
 
    On GNOME failure after fixture launch, inspect `failure.json` in the private
    runtime directory or the uploaded diagnostics. Unlike `frames.json`, this
@@ -177,11 +192,38 @@ This directory provides reproducible headless verification for `aero-backend-lin
    or `AEROGRID_GNOME_TRACE=keep` with an existing `AEROGRID_DIAGNOSTICS`
    directory to retain the live trace on success.
 
-   The separate Ubuntu GTK collision step reserves `.recovery.json.tmp.<daemon_pid>.3`
-   before re-enabling the bridge. The observer pairs `wal-warning.json` with
+   The private trace also sets `AEROGRID_GNOME_WAL_TIMINGS=1` on the GNOME
+   daemon outside budget runs. After freezing native, journal and bridge
+   evidence, the first query (bare `debug-windows`) reads a local snapshot
+   without asking Shell for client details. `failure.json` stores only
+   validated `wal_timings` lines (up to six; `[]` if unavailable). Match
+   `seq` to each warning, including both the original attempt and retry.
+   `submitted_us` is the start relative to the oldest retained submission
+   in this snapshot. Other offsets are microseconds from each submission.
+   For example, subtract `submitted_us + verdict` of the first deadline
+   from the next `submitted_us` to measure the gap before the retry. Add
+   the second verdict offset for the spacing between deadlines. Compare
+   that spacing with the interval between matching Shell warning receipts
+   to detect bunched delivery. Do not subtract Shell timestamps from daemon
+   offsets or compare origins across snapshots; eviction rebases the clock.
+   Compare `queue` (worker entry), `locked`, `rename`/`renamed` and `returned`
+   with `wait` and `verdict`. A return before the deadline verdict can indicate
+   delayed acknowledgement; a later rename does not authorize a hide.
+   `hide_dispatch` means admitted, not delivered. See TDD §6.2.
+
+   The separate Ubuntu GTK collision step arms a private daemon-only rename
+   shim before re-enabling the bridge. At the reconnect prune, while the
+   writer is serialized, it reserves the next temporary suffix exactly once.
+   This counter advances on exclusive create attempts, independently of WAL
+   sequence numbers. With `AEROGRID_GNOME_WAL_DELAY=1` the shim injects 80 ms
+   latency on the first rename. Require a rendered WAL 2 timeout, successful
+   late publication without hide dispatch, and WAL 3 native retry. The prune
+   uses temp 3, so temp 4 must block WAL 5 and WAL 6 must authorize re-hide.
+   The observer pairs `wal-warning.json` with
    `frames.json` by sample sequence. A fresh sample must show the file-exists
    warning for the failed write and both clients hidden under the retry WAL
-   before any CLI probe. This demonstrates a failure mechanism, not the hosted cause
+   before any CLI probe. The trace then checks the failed and admitted sequences
+   in the timing snapshot. This demonstrates a failure mechanism, not the hosted cause
    (#92). A late write after timeout can also publish entries without a hide.
 
 4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):

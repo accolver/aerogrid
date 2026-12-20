@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import desktop
 import gnome_gestures
@@ -171,6 +172,72 @@ esac
         report = self.capture()
         self.assertEqual(report["native"], "oversize")
         self.assertEqual(report["journal"]["wal_seq"], 5)
+
+    @patch.dict("os.environ", AEROGRID_GNOME_WAL_COLLISION="1")
+    def test_collision_warning_keeps_only_sequences(self):
+        for collision, timeout in ((None, 2), (5, None)):
+            expected = dict(seq=58, collision=collision, timeout=timeout)
+            (self.work / "wal-warning.json").write_text(json.dumps(dict(expected, text="private")))
+            self.assertEqual(self.capture()["warning"], expected)
+
+    def test_collision_requires_two_authorized_hides_and_no_failed_dispatch(self):
+        def row(seq, start, verdict, dispatch):
+            failed = verdict == "write_error"
+            rename = "rename=None renamed=None" if failed else "rename=Some(4) renamed=Some((80000, true))"
+            status = "write_error" if failed else "ok"
+            end = 51000 if verdict == "deadline" else 81000
+            return (f'gnome_wal_us: plan={seq} submitted_us={start} seq={seq} queue=Some(1) locked=Some(2) '
+                    f'{rename} returned=Some((80001, "{status}")) wait=Some(3) '
+                    f'verdict=Some(({end}, "{verdict}")) hide_dispatch={dispatch}')
+
+        rows = [row(2, 0, "deadline", "None"), row(3, 160000, "ack", "Some(82000)"),
+                row(5, 500000, "write_error", "None"), row(6, 700000, "ack", "Some(82000)")]
+        desktop.verify_collision(desktop.gnome_wal_lines("\n".join(rows)), 3, True)
+        desktop.verify_collision([row(2, 0, "ack", "Some(82000)"), row(4, 500000, "write_error", "None"),
+                                  row(5, 700000, "ack", "Some(82000)")], 2, False)
+        for index, old, new in ((0, "80000", "51000"), (0, "dispatch=None", "dispatch=Some(6)"),
+                                (1, "Some(82000)", "None"), (2, "rename=None", "rename=Some(4)"),
+                                (2, "dispatch=None", "dispatch=Some(6)"), (3, "seq=6", "seq=7")):
+            bad = rows.copy()
+            bad[index] = bad[index].replace(old, new)
+            with self.subTest(index=index, old=old), self.assertRaises(RuntimeError):
+                desktop.verify_collision(bad, 3, True)
+
+    def test_deadlines_after_publication_are_separate_from_frozen_evidence(self):
+        rows = [
+            f'gnome_wal_us: plan={seq + 10} submitted_us={start} seq={seq} queue=Some(1) '
+            'locked=Some(2) rename=Some(51000) renamed=Some((52000, true)) '
+            'returned=Some((53000, "ok")) wait=Some(3) verdict=Some((50500, "deadline")) '
+            'hide_dispatch=None'
+            for seq, start in ((9, 0), (10, 151000))
+        ]
+        cli = self.work / "cli"
+        cli.write_text("""#!/bin/sh
+case "$1" in
+  list-windows) echo '17|1|h_tiles' ;;
+  list-workspaces) echo 2 ;;
+  debug-windows)
+    test "$#" = 1 || exit 1
+    rm -f "$(dirname "$0")/recovery.json"
+    cat <<'END'
+""" + "\n".join(rows) + "\nEND\nesac\n")
+        cli.chmod(0o700)
+        (self.work / "recovery.json").write_text(json.dumps(dict(wal_seq=10, daemon_pid=43, entries=[])))
+        desktop.save_gnome_failure(self.work, cli, 42, 43, dict(shown_seq=16, after_wal_seq=8), timings=True)
+        text = (self.work / "failure.json").read_text()
+        self.assertNotIn("private", text)
+        evidence = json.loads(text)
+        self.assertEqual(evidence["journal"]["wal_seq"], 10)
+        self.assertEqual((evidence["shown_seq"], evidence["after_wal_seq"]), (16, 8))
+        self.assertEqual(evidence["after_queries"]["journal"], "missing")
+        self.assertEqual(evidence["wal_timings"], rows)
+        pending = rows[1].replace("151000", "0").replace('Some((50500, "deadline"))', "None")
+        self.assertEqual(desktop.gnome_wal_lines(rows[0] + "\n" + pending), [rows[0], pending])
+        for bad in ("private\n" + rows[0], rows[0] + " private", rows[0].replace("ok", "private"),
+                    rows[1], "\n".join([*rows, pending]), rows[0].replace("submitted_us=0 ", ""),
+                    rows[0].replace("Some(1)", "Some(" + "1" * 100 + ")"),
+                    "\n".join(rows * 4), "x" * 65537 + "\n" + rows[0]):
+            self.assertFalse(desktop.gnome_wal_lines(bad))
 
 
 if __name__ == "__main__":
