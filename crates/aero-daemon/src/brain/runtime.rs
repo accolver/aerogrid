@@ -123,6 +123,10 @@ impl DaemonHandle {
         if let Some(store) = &coordinator.loaded {
             if cfg.profile == aero_config::TargetProfile::LinuxX11 {
                 let _ = store.x11_origin.set(started_at);
+            } else if cfg.profile == aero_config::TargetProfile::LinuxGnome
+                && store.gnome_chords_enabled()
+            {
+                let _ = store.gnome_origin.set(started_at);
             }
         }
         let (tx, rx) = mpsc::channel(ACTOR_INBOX_CAPACITY);

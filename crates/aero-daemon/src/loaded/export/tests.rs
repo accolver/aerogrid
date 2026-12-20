@@ -9,7 +9,7 @@ use aero_platform::{
     SimClock, WindowCreationInfo, mock::MockPlatformBackend,
 };
 
-use super::{ATTEMPTS, Owner, Store, TRANSACTIONS};
+use super::{ATTEMPTS, DISPATCHES, Owner, Store, TRANSACTIONS};
 use crate::brain::{QueuedTransaction, TransactionOrigin};
 use crate::{BrainConfig, DaemonBrain, DaemonHandle, FaultWalWriter, PlanCoordinator};
 
@@ -464,6 +464,7 @@ fn continuation_and_overflow_do_not_replace_first_entry() {
     };
     let tx = QueuedTransaction {
         hotkey_at: Some(aero_platform::SimInstant(17)),
+        gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
         origin: TransactionOrigin::Hotkey {
             binding_id: 1,
             mode: "main".into(),
@@ -673,4 +674,1080 @@ fn export_is_private_and_never_replaces_existing_files() -> std::io::Result<()> 
     assert!(super::write(&path, &serde_json::Value::Null).is_err());
     assert_eq!(std::fs::read_to_string(path)?, r#"{"version":1}"#);
     Ok(())
+}
+
+struct HookedGnomeBackend {
+    inner: Arc<MockPlatformBackend>,
+    before_hide: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_show_admit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_hide_admit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl HookedGnomeBackend {
+    fn new(inner: Arc<MockPlatformBackend>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            before_hide: std::sync::Mutex::new(None),
+            after_show_admit: std::sync::Mutex::new(None),
+            after_hide_admit: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn before_next_hide(&self, hook: impl FnOnce() + Send + 'static) {
+        if let Ok(mut slot) = self.before_hide.lock() {
+            *slot = Some(Box::new(hook));
+        }
+    }
+
+    fn after_next_show_admit(&self, hook: impl FnOnce() + Send + 'static) {
+        if let Ok(mut slot) = self.after_show_admit.lock() {
+            *slot = Some(Box::new(hook));
+        }
+    }
+
+    fn after_next_hide_admit(&self, hook: impl FnOnce() + Send + 'static) {
+        if let Ok(mut slot) = self.after_hide_admit.lock() {
+            *slot = Some(Box::new(hook));
+        }
+    }
+}
+
+impl aero_platform::PlatformBackend for HookedGnomeBackend {
+    fn capabilities(&self) -> aero_platform::BackendCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<aero_platform::WindowShowMoveOp>) {
+        self.inner.dispatch_show_and_move(plan_id, ops);
+    }
+
+    fn dispatch_gnome_show(
+        &self,
+        epoch: u64,
+        plan_id: u64,
+        ops: Vec<aero_platform::WindowShowMoveOp>,
+        restore_only: bool,
+        admit: &dyn Fn() -> bool,
+    ) -> bool {
+        let accepted = self
+            .inner
+            .dispatch_gnome_show(epoch, plan_id, ops, restore_only, admit);
+        if accepted {
+            if let Some(hook) = self
+                .after_show_admit
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                hook();
+            }
+        }
+        accepted
+    }
+
+    fn dispatch_gnome_hide(
+        &self,
+        epoch: u64,
+        plan_id: u64,
+        hides: Vec<aero_platform::WindowHideOp>,
+        focus: Option<aero_platform::FocusOp>,
+        admit: &dyn Fn() -> bool,
+    ) -> bool {
+        if let Some(hook) = self
+            .before_hide
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            hook();
+        }
+        let accepted = self
+            .inner
+            .dispatch_gnome_hide(epoch, plan_id, hides, focus, admit);
+        if accepted {
+            if let Some(hook) = self
+                .after_hide_admit
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                hook();
+            }
+        }
+        accepted
+    }
+
+    fn dispatch_gnome_warp(
+        &self,
+        epoch: u64,
+        plan_id: u64,
+        point: aero_platform::Point,
+        admit: &dyn Fn() -> bool,
+    ) -> bool {
+        self.inner.dispatch_gnome_warp(epoch, plan_id, point, admit)
+    }
+
+    fn dispatch_hide_and_focus(
+        &self,
+        plan_id: u64,
+        hides: Vec<aero_platform::WindowHideOp>,
+        focus: Option<aero_platform::FocusOp>,
+    ) {
+        self.inner.dispatch_hide_and_focus(plan_id, hides, focus);
+    }
+
+    fn dispatch_warp_pointer(&self, plan_id: u64, point: aero_platform::Point) {
+        self.inner.dispatch_warp_pointer(plan_id, point);
+    }
+
+    fn set_active_bindings_async(
+        &self,
+        token: aero_platform::CommandToken,
+        mode: &str,
+        keymap: Arc<aero_platform::CompiledKeymap>,
+    ) {
+        self.inner.set_active_bindings_async(token, mode, keymap);
+    }
+
+    fn request_full_refresh(&self, epoch: u64) {
+        self.inner.request_full_refresh(epoch);
+    }
+
+    fn close_window_async(
+        &self,
+        token: aero_platform::CommandToken,
+        handle: PlatformWindowHandle,
+        quit_if_last: bool,
+    ) {
+        self.inner.close_window_async(token, handle, quit_if_last);
+    }
+
+    fn fetch_window_titles_async(
+        &self,
+        token: aero_platform::CommandToken,
+        handles: Vec<PlatformWindowHandle>,
+    ) {
+        self.inner.fetch_window_titles_async(token, handles);
+    }
+
+    fn dump_window_debug_info_async(
+        &self,
+        token: aero_platform::CommandToken,
+        handle: PlatformWindowHandle,
+    ) {
+        self.inner.dump_window_debug_info_async(token, handle);
+    }
+
+    fn query_pointer_position_async(&self, token: aero_platform::CommandToken) {
+        self.inner.query_pointer_position_async(token);
+    }
+
+    fn adjust_volume_async(&self, token: aero_platform::CommandToken, op: aero_platform::VolumeOp) {
+        self.inner.adjust_volume_async(token, op);
+    }
+
+    fn set_login_item_async(&self, token: aero_platform::CommandToken, enabled: bool) {
+        self.inner.set_login_item_async(token, enabled);
+    }
+
+    fn set_native_window_state_async(
+        &self,
+        token: aero_platform::CommandToken,
+        handle: PlatformWindowHandle,
+        op: aero_platform::NativeWindowStateOp,
+    ) {
+        self.inner.set_native_window_state_async(token, handle, op);
+    }
+
+    fn restore_all_windows_blocking(
+        &self,
+        entries: &[aero_platform::RecoveryEntry],
+        timeout: std::time::Duration,
+    ) -> aero_platform::RestoreSummary {
+        self.inner.restore_all_windows_blocking(entries, timeout)
+    }
+}
+
+const GNOME_CHORD_BINDINGS: &str =
+    "[mode.main.binding]\nalt-1 = 'workspace 1'\nalt-2 = 'workspace 2'";
+const BINDING_ALT_1: u32 = 1;
+const BINDING_ALT_2: u32 = 2;
+
+fn gnome_chord_fixture(
+    writer: Arc<dyn crate::WalWriter>,
+) -> (
+    Owner,
+    BrainConfig,
+    Arc<MockPlatformBackend>,
+    Arc<HookedGnomeBackend>,
+    Arc<PlanCoordinator>,
+) {
+    let (_, cfg, inner, _) = linux_fixture(
+        TargetProfile::LinuxGnome,
+        GNOME_CHORD_BINDINGS,
+        writer.clone(),
+    );
+    let hooked = HookedGnomeBackend::new(inner.clone());
+    let (store, receiver) = Store::with_gnome_chords(true);
+    let mut coord = PlanCoordinator::new(
+        hooked.clone(),
+        writer,
+        crate::PlanCoordinatorConfig::default(),
+    );
+    coord.loaded = Some(store.clone());
+    let owner = Owner {
+        store,
+        receiver,
+        backend: "gnome",
+    };
+    (owner, cfg, inner, hooked, Arc::new(coord))
+}
+
+fn gnome_hello(
+    epoch: u64,
+    monitors: Vec<MonitorInfo>,
+    live_windows: Vec<WindowCreationInfo>,
+    at: aero_platform::SimInstant,
+) -> PlatformEvent {
+    PlatformEvent::BridgeReconnected {
+        gnome: Some(Box::new(aero_platform::backend::GnomeSnapshot {
+            epoch,
+            owned: std::collections::BTreeSet::new(),
+            ambiguous: std::collections::BTreeSet::new(),
+        })),
+        minimize_ownership_known: true,
+        monitors,
+        live_windows,
+        at,
+    }
+}
+
+#[tokio::test]
+async fn gnome_chords_opt_in_and_disabled_v1_paths() {
+    use std::ffi::OsStr;
+    assert!(super::gnome_chords_opt_in(
+        TargetProfile::LinuxGnome,
+        Some(OsStr::new("1"))
+    ));
+    for (profile, flag) in [
+        (TargetProfile::LinuxGnome, None),
+        (TargetProfile::LinuxGnome, Some("0")),
+        (TargetProfile::LinuxGnome, Some("true")),
+        (TargetProfile::LinuxX11, Some("1")),
+        (TargetProfile::LinuxKde, Some("1")),
+        (TargetProfile::MacOs, Some("1")),
+    ] {
+        assert!(!super::gnome_chords_opt_in(profile, flag.map(OsStr::new)));
+    }
+
+    // Disabled GNOME v1: no dispatch storage, no GNOME clock origin, exact v1 schema.
+    let (v1_owner, v1_cfg, v1_backend, v1_coord) = linux_fixture(
+        TargetProfile::LinuxGnome,
+        GNOME_CHORD_BINDINGS,
+        Arc::new(FaultWalWriter::new()),
+    );
+    assert!(v1_owner.store.dispatches.is_empty());
+    assert_eq!(v1_owner.store.dispatches.capacity(), 0);
+    let origin = Instant::now();
+    let v1_handle = DaemonHandle::spawn_with_clock_origin_and_options(
+        v1_cfg,
+        v1_backend,
+        v1_coord,
+        SubscriberHub::new(),
+        origin,
+        true,
+    );
+    assert!(v1_owner.store.gnome_origin.get().is_none());
+    assert!(v1_owner.store.x11_origin.get().is_none());
+    v1_handle.stop_actor_without_restore().await;
+    let v1 = v1_owner.snapshot(true);
+    assert_eq!(v1["version"], 1);
+    assert!(v1.get("dispatches").is_none());
+    assert!(v1.get("hellos").is_none());
+    assert!(v1.get("cancellations").is_none());
+    assert!(v1.get("unexpected_packets").is_none());
+    assert!(v1.get("invalid").is_none());
+    assert!(v1["capacities"].get("dispatches").is_none());
+    assert!(v1["overflow"].get("dispatches").is_none());
+
+    // Enabled GNOME v2: preallocated slots, GNOME clock origin set, mandatory empty dispatches.
+    let (v2_owner, v2_cfg, _, v2_hooked, v2_coord) =
+        gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
+    assert_eq!(v2_owner.store.dispatches.len(), DISPATCHES);
+    let v2_handle = DaemonHandle::spawn_with_clock_origin_and_options(
+        v2_cfg,
+        v2_hooked,
+        v2_coord,
+        SubscriberHub::new(),
+        origin,
+        true,
+    );
+    assert_eq!(v2_owner.store.gnome_origin.get().copied(), Some(origin));
+    assert!(v2_owner.store.x11_origin.get().is_none());
+    v2_handle.stop_actor_without_restore().await;
+    let v2 = v2_owner.snapshot(true);
+    assert_eq!(v2["version"], 2);
+    assert_eq!(v2["capacities"]["dispatches"], DISPATCHES);
+    assert_eq!(v2["overflow"]["dispatches"], 0);
+    assert_eq!(v2["hellos"], 0);
+    assert_eq!(v2["cancellations"], 0);
+    assert_eq!(v2["unexpected_packets"], 0);
+    assert_eq!(v2["invalid"], false);
+    assert_eq!(v2["dispatches"], serde_json::json!([]));
+}
+
+fn assert_dispatch_keys(row: &serde_json::Value) {
+    let expected: std::collections::BTreeSet<&str> = [
+        "ordinal",
+        "plan",
+        "seq",
+        "epoch",
+        "shows",
+        "unhides",
+        "hides",
+        "admit_called",
+        "admit_ok",
+        "accepted",
+        "current",
+        "status",
+        "return_us",
+    ]
+    .into_iter()
+    .collect();
+    let keys: std::collections::BTreeSet<&str> = row
+        .as_object()
+        .unwrap_or_else(|| panic!("dispatch obj"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, expected);
+}
+
+fn assert_happy_v2_export(
+    data: &serde_json::Value,
+    hide_ingress: u64,
+    show_ingress: u64,
+    hide_id: (u64, u64),
+    show_id: (u64, u64),
+) {
+    assert_eq!(data["version"], 2);
+    assert_eq!(data["backend"], "gnome");
+    assert_eq!(data["hellos"], 1);
+    assert_eq!(data["cancellations"], 0);
+    assert_eq!(data["unexpected_packets"], 0);
+    assert_eq!(data["invalid"], false);
+    assert_eq!(data["capacities"]["dispatches"], DISPATCHES);
+    assert_eq!(data["overflow"]["dispatches"], 0);
+    assert!(data["transactions"][0].get("ingress_us").is_none());
+    assert_eq!(data["transactions"][3]["ingress_us"], hide_ingress);
+    assert_eq!(data["transactions"][4]["ingress_us"], show_ingress);
+    for attempt in data["attempts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("attempts"))
+    {
+        assert!(attempt.get("show_us").is_none() && attempt.get("hide_us").is_none());
+        assert!(attempt.get("invalid").is_none());
+    }
+    let dispatches = data["dispatches"]
+        .as_array()
+        .unwrap_or_else(|| panic!("dispatches"));
+    assert_eq!(dispatches.len(), 2);
+    for row in dispatches {
+        assert_dispatch_keys(row);
+        assert_eq!(row["epoch"], 1);
+        assert_eq!(row["admit_called"], true);
+        assert_eq!(row["admit_ok"], true);
+        assert_eq!(row["accepted"], true);
+        assert_eq!(row["current"], true);
+        assert_eq!(row["status"], "ok");
+    }
+    let (d_hide, d_show) = (&dispatches[0], &dispatches[1]);
+    assert_eq!(d_hide["ordinal"], 4);
+    assert_eq!(d_hide["plan"], hide_id.0);
+    assert_eq!(d_hide["seq"], hide_id.1);
+    assert_eq!(
+        (&d_hide["shows"], &d_hide["unhides"], &d_hide["hides"]),
+        (
+            &serde_json::json!(0),
+            &serde_json::json!(0),
+            &serde_json::json!(1)
+        )
+    );
+    assert_eq!(d_show["ordinal"], 5);
+    assert_eq!(d_show["plan"], show_id.0);
+    assert_eq!(d_show["seq"], show_id.1);
+    assert_eq!(
+        (&d_show["shows"], &d_show["unhides"], &d_show["hides"]),
+        (
+            &serde_json::json!(1),
+            &serde_json::json!(1),
+            &serde_json::json!(0)
+        )
+    );
+    let hide_us = d_hide["return_us"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("hide return_us"));
+    let show_us = d_show["return_us"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("show return_us"));
+    assert!(hide_us >= 1_000_000 && hide_us >= hide_ingress);
+    assert!(show_us >= hide_us && show_us >= show_ingress);
+}
+
+#[tokio::test]
+async fn gnome_chords_v2_happy_path_exact_fields_and_both_directions() {
+    let (owner, cfg, _, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
+    let origin = Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(|| panic!("test origin"));
+    assert!(owner.store.gnome_origin.set(origin).is_ok());
+    let preallocated = [
+        Arc::as_ptr(&owner.store.dispatches[0]),
+        Arc::as_ptr(&owner.store.dispatches[1]),
+    ];
+    let clock = SimClock::new(0);
+    let monitors = cfg.monitors.clone();
+    let mut brain = DaemonBrain::new(
+        cfg,
+        hooked,
+        coord.clone(),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    brain.submit_ipc_request(1, request("1"), false, clock.advance_ms(1));
+    brain.drain_all(clock.now());
+    assert!(brain.take_pending_async_plans().is_empty());
+    brain.push_platform_event(gnome_hello(
+        1,
+        monitors,
+        vec![window(10)],
+        clock.advance_ms(1),
+    ));
+    brain.drain_all(clock.now());
+    for packet in brain.take_pending_async_plans() {
+        assert!(packet.gnome_dispatch.is_none());
+        assert_eq!(coord.clone().execute_packet_async(packet).await, []);
+    }
+    for (req_id, target) in [(2, "2"), (3, "1")] {
+        brain.submit_ipc_request(req_id, request(target), false, clock.advance_ms(1));
+        brain.drain_all(clock.now());
+        for packet in brain.take_pending_async_plans() {
+            assert!(packet.gnome_dispatch.is_none());
+            assert_eq!(coord.clone().execute_packet_async(packet).await, []);
+        }
+    }
+
+    let hide_ingress = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+        binding_id: BINDING_ALT_2,
+        at: hide_ingress,
+    });
+    brain.drain_all(clock.now());
+    let hide_packet = brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("hide packet"));
+    assert_eq!(
+        hide_packet.gnome_dispatch.as_ref().map(Arc::as_ptr),
+        Some(preallocated[0])
+    );
+    let hide_id = (hide_packet.plan.plan_id, hide_packet.plan.wal_seq);
+    assert_eq!(coord.clone().execute_packet_async(hide_packet).await, []);
+
+    let show_ingress = clock.advance_ms(1);
+    brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+        binding_id: BINDING_ALT_1,
+        at: show_ingress,
+    });
+    brain.drain_all(clock.now());
+    let show_packet = brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("show packet"));
+    assert_eq!(
+        show_packet.gnome_dispatch.as_ref().map(Arc::as_ptr),
+        Some(preallocated[1])
+    );
+    let show_id = (show_packet.plan.plan_id, show_packet.plan.wal_seq);
+    assert_eq!(show_id.1, hide_id.1);
+    assert_eq!(coord.clone().execute_packet_async(show_packet).await, []);
+
+    brain.handoff_loaded();
+    let data = owner.snapshot(true);
+    assert_happy_v2_export(&data, hide_ingress.0, show_ingress.0, hide_id, show_id);
+}
+
+#[tokio::test]
+async fn gnome_chords_continuity_batched_hello_and_hotkey_ordering() {
+    // Batched [Hello(1), Hotkey(alt-2)] before drain_all: preserves ordering, flags invalid.
+    let (owner, cfg, _, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
+    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    let clock = SimClock::new(0);
+    let monitors = cfg.monitors.clone();
+    let mut brain = DaemonBrain::new(
+        cfg,
+        hooked,
+        coord.clone(),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+    brain.push_platform_event(gnome_hello(
+        1,
+        monitors,
+        vec![window(10)],
+        clock.advance_ms(1),
+    ));
+    brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+        binding_id: BINDING_ALT_2,
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    let packets = brain.take_pending_async_plans();
+    assert_eq!(packets.len(), 2);
+    for packet in packets {
+        let _ = coord.clone().execute_packet_async(packet).await;
+    }
+    brain.handoff_loaded();
+    let data = owner.snapshot(true);
+    assert_eq!(data["hellos"], 1);
+    assert_eq!(data["cancellations"], 0);
+    assert_eq!(data["invalid"], true);
+    assert_eq!(data["dispatches"][0]["epoch"], 1);
+
+    // Batched [Hotkey(alt-2), Hello(2)] after reduced Hello(1): detects enqueue/packet mismatch.
+    let (owner, cfg, inner, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
+    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    let clock = SimClock::new(0);
+    let monitors = cfg.monitors.clone();
+    let mut brain = DaemonBrain::new(
+        cfg,
+        hooked,
+        coord.clone(),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+    brain.push_platform_event(gnome_hello(
+        1,
+        monitors.clone(),
+        vec![window(10)],
+        clock.advance_ms(1),
+    ));
+    brain.drain_all(clock.now());
+    let _ = brain.take_pending_async_plans();
+    inner.set_gnome_epoch(2);
+    brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+        binding_id: BINDING_ALT_2,
+        at: clock.advance_ms(1),
+    });
+    brain.push_platform_event(gnome_hello(
+        2,
+        monitors,
+        vec![window(10)],
+        clock.advance_ms(1),
+    ));
+    brain.drain_all(clock.now());
+    for packet in brain.take_pending_async_plans() {
+        let _ = coord.clone().execute_packet_async(packet).await;
+    }
+    brain.handoff_loaded();
+    let data = owner.snapshot(true);
+    assert_eq!(data["hellos"], 2);
+    assert_eq!(data["invalid"], true);
+    assert_eq!(data["dispatches"][0]["epoch"], 2);
+}
+
+#[tokio::test]
+async fn gnome_chords_continuity_same_epoch_refresh_and_between_chord_replacement() {
+    // Same-epoch second Hello invalidates via hellos == 2.
+    let (owner, cfg, _, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
+    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    let clock = SimClock::new(0);
+    let monitors = cfg.monitors.clone();
+    let mut brain = DaemonBrain::new(
+        cfg,
+        hooked,
+        coord.clone(),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+    for _ in 0..2 {
+        brain.push_platform_event(gnome_hello(
+            1,
+            monitors.clone(),
+            vec![window(10)],
+            clock.advance_ms(1),
+        ));
+        brain.drain_all(clock.now());
+        let _ = brain.take_pending_async_plans();
+    }
+    brain.handoff_loaded();
+    let data = owner.snapshot(true);
+    assert_eq!(data["hellos"], 2);
+    assert_eq!(data["cancellations"], 0);
+
+    // Between-chord BridgeDragCancelled + Hello(2) replacement.
+    let (owner, cfg, inner, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
+    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    let clock = SimClock::new(0);
+    let monitors = cfg.monitors.clone();
+    let mut brain = DaemonBrain::new(
+        cfg,
+        hooked,
+        coord.clone(),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+    brain.push_platform_event(gnome_hello(
+        1,
+        monitors.clone(),
+        vec![window(10)],
+        clock.advance_ms(1),
+    ));
+    brain.drain_all(clock.now());
+    for p in brain.take_pending_async_plans() {
+        let _ = coord.clone().execute_packet_async(p).await;
+    }
+    brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+        binding_id: BINDING_ALT_2,
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    for p in brain.take_pending_async_plans() {
+        let _ = coord.clone().execute_packet_async(p).await;
+    }
+    brain.push_platform_event(PlatformEvent::BridgeDragCancelled {
+        at: clock.advance_ms(1),
+    });
+    inner.set_gnome_epoch(2);
+    brain.push_platform_event(gnome_hello(
+        2,
+        monitors,
+        vec![window(10)],
+        clock.advance_ms(1),
+    ));
+    brain.drain_all(clock.now());
+    for p in brain.take_pending_async_plans() {
+        let _ = coord.clone().execute_packet_async(p).await;
+    }
+    brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+        binding_id: BINDING_ALT_1,
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    for p in brain.take_pending_async_plans() {
+        let _ = coord.clone().execute_packet_async(p).await;
+    }
+    brain.handoff_loaded();
+    let data = owner.snapshot(true);
+    assert_eq!(data["hellos"], 2);
+    assert_eq!(data["cancellations"], 1);
+    assert_eq!(data["invalid"], true);
+    assert_eq!(data["dispatches"][0]["epoch"], 1);
+    assert_eq!(data["dispatches"][1]["epoch"], 2);
+}
+
+#[tokio::test]
+async fn gnome_chords_counts_unexpected_packets_from_ordinal_2_including_show_only() {
+    let (owner, cfg, _, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
+    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    let clock = SimClock::new(0);
+    let monitors = cfg.monitors.clone();
+    let mut brain = DaemonBrain::new(
+        cfg,
+        hooked,
+        coord.clone(),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+
+    // Ordinal 1 setup IPC 1, then adoption packet before ordinal 2: not unexpected.
+    brain.submit_ipc_request(1, request("1"), false, clock.advance_ms(1));
+    brain.drain_all(clock.now());
+    brain.push_platform_event(gnome_hello(
+        1,
+        monitors,
+        vec![window(10)],
+        clock.advance_ms(1),
+    ));
+    brain.drain_all(clock.now());
+    for p in brain.take_pending_async_plans() {
+        let _ = coord.clone().execute_packet_async(p).await;
+    }
+
+    // Ordinal 2 first IPC switch (hide window 10).
+    brain.submit_ipc_request(2, request("2"), false, clock.advance_ms(1));
+    brain.drain_all(clock.now());
+    for p in brain.take_pending_async_plans() {
+        let _ = coord.clone().execute_packet_async(p).await;
+    }
+
+    // Stray show-only packet outside a scheduled workspace transaction (no WAL attempt).
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: window(20),
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    let stray = brain.take_pending_async_plans();
+    assert_eq!(stray.len(), 1);
+    assert!(stray[0].plan.hides.is_empty());
+    assert!(!stray[0].plan.show_and_move.is_empty());
+    assert!(stray[0].gnome_dispatch.is_none());
+    let _ = coord.clone().execute_packet_async(stray[0].clone()).await;
+
+    brain.handoff_loaded();
+    let data = owner.snapshot(true);
+    assert_eq!(data["unexpected_packets"], 1);
+    assert_eq!(data["dispatches"], serde_json::json!([]));
+    assert_eq!(data["attempts"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn gnome_chords_refusal_admit_failure_and_return_supersession() {
+    for (scenario, expected_status, want_called, want_ok, want_accepted, want_current) in [
+        ("reject_hide", "rejected", false, false, false, true),
+        ("admit_fail_hide", "admit_failed", true, false, false, false),
+        ("lose_auth_hide", "superseded", true, true, true, false),
+        ("reject_show", "rejected", false, false, false, true),
+        ("admit_fail_show", "admit_failed", true, false, false, false),
+        ("lose_auth_show", "superseded", true, true, true, false),
+    ] {
+        let (owner, cfg, inner, hooked, coord) =
+            gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
+        assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+        let clock = SimClock::new(0);
+        let monitors = cfg.monitors.clone();
+        let mut brain = DaemonBrain::new(
+            cfg,
+            hooked.clone(),
+            coord.clone(),
+            SubscriberHub::new(),
+            clock.now(),
+        );
+        brain.push_platform_event(gnome_hello(
+            1,
+            monitors,
+            vec![window(10)],
+            clock.advance_ms(1),
+        ));
+        brain.drain_all(clock.now());
+        for p in brain.take_pending_async_plans() {
+            let _ = coord.clone().execute_packet_async(p).await;
+        }
+        let is_show = scenario.ends_with("_show");
+        if is_show {
+            brain.submit_ipc_request(1, request("2"), false, clock.advance_ms(1));
+            brain.drain_all(clock.now());
+            for p in brain.take_pending_async_plans() {
+                let _ = coord.clone().execute_packet_async(p).await;
+            }
+        }
+        brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+            binding_id: if is_show {
+                BINDING_ALT_1
+            } else {
+                BINDING_ALT_2
+            },
+            at: clock.advance_ms(1),
+        });
+        brain.drain_all(clock.now());
+        let packet = brain
+            .take_pending_async_plans()
+            .pop()
+            .unwrap_or_else(|| panic!("packet for {scenario}"));
+        let plan_id = packet.plan.plan_id;
+        let newer = coord.clone();
+        match scenario {
+            "reject_hide" | "reject_show" => inner.set_gnome_queue_full(true),
+            "admit_fail_hide" => {
+                hooked.before_next_hide(move || newer.mark_latest_plan_id(plan_id + 1));
+            }
+            "lose_auth_hide" => {
+                hooked.after_next_hide_admit(move || newer.mark_latest_plan_id(plan_id + 1));
+            }
+            "admit_fail_show" => {
+                inner.before_next_gnome_show(move || newer.mark_latest_plan_id(plan_id + 1));
+            }
+            "lose_auth_show" => {
+                hooked.after_next_show_admit(move || newer.mark_latest_plan_id(plan_id + 1));
+            }
+            _ => unreachable!(),
+        }
+        let _ = coord.clone().execute_packet_async(packet).await;
+        brain.handoff_loaded();
+        let data = owner.snapshot(true);
+        let row = &data["dispatches"][0];
+        assert_eq!(row["status"], expected_status, "scenario {scenario}");
+        assert_eq!(row["admit_called"], want_called, "scenario {scenario}");
+        assert_eq!(row["admit_ok"], want_ok, "scenario {scenario}");
+        assert_eq!(row["accepted"], want_accepted, "scenario {scenario}");
+        assert_eq!(row["current"], want_current, "scenario {scenario}");
+        assert!(row["return_us"].is_null(), "scenario {scenario}");
+    }
+}
+
+#[tokio::test]
+async fn gnome_chords_no_hello_early_exit() {
+    let (owner, cfg, _, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
+    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    let clock = SimClock::new(0);
+    let mut brain = DaemonBrain::new(
+        cfg,
+        hooked,
+        coord.clone(),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: window(10),
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    let _ = brain.take_pending_async_plans();
+    brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+        binding_id: BINDING_ALT_2,
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    let packet = brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("no-hello packet"));
+    assert_eq!(coord.clone().execute_packet_async(packet).await, []);
+    brain.handoff_loaded();
+    let data = owner.snapshot(true);
+    assert_eq!(data["invalid"], true);
+    assert_eq!(data["dispatches"][0]["epoch"], 0);
+    assert_eq!(data["dispatches"][0]["status"], "no_hello");
+    assert!(data["dispatches"][0]["return_us"].is_null());
+}
+
+async fn drain_plans(brain: &mut DaemonBrain, coord: &Arc<PlanCoordinator>) {
+    for p in brain.take_pending_async_plans() {
+        let _ = coord.clone().execute_packet_async(p).await;
+    }
+}
+
+#[tokio::test]
+async fn gnome_chords_restore_only_filtered_partial_and_mixed_exits() {
+    for (mode, want_counts) in [
+        ("restore_only", (1, 1, 0)),
+        ("filtered", (0, 0, 0)),
+        ("partial", (2, 1, 0)),
+        ("mixed", (1, 1, 1)),
+    ] {
+        let (owner, cfg, _, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
+        assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+        let clock = SimClock::new(0);
+        let monitors = cfg.monitors.clone();
+        let mut brain = DaemonBrain::new(
+            cfg,
+            hooked,
+            coord.clone(),
+            SubscriberHub::new(),
+            clock.now(),
+        );
+        let initial = if mode == "partial" {
+            vec![window(10), window(20)]
+        } else {
+            vec![window(10)]
+        };
+        brain.push_platform_event(gnome_hello(1, monitors, initial, clock.advance_ms(1)));
+        brain.drain_all(clock.now());
+        drain_plans(&mut brain, &coord).await;
+        brain.submit_ipc_request(1, request("2"), false, clock.advance_ms(1));
+        brain.drain_all(clock.now());
+        drain_plans(&mut brain, &coord).await;
+        if mode == "mixed" {
+            brain.push_platform_event(PlatformEvent::WindowCreated {
+                info: window(30),
+                at: clock.advance_ms(1),
+            });
+            brain.drain_all(clock.now());
+            drain_plans(&mut brain, &coord).await;
+        }
+        brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+            binding_id: BINDING_ALT_1,
+            at: clock.advance_ms(1),
+        });
+        brain.drain_all(clock.now());
+        let mut packet = brain
+            .take_pending_async_plans()
+            .pop()
+            .unwrap_or_else(|| panic!("packet for {mode}"));
+        match mode {
+            "restore_only" => packet.restore_only = true,
+            "filtered" => {
+                coord.forget_handle(PlatformWindowHandle(10));
+                packet.gnome_shows.insert(
+                    PlatformWindowHandle(10),
+                    crate::brain::GnomeShowGuard {
+                        pid: 10,
+                        start: 1010,
+                        move_required: false,
+                    },
+                );
+            }
+            "partial" => {
+                coord.forget_handle(PlatformWindowHandle(20));
+                packet.gnome_shows.insert(
+                    PlatformWindowHandle(20),
+                    crate::brain::GnomeShowGuard {
+                        pid: 20,
+                        start: 1020,
+                        move_required: true,
+                    },
+                );
+            }
+            _ => {}
+        }
+        let _ = coord.clone().execute_packet_async(packet).await;
+        brain.handoff_loaded();
+        let data = owner.snapshot(true);
+        let row = &data["dispatches"][0];
+        assert_eq!(row["status"], mode, "mode {mode}");
+        assert!(row["return_us"].is_null(), "mode {mode}");
+        assert_eq!(row["shows"], want_counts.0, "mode {mode}");
+        assert_eq!(row["unhides"], want_counts.1, "mode {mode}");
+        assert_eq!(row["hides"], want_counts.2, "mode {mode}");
+    }
+}
+
+#[test]
+fn gnome_chords_wal_deadline_with_focus_fallback_blocks_hide_dispatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        let dir = tempfile::tempdir()?;
+        let (release, rx) = std::sync::mpsc::sync_channel(1);
+        let gate = Arc::new(GatedWriter {
+            disk: crate::DiskWalWriter::new(dir.path().join("state/recovery.json")),
+            entered: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(rx),
+        });
+        let (owner, cfg, inner, hooked, coord) = gnome_chord_fixture(gate.clone());
+        assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+        let clock = SimClock::new(0);
+        let monitors = cfg.monitors.clone();
+        let mut brain = DaemonBrain::new(
+            cfg,
+            hooked,
+            coord.clone(),
+            SubscriberHub::new(),
+            clock.now(),
+        );
+        brain.push_platform_event(gnome_hello(
+            1,
+            monitors,
+            vec![window(10)],
+            clock.advance_ms(1),
+        ));
+        brain.drain_all(clock.now());
+        for p in brain.take_pending_async_plans() {
+            let _ = coord.clone().execute_packet_async(p).await;
+        }
+        brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+            binding_id: BINDING_ALT_2,
+            at: clock.advance_ms(1),
+        });
+        brain.drain_all(clock.now());
+        let mut packet = brain
+            .take_pending_async_plans()
+            .pop()
+            .ok_or("missing hide packet")?;
+        packet.plan.focus = Some(aero_platform::FocusOp {
+            target: Some(PlatformWindowHandle(99)),
+            focus_gen: 7,
+            raise: true,
+        });
+        let job = tokio::spawn(coord.clone().execute_packet_async(packet));
+        gate.entered.notified().await;
+        tokio::time::advance(
+            crate::PlanCoordinatorConfig::default().wal_timeout
+                + std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert!(matches!(
+            job.await?.as_slice(),
+            [ApplyOutcome::WalFailed {
+                kind: aero_platform::backend::WalFailure::Deadline,
+                ..
+            }]
+        ));
+        // Focus-only Stage B ran, hides were aborted, and the hide dispatch slot was blocked_wal.
+        assert!(matches!(
+            inner.dispatches().last(),
+            Some(aero_platform::mock::MockDispatch::HideAndFocus { hides, focus: Some(_), .. })
+                if hides.is_empty()
+        ));
+        brain.handoff_loaded();
+        coord.wait_in_flight_idle().await;
+        release.send(())?;
+        tokio::task::spawn_blocking(|| ()).await?;
+        let data = owner.snapshot(true);
+        assert_eq!(data["invalid"], false);
+        assert_eq!(data["attempts"][0]["verdict"], "deadline");
+        assert_eq!(data["attempts"][0]["admission"], "blocked");
+        let row = &data["dispatches"][0];
+        assert_eq!(row["status"], "blocked_wal");
+        assert_eq!(row["hides"], 1);
+        assert_eq!(row["admit_called"], false);
+        assert_eq!(row["accepted"], false);
+        assert!(row["return_us"].is_null());
+        Ok(())
+    })
+}
+
+#[test]
+fn gnome_chords_overflow_and_unfinished_snapshot_invalidate_v2() {
+    let (store, receiver) = Store::with_gnome_chords(true);
+    let origin = Instant::now();
+    assert!(store.gnome_origin.set(origin).is_ok());
+    let owner = Owner {
+        store: Arc::clone(&store),
+        receiver,
+        backend: "gnome",
+    };
+    for idx in 0..=DISPATCHES {
+        let ordinal = 206 + idx;
+        let slot = store.reserve_gnome_dispatch(ordinal, idx as u64 + 1, 1, 1);
+        if idx + 1 < DISPATCHES {
+            let d = slot.unwrap_or_else(|| panic!("slot {idx}"));
+            d.finish_return(
+                crate::loaded::DispatchCounts {
+                    shows: 0,
+                    unhides: 0,
+                    hides: 50,
+                },
+                crate::loaded::AdmitState {
+                    called: true,
+                    ok: true,
+                },
+                true,
+                true,
+                origin + std::time::Duration::from_micros(idx as u64 + 1),
+            );
+        } else if idx + 1 == DISPATCHES {
+            // Leave the final reserved slot unfinished before snapshot.
+            assert!(slot.is_some());
+        } else {
+            assert!(slot.is_none());
+        }
+    }
+    let data = owner.snapshot(true);
+    assert_eq!(data["version"], 2);
+    assert_eq!(data["capacities"]["dispatches"], DISPATCHES);
+    assert_eq!(data["overflow"]["dispatches"], 1);
+    assert_eq!(data["invalid"], true);
+    let dispatches = data["dispatches"]
+        .as_array()
+        .unwrap_or_else(|| panic!("dispatches"));
+    assert_eq!(dispatches.len(), DISPATCHES);
+    assert_eq!(dispatches[0]["status"], "ok");
+    assert_eq!(dispatches[DISPATCHES - 1]["status"], "unfinished");
+    assert!(dispatches[DISPATCHES - 1]["return_us"].is_null());
 }

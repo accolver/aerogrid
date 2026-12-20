@@ -1,10 +1,12 @@
+use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use super::{ATTEMPTS, INTENTS, Records, Store, TRANSACTIONS};
+use super::publication::DispatchOutcome;
+use super::{ATTEMPTS, DISPATCHES, INTENTS, Records, Store, TRANSACTIONS};
 
 #[cfg(test)]
 mod tests;
@@ -53,7 +55,7 @@ impl Owner {
                 row
             })
             .collect::<Vec<_>>();
-        json!({
+        let mut out = json!({
             "version":1, "backend":self.backend, "pid":std::process::id(), "restored":restored,
             "handoff":received, "suspended":records.suspended, "resumed":records.resumed,
             "capacities":{"transactions":TRANSACTIONS,"intents":INTENTS,"attempts":ATTEMPTS},
@@ -61,8 +63,55 @@ impl Owner {
                 "intents":store.intent_count.load(Ordering::Relaxed).saturating_sub(intents.len()),
                 "attempts":store.attempt_count.load(Ordering::Relaxed).saturating_sub(attempts.len())},
             "transactions":records.transactions, "intents":intents, "attempts":attempts
-        })
+        });
+        if store.gnome_chords_enabled() {
+            let mut any_unfinished = false;
+            let dispatches = store
+                .dispatches
+                .iter()
+                .filter_map(|d| d.identity().map(|id| (d, id)))
+                .map(|(d, id)| {
+                    let row = d.outcome().unwrap_or_else(|| {
+                        any_unfinished = true;
+                        DispatchOutcome::unfinished()
+                    });
+                    json!({
+                        "ordinal": id.ordinal,
+                        "plan": id.plan,
+                        "seq": id.seq,
+                        "epoch": id.epoch,
+                        "shows": row.counts.shows,
+                        "unhides": row.counts.unhides,
+                        "hides": row.counts.hides,
+                        "admit_called": row.admit.called,
+                        "admit_ok": row.admit.ok,
+                        "accepted": row.accepted,
+                        "current": row.current,
+                        "status": row.status,
+                        "return_us": row.return_us,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let dispatch_overflow = store
+                .dispatch_count
+                .load(Ordering::Relaxed)
+                .saturating_sub(dispatches.len());
+            let invalid = store.invalid.load(Ordering::Acquire) || any_unfinished;
+            out["version"] = json!(2);
+            out["capacities"]["dispatches"] = json!(DISPATCHES);
+            out["overflow"]["dispatches"] = json!(dispatch_overflow);
+            out["hellos"] = json!(records.hellos);
+            out["cancellations"] = json!(records.cancellations);
+            out["unexpected_packets"] = json!(records.unexpected_packets);
+            out["invalid"] = json!(invalid);
+            out["dispatches"] = json!(dispatches);
+        }
+        out
     }
+}
+
+fn gnome_chords_opt_in(profile: aero_config::TargetProfile, chord_flag: Option<&OsStr>) -> bool {
+    profile == aero_config::TargetProfile::LinuxGnome && chord_flag.is_some_and(|v| v == "1")
 }
 
 #[cfg(target_os = "linux")]
@@ -94,7 +143,9 @@ pub fn configure_loaded_probe(
         TargetProfile::LinuxKde => "kde",
         _ => return None,
     };
-    let (store, receiver) = Store::new();
+    let chord_flag = std::env::var_os("AEROGRID_GNOME_CHORD_TIMINGS");
+    let gnome_chords = gnome_chords_opt_in(profile, chord_flag.as_deref());
+    let (store, receiver) = Store::with_gnome_chords(gnome_chords);
     coordinator.loaded = Some(Arc::clone(&store));
     let owner = Owner {
         store,

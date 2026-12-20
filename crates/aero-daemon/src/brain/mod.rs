@@ -205,6 +205,7 @@ pub struct DispatchedPlanPacket {
     pub(crate) requires_gnome_hello: bool,
     pub(crate) restore_only: bool,
     pub(crate) gnome_shows: BTreeMap<PlatformWindowHandle, GnomeShowGuard>,
+    pub(crate) gnome_dispatch: Option<Arc<crate::loaded::GnomeDispatch>>,
     pub plan: DesiredLayoutPlan,
     pub monitors: Vec<WalMonitorEntry>,
     pub now_ms: u64,
@@ -352,6 +353,7 @@ pub(super) enum CmdStepOutcome {
 #[derive(Debug, Clone)]
 pub(super) struct QueuedTransaction {
     pub hotkey_at: Option<SimInstant>,
+    pub gnome_epoch: crate::loaded::HotkeyEpoch,
     pub origin: TransactionOrigin,
     pub shell: Shell<CmdArgs>,
     pub anchor_window: Option<WindowId>,
@@ -1195,6 +1197,7 @@ impl DaemonBrain {
         self.after_startup_dispatched = true;
         self.lane2_tx_queue.push_back(QueuedTransaction {
             hotkey_at: None,
+            gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
             origin: TransactionOrigin::Internal,
             shell: self.config.after_startup_command.clone(),
             anchor_window: None,
@@ -1261,6 +1264,9 @@ impl DaemonBrain {
 
     /// Pushes an incoming [`PlatformEvent`] into its proper scheduling lane (`TDD.md §6.2.1`).
     pub fn push_platform_event(&mut self, event: PlatformEvent) {
+        if let Some(probe) = &mut self.loaded {
+            probe.observe_intake(&event);
+        }
         match event {
             PlatformEvent::ConfigureGeometryObserved {
                 handle,
@@ -1386,6 +1392,7 @@ impl DaemonBrain {
 
         self.lane2_tx_queue.push_back(QueuedTransaction {
             hotkey_at: None,
+            gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
             origin: TransactionOrigin::Ipc {
                 request_id,
                 read_only: effective_ro,
@@ -1750,8 +1757,15 @@ impl DaemonBrain {
             mode: mode_name.clone(),
             binding: binding_label.clone(),
         });
+        let gnome_epoch = self
+            .loaded
+            .as_ref()
+            .map_or(crate::loaded::HotkeyEpoch::Unchecked, |probe| {
+                probe.capture_hotkey_epoch(self.gnome_retries.epoch)
+            });
         self.lane2_tx_queue.push_back(QueuedTransaction {
             hotkey_at: Some(at),
+            gnome_epoch,
             origin: TransactionOrigin::Hotkey {
                 binding_id,
                 mode: mode_name,
@@ -1776,6 +1790,7 @@ impl DaemonBrain {
                 minimize_ownership_known,
                 at,
             } => {
+                let has_gnome = gnome.is_some();
                 self.handle_bridge_reconnected(
                     gnome.as_deref(),
                     monitors,
@@ -1783,6 +1798,11 @@ impl DaemonBrain {
                     minimize_ownership_known,
                     at,
                 );
+                if has_gnome {
+                    if let Some(probe) = &mut self.loaded {
+                        probe.hello_reduced();
+                    }
+                }
             }
             PlatformEvent::MonitorTopologyChanged { epoch, monitors } => {
                 self.handle_monitor_topology_changed(epoch, monitors);
@@ -3059,6 +3079,7 @@ impl DaemonBrain {
                 {
                     self.lane2_tx_queue.push_back(QueuedTransaction {
                         hotkey_at: None,
+                        gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
                         origin: TransactionOrigin::Internal,
                         shell: self.config.on_focused_monitor_changed.clone(),
                         anchor_window: None,
@@ -3069,6 +3090,7 @@ impl DaemonBrain {
                 {
                     self.lane2_tx_queue.push_back(QueuedTransaction {
                         hotkey_at: None,
+                        gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
                         origin: TransactionOrigin::Internal,
                         shell: self.config.on_focus_changed.clone(),
                         anchor_window: None,
@@ -3290,6 +3312,7 @@ impl DaemonBrain {
             {
                 self.lane2_tx_queue.push_back(QueuedTransaction {
                     hotkey_at: None,
+                    gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
                     origin: TransactionOrigin::Internal,
                     shell: self.config.on_focused_monitor_changed.clone(),
                     anchor_window: None,
@@ -3299,6 +3322,7 @@ impl DaemonBrain {
             if prev_focus != new_focus && !matches!(self.config.on_focus_changed, Shell::Empty) {
                 self.lane2_tx_queue.push_back(QueuedTransaction {
                     hotkey_at: None,
+                    gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
                     origin: TransactionOrigin::Internal,
                     shell: self.config.on_focus_changed.clone(),
                     anchor_window: None,
@@ -3599,6 +3623,7 @@ impl DaemonBrain {
     fn enqueue_internal_cmd(&mut self, cmd: CmdArgs) {
         self.lane2_tx_queue.push_back(QueuedTransaction {
             hotkey_at: None,
+            gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
             origin: TransactionOrigin::Internal,
             shell: Shell::Cmd(cmd),
             anchor_window: None,
@@ -3706,6 +3731,7 @@ impl DaemonBrain {
     fn queue_activation(&mut self, wid: WindowId, lifetime: Option<[u32; 4]>) {
         self.lane2_tx_queue.push_back(QueuedTransaction {
             hotkey_at: None,
+            gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
             origin: TransactionOrigin::InternalActivate(wid, lifetime),
             shell: Shell::Empty,
             anchor_window: Some(wid),
@@ -3760,6 +3786,7 @@ impl DaemonBrain {
         if !matches!(self.config.on_mode_changed, Shell::Empty) {
             self.lane2_tx_queue.push_back(QueuedTransaction {
                 hotkey_at: None,
+                gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
                 origin: TransactionOrigin::Internal,
                 shell: self.config.on_mode_changed.clone(),
                 anchor_window: None,
@@ -4310,6 +4337,7 @@ impl DaemonBrain {
         for shell in to_run {
             self.lane2_tx_queue.push_back(QueuedTransaction {
                 hotkey_at: None,
+                gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
                 origin: TransactionOrigin::WindowDetected { window_id: wid },
                 shell,
                 anchor_window: Some(wid),
@@ -6509,12 +6537,19 @@ impl DaemonBrain {
         mut plan: DesiredLayoutPlan,
         gnome_shows: BTreeMap<PlatformWindowHandle, GnomeShowGuard>,
     ) {
-        if let Some(probe) = &mut self.loaded {
-            probe.packet(&plan);
+        let gnome_dispatch = if let Some(probe) = &mut self.loaded {
             if let Some(store) = &self.coordinator.loaded {
                 store.record(&plan);
             }
-        }
+            probe.packet(
+                &plan,
+                self.coordinator.loaded.as_deref(),
+                self.gnome_retries.epoch,
+                !self.sync_plan_execution,
+            )
+        } else {
+            None
+        };
         self.stamp_x11_lifetimes(&mut plan);
         self.record_kwin_generations(&plan);
         self.plan_id = plan.plan_id;
@@ -6582,6 +6617,7 @@ impl DaemonBrain {
                         requires_gnome_hello: self.async_gnome(),
                         restore_only: !self.enabled,
                         gnome_shows,
+                        gnome_dispatch,
                         plan,
                         monitors,
                         now_ms,

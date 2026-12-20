@@ -26,6 +26,49 @@ struct WalJob {
     sample: Option<Arc<crate::loaded::Attempt>>,
 }
 
+struct ActiveGnomeDispatch {
+    slot: Arc<crate::loaded::GnomeDispatch>,
+    counts: crate::loaded::DispatchCounts,
+}
+
+enum StageGnomeDispatch {
+    None,
+    Show(ActiveGnomeDispatch),
+    Hide(ActiveGnomeDispatch),
+}
+
+impl StageGnomeDispatch {
+    fn show(&self) -> Option<&ActiveGnomeDispatch> {
+        match self {
+            Self::Show(active) => Some(active),
+            Self::None | Self::Hide(_) => None,
+        }
+    }
+
+    fn hide(&self) -> Option<&ActiveGnomeDispatch> {
+        match self {
+            Self::Hide(active) => Some(active),
+            Self::None | Self::Show(_) => None,
+        }
+    }
+}
+
+struct FinishTelemetry<'a> {
+    trace: Option<&'a timing::Attempt>,
+    sample: Option<&'a crate::loaded::Attempt>,
+    hide_dispatch: Option<&'a ActiveGnomeDispatch>,
+}
+
+struct StagedPlanState {
+    plan: DesiredLayoutPlan,
+    gnome_epoch: Option<u64>,
+    focus_lifetime: Option<[u32; 4]>,
+    monitors: Vec<WalMonitorEntry>,
+    now_ms: u64,
+    unhidden_handles: Vec<PlatformWindowHandle>,
+    staged_dispatch: StageGnomeDispatch,
+}
+
 use aero_platform::{
     ApplyOutcome, DesiredLayoutPlan, HideMethod, PlatformBackend, PlatformWindowHandle,
     RecoveryEntry, RestoreSummary,
@@ -894,6 +937,7 @@ impl PlanCoordinator {
             monitors,
             now_ms,
             gnome_shows: BTreeMap::new(),
+            gnome_dispatch: None,
             after_plan_native_states: Vec::new(),
         })
         .await
@@ -920,25 +964,79 @@ impl PlanCoordinator {
         }
     }
 
+    fn classify_gnome_dispatch(
+        dispatch: Option<Arc<crate::loaded::GnomeDispatch>>,
+        counts: Option<crate::loaded::DispatchCounts>,
+        has_epoch: bool,
+        restore_only: bool,
+    ) -> StageGnomeDispatch {
+        let (Some(slot), Some(counts)) = (dispatch, counts) else {
+            return StageGnomeDispatch::None;
+        };
+        if !has_epoch {
+            slot.finish_early("no_hello", counts);
+            StageGnomeDispatch::None
+        } else if restore_only {
+            slot.finish_early("restore_only", counts);
+            StageGnomeDispatch::None
+        } else if counts.shows > 0 && counts.hides > 0 {
+            slot.finish_early("mixed", counts);
+            StageGnomeDispatch::None
+        } else if (counts.shows == 0 && counts.hides == 0)
+            || (counts.shows > 0 && counts.unhides == 0)
+        {
+            slot.finish_early("filtered", counts);
+            StageGnomeDispatch::None
+        } else if counts.shows > 0 && counts.unhides < counts.shows {
+            slot.finish_early("partial", counts);
+            StageGnomeDispatch::None
+        } else if counts.shows > 0 {
+            StageGnomeDispatch::Show(ActiveGnomeDispatch { slot, counts })
+        } else {
+            StageGnomeDispatch::Hide(ActiveGnomeDispatch { slot, counts })
+        }
+    }
+
     fn dispatch_stage_a(
         &self,
         plan: &mut DesiredLayoutPlan,
         gnome_epoch: Option<u64>,
         restore_only: bool,
+        show_dispatch: Option<&ActiveGnomeDispatch>,
     ) -> bool {
         let ops = std::mem::take(&mut plan.show_and_move);
         if let Some(epoch) = gnome_epoch {
             if self.latest_plan_id.load(Ordering::Acquire) != plan.plan_id {
+                if let Some(active) = show_dispatch {
+                    active.slot.finish_early("superseded", active.counts);
+                }
                 return false;
             }
             let generations: Vec<_> = ops.iter().map(|op| (op.handle, op.tx_gen)).collect();
-            return self.backend.dispatch_gnome_show(
-                epoch,
-                plan.plan_id,
-                ops,
-                restore_only,
-                &|| self.admit_gnome(plan.plan_id, epoch, &generations, true),
-            );
+            let admit_called = AtomicBool::new(false);
+            let admit_ok = AtomicBool::new(false);
+            let accepted =
+                self.backend
+                    .dispatch_gnome_show(epoch, plan.plan_id, ops, restore_only, &|| {
+                        let ok = self.admit_gnome(plan.plan_id, epoch, &generations, true);
+                        if show_dispatch.is_some() {
+                            admit_called.store(true, Ordering::Relaxed);
+                            admit_ok.store(ok, Ordering::Relaxed);
+                        }
+                        ok
+                    });
+            if let Some(active) = show_dispatch {
+                let end = Instant::now();
+                let current = self.current_plan(plan.plan_id);
+                let admit = crate::loaded::AdmitState {
+                    called: admit_called.load(Ordering::Relaxed),
+                    ok: admit_ok.load(Ordering::Relaxed),
+                };
+                active
+                    .slot
+                    .finish_return(active.counts, admit, accepted, current, end);
+            }
+            return accepted;
         }
         self.backend.dispatch_show_with_lifetimes(
             plan.plan_id,
@@ -959,64 +1057,172 @@ impl PlanCoordinator {
         }
     }
 
+    fn handle_stage_a_abort(
+        &self,
+        plan: &DesiredLayoutPlan,
+        gnome_epoch: Option<u64>,
+        has_hides: bool,
+        outcomes: &mut Vec<ApplyOutcome>,
+    ) {
+        // Only GNOME can refuse Stage A, before its writer is reserved.
+        // Use the same authority decision as the actual rejection event.
+        if let Some(epoch) = gnome_epoch.filter(|_| has_hides && self.current_plan(plan.plan_id)) {
+            self.skipped_wal(plan, "stage_a_rejected");
+            outcomes.push(ApplyOutcome::GnomeHideRejected {
+                plan_id: plan.plan_id,
+                epoch,
+                cancelled_at_show: true,
+            });
+        } else {
+            self.skipped_wal(plan, "superseded");
+        }
+    }
+
+    fn abort_early_dispatch(
+        &self,
+        plan: &DesiredLayoutPlan,
+        dispatch: Option<Arc<crate::loaded::GnomeDispatch>>,
+        reason: &'static str,
+        counts: crate::loaded::DispatchCounts,
+    ) {
+        self.skipped_wal(plan, reason);
+        if let Some(d) = dispatch {
+            d.finish_early(reason, counts);
+        }
+    }
+
+    async fn finalize_wal_after_plan(
+        self: Arc<Self>,
+        stage_guard: tokio::sync::OwnedMutexGuard<()>,
+        wal_seq: u64,
+        monitors: Vec<WalMonitorEntry>,
+        now_ms: u64,
+        rollback_gnome: bool,
+        unhidden_handles: Vec<PlatformWindowHandle>,
+    ) {
+        if rollback_gnome {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = stage_guard;
+                self.rollback_unadmitted(wal_seq, monitors, now_ms);
+            })
+            .await;
+            return;
+        }
+        if !unhidden_handles.is_empty() && !self.shutting_down.load(Ordering::SeqCst) {
+            let _ = tokio::task::spawn_blocking(move || {
+                self.prune_handles_and_write(&unhidden_handles, wal_seq, monitors, now_ms);
+            })
+            .await;
+        }
+    }
+
+    async fn await_wal_and_finish_plan(
+        self: Arc<Self>,
+        stage_guard: tokio::sync::OwnedMutexGuard<()>,
+        mut plan_state: StagedPlanState,
+        wal_future: Option<WalJob>,
+        wal_cancelled: &AtomicBool,
+        outcomes: &mut Vec<ApplyOutcome>,
+    ) {
+        let gnome = plan_state.gnome_epoch.is_some();
+        let has_hides = !plan_state.plan.hides.is_empty();
+        let superseded = !gnome && self.superseded(plan_state.plan.plan_id);
+        let trace = wal_future.as_ref().and_then(|job| job.trace.clone());
+        let sample = wal_future.as_ref().and_then(|job| job.sample.clone());
+        let hides_allowed = self
+            .await_wal_stage_async(
+                wal_future,
+                wal_cancelled,
+                superseded,
+                (plan_state.plan.plan_id, plan_state.plan.wal_seq, gnome),
+                &plan_state.plan.recovery_entries,
+                outcomes,
+            )
+            .await;
+        let wal_seq = plan_state.plan.wal_seq;
+        let admitted = self.finish_plan(
+            plan_state.plan,
+            plan_state.gnome_epoch,
+            plan_state.focus_lifetime,
+            hides_allowed,
+            FinishTelemetry {
+                trace: trace.as_deref(),
+                sample: sample.as_deref(),
+                hide_dispatch: plan_state.staged_dispatch.hide(),
+            },
+            outcomes,
+        );
+        self.finalize_wal_after_plan(
+            stage_guard,
+            wal_seq,
+            std::mem::take(&mut plan_state.monitors),
+            plan_state.now_ms,
+            !admitted && hides_allowed && has_hides && gnome,
+            std::mem::take(&mut plan_state.unhidden_handles),
+        )
+        .await;
+    }
+
     pub async fn execute_packet_async(
         self: Arc<Self>,
         mut packet: crate::DispatchedPlanPacket,
     ) -> Vec<ApplyOutcome> {
+        let mut gnome_dispatch = packet.gnome_dispatch.take();
         if packet.requires_gnome_hello && packet.gnome_epoch.is_none() {
-            self.skipped_wal(&packet.plan, "no_hello");
+            let zero = crate::loaded::DispatchCounts::default();
+            self.abort_early_dispatch(&packet.plan, gnome_dispatch.take(), "no_hello", zero);
             return Vec::new();
         }
         self.mark_latest_plan_id(packet.plan.plan_id);
         let stage_guard = self.stage_lock.clone().lock_owned().await;
         if self.superseded(packet.plan.plan_id) {
-            self.skipped_wal(&packet.plan, "superseded");
+            let zero = crate::loaded::DispatchCounts::default();
+            self.abort_early_dispatch(&packet.plan, gnome_dispatch.take(), "superseded", zero);
             return Vec::new();
         }
         self.recheck_gnome_shows(&mut packet);
         let (mut plan, monitors, now_ms) = (packet.plan, packet.monitors, packet.now_ms);
         self.rewrite_plan_for_recent_remaps(&mut plan);
-
         let mut outcomes = Vec::new();
-        let has_shows = !plan.show_and_move.is_empty();
-        let has_hides = !plan.hides.is_empty();
+        let (has_shows, has_hides) = (!plan.show_and_move.is_empty(), !plan.hides.is_empty());
+        let gnome_counts = gnome_dispatch
+            .as_ref()
+            .map(|_| crate::loaded::DispatchCounts::from_plan(&plan));
         if !self.consume_minimized(&plan, &monitors, now_ms) {
-            self.skipped_wal(&plan, "minimize_failed");
+            let counts = gnome_counts.unwrap_or_default();
+            self.abort_early_dispatch(&plan, gnome_dispatch.take(), "minimize_failed", counts);
             return vec![Self::minimize_wal_failure(&plan)];
         }
-        let unhidden_handles = if packet.gnome_epoch.is_some() {
+        let gnome = packet.gnome_epoch.is_some();
+        let unhidden_handles = if gnome {
             Vec::new()
         } else {
             self.stage_shows(&mut plan)
         };
         let focus_lifetime = plan.focus_lifetime();
-
+        let staged_dispatch = Self::classify_gnome_dispatch(
+            gnome_dispatch.take(),
+            gnome_counts,
+            gnome,
+            packet.restore_only,
+        );
         let wal_cancelled = Arc::new(AtomicBool::new(false));
-        let mut wal_future = (has_hides && packet.gnome_epoch.is_none())
+        let mut wal_future = (has_hides && !gnome)
             .then(|| self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled)));
-
-        if has_shows && !self.dispatch_stage_a(&mut plan, packet.gnome_epoch, packet.restore_only) {
+        if has_shows
+            && !self.dispatch_stage_a(
+                &mut plan,
+                packet.gnome_epoch,
+                packet.restore_only,
+                staged_dispatch.show(),
+            )
+        {
             wal_cancelled.store(true, Ordering::Release);
-            // Only GNOME can refuse Stage A, before its writer is reserved.
-            // Use the same authority decision as the actual rejection event.
-            if let Some(epoch) = packet
-                .gnome_epoch
-                .filter(|_| has_hides && self.current_plan(plan.plan_id))
-            {
-                self.skipped_wal(&plan, "stage_a_rejected");
-                outcomes.push(ApplyOutcome::GnomeHideRejected {
-                    plan_id: plan.plan_id,
-                    epoch,
-                    cancelled_at_show: true,
-                });
-            } else {
-                self.skipped_wal(&plan, "superseded");
-            }
+            self.handle_stage_a_abort(&plan, packet.gnome_epoch, has_hides, &mut outcomes);
             return outcomes;
         }
-
         self.observe_show_return(wal_future.as_ref(), plan.plan_id, has_shows);
-        if has_hides && packet.gnome_epoch.is_some() {
+        if has_hides && gnome {
             wal_future = Some(self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled)));
         }
         if has_shows
@@ -1026,50 +1232,23 @@ impl PlanCoordinator {
         {
             tokio::time::sleep(self.config.arrival_barrier).await;
         }
-
-        // A superseded GNOME write still needs the serialized compensating
-        // prune below. finish_plan checks current authority independently.
-        let gnome = packet.gnome_epoch.is_some();
-        let superseded = !gnome && self.superseded(plan.plan_id);
-        let trace = wal_future.as_ref().and_then(|job| job.trace.clone());
-        let sample = wal_future.as_ref().and_then(|job| job.sample.clone());
-        let hides_allowed = self
-            .await_wal_stage_async(
-                wal_future,
-                &wal_cancelled,
-                superseded,
-                (plan.plan_id, plan.wal_seq, gnome),
-                &plan.recovery_entries,
-                &mut outcomes,
-            )
-            .await;
-
-        let wal_seq = plan.wal_seq;
-        let admitted = self.finish_plan(
+        let state = StagedPlanState {
             plan,
-            packet.gnome_epoch,
+            gnome_epoch: packet.gnome_epoch,
             focus_lifetime,
-            hides_allowed,
-            (trace.as_deref(), sample.as_deref()),
+            monitors,
+            now_ms,
+            unhidden_handles,
+            staged_dispatch,
+        };
+        self.await_wal_and_finish_plan(
+            stage_guard,
+            state,
+            wal_future,
+            &wal_cancelled,
             &mut outcomes,
-        );
-        if !admitted && hides_allowed && has_hides && packet.gnome_epoch.is_some() {
-            let this = self.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _guard = stage_guard;
-                this.rollback_unadmitted(wal_seq, monitors, now_ms);
-            })
-            .await;
-            return outcomes;
-        }
-        if !unhidden_handles.is_empty() && !self.shutting_down.load(Ordering::SeqCst) {
-            let this = Arc::clone(&self);
-            let _ = tokio::task::spawn_blocking(move || {
-                this.prune_handles_and_write(&unhidden_handles, wal_seq, monitors, now_ms);
-            })
-            .await;
-        }
-
+        )
+        .await;
         outcomes
     }
 
@@ -1089,21 +1268,37 @@ impl PlanCoordinator {
         gnome_epoch: Option<u64>,
         focus_lifetime: Option<[u32; 4]>,
         hides_allowed: bool,
-        (trace, sample): (Option<&timing::Attempt>, Option<&crate::loaded::Attempt>),
+        telemetry: FinishTelemetry<'_>,
         outcomes: &mut Vec<ApplyOutcome>,
     ) -> bool {
+        let FinishTelemetry {
+            trace,
+            sample,
+            hide_dispatch,
+        } = telemetry;
         let current = self.current_plan(plan.plan_id);
         let admitted = if !current {
+            if let Some(active) = hide_dispatch {
+                active.slot.finish_early("superseded", active.counts);
+            }
             false
         } else if let Some(epoch) = gnome_epoch {
             // A focus-only packet can succeed even after a WAL deadline.
             let has_authorized_hides = hides_allowed && !plan.hides.is_empty();
+            let active_hide_dispatch = if has_authorized_hides {
+                hide_dispatch
+            } else {
+                if let Some(active) = hide_dispatch {
+                    active.slot.finish_early("blocked_wal", active.counts);
+                }
+                None
+            };
             let admitted = self.dispatch_gnome_stage_b(
-                epoch,
-                plan.plan_id,
+                (epoch, plan.plan_id),
                 plan.hides,
                 plan.focus,
                 hides_allowed,
+                active_hide_dispatch,
                 outcomes,
             );
             if let Some(t) = trace.filter(|_| admitted && has_authorized_hides) {
@@ -1240,11 +1435,11 @@ impl PlanCoordinator {
 
     fn dispatch_gnome_stage_b(
         &self,
-        epoch: u64,
-        plan_id: u64,
+        (epoch, plan_id): (u64, u64),
         mut hides: Vec<aero_platform::WindowHideOp>,
         focus: Option<aero_platform::FocusOp>,
         authorized: bool,
+        hide_dispatch: Option<&ActiveGnomeDispatch>,
         outcomes: &mut Vec<ApplyOutcome>,
     ) -> bool {
         if !authorized {
@@ -1254,11 +1449,29 @@ impl PlanCoordinator {
             return true;
         }
         let generations: Vec<_> = hides.iter().map(|op| (op.handle, op.tx_gen)).collect();
+        let admit_called = AtomicBool::new(false);
+        let admit_ok = AtomicBool::new(false);
         let admitted = self
             .backend
             .dispatch_gnome_hide(epoch, plan_id, hides, focus, &|| {
-                self.admit_gnome(plan_id, epoch, &generations, false)
+                let ok = self.admit_gnome(plan_id, epoch, &generations, false);
+                if hide_dispatch.is_some() {
+                    admit_called.store(true, Ordering::Relaxed);
+                    admit_ok.store(ok, Ordering::Relaxed);
+                }
+                ok
             });
+        if let Some(active) = hide_dispatch {
+            let end = Instant::now();
+            let still_current = self.current_plan(plan_id);
+            let admit = crate::loaded::AdmitState {
+                called: admit_called.load(Ordering::Relaxed),
+                ok: admit_ok.load(Ordering::Relaxed),
+            };
+            active
+                .slot
+                .finish_return(active.counts, admit, admitted, still_current, end);
+        }
         if !admitted && !generations.is_empty() && self.current_plan(plan_id) {
             outcomes.push(ApplyOutcome::GnomeHideRejected {
                 plan_id,
