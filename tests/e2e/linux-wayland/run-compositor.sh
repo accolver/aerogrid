@@ -70,6 +70,7 @@ if [[ $# == 1 ]]; then
     exit
 fi
 [[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
+observer_first=0
 if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
     [[ ${AEROGRID_GESTURES:-0} == 0 ]]
     root=${XDG_RUNTIME_DIR%/run}
@@ -143,9 +144,10 @@ cp tests/e2e/linux-wayland/virtual-input.js "$observer/"
 cat > "$observer/metadata.json" <<'EOF'
 {"uuid":"observer@aerogrid.test","name":"AeroGrid test observer","description":"Observe fixture frames","shell-version":["46","47","48","49","50","51"]}
 EOF
-if [[ ${AEROGRID_GESTURES:-0} == 1 ]]; then
-    # Shell temporarily disables later extensions when removing an earlier
-    # one. Load the virtual seat owner first so it survives bridge disable.
+if [[ ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MODAL:-0} == 1 ]]; then
+    # Let Shell finish startup before installing the bridge's panel actor.
+    # Load the virtual seat owner first so it survives bridge disable.
+    observer_first=1
     gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test']"
 else
     gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
@@ -203,7 +205,7 @@ trap stop_compositor EXIT
 export WAYLAND_DISPLAY=aerogrid-test
 for ((i=0; i<200; i++)); do
     kill -0 "$shell_pid"
-    if [[ ${AEROGRID_GESTURES:-0} == 1 && -s $XDG_RUNTIME_DIR/frames.json && -z ${enabled:-} ]]; then
+    if [[ $observer_first == 1 && -s $XDG_RUNTIME_DIR/frames.json && -z ${enabled:-} ]]; then
         gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
         enabled=1
     fi
@@ -219,7 +221,19 @@ for ((i=0; i<200; i++)); do
     fi
     sleep 0.1
 done
-[[ ${exec_ready:-0} == 1 ]] || { echo 'Shell extensions did not become ready' >&2; exit 1; }
+if [[ ${exec_ready:-0} != 1 ]]; then
+    echo 'Shell extensions did not become ready' >&2
+    if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
+        if [[ -s $XDG_RUNTIME_DIR/modal-startup.json ]]; then
+            cat "$XDG_RUNTIME_DIR/modal-startup.json" >&2
+        fi
+        timeout 2 gdbus call --session --dest org.gnome.Shell \
+            --object-path /org/gnome/Shell \
+            --method org.gnome.Shell.Extensions.GetExtensionInfo observer@aerogrid.test \
+            | head -c 2048 >&2 || true
+    fi
+    exit 1
+fi
 if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
     /usr/bin/python3 -B tests/e2e/linux-wayland/modal.py "$shell_pid" "$bin"
     exit

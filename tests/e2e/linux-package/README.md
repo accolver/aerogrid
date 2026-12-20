@@ -17,6 +17,39 @@ alignment, a real Arch source checksum (currently `SKIP`), signed downloads,
 arm64 and desktop activation remain outside this smoke test. Distro images
 are digest-pinned; package managers install tools from current distro repos.
 
+## Release-only preflight (#201)
+
+Use a trusted full local clone and Python 3.11+. Before distribution, record
+the approved **full commit ID** independently. Confirm the published `v<V>`
+tag resolves to it (use the peeled commit for an annotated tag). Verify
+signatures per [TDD](../../../TDD.md) and obtain the **original** bytes from
+`https://github.com/accolver/aerogrid/archive/refs/tags/v<V>.tar.gz` (RPM
+`Source0` and Arch `source`). Never substitute a local repack or CI snapshot.
+
+From the repository root, set `commit` to that approved ID, `archive` to the
+download and `dist` to a separate, empty distribution directory:
+
+```bash
+set -euo pipefail
+digest=$(sha256sum < "$archive" | cut -d' ' -f1)
+git --no-replace-objects show "$commit:packaging/linux/PKGBUILD" |
+  sed "s/^sha256sums=('SKIP')$/sha256sums=('$digest')/" > "$dist/PKGBUILD"
+python3 tests/e2e/linux-package/release.py "$commit" "$archive" "$dist/PKGBUILD"
+```
+
+Ship the checked **external** recipe and regenerate `.SRCINFO` from it. The
+archived template cannot contain its own archive's hash. The gate checks the
+pinned workspace, lockfile, KWin and distribution versions, Debian suite and
+source declarations. It compares a single bounded gzip stream to Git's exact
+tar for that commit (including commit marker, prefix, modes and contents),
+without extracting files or running recipes. Investigate any format drift.
+The checksum covers the compressed download; recheck if GitHub regenerates it.
+Offline success cannot establish tag availability, download origin or signing.
+
+Run the offline controls independently with
+`python3 tests/e2e/linux-package/test_release.py`. These use disposable Git
+commits, no tags. The candidate builds above do not invoke the release gate.
+
 ## Local Debian lifecycle
 
 Run from the repository root on Debian as a **non-root** user. Requires the

@@ -42,7 +42,8 @@ This directory provides reproducible headless verification for `aero-backend-lin
    The lifecycle runs create two native top levels in one fixture process.
    Missing prerequisites or a bridge that fails to load fail the test.
 
-   `AEROGRID_MODAL=1` uses a separate observer and no client windows. It checks
+   The GNOME 46 and 48 desktop jobs run `AEROGRID_MODAL=1` in a separate
+   headless session with its own observer and no client windows. It checks
    Mutter's Alt+S registration, Shell modal depth and focused actor identity
    against the daemon's mode across extension disable/re-enable. A bare H
    must change modes after replay, and unbound Escape must restore a working
