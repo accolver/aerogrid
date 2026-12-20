@@ -65,7 +65,7 @@ def tiled(windows, area):
     )
 
 
-def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
+def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, last_mid_show=None):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
     def sample(name, read):
         try:
@@ -76,14 +76,24 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
             return "unreadable"
 
     def native(data):
-        return {
+        result = {
             "seq": int(data["seq"]),
             "windows": [
                 {"id": int(w["id"]), "frame": list(map(int, w["frame"])),
+                 **({"changes": int(w["changes"])} if "changes" in w else {}),
                  "minimized": w["minimized"] is True, "focused": w["focused"] is True}
                 for w in data["windows"] if w["pid"] == fixture_pid
             ],
         }
+        if cut := data.get("midShow"):
+            result["midShow"] = {
+                key: value for key, value in cut.items()
+                if key in ("id", "hide", "show", "connected", "disconnected", "armed",
+                           "armedUs", "firedUs", "timerRestored", "timerFailed")
+                and (value is None or isinstance(value, int))
+            }
+            result["midShow"]["owned"] = [int(i) for i in cut["owned"][:2]]
+        return result
 
     def journal(data):
         return {
@@ -108,6 +118,8 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
     # the failing observation separate and never use the queries as a probe.
     evidence = {key: int(value) for key, value in checkpoints.items()}
     evidence.update(capture())
+    if last_mid_show is not None:
+        evidence["last_mid_show"] = native(last_mid_show)
 
     def inspect(*args):
         return subprocess.check_output([cli, *args], timeout=1, text=True,
@@ -175,6 +187,7 @@ outer.bottom = 8
     fixture = None
     checkpoints = {}
     last_rehide_probe = None
+    last_mid_show = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
     try:
         if budget in ("loaded", "loaded-live"):
@@ -193,12 +206,15 @@ outer.bottom = 8
             return len(names) == 1 and names[0] != "Wayland Display"
 
         def snapshot():
+            nonlocal last_mid_show
             if kde:
                 lines = (work / "shell.log").read_text(errors="replace").splitlines()
                 data = json.loads(next(line.split("AG-FRAMES:", 1)[1] for line in reversed(lines)
                                        if "AG-FRAMES:" in line))
             else:
                 data = json.loads(report.read_text())
+                if not mac and os.getenv("AEROGRID_MID_SHOW") == "1":
+                    last_mid_show = data
             windows = [w for w in data["windows"] if w["pid"] == fixture.pid]
             if len(windows) != 2 or len({w["id"] for w in windows}) != 2:
                 return None
@@ -542,7 +558,7 @@ outer.bottom = 8
                 print("KWin failure capture unavailable:", type(error).__name__, file=sys.stderr)
         if not mac and not kde and fixture is not None:
             try:
-                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints)
+                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_mid_show)
             except Exception as error:
                 print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
         raise

@@ -82,7 +82,11 @@ if [[ $1 == gnome ]]; then
 if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
     bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
     grep -Fxq '                        this._recoverAllHiddenSync();' "$bridge"
-    sed -i 's/^                        this\._recoverAllHiddenSync();$/                        this._timerRestored = this._recoverAllHiddenSync();/' "$bridge"
+    sed -i '
+        /this\._disconnectRestoreTimer = GLib.timeout_add(/i\            this._armedUs = GLib.get_monotonic_time();
+        /^                        this\._recoverAllHiddenSync();$/i\                        this._firedUs = GLib.get_monotonic_time();
+        s/^                        this\._recoverAllHiddenSync();$/                        this._timerResult = this._recoverAllHiddenSync();/
+    ' "$bridge"
     cat tests/e2e/linux-wayland/mid-show.js >> "$bridge"
 fi
 if [[ ${AEROGRID_MINIMIZE_REFRESH:-0} == 1 ]]; then

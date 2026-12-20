@@ -23,7 +23,13 @@
                 connected: this._connection === stream,
                 disconnected: !this._connection && !this._destroyed,
                 armed: Boolean(this._disconnectRestoreTimer),
-                timerRestored: this._timerRestored ?? null,
+                armedUs: this._armedUs ?? null,
+                firedUs: this._firedUs ?? null,
+                // Older bridges return a count; #166 reports unresolved owners too.
+                timerRestored: typeof this._timerResult === 'number'
+                    ? this._timerResult : this._timerResult?.restored ?? null,
+                timerFailed: typeof this._timerResult === 'number'
+                    ? 0 : this._timerResult?.failed ?? null,
                 owned: [...this._hiddenByAerospace],
             });
         }

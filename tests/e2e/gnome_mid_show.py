@@ -70,8 +70,15 @@ def interrupt(before, manager, fixture, wal, snapshot, query, wait, children):
     def recovery(previous, fired):
         data = sample()
         cut = data["midShow"]
+        if fired and cut["firedUs"] is not None:
+            if cut["armedUs"] != previous["midShow"]["armedUs"]:
+                raise RuntimeError("disconnect timer replaced during recovery")
+            if cut["firedUs"] - cut["armedUs"] < 3_000_000:
+                raise RuntimeError("premature GNOME restoration before three-second grace")
         if (data["seq"] > previous["seq"] and cut["disconnected"]
                 and cut["show"] == pending["midShow"]["show"]
+                and cut["armedUs"] is not None and (cut["firedUs"] is not None) == fired
+                and cut["timerFailed"] == (0 if fired else None)
                 and cut["armed"] != fired and cut["timerRestored"] == (1 if fired else None)
                 and cut["owned"] == ([] if fired else [target["id"]])
                 and data["windows"][0]["minimized"] != fired):
@@ -87,6 +94,7 @@ def interrupt(before, manager, fixture, wal, snapshot, query, wait, children):
         "hide": hide, "show": pending["midShow"]["show"], "wal_seq": journal["wal_seq"],
         "retained_handle": entries[0]["handle"], "control": control["id"],
         "timer_restored": restored["midShow"]["timerRestored"],
+        "grace_us": restored["midShow"]["firedUs"] - armed["midShow"]["armedUs"],
         "control_changes": restored["windows"][1]["changes"] - changes,
         "seq": [d["seq"] for d in (initial, pending, armed, restored)],
         "frames": [w["frame"] for w in restored["windows"]],

@@ -81,6 +81,14 @@ jobs:
           export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics/wal-collision"
           mkdir -p "$AEROGRID_DIAGNOSTICS"
           AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+      - name: Verify GNOME recovery after SIGKILL before native show
+        if: matrix.desktop == 'gnome'
+        run: |
+          python3 -B tests/e2e/test_gnome_mid_show.py
+          cargo build --release --locked --bin aerospaced --bin aerospace
+          export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics/mid-show"
+          mkdir -p "$AEROGRID_DIAGNOSTICS"
+          AEROGRID_MID_SHOW=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
       - name: Check KWin failure evidence against recorded observer data
         if: matrix.desktop == 'kde'
         run: python3 -B tests/e2e/test_kwin_failure.py
