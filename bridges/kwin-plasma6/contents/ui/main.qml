@@ -1236,24 +1236,26 @@ Item {
                 || (saved && saved !== captured.saved)) return;
 
         // A disabled reconnect can request proof for an already visible client.
-        if (!root.wmActive && !op.unhide && !saved && !registration.repair) return;
+        if (!root.wmActive && !op.unhide) return;
         const position = root.wmActive || Boolean(saved);
         const move = position && !op.is_native_fullscreen && win.moveable;
         const resize = move && win.resizeable;
-        if (!batchLive() || (move && (win.fullScreen || win.move || win.resize))) return;
+        if (!batchLive() || (move && (win.fullScreen || win.move || win.resize)
+                && !(op.unhide && (saved || registration.repair)))) return;
         // Only accepted operations supersede the caller, even on same-gen replay.
         const attempt = {};
         registration.attempt = attempt;
         const live = generation => batchLive() && registration.live
             && registration.attempt === attempt && registration.txGen === generation
             && root.windowSignals[id] === registration && root.trackedWindows[id] === win
-            && !win.deleted
+            && !win.deleted;
+        const authorized = generation => live(generation) && !root.hiddenSavedFlags[id]
+            && !registration.repair && !registration.releasing
             && (!move || (win.moveable && !win.fullScreen && !win.move && !win.resize))
             && (!resize || win.resizeable);
-        const authorized = generation => live(generation) && !root.hiddenSavedFlags[id];
         const current = generation => {
-            if (!authorized(generation)) return false;
-            if (!win.minimized) return true;
+            if (!live(generation) || root.hiddenSavedFlags[id]) return false;
+            if (!win.minimized) return authorized(generation);
             // Publish even a delayed user minimize before a restore can coalesce it.
             registration.observeMinimized();
             return false;
@@ -1261,10 +1263,14 @@ Item {
         if (!live(previous)) return;
         if (saved) {
             root.restoreOwned(win, id, () => live(previous));
-        } else if (registration.repair && !registration.releasing) {
-            root.releaseHide(win, id, false, () => live(previous));
+        } else if (registration.releasing) {
+            // The outer repair owns the remaining writes. Record supersession
+            // without positioning or certifying a partly repaired window.
+            registration.txGen = op.tx_gen;
+            return;
+        } else if (registration.repair) {
+            root.releaseHide(win, id);
         }
-        if (registration.repair && !registration.releasing) return;
         if (!current(previous)) return;
         if (position) root.pinWindowToDesktop0(win);
         if (!current(previous)) return;
@@ -1360,9 +1366,15 @@ Item {
                     root.latestFocusGen = focus.focus_gen;
                 }
                 const hides = Array.isArray(cmd.hides) ? cmd.hides : [];
-                const targets = hides.map(h => root.windowSignals[h.internal_id]);
+                const batchLive = () => script.live && root.lifetime === script
+                    && focusFloor === root.snapshotFloor && epoch === root.daemonEpoch
+                    && fence === root.focusFence && root.wmActive;
+                const targets = hides.map(h => {
+                    const registration = root.windowSignals[h.internal_id];
+                    return { registration, attempt: registration && registration.attempt };
+                });
                 for (let i = 0; i < hides.length; i++) {
-                    if (!script.live || focusFloor !== root.snapshotFloor || epoch !== root.daemonEpoch) break;
+                    if (!batchLive()) break;
                     const h = hides[i];
                     const win = root.trackedWindows[h.internal_id];
                     if (!win || win.deleted) {
@@ -1373,8 +1385,9 @@ Item {
                         });
                         continue;
                     }
-                    const registration = targets[i];
+                    const registration = targets[i].registration;
                     if (!registration || !registration.live || registration.txGen > h.tx_gen
+                            || registration.attempt !== targets[i].attempt
                             || root.windowSignals[h.internal_id] !== registration) continue;
                     // Even a native minimize supersedes the previous move.
                     const attempt = {};
@@ -1407,12 +1420,10 @@ Item {
                             skipPager: Boolean(flags.skipPager)
                         };
                     }
-                    const lifetime = root.lifetime;
                     const saved = root.hiddenSavedFlags[h.internal_id];
                     // Native setters may synchronously release or replace the hide.
                     // The final minimized bit alone cannot prove ownership.
-                    const ownsHide = () => lifetime.live && registration.live
-                        && focusFloor === root.snapshotFloor && epoch === root.daemonEpoch
+                    const ownsHide = () => batchLive() && registration.live
                         && root.windowSignals[h.internal_id] === registration
                         && root.trackedWindows[h.internal_id] === win
                         && registration.attempt === attempt

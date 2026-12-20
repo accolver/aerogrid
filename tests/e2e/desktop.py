@@ -646,7 +646,7 @@ outer.bottom = 8
                 (work / "budget-native.json").write_bytes(report.read_bytes())
         # Mid-show cuts retain shell.log and the WAL; don't issue diagnostic
         # CLI commands after the workspace return or daemon death.
-        if kde and fixture is not None and not mid_show:
+        if kde and fixture is not None and not mid_show and os.environ.get("AEROGRID_KWIN_REPLACEMENT") != "1":
             try:
                 from kwin_failure import save_kwin_failure
                 save_kwin_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_rehide_probe)

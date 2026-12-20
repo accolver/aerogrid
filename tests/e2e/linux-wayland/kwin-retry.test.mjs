@@ -213,6 +213,7 @@ test('KWin stale recovery cannot release or certify a sibling re-hidden at the s
             if (reset !== 'epoch') root.snapshotFloor++;
             if (reset !== 'floor') root.daemonEpoch++;
             for (const registration of Object.values(root.windowSignals)) registration.txGen = 0;
+            root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
             hide('b');
         };
         root.executeCommand({type: 'RestoreAll', token: 42});
@@ -237,6 +238,7 @@ test('KWin shutdown repair cannot release a newer sibling hide', () => {
         set(value) {
             if (blocked) throw Error('refused');
             skip = value;
+            root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
             root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'b', tx_gen: 3}]});
         },
     });
@@ -520,6 +522,7 @@ test('KWin recovery cannot restore a successor installed while processing an ear
         delete root.trackedWindows.b;
         delete root.hiddenSavedFlags.b;
         successor = track('b');
+        root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
         hide('b');
     };
     root.executeCommand({type: 'RestoreAll', token: 44});
@@ -542,6 +545,7 @@ test('KWin failed recovery cannot overwrite a newer hide during manual flag rest
             taskbar = value;
             if (!once) return;
             once = false;
+            root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
             root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
         },
     });
@@ -565,7 +569,7 @@ test('KWin newer show during successful recovery keeps its generation and finish
         set(value) {
             taskbar = value;
             if (!value) root.executeCommand({type: 'ShowAndMove', ops: [
-                {internal_id: 'a', tx_gen: next, is_native_fullscreen: true},
+                {internal_id: 'a', tx_gen: next, unhide: true, is_native_fullscreen: true},
             ]});
         },
     });
@@ -574,9 +578,10 @@ test('KWin newer show during successful recovery keeps its generation and finish
     assert.equal(root.windowSignals.a.txGen, 2);
     assert.deepEqual(structuredClone(events.at(-1)), {type: 'RestoreSummary', token: 46, restored: 1, failed: 0, releases: {a: 1}});
     next = 5;
+    root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
     root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
     events.length = 0;
-    root.executeCommand({type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 4, is_native_fullscreen: true}]});
+    root.executeCommand({type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 4, unhide: true, is_native_fullscreen: true}]});
     assert.deepEqual(events.filter(e => e.type === 'FrameApplied').map(e => e.tx_gen), [5]);
     assert.equal(root.windowSignals.a.txGen, 5);
 });
@@ -1268,6 +1273,88 @@ function stagingFixture(customScreens) {
         activeWrites: () => activeWrites,
     };
 }
+
+for (const fault of ['show', 'minimize']) {
+    test(`KWin repair completes across a nested ${fault} without moving dirty frames`, () => {
+        const fx = stagingFixture();
+        const a = fx.managed('a');
+        a.skipPager = false;
+        fx.hide('a');
+        a.onSkipTaskbar = () => { throw Error('interrupted'); };
+        fx.show('a');
+        fx.resetTrace(a);
+        const move = tx_gen => fx.move([{internal_id: 'a', tx_gen, unhide: true, target_rect: T_RED}]);
+        a.onSkipSwitcher = () => {
+            if (fault === 'show') move(4);
+            else {
+                a.delay = true;
+                a.minimized = true;
+            }
+        };
+        move(3);
+        assert.deepEqual(a.writes, []);
+        assert.deepEqual(fx.applied('a'), []);
+        assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false]);
+        assert.equal(fx.root.outstandingRestores(), 0);
+        assert.deepEqual(fx.events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized),
+            fault === 'minimize' ? [true] : []);
+    });
+}
+
+test('KWin movement permission cannot strand an owned release', () => {
+    for (const fault of ['alreadyFullscreen', 'fullScreen', 'moveable', 'resizeable', 'move', 'resize']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a');
+        fx.hide('a');
+        if (fault === 'alreadyFullscreen') a.fullScreen = true;
+        else a.onMinimized = () => { a[fault] = !a[fault]; };
+        fx.move([{internal_id: 'a', tx_gen: 2, unhide: true, target_rect: T_RED}]);
+        assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher], [false, false, false], fault);
+        assert.equal(fx.root.outstandingRestores(), 0, fault);
+        assert.deepEqual(a.writes, [], fault);
+        assert.deepEqual(fx.applied('a'), [], fault);
+    }
+});
+
+test('KWin hide batches cannot outlive recovery or supersede a same-generation sibling move', () => {
+    for (const fault of ['restore', 'disable', 'sibling']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a'), b = fx.managed('b');
+        a.onMinimized = value => {
+            if (!value) return;
+            if (fault === 'restore') fx.root.executeCommand({type: 'RestoreAll', token: 19});
+            if (fault === 'disable') fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+            if (fault === 'sibling') fx.move([{internal_id: 'b', tx_gen: 1, target_rect: T_RED}]);
+        };
+        fx.hide('a', 'b');
+        assert.equal(b.minimized, false, fault);
+        assert.equal(fx.root.hiddenSavedFlags.b, undefined, fault);
+        assert.deepEqual(fx.events.filter(e => e.type === 'WindowHidden').map(e => e.internal_id),
+            fault === 'sibling' ? ['a'] : [], fault);
+    }
+});
+
+test('KWin disabled ordinary move cannot release an owned hide', () => {
+    const fx = stagingFixture();
+    const a = fx.managed('a');
+    fx.hide('a');
+    fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+    fx.resetTrace(a);
+    fx.move([{internal_id: 'a', tx_gen: 2, unhide: false, target_rect: T_RED}]);
+    assert.equal(a.minimized, true);
+    assert.deepEqual(a.trace, []);
+    assert.deepEqual(fx.applied('a'), []);
+});
+
+test('KWin disabled bridge rejects stale hide commands after terminal restore', () => {
+    const fx = stagingFixture();
+    const a = fx.managed('a');
+    fx.root.executeCommand({type: 'RestoreAll', token: 18});
+    fx.resetTrace(a);
+    fx.hide('a');
+    assert.deepEqual(a.trace, []);
+    assert.equal(fx.root.outstandingRestores(), 0);
+});
 
 test('KWin interrupted flag repair cannot start a cross-output move or certify release', () => {
     const fx = stagingFixture();
@@ -1964,7 +2051,11 @@ for (const boundary of ['refused', 'restore', 'sibling']) {
         target.skipPager = false;
         fx.hide(...(target === a ? ['a'] : ['a', 'b']));
         fx.resetTrace(a, target);
-        const replay = value => { if (!value) fx.hide(target.internalId); };
+        const replay = value => {
+            if (value) return;
+            fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
+            fx.hide(target.internalId);
+        };
         if (boundary === 'refused') {
             a.refuse = true;
             a.onSkipTaskbar = replay;
