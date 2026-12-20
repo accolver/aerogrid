@@ -45,6 +45,11 @@
 
 ### 1.3 Upstream AeroSpace Practices Preserved vs. Intentional Divergence Allowlist
 
+**Private GNOME L5 diagnostics (#92, §6.2).** Only under explicit daemon
+opt-in, bare `debug-windows` returns local WAL timings instead of inspecting
+the focused client. This works without a responsive bridge or focused window
+and avoids retrieving client data. Explicit `--window-id` retains its meaning.
+
 **macOS built-in display parking trial (#8, §7.3.4).** In disposable
 Aqua only, `AEROGRID_EXPERIMENTAL_RESIZE_PARK=1` enables a position-only
 parking exception for previously laid out, managed external tiles too
@@ -638,6 +643,17 @@ and `wait` for acknowledgement delay. `None` means not observed; a late
 rename cannot change a deadline verdict. `hide_dispatch` marks Stage B hide
 submission, not native completion. The Brain only reads a nonblocking snapshot
 on request. These measurements do not participate in scheduling or recovery.
+
+**GNOME WAL diagnostics (#92).** The private L5 trace opts the GNOME daemon
+into `AEROGRID_GNOME_WAL_TIMINGS=1`. Bare `debug-windows` snapshots the last
+six submitted async writes locally before any RPC or layout flush, returning
+`gnome_wal_us` with the same offsets but no target membership. Plans stopped
+before WAL submission (e.g. Stage A rejection) are absent. Stamp `hide_dispatch` only after
+backend admission of nonempty WAL-authorized hides. Neither a focus-only
+success nor late publication counts. This is not evidence of native delivery.
+An absent stamp alone cannot distinguish rejection from supersession or a
+pending dispatch. Freeze failure observations before querying; retain only validated timing
+lines and correlate by WAL sequence, not the compositor's clock.
 
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 

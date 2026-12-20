@@ -124,11 +124,24 @@ This directory provides reproducible headless verification for `aero-backend-lin
    or `AEROGRID_GNOME_TRACE=keep` with an existing `AEROGRID_DIAGNOSTICS`
    directory to retain the live trace on success.
 
+   The private trace also sets `AEROGRID_GNOME_WAL_TIMINGS=1` on the GNOME
+   daemon outside budget runs. After freezing native, journal and bridge
+   evidence, the first query (bare `debug-windows`) reads a local snapshot
+   without asking Shell for client details. `failure.json` stores only
+   validated `wal_timings` lines (up to six; `[]` if unavailable). Match
+   `seq` to each warning, including both the original attempt and retry.
+   Offsets are microseconds from each submission, not Shell timestamps.
+   Compare `queue` (worker entry), `locked`, `rename`/`renamed` and `returned`
+   with `wait` and `verdict`. A return before the deadline verdict can indicate
+   delayed acknowledgement; a later rename does not authorize a hide.
+   `hide_dispatch` means admitted, not delivered. See TDD §6.2.
+
    The separate Ubuntu GTK collision step reserves `.recovery.json.tmp.<daemon_pid>.3`
    before re-enabling the bridge. The observer pairs `wal-warning.json` with
    `frames.json` by sample sequence. A fresh sample must show the file-exists
    warning for the failed write and both clients hidden under the retry WAL
-   before any CLI probe. This demonstrates a failure mechanism, not the hosted cause
+   before any CLI probe. The trace then checks the failed and admitted sequences
+   in the timing snapshot. This demonstrates a failure mechanism, not the hosted cause
    (#92). A late write after timeout can also publish entries without a hide.
 
 4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):

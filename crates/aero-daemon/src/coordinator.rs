@@ -163,15 +163,21 @@ impl PlanCoordinator {
     }
 
     #[must_use]
-    pub fn with_x11_wal_timings(mut self) -> Self {
+    pub fn with_wal_timings(mut self) -> Self {
         self.timings = Some(timing::History::default());
         self
     }
 
     pub(crate) fn append_wal_timings(&self, handle: PlatformWindowHandle, out: &mut String) {
         if let Some(history) = &self.timings {
-            history.append(handle, out);
+            history.append(Some(handle), out);
         }
+    }
+
+    pub(crate) fn gnome_wal_timings(&self) -> Option<String> {
+        let mut snapshot = String::new();
+        self.timings.as_ref()?.append(None, &mut snapshot);
+        Some(snapshot)
     }
 
     /// Records the newest `plan_id` immediately on submission so any older in-flight async plan
@@ -1057,14 +1063,20 @@ impl PlanCoordinator {
         let admitted = if !self.current_plan(plan.plan_id) {
             false
         } else if let Some(epoch) = gnome_epoch {
-            self.dispatch_gnome_stage_b(
+            // A focus-only packet can succeed even after a WAL deadline.
+            let has_authorized_hides = hides_allowed && !plan.hides.is_empty();
+            let admitted = self.dispatch_gnome_stage_b(
                 epoch,
                 plan.plan_id,
                 plan.hides,
                 plan.focus,
                 hides_allowed,
                 outcomes,
-            )
+            );
+            if let Some(t) = trace.filter(|_| admitted && has_authorized_hides) {
+                let _ = t.dispatch.set(Instant::now());
+            }
+            admitted
         } else {
             if let Some(t) = trace.filter(|_| hides_allowed) {
                 let _ = t.dispatch.set(Instant::now());
@@ -1115,9 +1127,6 @@ impl PlanCoordinator {
         let wal = Arc::clone(&self.wal);
         let trace = self.timings.as_ref().and_then(|h| h.begin(plan));
         let worker = trace.clone();
-        if let Some(t) = &trace {
-            let _ = t.submitted.set(Instant::now());
-        }
         let handle = tokio::task::spawn_blocking(move || {
             if let Some(t) = &worker {
                 let _ = t.worker.set(Instant::now());

@@ -1114,6 +1114,12 @@ impl DaemonBrain {
                 ok_outcome(lines.join("\n"))
             }
             CmdArgs::DebugWindows { window_id } => {
+                // Private L5 capture must work even with no focus or a wedged bridge.
+                if window_id.is_none() && self.async_gnome() {
+                    if let Some(snapshot) = self.coordinator.gnome_wal_timings() {
+                        return ok_outcome(snapshot);
+                    }
+                }
                 let wk = match self.resolve_optional_window(*window_id, tx) {
                     Ok(Some(wk)) => wk,
                     Ok(None) => {

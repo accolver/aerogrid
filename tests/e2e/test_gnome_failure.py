@@ -82,6 +82,38 @@ class GestureFailure(unittest.TestCase):
         self.assertEqual(report["native"], "oversize")
         self.assertEqual(report["journal"]["wal_seq"], 5)
 
+    def test_deadlines_after_publication_are_separate_from_frozen_evidence(self):
+        rows = [
+            f'gnome_wal_us: plan={seq + 10} seq={seq} queue=Some(1) '
+            'locked=Some(2) rename=Some(51000) renamed=Some((52000, true)) '
+            'returned=Some((53000, "ok")) wait=Some(3) verdict=Some((50500, "deadline")) '
+            'hide_dispatch=None'
+            for seq in (4, 5)
+        ]
+        cli = self.work / "cli"
+        cli.write_text("""#!/bin/sh
+case "$1" in
+  list-windows) echo '17|1|h_tiles' ;;
+  list-workspaces) echo 2 ;;
+  debug-windows)
+    test "$#" = 1 || exit 1
+    rm -f "$(dirname "$0")/recovery.json"
+    cat <<'END'
+""" + "\n".join(rows) + "\nEND\nesac\n")
+        cli.chmod(0o700)
+        (self.work / "recovery.json").write_text(json.dumps(dict(wal_seq=5, daemon_pid=43, entries=[])))
+        desktop.save_gnome_failure(self.work, cli, 42, 43, {}, timings=True)
+        text = (self.work / "failure.json").read_text()
+        self.assertNotIn("private", text)
+        evidence = json.loads(text)
+        self.assertEqual(evidence["journal"]["wal_seq"], 5)
+        self.assertEqual(evidence["after_queries"]["journal"], "missing")
+        self.assertEqual(evidence["wal_timings"], rows)
+        for bad in ("private\n" + rows[0], rows[0] + " private", rows[0].replace("ok", "private"),
+                    rows[0].replace("Some(1)", "Some(" + "1" * 100 + ")"),
+                    "\n".join(rows * 4), "x" * 65537 + "\n" + rows[0]):
+            self.assertFalse(desktop.gnome_wal_lines(bad))
+
 
 if __name__ == "__main__":
     unittest.main()

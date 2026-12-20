@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -123,7 +124,39 @@ def rehide_trace(work):
         return "unreadable"
 
 
-def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None):
+def gnome_wal_lines(text):
+    """Accept only complete daemon timing snapshots, never general debug output."""
+    if len(text) > 4096:
+        return []
+    lines = text.strip("\n").split("\n")
+    if len(lines) > 6:
+        return []
+    number = r"[0-9]{1,20}"
+    stamp = rf"(?:None|Some\({number}\))"
+
+    def result(values):
+        return rf"(?:None|Some\(\({number}, (?:{values})\)\))"
+
+    writer = result('"ok"|"cancelled"|"prepare_error"|"write_error"')
+    verdict = result('"ack"|"superseded"|"write_error"|"join_error"|"deadline"')
+    row = re.compile(
+        rf"gnome_wal_us: plan={number} seq={number} queue={stamp} locked={stamp} "
+        rf"rename={stamp} renamed={result('true|false')} returned={writer} "
+        rf"wait={stamp} verdict={verdict} hide_dispatch={stamp}"
+    )
+    return lines if all(row.fullmatch(line) for line in lines) else []
+
+
+def gnome_wal_snapshot(cli):
+    try:
+        text = subprocess.check_output([cli, "debug-windows"], timeout=1, text=True,
+                                       stderr=subprocess.DEVNULL)
+        return gnome_wal_lines(text)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return []
+
+
+def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None, *, timings=False):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
     def sample(name, read):
         try:
@@ -178,6 +211,9 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
     evidence.update(capture())
     evidence["bridge"] = rehide_trace(work)
     (work / "failure.json").write_text(json.dumps(evidence))
+    if timings:
+        evidence["wal_timings"] = gnome_wal_snapshot(cli)
+        (work / "failure.json").write_text(json.dumps(evidence))
 
     def inspect(*args):
         return subprocess.check_output([cli, *args], timeout=1, text=True,
@@ -247,6 +283,8 @@ outer.bottom = 8
     gesture = {}
     last_rehide_probe = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
+    timings = (not mac and not kde and budget in (None, "0")
+               and os.getenv("AEROGRID_GNOME_TRACE") != "0")
     try:
         if budget in ("loaded", "loaded-live"):
             from wayland_budgets import adopt, launch, measure
@@ -256,7 +294,9 @@ outer.bottom = 8
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
         else:
-            manager = subprocess.Popen(args)
+            env = os.environ.copy()
+            env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
+            manager = subprocess.Popen(args, env=env)
         children.append(manager)
 
         def connected():
@@ -553,6 +593,16 @@ outer.bottom = 8
 
                     parked = wait("GNOME WAL collision and fresh native re-hide without CLI probes",
                                   collision_confirmed, children)
+                    if timings:
+                        rows = gnome_wal_snapshot(cli)
+                        if not (any(f" seq={visible_seq + 2} " in row
+                                    and row.endswith('"write_error")) hide_dispatch=None')
+                                    for row in rows)
+                                and any(f" seq={visible_seq + 3} " in row
+                                        and re.search(r"renamed=Some\(\([0-9]+, true\)\)", row)
+                                        and '"ack")) hide_dispatch=Some(' in row for row in rows)):
+                            raise RuntimeError("missing GNOME WAL collision/retry timing evidence")
+                        print("PASS: GNOME WAL collision and retry timings", *rows, sep="\n")
 
             switch("1")
             shown = wait("same frames, flags and native focus after unhide", visible, children)
@@ -621,7 +671,8 @@ outer.bottom = 8
                 print("KWin failure capture unavailable:", type(error).__name__, file=sys.stderr)
         if not mac and not kde and fixture is not None:
             try:
-                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints, gesture)
+                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints, gesture,
+                                   timings=timings)
             except Exception as error:
                 print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
         raise
