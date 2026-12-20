@@ -99,6 +99,8 @@ async fn run_exec_worker(
 ) {
     let rt_handle = tokio::runtime::Handle::current();
     let mut reapers: JoinSet<()> = JoinSet::new();
+    #[cfg(all(test, unix))]
+    let mut generation = 0_u64;
 
     loop {
         tokio::select! {
@@ -115,17 +117,43 @@ async fn run_exec_worker(
                     spawn_exec_job(&job)
                 })
                 .await;
-                #[cfg(all(test, unix))]
-                state_tx.send_replace(match &spawn_res {
-                    Ok(Ok(child)) => format!("spawned pid={:?}", child.id()),
-                    Ok(Err(e)) => format!("spawn failed: {:?} errno={:?}", e.kind(), e.raw_os_error()),
-                    Err(e) => format!("spawn task failed: panic={}", e.is_panic()),
-                });
                 match spawn_res {
                     Ok(Ok(mut child)) => {
+                        // Closing the queue may abort the reaper before its first poll.
+                        // Snapshot once without delaying shutdown or retaining the child.
+                        #[cfg(all(test, unix))]
+                        let snapshot = {
+                            let pid = child.id();
+                            let status = match child.try_wait() {
+                                Ok(Some(status)) => status.to_string(),
+                                Ok(None) => "pending".to_owned(),
+                                Err(e) => format!("error {:?}", e.kind()),
+                            };
+                            generation = generation.wrapping_add(1);
+                            let message = format!("job={generation}; spawned pid={pid:?}; handoff={status}");
+                            state_tx.send_replace(message.clone());
+                            message
+                        };
                         if reapers.len() < MAX_TRACKED_CHILDREN {
+                            #[cfg(all(test, unix))]
+                            let observation = state_tx.clone();
                             reapers.spawn(async move {
+                                #[cfg(not(all(test, unix)))]
                                 let _ = child.wait().await;
+                                #[cfg(all(test, unix))]
+                                {
+                                    let status = match child.wait().await {
+                                        Ok(status) => status.to_string(),
+                                        Err(e) => format!("error {:?}", e.kind()),
+                                    };
+                                    observation.send_if_modified(|current| {
+                                        if *current != snapshot {
+                                            return false;
+                                        }
+                                        *current = format!("{snapshot}; reaped={status}");
+                                        true
+                                    });
+                                }
                             });
                         } else {
                             // `kill_on_drop(false)` keeps the user process alive while Tokio's
@@ -134,9 +162,13 @@ async fn run_exec_worker(
                         }
                     }
                     Ok(Err(err)) => {
+                        #[cfg(all(test, unix))]
+                        state_tx.send_replace(format!("spawn failed: {:?} errno={:?}", err.kind(), err.raw_os_error()));
                         eprintln!("WARN: failed to spawn exec job: {err}");
                     }
                     Err(err) => {
+                        #[cfg(all(test, unix))]
+                        state_tx.send_replace(format!("spawn task failed: panic={}", err.is_panic()));
                         eprintln!("WARN: exec spawn task failed: {err}");
                     }
                 }
@@ -346,6 +378,34 @@ mod tests {
                 pwn_file.display(),
                 canonical_home.display()
             )
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_dispatcher_reports_reaped_exit_status() {
+        let dispatcher = ExecDispatcher::spawn();
+        let mut state = dispatcher.spawn_state.clone();
+        dispatcher.try_dispatch(PendingExecJob::ShellScript {
+            shell: vec!["/bin/sh".to_owned(), "-c".to_owned()],
+            script: "exit 17".to_owned(),
+            env: BTreeMap::new(),
+        });
+        let observed = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.wait_for(|s| s.contains("; reaped=")),
+        )
+        .await;
+        let Ok(Ok(result)) = observed else {
+            panic!(
+                "missing child exit status: {}",
+                dispatcher.spawn_state.borrow().as_str()
+            );
+        };
+        assert!(
+            result.ends_with("; reaped=exit status: 17"),
+            "{}",
+            result.as_str()
         );
     }
 
