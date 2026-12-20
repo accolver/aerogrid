@@ -221,11 +221,17 @@ impl L4Harness {
         let backend = Arc::new(MockPlatformBackend::new(profile.default_capabilities()));
         let transport = transport.unwrap_or_else(|| backend.clone());
         let wal = Arc::new(FaultWalWriter::new());
-        let coordinator = Arc::new(PlanCoordinator::new(
+        let trace = writer.is_some() && profile == TargetProfile::LinuxX11;
+        let coordinator = PlanCoordinator::new(
             transport.clone(),
             writer.unwrap_or_else(|| wal.clone()),
             PlanCoordinatorConfig::default(),
-        ));
+        );
+        let coordinator = Arc::new(if trace {
+            coordinator.with_x11_wal_timings()
+        } else {
+            coordinator
+        });
         let hub = SubscriberHub::new();
         let brain = DaemonBrain::new(
             BrainConfig {
@@ -1181,7 +1187,14 @@ fn delayed_ack_harness(
     }
     impl WalWriter for DelayedAck {
         fn write_wal(&self, doc: &WalDocument) -> std::io::Result<()> {
-            self.disk.write_wal(doc)?;
+            self.write_observed(doc, &aero_daemon::wal::WalPublication::default())
+        }
+        fn write_observed(
+            &self,
+            doc: &WalDocument,
+            trace: &aero_daemon::wal::WalPublication,
+        ) -> std::io::Result<()> {
+            self.disk.write_observed(doc, trace)?;
             if doc.payload.wal_seq == 2 {
                 assert!(!self.panic_on_retry, "injected writer panic after rename");
                 self.published.send(()).unwrap_or_else(|e| panic!("{e}"));
@@ -1336,6 +1349,56 @@ async fn x11_late_wal_ack_after_collision_requires_fresh_authorization() {
     assert!(h.backend.is_hidden(tile));
     assert_eq!(doc().wal_seq, 3);
     assert_eq!(doc().entries, h.coordinator.current_recovery_entries());
+    assert_late_ack_trace(&mut h);
+}
+
+fn assert_late_ack_trace(h: &mut L4Harness) {
+    let window = h.run_ipc_sync(&["list-windows", "--all", "--format", "%{window-id}"]);
+    let id = h.send_ipc(&["debug-windows", "--window-id", window.stdout.trim()]);
+    let token = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .find_map(|d| match d {
+            MockDispatch::DumpDebugInfo {
+                token,
+                handle: PlatformWindowHandle(10),
+            } => Some(token),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing X11 debug request"));
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token,
+        result: Ok(RpcPayload::WindowDebugInfo(String::new())),
+        at,
+    });
+    h.brain.drain_all(at);
+    let reply = h
+        .brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == id)
+        .unwrap_or_else(|| panic!("missing debug reply"));
+    assert!(
+        reply
+            .answer
+            .stdout
+            .lines()
+            .any(|l| l.contains("seq=2 in_first32=true")
+                && l.contains("renamed=Some((")
+                && l.contains("\"deadline\"")
+                && l.contains("hide_dispatch=None"))
+    );
+    assert!(
+        reply
+            .answer
+            .stdout
+            .lines()
+            .any(|l| l.contains("seq=3 in_first32=true")
+                && l.contains("\"ack\"")
+                && l.contains("hide_dispatch=Some("))
+    );
 }
 
 #[tokio::test]

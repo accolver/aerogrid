@@ -220,6 +220,7 @@ fn spawn_with_stderr(
         cfg.to_str().unwrap_or_default(),
     ])
     .args(extra_args)
+    .env("AEROGRID_X11_WAL_TIMINGS", "1")
     .stdout(Stdio::null())
     .stderr(stderr);
     let child = match cmd.spawn() {
@@ -1701,7 +1702,15 @@ async fn x11_fullscreen_recovers_after_first_wal_write_collision() {
             assert!(
                 (trace.contains("hide_result=unmapped")
                     || trace.contains("hide_result=already-hidden"))
-                    && trace.contains("x11_last_wal_error:"),
+                    && trace.contains("x11_last_wal_error:")
+                    && trace
+                        .lines()
+                        .any(|l| l.contains("renamed=None") && l.contains("write_error"))
+                    && trace.lines().any(|l| l.contains("queue=Some(")
+                        && l.contains("renamed=Some((")
+                        && l.contains("true))")
+                        && l.contains("\"ack\"")
+                        && l.contains("hide_dispatch=Some(")),
                 "{trace}"
             );
         }
@@ -1906,29 +1915,56 @@ async fn x11_crash_before_remap_preserves_control() {
 }
 
 fn hide_trace(sock: &Path, title: &str) -> String {
-    let result = ipc_cmd(
-        sock,
-        &[
-            "list-windows",
-            "--all",
-            "--format",
-            "%{window-id} %{window-title}",
-        ],
-    );
+    let mut config = IpcClientConfig::new(sock.to_owned());
+    config.io_timeout = Duration::from_millis(500);
+    let client = IpcClient::new(config);
+    let query = |args: &[&str]| {
+        client.send_request(&ClientRequest::new(
+            args.iter().map(|s| (*s).to_owned()).collect(),
+            String::new(),
+            None,
+            None,
+        ))
+    };
+    let Ok(result) = query(&[
+        "list-windows",
+        "--all",
+        "--format",
+        "%{window-id} %{window-title}",
+    ]) else {
+        return format!("list unavailable for {title}");
+    };
     let Some((id, _)) = result
         .stdout
         .lines()
         .filter_map(|l| l.split_once(' '))
         .find(|(_, t)| *t == title)
     else {
-        return format!("missing {title}: {result:?}");
+        return format!("missing {title}");
     };
-    let result = ipc_cmd(sock, &["debug-windows", "--window-id", id]);
-    if result.exit_code == 0 {
-        result.stdout
-    } else {
-        result.stderr
-    }
+    let Ok(result) = query(&["debug-windows", "--window-id", id]) else {
+        return format!("debug unavailable for {title}");
+    };
+    result
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with("x11_"))
+        .take(10)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn pair_evidence(conn: &RustConnection, sock: &Path, wal: &Path, a: Window, b: Window) -> String {
+    let maps = [a, b].map(|w| {
+        conn.get_window_attributes(w)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|r| r.map_state)
+    });
+    let journal = aero_daemon::wal::read_and_verify_wal(wal);
+    let traces = ["WinA", "WinB"].map(|title| hide_trace(sock, title));
+    format!("maps={maps:?} journal={journal:?} traces={traces:?}")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2520,7 +2556,9 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
                 && read_map_state(&conn, win_b) == MapState::UNMAPPED
                 && journal_matches_hidden(&wal, daemon.pid(), &[win_a, win_b])
         })
-        .await
+        .await,
+        "before hidden MapRequest: {}",
+        pair_evidence(&conn, &sock, &wal, win_a, win_b)
     );
     // Unsolicited `map_window` on hidden WinB must NOT leak it onscreen; instead sets DEMANDS_ATTENTION!
     let _ = conn.map_window(win_b);
@@ -2530,12 +2568,14 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
             has_state_atom(&conn, &atoms, win_b, atoms._NET_WM_STATE_DEMANDS_ATTENTION)
         })
         .await,
-        "hidden MapRequest must flag _NET_WM_STATE_DEMANDS_ATTENTION"
+        "hidden MapRequest must flag _NET_WM_STATE_DEMANDS_ATTENTION: {}",
+        pair_evidence(&conn, &sock, &wal, win_a, win_b)
     );
     assert_eq!(
         read_map_state(&conn, win_b),
         MapState::UNMAPPED,
-        "hidden MapRequest must NOT map WinB onto active workspace"
+        "hidden MapRequest must NOT map WinB onto active workspace: {}",
+        pair_evidence(&conn, &sock, &wal, win_a, win_b)
     );
 
     // Spawning a duplicate aerospaced pointing at the live socket + WAL MUST fail exit 2
@@ -2821,7 +2861,8 @@ async fn l5_x11_ewmh_desktops_workarea_pagers_fullscreen_and_minimize_lifecycle(
                     == "2"
         })
         .await,
-        "pager _NET_CURRENT_DESKTOP=1 must switch to workspace 2"
+        "pager _NET_CURRENT_DESKTOP=1 must switch to workspace 2: {}",
+        pair_evidence(&conn, &sock, &wal, win_a, win_b)
     );
     send_root_client_message(
         &conn,
@@ -2835,7 +2876,9 @@ async fn l5_x11_ewmh_desktops_workarea_pagers_fullscreen_and_minimize_lifecycle(
             read_map_state(&conn, win_a) == MapState::VIEWABLE
                 && read_map_state(&conn, win_b) == MapState::VIEWABLE
         })
-        .await
+        .await,
+        "pager return: {}",
+        pair_evidence(&conn, &sock, &wal, win_a, win_b)
     );
     // Real pager `_NET_WM_DESKTOP = 2` moves WinA to workspace "3" (`M4`)!
     send_root_client_message(&conn, root, win_a, atoms._NET_WM_DESKTOP, [2, 2, 0, 0, 0]);
@@ -2848,7 +2891,8 @@ async fn l5_x11_ewmh_desktops_workarea_pagers_fullscreen_and_minimize_lifecycle(
                     .contains("WinA")
         })
         .await,
-        "pager _NET_WM_DESKTOP=2 must move WinA to workspace 3 (`H2`, `M4`)"
+        "pager _NET_WM_DESKTOP=2 must move WinA to workspace 3 (`H2`, `M4`): {}",
+        pair_evidence(&conn, &sock, &wal, win_a, win_b)
     );
     // Move WinA back to desktop 0 (workspace "1") and wait for it to remap in the right tile `[WinB, WinA]`.
     send_root_client_message(&conn, root, win_a, atoms._NET_WM_DESKTOP, [0, 2, 0, 0, 0]);
@@ -2859,7 +2903,8 @@ async fn l5_x11_ewmh_desktops_workarea_pagers_fullscreen_and_minimize_lifecycle(
                 && read_geom(&conn, win_a) == (960, 0, 960, 1080)
         })
         .await,
-        "pager _NET_WM_DESKTOP=0 must move WinA back to workspace 1 (`H2`, `M4`)"
+        "pager _NET_WM_DESKTOP=0 must move WinA back to workspace 1 (`H2`, `M4`): {}",
+        pair_evidence(&conn, &sock, &wal, win_a, win_b)
     );
     // Reject sticky `0xFFFF_FFFF` on WinA (synchronized via X11Worker `debug-windows` barrier, `M4`).
     send_root_client_message(
@@ -2901,7 +2946,8 @@ async fn l5_x11_ewmh_desktops_workarea_pagers_fullscreen_and_minimize_lifecycle(
                 && wal.exists()
         })
         .await,
-        "X11 NativeFullscreen WinA MUST unmap + write WAL on workspace switch (`C1`)"
+        "X11 NativeFullscreen WinA MUST unmap + write WAL on workspace switch (`C1`): {}",
+        pair_evidence(&conn, &sock, &wal, win_a, win_b)
     );
     assert_eq!(ipc_cmd(&sock, &["workspace", "1"]).exit_code, 0);
     assert!(
@@ -2910,7 +2956,8 @@ async fn l5_x11_ewmh_desktops_workarea_pagers_fullscreen_and_minimize_lifecycle(
                 && read_geom(&conn, win_a) == (0, 0, 1920, 1080)
         })
         .await,
-        "switching back must remap NativeFullscreen WinA to full monitor rect (`C1`)"
+        "switching back must remap NativeFullscreen WinA to full monitor rect (`C1`): {}",
+        pair_evidence(&conn, &sock, &wal, win_a, win_b)
     );
     assert_eq!(
         ipc_cmd(&sock, &["macos-native-fullscreen", "off"]).exit_code,

@@ -5709,6 +5709,7 @@ impl DaemonBrain {
     }
 
     fn append_x11_debug(&self, handle: PlatformWindowHandle, out: &mut String) {
+        self.coordinator.append_wal_timings(handle, out);
         let _ = write!(
             out,
             "\nx11_plan: {:?} pending_hide={:?} retry={:?}",
