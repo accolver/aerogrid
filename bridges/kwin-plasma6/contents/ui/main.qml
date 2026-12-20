@@ -744,6 +744,7 @@ Item {
         const saved = root.hiddenSavedFlags[id];
         const registration = root.windowSignals[id];
         const generation = registration && registration.txGen;
+        const attempt = registration && registration.attempt;
         if (!saved || !win || root.trackedWindows[id] !== win || win.deleted) {
             return false;
         }
@@ -756,7 +757,7 @@ Item {
         // Only retained ownership can be reused by a newer hide. A newer
         // show by itself must not interrupt release of the remaining flags.
         const current = () => (!registration || (registration.live
-                && (!retainOwnership || registration.txGen === generation)))
+                && (!retainOwnership || (registration.txGen === generation && registration.attempt === attempt))))
             && root.trackedWindows[id] === win && !win.deleted
             && root.hiddenSavedFlags[id] === (retainOwnership ? saved : undefined)
             && (!guard || (guard() && !win.minimized));
@@ -777,8 +778,10 @@ Item {
         // An external unminimize may precede delivery of its notification.
         const registration = root.windowSignals[id];
         const generation = registration && registration.txGen;
+        const attempt = registration && registration.attempt;
         const saved = root.hiddenSavedFlags[id];
-        const owns = () => (!registration || (registration.live && registration.txGen === generation))
+        const owns = () => (!registration || (registration.live && registration.txGen === generation
+                && registration.attempt === attempt))
             && root.windowSignals[id] === registration && root.trackedWindows[id] === win
             && saved && root.hiddenSavedFlags[id] === saved && (!guard || guard());
         if (registration && registration.observeMinimized) {
@@ -806,7 +809,12 @@ Item {
         if (!guard) return root.releaseHide(win, id);
         // Keep the original flags recoverable across interruption. A nested
         // show or RestoreAll can finish the release under its own authority.
-        if (!root.releaseHide(win, id, true, guard) || !owns()) return false;
+        if (!root.releaseHide(win, id, true, guard) || !owns()) {
+            // A delayed user minimize during a skip setter must relinquish
+            // ownership before a snapshot or recovery sees a bridge hide.
+            if (owns() && win.minimized && !registration.minimized) registration.observeMinimized();
+            return false;
+        }
         delete root.hiddenSavedFlags[id];
         return true;
     }
@@ -820,9 +828,11 @@ Item {
             const win = root.trackedWindows[id];
             const registration = root.windowSignals[id];
             const generation = registration && registration.txGen;
+            const attempt = registration && registration.attempt;
             const saved = root.hiddenSavedFlags[id];
             const current = () => root.windowSignals[id] === registration
-                && (!registration || (registration.live && registration.txGen === generation))
+                && (!registration || (registration.live && registration.txGen === generation
+                    && registration.attempt === attempt))
                 && root.hiddenSavedFlags[id] === saved && root.trackedWindows[id] === win
                 && win && !win.deleted;
             return { id: id, win: win, current: current };
@@ -1109,11 +1119,12 @@ Item {
                 || registration.txGen !== previous || registration.attempt !== captured.attempt
                 || (saved && saved !== captured.saved)) return;
 
-        // Generations can repeat on replay. Never reinstate the outer token.
-        const attempt = {};
-        registration.attempt = attempt;
         const move = !op.is_native_fullscreen && win.moveable;
         const resize = move && win.resizeable;
+        if (!batchLive() || (move && (win.fullScreen || win.move || win.resize))) return;
+        // Only accepted operations supersede the caller, even on same-gen replay.
+        const attempt = {};
+        registration.attempt = attempt;
         const live = generation => batchLive() && registration.live
             && registration.attempt === attempt && registration.txGen === generation
             && root.windowSignals[id] === registration && root.trackedWindows[id] === win
