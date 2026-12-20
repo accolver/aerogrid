@@ -29,6 +29,7 @@ Item {
     property var inFlightBatch: []
     property int pushFailCount: 0
     property var pendingEvents: []
+    property double gestureSerial: 0
     property var trackedWindows: ({})       // internalId -> KWin Window
     property var hiddenSavedFlags: ({})     // internalId -> { skipTaskbar, skipSwitcher, skipPager }
     property var pendingMinimizeOps: ({})   // internalId -> count of our own minimize/unminimize ops
@@ -58,6 +59,11 @@ Item {
             if (replyArgs && replyArgs.length > 0 && typeof replyArgs[0] === "string") {
                 try {
                     const envelope = JSON.parse(replyArgs[0]);
+                    if (envelope.superseded) {
+                        root.connected = false;
+                        reconnectTimer.start();
+                        return;
+                    }
                     root.handlePollEnvelope(envelope);
                 } catch (err) {
                     console.warn("AeroGrid KWin bridge failed to parse PollCommands JSON:", err);
@@ -574,18 +580,22 @@ Item {
                 });
             }
         });
+        let grab = 0;
         win.interactiveMoveResizeStarted.connect(() => {
             if (!win.deleted) {
-                root.queueEvent({ type: "UserDragStarted", internal_id: id });
+                grab = ++root.gestureSerial;
+                root.queueEvent({ type: "UserDragStarted", internal_id: id, gesture_id: grab });
             }
         });
         win.interactiveMoveResizeFinished.connect(() => {
-            if (!win.deleted) {
+            if (!win.deleted && grab !== 0) {
                 root.queueEvent({
                     type: "UserDragEnded",
+                    gesture_id: grab,
                     internal_id: id,
                     final_rect: root.roundRect(win.frameGeometry)
                 });
+                grab = 0;
             }
         });
 
@@ -738,7 +748,8 @@ Item {
     }
 
     function flushEvents() {
-        if (root.pushInFlight || root.pendingEvents.length === 0) {
+        if (!root.connected || root.daemonEpoch === 0 ||
+                root.pushInFlight || root.pendingEvents.length === 0) {
             return;
         }
         root.pushInFlight = true;
@@ -779,6 +790,14 @@ Item {
             const epochChanged = root.daemonEpoch !== 0 && env.daemon_epoch !== root.daemonEpoch;
             root.daemonEpoch = env.daemon_epoch;
             if (epochChanged) {
+                root.pendingModalToken = 0;
+                root.preModalWindow = null;
+                root.closeModalOverlay();
+                // The old call still owns pushInFlight until its callback.
+                // Neither queued events nor a failed call may cross epochs.
+                root.pendingEvents = [];
+                root.inFlightBatch = [];
+                root.pushFailCount = 0;
                 root.lastAckSeq = 0;
                 needsSnapshot = true;
             }

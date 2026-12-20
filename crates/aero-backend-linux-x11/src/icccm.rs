@@ -1099,17 +1099,207 @@ pub(crate) fn map_and_verify(conn: &RustConnection, win: Window) -> bool {
             .is_some_and(|a| a.map_state == MapState::VIEWABLE)
 }
 
+/// Keep the identity check and the mutation in one X server transaction.
+pub(crate) struct WindowGrab<'a>(&'a RustConnection);
+
+impl<'a> WindowGrab<'a> {
+    pub(crate) fn acquire(conn: &'a RustConnection) -> Option<Self> {
+        let cookie = conn.grab_server().ok()?;
+        let guard = Self(conn);
+        cookie.check().ok()?;
+        Some(guard)
+    }
+
+    pub(crate) fn verified(
+        conn: &'a RustConnection,
+        atoms: &X11Atoms,
+        win: Window,
+        expected: [u32; 4],
+    ) -> Option<Self> {
+        let guard = Self::acquire(conn)?;
+        (read_lifetime(conn, atoms, win) == Ok(Some(expected))).then_some(guard)
+    }
+}
+
+impl Drop for WindowGrab<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.ungrab_server();
+        let _ = self.0.flush();
+    }
+}
+
+pub(crate) fn read_lifetime(
+    conn: &RustConnection,
+    atoms: &X11Atoms,
+    win: Window,
+) -> Result<Option<[u32; 4]>, ()> {
+    let reply = conn
+        .get_property(
+            false,
+            win,
+            atoms._AEROGRID_WINDOW_LIFETIME,
+            AtomEnum::CARDINAL,
+            0,
+            4,
+        )
+        .map_err(|_| ())?
+        .reply()
+        .map_err(|_| ())?;
+    if reply.type_ == x11rb::NONE {
+        return Ok(None);
+    }
+    if reply.type_ != u32::from(AtomEnum::CARDINAL)
+        || reply.format != 32
+        || reply.bytes_after != 0
+        || reply.value_len != 4
+    {
+        return Err(());
+    }
+    let token: [u32; 4] = reply
+        .value32()
+        .ok_or(())?
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| ())?;
+    if token == [0; 4] {
+        return Err(());
+    }
+    Ok(Some(token))
+}
+
+pub(crate) fn establish_lifetime(
+    conn: &RustConnection,
+    atoms: &X11Atoms,
+    win: Window,
+    fresh: [u32; 4],
+) -> Option<[u32; 4]> {
+    if let Some(existing) = read_lifetime(conn, atoms, win).ok()? {
+        return Some(existing);
+    }
+    conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        atoms._AEROGRID_WINDOW_LIFETIME,
+        AtomEnum::CARDINAL,
+        &fresh,
+    )
+    .ok()?
+    .check()
+    .ok()?;
+    (read_lifetime(conn, atoms, win) == Ok(Some(fresh))).then_some(fresh)
+}
+
+pub(crate) fn set_visibility(
+    conn: &RustConnection,
+    atoms: &X11Atoms,
+    win: Window,
+    hidden: bool,
+) -> Option<()> {
+    let reply = conn
+        .get_property(false, win, atoms._NET_WM_STATE, AtomEnum::ATOM, 0, 4096)
+        .ok()?
+        .reply()
+        .ok()?;
+    let mut flags = if reply.type_ == x11rb::NONE {
+        Vec::new()
+    } else if reply.type_ == u32::from(AtomEnum::ATOM) && reply.bytes_after == 0 {
+        reply.value32()?.collect::<Vec<_>>()
+    } else {
+        return None;
+    };
+    flags.retain(|&flag| flag != atoms._NET_WM_STATE_HIDDEN);
+    if hidden {
+        flags.push(atoms._NET_WM_STATE_HIDDEN);
+    }
+    let state = if hidden {
+        WM_STATE_ICONIC
+    } else {
+        WM_STATE_NORMAL
+    };
+    conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        atoms.WM_STATE,
+        atoms.WM_STATE,
+        &[state, x11rb::NONE],
+    )
+    .ok()?
+    .check()
+    .ok()?;
+    conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        atoms._NET_WM_STATE,
+        AtomEnum::ATOM,
+        &flags,
+    )
+    .ok()?
+    .check()
+    .ok()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReplayAuthority<'a> {
+    Standalone,
+    Claim(&'a WmOwnership),
+    Watchdog(Window),
+}
+
+fn redirect_active(conn: &RustConnection, root: Window) -> Option<bool> {
+    let attrs = conn.get_window_attributes(root).ok()?.reply().ok()?;
+    Some(
+        attrs
+            .all_event_masks
+            .contains(EventMask::SUBSTRUCTURE_REDIRECT),
+    )
+}
+
+// Pipe EOF and flock can both precede processing the WM's disconnect by X.
+// Wait once per watchdog sweep, never while holding a server grab.
+fn wait_for_redirect_release(conn: &RustConnection, root: Window) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let (_tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    loop {
+        match redirect_active(conn, root) {
+            Some(false) => return true,
+            Some(true) if Instant::now() < deadline => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _ = rx.recv_timeout(remaining.min(Duration::from_millis(10)));
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// A union journal includes still-visible candidates. Do not rewrite their
 /// properties, but repair partial hides interrupted before `UnmapWindow`.
 /// Unknown identity or transport failure must retain the journal.
-pub(crate) fn needs_wal_restore(
+pub(crate) fn restore_entry(
     conn: &RustConnection,
     atoms: &X11Atoms,
     win: Window,
     entry: &RecoveryEntry,
     summary: &mut RestoreSummary,
+    authority: ReplayAuthority<'_>,
 ) -> bool {
     use x11rb::errors::ReplyError;
+    let Some(_guard) = WindowGrab::acquire(conn) else {
+        summary.failed += 1;
+        return false;
+    };
+    let authorized = match authority {
+        ReplayAuthority::Standalone => true,
+        ReplayAuthority::Watchdog(root) => redirect_active(conn, root) == Some(false),
+        ReplayAuthority::Claim(o) => conn
+            .get_selection_owner(o.wm_selection_atom)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.owner == o.wm_check_win),
+    };
+    if !authorized {
+        summary.failed += 1;
+        return false;
+    }
     let attrs = conn
         .get_window_attributes(win)
         .map_err(ReplyError::from)
@@ -1125,21 +1315,22 @@ pub(crate) fn needs_wal_restore(
     {
         return false;
     }
-    let live = read_u32_prop(conn, win, atoms._NET_WM_PID, AtomEnum::CARDINAL.into());
-    if live.is_some_and(|p| p != 0 && entry.pid != 0 && p != entry.pid) {
+    let HideMethod::X11UnmapMarked(expected) = entry.hide_method else {
+        summary.failed += 1;
+        return false;
+    };
+    let Ok(Some(actual)) = read_lifetime(conn, atoms, win) else {
+        summary.failed += 1;
+        return false;
+    };
+    if actual != expected {
         return false;
     }
-    if entry.pid == 0 || live != Some(entry.pid) {
+    if set_visibility(conn, atoms, win, false).is_none() || !map_and_verify(conn, win) {
         summary.failed += 1;
         return false;
     }
-    if entry.process_start_time != 0 {
-        let Some(start) = read_proc_start_time(entry.pid) else {
-            summary.failed += 1;
-            return false;
-        };
-        return start == entry.process_start_time;
-    }
+    summary.restored += 1;
     true
 }
 
@@ -1153,14 +1344,36 @@ pub fn recover_x11_windows_from_wal(
     display: Option<&str>,
     entries: &[RecoveryEntry],
 ) -> RestoreSummary {
+    recover_standalone(display, entries, false)
+}
+
+/// Replay after parent death, fencing a potentially lingering X11 redirect.
+#[must_use]
+pub fn recover_x11_windows_for_watchdog(
+    display: Option<&str>,
+    entries: &[RecoveryEntry],
+) -> RestoreSummary {
+    recover_standalone(display, entries, true)
+}
+
+fn recover_standalone(
+    display: Option<&str>,
+    entries: &[RecoveryEntry],
+    watchdog: bool,
+) -> RestoreSummary {
     let x11_entries: Vec<&RecoveryEntry> = entries
         .iter()
-        .filter(|e| matches!(e.hide_method, HideMethod::X11Unmap))
+        .filter(|e| {
+            matches!(
+                e.hide_method,
+                HideMethod::X11Unmap | HideMethod::X11UnmapMarked(_)
+            )
+        })
         .collect();
     if x11_entries.is_empty() {
         return RestoreSummary::default();
     }
-    let Ok((conn, _screen_num)) = RustConnection::connect(display) else {
+    let Ok((conn, screen_num)) = RustConnection::connect(display) else {
         return RestoreSummary {
             restored: 0,
             failed: x11_entries.len(),
@@ -1173,22 +1386,25 @@ pub fn recover_x11_windows_from_wal(
         };
     };
 
+    let root = conn.setup().roots[screen_num].root;
+    if watchdog && !wait_for_redirect_release(&conn, root) {
+        return RestoreSummary {
+            failed: x11_entries.len(),
+            ..RestoreSummary::default()
+        };
+    }
     let mut summary = RestoreSummary::default();
     for entry in x11_entries {
         let Ok(win) = u32::try_from(entry.handle.0) else {
             summary.failed += 1;
             continue;
         };
-        if !needs_wal_restore(&conn, &atoms, win, entry, &mut summary) {
-            continue;
-        }
-        set_wm_state(&conn, &atoms, win, WM_STATE_NORMAL);
-        set_net_wm_state_hidden(&conn, &atoms, win, false);
-        if map_and_verify(&conn, win) {
-            summary.restored += 1;
+        let authority = if watchdog {
+            ReplayAuthority::Watchdog(root)
         } else {
-            summary.failed += 1;
-        }
+            ReplayAuthority::Standalone
+        };
+        restore_entry(&conn, &atoms, win, entry, &mut summary, authority);
     }
     let _ = conn.flush();
     summary

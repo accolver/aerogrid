@@ -32,6 +32,7 @@ atom_manager! {
         // Internal wakeup & real-timestamp probe
         _AERO_WAKEUP,
         _AERO_TIMESTAMP,
+        _AEROGRID_WINDOW_LIFETIME,
 
         // EWMH root & client properties
         _NET_SUPPORTED,

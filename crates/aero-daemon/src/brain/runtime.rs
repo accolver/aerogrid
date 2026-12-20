@@ -461,21 +461,21 @@ async fn run_actor_loop(
                     }
                 }
             }
-            _ = sweep.tick() => {
-                if brain.has_pending_deadlines() {
-                    let now = sim_now(started);
-                    brain.expire_deadlines(now);
-                    flush_outputs(&mut brain, &mut pending_replies, &coord_dispatcher, &plan_feedback_tx, &exec_dispatcher);
-                    reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
-                    maybe_apply_deferred_watcher_reload(
-                        &mut brain,
-                        &mut pending_replies,
-                        &coord_dispatcher,
-                        &plan_feedback_tx,
-                        &exec_dispatcher,
-                        &mut watcher,
-                    );
-                }
+            // Only this actor arms deadlines. Each inbox event re-evaluates
+            // the guard; Skip prevents a backlog after an idle interval.
+            _ = sweep.tick(), if brain.has_pending_deadlines() => {
+                let now = sim_now(started);
+                brain.expire_deadlines(now);
+                flush_outputs(&mut brain, &mut pending_replies, &coord_dispatcher, &plan_feedback_tx, &exec_dispatcher);
+                reconcile_config_watcher(&brain, &plan_feedback_tx, &mut watcher);
+                maybe_apply_deferred_watcher_reload(
+                    &mut brain,
+                    &mut pending_replies,
+                    &coord_dispatcher,
+                    &plan_feedback_tx,
+                    &exec_dispatcher,
+                    &mut watcher,
+                );
             }
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
@@ -742,7 +742,7 @@ async fn run_coordinator_worker(
                     .await;
                 for (token, handle, state_op) in after_states {
                     coordinator
-                        .dispatch_native_window_state_serialized(token, handle, state_op)
+                        .dispatch_native_window_state_serialized(token, handle, state_op, None)
                         .await;
                 }
                 for outcome in outcomes {
@@ -770,9 +770,14 @@ async fn run_coordinator_worker(
                     )
                     .await;
             }
-            PendingCoordinatorOp::SetNativeWindowState { token, handle, op } => {
+            PendingCoordinatorOp::SetNativeWindowState {
+                lifetime,
+                token,
+                handle,
+                op,
+            } => {
                 coordinator
-                    .dispatch_native_window_state_serialized(token, handle, op)
+                    .dispatch_native_window_state_serialized(token, handle, op, lifetime)
                     .await;
             }
             PendingCoordinatorOp::PruneAllHidden {

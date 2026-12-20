@@ -1,0 +1,242 @@
+# Linux native validation
+
+Release status: **blocked**. See [Linux release gates](LINUX_TODO.md).
+All local desktops below are disposable. Never use these commands to replace
+an active user's WM. No physical display or session settings were changed.
+
+## Baseline `561cf3ec8a0f84a90ffe12429ce914107eefcdd2`
+
+Debian 13 (trixie), Linux 6.18.54-Unraid x86_64, Rust/Cargo 1.100.1.
+No desktop session, DISPLAY, Wayland socket, physical monitor or scaling
+configuration. Xvfb RANDR/XTEST: 1920×1080 and dual virtual 1920×1080,
+integer coordinates. Private D-Bus available. No GNOME Shell, KWin,
+Docker, Podman, QEMU or /dev/kvm. Hosted [CI](https://github.com/accolver/aerogrid/actions/runs/49731251845)
+and [desktop validation](https://github.com/accolver/aerogrid/actions/runs/49731251791) passed.
+
+| Command / scenario | Result |
+|---|---|
+| `cargo xtask check` | PASS |
+| `cargo xtask security` | PASS built-ins, cargo-deny and Opengrep. cargo-audit, Gitleaks and zizmor unavailable locally; [hosted security](https://github.com/accolver/aerogrid/actions/runs/49731251842) passed |
+| `cargo machete` | PASS |
+| `cargo test --locked -p aero-daemon --test l5_linux_x11_e2e` | PASS 13/13 |
+| `dbus-run-session -- cargo test -p aero-backend-linux-wayland --test dbus_integration` | PASS 6/6 transport tests |
+| `bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh` | PASS JS, bus, link checks; ESLint, shexli, qmllint unavailable locally |
+| `bash tests/e2e/linux-wayland/run-compositor.sh gnome` / `kde` | BLOCKED locally; use hosted virtual compositors |
+| CPU contention, debug X11 binary, `taskset -c 0` with five concurrent `workspace_churn ewmh_desktops_workarea` pairs | PASS 40/40 pairs; no spontaneous recurrence |
+
+## Transient publication failure
+
+The [Ubuntu failure](https://github.com/accolver/aerogrid/actions/runs/49705462021/job/153112865727)
+did not record the precise cause. The following is a confirmed route to
+similar symptoms, not proof of a hosted timeout.
+
+* FAIL before fix: `x11_transient_wal_failure_retries_once_without_another_command`
+  emitted zero replacement plans. `x11_fullscreen_recovers_after_first_wal_write_collision`
+  reserved the first temporary filename in a private 0700 directory. After
+  three seconds the real client was still `VIEWABLE` and the WAL absent.
+  The failed write correctly prevented the unmap; no uncovered hidden client
+  was observed in this reproduction.
+* X11-only change in the shared Brain: a current async failure permits one
+  fresh solve after 100 ms. A new WAL commit is mandatory. Keep the warning
+  and uncertain ownership. No change to other backends' retry behavior,
+  wire protocol, file schema or coordinator deadline.
+* `x11_warp_only_replacement_must_not_lose_unhide` passed even before
+  the fix: the existing carry-forward preserved unchanged targets. Check
+  native remapping, fullscreen dimensions, hidden atoms and exact journal
+  membership separately in the Xvfb suite.
+
+## [PR #66](https://github.com/accolver/aerogrid/pull/66) `3060b2663d79da9829812d6276e095fbed96622b`
+
+PASS `cargo xtask check`, `cargo xtask security`, `cargo machete` and
+`cargo test --release --locked -p aero-daemon --test l5_linux_x11_e2e` (14/14).
+Independent design review required a bounded budget and preserving uncertain
+ownership. Implementation review found that expiry during lock could lose a
+retry. Reproduced with `x11_failed_rehide_after_cancelled_show_retains_restore_ownership`,
+fixed and re-reviewed. Persistent-failure and supersession assertions extend
+beyond the focus deadline. No remaining high findings for this change.
+
+Run the release test executable from Cargo's `--message-format=json`
+`executable` field with `taskset -c 0,1` and the four filters below, 50
+invocations with four concurrent processes. An initial launcher parsed
+stderr incorrectly; its empty runs are excluded. Verified four passes per
+invocation on the corrected post-review run.
+
+| Filter | Result |
+|---|---|
+| `workspace_churn` | PASS 50/50 post-churn SIGKILL |
+| `crash_before_remap` | PASS 50/50 SIGKILL with server grab after union publication |
+| `fullscreen_recovers` | PASS 50/50 collision trials, four hide/restore pairs each |
+| `ewmh_desktops_workarea` | PASS 50/50 pager, fullscreen and minimize |
+
+100/100 forced crashes across two points, with native frames, visibility,
+control notifications and journal cleanup checked. Other points remain open.
+Hosted [push](https://github.com/accolver/aerogrid/actions/runs/49738872760)
+and [PR](https://github.com/accolver/aerogrid/actions/runs/49738903955)
+job logs confirmed original GTK frames after SIGKILL: **GNOME Shell 46.0
+2/2; KWin 6.3.6 4/4** (new and existing clients). These are headless native
+checks, not physical gesture, lock or hotplug evidence.
+
+### Private staging and empty-session performance
+
+PASS `cargo build --release --locked --bin aerospaced --bin aerospace`,
+`make -f packaging/linux/debian/rules override_dh_auto_install` from an
+empty temporary directory with source `packaging`, `bridges` and `target`
+linked in. Private HOME, XDG paths and `dbus-run-session`; staged CLI
+reported 0.1.0. `aerospace install-bridge gnome` and `aerospace
+install-bridge kde` each ran twice. Six files matched the staged package
+byte for byte. `aerospace config --config-path` selected the test dotfile
+with `cmd-h=[]` and Alt workspace bindings. SIGTERM exit 0, staging
+removed, dotfile unchanged. NOT TESTED: package transactions, actual
+service activation, rollback across versions. `dh`, `rpmbuild`, `makepkg`
+are absent locally.
+
+300 fresh processes per query on an empty 1920×1080 Xvfb, untimed workspace
+returns. CLI p50/p95/p99 ms: `list-modes --current` 0.492/0.553/0.595;
+`workspace 2` 0.501/0.584/0.608 (PASS p95 <5 ms). Native convergence is
+separate. Idle over 60 s: 5592 KiB private, 16 descriptors, 15 tasks
+unchanged; **FAIL CPU 0.133%** vs <0.1%. Not the 50-window memory gate.
+
+### Native layout follow-up `0a42e02`
+
+PASS `cargo test -p aero-daemon --test l5_linux_x11_e2e x11_populated`
+and the release suite. Two X11 clients returned exactly to 960×1080
+after a live gap reset. With left/right/top/bottom 10/30/16/24 and
+horizontal/vertical inner gaps 12/20, horizontal tiles were 934×1040 and
+vertical tiles 1880×510. Invalid TOML returned exit 2 and a TOML diagnostic;
+a new horizontal solve retained the prior gaps. Independent review led to
+the explicit error code and diagnostic checks.
+
+### Deadline scheduling follow-up
+
+After building both release binaries above, run
+`dbus-run-session -- python3 tests/e2e/linux-x11/idle.py`.
+The same 60 s harness failed before the guard on `3060b26` (0.1167% CPU,
+36 surviving-thread schedules/s). The actor used to wake every 50 ms to
+check whether a deadline existed. The shared change guards the timer at
+selection time on every platform. Only the actor changes deadline state;
+an incoming message re-evaluates it. Timeout values, missed-tick policy
+and the separate shutdown signal are unchanged.
+
+PASS after guard: 0 CPU ticks (below accounting resolution), 0 surviving
+thread schedules/s, 4372 KiB private, 16 descriptors, 15 tasks unchanged.
+Scheduler runs exclude departed threads and are not a hardware wakeup count.
+CLI p50/p95/p99 ms: `list-modes --current` 0.955/1.080/1.152;
+`workspace 2` 0.938/1.034/1.068. Empty display only. Release Xvfb 15/15.
+Independent review requested a real actor test in addition to simulated
+deadlines: the Unix socket test withholds binding feedback until timeout,
+checks mode rollback and then restores feedback for successful commands.
+
+### Hosted recurrence at `ce570d2c47191c826c8e4d8a578cba7a5cb7374a`
+
+**FAIL** [Ubuntu verification](https://github.com/accolver/aerogrid/actions/runs/49740622023/job/153228379353):
+13/15 Xvfb tests passed. On churn turn 0 both tiles and the control were
+visible with correct geometry, but the journal at sequence 5 already listed
+the control. The fullscreen collision test also found a visible client with
+its expected entry at sequence 5. A journal entry alone cannot prove hide
+dispatch. L3 passed. Locally, 100/100 debug pairs passed (four concurrent
+invocations of `taskset -c 0 <test-executable> workspace_churn
+fullscreen_recovers --test-threads=2`). The hosted trigger remains open.
+
+### KWin stream isolation [PR #68](https://github.com/accolver/aerogrid/pull/68) `edc31aeb0baa682b677ac1a79207743cc7c54210`
+
+Separate branch based on `561cf3e`. Reproduced stale feedback, delayed poll
+takeover, and replay of a retired snapshot over private D-Bus. After fixes,
+`dbus-run-session -- cargo test -p aero-backend-linux-wayland --test dbus_integration`
+passed 6/6 including a queued-command control. Independent review identified
+the snapshot replay and confirmed the fix. Workspace, security and dependency
+gates passed. `bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh`
+passed with isolated ESLint and shexli tools (`PYTHONPATH=/tmp/opencode/ag-shexli`
+required locally); qmllint unavailable. Both [push](https://github.com/accolver/aerogrid/actions/runs/49741699384/job/153231673352)
+and [PR](https://github.com/accolver/aerogrid/actions/runs/49741724401/job/153231753065)
+KWin jobs confirmed both original GTK frames after SIGKILL, 4/4 trials.
+
+### Failed-prune crash point `6e11979`
+
+PASS `cargo xtask check`, `cargo xtask security`, `cargo machete` and
+`cargo test --release --locked -p aero-daemon --test l5_linux_x11_e2e`
+(16/16). PASS 100/100 runs of `taskset -c 0,1 <release-test-executable>
+x11_crash_after_failed_prune` with four concurrent processes. Two clients
+were mapped before startup. After adoption, hide and show, a reserved second
+temporary file blocked one prune. Inotify observed the third create, and
+the verified journal retained exactly one entry. After SIGKILL the watchdog
+removed the journal without unmapping, rewriting state or moving either
+visible client. Review rejected a synchronous stderr diagnostic; the final
+test uses no production instrumentation. Replacement interruption remains open.
+
+The `ce570d2` 24-hour campaign started with `AEROGRID_X11_SOAK_SECONDS=86400
+cargo test --release --locked -p aero-daemon --test l5_linux_x11_e2e
+workspace_churn -- --nocapture`. No completed result yet.
+
+### Same-socket takeover interruption `1ebe806`
+
+PASS `cargo test -p aero-daemon --test l5_linux_x11_e2e same_socket_replace`
+(2/2), `cargo xtask check`, `cargo xtask security`, `cargo machete`,
+and the release Xvfb suite (17/17). PASS 100/100 invocations of
+`taskset -c 0,1 <release-test-executable> x11_crash_during_same_socket_replace`
+with four concurrent processes. The initial launcher lacked `/bin/kill`;
+the final test uses Linux-only dev dependency `rustix` to stop the private
+outgoing daemon. Confirmed stopped state, new selection owner, old journal
+and hidden client before SIGKILL. Verified adoption, exact restored frame,
+selection/EWMH agreement, journal removal, untouched unmanaged control and
+clean successor shutdown. The watchdog and successor may race for the lock;
+this proves convergence without attributing replay to either. Independent
+review found no high issues.
+
+### Lifetime evidence (#46), `19bc65f` based on `7bdc585`
+
+[PR #66 Ubuntu](https://github.com/accolver/aerogrid/actions/runs/49743567432/job/153237717886)
+passed at `7bdc585` (21/21 checks overall). The intermittent #48/#50
+trigger is still unknown.
+
+On isolated Linux Xvfb at 1920×1080, `cargo test -p aero-daemon --test
+l5_linux_x11_e2e x11_replay_` reproduced two failures before implementation:
+a surviving PID-less client failed restoration and a same-process replacement
+at the exact XID became `VIEWABLE` without requesting a map. Both tests
+SIGKILL a private daemon with `--no-watchdog` and replay its verified journal.
+The PID-less case also checks restart, exact frame and journal removal.
+
+Independent review prompted additional red tests: `x11_live_` reproduced
+inheritance of a previous workspace, lost minimized clients on `--replace`
+and delivery of `WM_DELETE_WINDOW` after marker replacement. The takeover
+test checks `_NET_CLIENT_LIST`, native iconic state and actual pager activation.
+`x11_stale_map_request` caught an old map applied to an unmapped successor.
+`x11_map_backlog` then exposed a valid redirected map dropped behind 4200
+property events. The worker now defers and revalidates after bounded scans.
+Missing, short, oversized and wrong-type properties are covered; a malformed
+property does not simulate an X server rejecting `ChangeProperty`.
+
+PASS `cargo xtask check`, `cargo xtask security` (including Opengrep;
+cargo-audit, Gitleaks and zizmor unavailable locally), `cargo machete`,
+`cargo test --release --locked -p aero-daemon --test l5_linux_x11_e2e`
+(25/25). From the Cargo JSON compiler artifact, run the release test binary
+50 times with filters `x11_map_backlog x11_stale_map_request
+x11_replay_recovers_pidless_survivor x11_replay_does_not_map_recycled_xid_in_same_process
+x11_live_minimized_takeover x11_live_recycled_workspace x11_live_close_marker_changed`.
+PASS 350/350 cases, including 100 isolated SIGKILL/replay trials (50 survivors,
+50 recycled XIDs). Independent re-review cleared the high findings.
+
+### PID-less takeover and late publication `c934ef4` ([PR #69](https://github.com/accolver/aerogrid/pull/69))
+
+PASS `cargo xtask check`, `cargo xtask security` (same local scanner limits),
+`cargo machete`, `cargo test --release --locked -p aero-daemon --test
+l5_linux_x11_e2e` (27/27), and 100/100 runs of the resulting binary with
+`x11_pidless_crash x11_selection_clear` (200 cases). The first PID-less
+fixture failed because its journal helper expected the test PID; it now
+requires PID/start zero for that case and retains the exact ordinary PID
+check elsewhere. Independent review prompted exact WAL/native marker
+equality and the precise unresolved-journal diagnostic.
+
+Each pair verifies (1) SIGKILL during ownership transfer with a PID-less
+survivor, unchanged marker, exact geometry, untouched control and no
+remaining WAL, and (2) a real sealed entry absent from the outgoing actor
+snapshot. The latter must survive `SelectionClear` unchanged and prevent
+successor startup with exit 2. This injects a durable entry, not a delayed
+filesystem syscall.
+
+## Historical endurance
+
+`2b19690` (older than baseline), `AEROGRID_X11_SOAK_SECONDS=86400 cargo test
+--release --locked -p aero-daemon --test l5_linux_x11_e2e workspace_churn --
+--nocapture`: stopped by operator, **incomplete**. Last sample 27,127.79 s,
+1,268,386 switches, private KiB 4700 → 3468 (peak 5700), 16 descriptors,
+16 → 17 tasks. Final crash assertions not reached.

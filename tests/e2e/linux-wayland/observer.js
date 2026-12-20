@@ -20,11 +20,18 @@ export default class Observer extends Extension {
                 .map(w => ({
                     pid: w.get_pid(),
                     id: w.get_id(),
+                    title: w.get_title(),
                     frame: rect(w.get_frame_rect()),
                     minimized: w.minimized,
+                    focused: global.display.focus_window === w,
                 }));
-            const area = rect(ws.get_work_area_for_monitor(0));
-            GLib.file_set_contents(path, JSON.stringify({seq: ++seq, area, windows}));
+            const area = rect(ws.get_work_area_for_monitor(Main.layoutManager.primaryIndex));
+            const outputs = Main.layoutManager.monitors.map(rect);
+            const primary = Main.layoutManager.primaryIndex + 1;
+            const areas = outputs.map((_, i) => rect(ws.get_work_area_for_monitor(i)));
+            GLib.file_set_contents(path, JSON.stringify({
+                seq: ++seq, area, windows, outputs, primary, areas,
+            }));
             return GLib.SOURCE_CONTINUE;
         });
     }

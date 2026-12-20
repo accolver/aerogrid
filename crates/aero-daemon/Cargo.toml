@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "aerospaced"
 path = "src/main.rs"
 
+[[example]]
+name = "x11-load-client"
+path = "../../tests/e2e/linux-x11/client.rs"
+
 [dependencies]
 aero-classify.workspace = true
 aero-cli-args.workspace = true
@@ -43,6 +47,7 @@ aero-platform = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
 x11rb = { version = "0.14", default-features = false, features = ["randr", "xkb", "xtest"] }
 xkeysym.workspace = true
 
