@@ -102,6 +102,37 @@ impl Drop for PrivateDbus {
     }
 }
 
+fn assert_gesture_order(events: &[PlatformEvent], alt: bool, same_tick: bool) {
+    let mut trace = Vec::new();
+    for event in events {
+        match event {
+            PlatformEvent::UserDragStarted {
+                alt_move_start, at, ..
+            } => trace.push((
+                if alt_move_start.is_some() {
+                    "alt"
+                } else {
+                    "plain"
+                },
+                *at,
+            )),
+            PlatformEvent::BridgeDragCancelled { at } => trace.push(("cancel", *at)),
+            PlatformEvent::UserDragEnded { final_rect, at, .. } => {
+                assert_eq!(final_rect.x, 77);
+                trace.push(("end", *at));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        trace.iter().map(|t| t.0).collect::<Vec<_>>(),
+        ["plain", "cancel", if alt { "alt" } else { "plain" }, "end"]
+    );
+    if same_tick {
+        assert!(trace.iter().all(|t| t.1 == trace[0].1));
+    }
+}
+
 fn sample_monitor() -> WaylandMonitorWire {
     WaylandMonitorWire {
         id: "mon-0".to_owned(),
@@ -405,26 +436,41 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     // Real bridge frames from both older and Alt-aware GNOME extensions.
     write_half.write_all(concat!(
         "{\"type\":\"UserDragStarted\",\"window_id\":101}\n",
-        "{\"type\":\"UserDragStarted\",\"window_id\":102,\"alt_move_start\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n"
+        "{\"type\":\"UserDragStarted\",\"window_id\":102,\"alt_move_start\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":102,\"final_rect\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n"
     ).as_bytes()).await.unwrap();
     wait_until(Duration::from_secs(2), || {
         let events = events.lock().unwrap();
-        events.iter().any(|e| {
-            matches!(
-                e,
-                PlatformEvent::UserDragStarted {
-                    handle: PlatformWindowHandle(101),
-                    alt_move_start: None,
-                    ..
-                }
-            )
-        }) && events.iter().any(|e| {
-            matches!(e, PlatformEvent::UserDragStarted {
+        events
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::UserDragEnded { .. }))
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    PlatformEvent::UserDragStarted {
+                        handle: PlatformWindowHandle(101),
+                        alt_move_start: None,
+                        ..
+                    }
+                )
+            })
+            && events.iter().any(|e| {
+                matches!(e, PlatformEvent::UserDragStarted {
             handle: PlatformWindowHandle(102), alt_move_start: Some(frame), ..
         } if *frame == Rect::new(960,32,960,1048))
-        })
+            })
     })
     .await;
+
+    let before = events.lock().unwrap().len();
+    write_half.write_all(concat!(
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":2,\"alt_move_start\":{\"x\":0,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":2}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":1,\"final_rect\":{\"x\":1,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":2,\"final_rect\":{\"x\":77,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n"
+    ).as_bytes()).await.unwrap();
 
     // Send `FrameApplied` back and assert `ApplyOutcome::Applied`.
     let mut ack = serde_json::to_vec(&GnomeBridgeToDaemon::FrameApplied {
@@ -448,6 +494,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     })
     .await;
 
+    assert_gesture_order(&events.lock().unwrap()[before..], true, false);
     // Test `AsyncConfigureTracker` (`R1-C3`): non-fullscreen resize receives stale pre-configure
     // `FrameApplied` (MUST be suppressed!) and settles immediately on matching `WindowGeometryObserved`.
     backend.dispatch_show_and_move(
@@ -586,10 +633,43 @@ except (BrokenPipeError, ConnectionResetError):
         "unauthorized different-PID peer MUST be rejected on gnome-bridge.sock (`R1-H8`)"
     );
 
-    // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
-    let before_eof = events.lock().unwrap().len();
+    // Replace an active reader, reuse ID 1 and close the old socket late.
+    let before = events.lock().unwrap().len();
+    write_half
+        .write_all(b"{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":3}\n")
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::UserDragStarted { .. }))
+    })
+    .await;
+    let mut next = UnixStream::connect(backend.socket_path()).await.unwrap();
+    next.write_all(b"{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n")
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .filter(|ev| matches!(ev, PlatformEvent::UserDragStarted { .. }))
+            .count()
+            == 2
+    })
+    .await;
     drop(write_half);
     drop(reader);
+    next.write_all(b"{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":1,\"final_rect\":{\"x\":77,\"y\":0,\"width\":10,\"height\":10}}\n").await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::UserDragEnded { .. }))
+    })
+    .await;
+    assert_gesture_order(&events.lock().unwrap()[before..], false, false);
+    // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
+    let before_eof = events.lock().unwrap().len();
+    drop(next);
     wait_until(Duration::from_secs(2), || {
         events.lock().unwrap()[before_eof..]
             .iter()
@@ -1042,6 +1122,47 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             ..
         }
     )));
+    // All events in a KWin batch have exactly the same SimInstant.
+    let gestures = serde_json::json!({
+        "bridge_id": batch.bridge_id, "daemon_epoch": batch.daemon_epoch,
+        "events": [
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":1},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":2},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":2},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":1,"final_rect":{"x":4,"y":0,"width":10,"height":10}},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":3,"final_rect":{"x":5,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":3},
+            {"type":"UserDragEnded","internal_id":"{unknown}","gesture_id":4,"final_rect":{"x":5,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":4},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":9_007_199_254_740_992_u64},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","final_rect":{"x":6,"y":0,"width":10,"height":10}},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":2,"final_rect":{"x":77,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":1}
+        ]
+    });
+    let before = events.lock().unwrap().len();
+    assert!(
+        proxy
+            .call::<_, _, bool>("PushEventBatch", &(gestures.to_string(),))
+            .await
+            .unwrap()
+    );
+    assert_gesture_order(&events.lock().unwrap()[before..], false, true);
+    let _: String = proxy
+        .call(
+            "PollCommands",
+            &(serde_json::to_string(&init_req).unwrap(),),
+        )
+        .await
+        .unwrap();
+    let before = events.lock().unwrap().len();
+    let mut retry: KWinEventBatchRequest = serde_json::from_value(gestures).unwrap();
+    assert!(push(&retry).await);
+    assert_eq!(
+        events.lock().unwrap().len(),
+        before,
+        "snapshot reopened replay"
+    );
     let mut replacement = init_req.clone();
     replacement.bridge_id.clone_from(&other.bridge_id);
     let accepted: String = proxy
@@ -1093,6 +1214,9 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     assert_eq!(events.lock().unwrap().len(), count);
     assert!(push(&other).await);
     assert_eq!(events.lock().unwrap().len(), count + 2);
+    retry.bridge_id.clone_from(&other.bridge_id);
+    assert!(push(&retry).await);
+    assert_gesture_order(&events.lock().unwrap()[count + 2..], false, true);
 
     // 4. `recover_kde_via_kwin_scripting` creates exclusive 0600 script, runs & unloads it, and deletes temp file (`R2-C5`).
     let tmp = tempfile::tempdir().unwrap();
