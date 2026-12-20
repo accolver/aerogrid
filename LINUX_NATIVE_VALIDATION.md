@@ -88,6 +88,27 @@ Workspace 2/1 CLI p95 was 1.630/1.660 ms and 1.694/1.703 ms respectively.
 All 300 concurrent control intervals overlapped. Neither run reproduced
 the [earlier slowdown](https://github.com/accolver/aerogrid/issues/70).
 
+### Loaded workspace and journal timing
+
+The first local #32 campaign used `c75d355` with the same `fc6d4a1`
+release binaries for baseline and instrumented runs. Linux 6.18.64-Unraid,
+tmpfs journals, two concurrent endurance campaigns, 50 windows in 15 processes.
+Each value is the worst directional p99 in microseconds; populations were
+scored separately. No individual sample exceeded either limit.
+
+| Backend and input | Samples per direction | Synchronous workspace (limit 500 µs) | Stage B write (limit 200 µs) |
+|---|---:|---:|---:|
+| [X11 CLI](https://github.com/accolver/aerogrid/issues/32#issuecomment-7887016614) | 200 | 85.428 | 77.870 |
+| X11 XTEST | 200 | 82.108 | 70.970 |
+| [GNOME 48.7 CLI](https://github.com/accolver/aerogrid/issues/32#issuecomment-7887068055) | 100 | 70.121 | 82.616 |
+| [KWin 6.3.6 CLI](https://github.com/accolver/aerogrid/issues/32#issuecomment-7887118968) | 100 | 64.963 | 78.979 |
+
+X11 hid 25 windows each way. Wayland hid 50 on the outbound switch and
+restored them on return, so only outbound writes were scored. Each Wayland
+run excluded two verified warmup pairs. The write interval includes lock
+wait and publication, not worker scheduling, durable storage or subsequent
+pruning. These results do not measure hotkey-to-dispatch latency.
+
 ### Wayland endurance
 
 The [release fixture at `f07b161`](https://github.com/accolver/aerogrid/pull/204)
