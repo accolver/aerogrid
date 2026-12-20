@@ -626,7 +626,8 @@ class RemapDiagnostics(unittest.TestCase):
             atom = x.intern_atom
             cfg = home / "test.toml"
             cfg.write_text("config-version = 2\n[mode.main.binding]\n"
-                           "alt-shift-2 = 'move-node-to-workspace 2'\n")
+                           "alt-shift-2 = 'move-node-to-workspace 2'\n"
+                           "alt-2 = 'workspace 2'\nalt-1 = 'workspace 1'\n")
             wal = home / "state/recovery.json"
             daemon = browser.start(stack, binary, "--backend", "x11", "--display",
                                    os.environ["DISPLAY"], "--config-path", cfg, "--socket",
@@ -651,12 +652,13 @@ class RemapDiagnostics(unittest.TestCase):
                 output = io.StringIO()
                 expected = f"^timeout: {stage}$" if probe else "^original$"
                 with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, expected):
-                    browser.wait_for_b(stage, probe or broken, path, daemon, targets, timeout=0.1)
+                    browser.wait_for_workspace(stage, probe or broken, path, daemon, targets, timeout=0.1)
                 line = output.getvalue()
                 self.assertEqual(len(line.splitlines()), 1)
                 self.assertNotIn("PRIVATE", line)
                 self.assertNotIn(directory, line)
-                self.assertNotIn(str(targets["B"][2]), line)
+                for _, _, marker in targets.values():
+                    self.assertNotIn(str(marker), line)
                 prefix = f"{stage} snapshot daemon alive True "
                 self.assertTrue(line.startswith(prefix), line)
                 return line.removeprefix(prefix).strip()
@@ -672,12 +674,15 @@ class RemapDiagnostics(unittest.TestCase):
                 self.assertEqual(report[label]["frame"][2:], [960, 1080])
             self.assertEqual(report["wal"], "absent")
 
-            keys = [x.keysym_to_keycode(XK.string_to_keysym(k)) for k in ("Alt_L", "Shift_L", "2")]
-            for code in keys:
-                xtest.fake_input(x, X.KeyPress, code)
-            for code in reversed(keys):
-                xtest.fake_input(x, X.KeyRelease, code)
-            x.sync()
+            def key(*names):
+                keys = [x.keysym_to_keycode(XK.string_to_keysym(k)) for k in names]
+                for code in keys:
+                    xtest.fake_input(x, X.KeyPress, code)
+                for code in reversed(keys):
+                    xtest.fake_input(x, X.KeyRelease, code)
+                x.sync()
+
+            key("Alt_L", "Shift_L", "2")
             browser.wait("B parked", lambda: w.get_attributes().map_state == X.IsUnmapped
                          and property_snapshot(root, active) == [targets["A"][0]])
 
@@ -690,6 +695,26 @@ class RemapDiagnostics(unittest.TestCase):
             self.assertTrue(report["B"]["hidden"] and report["B"]["lifetime"])
             self.assertTrue(report["wal"]["B"]["identity"])
             self.assertFalse(report["wal"]["A"]["identity"])
+
+            key("Alt_L", "2")
+            a = x.create_resource_object("window", targets["A"][0])
+            browser.wait("A parked", lambda: a.get_attributes().map_state == X.IsUnmapped
+                         and property_snapshot(root, active) == [w.id])
+
+            # Withhold Alt+1: A remains parked while B owns input.
+            report = json.loads(failure(wal, lambda: a.get_attributes().map_state == X.IsViewable,
+                                        "remap A"))
+            self.assertEqual(report["input"], "B")
+            self.assertTrue(report["B"]["active"])
+            self.assertEqual(report["B"]["frame"], [0, 0, 1920, 1080])
+            self.assertEqual(report["A"]["mapped"], X.IsUnmapped)
+            self.assertTrue(report["A"]["hidden"] and report["A"]["lifetime"])
+            self.assertTrue(report["wal"]["A"]["identity"])
+            self.assertFalse(report["wal"]["B"]["identity"])
+
+            key("Alt_L", "1")
+            browser.wait("A restored", lambda: a.get_attributes().map_state == X.IsViewable
+                         and property_snapshot(root, active) == [a.id])
             bad = home / "PRIVATE"
             bad.write_bytes(b"x" * 65537)
             self.assertEqual(json.loads(failure(bad))["wal"], "oversized")

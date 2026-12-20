@@ -401,7 +401,7 @@ def remap_snapshot():
     return report
 
 
-def wait_for_b(stage, probe, wal, daemon, targets, **options):
+def wait_for_workspace(stage, probe, wal, daemon, targets, **options):
     try:
         return wait(stage, probe, **options)
     except Exception:
@@ -1182,13 +1182,14 @@ alt-shift-2 = 'move-node-to-workspace 2'
         first.send_signal(signal.SIGCONT)
     targets = {"A": (a.id, first.pid, marker), "B": (b.id, second.pid, control)}
     key("Alt_L", "Shift_L", "2")
-    wait_for_b("move B", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False),
-               wal, daemon, targets)
+    wait_for_workspace("move B", lambda: same_clients() and focused(a) and frame(a) == full
+                       and visible(b, False), wal, daemon, targets)
     key("Alt_L", "2")
-    wait_for_b("remap B", lambda: same_clients() and focused(b) and frame(b) == full and visible(a, False),
-               wal, daemon, targets)
+    wait_for_workspace("remap B", lambda: same_clients() and focused(b) and frame(b) == full
+                       and visible(a, False), wal, daemon, targets)
     key("Alt_L", "1")
-    wait("remap A", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False))
+    wait_for_workspace("remap A", lambda: same_clients() and focused(a) and frame(a) == full
+                       and visible(b, False), wal, daemon, targets)
     tabs()
     key("Alt_L", "2")
     # /proc field 22, counting from the state after the parenthesized command.

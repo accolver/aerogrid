@@ -52,20 +52,26 @@ Missing evidence fails the run. Record the revision, Debian package versions,
 renderer evidence and job link in #85 only after cold adoption and **both**
 merge scenarios pass through their final assertions.
 
-### Move and remap B timeouts (#171)
+### Workspace move and remap timeouts (#171, #241)
 
 On `b64a1d0` (PR head `e9bc69c`), [Chrome 158 multi-tab](https://github.com/accolver/aerogrid/actions/runs/49893893933/job/153761873024)
 passed `move B` and timed out on `remap B`. Single-tab passed through recovery.
 On `cef3b3e`, [the next Chrome run](https://github.com/accolver/aerogrid/actions/runs/49896136975/job/153769834038)
 timed out at `move B`, before the remap probe could run.
+On `f351ba8`, [Debian Chromium](https://github.com/accolver/aerogrid/actions/runs/50627162555/job/156217569989)
+passed the single-source merge, `move B` and `remap B`, then timed out
+on `remap A` after Alt+1. That run had no snapshot for the return to A.
 
-On failure, `move B snapshot` or `remap B snapshot` reports one sequential observation before
-cleanup. `input` includes descendants; `active` checks EWMH independently.
+On failure, `move B snapshot`, `remap B snapshot` or `remap A snapshot`
+reports one sequential observation before cleanup. `input` includes
+descendants; `active` checks EWMH independently.
 `mapped` is the X map state (0 unmapped, 1 unviewable, 2 viewable).
 WAL `identity` compares handle, PID, process start and marked hide method
 in one entry, not checksum or dispatch success. The probe has a separate
-two-second limit. `browser_properties.py` withholds Alt+Shift+2 and then
-Alt+2 to test each report. These controls do not establish the hosted cause.
+two-second limit. On private Xvfb, `browser_properties.py` withholds
+Alt+Shift+2, Alt+2 and Alt+1 in turn. For the last timeout, B still owns
+input and fills the screen while A is hidden and journaled. These controls
+do not establish the hosted cause.
 
 ### Property snapshot regression (#111)
 
