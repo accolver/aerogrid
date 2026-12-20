@@ -51,6 +51,33 @@ class FailureCapture(unittest.TestCase):
         self.assertEqual(report["native"], "unreadable")
         self.assertEqual(report["journal"]["wal_seq"], 5)
 
+    def test_unload_fence_can_be_the_last_report_even_when_both_clients_are_hidden(self):
+        windows = [dict(self.window, minimized=True, focused=False, flags=[True] * 3),
+                   dict(self.window, id="{00000000-0000-0000-0000-000000000002}",
+                        minimized=True, focused=False, flags=[True] * 3)]
+        (self.work / "shell.log").write_text("qml: AG-FRAMES:" + json.dumps(
+            {"seq": 22, "windows": windows}) + "\n")
+        save_kwin_failure(self.work, self.work / "missing-cli", 193, 42,
+                          {"reload_1_parked_seq": 17, "reload_1_fence_seq": 22, "last_pair_seq": 22})
+        text = (self.work / "failure.json").read_text()
+        self.assertNotIn("private", text)
+        report = json.loads(text)
+        self.assertEqual(report["native"]["seq"], report["reload_1_fence_seq"])
+        self.assertEqual(report["last_pair_seq"], report["after_queries"]["native"]["seq"])
+        self.assertEqual(len(report["native"]["windows"]), 2)
+        for window in report["native"]["windows"]:
+            self.assertTrue(window["minimized"])
+            self.assertEqual(window["flags"], [True] * 3)
+        self.assertEqual(report["scripts_after_failure"],
+                         {"ag-observer": "unavailable", "aerospace-rs": "unavailable"})
+
+    def test_completed_reload_does_not_probe_scripts_on_later_failures(self):
+        save_kwin_failure(self.work, self.work / "missing-cli", 193, 42,
+                          {"reload_1_parked_seq": 17, "reload_2_rehidden_seq": 39})
+        report = json.loads((self.work / "failure.json").read_text())
+        self.assertNotIn("scripts_after_failure", report)
+        self.assertEqual(report["reload_2_rehidden_seq"], 39)
+
     def test_oversized_retained_probe_keeps_native_and_count(self):
         probe = (dict(seq=167, windows=[self.window]),
                  dict(self.journal, entries=self.journal["entries"] * 20000))

@@ -323,7 +323,9 @@ impl DiskWalWriter {
             .as_mut()
             .ok_or_else(|| io::Error::other("WAL writer closed"))?;
         if doc.payload.wal_seq < *last {
-            return Ok(());
+            // A successful phase 1 authorizes hiding; a successful phase 2
+            // releases recovery. Neither is true for a skipped publication.
+            return Err(io::Error::other("superseded WAL sequence"));
         }
 
         let Some(parent) = self.path.parent() else {

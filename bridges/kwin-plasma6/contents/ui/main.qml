@@ -23,7 +23,8 @@ Item {
     property int recoveryAttempts: 0
     property double lastAckSeq: 0
     property bool connected: false
-    property bool wmActive: true
+    property var connectionToken: ({})
+    property bool wmActive: false
     property bool modalOverlayEnabled: false
     property bool pollInFlight: false
     property bool pushInFlight: false
@@ -49,6 +50,7 @@ Item {
     property string cleanupComponentPath: ""
     property var cleanupNamesQueue: []
     property bool cleanupInFlight: false
+    property var cleanupFence: null
 
     // --- D-Bus Long-Poll (`PollCommands(s) -> s`) & Batched Events (`PushEventBatch(s) -> b`) ---
 
@@ -84,6 +86,7 @@ Item {
                 return;
             }
             root.recoveryAttempts = 0;
+            if (!root.connected) root.connectionToken = {};
             root.connected = true;
             try {
                 root.handlePollEnvelope(envelope);
@@ -147,18 +150,19 @@ Item {
         method: "getComponent"
 
         onFinished: (replyArgs) => {
+            if (!root.cleanupCurrent()) return;
             if (replyArgs && replyArgs.length > 0 && replyArgs[0]) {
                 root.cleanupComponentPath = String(replyArgs[0]);
                 cleanupNamesCall.path = root.cleanupComponentPath;
                 cleanupNamesCall.arguments = [];
                 cleanupNamesCall.call();
             } else {
-                root.cleanupInFlight = false;
+                root.endCleanup();
             }
         }
 
         onFailed: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -170,6 +174,7 @@ Item {
         method: "shortcutNames"
 
         onFinished: (replyArgs) => {
+            if (!root.cleanupCurrent()) return;
             const names = (replyArgs && replyArgs.length > 0 && Array.isArray(replyArgs[0]))
                 ? replyArgs[0].slice()
                 : [];
@@ -178,7 +183,7 @@ Item {
         }
 
         onFailed: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -201,10 +206,10 @@ Item {
         method: "cleanUp"
 
         onFinished: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
         onFailed: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -222,6 +227,10 @@ Item {
         onTriggered: {
             if (!root.connected) {
                 const sameSession = root.recoveryFence();
+                root.wmActive = false;
+                if (!sameSession() || root.connected) return;
+                root.closeModalOverlay();
+                if (!sameSession() || root.connected) return;
                 root.restoreAllHiddenSync();
                 if (!sameSession() || root.connected) return;
                 root.startKGlobalAccelCleanup();
@@ -338,6 +347,16 @@ Item {
 
     // --- KWin Workspace Signal Wiring ---
 
+    // KWin 6.3+ exposes priority independently of screen geometry.
+    Connections {
+        target: KWin.Workspace
+        enabled: workspaceSignals.enabled
+        ignoreUnknownSignals: true
+        function onScreenOrderChanged() {
+            monitorDebounceTimer.restart();
+        }
+    }
+
     Connections {
         id: workspaceSignals
         target: KWin.Workspace
@@ -432,6 +451,20 @@ Item {
 
     function snapshotMonitors() {
         const screens = KWin.Workspace.screens || [];
+        // Older wrappers lack screenOrder. Skip stale outputs during hotplug
+        // without reordering screens (which would renumber monitor IDs).
+        const order = typeof KWin.Workspace.screenOrder === "undefined"
+            ? [] : KWin.Workspace.screenOrder || [];
+        let primary = 0;
+        for (const candidate of order) {
+            if (candidate) {
+                const index = screens.indexOf(candidate);
+                if (index >= 0) {
+                    primary = index;
+                    break;
+                }
+            }
+        }
         const desktops = KWin.Workspace.desktops || [];
         const desktop0 = desktops.length > 0 ? desktops[0] : null;
         const out = [];
@@ -452,7 +485,7 @@ Item {
             out.push({
                 id: s.name ? "kde-" + String(s.name) : "kde-mon-" + i,
                 name: s.name ? String(s.name) : "screen-" + i,
-                is_primary: i === 0,
+                is_primary: i === primary,
                 rect: rect,
                 work_area: workArea,
                 scale_factor: isFinite(scale) && scale > 0 ? scale : 1.0
@@ -631,11 +664,20 @@ Item {
             if (win.deleted) {
                 return;
             }
+            const frame = win.frameGeometry;
+            const stage = registration.stage;
+            // Only the synchronous echo of our exact intermediate write.
+            // Adjustments and callbacks from nested attempts are real evidence.
+            if (stage && registration.attempt === stage.attempt && stage.current()
+                    && frame.x === stage.rect.x && frame.y === stage.rect.y
+                    && frame.width === stage.rect.width && frame.height === stage.rect.height) {
+                return;
+            }
             root.queueEvent({
                 type: "WindowGeometryObserved",
                 internal_id: id,
                 tx_gen: registration.txGen,
-                rect: root.roundRect(win.frameGeometry),
+                rect: root.roundRect(frame),
                 left_mouse_down: Boolean(win.move || win.resize)
             });
         });
@@ -737,15 +779,21 @@ Item {
         const live = script.live;
         const floor = root.snapshotFloor;
         const epoch = root.daemonEpoch;
-        return () => root.lifetime === script && script.live === live
+        // A pending snapshot can connect without changing floor or epoch.
+        // Remember that transition even if the connection fails again.
+        const connection = root.connectionToken;
+        const disconnected = live && !root.connected;
+        return () => script.live === live && root.lifetime === script
+            && connection === root.connectionToken && (!disconnected || !root.connected)
             && floor === root.snapshotFloor && epoch === root.daemonEpoch;
     }
 
-    function releaseHide(win, id, retainOwnership) {
+    function releaseHide(win, id, retainOwnership, guard) {
         const sameSession = root.recoveryFence();
         const registration = root.windowSignals[id];
         const saved = root.hiddenSavedFlags[id] || (registration && registration.repair);
         const generation = registration && registration.txGen;
+        const attempt = registration && registration.attempt;
         if (!saved || !win || root.trackedWindows[id] !== win || win.deleted) {
             return false;
         }
@@ -762,15 +810,17 @@ Item {
         // show by itself must not interrupt release of the remaining flags.
         const current = () => sameSession() && root.windowSignals[id] === registration
             && (!registration || (registration.live
-                && (!retainOwnership || registration.txGen === generation)))
+                && (!retainOwnership || (registration.txGen === generation && registration.attempt === attempt))))
             && root.trackedWindows[id] === win && !win.deleted
-            && root.hiddenSavedFlags[id] === (retainOwnership ? saved : undefined);
+            && root.hiddenSavedFlags[id] === (retainOwnership ? saved : undefined)
+            && (!guard || (guard() && !win.minimized));
         try {
-            win.skipTaskbar = saved.skipTaskbar;
             if (!current()) return false;
-            win.skipSwitcher = saved.skipSwitcher;
+            if (win.skipTaskbar !== saved.skipTaskbar) win.skipTaskbar = saved.skipTaskbar;
             if (!current()) return false;
-            win.skipPager = saved.skipPager;
+            if (win.skipSwitcher !== saved.skipSwitcher) win.skipSwitcher = saved.skipSwitcher;
+            if (!current()) return false;
+            if (win.skipPager !== saved.skipPager) win.skipPager = saved.skipPager;
             if (!current() || !root.flagsMatch(win, saved)) return false;
             if (registration && !retainOwnership && registration.repair === saved) {
                 registration.repair = null;
@@ -785,16 +835,18 @@ Item {
         }
     }
 
-    function restoreOwned(win, id) {
+    function restoreOwned(win, id, guard) {
         // An external unminimize may precede delivery of its notification.
         const sameSession = root.recoveryFence();
         const registration = root.windowSignals[id];
         const generation = registration && registration.txGen;
+        const attempt = registration && registration.attempt;
         const saved = root.hiddenSavedFlags[id];
         const owns = () => sameSession()
-            && (!registration || (registration.live && registration.txGen === generation))
+            && (!registration || (registration.live && registration.txGen === generation
+                    && registration.attempt === attempt))
             && root.windowSignals[id] === registration && root.trackedWindows[id] === win
-            && saved && root.hiddenSavedFlags[id] === saved;
+            && saved && root.hiddenSavedFlags[id] === saved && (!guard || guard());
         if (registration && registration.observeMinimized) {
             registration.observeMinimized();
         }
@@ -806,6 +858,7 @@ Item {
                 root.setOwnedMinimized(win, id, false);
             }
         } catch (err) {
+            if (guard) throw err;
             console.warn("AeroGrid unminimize failed", id, err);
         }
         if (!owns()) return false;
@@ -816,7 +869,23 @@ Item {
             }
             return false;
         }
-        return root.releaseHide(win, id);
+        if (!guard) return root.releaseHide(win, id);
+        // Keep the original flags recoverable across interruption. A nested
+        // show or RestoreAll can finish the release under its own authority.
+        if (!root.releaseHide(win, id, true, guard) || !owns()) {
+            // A delayed user minimize during a skip setter must relinquish
+            // ownership before a snapshot or recovery sees a bridge hide.
+            if (owns() && win.minimized && !registration.minimized) registration.observeMinimized();
+            if (owns() && !win.minimized) {
+                // A refused skip setter leaves repair work, not minimize ownership.
+                registration.repair = saved;
+                delete root.hiddenSavedFlags[id];
+            }
+            return false;
+        }
+        delete root.hiddenSavedFlags[id];
+        registration.released = saved;
+        return true;
     }
 
     function pendingRepairs() {
@@ -848,9 +917,11 @@ Item {
             const win = root.trackedWindows[id];
             const registration = root.windowSignals[id];
             const generation = registration && registration.txGen;
+            const attempt = registration && registration.attempt;
             const saved = root.hiddenSavedFlags[id];
             const current = () => sameSession() && root.windowSignals[id] === registration
-                && (!registration || (registration.live && registration.txGen === generation))
+                && (!registration || (registration.live && registration.txGen === generation
+                    && registration.attempt === attempt))
                 && root.hiddenSavedFlags[id] === saved && root.trackedWindows[id] === win
                 && win && !win.deleted;
             return { id: id, win: win, current: current };
@@ -870,15 +941,34 @@ Item {
     }
 
     function startKGlobalAccelCleanup() {
-        if (root.cleanupInFlight) {
+        if (!root.lifetime.live || root.connected || root.cleanupInFlight) {
             return;
         }
+        root.cleanupFence = root.recoveryFence();
         root.cleanupInFlight = true;
         cleanupGetCompCall.arguments = ["aerospace-rs"];
         cleanupGetCompCall.call();
     }
 
+    // Keep the slot until the outstanding callback returns. A late reply
+    // must never be interpreted using a newer cleanup's fence.
+    function endCleanup() {
+        if (!root.lifetime.live) return;
+        root.cleanupNamesQueue = [];
+        root.cleanupComponentPath = "";
+        root.cleanupFence = null;
+        root.cleanupInFlight = false;
+    }
+
+    function cleanupCurrent() {
+        if (!root.lifetime.live) return false;
+        if (root.cleanupFence && root.cleanupFence()) return true;
+        root.endCleanup();
+        return false;
+    }
+
     function pumpNextUnregister() {
+        if (!root.cleanupCurrent()) return;
         if (root.cleanupNamesQueue.length > 0) {
             const nextName = root.cleanupNamesQueue.shift();
             cleanupUnregCall.arguments = ["aerospace-rs", nextName];
@@ -888,7 +978,7 @@ Item {
             cleanupFinishCall.arguments = [];
             cleanupFinishCall.call();
         } else {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -902,6 +992,10 @@ Item {
     }
 
     function closeModalOverlay() {
+        const sameSession = root.recoveryFence();
+        const prev = root.preModalWindow;
+        root.preModalWindow = null;
+        root.modalBindings = [];
         modalFocusTimer.stop();
         // Never leak `pendingModalToken` if closed before focus arrives (`R1-M4`).
         if (root.pendingModalToken !== 0) {
@@ -914,15 +1008,11 @@ Item {
                 error: "KDE modal overlay closed before acquiring focus"
             });
         }
+        if (!sameSession()) return;
         modalOverlay.visible = false;
-        root.modalBindings = [];
-        const prev = root.preModalWindow;
-        root.preModalWindow = null;
-        const lifetime = root.lifetime;
-        if (prev && lifetime.live) {
-            const focusFloor = root.snapshotFloor;
+        if (prev && sameSession() && root.lifetime.live && !modalOverlay.visible) {
             Qt.callLater(() => {
-                if (lifetime.live && focusFloor === root.snapshotFloor && prev && !prev.deleted && !prev.minimized) {
+                if (sameSession() && !modalOverlay.visible && !prev.deleted && !prev.minimized) {
                     KWin.Workspace.activeWindow = prev;
                 }
             });
@@ -1085,104 +1175,178 @@ Item {
         }
     }
 
+    function outputForFrame(rect) {
+        // screenAt can return the nearest output even in a gap. Require
+        // independent, unique half-open containment in live logical geometry.
+        const valid = r => r && Number.isFinite(r.x) && Number.isFinite(r.y)
+            && Number.isFinite(r.width) && Number.isFinite(r.height) && r.width > 0 && r.height > 0;
+        if (!valid(rect)) return null;
+        const x = rect.x + rect.width / 2;
+        const y = rect.y + rect.height / 2;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+        try {
+            const screens = KWin.Workspace.screens;
+            let hit = null;
+            for (const screen of screens) {
+                const g = screen && screen.geometry;
+                if (!valid(g)) return null;
+                if (g.x <= x && x < g.x + g.width && g.y <= y && y < g.y + g.height) {
+                    if (hit) return null;
+                    hit = screen;
+                }
+            }
+            return hit && KWin.Workspace.screenAt(Qt.point(x, y)) === hit ? hit : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function crossOutputStage(frame, target) {
+        // KWin can wait for a resize commit while GTK waits for a frame on
+        // the idle destination (#242). Move there at the exact old size first.
+        // Even a delayed provisional readback must exceed the tracker's
+        // largest tolerance (2 logical pixels + up to 16 for XWayland).
+        if ((frame.x === target.x && frame.y === target.y)
+                || Math.max(Math.abs(Math.round(frame.width) - Math.round(target.width)),
+                            Math.abs(Math.round(frame.height) - Math.round(target.height))) <= 18) {
+            return null;
+        }
+        const source = root.outputForFrame(frame);
+        const destination = root.outputForFrame(target);
+        if (!source || !destination || source === destination) return null;
+        const rect = Qt.rect(target.x + (target.width - frame.width) / 2,
+                             target.y + (target.height - frame.height) / 2,
+                             frame.width, frame.height);
+        if ((rect.x === frame.x && rect.y === frame.y)
+                || root.outputForFrame(rect) !== destination) return null;
+        return { source, destination, rect };
+    }
+
+    function applyShowMove(op, captured, batchLive) {
+        const id = op.internal_id;
+        const { win, registration, previous } = captured;
+        if (root.trackedWindows[id] !== win || root.windowSignals[id] !== registration) return;
+        if (!win || win.deleted) {
+            root.queueEvent({ type: "WindowGone", internal_id: id, tx_gen: op.tx_gen });
+            return;
+        }
+        const saved = root.hiddenSavedFlags[id];
+        if (!registration || !registration.live || previous > op.tx_gen
+                || registration.txGen !== previous || registration.attempt !== captured.attempt
+                || (saved && saved !== captured.saved)) return;
+
+        // A disabled reconnect can request proof for an already visible client.
+        if (!root.wmActive && !op.unhide) return;
+        const position = root.wmActive || Boolean(saved);
+        const move = position && !op.is_native_fullscreen && win.moveable;
+        const resize = move && win.resizeable;
+        if (!batchLive() || (move && (win.fullScreen || win.move || win.resize)
+                && !(op.unhide && (saved || registration.repair)))) return;
+        // Only accepted operations supersede the caller, even on same-gen replay.
+        const attempt = {};
+        registration.attempt = attempt;
+        const live = generation => batchLive() && registration.live
+            && registration.attempt === attempt && registration.txGen === generation
+            && root.windowSignals[id] === registration && root.trackedWindows[id] === win
+            && !win.deleted;
+        const authorized = generation => live(generation) && !root.hiddenSavedFlags[id]
+            && !registration.repair && !registration.releasing
+            && (!move || (win.moveable && !win.fullScreen && !win.move && !win.resize))
+            && (!resize || win.resizeable);
+        const current = generation => {
+            if (!live(generation) || root.hiddenSavedFlags[id]) return false;
+            if (!win.minimized) return authorized(generation);
+            // Publish even a delayed user minimize before a restore can coalesce it.
+            registration.observeMinimized();
+            return false;
+        };
+        if (!live(previous)) return;
+        if (saved) {
+            root.restoreOwned(win, id, () => live(previous));
+        } else if (registration.releasing) {
+            // The outer repair owns the remaining writes. Record supersession
+            // without positioning or certifying a partly repaired window.
+            registration.txGen = op.tx_gen;
+            return;
+        } else if (registration.repair) {
+            root.releaseHide(win, id);
+        }
+        if (!current(previous)) return;
+        if (position) root.pinWindowToDesktop0(win);
+        if (!current(previous)) return;
+        if (resize) {
+            win.tile = null;
+            if (!current(previous)) return;
+            win.setMaximize(false, false);
+            if (!current(previous)) return;
+        }
+        if (move) {
+            const r = op.target_rect;
+            const old = win.frameGeometry;
+            const frame = Qt.rect(old.x, old.y, old.width, old.height);
+            const size = resize ? r : frame;
+            const target = Qt.rect(Math.round(r.x), Math.round(r.y),
+                                   Math.round(size.width), Math.round(size.height));
+            const stage = resize && root.crossOutputStage(frame, target);
+            if (!current(previous)) return;
+            registration.txGen = op.tx_gen;
+            if (stage) {
+                const marker = { attempt, rect: stage.rect,
+                    current: () => authorized(op.tx_gen) && !win.minimized };
+                registration.stage = marker;
+                try {
+                    win.frameGeometry = stage.rect;
+                } finally {
+                    if (registration.stage === marker) registration.stage = null;
+                }
+                if (!current(op.tx_gen) || root.outputForFrame(frame) !== stage.source
+                        || root.outputForFrame(stage.rect) !== stage.destination
+                        || root.outputForFrame(target) !== stage.destination
+                        || !current(op.tx_gen)) return;
+            }
+            win.frameGeometry = target;
+        } else {
+            registration.txGen = op.tx_gen;
+        }
+        if (!current(op.tx_gen)) return;
+        const observed = root.roundRect(win.frameGeometry);
+        const released = root.verifiedRelease(id, registration, win);
+        if (current(op.tx_gen)) {
+            root.queueEvent({ type: "FrameApplied", internal_id: id,
+                              tx_gen: op.tx_gen, restored_hide: released, observed_rect: observed });
+        }
+    }
+
     function executeCommand(cmd) {
         switch (cmd.type) {
             case "ShowAndMove": {
                 const script = root.lifetime;
                 const floor = root.snapshotFloor;
                 const epoch = root.daemonEpoch;
+                const active = root.wmActive;
+                const fence = root.focusFence;
+                const batchLive = () => script.live && root.lifetime === script
+                    && floor === root.snapshotFloor && fence === root.focusFence
+                    && epoch === root.daemonEpoch && active === root.wmActive;
                 const ops = Array.isArray(cmd.ops) ? cmd.ops : [];
                 // A setter on an earlier client can supersede a later sibling.
                 const targets = ops.map(op => {
                     const registration = root.windowSignals[op.internal_id];
                     return {
                         registration,
+                        win: root.trackedWindows[op.internal_id],
+                        attempt: registration && registration.attempt,
                         previous: registration && registration.txGen,
                         saved: root.hiddenSavedFlags[op.internal_id]
                     };
                 });
                 for (let i = 0; i < ops.length; i++) {
-                    if (!script.live || floor !== root.snapshotFloor || epoch !== root.daemonEpoch) break;
-                    const op = ops[i];
-                    const win = root.trackedWindows[op.internal_id];
-                    if (!win || win.deleted) {
-                        root.queueEvent({
-                            type: "WindowGone",
-                            internal_id: op.internal_id,
-                            tx_gen: op.tx_gen
-                        });
-                        continue;
+                    if (!batchLive()) break;
+                    try {
+                        root.applyShowMove(ops[i], targets[i], batchLive);
+                    } catch (err) {
+                        console.warn("AeroGrid frame write failed", ops[i].internal_id, err);
                     }
-                    const registration = targets[i].registration;
-                    const previous = targets[i].previous;
-                    // An earlier command in this reply may already have
-                    // triggered a newer transaction. Handshake resets txGen.
-                    if (previous > op.tx_gen) continue;
-                    // External activation may release the original hide; only
-                    // a successor's ownership must prevent this show.
-                    const saved = root.hiddenSavedFlags[op.internal_id];
-                    if (!registration || !registration.live || registration.txGen !== previous
-                            || root.windowSignals[op.internal_id] !== registration
-                            || (saved && saved !== targets[i].saved)) continue;
-                    // Every native setter can synchronously retire this window
-                    // or install a newer move or hide before returning.
-                    const current = generation => {
-                        if (!script.live || !registration.live || floor !== root.snapshotFloor
-                                || epoch !== root.daemonEpoch
-                                || registration.txGen !== generation
-                                || root.windowSignals[op.internal_id] !== registration
-                                || root.trackedWindows[op.internal_id] !== win
-                                || root.hiddenSavedFlags[op.internal_id] || win.deleted) return false;
-                        if (!win.minimized) return true;
-                        // Publish the edge before delayed notification can
-                        // coalesce it with a restore and lose the next layout.
-                        registration.observeMinimized();
-                        return false;
-                    };
-                    if (saved) {
-                        root.restoreOwned(win, op.internal_id);
-                    } else if (registration.repair && !registration.releasing) {
-                        root.releaseHide(win, op.internal_id);
-                    }
-                    if (!current(previous)) continue;
-                    // A disabled reconnect may request proof for a client
-                    // already visible. Read it back without repositioning it.
-                    const position = root.wmActive !== false || Boolean(saved);
-                    if (position) root.pinWindowToDesktop0(win);
-                    if (!current(previous)) continue;
-                    // Fullscreen unhide never writes geometry or maximize (`R2-H2`).
-                    const move = position && !op.is_native_fullscreen && win.moveable;
-                    const resize = move && win.resizeable;
-                    if (resize) {
-                        // Clear KWin quick-tile AND maximize BEFORE writing `frameGeometry` (`R1-C7`).
-                        win.tile = null;
-                        if (!current(previous)) continue;
-                        win.setMaximize(false, false);
-                        if (!current(previous)) continue;
-                    }
-                    // Only the frame write, not unmaximize, carries the new generation.
-                    registration.txGen = op.tx_gen;
-                    if (move) {
-                        const r = op.target_rect;
-                        const size = resize ? r : win.frameGeometry;
-                        win.frameGeometry = Qt.rect(
-                            Math.round(r.x),
-                            Math.round(r.y),
-                            Math.round(size.width),
-                            Math.round(size.height)
-                        );
-                        if (!current(op.tx_gen)) continue;
-                    }
-                    const observed = root.roundRect(win.frameGeometry);
-                    const released = root.verifiedRelease(op.internal_id, registration, win);
-                    if (!current(op.tx_gen)) continue;
-                    root.queueEvent({
-                        type: "FrameApplied",
-                        internal_id: op.internal_id,
-                        tx_gen: op.tx_gen,
-                        restored_hide: released,
-                        observed_rect: observed
-                    });
                 }
                 break;
             }
@@ -1202,9 +1366,15 @@ Item {
                     root.latestFocusGen = focus.focus_gen;
                 }
                 const hides = Array.isArray(cmd.hides) ? cmd.hides : [];
-                const targets = hides.map(h => root.windowSignals[h.internal_id]);
+                const batchLive = () => script.live && root.lifetime === script
+                    && focusFloor === root.snapshotFloor && epoch === root.daemonEpoch
+                    && fence === root.focusFence && root.wmActive;
+                const targets = hides.map(h => {
+                    const registration = root.windowSignals[h.internal_id];
+                    return { registration, attempt: registration && registration.attempt };
+                });
                 for (let i = 0; i < hides.length; i++) {
-                    if (!script.live || focusFloor !== root.snapshotFloor || epoch !== root.daemonEpoch) break;
+                    if (!batchLive()) break;
                     const h = hides[i];
                     const win = root.trackedWindows[h.internal_id];
                     if (!win || win.deleted) {
@@ -1215,12 +1385,15 @@ Item {
                         });
                         continue;
                     }
-                    const registration = targets[i];
+                    const registration = targets[i].registration;
                     if (!registration || !registration.live || registration.txGen > h.tx_gen
+                            || registration.attempt !== targets[i].attempt
                             || root.windowSignals[h.internal_id] !== registration) continue;
                     // Even a native minimize supersedes the previous move.
+                    const attempt = {};
+                    registration.attempt = attempt;
                     registration.txGen = h.tx_gen;
-                    if (root.hiddenSavedFlags[h.internal_id] && !win.minimized) {
+                    if (root.hiddenSavedFlags[h.internal_id] && !win.minimized && registration.minimized) {
                         // An external restore raced a repeated hide.
                         registration.observeMinimized();
                         continue;
@@ -1247,14 +1420,13 @@ Item {
                             skipPager: Boolean(flags.skipPager)
                         };
                     }
-                    const lifetime = root.lifetime;
                     const saved = root.hiddenSavedFlags[h.internal_id];
                     // Native setters may synchronously release or replace the hide.
                     // The final minimized bit alone cannot prove ownership.
-                    const ownsHide = () => lifetime.live && registration.live
-                        && focusFloor === root.snapshotFloor && epoch === root.daemonEpoch
+                    const ownsHide = () => batchLive() && registration.live
                         && root.windowSignals[h.internal_id] === registration
                         && root.trackedWindows[h.internal_id] === win
+                        && registration.attempt === attempt
                         && registration.txGen === h.tx_gen
                         && root.hiddenSavedFlags[h.internal_id] === saved
                         && !win.deleted;
@@ -1432,6 +1604,8 @@ Item {
             }
             case "RestoreAll": {
                 const sameSession = root.recoveryFence();
+                root.wmActive = false;
+                if (!sameSession()) break;
                 root.closeModalOverlay();
                 if (!sameSession()) break;
                 const restored = root.restoreAllHiddenSync();

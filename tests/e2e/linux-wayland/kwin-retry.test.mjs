@@ -12,6 +12,12 @@ function minimizeFixture() {
     const events = [];
     const later = [];
     const workspace = {desktops: [], activeWindow: null};
+    const modalOverlay = {visible: false};
+    const calls = [];
+    const cleanup = {};
+    for (const id of ['cleanupGetCompCall', 'cleanupNamesCall', 'cleanupUnregCall', 'cleanupFinishCall']) {
+        cleanup[id] = {call() { calls.push(id); }};
+    }
     const root = {
         trackedWindows: {}, windowSignals: {}, hiddenSavedFlags: {},
         lifetime: {live: true}, pendingEvents: events, snapshotFloor: 0, latestFocusGen: 0,
@@ -19,9 +25,10 @@ function minimizeFixture() {
     };
     for (const [, name, body] of qml.matchAll(/^    function (\w+)(\([^\n]*\) \{[\s\S]*?^    \})/gm)) {
         root[name] = runInNewContext(`(function ${body})`, {root, KWin: {Workspace: workspace},
-            Qt: {callLater: fn => later.push(fn), rect: (x, y, width, height) => ({x, y, width, height})},
+            Qt: {callLater: fn => later.push(fn), rect: (x, y, width, height) => ({x, y, width, height}),
+                point: (x, y) => ({x, y})},
             roundRect: r => root.roundRect(r),
-            modalOverlay: {visible: false}, modalFocusTimer: {stop() {}}, eventBatchTimer: {start() {}}});
+            ...cleanup, modalOverlay, modalFocusTimer: {stop() {}}, eventBatchTimer: {start() {}}});
     }
     function track(internalId) {
         let minimized = false;
@@ -52,7 +59,8 @@ function minimizeFixture() {
     const focus = (internal_id, focus_gen, hides = []) =>
         root.executeCommand({type: 'HideAndFocus', hides, focus: {internal_id, focus_gen}});
     const receipts = () => events.filter(e => e.type === 'FocusApplied').map(e => [e.internal_id, e.focus_gen]);
-    return {root, track, hide, show, events, activations, workspace, focus, later, receipts};
+    return {root, track, hide, show, events, activations, workspace, focus, later, receipts,
+        modalOverlay, cleanup, calls};
 }
 
 test('KWin reports native restoration only after visibility and saved flags read back', () => {
@@ -94,17 +102,88 @@ test('KWin remembers only the latest applied hide on the same registration', () 
         [[4, 3], [5, 3]]);
 });
 
+test('Plasma Quit cannot finish a stale restore after deactivation starts a new epoch', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const win = track('a');
+    hide('a');
+    root.daemonEpoch = 1;
+    Object.defineProperty(root, 'wmActive', {set(active) {
+        assert.equal(active, false);
+        root.daemonEpoch++;
+    }});
+    root.executeCommand({type: 'RestoreAll', token: 42});
+    assert.equal(win.minimized, true);
+    assert.equal(events.some(e => e.type === 'RestoreSummary'), false);
+});
+
+test('closing an old overlay preserves the replacement modal and cannot steal focus', () => {
+    for (const deferred of [false, true]) {
+        const {root, modalOverlay, workspace, later} = minimizeFixture();
+        root.connected = false;
+        root.pendingModalToken = 0;
+        root.preModalWindow = {};
+        const replacement = {};
+        function reconnect() {
+            root.connected = true;
+            root.preModalWindow = replacement;
+            root.modalBindings = ['new'];
+        }
+        if (!deferred) Object.defineProperty(modalOverlay, 'visible', {set: reconnect});
+        root.closeModalOverlay();
+        if (deferred) reconnect();
+        for (const fn of later) fn();
+        assert.equal(root.preModalWindow, replacement);
+        assert.deepEqual(root.modalBindings, ['new']);
+        assert.equal(workspace.activeWindow, null);
+    }
+});
+
+test('KWin disconnect cleanup stops issuing calls on a stale reply at every stage', () => {
+    for (const reset of ['connected', 'epoch', 'floor', 'destroy', 'none']) {
+        for (const stage of [0, 1, 2, 3]) {
+            const {root, cleanup, calls} = minimizeFixture();
+            root.connected = false;
+            root.daemonEpoch = 1;
+            root.startKGlobalAccelCleanup();
+            const chain = ['cleanupGetCompCall', 'cleanupNamesCall', 'cleanupUnregCall',
+                'cleanupUnregCall', 'cleanupFinishCall'];
+            for (const [i, id] of chain.entries()) {
+                assert.equal(calls[i], id);
+                if (stage === i) {
+                    if (reset === 'connected') root.connected = true;
+                    if (reset === 'epoch') root.daemonEpoch++;
+                    if (reset === 'floor') root.snapshotFloor++;
+                    if (reset === 'destroy') root.lifetime.live = false;
+                }
+                const signal = i === 2 ? 'onFailed' : 'onFinished';
+                const body = qml.split(`id: ${id}`)[1].split('\n    }')[0]
+                    .split(`${signal}: `)[1].split(/\n        on/)[0];
+                runInNewContext(`(${body})`, {root, ...cleanup})(i === 0 ? ['/component'] : [['a', 'b']]);
+                if (stage === i && reset !== 'none') {
+                    assert.equal(calls.length, i + 1, `${reset} at ${id}`);
+                    break;
+                }
+            }
+            if (reset !== 'destroy') assert.equal(root.cleanupInFlight, false);
+        }
+    }
+});
+
 test('KWin disconnect watchdog cannot clean up shortcuts or spend retries after reconnect', () => {
     const source = qml.split('id: disconnectRestoreTimer')[1].match(/onTriggered: (\{[\s\S]*?\n        \})/)[1];
-    for (const reset of ['connected', 'floor', 'epoch', 'none']) {
-        const {root, track, hide} = minimizeFixture();
+    for (const reset of ['overlay', 'connected', 'floor', 'epoch', 'none']) {
+        const {root, track, hide, modalOverlay} = minimizeFixture();
         const a = track('a');
-        hide('a');
+        const b = track('b');
+        hide('a', 'b');
         root.connected = false;
         root.daemonEpoch = 1;
         root.recoveryAttempts = 1;
         let cleanups = 0;
         root.startKGlobalAccelCleanup = () => cleanups++;
+        if (reset === 'overlay') Object.defineProperty(modalOverlay, 'visible', {
+            set() { root.connected = true; },
+        });
         a.afterWrite = () => {
             if (reset === 'connected') {
                 root.connected = true;
@@ -113,7 +192,12 @@ test('KWin disconnect watchdog cannot clean up shortcuts or spend retries after 
             else if (reset === 'floor') root.snapshotFloor++;
         };
         runInNewContext(`(() => ${source})()`, {root});
-        assert.equal(a.minimized, false);
+        assert.equal(a.minimized, reset === 'overlay', reset);
+        assert.equal(b.minimized, reset !== 'none', reset);
+        if (reset === 'connected') {
+            assert.ok(root.hiddenSavedFlags.a);
+            assert.equal(a.skipTaskbar, true);
+        }
         assert.equal(cleanups, reset === 'none' ? 1 : 0, reset);
         assert.equal(root.recoveryAttempts, reset === 'connected' ? 0 : reset === 'none' ? 2 : 1, reset);
     }
@@ -129,6 +213,7 @@ test('KWin stale recovery cannot release or certify a sibling re-hidden at the s
             if (reset !== 'epoch') root.snapshotFloor++;
             if (reset !== 'floor') root.daemonEpoch++;
             for (const registration of Object.values(root.windowSignals)) registration.txGen = 0;
+            root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
             hide('b');
         };
         root.executeCommand({type: 'RestoreAll', token: 42});
@@ -153,6 +238,7 @@ test('KWin shutdown repair cannot release a newer sibling hide', () => {
         set(value) {
             if (blocked) throw Error('refused');
             skip = value;
+            root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
             root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'b', tx_gen: 3}]});
         },
     });
@@ -212,6 +298,24 @@ test('KWin repair retries skip flags without consuming user minimization', () =>
     assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager],
         [true, false, false, true]);
     assert.equal(events.some(e => e.restored_hide), false);
+});
+
+test('KWin priority changes only primary, preserving screen order and older API fallback', () => {
+    const {root, workspace} = minimizeFixture();
+    const a = {name: 'A', devicePixelRatio: 1};
+    const b = {name: 'B', devicePixelRatio: 2};
+    workspace.screens = [];
+    const snapshot = () => Array.from(root.snapshotMonitors(), m => [m.id, m.name, m.scale_factor, m.is_primary]);
+    assert.deepEqual(snapshot(), []);
+    workspace.screens = [a, b];
+    const fallback = [['kde-A', 'A', 1, true], ['kde-B', 'B', 2, false]];
+    assert.deepEqual(snapshot(), fallback);
+    for (const order of [[], [null], [{...b}], [{...b}, a]]) {
+        workspace.screenOrder = order;
+        assert.deepEqual(snapshot(), fallback);
+    }
+    workspace.screenOrder = [null, {...a}, b, a];
+    assert.deepEqual(snapshot(), [['kde-A', 'A', 1, false], ['kde-B', 'B', 2, true]]);
 });
 
 test('KWin rejected activation, refused restore and nested minimize never confirm focus', () => {
@@ -373,13 +477,18 @@ test('KWin nested user minimize during show or recovery survives subsequent rest
 
 test('KWin failed recovery restores manual access and keeps unresolved evidence through retry', () => {
     for (const fault of ['refuse', 'fail']) {
-        const {root, track, hide, events, activations} = minimizeFixture();
+        const {root, track, hide, events, activations, workspace} = minimizeFixture();
+        workspace.desktops = ['first', 'second'];
         const a = track('a'), b = track('b');
         hide('a', 'b');
         a[fault] = true;
         const saved = root.hiddenSavedFlags.a;
         for (const token of [41, 42]) {
             root.executeCommand({type: 'RestoreAll', token});
+            assert.equal(root.wmActive, false, 'Quit must release desktop pinning');
+            const next = {desktops: ['second']};
+            root.pinWindowToDesktop0(next);
+            assert.deepEqual(next.desktops, ['second']);
             assert.deepEqual(structuredClone(events.at(-1)), {
                 type: 'RestoreSummary', token, restored: token === 41 ? 1 : 0, failed: 1,
                 releases: {b: 1},
@@ -413,6 +522,7 @@ test('KWin recovery cannot restore a successor installed while processing an ear
         delete root.trackedWindows.b;
         delete root.hiddenSavedFlags.b;
         successor = track('b');
+        root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
         hide('b');
     };
     root.executeCommand({type: 'RestoreAll', token: 44});
@@ -435,6 +545,7 @@ test('KWin failed recovery cannot overwrite a newer hide during manual flag rest
             taskbar = value;
             if (!once) return;
             once = false;
+            root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
             root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
         },
     });
@@ -458,7 +569,7 @@ test('KWin newer show during successful recovery keeps its generation and finish
         set(value) {
             taskbar = value;
             if (!value) root.executeCommand({type: 'ShowAndMove', ops: [
-                {internal_id: 'a', tx_gen: next, is_native_fullscreen: true},
+                {internal_id: 'a', tx_gen: next, unhide: true, is_native_fullscreen: true},
             ]});
         },
     });
@@ -467,9 +578,10 @@ test('KWin newer show during successful recovery keeps its generation and finish
     assert.equal(root.windowSignals.a.txGen, 2);
     assert.deepEqual(structuredClone(events.at(-1)), {type: 'RestoreSummary', token: 46, restored: 1, failed: 0, releases: {a: 1}});
     next = 5;
+    root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
     root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
     events.length = 0;
-    root.executeCommand({type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 4, is_native_fullscreen: true}]});
+    root.executeCommand({type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 4, unhide: true, is_native_fullscreen: true}]});
     assert.deepEqual(events.filter(e => e.type === 'FrameApplied').map(e => e.tx_gen), [5]);
     assert.equal(root.windowSignals.a.txGen, 5);
 });
@@ -635,7 +747,7 @@ test('KWin external unminimize preceding show wins even with its notification de
 function fixture() {
     const sent = [];
     const root = {
-        connected: true, bridgeId: 'one', daemonEpoch: 7, batchSerial: 0,
+        connected: true, bridgeId: 'one', daemonEpoch: 7, batchSerial: 0, wmActive: true, focusFence: 0,
         pushFailCount: 0, inFlightBatch: '', pendingEvents: [{type: 'FullSnapshot'}],
         trackedWindows: {}, windowSignals: {}, latestFocusGen: 0, lifetime: {live: true}, snapshotMonitors: () => [],
     };
@@ -646,7 +758,8 @@ function fixture() {
         reconnectTimer: {start() { this.running = true; }},
         disconnectRestoreTimer: {start() { this.running = true; }, stop() { this.running = false; }},
         modalFocusTimer: {stop() {}}, modalOverlay: {visible: true}};
-    for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'handlePollEnvelope', 'executeCommand', 'verifiedRelease', 'queueEvent', 'affectsGrab', 'pollFailed']) {
+    for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'recoveryFence', 'verifiedRelease', 'handlePollEnvelope', 'executeCommand',
+        'applyShowMove', 'crossOutputStage', 'outputForFrame', 'queueEvent', 'affectsGrab', 'pollFailed']) {
         const source = qml.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n    \\}`))[0];
         root[name] = runInNewContext(`(${source})`, context);
     }
@@ -1049,4 +1162,1217 @@ test('snapshot fences outstanding calls and preserves only later events', () => 
     assert.deepEqual(JSON.parse(sent[1]).events, [{type: 'New'}]);
     root.onFinished();
     assert.equal(root.inFlightBatch, '');
+});
+
+// --- TDD §8.3 #242: Guarded center-aligned cross-output ShowAndMove staging ---
+
+const F_RED = {x: 8, y: 8, width: 628, height: 784};
+const T_RED = {x: 1288, y: 8, width: 624, height: 384};
+const P_RED = {x: 1286, y: -192, width: 628, height: 784};
+
+function containsPoint(geometry, pt) {
+    return geometry && Number.isFinite(geometry.x) && Number.isFinite(geometry.y)
+        && Number.isFinite(geometry.width) && Number.isFinite(geometry.height)
+        && geometry.width > 0 && geometry.height > 0
+        && pt.x >= geometry.x && pt.x < geometry.x + geometry.width
+        && pt.y >= geometry.y && pt.y < geometry.y + geometry.height;
+}
+
+function stagingFixture(customScreens) {
+    const base = minimizeFixture();
+    const {root, track, events, workspace} = base;
+    const primary = {name: 'DP-1', geometry: {x: 0, y: 0, width: 1280, height: 800}, devicePixelRatio: 1};
+    const secondary = {name: 'DP-2', geometry: {x: 1280, y: 0, width: 640, height: 400}, devicePixelRatio: 2};
+    const screenAtCalls = [];
+    let active = null;
+    let activeWrites = 0;
+    Object.defineProperty(workspace, 'activeWindow', {
+        configurable: true,
+        get: () => active,
+        set(value) { active = value; activeWrites++; },
+    });
+    workspace.raiseWindow = () => { throw Error('ShowAndMove must not raise windows'); };
+    workspace.desktops = ['desk0'];
+    workspace.screens = customScreens ?? [primary, secondary];
+    workspace.screenAt = pt => {
+        assert.equal(typeof pt, 'object', 'screenAt must receive Qt.point');
+        assert.notEqual(pt, null, 'screenAt must receive non-null Qt.point');
+        assert.ok(Number.isFinite(pt.x) && Number.isFinite(pt.y), 'screenAt point must be finite');
+        screenAtCalls.push({x: pt.x, y: pt.y});
+        return (workspace.screens || []).find(s => s && containsPoint(s.geometry, pt)) ?? null;
+    };
+
+    function managed(id, initialFrame = F_RED) {
+        const win = track(id);
+        let frame = {...initialFrame};
+        let desktops = ['desk1'];
+        let tile = 'left';
+        let skipTaskbar = win.skipTaskbar;
+        let skipSwitcher = win.skipSwitcher;
+        let skipPager = win.skipPager;
+        win.moveable = true;
+        win.resizeable = true;
+        win.fullScreen = false;
+        win.move = false;
+        win.resize = false;
+        win.deleted = false;
+        win.writes = [];
+        win.trace = [];
+        win.syncSignal = false;
+        win.setFrame = r => { frame = {...r}; };
+        win.afterWrite = value => {
+            win.trace.push(`minimized:${value}`);
+            win.onMinimized?.(value);
+        };
+        for (const [prop, get, set] of [
+            ['skipTaskbar', () => skipTaskbar, v => { skipTaskbar = v; win.trace.push(`skipTaskbar:${v}`); win.onSkipTaskbar?.(v); }],
+            ['skipSwitcher', () => skipSwitcher, v => { skipSwitcher = v; win.trace.push(`skipSwitcher:${v}`); win.onSkipSwitcher?.(v); }],
+            ['skipPager', () => skipPager, v => { skipPager = v; win.trace.push(`skipPager:${v}`); win.onSkipPager?.(v); }],
+            ['desktops', () => desktops, v => { desktops = v; win.trace.push('desktops'); win.onDesktops?.(v); }],
+            ['tile', () => tile, v => { tile = v; win.trace.push('tile'); win.onTile?.(v); }],
+            ['keepAbove', () => false, () => { throw Error('ShowAndMove must not alter stacking'); }],
+        ]) {
+            Object.defineProperty(win, prop, {configurable: true, get, set});
+        }
+        win.setMaximize = (h, v) => {
+            win.trace.push(`setMaximize:${h},${v}`);
+            win.onMaximize?.(h, v);
+        };
+        Object.defineProperty(win, 'frameGeometry', {
+            configurable: true,
+            get: () => frame,
+            set(value) {
+                const rect = {x: value.x, y: value.y, width: value.width, height: value.height};
+                const index = win.writes.length;
+                win.writes.push(rect);
+                win.trace.push('frame');
+                const mode = win.onFrameWrite?.(rect, index);
+                if (mode === 'refuse' || mode === 'defer') return;
+                frame = mode && typeof mode === 'object' ? {...mode} : rect;
+                if (win.syncSignal) win.frameGeometryChanged.emit?.();
+                win.afterFrameWrite?.(rect, index);
+            },
+        });
+        return win;
+    }
+
+    const plain = v => JSON.parse(JSON.stringify(v));
+    const move = ops => root.executeCommand({type: 'ShowAndMove', ops});
+    const observed = id => events.filter(e => e.type === 'WindowGeometryObserved' && (!id || e.internal_id === id)).map(plain);
+    const applied = id => events.filter(e => e.type === 'FrameApplied' && (!id || e.internal_id === id)).map(plain);
+    const resetTrace = (...wins) => {
+        for (const w of wins) {
+            w.writes.length = 0;
+            w.trace.length = 0;
+        }
+        events.length = 0;
+        screenAtCalls.length = 0;
+    };
+    return {
+        ...base, primary, secondary, managed, move, observed, applied, resetTrace, screenAtCalls,
+        activeWrites: () => activeWrites,
+    };
+}
+
+for (const fault of ['show', 'minimize']) {
+    test(`KWin repair completes across a nested ${fault} without moving dirty frames`, () => {
+        const fx = stagingFixture();
+        const a = fx.managed('a');
+        a.skipPager = false;
+        fx.hide('a');
+        a.onSkipTaskbar = () => { throw Error('interrupted'); };
+        fx.show('a');
+        fx.resetTrace(a);
+        const move = tx_gen => fx.move([{internal_id: 'a', tx_gen, unhide: true, target_rect: T_RED}]);
+        a.onSkipSwitcher = () => {
+            if (fault === 'show') move(4);
+            else {
+                a.delay = true;
+                a.minimized = true;
+            }
+        };
+        move(3);
+        assert.deepEqual(a.writes, []);
+        assert.deepEqual(fx.applied('a'), []);
+        assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false]);
+        assert.equal(fx.root.outstandingRestores(), 0);
+        assert.deepEqual(fx.events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized),
+            fault === 'minimize' ? [true] : []);
+    });
+}
+
+test('KWin movement permission cannot strand an owned release', () => {
+    for (const fault of ['alreadyFullscreen', 'fullScreen', 'moveable', 'resizeable', 'move', 'resize']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a');
+        fx.hide('a');
+        if (fault === 'alreadyFullscreen') a.fullScreen = true;
+        else a.onMinimized = () => { a[fault] = !a[fault]; };
+        fx.move([{internal_id: 'a', tx_gen: 2, unhide: true, target_rect: T_RED}]);
+        assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher], [false, false, false], fault);
+        assert.equal(fx.root.outstandingRestores(), 0, fault);
+        assert.deepEqual(a.writes, [], fault);
+        assert.deepEqual(fx.applied('a'), [], fault);
+    }
+});
+
+test('KWin hide batches cannot outlive recovery or supersede a same-generation sibling move', () => {
+    for (const fault of ['restore', 'disable', 'sibling']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a'), b = fx.managed('b');
+        a.onMinimized = value => {
+            if (!value) return;
+            if (fault === 'restore') fx.root.executeCommand({type: 'RestoreAll', token: 19});
+            if (fault === 'disable') fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+            if (fault === 'sibling') fx.move([{internal_id: 'b', tx_gen: 1, target_rect: T_RED}]);
+        };
+        fx.hide('a', 'b');
+        assert.equal(b.minimized, false, fault);
+        assert.equal(fx.root.hiddenSavedFlags.b, undefined, fault);
+        assert.deepEqual(fx.events.filter(e => e.type === 'WindowHidden').map(e => e.internal_id),
+            fault === 'sibling' ? ['a'] : [], fault);
+    }
+});
+
+test('KWin disabled ordinary move cannot release an owned hide', () => {
+    const fx = stagingFixture();
+    const a = fx.managed('a');
+    fx.hide('a');
+    fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+    fx.resetTrace(a);
+    fx.move([{internal_id: 'a', tx_gen: 2, unhide: false, target_rect: T_RED}]);
+    assert.equal(a.minimized, true);
+    assert.deepEqual(a.trace, []);
+    assert.deepEqual(fx.applied('a'), []);
+});
+
+test('KWin disabled bridge rejects stale hide commands after terminal restore', () => {
+    const fx = stagingFixture();
+    const a = fx.managed('a');
+    fx.root.executeCommand({type: 'RestoreAll', token: 18});
+    fx.resetTrace(a);
+    fx.hide('a');
+    assert.deepEqual(a.trace, []);
+    assert.equal(fx.root.outstandingRestores(), 0);
+});
+
+test('KWin interrupted flag repair cannot start a cross-output move or certify release', () => {
+    const fx = stagingFixture();
+    const a = fx.managed('a');
+    fx.hide('a');
+    a.onSkipTaskbar = () => { throw Error('interrupted'); };
+    fx.move([{internal_id: 'a', tx_gen: 2, unhide: true, target_rect: T_RED}]);
+    assert.deepEqual(a.writes, []);
+    assert.deepEqual(fx.applied('a'), []);
+    assert.equal(fx.root.hiddenSavedFlags.a, undefined);
+    a.onSkipTaskbar = null;
+    fx.move([{internal_id: 'a', tx_gen: 3, unhide: true, target_rect: T_RED}]);
+    assert.deepEqual(a.writes, [P_RED, T_RED]);
+    assert.deepEqual(fx.applied('a').map(e => [e.tx_gen, e.restored_hide]), [[3, 1]]);
+});
+
+test('KWin cross-output release stops at epoch replacement and disabled proof never repositions', () => {
+    for (const replace of [true, false]) {
+        const fx = stagingFixture();
+        const a = fx.managed('a');
+        fx.root.daemonEpoch = 7;
+        fx.hide('a');
+        if (replace) a.afterFrameWrite = () => { fx.root.daemonEpoch++; };
+        fx.move([{internal_id: 'a', tx_gen: 2, unhide: true, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, replace ? [P_RED] : [P_RED, T_RED]);
+        assert.deepEqual(fx.applied('a').map(e => e.restored_hide), replace ? [] : [1]);
+        fx.resetTrace(a);
+        fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+        fx.move([{internal_id: 'a', tx_gen: 3, unhide: true, target_rect: F_RED}]);
+        assert.deepEqual(a.trace, []);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 3, observed_rect: replace ? P_RED : T_RED,
+            ...(replace ? {} : {restored_hide: 1}),
+        }]);
+    }
+});
+
+test('KWin cross-output staging centers oversized, fractional and negative frames without hitting a third output', () => {
+    // Canonical #242 red case with a third output below secondary, hidden restore, and post-unmaximize F.
+    {
+        const primary = {name: 'DP-1', geometry: {x: 0, y: 0, width: 1280, height: 800}, devicePixelRatio: 1};
+        const secondary = {name: 'DP-2', geometry: {x: 1280, y: 0, width: 640, height: 400}, devicePixelRatio: 2};
+        const below = {name: 'DP-3', geometry: {x: 1280, y: 400, width: 640, height: 400}, devicePixelRatio: 1};
+        const fx = stagingFixture([primary, secondary, below]);
+        const a = fx.managed('a', {x: 0, y: 0, width: 1280, height: 800});
+        a.skipPager = false;
+        fx.hide('a');
+        fx.resetTrace(a);
+        a.onMaximize = () => a.setFrame(F_RED);
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+        assert.deepEqual(a.trace, [
+            'minimized:false', 'skipTaskbar:false', 'skipSwitcher:false', 'skipPager:false',
+            'desktops', 'tile', 'setMaximize:false,false', 'frame', 'frame',
+        ]);
+        assert.deepEqual(a.writes, [P_RED, T_RED]);
+        assert.ok(fx.screenAtCalls.length >= 2);
+        assert.equal(fx.screenAtCalls.some(pt => containsPoint(below.geometry, pt)), false);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 5, restored_hide: 1, observed_rect: T_RED,
+        }]);
+        assert.equal(fx.activeWrites(), 0);
+    }
+    // Fractional F and fractional target_rect: P keeps exact logical QRectF width/height and unrounded origin.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', {x: 10.5, y: 20.25, width: 627.5, height: 783.5});
+        fx.move([{internal_id: 'a', tx_gen: 6, target_rect: {x: 1288.4, y: 8.4, width: 624.4, height: 384.4}}]);
+        assert.deepEqual(a.writes, [
+            {x: 1286.25, y: -191.75, width: 627.5, height: 783.5},
+            T_RED,
+        ]);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 6, observed_rect: T_RED,
+        }]);
+    }
+    // Unrounded .5 stage keeps center at y=399.5 on secondary instead of rounding onto third output at y=400.
+    {
+        const primary = {name: 'DP-1', geometry: {x: 0, y: 0, width: 1280, height: 800}, devicePixelRatio: 1};
+        const secondary = {name: 'DP-2', geometry: {x: 1280, y: 0, width: 640, height: 400}, devicePixelRatio: 2};
+        const below = {name: 'DP-3', geometry: {x: 1280, y: 400, width: 640, height: 400}, devicePixelRatio: 1};
+        const fx = stagingFixture([primary, secondary, below]);
+        const a = fx.managed('a', F_RED);
+        const target = {x: 1288, y: 399, width: 624, height: 1};
+        fx.move([{internal_id: 'a', tx_gen: 7, target_rect: target}]);
+        assert.deepEqual(a.writes, [{x: 1286, y: 7.5, width: 628, height: 784}, target]);
+        assert.equal(fx.screenAtCalls.some(pt => containsPoint(below.geometry, pt)), false);
+    }
+    // Negative monitor origins (both into and out of negative coordinate space).
+    for (const [screens, start, target, expectedP] of [
+        [
+            [
+                {name: 'DP-1', geometry: {x: 0, y: 0, width: 1280, height: 800}, devicePixelRatio: 1},
+                {name: 'DP-2', geometry: {x: -640, y: -400, width: 640, height: 400}, devicePixelRatio: 2},
+            ],
+            F_RED,
+            {x: -632, y: -392, width: 624, height: 384},
+            {x: -634, y: -592, width: 628, height: 784},
+        ],
+        [
+            [
+                {name: 'DP-1', geometry: {x: -1280, y: -200, width: 1280, height: 800}, devicePixelRatio: 1},
+                {name: 'DP-2', geometry: {x: 0, y: 0, width: 640, height: 400}, devicePixelRatio: 2},
+            ],
+            {x: -1272, y: -192, width: 628, height: 784},
+            {x: 8, y: 8, width: 624, height: 384},
+            {x: 6, y: -192, width: 628, height: 784},
+        ],
+    ]) {
+        const fx = stagingFixture(screens);
+        const a = fx.managed('a', start);
+        fx.move([{internal_id: 'a', tx_gen: 8, target_rect: target}]);
+        assert.deepEqual(a.writes, [expectedP, target]);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 8, observed_rect: target,
+        }]);
+    }
+});
+
+test('KWin staging eligibility disqualifies same output, unchanged size or position, invalid rects and preserves special paths', () => {
+    const ordinaryCases = [
+        ['same output', F_RED, {x: 100, y: 100, width: 400, height: 300}],
+        ['unchanged size', {x: 8, y: 8, width: 624, height: 384}, T_RED],
+        ['unchanged position across outputs', {x: 1000, y: 100, width: 800, height: 600}, {x: 1000, y: 100, width: 400, height: 600}],
+        ['zero width F', {x: 8, y: 8, width: 0, height: 784}, T_RED],
+        ['negative height F', {x: 8, y: 8, width: 628, height: -10}, T_RED],
+        ['NaN coordinate F', {x: Number.NaN, y: 8, width: 628, height: 784}, T_RED],
+        ['Infinity coordinate F', {x: Number.POSITIVE_INFINITY, y: 8, width: 628, height: 784}, T_RED],
+        ['zero width T', F_RED, {x: 1288, y: 8, width: 0, height: 384}],
+    ];
+    for (const [label, start, target] of ordinaryCases) {
+        const screens = label === 'unchanged position across outputs'
+            ? [
+                {name: 'DP-1', geometry: {x: 0, y: 0, width: 1280, height: 800}, devicePixelRatio: 1},
+                {name: 'DP-2', geometry: {x: 1280, y: 0, width: 1280, height: 800}, devicePixelRatio: 1},
+            ]
+            : undefined;
+        const fx = stagingFixture(screens);
+        const a = fx.managed('a', start);
+        fx.move([{internal_id: 'a', tx_gen: 2, target_rect: target}]);
+        assert.deepEqual(a.writes, [target], label);
+        assert.equal(fx.applied('a').length, 1, label);
+    }
+    // Post-unmaximize F disqualifies staging when unmaximize already matches target size or output.
+    for (const postMax of [{x: 8, y: 8, width: 624, height: 384}, {x: 1300, y: 10, width: 628, height: 784}]) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.onMaximize = () => a.setFrame(postMax);
+        fx.move([{internal_id: 'a', tx_gen: 3, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [T_RED]);
+        assert.equal(fx.applied('a').length, 1);
+    }
+    // Preserved fullscreen restore-only path.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.fullScreen = true;
+        fx.hide('a');
+        fx.resetTrace(a);
+        fx.move([{internal_id: 'a', tx_gen: 4, is_native_fullscreen: true, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, []);
+        assert.equal(a.trace.some(step => step === 'tile' || step.startsWith('setMaximize')), false);
+        assert.equal(a.minimized, false);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 4, restored_hide: 1, observed_rect: F_RED,
+        }]);
+    }
+    // Preserved move-only path (moveable && !resizeable) and immovable window (!moveable).
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.resizeable = false;
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+        assert.equal(a.trace.some(step => step === 'tile' || step.startsWith('setMaximize')), false);
+        assert.deepEqual(a.writes, [{x: 1288, y: 8, width: 628, height: 784}]);
+        assert.equal(fx.applied('a').length, 1);
+
+        const b = fx.managed('b', F_RED);
+        b.moveable = false;
+        fx.move([{internal_id: 'b', tx_gen: 6, target_rect: T_RED}]);
+        assert.deepEqual(b.writes, []);
+        assert.equal(b.trace.some(step => step === 'tile' || step.startsWith('setMaximize')), false);
+    }
+});
+
+test('KWin output proof rejects gaps, overlaps, outer boundaries and missing, throwing or stale screenAt', () => {
+    // Half-open containment: left/top inclusive (1280, 0) belongs solely to secondary; outer edges excluded.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        const edgeTarget = {x: 1270, y: -10, width: 20, height: 20}; // center (1280, 0)
+        fx.move([{internal_id: 'a', tx_gen: 2, target_rect: edgeTarget}]);
+        assert.deepEqual(a.writes, [{x: 966, y: -392, width: 628, height: 784}, edgeTarget]);
+    }
+    for (const outerTarget of [
+        {x: 1910, y: 100, width: 20, height: 20}, // center (1920, 110) on right edge
+        {x: 1500, y: 390, width: 20, height: 20}, // center (1510, 400) on bottom edge
+    ]) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        fx.move([{internal_id: 'a', tx_gen: 2, target_rect: outerTarget}]);
+        assert.deepEqual(a.writes, [outerTarget]);
+    }
+    // With a third output below, center (1600, 400) belongs solely to the third output.
+    {
+        const primary = {name: 'DP-1', geometry: {x: 0, y: 0, width: 1280, height: 800}, devicePixelRatio: 1};
+        const secondary = {name: 'DP-2', geometry: {x: 1280, y: 0, width: 640, height: 400}, devicePixelRatio: 2};
+        const below = {name: 'DP-3', geometry: {x: 1280, y: 400, width: 640, height: 400}, devicePixelRatio: 1};
+        const fx = stagingFixture([primary, secondary, below]);
+        const targetOnBelow = {x: 1500, y: 350, width: 200, height: 100}; // center (1600, 400)
+        const fromPrimary = fx.managed('a', F_RED);
+        fx.move([{internal_id: 'a', tx_gen: 2, target_rect: targetOnBelow}]);
+        assert.deepEqual(fromPrimary.writes, [{x: 1286, y: 8, width: 628, height: 784}, targetOnBelow]);
+        const fromBelow = fx.managed('b', {x: 1300, y: 450, width: 500, height: 300});
+        fx.move([{internal_id: 'b', tx_gen: 3, target_rect: targetOnBelow}]);
+        assert.deepEqual(fromBelow.writes, [targetOnBelow]);
+    }
+    // Gaps (even when screenAt returns nearest screen) and overlaps (ambiguous containment).
+    for (const [label, screens, start, target, nearest] of [
+        [
+            'F center in gap',
+            [
+                {name: 'DP-1', geometry: {x: 0, y: 0, width: 1280, height: 800}, devicePixelRatio: 1},
+                {name: 'DP-2', geometry: {x: 1400, y: 0, width: 640, height: 400}, devicePixelRatio: 2},
+            ],
+            {x: 1000, y: 100, width: 680, height: 600}, // center (1340, 400) in [1280, 1400)
+            {x: 1408, y: 8, width: 624, height: 384},
+            true,
+        ],
+        [
+            'T center in gap',
+            [
+                {name: 'DP-1', geometry: {x: 0, y: 0, width: 1280, height: 800}, devicePixelRatio: 1},
+                {name: 'DP-2', geometry: {x: 1400, y: 0, width: 640, height: 400}, devicePixelRatio: 2},
+            ],
+            F_RED,
+            {x: 1290, y: 8, width: 100, height: 384}, // center (1340, 200) in gap
+            true,
+        ],
+        [
+            'F center in overlap',
+            [
+                {name: 'DP-1', geometry: {x: 0, y: 0, width: 1280, height: 800}, devicePixelRatio: 1},
+                {name: 'DP-2', geometry: {x: 1000, y: 0, width: 640, height: 400}, devicePixelRatio: 2},
+            ],
+            {x: 900, y: 50, width: 400, height: 300}, // center (1100, 200) in both
+            {x: 1300, y: 8, width: 300, height: 200},
+            false,
+        ],
+        [
+            'T center in overlap',
+            [
+                {name: 'DP-1', geometry: {x: 0, y: 0, width: 1280, height: 800}, devicePixelRatio: 1},
+                {name: 'DP-2', geometry: {x: 1000, y: 0, width: 640, height: 400}, devicePixelRatio: 2},
+            ],
+            F_RED,
+            {x: 1050, y: 50, width: 100, height: 300}, // center (1100, 200) in both
+            false,
+        ],
+    ]) {
+        const fx = stagingFixture(screens);
+        if (nearest) fx.workspace.screenAt = () => screens[1];
+        const a = fx.managed('a', start);
+        fx.move([{internal_id: 'a', tx_gen: 4, target_rect: target}]);
+        assert.deepEqual(a.writes, [target], label);
+        assert.equal(fx.applied('a').length, 1, label);
+    }
+    // Missing, throwing, null, stale-cloned and mismatched screenAt, invalid screens, and topology loss during setMaximize.
+    for (const fault of ['missing', 'throw', 'null', 'staleClone', 'wrongScreen', 'invalidGeom', 'screensThrow', 'lostInMax']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        if (fault === 'missing') delete fx.workspace.screenAt;
+        else if (fault === 'throw') fx.workspace.screenAt = () => { throw Error('boom'); };
+        else if (fault === 'null') fx.workspace.screenAt = () => null;
+        else if (fault === 'staleClone') {
+            fx.workspace.screenAt = pt => containsPoint(fx.primary.geometry, pt)
+                ? fx.primary : {...fx.secondary};
+        } else if (fault === 'wrongScreen') {
+            fx.workspace.screenAt = () => fx.primary;
+        } else if (fault === 'invalidGeom') {
+            fx.workspace.screens = [fx.primary, {name: 'DP-2', geometry: {x: 1280, y: 0, width: 0, height: 400}}];
+        } else if (fault === 'screensThrow') {
+            Object.defineProperty(fx.workspace, 'screens', {get() { throw Error('screens-boom'); }});
+        } else if (fault === 'lostInMax') {
+            a.onMaximize = () => { fx.workspace.screens = []; };
+        }
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [T_RED], fault);
+        assert.equal(fx.applied('a').length, 1, fault);
+    }
+});
+
+test('KWin staging requires a strict rounded size delta greater than 18', () => {
+    for (const [label, start, shouldStage] of [
+        ['width delta 1', {x: 8, y: 8, width: 625, height: 384}, false],
+        ['width delta 2', {x: 8, y: 8, width: 626, height: 384}, false],
+        ['width delta 3', {x: 8, y: 8, width: 627, height: 384}, false],
+        ['width delta 18', {x: 8, y: 8, width: 642, height: 384}, false],
+        ['height delta 18', {x: 8, y: 8, width: 624, height: 402}, false],
+        ['both deltas 18', {x: 8, y: 8, width: 642, height: 402}, false],
+        ['raw 18.4 rounds to 18', {x: 8, y: 8, width: 642.4, height: 384}, false],
+        // round(605.5) = 606, unlike rounding the absolute delta 18.5 to 19.
+        ['grow tie rounds dimensions first', {x: 8, y: 8, width: 605.5, height: 384}, false],
+        ['width shrink delta 19', {x: 8, y: 8, width: 643, height: 384}, true],
+        ['width grow delta 19', {x: 8, y: 8, width: 605, height: 384}, true],
+        ['height shrink delta 19', {x: 8, y: 8, width: 624, height: 403}, true],
+        ['height grow delta 19', {x: 8, y: 8, width: 624, height: 365}, true],
+        ['raw 18.6 rounds to 19', {x: 8, y: 8, width: 642.6, height: 384}, true],
+    ]) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', start);
+        fx.move([{internal_id: 'a', tx_gen: 2, target_rect: T_RED}]);
+        const expectedP = {
+            x: T_RED.x + (T_RED.width - start.width) / 2,
+            y: T_RED.y + (T_RED.height - start.height) / 2,
+            width: start.width,
+            height: start.height,
+        };
+        assert.deepEqual(a.writes, shouldStage ? [expectedP, T_RED] : [T_RED], label);
+        assert.equal(fx.applied('a').length, 1, label);
+    }
+});
+
+test('KWin staging suppresses only matching synchronous P echo while delivering adjusted, sibling, successor, gesture and async callbacks', () => {
+    // Sync exact P suppressed; pre-write setMaximize carries old tx_gen; final T signal and post-return async P delivered.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        fx.move([{internal_id: 'a', tx_gen: 2, target_rect: F_RED}]);
+        fx.resetTrace(a);
+        a.syncSignal = true;
+        a.onMaximize = () => a.frameGeometryChanged.emit();
+        fx.move([{internal_id: 'a', tx_gen: 7, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [P_RED, T_RED]);
+        assert.deepEqual(fx.observed('a').map(e => [e.tx_gen, e.rect]), [
+            [2, F_RED],
+            [7, T_RED],
+        ]);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 7, observed_rect: T_RED,
+        }]);
+        // Async callback at P after ShowAndMove returns proves marker cleanup and no async muting.
+        a.setFrame(P_RED);
+        a.frameGeometryChanged.emit();
+        assert.deepEqual(fx.observed('a').at(-1), {
+            type: 'WindowGeometryObserved', internal_id: 'a', tx_gen: 7, rect: P_RED, left_mouse_down: false,
+        });
+    }
+    // Exact fractional P synchronous echo is suppressed; authority loss inside P stops suppression immediately.
+    {
+        const fx = stagingFixture();
+        const fracF = {x: 10.5, y: 20.25, width: 627.5, height: 783.5};
+        const fracP = {x: 1286.25, y: -191.75, width: 627.5, height: 783.5};
+        const a = fx.managed('a', fracF);
+        a.syncSignal = true;
+        fx.move([{internal_id: 'a', tx_gen: 7, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [fracP, T_RED]);
+        assert.deepEqual(fx.observed('a').map(e => [e.tx_gen, e.rect]), [[7, T_RED]]);
+
+        const b = fx.managed('b', F_RED);
+        b.syncSignal = true;
+        b.afterFrameWrite = (_r, i) => {
+            if (i !== 0) return;
+            fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+            fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
+            b.frameGeometryChanged.emit();
+        };
+        fx.move([{internal_id: 'b', tx_gen: 7, target_rect: T_RED}]);
+        assert.deepEqual(b.writes, [P_RED]);
+        assert.deepEqual(fx.applied('b'), []);
+        assert.deepEqual(fx.observed('b').map(e => [e.tx_gen, e.rect]), [[7, P_RED]]);
+    }
+    // Adjusted/clamped synchronous P callback is NOT suppressed.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        const clamped = {x: P_RED.x + 1, y: 0, width: P_RED.width, height: P_RED.height};
+        a.syncSignal = true;
+        a.onFrameWrite = (_r, i) => i === 0 ? clamped : undefined;
+        fx.move([{internal_id: 'a', tx_gen: 8, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [P_RED, T_RED]);
+        assert.deepEqual(fx.observed('a').map(e => [e.tx_gen, e.rect]), [
+            [8, clamped],
+            [8, T_RED],
+        ]);
+    }
+    // External change after exact P inside the P setter is NOT suppressed.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        const external = {x: 1300, y: 12, width: 628, height: 784};
+        a.syncSignal = true;
+        a.afterFrameWrite = (_r, i) => {
+            if (i === 0) {
+                a.setFrame(external);
+                a.frameGeometryChanged.emit();
+            }
+        };
+        fx.move([{internal_id: 'a', tx_gen: 9, target_rect: T_RED}]);
+        assert.deepEqual(fx.observed('a').map(e => [e.tx_gen, e.rect]), [
+            [9, external],
+            [9, T_RED],
+        ]);
+    }
+    // Sibling emitting frameGeometryChanged at identical rect P during a's P setter is never muted.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        const b = fx.managed('b', P_RED);
+        a.syncSignal = true;
+        a.afterFrameWrite = (_r, i) => { if (i === 0) b.frameGeometryChanged.emit(); };
+        fx.move([{internal_id: 'a', tx_gen: 10, target_rect: T_RED}]);
+        assert.deepEqual(fx.observed('b').map(e => [e.tx_gen, e.rect]), [[0, P_RED]]);
+        assert.deepEqual(fx.observed('a').map(e => [e.tx_gen, e.rect]), [[10, T_RED]]);
+    }
+    // Successor replacing a during a's P setter with rect P is never muted, and outer a stops before T.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.syncSignal = true;
+        a.afterFrameWrite = (_r, i) => {
+            if (i !== 0) return;
+            fx.root.disconnectWindow('a');
+            delete fx.root.trackedWindows.a;
+            const successor = fx.managed('a', P_RED);
+            successor.frameGeometryChanged.emit();
+        };
+        fx.move([{internal_id: 'a', tx_gen: 11, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [P_RED]);
+        assert.deepEqual(fx.applied('a'), []);
+        assert.deepEqual(fx.observed('a').map(e => [e.tx_gen, e.rect]), [[0, P_RED]]);
+    }
+    // Active gesture during P setter is never muted (even at rect P) and aborts T.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.onFrameWrite = (_r, i) => {
+            if (i === 0) a.move = true;
+        };
+        a.syncSignal = true;
+        fx.move([{internal_id: 'a', tx_gen: 12, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [P_RED]);
+        assert.deepEqual(fx.applied('a'), []);
+        assert.deepEqual(fx.observed('a'), [{
+            type: 'WindowGeometryObserved', internal_id: 'a', tx_gen: 12, rect: P_RED, left_mouse_down: true,
+        }]);
+    }
+});
+
+test('KWin staging handles deferred commits, setter refusal and throwing setters with marker cleanup', () => {
+    // Deferred T commit: FrameApplied reports actual live readback P, marker is cleared, later async P and T both deliver.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.syncSignal = true;
+        a.onFrameWrite = (_r, i) => i === 1 ? 'defer' : undefined;
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [P_RED, T_RED]);
+        assert.deepEqual(fx.observed('a'), []);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 5, observed_rect: P_RED,
+        }]);
+        a.frameGeometryChanged.emit();
+        a.setFrame(T_RED);
+        a.frameGeometryChanged.emit();
+        assert.deepEqual(fx.observed('a').map(e => [e.tx_gen, e.rect]), [
+            [5, P_RED],
+            [5, T_RED],
+        ]);
+    }
+    // Setter refusal: both P and T refused -> FrameApplied reports actual F; sync signal at F during P is delivered.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.onFrameWrite = (_r, i) => {
+            if (i === 0) a.frameGeometryChanged.emit();
+            return 'refuse';
+        };
+        fx.move([{internal_id: 'a', tx_gen: 6, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [P_RED, T_RED]);
+        assert.deepEqual(fx.observed('a').map(e => [e.tx_gen, e.rect]), [[6, F_RED]]);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 6, observed_rect: F_RED,
+        }]);
+    }
+    // Setter refusal on P only: T still runs and reports T.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.onFrameWrite = (_r, i) => i === 0 ? 'refuse' : undefined;
+        fx.move([{internal_id: 'a', tx_gen: 7, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [P_RED, T_RED]);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 7, observed_rect: T_RED,
+        }]);
+    }
+    // Throwing setters (desktops, tile, setMaximize, P, T): stop only that attempt, no rollback/receipt/WindowGone, sibling runs, marker clears.
+    for (const where of ['desktops', 'tile', 'setMaximize', 'P', 'T']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        const b = fx.managed('b', {x: 20, y: 20, width: 300, height: 300});
+        const bTarget = {x: 40, y: 40, width: 320, height: 320};
+        fx.move([{internal_id: 'a', tx_gen: 2, target_rect: F_RED}]);
+        fx.resetTrace(a, b);
+        if (where === 'desktops') a.onDesktops = () => { throw Error('desk-throw'); };
+        else if (where === 'tile') a.onTile = () => { throw Error('tile-throw'); };
+        else if (where === 'setMaximize') {
+            a.onMaximize = () => { throw Error('max-throw'); };
+        } else if (where === 'P') {
+            a.onFrameWrite = (r, i) => {
+                if (i === 0) { a.setFrame(r); throw Error('p-throw'); }
+            };
+        } else {
+            a.onFrameWrite = (_r, i) => {
+                if (i === 1) throw Error('t-throw');
+            };
+        }
+        fx.move([
+            {internal_id: 'a', tx_gen: 8, target_rect: T_RED},
+            {internal_id: 'b', tx_gen: 8, target_rect: bTarget},
+        ]);
+        const preFrame = where === 'desktops' || where === 'tile' || where === 'setMaximize';
+        assert.deepEqual(a.writes, preFrame ? [] : where === 'P' ? [P_RED] : [P_RED, T_RED], where);
+        assert.deepEqual(fx.applied('a'), [], where);
+        assert.equal(fx.events.some(e => e.type === 'WindowGone'), false, where);
+        assert.deepEqual(b.writes, [bTarget], where);
+        assert.deepEqual(fx.applied('b'), [{
+            type: 'FrameApplied', internal_id: 'b', tx_gen: 8, observed_rect: bTarget,
+        }], where);
+        if (preFrame) {
+            a.frameGeometryChanged.emit();
+            assert.equal(fx.observed('a').at(-1).tx_gen, 2, where);
+        } else {
+            assert.deepEqual(a.frameGeometry, P_RED, where);
+            a.frameGeometryChanged.emit();
+            assert.deepEqual(fx.observed('a').at(-1), {
+                type: 'WindowGeometryObserved', internal_id: 'a', tx_gen: 8, rect: P_RED, left_mouse_down: false,
+            }, where);
+        }
+    }
+});
+
+test('KWin same-generation nested show and hide invalidate outer attempts without restoring old tokens', () => {
+    const T_INNER_PRIMARY = {x: 16, y: 16, width: 500, height: 300};
+    const T_INNER_SECONDARY = {x: 1300, y: 20, width: 500, height: 300};
+
+    // Sequential same-generation replay is accepted.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_INNER_SECONDARY}]);
+        assert.deepEqual(a.frameGeometry, T_INNER_SECONDARY);
+        assert.deepEqual(fx.applied('a').map(e => [e.tx_gen, e.observed_rect]), [
+            [5, T_RED],
+            [5, T_INNER_SECONDARY],
+        ]);
+    }
+
+    // Nested same-generation ShowAndMove across all mutation boundaries (both same initial txGen and lower initial txGen).
+    for (const initialGen of [0, 5]) {
+        for (const boundary of ['restore', 'skipTaskbar', 'desktops', 'tile', 'setMaximize', 'P', 'T']) {
+            const fx = stagingFixture();
+            const a = fx.managed('a', F_RED);
+            if (initialGen > 0) {
+                fx.move([{internal_id: 'a', tx_gen: initialGen, target_rect: F_RED}]);
+            }
+            if (boundary === 'restore' || boundary === 'skipTaskbar') {
+                fx.root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: initialGen || 1}]});
+            }
+            fx.resetTrace(a);
+            a.syncSignal = true;
+            let fired = false;
+            const nestedTarget = boundary === 'P' ? T_INNER_PRIMARY : T_INNER_SECONDARY;
+            const inject = () => {
+                if (fired) return;
+                fired = true;
+                fx.move([{internal_id: 'a', tx_gen: 5, target_rect: nestedTarget}]);
+                if (boundary === 'P') {
+                    // Outer lost ownership; emitting at P_RED while still inside outer's P setter must NOT be muted.
+                    a.setFrame(P_RED);
+                    a.frameGeometryChanged.emit();
+                    a.setFrame(nestedTarget);
+                }
+            };
+            if (boundary === 'restore') a.onMinimized = value => { if (!value) inject(); };
+            else if (boundary === 'skipTaskbar') a.onSkipTaskbar = () => inject();
+            else if (boundary === 'desktops') a.onDesktops = inject;
+            else if (boundary === 'tile') a.onTile = inject;
+            else if (boundary === 'setMaximize') a.onMaximize = inject;
+            else if (boundary === 'P') a.afterFrameWrite = (_r, i) => { if (i === 0) inject(); };
+            else if (boundary === 'T') a.afterFrameWrite = (_r, i) => { if (i === 1) inject(); };
+
+            fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+            assert.deepEqual(a.frameGeometry, nestedTarget, `${initialGen}:${boundary}`);
+            assert.deepEqual(fx.applied('a'), [{
+                type: 'FrameApplied', internal_id: 'a', tx_gen: 5, observed_rect: nestedTarget,
+                ...(['restore', 'skipTaskbar'].includes(boundary) ? {restored_hide: initialGen || 1} : {}),
+            }], `${initialGen}:${boundary}`);
+            if (boundary === 'P') {
+                assert.ok(fx.observed('a').some(e => e.tx_gen === 5 && e.rect.x === P_RED.x && e.rect.y === P_RED.y),
+                    `${initialGen}:${boundary} stale P marker muted signal`);
+            }
+        }
+    }
+
+    // Nested same-generation HideAndFocus across boundaries (inheriting original skip flags during release).
+    for (const boundary of ['restore', 'skipTaskbar', 'desktops', 'tile', 'setMaximize', 'P', 'T']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.skipPager = false;
+        if (boundary === 'restore' || boundary === 'skipTaskbar') {
+            fx.root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 5}]});
+        } else {
+            fx.move([{internal_id: 'a', tx_gen: 5, target_rect: F_RED}]);
+        }
+        fx.resetTrace(a);
+        let fired = false;
+        const inject = () => {
+            if (fired) return;
+            fired = true;
+            fx.root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 5}]});
+        };
+        if (boundary === 'restore') a.onMinimized = value => { if (!value) inject(); };
+        else if (boundary === 'skipTaskbar') a.onSkipTaskbar = () => inject();
+        else if (boundary === 'desktops') a.onDesktops = inject;
+        else if (boundary === 'tile') a.onTile = inject;
+        else if (boundary === 'setMaximize') a.onMaximize = inject;
+        else if (boundary === 'P') a.afterFrameWrite = (_r, i) => { if (i === 0) inject(); };
+        else if (boundary === 'T') a.afterFrameWrite = (_r, i) => { if (i === 1) inject(); };
+
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+        assert.deepEqual(fx.applied('a'), [], boundary);
+        assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [true, true, true, true], boundary);
+        if (boundary === 'P') assert.deepEqual(a.writes, [P_RED], boundary);
+        else if (boundary !== 'T') assert.deepEqual(a.writes, [], boundary);
+        assert.equal(fx.root.restoreAllHiddenSync(), 1, boundary);
+        assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false, false], boundary);
+    }
+
+    // Nested same-gen HideAndFocus immediately externally unminimized inside P still invalidates outer via op token.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.afterFrameWrite = (_r, i) => {
+            if (i !== 0) return;
+            fx.root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 5}]});
+            a.minimized = false;
+        };
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [P_RED]);
+        assert.deepEqual(fx.applied('a'), []);
+    }
+
+    // Sibling invalidated by same-generation nested show or hide during earlier sibling's P setter.
+    for (const kind of ['show', 'hide']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        const b = fx.managed('b', {x: 20, y: 20, width: 300, height: 300});
+        const bOuter = {x: 60, y: 60, width: 340, height: 340};
+        const bInner = {x: 80, y: 80, width: 360, height: 360};
+        fx.move([{internal_id: 'b', tx_gen: 5, target_rect: b.frameGeometry}]);
+        fx.resetTrace(a, b);
+        a.afterFrameWrite = (_r, i) => {
+            if (i !== 0) return;
+            if (kind === 'show') fx.move([{internal_id: 'b', tx_gen: 5, target_rect: bInner}]);
+            else fx.root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'b', tx_gen: 5}]});
+        };
+        fx.move([
+            {internal_id: 'a', tx_gen: 5, target_rect: T_RED},
+            {internal_id: 'b', tx_gen: 5, target_rect: bOuter},
+        ]);
+        assert.deepEqual(a.writes, [P_RED, T_RED], kind);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 5, observed_rect: T_RED,
+        }], kind);
+        if (kind === 'show') {
+            assert.deepEqual(b.writes, [bInner], kind);
+            assert.deepEqual(fx.applied('b'), [{
+                type: 'FrameApplied', internal_id: 'b', tx_gen: 5, observed_rect: bInner,
+            }], kind);
+        } else {
+            assert.deepEqual(b.writes, [], kind);
+            assert.equal(b.minimized, true, kind);
+            assert.deepEqual(fx.applied('b'), [], kind);
+        }
+    }
+});
+
+for (const boundary of ['refused', 'restore', 'sibling']) {
+    test(`KWin same-generation hide survives RestoreAll at ${boundary}`, () => {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        const target = boundary === 'sibling' ? fx.managed('b', T_RED) : a;
+        target.skipPager = false;
+        fx.hide(...(target === a ? ['a'] : ['a', 'b']));
+        fx.resetTrace(a, target);
+        const replay = value => {
+            if (value) return;
+            fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
+            fx.hide(target.internalId);
+        };
+        if (boundary === 'refused') {
+            a.refuse = true;
+            a.onSkipTaskbar = replay;
+        } else {
+            a.onMinimized = replay;
+        }
+        fx.root.executeCommand({type: 'RestoreAll', token: 77});
+        assert.deepEqual(fx.events.filter(e => e.type === 'WindowHidden').map(e => e.internal_id), [target.internalId]);
+        assert.deepEqual([target.minimized, target.skipTaskbar, target.skipSwitcher, target.skipPager],
+            [true, true, true, true]);
+        assert.equal(fx.events.at(-1).failed, 1);
+        a.refuse = false;
+        a.onMinimized = a.onSkipTaskbar = null;
+        assert.equal(fx.root.restoreAllHiddenSync(), 1);
+        assert.deepEqual([target.minimized, target.skipTaskbar, target.skipSwitcher, target.skipPager],
+            [false, false, false, false]);
+    });
+}
+
+test('KWin rejected nested move cannot interrupt fullscreen flag restoration', () => {
+    const fx = stagingFixture();
+    const a = fx.managed('a', F_RED);
+    a.fullScreen = true;
+    a.skipPager = false;
+    fx.hide('a');
+    a.onSkipTaskbar = () => fx.move([{internal_id: 'a', tx_gen: 2, target_rect: T_RED}]);
+    fx.show('a');
+    assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false, false]);
+    assert.deepEqual(a.writes, []);
+    assert.deepEqual(fx.applied('a').map(e => e.tx_gen), [2]);
+    assert.equal(fx.root.restoreAllHiddenSync(), 0);
+});
+
+test('KWin authority fences (focusFence, snapshotFloor, teardown, newer show/hide) stop attempts and remaining siblings at every mutation boundary', () => {
+    const boundaries = ['restore', 'skipTaskbar', 'skipSwitcher', 'skipPager', 'desktops', 'tile', 'setMaximize', 'P', 'T'];
+    const fenceFaults = ['disableReenable', 'disable', 'restoreAll', 'fullRefresh', 'floor', 'teardown'];
+
+    for (const fault of fenceFaults) {
+        for (const boundary of boundaries) {
+            const fx = stagingFixture();
+            const a = fx.managed('a', F_RED);
+            const b = fx.managed('b', {x: 20, y: 20, width: 300, height: 300});
+            const bTarget = {x: 40, y: 40, width: 320, height: 320};
+            if (boundary === 'restore' || boundary.startsWith('skip')) {
+                a.skipPager = false;
+                fx.hide('a');
+            }
+            fx.resetTrace(a, b);
+            let fired = false, afterInterrupt;
+            const inject = () => {
+                if (fired) return;
+                fired = true;
+                if (fault === 'disableReenable') {
+                    fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+                    fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
+                } else if (fault === 'disable') {
+                    fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+                } else if (fault === 'restoreAll') {
+                    fx.root.executeCommand({type: 'RestoreAll', token: 77});
+                } else if (fault === 'fullRefresh') {
+                    fx.root.executeCommand({type: 'RequestFullRefresh'});
+                } else if (fault === 'floor') {
+                    fx.root.snapshotFloor++;
+                } else if (fault === 'teardown') {
+                    fx.root.lifetime.live = false;
+                }
+                afterInterrupt = a.trace.slice();
+            };
+            if (boundary === 'restore') a.onMinimized = value => { if (!value) inject(); };
+            else if (boundary === 'skipTaskbar') a.onSkipTaskbar = () => inject();
+            else if (boundary === 'skipSwitcher') a.onSkipSwitcher = () => inject();
+            else if (boundary === 'skipPager') a.onSkipPager = inject;
+            else if (boundary === 'desktops') a.onDesktops = inject;
+            else if (boundary === 'tile') a.onTile = inject;
+            else if (boundary === 'setMaximize') a.onMaximize = inject;
+            else if (boundary === 'P') a.afterFrameWrite = (_r, i) => { if (i === 0) inject(); };
+            else if (boundary === 'T') a.afterFrameWrite = (_r, i) => { if (i === 1) inject(); };
+
+            fx.move([
+                {internal_id: 'a', tx_gen: 5, target_rect: T_RED},
+                {internal_id: 'b', tx_gen: 5, target_rect: bTarget},
+            ]);
+            const tag = `${fault}@${boundary}`;
+            assert.deepEqual(fx.applied('a'), [], tag);
+            assert.deepEqual(b.writes, [], `${tag} touched sibling`);
+            assert.deepEqual(fx.applied('b'), [], `${tag} confirmed sibling`);
+            // A nested RestoreAll must finish the saved flags itself. Nothing
+            // in the interrupted attempt may write after that call returns.
+            assert.deepEqual(a.trace, afterInterrupt, tag);
+            if (fault === 'restoreAll' && boundary.startsWith('skip')) {
+                assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false], tag);
+            } else if (boundary === 'restore') {
+                if (fault !== 'restoreAll') {
+                    assert.equal(a.trace.some(s => s.startsWith('skip')), false, tag);
+                }
+                assert.deepEqual(a.writes, [], tag);
+            } else if (boundary === 'skipTaskbar') {
+                assert.equal(a.trace.some(s => s.startsWith('skipSwitcher') || s.startsWith('skipPager')), false, tag);
+                assert.deepEqual(a.writes, [], tag);
+            } else if (boundary === 'skipSwitcher') {
+                assert.equal(a.trace.some(s => s.startsWith('skipPager')), false, tag);
+                assert.deepEqual(a.writes, [], tag);
+            } else if (boundary === 'desktops' || boundary === 'tile' || boundary === 'setMaximize') {
+                assert.deepEqual(a.writes, [], tag);
+            } else if (boundary === 'P') {
+                assert.deepEqual(a.writes, [P_RED], tag);
+                if (fault !== 'teardown') {
+                    a.frameGeometryChanged.emit();
+                    assert.deepEqual(fx.observed('a').at(-1), {
+                        type: 'WindowGeometryObserved', internal_id: 'a', tx_gen: 5, rect: P_RED, left_mouse_down: false,
+                    }, `${tag} leaked P marker`);
+                }
+            }
+        }
+    }
+
+    // Newer show / newer hide across all boundaries stops outer without overwriting newer state or emitting stale receipt.
+    for (const kind of ['newerShow', 'newerHide']) {
+        for (const boundary of boundaries) {
+            const fx = stagingFixture();
+            const a = fx.managed('a', F_RED);
+            const newerTarget = {x: 1300, y: 20, width: 500, height: 300};
+            if (boundary === 'restore' || boundary.startsWith('skip')) {
+                a.skipPager = false;
+                fx.hide('a');
+            }
+            fx.resetTrace(a);
+            let fired = false;
+            const inject = () => {
+                if (fired) return;
+                fired = true;
+                if (kind === 'newerShow') fx.move([{internal_id: 'a', tx_gen: 6, target_rect: newerTarget}]);
+                else fx.root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 6}]});
+            };
+            if (boundary === 'restore') a.onMinimized = value => { if (!value) inject(); };
+            else if (boundary === 'skipTaskbar') a.onSkipTaskbar = () => inject();
+            else if (boundary === 'skipSwitcher') a.onSkipSwitcher = () => inject();
+            else if (boundary === 'skipPager') a.onSkipPager = inject;
+            else if (boundary === 'desktops') a.onDesktops = inject;
+            else if (boundary === 'tile') a.onTile = inject;
+            else if (boundary === 'setMaximize') a.onMaximize = inject;
+            else if (boundary === 'P') a.afterFrameWrite = (_r, i) => { if (i === 0) inject(); };
+            else if (boundary === 'T') a.afterFrameWrite = (_r, i) => { if (i === 1) inject(); };
+
+            fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+            const tag = `${kind}@${boundary}`;
+            if (kind === 'newerShow') {
+                assert.deepEqual(a.frameGeometry, newerTarget, tag);
+                assert.deepEqual(fx.applied('a'), [{
+                    type: 'FrameApplied', internal_id: 'a', tx_gen: 6, observed_rect: newerTarget,
+                    ...(boundary === 'restore' || boundary.startsWith('skip') ? {restored_hide: 1} : {}),
+                }], tag);
+            } else {
+                assert.equal(a.minimized, true, tag);
+                assert.deepEqual(fx.applied('a'), [], tag);
+            }
+        }
+    }
+
+    // Inactive management before ShowAndMove starts prevents frame writes and receipts.
+    {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, []);
+        assert.deepEqual(fx.applied('a'), []);
+    }
+});
+
+test('KWin permission loss, fullscreen, manipulation, user minimize, sibling replacement and live topology replacement stop staged continuation', () => {
+    // Pre-frame and mid-move guards: permission loss, fullscreen, manipulation, deletion.
+    for (const [fault, when] of [
+        ['moveable', 'setMaximize'], ['moveable', 'P'],
+        ['resizeable', 'setMaximize'], ['resizeable', 'P'],
+        ['fullScreen', 'before'], ['fullScreen', 'setMaximize'], ['fullScreen', 'P'],
+        ['move', 'before'], ['move', 'setMaximize'], ['move', 'P'],
+        ['resize', 'before'], ['resize', 'setMaximize'], ['resize', 'P'],
+        ['deleted', 'setMaximize'], ['deleted', 'P'], ['deleted', 'T'],
+    ]) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        const applyFault = () => {
+            if (fault === 'moveable' || fault === 'resizeable') a[fault] = false;
+            else a[fault] = true;
+        };
+        if (when === 'before') applyFault();
+        else if (when === 'setMaximize') a.onMaximize = applyFault;
+        else if (when === 'P') a.afterFrameWrite = (_r, i) => { if (i === 0) applyFault(); };
+        else if (when === 'T') a.afterFrameWrite = (_r, i) => { if (i === 1) applyFault(); };
+
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+        const tag = `${fault}@${when}`;
+        assert.deepEqual(a.writes, when === 'P' ? [P_RED] : when === 'T' ? [P_RED, T_RED] : [], tag);
+        assert.deepEqual(fx.applied('a'), [], tag);
+        if (when === 'P' && fault !== 'deleted') {
+            a.frameGeometryChanged.emit();
+            assert.equal(fx.observed('a').at(-1).tx_gen, 5, `${tag} leaked P marker`);
+        }
+    }
+
+    // Publish the user edge even if its notification is delayed until after recovery.
+    for (const delay of [false, true]) {
+        for (const when of ['restore', 'skipTaskbar', 'skipSwitcher', 'skipPager', 'setMaximize', 'P', 'T']) {
+            const fx = stagingFixture();
+            const a = fx.managed('a', F_RED);
+            a.skipPager = false;
+            fx.hide('a');
+            fx.resetTrace(a);
+            const triggerMinimize = () => {
+                a.delay = delay;
+                a.minimized = true;
+            };
+            if (when === 'restore') a.onMinimized = value => { if (!value) triggerMinimize(); };
+            else if (when.startsWith('skip')) a[`onS${when.slice(1)}`] = triggerMinimize;
+            else if (when === 'setMaximize') a.onMaximize = triggerMinimize;
+            else if (when === 'P') a.afterFrameWrite = (_r, i) => { if (i === 0) triggerMinimize(); };
+            else a.afterFrameWrite = (_r, i) => { if (i === 1) triggerMinimize(); };
+            fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+            const tag = `minimize(delay=${delay})@${when}`;
+            assert.deepEqual(a.writes, when === 'T' ? [P_RED, T_RED] : when === 'P' ? [P_RED] : [], tag);
+            assert.deepEqual(fx.applied('a'), [], tag);
+            assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [true, false, false, false], tag);
+            assert.equal(fx.root.restoreAllHiddenSync(), 0, tag);
+            assert.equal(a.minimized, true, tag);
+            a.minimizedChanged.emit();
+            assert.deepEqual(
+                fx.events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized),
+                [true],
+                tag
+            );
+        }
+    }
+
+    // Only the original owned restore may clear its hide (both newer and same-generation replacement hides).
+    for (const [showGen, hideGen] of [[3, 4], [2, 2]]) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.skipPager = false;
+        fx.root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 2}]});
+        fx.resetTrace(a);
+        let replaced = false;
+        a.onMinimized = value => {
+            if (value || replaced) return;
+            replaced = true;
+            fx.move([{internal_id: 'a', tx_gen: showGen, is_native_fullscreen: true}]);
+            fx.root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: hideGen}]});
+        };
+        fx.move([{internal_id: 'a', tx_gen: 2, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [], `${showGen}/${hideGen}`);
+        assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [true, true, true, true], `${showGen}/${hideGen}`);
+        assert.equal(fx.root.restoreAllHiddenSync(), 1, `${showGen}/${hideGen}`);
+        assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false, false], `${showGen}/${hideGen}`);
+    }
+
+    // Sibling replacement during a's setMaximize/P/T never touches replacement b; self-replacement during P/T stops a.
+    for (const when of ['setMaximize', 'P', 'T']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        fx.managed('b', {x: 20, y: 20, width: 300, height: 300});
+        let replacementB;
+        const replaceB = () => {
+            fx.root.disconnectWindow('b');
+            delete fx.root.trackedWindows.b;
+            replacementB = fx.managed('b', {x: 50, y: 50, width: 200, height: 200});
+        };
+        if (when === 'setMaximize') a.onMaximize = replaceB;
+        else if (when === 'P') a.afterFrameWrite = (_r, i) => { if (i === 0) replaceB(); };
+        else a.afterFrameWrite = (_r, i) => { if (i === 1) replaceB(); };
+        fx.move([
+            {internal_id: 'a', tx_gen: 5, target_rect: T_RED},
+            {internal_id: 'b', tx_gen: 5, target_rect: {x: 100, y: 100, width: 400, height: 400}},
+        ]);
+        assert.deepEqual(a.writes, [P_RED, T_RED], when);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 5, observed_rect: T_RED,
+        }], when);
+        assert.deepEqual(replacementB.writes, [], when);
+        assert.deepEqual(fx.applied('b'), [], when);
+    }
+    for (const when of ['P', 'T']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        let replacementA;
+        a.afterFrameWrite = (_r, i) => {
+            if ((when === 'P' && i === 0) || (when === 'T' && i === 1)) {
+                fx.root.disconnectWindow('a');
+                delete fx.root.trackedWindows.a;
+                replacementA = fx.managed('a', {x: 50, y: 50, width: 200, height: 200});
+            }
+        };
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, when === 'P' ? [P_RED] : [P_RED, T_RED], when);
+        assert.deepEqual(replacementA.writes, [], when);
+        assert.deepEqual(fx.applied('a'), [], when);
+    }
+
+    // Live output identity recheck before final staged write T: topology replacement or removal during P aborts T.
+    for (const mode of ['replaceDestination', 'replaceSource', 'removeDestination']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        a.afterFrameWrite = (_r, i) => {
+            if (i !== 0) return;
+            if (mode === 'replaceDestination') {
+                fx.workspace.screens = [fx.primary, {...fx.secondary, geometry: {...fx.secondary.geometry}}];
+            } else if (mode === 'replaceSource') {
+                fx.workspace.screens = [{...fx.primary, geometry: {...fx.primary.geometry}}, fx.secondary];
+            } else {
+                fx.workspace.screens = [fx.primary];
+            }
+        };
+        fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [P_RED], mode);
+        assert.deepEqual(fx.applied('a'), [], mode);
+        a.frameGeometryChanged.emit();
+        assert.deepEqual(fx.observed('a').at(-1), {
+            type: 'WindowGeometryObserved', internal_id: 'a', tx_gen: 5, rect: P_RED, left_mouse_down: false,
+        }, `${mode} leaked P marker`);
+    }
 });
