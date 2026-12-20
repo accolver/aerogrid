@@ -87,6 +87,17 @@ for all 70 samples in each run. It overlapped the expanded control. A separate
 [command regression](https://github.com/accolver/aerogrid/issues/242#issuecomment-7887426412)
 produced both expected frames, including `(1288,8,624,384)` for the moved tile.
 
+[Native traces](https://github.com/accolver/aerogrid/issues/242#issuecomment-7887705388)
+showed GTK acknowledged the resize but waited for a frame callback. A
+destination repaint released it; a source repaint did not. At
+[`bd3a7ea`](https://github.com/accolver/aerogrid/pull/257), KWin first moved
+the tile at its existing size, centered on the destination, then applied the
+final frame. Both directions passed at equal and mixed scales. Disabling the
+occupied 2× virtual output hid and journaled only the displaced tile. After
+SIGKILL both windows were reachable before and after re-enable, with the
+control frame unchanged. The workaround requires an unambiguous destination
+and a rounded width or height change greater than 18 logical pixels.
+
 ### Plasma shortcut service
 
 On [KWin 6.3.6 at `88f2f47`](https://github.com/accolver/aerogrid/pull/246),
@@ -171,6 +182,14 @@ switch to workspace 2, the observer advanced 50 ticks but both tiles
 were still visible and journal 44,613 was still empty. The [failure
 recorder](https://github.com/accolver/aerogrid/issues/250) raised `TypeError`
 after saving the native, journal and checkpoint snapshots.
+
+The [GNOME recorder fix](https://github.com/accolver/aerogrid/pull/254) and
+[KWin counterpart](https://github.com/accolver/aerogrid/pull/256) preserved
+the original timeout and evidence for 2, 50 and 50 windows in private soak,
+loaded and loaded-live failure controls on each compositor. A separate
+[GNOME diagnostic run](https://github.com/accolver/aerogrid/issues/249#issuecomment-7888071776)
+verified 326 switches and crash recovery in 65 seconds. Its injected failure
+occurred after publication, unlike the unchanged journal in the long run.
 
 ### Recovery during a pending show
 
