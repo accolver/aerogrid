@@ -650,7 +650,9 @@ The runner reports the fixture temp parent's filesystem and selected flags,
 plus the process's own cgroup v2 `cpu.max` (quota and period in µs, not an
 effective limit across ancestors), once. Missing metadata is `unavailable`.
 The L5 harness translates `AEROGRID_L5_X11_SCHED=1` into `AEROGRID_X11_WAL_SCHED=1`
-only on its debug X11 test daemons. No samples on plain writes, prunes or
+only on its debug X11 test daemons. The private VSCodium runner also requests
+these samples on its daemon with `--diagnostic-cli` (#185), and prints the
+bounded trace only after a failure snapshot. No samples on plain writes, prunes or
 loaded probes. When combining with #231/#243, keep this opt-in on the X11
 `write_observed` path behind `export.is_none()`; never enable it on GNOME's
 shared history or the loaded collector's physical `write_wal` path.

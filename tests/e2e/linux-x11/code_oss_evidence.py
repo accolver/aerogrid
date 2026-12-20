@@ -96,6 +96,7 @@ class EditorEvidence(unittest.TestCase):
             self.assertTrue(lines[1].startswith("move B trace B x11_worker: "))
             self.assertTrue(any(row.startswith("move B trace B x11_wal_us: ")
                                 and "in_first32=true" in row and "hide_dispatch=Some(" in row
+                                and " sched=complete " in row
                                 for row in lines), lines)
             for private in ("PRIVATE", directory, *(str(t[2]) for t in targets.values())):
                 self.assertNotIn(private, output.getvalue())
