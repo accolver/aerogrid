@@ -10,8 +10,10 @@ import secrets
 import select
 import signal
 import socket
+import stat
 import struct
 import subprocess as sp
+import sys
 import tempfile
 import time
 
@@ -191,6 +193,80 @@ document.title = 'merge-' + crypto.getRandomValues(new Uint32Array(4)).join('-')
     return start(stack, args.binary, *flags, page.as_uri())
 
 
+def renderer_form(cmdline):
+    argv = cmdline.rstrip(b"\0").split(b"\0")
+    if b"--type=renderer" in argv:
+        return "argv"
+    # Chromium's Linux zygote uses setproctitle: one space-joined string,
+    # with the process type first. Never split spaces inside ordinary argv.
+    if len(argv) == 1:
+        head = argv[0].split(b" ", 2)
+        if (len(head) >= 2 and head[0] in (b"/usr/lib/chromium/chromium", b"/proc/self/exe")
+                and head[1] == b"--type=renderer"):
+            return "title"
+    return None
+
+
+def renderer_sandbox(browser, counts):
+    """Sample the private procfs after the fixture has rendered, before gestures."""
+    def identity(pid):
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        return int(fields[1]), int(fields[19])  # parent and start ticks
+
+    def status(pid):
+        lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+        return dict(line.split(":", 1) for line in lines)
+
+    def snapshot():
+        return {int(p.name): identity(p.name) for p in Path("/proc").glob("[0-9]*")}
+
+    counts.update(descendants=0, markers=0, argv=0, title=0, verified=0, stable=False)
+    if browser.poll() is not None:
+        raise RuntimeError("browser exited during sandbox check")
+    try:
+        tree = snapshot()
+        baseline = status(browser.pid)
+        renderers = []
+        for pid in tree:
+            ancestor = pid
+            while ancestor and ancestor != browser.pid:
+                parent, birth = tree[ancestor]
+                if parent and (parent not in tree or tree[parent][1] > birth):
+                    return None
+                ancestor = parent
+            if not ancestor or pid == browser.pid:
+                continue
+            counts["descendants"] += 1
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+            # An ambiguous marker cannot prove isolation or be silently
+            # omitted when another renderer passes the kernel checks.
+            marker = re.search(rb"(?:^|[\0\s])--type=renderer(?=$|[\0\s])", cmdline)
+            counts["markers"] += int(marker is not None)
+            form = renderer_form(cmdline)
+            if not form:
+                if marker:
+                    raise RuntimeError("unrecognized renderer command line")
+                continue
+            counts[form] += 1
+            info = status(pid)
+            if not (len(info["NSpid"].split()) > len(baseline["NSpid"].split())
+                    and int(info["NoNewPrivs"]) == 1 and int(info["CapEff"], 16) == 0
+                    and int(info["Seccomp"]) == 2
+                    and int(info["Seccomp_filters"]) > int(baseline["Seccomp_filters"])):
+                raise RuntimeError("renderer lacks sandbox evidence")
+            counts["verified"] += 1
+            renderers.append((pid, tree[pid][1]))
+        # Reject PID reuse, reparenting and partial observations during startup.
+        if tree != snapshot():
+            return None
+        counts["stable"] = True
+        return tuple(sorted(renderers))
+    except (ProcessLookupError, FileNotFoundError):
+        return None
+    except OSError:
+        raise RuntimeError("renderer procfs unavailable") from None
+
+
 def property_snapshot(window, atom):
     # GetProperty lengths are in 32-bit units, even for 8-bit titles.
     # A second request could read a different value or start past its end.
@@ -201,6 +277,135 @@ def property_snapshot(window, atom):
         raise RuntimeError(f"oversized property XID={window.id} atom={atom} "
                            f"bytes_after={reply.bytes_after}")
     return list(reply.value)
+
+
+def remap_wal(path, daemon, targets, births):
+    """Describe identities, never copy arbitrary recovery data into the log."""
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return "not regular"
+            data = f.read(65537)
+        if len(data) > 65536:
+            return "oversized"
+        doc = json.loads(data)
+        entries = doc["entries"]
+        if type(doc["daemon_pid"]) is not int or not isinstance(entries, list):
+            return "invalid"
+        for entry in entries:
+            if not isinstance(entry, dict) or any(type(entry.get(k)) is not int
+                    for k in ("handle", "pid", "process_start_time")):
+                return "invalid"
+            method = entry.get("hide_method")
+            if isinstance(method, dict) and "X11UnmapMarked" in method:
+                words = method["X11UnmapMarked"]
+                if (not isinstance(words, list) or len(words) != 4
+                        or any(type(v) is not int or not 0 <= v < 2**32 for v in words)):
+                    return "invalid"
+        result = {"daemon": doc["daemon_pid"] == daemon, "entries": len(entries)}
+        for label, (xid, pid, marker) in targets.items():
+            matches = [e for e in entries if e["handle"] == xid]
+            result[label] = {"handles": len(matches), "identity": any(
+                e["pid"] == pid and e["process_start_time"] == births[label]
+                and e.get("hide_method") == {"X11UnmapMarked": marker} for e in matches)}
+        return result
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "unreadable"
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return "invalid"
+
+
+def remap_snapshot():
+    """Failure-only child: use a new X connection, not the harness socket."""
+    path, daemon, targets = json.load(sys.stdin)
+    births = {}
+    report = {}
+    for label, (_, pid, _) in targets.items():
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+            births[label] = int(fields[19])
+            report[label] = {"stopped": fields[0] in (b"T", b"t")}
+        except OSError:
+            births[label] = None
+            report[label] = {"process": "unavailable"}
+    report["wal"] = remap_wal(path, daemon, targets, births)
+    x = display.Display()
+    root = x.screen().root
+
+    def prop(w, name):
+        return property_snapshot(w, x.intern_atom(name))
+
+    def scalar(w, key):
+        value = prop(w, key)
+        return value[0] if len(value) == 1 else None
+
+    def input_owner():
+        focus = x.get_input_focus().focus
+        for _ in range(32):
+            if focus in (X.NONE, X.PointerRoot, root):
+                return {X.NONE: "none", X.PointerRoot: "pointer"}.get(focus, "root")
+            for label, (xid, _, _) in targets.items():
+                if focus.id == xid:
+                    return label
+            try:
+                focus = focus.query_tree().parent
+            except error.BadWindow:
+                return "vanished"
+            if focus == root:
+                return "other"
+        return "truncated"
+
+    managed = prop(root, "_NET_CLIENT_LIST")
+    active = prop(root, "_NET_ACTIVE_WINDOW")
+    report.update(clients=len(managed), desktop=scalar(root, "_NET_CURRENT_DESKTOP"),
+                  input=input_owner())
+    for label, (xid, pid, marker) in targets.items():
+        w = x.create_resource_object("window", xid)
+        item = report[label]
+        item.update(managed=xid in managed, active=active == [xid])
+        try:
+            item.update(mapped=w.get_attributes().map_state,
+                        lifetime=prop(w, "_AEROGRID_WINDOW_LIFETIME") == marker,
+                        pid=prop(w, "_NET_WM_PID") == [pid],
+                        desktop=scalar(w, "_NET_WM_DESKTOP"),
+                        wm_state=next(iter(prop(w, "WM_STATE")), None),
+                        hidden=x.intern_atom("_NET_WM_STATE_HIDDEN") in prop(w, "_NET_WM_STATE"))
+            g = w.get_geometry()
+            l, r, t, b = prop(w, "_GTK_FRAME_EXTENTS") or [0] * 4
+            item["frame"] = [g.x + l, g.y + t, g.width - l - r, g.height - t - b]
+        except (error.BadWindow, error.BadDrawable):
+            item["window"] = "vanished"
+        except (ValueError, RuntimeError):
+            item["window"] = "invalid"
+    return report
+
+
+def wait_for_b(stage, probe, wal, daemon, targets, **options):
+    try:
+        return wait(stage, probe, **options)
+    except Exception:
+        # A server grab can block even GetInputFocus. Bound the entire sample,
+        # including connection setup, without interrupting the harness display.
+        try:
+            command = ("import sys; sys.stdout = sys.stderr; import browser, json; "
+                       "print(json.dumps(browser.remap_snapshot()), file=sys.__stdout__)")
+            # isolate() clears PYTHONPATH; reuse just the loaded Xlib's package root.
+            env = dict(os.environ, PYTHONPATH=str(Path(X.__file__).resolve().parents[1]))
+            sample = sp.run([sys.executable, "-B", "-c", command], cwd=Path(__file__).parent, env=env,
+                            input=json.dumps([str(wal), daemon.pid, targets]), text=True,
+                            stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=2, check=True)
+            summary = sample.stdout.strip()
+        except sp.TimeoutExpired:
+            summary = "timeout"
+        except Exception:
+            summary = "unavailable"
+        try:
+            print(stage, "snapshot daemon alive", daemon.poll() is None, summary, flush=True)
+        except Exception:
+            pass  # Diagnostic failures must not replace the original failure.
+        raise
 
 
 def exercise(stack, args, home, x):
@@ -291,8 +496,15 @@ alt-shift-2 = 'move-node-to-workspace 2'
         wait(f"{label} first managed client", lambda: running() and discover(owned), timeout=45)
         print("launch to adoption seconds", round(time.monotonic() - started, 3))
         ready_title = b"fixture-rendered" if label == "cold" else label.encode()
-        return child, wait(label, lambda: running() and discover(
+        window = wait(label, lambda: running() and discover(
             lambda w: owned(w) and ready_title in bytes(prop(w, "_NET_WM_NAME")) and focused(w)))
+        if args.require_renderer_sandbox:
+            counts = {}
+            try:
+                wait("renderer sandbox", lambda: renderer_sandbox(child, counts), samples=2)
+            finally:
+                print(label, "renderer sandbox last sample", counts, flush=True)
+        return child, window
 
     full = (0, 0, 1920, 1080)
     wait("WM ready", lambda: prop(root, "_NET_SUPPORTING_WM_CHECK"))
@@ -675,10 +887,13 @@ alt-shift-2 = 'move-node-to-workspace 2'
         wait("focus B during stall", lambda: focused(b))
     finally:
         first.send_signal(signal.SIGCONT)
+    targets = {"A": (a.id, first.pid, marker), "B": (b.id, second.pid, control)}
     key("Alt_L", "Shift_L", "2")
-    wait("move B", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False))
+    wait_for_b("move B", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False),
+               wal, daemon, targets)
     key("Alt_L", "2")
-    wait("remap B", lambda: same_clients() and focused(b) and frame(b) == full and visible(a, False))
+    wait_for_b("remap B", lambda: same_clients() and focused(b) and frame(b) == full and visible(a, False),
+               wal, daemon, targets)
     key("Alt_L", "1")
     wait("remap A", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False))
     tabs()
@@ -725,10 +940,14 @@ if __name__ == "__main__":
     parser.add_argument("browser", choices=("firefox", "chromium"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("daemon", type=Path)
+    parser.add_argument("--require-renderer-sandbox", action="store_true",
+                        help="require Chromium renderer isolation in a private PID namespace")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--adoption-only", action="store_true")
     scenario.add_argument("--merge-source", choices=("single", "multi"), default="single")
     options = parser.parse_args()
+    if options.require_renderer_sandbox and options.browser != "chromium":
+        parser.error("renderer sandbox check requires Chromium")
     options.binary = options.binary.absolute()
     options.daemon = options.daemon.absolute()
     if not os.getuid():
