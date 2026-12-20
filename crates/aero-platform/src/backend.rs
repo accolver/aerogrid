@@ -610,6 +610,14 @@ pub enum PlatformEvent {
         handle: PlatformWindowHandle,
         at: SimInstant,
     },
+    /// Carbon ordinals are local to one registration. Only startup uses `None`.
+    #[serde(skip)]
+    MacHotkeyPressed {
+        binding_id: u32,
+        registration: Option<CommandToken>,
+        mode: String,
+        at: SimInstant,
+    },
     /// In-process only. A repeat is never an IPC command or an unlock signal.
     #[serde(skip)]
     HotkeyRepeat {

@@ -24,7 +24,7 @@ pub const OSSTATUS_PARAM_ERR: i32 = -50;
 /// Compiled Carbon hotkey specification ready for `RegisterEventHotKey`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarbonHotkeySpec {
-    /// Upstream 1-based binding ID dispatched back to `Brain` in `PlatformEvent::HotkeyTriggered`.
+    /// Upstream 1-based binding ID within this mode and registration.
     pub binding_id: u32,
     pub mode: String,
     pub registration: Option<aero_platform::CommandToken>,

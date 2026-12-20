@@ -1010,7 +1010,7 @@ where
         if let Some(permit) = permit {
             engine_for_hotkey.on_carbon_repeat(spec, permit);
         } else {
-            let _ = engine_for_hotkey.on_carbon_hotkey_fired(spec.binding_id, spec.keymap_gen);
+            let _ = engine_for_hotkey.on_carbon_hotkey_fired(spec);
         }
     })) {
         Ok(mgr) => Some(mgr),
