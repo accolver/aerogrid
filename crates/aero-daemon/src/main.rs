@@ -1793,7 +1793,7 @@ async fn run_wayland_daemon_async(
         let _ = dbus_conn.close().await;
     })
     .await;
-    if matches!(finalized, Ok(Ok(()))) {
+    if matches!(finalized, Ok(Ok(_))) {
         0
     } else {
         eprintln!("ERROR: Wayland WAL finalization failed: {finalized:?}");

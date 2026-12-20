@@ -348,34 +348,38 @@ impl DiskWalWriter {
 
     /// Off-actor under the session lock. `KWin` receipts cover only the exact
     /// snapshot sent for restoration; GNOME reports all live bridge ownership.
+    /// `Ok(false)` means shutdown completed without proof of a clean journal.
     #[cfg(target_os = "linux")]
     pub fn finish_wayland(
         &self,
         summary: Option<aero_platform::RestoreSummary>,
         kde_entries: Option<&[RecoveryEntry]>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let Some(seq) = self.finish_sequence()? else {
-            return Ok(());
+            return Ok(false);
         };
         if !summary.is_some_and(aero_platform::RestoreSummary::all_restored) {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(entries) = kde_entries {
             if seq == 0 {
                 // This writer has no claim on a previous daemon's file.
-                return Ok(());
+                return Ok(entries.is_empty()
+                    && fs::symlink_metadata(self.path())
+                        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound));
             }
             let Some(doc) = read_and_verify_wal(self.path()).map_err(io::Error::other)? else {
-                return Ok(());
+                return Ok(false);
             };
             if doc.payload.daemon_pid != std::process::id()
                 || doc.payload.wal_seq != seq
                 || doc.payload.entries != entries
             {
-                return Ok(());
+                return Ok(false);
             }
         }
-        remove_wal_if_present(self.path())
+        remove_wal_if_present(self.path())?;
+        Ok(true)
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -843,8 +847,8 @@ mod tests {
             assert!(!finish.is_finished());
             assert_eq!(fs::read(&path)?, original);
             release.send(())?;
-            finish.await??;
             let removed = confirmed && profile == TargetProfile::LinuxGnome;
+            assert_eq!(finish.await??, removed);
             if removed {
                 assert!(!path.try_exists()?);
                 DiskWalWriter::new(path.clone())
@@ -893,6 +897,20 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn kwin_idle_shutdown_distinguishes_absence_from_unclaimed_journal() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("recovery.json");
+        let summary = Some(aero_platform::RestoreSummary::default());
+        let finish = || DiskWalWriter::new(path.clone()).finish_wayland(summary, Some(&[]));
+        assert!(finish()?);
+        fs::write(&path, b"unclaimed")?;
+        assert!(!finish()?);
+        assert_eq!(fs::read(&path)?, b"unclaimed");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn kwin_shutdown_only_removes_matching_publication() -> Result<(), Box<dyn std::error::Error>> {
         for case in [
             "match",
@@ -932,7 +950,11 @@ mod tests {
             let fresh = DiskWalWriter::new(disk.path().to_owned());
             let writer = if case == "prior" { &fresh } else { &disk };
             writer.begin_close();
-            writer.finish_wayland(summary, Some(&snapshot))?;
+            assert_eq!(
+                writer.finish_wayland(summary, Some(&snapshot))?,
+                case == "match",
+                "{case}"
+            );
             if case == "match" {
                 assert!(!disk.path().try_exists()?);
             } else {
