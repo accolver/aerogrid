@@ -138,6 +138,23 @@ failed the pager and focus-left cases. Six writes reached `rename` within
 199 µs of submission but spent 80.682–111.508 ms between the timestamps
 around that call. Each exceeded its authorization deadline. No hide was
 dispatched. The timestamps include time the writer may have been off CPU.
+Two [scheduler diagnostic runs](https://github.com/accolver/aerogrid/issues/200#issuecomment-7887839389)
+on `660e719` passed 294/294 Xvfb cases without reproducing those stalls.
+
+### X11 hotkey dispatch
+
+At [`8326c0e`](https://github.com/accolver/aerogrid/pull/255), each loaded
+release run verified 800 workspace changes and restored all 50 windows.
+For 200 XTEST events per direction, the time from resolved keypress to
+first show dispatch return was 138 µs p95 to workspace 2 and 140 µs to
+workspace 1. Final hide dispatch included the 16 ms arrival barrier and
+took 17.972/17.899 ms p95 respectively. All 400 first dispatches were under
+16 ms; all 400 final hides exceeded it. These timings exclude physical
+keyboard delivery and do not establish when the worker applied each change.
+
+The [first uninstrumented CLI run](https://github.com/accolver/aerogrid/issues/70#issuecomment-7888045289)
+missed the 5 ms p95 budget at 5.283 ms to workspace 2. The repeat measured
+1.765/1.855 ms to workspaces 2/1. The variance remains unexplained.
 
 ### Wayland endurance
 
