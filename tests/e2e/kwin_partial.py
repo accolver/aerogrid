@@ -130,19 +130,25 @@ def partial(before, manager, fixture, wal, snapshot, query, wait, children, mode
                     for op, uuid in [(show, ids[0])] + [(h, ids[1]) for h in holds])):
             raise RuntimeError(f"wrong bridge session or owned shows: {events}")
         batches, dropped = details("send"), details("drop")
-        if (negative and any("restored_hide" in b["ev"] for b in batches)) or (not negative and dropped):
+        proofs = [b["ev"] for b in batches if "restored_hide" in b["ev"]]
+        if (negative and proofs) or (not negative and dropped):
             raise RuntimeError("incorrect receipt injection")
+        for b in batches:
+            if b["bridge"] != bridge or b["epoch"] != epoch or b["batch"] <= floor:
+                raise RuntimeError(f"stale receipt batch: {b}")
+        rect = dict(zip(("x", "y", "width", "height"), original[0]["frame"]))
+        for ev in proofs + dropped:
+            if (ev["internal_id"] != ids[0] or ev["tx_gen"] < show["tx_gen"]
+                    or ev["restored_hide"] != show["hide"] or ev["observed_rect"] != rect):
+                raise RuntimeError(f"unexpected restoration proof: {ev}")
         sent = [b for b in batches if b["ev"]["internal_id"] == ids[0] and b["ev"]["tx_gen"] == show["tx_gen"]]
         if not sent or (negative and not dropped):
             return None
         receipt = dropped[0] if negative else sent[0]["ev"]
         batch = sent[0]["batch"]
-        if (receipt["internal_id"] != ids[0] or receipt["tx_gen"] != show["tx_gen"]
-                or receipt["restored_hide"] != show["hide"]
-                or receipt["observed_rect"] != sent[0]["ev"]["observed_rect"]):
+        if (receipt["tx_gen"] != show["tx_gen"] or receipt.get("restored_hide") != show["hide"]
+                or sent[0]["ev"]["observed_rect"] != rect):
             raise RuntimeError(f"unmatched receipt: {receipt}, {show}")
-        if sent[0]["bridge"] != bridge or sent[0]["epoch"] != epoch or batch <= floor:
-            raise RuntimeError(f"stale receipt batch: {sent[0]}")
         if batch not in details("ack"):
             return None
         cuts = [json.loads(line.split("AG-CUT:", 1)[1]) for line in text.splitlines() if "AG-CUT:" in line]
@@ -179,6 +185,8 @@ def partial(before, manager, fixture, wal, snapshot, query, wait, children, mode
                     or doc["wal_seq"] < initial["wal_seq"] or doc["entries"] not in (initial["entries"], expected)):
                 raise RuntimeError(f"wrong published WAL: {doc}")
             if negative:
+                if data != raw or not os.path.samefile(wal, prior.fileno()):
+                    raise RuntimeError("WAL rewritten without restoration proof")
                 if time.monotonic() < deadline:
                     return None
             elif doc["entries"] != expected:
@@ -195,11 +203,12 @@ def partial(before, manager, fixture, wal, snapshot, query, wait, children, mode
                     raise RuntimeError("journal changed across cut")
 
             verify()
-            fence, _ = sample()
+            fence, _ = wait("observer fence after WAL read", sample, children, 2)
             confirmed, middle = wait("fresh native split after publication",
                                      lambda: state(max(hidden, fence), (True, False)), children)
-            if middle[1]["changes"] != parked_windows[1]["changes"] or not evidence("live"):
-                raise RuntimeError("held tile or bridge changed")
+            wait("same live session at cut", lambda: evidence("live"), children, 2)
+            if middle[1]["changes"] != parked_windows[1]["changes"]:
+                raise RuntimeError("held tile changed")
             verify()
             manager.kill()
             if manager.wait(timeout=5) != -9:
@@ -209,7 +218,7 @@ def partial(before, manager, fixture, wal, snapshot, query, wait, children, mode
             previous = confirmed
             for stage, timeout in (("armed", 3), ("fired", 7)):
                 result = wait("disconnect timer " + stage, lambda: evidence(stage), children, timeout)
-                fence, _ = sample()
+                fence, _ = wait("observer fence after " + stage, sample, children, 2)
                 previous, windows = wait("native state after " + stage,
                                          lambda: state(max(previous, fence), (True, stage == "fired")), children, 2)
                 if (windows[0] != middle[0]
