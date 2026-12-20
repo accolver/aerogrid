@@ -55,6 +55,24 @@ function minimizeFixture() {
     return {root, track, hide, show, events, activations, workspace, focus, later, receipts};
 }
 
+test('KWin priority changes only primary, preserving screen order and older API fallback', () => {
+    const {root, workspace} = minimizeFixture();
+    const a = {name: 'A', devicePixelRatio: 1};
+    const b = {name: 'B', devicePixelRatio: 2};
+    workspace.screens = [];
+    const snapshot = () => Array.from(root.snapshotMonitors(), m => [m.id, m.name, m.scale_factor, m.is_primary]);
+    assert.deepEqual(snapshot(), []);
+    workspace.screens = [a, b];
+    const fallback = [['kde-A', 'A', 1, true], ['kde-B', 'B', 2, false]];
+    assert.deepEqual(snapshot(), fallback);
+    for (const order of [[], [null], [{...b}], [{...b}, a]]) {
+        workspace.screenOrder = order;
+        assert.deepEqual(snapshot(), fallback);
+    }
+    workspace.screenOrder = [null, {...a}, b, a];
+    assert.deepEqual(snapshot(), [['kde-A', 'A', 1, false], ['kde-B', 'B', 2, true]]);
+});
+
 test('KWin rejected activation, refused restore and nested minimize never confirm focus', () => {
     for (const fault of ['reject', 'refuse', 'nested']) {
         const {track, hide, show, workspace, focus, later, receipts} = minimizeFixture();
