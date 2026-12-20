@@ -71,9 +71,17 @@ def run(work, daemon, cli, fixture_cmd):
         raise RuntimeError("requires a dedicated disposable Aqua login")
     kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
     existing = kde and os.environ.get("AEROGRID_KWIN_EXISTING") == "1"
-    if existing and (not work.match("/tmp/aerogrid-test.*/run")
-                     or Path(os.environ["XDG_CONFIG_HOME"]) != work.parent / "config"):
-        raise RuntimeError("KWin reconfigure requires the private compositor runner")
+    if not mac and (not work.match("/tmp/aerogrid-test.*/run")
+                    or Path(os.environ["XDG_CONFIG_HOME"]) != work.parent / "config"
+                    or os.environ.get("GSETTINGS_BACKEND") != "keyfile"
+                    or os.environ.get("WAYLAND_DISPLAY") != "aerogrid-test"):
+        raise RuntimeError("bridge lifecycle requires the private compositor runner")
+    outputs = None
+    mixed = os.environ.get("AEROGRID_MIXED")
+    if not mac and not kde and mixed in ("1", "occupied", "pending"):
+        from mutter import VirtualOutputs
+        outputs = VirtualOutputs(int(os.environ["AEROGRID_SHELL_PID"]))
+        outputs.configure(False)
     wal = work / "recovery.json"
     report = work / "frames.json"
     socket = os.environ["AEROSPACE_SOCKET"]
@@ -129,7 +137,7 @@ outer.bottom = 8
         if existing:
             fixture = subprocess.Popen(fixture_cmd)
             children.append(fixture)
-            initial = wait("both GTK windows mapped before loading KWin bridge", snapshot, children)
+            initial = wait("both windows mapped before loading KWin bridge", snapshot, children)
             config = Path(os.environ["XDG_CONFIG_HOME"]) / "kwinrc"
             settings = config.read_text()
             if "aerospace-rsEnabled=false" not in settings or tiled(initial["windows"], initial["area"]):
@@ -179,10 +187,66 @@ outer.bottom = 8
             subscriber = subprocess.Popen([cli, "subscribe", "focused-workspace-changed"], stdout=out)
         children.append(subscriber)
 
-        def observed(name):
-            return any(json.loads(line).get("workspace") == name for line in events.read_text().splitlines())
+        def observed(name, offset=0):
+            return any(json.loads(line).get("workspace") == name
+                       for line in events.read_bytes()[offset:].splitlines())
 
         wait("initial workspace event", lambda: observed("1"), children)
+        if not mac:
+            def focused(data):
+                if not data:
+                    return None
+                active = [w for w in data["windows"] if w["focused"]]
+                if len(active) != 1:
+                    return None
+                native = query("list-windows", "--focused", "--format", "%{window-id-native}")
+                return active[0]["id"] if str(handles[active[0]["id"]]) == native else None
+
+            previous = None
+
+            def stable_focus():
+                nonlocal previous
+                data = snapshot()
+                current = focused(data)
+                if current and previous and previous[0] == current and data["seq"] > previous[1]:
+                    return current
+                previous = (current, data["seq"]) if current else None
+                return None
+
+            current = wait("native and CLI focus agree", stable_focus, children)
+            other, = original.keys() - {current}
+            logical = query("list-windows", "--workspace", "1", "--pid", str(fixture.pid),
+                            "--format", "%{window-id-native}|%{window-id}")
+            ids = dict(row.split("|") for row in logical.splitlines())
+            query("focus", "--window-id", ids[str(handles[other])])
+            wait("native focus transferred to the other tile",
+                 lambda: focused(snapshot()) == other, children)
+            if outputs:
+                print("Primary controls", original, "focused", other, flush=True)
+
+                def stable_on_primary(count):
+                    data = adopted()
+                    rows = query("list-windows", "--all", "--format",
+                                 "%{app-pid}|%{window-id-native}|%{workspace}|%{monitor-id}").splitlines()
+                    expected = [f"{fixture.pid}|{handle}|1|1" for handle in handles.values()]
+                    return (data and focused(data) == other
+                            and len(data["outputs"]) == count
+                            and {w["id"]: w["frame"] for w in data["windows"]} == original
+                            and sorted(r for r in rows if r.startswith(f"{fixture.pid}|")) == sorted(expected))
+
+                outputs.configure(True)
+                wait("daemon sees two monitors", lambda: query("list-monitors", "--count") == "2", children)
+                wait("two displays with original tiles", lambda: stable_on_primary(2), children)
+                if mixed in ("occupied", "pending"):
+                    from mutter import occupied
+                    close(subscriber)
+                    children.remove(subscriber)
+                    return occupied(outputs, snapshot, query, wait, children, manager, wal,
+                                    fixture, other, current, ids[str(handles[current])],
+                                    pending=mixed == "pending")
+                outputs.configure(False)
+                wait("original tiles after disabling 2x output",
+                     lambda: connected() and stable_on_primary(1), children)
         if mac and query("list-windows", "--all", "--count") != "2":
             raise RuntimeError("unexpected windows in disposable Aqua login")
         if kde:
@@ -192,10 +256,12 @@ outer.bottom = 8
         query("workspace", "2")
         wait("workspace change event", lambda: observed("2"), children)
 
-        def hidden():
+        def hidden(after_seq=None):
             data = snapshot()
             journal = json.loads(wal.read_text())
             if not data or data["seq"] <= before["seq"] or journal["daemon_pid"] != manager.pid:
+                return None
+            if after_seq is not None and journal["wal_seq"] <= after_seq:
                 return None
             entries = {e["handle"]: e for e in journal["entries"] if e["pid"] == fixture.pid}
             if len(journal["entries"]) != 2 or entries.keys() != set(handles.values()):
@@ -220,6 +286,60 @@ outer.bottom = 8
             replace_script(work, wait, children, snapshot, hidden, query, events,
                            before, last_focus, manager.pid)
         parked = wait("journal and native hide evidence for both windows", hidden, children)
+        if not mac:
+            def switch(name):
+                offset = events.stat().st_size
+                query("workspace", name)
+                wait(f"new workspace {name} event", lambda: observed(name, offset), children)
+
+            def visible(require_focus=True):
+                data = snapshot()
+                if not data or data["seq"] <= parked["seq"]:
+                    return None
+                if not all(not w["minimized"] and w.get("flags") == flags.get(w["id"])
+                           and w["frame"] == original.get(w["id"]) for w in data["windows"]):
+                    return None
+                return data if not require_focus or focused(data) == other else None
+
+            def rehidden():
+                data = hidden(after_seq=visible_seq)
+                return data if data and data["seq"] > shown["seq"] else None
+
+            if not kde:
+                def set_bridge(enabled):
+                    extensions = ["observer@aerogrid.test"]
+                    if enabled:
+                        extensions.append("aerospace-rs@aerospace-rs.io")
+                    subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions",
+                                    str(extensions)], timeout=5, check=True)
+
+                    def exported():
+                        xml = subprocess.check_output([
+                            "gdbus", "introspect", "--session", "--dest", "org.gnome.Shell",
+                            "--object-path", "/org/aerospace_rs/GnomeBridge",
+                        ], text=True, timeout=5)
+                        return ("org.aerospace_rs.GnomeBridge" in xml) == enabled
+
+                    wait(f"GNOME bridge exported={enabled}", exported, children)
+
+                set_bridge(False)
+                shown = wait("disable restores hidden frames", lambda: visible(False), children)
+                visible_seq = json.loads(wal.read_text())["wal_seq"]
+                set_bridge(True)
+                parked = wait("same daemon re-hides after bridge reload", rehidden, children)
+
+            switch("1")
+            shown = wait("same frames, flags and native focus after unhide", visible, children)
+
+            def pruned():
+                journal = json.loads(wal.read_text())
+                if journal["daemon_pid"] == manager.pid and not journal["entries"]:
+                    return journal["wal_seq"]
+                return None
+
+            visible_seq = wait("visible tiles pruned from journal", pruned, children)
+            switch("2")
+            parked = wait("fresh journal and native re-hide", rehidden, children)
         (work / "hidden.json").write_text(json.dumps(parked))
         if mac:
             subprocess.run(["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"],
@@ -252,6 +372,11 @@ outer.bottom = 8
         if kde:
             from kwin_reload import check_unconfirmed_shutdown
             check_unconfirmed_shutdown(work, args, wal, query, wait, children)
+        if outputs:
+            outputs.configure(True)
+            after_exit = wait("Mutter reports two logical displays", lambda: (
+                data if (data := snapshot()) and len(data["outputs"]) == 2 else None), children)
+            wait("same recovered frames after re-enabling 2x output", restored, children)
     finally:
         for child in reversed(children):
             close(child)

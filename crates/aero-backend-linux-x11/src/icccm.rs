@@ -1176,6 +1176,20 @@ pub(crate) fn establish_lifetime(
     if let Some(existing) = read_lifetime(conn, atoms, win).ok()? {
         return Some(existing);
     }
+    replace_lifetime(conn, atoms, win, fresh)
+}
+
+/// Caller holds a server grab. The server-side replacement commits the
+/// handoff, even if the checked reply is lost. Require exact readback.
+pub(crate) fn replace_lifetime(
+    conn: &RustConnection,
+    atoms: &X11Atoms,
+    win: Window,
+    fresh: [u32; 4],
+) -> Option<[u32; 4]> {
+    if fresh == [0; 4] {
+        return None;
+    }
     conn.change_property32(
         PropMode::REPLACE,
         win,
@@ -1185,7 +1199,7 @@ pub(crate) fn establish_lifetime(
     )
     .ok()?
     .check()
-    .ok()?;
+    .ok();
     (read_lifetime(conn, atoms, win) == Ok(Some(fresh))).then_some(fresh)
 }
 
@@ -1238,6 +1252,39 @@ pub(crate) fn set_visibility(
     .ok()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReplayAuthority<'a> {
+    Standalone,
+    Claim(&'a WmOwnership),
+    Watchdog(Window),
+}
+
+fn redirect_active(conn: &RustConnection, root: Window) -> Option<bool> {
+    let attrs = conn.get_window_attributes(root).ok()?.reply().ok()?;
+    Some(
+        attrs
+            .all_event_masks
+            .contains(EventMask::SUBSTRUCTURE_REDIRECT),
+    )
+}
+
+// Pipe EOF and flock can both precede processing the WM's disconnect by X.
+// Wait once per watchdog sweep, never while holding a server grab.
+fn wait_for_redirect_release(conn: &RustConnection, root: Window) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let (_tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    loop {
+        match redirect_active(conn, root) {
+            Some(false) => return true,
+            Some(true) if Instant::now() < deadline => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _ = rx.recv_timeout(remaining.min(Duration::from_millis(10)));
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// A union journal includes still-visible candidates. Do not rewrite their
 /// properties, but repair partial hides interrupted before `UnmapWindow`.
 /// Unknown identity or transport failure must retain the journal.
@@ -1247,19 +1294,23 @@ pub(crate) fn restore_entry(
     win: Window,
     entry: &RecoveryEntry,
     summary: &mut RestoreSummary,
-    ownership: Option<&WmOwnership>,
+    authority: ReplayAuthority<'_>,
 ) -> bool {
     use x11rb::errors::ReplyError;
     let Some(_guard) = WindowGrab::acquire(conn) else {
         summary.failed += 1;
         return false;
     };
-    if ownership.is_some_and(|o| {
-        conn.get_selection_owner(o.wm_selection_atom)
+    let authorized = match authority {
+        ReplayAuthority::Standalone => true,
+        ReplayAuthority::Watchdog(root) => redirect_active(conn, root) == Some(false),
+        ReplayAuthority::Claim(o) => conn
+            .get_selection_owner(o.wm_selection_atom)
             .ok()
             .and_then(|c| c.reply().ok())
-            .is_none_or(|r| r.owner != o.wm_check_win)
-    }) {
+            .is_some_and(|r| r.owner == o.wm_check_win),
+    };
+    if !authorized {
         summary.failed += 1;
         return false;
     }
@@ -1307,6 +1358,23 @@ pub fn recover_x11_windows_from_wal(
     display: Option<&str>,
     entries: &[RecoveryEntry],
 ) -> RestoreSummary {
+    recover_standalone(display, entries, false)
+}
+
+/// Replay after parent death, fencing a potentially lingering X11 redirect.
+#[must_use]
+pub fn recover_x11_windows_for_watchdog(
+    display: Option<&str>,
+    entries: &[RecoveryEntry],
+) -> RestoreSummary {
+    recover_standalone(display, entries, true)
+}
+
+fn recover_standalone(
+    display: Option<&str>,
+    entries: &[RecoveryEntry],
+    watchdog: bool,
+) -> RestoreSummary {
     let x11_entries: Vec<&RecoveryEntry> = entries
         .iter()
         .filter(|e| {
@@ -1319,7 +1387,7 @@ pub fn recover_x11_windows_from_wal(
     if x11_entries.is_empty() {
         return RestoreSummary::default();
     }
-    let Ok((conn, _screen_num)) = RustConnection::connect(display) else {
+    let Ok((conn, screen_num)) = RustConnection::connect(display) else {
         return RestoreSummary {
             restored: 0,
             failed: x11_entries.len(),
@@ -1332,13 +1400,25 @@ pub fn recover_x11_windows_from_wal(
         };
     };
 
+    let root = conn.setup().roots[screen_num].root;
+    if watchdog && !wait_for_redirect_release(&conn, root) {
+        return RestoreSummary {
+            failed: x11_entries.len(),
+            ..RestoreSummary::default()
+        };
+    }
     let mut summary = RestoreSummary::default();
     for entry in x11_entries {
         let Ok(win) = u32::try_from(entry.handle.0) else {
             summary.failed += 1;
             continue;
         };
-        restore_entry(&conn, &atoms, win, entry, &mut summary, None);
+        let authority = if watchdog {
+            ReplayAuthority::Watchdog(root)
+        } else {
+            ReplayAuthority::Standalone
+        };
+        restore_entry(&conn, &atoms, win, entry, &mut summary, authority);
     }
     let _ = conn.flush();
     summary

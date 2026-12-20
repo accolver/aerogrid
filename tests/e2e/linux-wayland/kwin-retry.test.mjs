@@ -134,7 +134,11 @@ test('lost command feedback cannot generate repeated snapshot polls', () => {
     assert.equal(sent.length, 12);
 });
 
-for (const loss of ['overflow', 'exhausted retries', 'rejected batch']) {
+for (const [loss, reply] of [
+    ['overflow'], ['exhausted retries'], ['rejected batch', [false]],
+    ['missing reply', undefined], ['empty reply', []], ['non-boolean reply', ['true']],
+    ['extra reply argument', [true, false]],
+]) {
     test(`${loss} fences a lost drag end before later actions`, () => {
         const {root, sent, pollCall} = fixture();
         root.pendingEvents = [];
@@ -155,7 +159,7 @@ for (const loss of ['overflow', 'exhausted retries', 'rejected batch']) {
             assert.equal(sent.length, 5);
         } else {
             root.flushEvents();
-            root.onFinished([false]);
+            root.onFinished(reply);
         }
         const before = sent.length;
         root.queueEvent({type: 'HotkeyTriggered', binding_id: 99});
