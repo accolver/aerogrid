@@ -334,6 +334,12 @@ pub enum ApplyOutcome {
         handle: PlatformWindowHandle,
         tx_gen: u64,
     },
+    /// No hide was admitted. The WAL may already have been published.
+    GnomeHideRejected {
+        plan_id: u64,
+        epoch: u64,
+        cancelled_at_show: bool,
+    },
     WalFailed {
         #[serde(default)]
         kind: WalFailure,
@@ -389,17 +395,19 @@ pub struct WindowCreationInfo {
     pub is_xwayland: bool,
 }
 
-/// A tick can be consumed once. Release or supersession invalidates queued copies.
+/// An in-process event can be consumed once. Supersession invalidates queued copies.
 #[derive(Clone, Debug, Default)]
-pub struct RepeatPermit(Arc<std::sync::atomic::AtomicBool>);
+pub struct OneShotPermit(Arc<std::sync::atomic::AtomicBool>);
 
-impl PartialEq for RepeatPermit {
+pub type RepeatPermit = OneShotPermit;
+
+impl PartialEq for OneShotPermit {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-impl RepeatPermit {
+impl OneShotPermit {
     pub fn cancel(&self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -542,6 +550,12 @@ pub enum PlatformEvent {
         point: Point,
         at: SimInstant,
     },
+    /// Automatic rollback, unlike an explicit user exit, can be superseded.
+    #[serde(skip)]
+    GnomeBindingReplayFailed {
+        permit: OneShotPermit,
+        at: SimInstant,
+    },
     TrayAction {
         action: TrayAction,
         at: SimInstant,
@@ -677,6 +691,16 @@ pub trait PlatformBackend: Send + Sync {
     ) -> bool {
         false
     }
+    /// Reserve on the originating ready sender before invoking `admit`.
+    fn dispatch_gnome_warp(
+        &self,
+        _epoch: u64,
+        _plan_id: u64,
+        _point: Point,
+        _admit: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
     /// Preserve the originating X11 lifetime across asynchronous dispatch.
     fn dispatch_show_with_lifetimes(
         &self,
@@ -709,6 +733,21 @@ pub trait PlatformBackend: Send + Sync {
         mode: &str,
         keymap: Arc<CompiledKeymap>,
     );
+    /// A command awaits this registration before committing the mode. Background
+    /// registrations instead describe an already desired state.
+    fn set_foreground_bindings_async(
+        &self,
+        token: CommandToken,
+        mode: &str,
+        keymap: Arc<CompiledKeymap>,
+    ) {
+        self.set_active_bindings_async(token, mode, keymap);
+    }
+    /// Finalize a foreground registration at Brain completion. A superseded
+    /// candidate can veto success. Backends without staging have nothing to do.
+    fn finish_foreground_bindings(&self, _token: CommandToken, _commit: bool) -> bool {
+        true
+    }
     fn request_full_refresh(&self, epoch: u64);
     fn close_window_async(
         &self,
@@ -728,6 +767,10 @@ pub trait PlatformBackend: Send + Sync {
     fn fetch_window_titles_async(&self, token: CommandToken, handles: Vec<PlatformWindowHandle>);
     fn dump_window_debug_info_async(&self, token: CommandToken, handle: PlatformWindowHandle);
     fn query_pointer_position_async(&self, token: CommandToken);
+    /// Register the RPC only on the ready stream that originated the command.
+    fn query_gnome_pointer(&self, _epoch: u64, _token: CommandToken) -> bool {
+        false
+    }
     fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp);
     fn set_login_item_async(&self, token: CommandToken, enabled: bool);
     fn set_native_window_state_async(
@@ -842,6 +885,7 @@ pub mod mock {
     #[derive(Debug, Default)]
     struct MockState {
         gnome_epoch: Option<u64>,
+        gnome_queue_full: bool,
         dispatches: Vec<MockDispatch>,
         observed_rects: BTreeMap<PlatformWindowHandle, Rect>,
         hidden: BTreeMap<PlatformWindowHandle, bool>,
@@ -861,6 +905,7 @@ pub mod mock {
         capabilities: BackendCapabilities,
         state: Mutex<MockState>,
         before_show: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        before_warp: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl std::fmt::Debug for MockPlatformBackend {
@@ -872,6 +917,11 @@ pub mod mock {
     }
 
     impl MockPlatformBackend {
+        pub fn before_next_gnome_warp(&self, hook: impl FnOnce() + Send + 'static) {
+            if let Ok(mut slot) = self.before_warp.lock() {
+                *slot = Some(Box::new(hook));
+            }
+        }
         pub fn before_next_gnome_show(&self, hook: impl FnOnce() + Send + 'static) {
             if let Ok(mut slot) = self.before_show.lock() {
                 *slot = Some(Box::new(hook));
@@ -882,11 +932,17 @@ pub mod mock {
                 state.gnome_epoch = Some(epoch);
             }
         }
+        pub fn set_gnome_queue_full(&self, full: bool) {
+            if let Ok(mut state) = self.state.lock() {
+                state.gnome_queue_full = full;
+            }
+        }
         pub fn new(capabilities: BackendCapabilities) -> Self {
             Self {
                 capabilities,
                 state: Mutex::new(MockState::default()),
                 before_show: Mutex::new(None),
+                before_warp: Mutex::new(None),
             }
         }
 
@@ -966,11 +1022,9 @@ pub mod mock {
             {
                 hook();
             }
-            if !self
-                .state
-                .lock()
-                .is_ok_and(|state| state.gnome_epoch.is_none_or(|e| e == epoch))
-            {
+            if !self.state.lock().is_ok_and(|state| {
+                !state.gnome_queue_full && state.gnome_epoch.is_none_or(|e| e == epoch)
+            }) {
                 return false;
             }
             if !admit() {
@@ -988,11 +1042,9 @@ pub mod mock {
             focus: Option<FocusOp>,
             admit: &dyn Fn() -> bool,
         ) -> bool {
-            if !self
-                .state
-                .lock()
-                .is_ok_and(|state| state.gnome_epoch.is_none_or(|e| e == epoch))
-            {
+            if !self.state.lock().is_ok_and(|state| {
+                !state.gnome_queue_full && state.gnome_epoch.is_none_or(|e| e == epoch)
+            }) {
                 return false;
             }
             if !admit() {
@@ -1035,6 +1087,34 @@ pub mod mock {
                     focus,
                 });
             }
+        }
+
+        fn dispatch_gnome_warp(
+            &self,
+            epoch: u64,
+            plan_id: u64,
+            point: Point,
+            admit: &dyn Fn() -> bool,
+        ) -> bool {
+            if let Some(hook) = self
+                .before_warp
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                hook();
+            }
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            if state.gnome_queue_full || state.gnome_epoch.is_some_and(|e| e != epoch) || !admit() {
+                return false;
+            }
+            state.pointer = point;
+            state
+                .dispatches
+                .push(MockDispatch::WarpPointer { plan_id, point });
+            true
         }
 
         fn dispatch_warp_pointer(&self, plan_id: u64, point: Point) {
@@ -1102,6 +1182,17 @@ pub mod mock {
                     .dispatches
                     .push(MockDispatch::DumpDebugInfo { token, handle });
             }
+        }
+
+        fn query_gnome_pointer(&self, epoch: u64, token: CommandToken) -> bool {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            if state.gnome_queue_full || state.gnome_epoch != Some(epoch) {
+                return false;
+            }
+            state.dispatches.push(MockDispatch::QueryPointer { token });
+            true
         }
 
         fn query_pointer_position_async(&self, token: CommandToken) {

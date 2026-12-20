@@ -1031,7 +1031,11 @@ impl DaemonBrain {
             target,
             MouseTarget::MonitorLazyCenter | MouseTarget::WindowLazyCenter
         );
-        if needs_query && self.last_pointer_pos.is_none() {
+        let gnome_origin = self.gnome_pointer_origin();
+        if self.async_gnome() && gnome_origin.is_none() {
+            return fail_outcome("GNOME pointer move requires a ready session");
+        }
+        if needs_query && (self.async_gnome() || self.last_pointer_pos.is_none()) {
             if !self
                 .backend
                 .capabilities()
@@ -1040,12 +1044,15 @@ impl DaemonBrain {
                 return fail_outcome("Platform backend does not support POINTER_QUERY");
             }
             let token = self.alloc_cmd_token();
-            self.backend.query_pointer_position_async(token);
+            if !self.async_gnome() {
+                self.backend.query_pointer_position_async(token);
+            }
             return CmdStepOutcome::Suspend {
                 token,
                 kind: PendingRpcKind::QueryPointerForMoveMouse {
                     target,
                     fail_if_noop,
+                    gnome_origin,
                 },
                 pid_hint: None,
             };
@@ -1441,7 +1448,7 @@ impl DaemonBrain {
         let token = self.alloc_cmd_token();
         self.latest_bindings_token = Some(token);
         self.backend
-            .set_active_bindings_async(token, target_mode, Arc::new(keymap));
+            .set_foreground_bindings_async(token, target_mode, Arc::new(keymap));
         CmdStepOutcome::Suspend {
             token,
             kind: PendingRpcKind::SetActiveMode {
