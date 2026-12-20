@@ -1721,7 +1721,9 @@ impl DaemonBrain {
     fn auto_unlock_on_live_activity(&mut self) {
         // A no-op IPC command is not an authoritative unlock snapshot. The
         // grace deadline is also the fallback trigger for deferred restores.
-        if self.async_gnome() {
+        if self.async_gnome()
+            || (self.profile == TargetProfile::LinuxX11 && !self.sync_plan_execution)
+        {
             return;
         }
         if self.world.is_lock_frozen() || self.unlock_prune_deadline.is_some() {
@@ -1734,9 +1736,6 @@ impl DaemonBrain {
             self.world.unlock_and_prune_dead_tombstones(&live);
             self.lock_frozen_handles.clear();
             self.unlock_prune_deadline = None;
-            if self.x11_handoffs.interrupted_hides {
-                self.emit_layout_plan();
-            }
         }
     }
 
@@ -2112,6 +2111,9 @@ impl DaemonBrain {
     fn handle_session_locked(&mut self, at: SimInstant) {
         self.advance_now(at);
         self.fence_x11_hides();
+        if self.profile == TargetProfile::LinuxX11 && !self.sync_plan_execution {
+            self.unlock_prune_deadline = None;
+        }
         self.gnome_retries.locked = self.async_gnome();
         if self.gnome_retries.locked {
             self.unlock_prune_deadline = None;

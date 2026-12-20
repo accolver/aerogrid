@@ -1636,6 +1636,36 @@ fn expire_x11_attempt(h: &mut L4Harness, failures: Vec<ApplyOutcome>, seq: u64) 
     h.brain.drain_all(at);
 }
 
+async fn resume_interrupted_x11_hide(h: &mut L4Harness) {
+    for relock in [true, false] {
+        h.run_ipc_sync(&["list-windows", "--all"]);
+        assert!(h.brain.world().is_lock_frozen());
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::SessionUnlocked { at });
+        h.brain.drain_all(at);
+        h.run_ipc_sync(&["invalid-command"]);
+        assert!(h.brain.world().is_lock_frozen());
+        if relock {
+            let at = h.clock.advance_ms(100);
+            h.brain
+                .push_platform_event(PlatformEvent::SessionLocked { at });
+            h.brain.drain_all(at);
+            h.brain.drain_all(h.clock.advance_ms(1600));
+            assert!(h.brain.world().is_lock_frozen());
+        } else {
+            h.brain.drain_all(h.clock.advance_ms(1498));
+            assert!(h.brain.world().is_lock_frozen());
+        }
+        assert!(h.brain.take_pending_async_plans().is_empty());
+    }
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let resumed = h.next_hide();
+    assert!(resumed.plan.wal_seq > 3);
+    assert_eq!(h.execute(resumed).await, []);
+    assert!(h.backend.is_hidden(PlatformWindowHandle(10)));
+}
+
 #[tokio::test(start_paused = true)]
 async fn x11_retry_verifies_disk_without_republishing_or_reviving_expired_hides() {
     for action in ["ack", "reverse", "disable", "destroy", "lock", "timeout"] {
@@ -1663,7 +1693,8 @@ async fn x11_retry_verifies_disk_without_republishing_or_reviving_expired_hides(
             msg = ready.recv() => msg.unwrap_or_else(|| panic!("writer stopped")),
         };
         assert_eq!(verified.doc.payload.wal_seq, 3);
-        assert_eq!(verified_journal(&path), late.doc);
+        let physical = if cfg!(unix) { &late.doc } else { &verified.doc };
+        assert_eq!(&verified_journal(&path), physical);
         assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
         assert_eq!(h.coordinator.current_recovery_entries(), []);
         match action {
@@ -1700,7 +1731,7 @@ async fn x11_retry_verifies_disk_without_republishing_or_reviving_expired_hides(
             action == "ack",
             "{action}"
         );
-        assert_eq!(verified_journal(&path), late.doc);
+        assert_eq!(&verified_journal(&path), physical);
         if action != "ack" {
             assert!(
                 h.coordinator.current_recovery_entries().is_empty(),
@@ -1708,17 +1739,7 @@ async fn x11_retry_verifies_disk_without_republishing_or_reviving_expired_hides(
             );
         }
         if action == "lock" {
-            let at = h.clock.advance_ms(1);
-            h.brain
-                .push_platform_event(PlatformEvent::SessionUnlocked { at });
-            h.brain.drain_all(at);
-            h.brain.drain_all(h.clock.advance_ms(1499));
-            assert!(h.brain.take_pending_async_plans().is_empty());
-            h.brain.drain_all(h.clock.advance_ms(1));
-            let resumed = h.next_hide();
-            assert!(resumed.plan.wal_seq > 3);
-            assert_eq!(h.execute(resumed).await, []);
-            assert!(h.backend.is_hidden(PlatformWindowHandle(10)));
+            resume_interrupted_x11_hide(&mut h).await;
         }
         if action == "ack" {
             assert_eq!(
@@ -1731,7 +1752,11 @@ async fn x11_retry_verifies_disk_without_republishing_or_reviving_expired_hides(
                 trace
                     .lines()
                     .any(|line| line.contains("seq=3 in_first32=true")
-                        && line.contains("reused=true")
+                        && line.contains(if cfg!(unix) {
+                            "reused=true"
+                        } else {
+                            "reused=false"
+                        })
                         && line.contains("hide_dispatch=Some("))
             );
         }
@@ -1974,6 +1999,63 @@ async fn x11_worker_panic_after_rename_does_not_grant_timeout_allowance() {
     assert!(
         matches!(aero_daemon::read_and_verify_wal(&path), Ok(Some(doc)) if doc.payload.wal_seq == 2)
     );
+}
+
+#[test]
+fn x11_destroy_only_renews_interrupted_siblings_with_due_budgets() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+    for (id, next) in [(10, "2"), (20, "3"), (30, "4")] {
+        h.spawn_window(id, 100, "Editor");
+        if id == 30 {
+            h.spawn_window(40, 400, "Sibling");
+        }
+        h.run_ipc_sync(&["workspace", next]);
+        let plan = h
+            .brain
+            .take_pending_async_plans()
+            .pop()
+            .unwrap_or_else(|| panic!("missing switch"))
+            .plan;
+        let at = h.clock.advance_ms(1);
+        h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::WalFailed {
+                plan_id: plan.plan_id,
+                wal_seq: plan.wal_seq,
+                kind: aero_platform::backend::WalFailure::Deadline,
+                reason: "deadline".into(),
+            },
+            at,
+        });
+        h.brain.drain_all(at);
+    }
+    // 10 exhausted; 20 due at +500; 30 and 40 due at +100.
+    h.brain.drain_all(h.clock.advance_ms(100));
+    assert_eq!(h.next_hide().plan.hides.len(), 2);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::WindowDestroyed {
+        handle: PlatformWindowHandle(30),
+        at,
+    });
+    h.brain.drain_all(at);
+    let renewed = h.next_hide();
+    assert_eq!(renewed.plan.hides.len(), 1);
+    assert_eq!(renewed.plan.hides[0].handle, PlatformWindowHandle(40));
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Hidden {
+            handle: PlatformWindowHandle(40),
+            tx_gen: renewed.plan.hides[0].tx_gen,
+        },
+        at,
+    });
+    h.brain.drain_all(at);
+    h.brain.drain_all(h.clock.advance_ms(397));
+    assert!(h.brain.take_pending_async_plans().is_empty());
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let due = h.next_hide();
+    assert_eq!(due.plan.hides.len(), 1);
+    assert_eq!(due.plan.hides[0].handle, PlatformWindowHandle(20));
 }
 
 #[test]
