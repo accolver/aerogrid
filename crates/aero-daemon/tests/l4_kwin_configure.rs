@@ -17,8 +17,8 @@ use aero_backend_linux_wayland::protocol::{
 use aero_config::{ParseOptions, TargetProfile, parse_config_str};
 use aero_core::Manageability;
 use aero_daemon::{
-    BrainConfig, DaemonBrain, FaultWalWriter, GeometryState, PendingCoordinatorOp, PlanCoordinator,
-    PlanCoordinatorConfig,
+    BrainConfig, DaemonBrain, DiskWalWriter, FaultWalWriter, GeometryState, PendingCoordinatorOp,
+    PlanCoordinator, PlanCoordinatorConfig, WalWriter, read_and_verify_wal,
 };
 use aero_ipc::subscribe::SubscriberHub;
 use aero_platform::{
@@ -35,8 +35,8 @@ use support::PrivateDbus;
 
 const LIMIT: Duration = Duration::from_secs(8);
 
-struct Session {
-    wal: Arc<FaultWalWriter>,
+struct Session<W = FaultWalWriter> {
+    wal: Arc<W>,
     backend: Arc<KdeBackend>,
     brain: DaemonBrain,
     clock: SimClock,
@@ -64,6 +64,12 @@ fn window(id: &str, pid: u32) -> Value {
 
 impl Session {
     async fn new(bus: &PrivateDbus, witness: bool) -> Self {
+        Self::with_wal(bus, witness, FaultWalWriter::new()).await
+    }
+}
+
+impl<W: WalWriter + 'static> Session<W> {
+    async fn with_wal(bus: &PrivateDbus, witness: bool, wal: W) -> Self {
         let client = bus.connect().await;
         client.request_name(KDE_KWIN_BUS_NAME).await.unwrap();
         let (tx, mut events) = mpsc::channel(64);
@@ -88,7 +94,7 @@ impl Session {
         )
         .await
         .unwrap();
-        let wal = Arc::new(FaultWalWriter::new());
+        let wal = Arc::new(wal);
         let coordinator = Arc::new(PlanCoordinator::new(
             backend.clone(),
             wal.clone(),
@@ -226,7 +232,9 @@ impl Session {
         self.brain.drain_all(self.clock.advance_ms(1));
         self.enqueue().await;
     }
+}
 
+impl Session {
     async fn fail_hide(&mut self) {
         self.wal.fail_next_writes(1, "storage");
         let PendingCoordinatorOp::ExecutePlan(packet) =
@@ -260,7 +268,9 @@ impl Session {
             assert_eq!(entries[0].handle, self.handles[0]);
         }
     }
+}
 
+impl<W: WalWriter + 'static> Session<W> {
     fn hide_generation(&self) -> u64 {
         self.last
             .commands
@@ -316,32 +326,92 @@ impl Session {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Receipt {
+    Exact,
+    WrongGeneration,
+    Partial,
+    MissingAfterReplacement,
+    EmptyReplacement,
+    UnfencedReplacement,
+}
+
+impl Session<DiskWalWriter> {
+    async fn restore_peer(&mut self, receipt: &Receipt) -> &'static str {
+        let windows = match receipt {
+            Receipt::EmptyReplacement => vec![],
+            Receipt::MissingAfterReplacement | Receipt::UnfencedReplacement => {
+                vec![window("silent", 100)]
+            }
+            _ => return "script",
+        };
+        let mut request = json!({"bridge_id":"replacement","monitors":[],"windows":windows});
+        if *receipt != Receipt::UnfencedReplacement {
+            request["batch_floor"] = json!(0);
+        }
+        self.last = poll(&self.proxy, request).await;
+        "replacement"
+    }
+}
+
 #[tokio::test]
 async fn kwin_shutdown_rejects_empty_or_mismatched_release_evidence() {
-    tokio::time::timeout(LIMIT, async {
-        let bus = PrivateDbus::start().await;
-        let mut s = Session::new(&bus, false).await;
-        s.dispatch().await;
-        s.command(&["workspace", "2"]);
-        s.dispatch().await;
-        let hide = s.hide_generation();
-        for (seq, releases) in [
-            (1, json!({"silent":hide})),
-            (2, json!({"silent":hide+1})),
-            (3, json!({})),
-        ] {
-            if seq == 3 {
-                s.last = poll(
-                    &s.proxy,
-                    json!({"bridge_id":"replacement","batch_floor":0,
-                    "monitors":[],"windows":[window("silent", 100)]}),
-                )
-                .await;
+    for receipt in [
+        Receipt::Exact,
+        Receipt::WrongGeneration,
+        Receipt::Partial,
+        Receipt::MissingAfterReplacement,
+        Receipt::EmptyReplacement,
+        Receipt::UnfencedReplacement,
+    ] {
+        tokio::time::timeout(LIMIT, async {
+            let bus = PrivateDbus::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state/recovery.json");
+            let partial = receipt == Receipt::Partial;
+            let mut s = Session::with_wal(&bus, partial, DiskWalWriter::new(path.clone())).await;
+            s.dispatch().await;
+            s.command(&["workspace", "2"]);
+            s.dispatch().await;
+            let hide = s
+                .last
+                .commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    KWinCommand::HideAndFocus { hides, .. } => {
+                        hides.iter().find(|h| h.internal_id == "silent")
+                    }
+                    _ => None,
+                })
+                .unwrap()
+                .tx_gen;
+            let releases = match receipt {
+                Receipt::WrongGeneration => json!({"silent":hide+1}),
+                Receipt::MissingAfterReplacement | Receipt::EmptyReplacement => json!({}),
+                _ => json!({"silent":hide}),
+            };
+            let id = s.restore_peer(&receipt).await;
+
+            // #183: finalize the same writer that authorized the hide.
+            s.wal.begin_close();
+            s.coordinator.wait_in_flight_idle().await;
+            let snapshot = s.coordinator.current_recovery_entries();
+            let before = std::fs::read(&path).unwrap();
+            let doc = read_and_verify_wal(&path).unwrap().unwrap();
+            assert_eq!(snapshot.len(), if partial { 2 } else { 1 });
+            for handle in &s.handles {
+                assert!(snapshot.iter().any(|entry| entry.handle == *handle));
             }
-            let id = if seq == 3 { "replacement" } else { "script" };
-            let coordinator = s.coordinator.clone();
+            assert_eq!(doc.payload.entries, snapshot);
+            assert_eq!(doc.payload.daemon_pid, std::process::id());
+            assert_ne!(doc.payload.wal_seq, 0);
+
+            let backend = s.backend.clone();
+            let wal = s.wal.clone();
             let pending = tokio::task::spawn_blocking(move || {
-                coordinator.restore_all_windows_blocking(LIMIT)
+                let summary = backend.restore_all_windows_blocking(&snapshot, LIMIT);
+                let clean = wal.finish_wayland(Some(summary), Some(&snapshot)).unwrap();
+                (summary, clean)
             });
             s.last = poll(
                 &s.proxy,
@@ -352,20 +422,34 @@ async fn kwin_shutdown_rejects_empty_or_mismatched_release_evidence() {
             let [KWinCommand::RestoreAll { token }] = s.last.commands.as_slice() else {
                 panic!("missing restore: {:?}", s.last);
             };
-            let batch = json!({"bridge_id":id,"daemon_epoch":s.last.daemon_epoch,
-                "batch_seq":seq,"events":[{"type":"RestoreSummary","token":token,"restored":0,
+            // A lost reply would report zero restored, even with one failure.
+            let mut batch = json!({"bridge_id":id,"daemon_epoch":s.last.daemon_epoch,
+                "events":[{"type":"RestoreSummary","token":token,"restored":1,
                     "failed":0,"releases":releases}]});
+            if receipt != Receipt::UnfencedReplacement {
+                batch["batch_seq"] = json!(1);
+            }
             assert!(
                 s.proxy
                     .call::<_, _, bool>("PushEventBatch", &(batch.to_string(),))
                     .await
                     .unwrap()
             );
-            assert_eq!(pending.await.unwrap().all_restored(), seq == 1);
-        }
-    })
-    .await
-    .unwrap();
+            let (summary, clean) = pending.await.unwrap();
+            let exact = receipt == Receipt::Exact;
+            assert_eq!(summary.restored, 1, "{receipt:?}");
+            assert_eq!(summary.failed, usize::from(!exact), "{receipt:?}");
+            assert_eq!(clean, exact, "{receipt:?}");
+            if exact {
+                assert!(!path.try_exists().unwrap());
+            } else {
+                assert_eq!(std::fs::read(&path).unwrap(), before, "{receipt:?}");
+            }
+            s.backend.shutdown();
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
