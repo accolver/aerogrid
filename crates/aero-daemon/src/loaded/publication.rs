@@ -48,6 +48,8 @@ pub(super) struct DispatchOutcome {
     pub counts: DispatchCounts,
     pub admit: AdmitState,
     pub accepted: bool,
+    #[cfg(target_os = "linux")]
+    pub dispatched: bool,
     pub current: bool,
     pub status: &'static str,
     pub return_us: Option<u64>,
@@ -67,6 +69,8 @@ impl DispatchOutcome {
                 ok: false,
             },
             accepted: false,
+            #[cfg(target_os = "linux")]
+            dispatched: false,
             current: false,
             status: "unfinished",
             return_us: None,
@@ -77,7 +81,7 @@ impl DispatchOutcome {
 // Preallocated, single-assignment, never recycled. Mirrors Attempt's
 // closed/published linearization so snapshot readers never see partial outcomes.
 #[derive(Debug)]
-pub(crate) struct GnomeDispatch {
+pub(crate) struct DispatchSlot {
     identity: OnceLock<DispatchIdentity>,
     closed: Arc<AtomicBool>,
     invalid: Arc<AtomicBool>,
@@ -85,7 +89,7 @@ pub(crate) struct GnomeDispatch {
     published: AtomicBool,
 }
 
-impl GnomeDispatch {
+impl DispatchSlot {
     pub(crate) fn invalidate(&self) {
         self.invalid.store(true, Ordering::Release);
     }
@@ -127,9 +131,42 @@ impl GnomeDispatch {
             counts,
             admit: AdmitState::default(),
             accepted: false,
+            #[cfg(target_os = "linux")]
+            dispatched: false,
             current: false,
             status,
             return_us: None,
+        });
+    }
+
+    fn elapsed_us(&self, end: Instant) -> Option<u64> {
+        self.identity
+            .get()?
+            .origin
+            .and_then(|start| end.checked_duration_since(start))
+            .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok())
+    }
+
+    // KDE returns void. Record the call, not a fabricated admission. The
+    // immutable translated counts are joined by slot at export.
+    pub(crate) fn finish_kwin_return(&self, counts: DispatchCounts, end: Instant, current: bool) {
+        let (status, return_us) = match (current, self.elapsed_us(end)) {
+            (false, _) => ("superseded", None),
+            (true, None) => ("clock_error", None),
+            (true, Some(us)) => ("returned", Some(us)),
+        };
+        if return_us.is_none() {
+            self.invalidate();
+        }
+        self.publish(DispatchOutcome {
+            counts,
+            admit: AdmitState::default(),
+            accepted: false,
+            #[cfg(target_os = "linux")]
+            dispatched: true,
+            current,
+            status,
+            return_us,
         });
     }
 
@@ -141,10 +178,7 @@ impl GnomeDispatch {
         current: bool,
         end: Instant,
     ) {
-        let origin = self.identity.get().and_then(|id| id.origin);
-        let checked_us = origin
-            .and_then(|start| end.checked_duration_since(start))
-            .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok());
+        let checked_us = self.elapsed_us(end);
         // A successful admission commits the send, and vice versa.
         if accepted != (admit.called && admit.ok) || (accepted && checked_us.is_none()) {
             self.invalidate();
@@ -168,6 +202,8 @@ impl GnomeDispatch {
             counts,
             admit,
             accepted,
+            #[cfg(target_os = "linux")]
+            dispatched: false,
             current,
             status,
             return_us,
@@ -228,7 +264,7 @@ fn gnome_dispatch_slots_are_preallocated_and_reused_by_arc_pointer() {
     let (store, _) = Store::with_gnome_chords(true);
     assert_eq!(store.dispatches.len(), DISPATCHES);
     assert_eq!(store.dispatches.capacity(), DISPATCHES);
-    let preallocated_ptrs: Vec<*const GnomeDispatch> =
+    let preallocated_ptrs: Vec<*const DispatchSlot> =
         store.dispatches.iter().map(Arc::as_ptr).collect();
     assert!(
         store
@@ -238,13 +274,13 @@ fn gnome_dispatch_slots_are_preallocated_and_reused_by_arc_pointer() {
     );
 
     let origin = Instant::now();
-    assert!(store.gnome_origin.set(origin).is_ok());
+    assert!(store.wayland_origin.set(origin).is_ok());
     for i in 0..4 {
         let ordinal = 206 + i;
         let plan = 10 + i as u64;
         let seq = 5 + i as u64;
         let reserved = store
-            .reserve_gnome_dispatch(ordinal, plan, seq, 7)
+            .reserve_dispatch(ordinal, plan, seq, 7)
             .unwrap_or_else(|| panic!("slot {i}"));
         assert!(Arc::ptr_eq(&reserved, &store.dispatches[i]));
         assert_eq!(Arc::as_ptr(&reserved), preallocated_ptrs[i]);
@@ -282,8 +318,8 @@ fn disabled_gnome_chords_allocates_no_dispatch_storage_or_clock() {
     assert!(!store.gnome_chords_enabled());
     assert!(store.dispatches.is_empty());
     assert_eq!(store.dispatches.capacity(), 0);
-    assert!(store.gnome_origin.get().is_none());
-    assert!(store.reserve_gnome_dispatch(206, 1, 1, 1).is_none());
+    assert!(store.wayland_origin.get().is_none());
+    assert!(store.reserve_dispatch(206, 1, 1, 1).is_none());
     assert_eq!(store.dispatch_count.load(Ordering::Relaxed), 0);
     assert!(!store.invalid.load(Ordering::Acquire));
 }
@@ -293,10 +329,10 @@ fn gnome_dispatch_duplicate_reversed_clock_and_post_close_stay_invalid() {
     let (store, _) = Store::with_gnome_chords(true);
     let before = Instant::now();
     let origin = before + std::time::Duration::from_micros(5);
-    assert!(store.gnome_origin.set(origin).is_ok());
+    assert!(store.wayland_origin.set(origin).is_ok());
 
     let d1 = store
-        .reserve_gnome_dispatch(206, 10, 5, 1)
+        .reserve_dispatch(206, 10, 5, 1)
         .unwrap_or_else(|| panic!("slot 1"));
     d1.finish_return(
         DispatchCounts {
@@ -320,7 +356,7 @@ fn gnome_dispatch_duplicate_reversed_clock_and_post_close_stay_invalid() {
     // A later valid dispatch cannot clear sticky invalid, and duplicate
     // publication must never overwrite the first outcome.
     let d2 = store
-        .reserve_gnome_dispatch(207, 11, 5, 1)
+        .reserve_dispatch(207, 11, 5, 1)
         .unwrap_or_else(|| panic!("slot 2"));
     d2.finish_return(
         DispatchCounts {
@@ -344,7 +380,7 @@ fn gnome_dispatch_duplicate_reversed_clock_and_post_close_stay_invalid() {
 
     // Publication after store.closed remains unpublished for snapshots.
     let d3 = store
-        .reserve_gnome_dispatch(208, 12, 6, 1)
+        .reserve_dispatch(208, 12, 6, 1)
         .unwrap_or_else(|| panic!("slot 3"));
     store.closed.store(true, Ordering::SeqCst);
     d3.finish_return(
@@ -444,15 +480,17 @@ impl Intent {
 
 pub(crate) struct Store {
     pub(crate) x11_origin: OnceLock<Instant>,
-    pub(crate) gnome_origin: OnceLock<Instant>,
+    pub(crate) wayland_origin: OnceLock<Instant>,
     gnome_chords: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) kwin: Option<Arc<super::KdeServiceWitness>>,
     // Taken once, before spawning the actor. Never locked in the actor loop.
     sender: Mutex<Option<oneshot::Sender<Records>>>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) invalid: Arc<AtomicBool>,
     pub(super) intents: Vec<OnceLock<Intent>>,
     pub(super) attempts: Vec<OnceLock<Arc<Attempt>>>,
-    pub(super) dispatches: Vec<Arc<GnomeDispatch>>,
+    pub(super) dispatches: Vec<Arc<DispatchSlot>>,
     pub(super) intent_count: AtomicUsize,
     pub(super) attempt_count: AtomicUsize,
     pub(super) dispatch_count: AtomicUsize,
@@ -464,14 +502,30 @@ impl Store {
         Self::with_gnome_chords(false)
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     pub(crate) fn with_gnome_chords(gnome_chords: bool) -> (Arc<Self>, oneshot::Receiver<Records>) {
+        Self::with_probes(
+            gnome_chords,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn with_probes(
+        gnome_chords: bool,
+        #[cfg(target_os = "linux")] kwin: Option<Arc<super::KdeServiceWitness>>,
+    ) -> (Arc<Self>, oneshot::Receiver<Records>) {
         let (tx, rx) = oneshot::channel();
         let closed = Arc::new(AtomicBool::new(false));
         let invalid = Arc::new(AtomicBool::new(false));
-        let dispatches = if gnome_chords {
+        #[cfg(target_os = "linux")]
+        let enabled = gnome_chords || kwin.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let enabled = gnome_chords;
+        let dispatches = if enabled {
             (0..DISPATCHES)
-                .map(|_| GnomeDispatch::preallocated(Arc::clone(&closed), Arc::clone(&invalid)))
+                .map(|_| DispatchSlot::preallocated(Arc::clone(&closed), Arc::clone(&invalid)))
                 .collect()
         } else {
             Vec::new()
@@ -479,8 +533,10 @@ impl Store {
         (
             Arc::new(Self {
                 x11_origin: OnceLock::new(),
-                gnome_origin: OnceLock::new(),
+                wayland_origin: OnceLock::new(),
                 gnome_chords,
+                #[cfg(target_os = "linux")]
+                kwin,
                 sender: Mutex::new(Some(tx)),
                 closed,
                 invalid,
@@ -499,6 +555,10 @@ impl Store {
         self.gnome_chords
     }
 
+    pub(crate) fn dispatch_enabled(&self) -> bool {
+        !self.dispatches.is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn is_invalid(&self) -> bool {
         self.invalid.load(Ordering::Acquire)
@@ -508,7 +568,7 @@ impl Store {
         self.invalid.store(true, Ordering::Release);
     }
 
-    pub(crate) fn actor(&self) -> Option<Box<Actor>> {
+    pub(crate) fn actor(self: &Arc<Self>) -> Option<Box<Actor>> {
         Some(Box::new(Actor {
             sender: self.sender.lock().ok()?.take()?,
             records: Records {
@@ -518,8 +578,7 @@ impl Store {
             active: None,
             started: None,
             continuation: false,
-            gnome_chords: self.gnome_chords,
-            invalid: Arc::clone(&self.invalid),
+            store: Arc::clone(self),
             intake_epoch: None,
             pending_hellos: 0,
             active_enqueue_epoch: None,
@@ -528,14 +587,14 @@ impl Store {
         }))
     }
 
-    pub(crate) fn reserve_gnome_dispatch(
+    pub(crate) fn reserve_dispatch(
         &self,
         ordinal: usize,
         plan: u64,
         seq: u64,
         epoch: u64,
-    ) -> Option<Arc<GnomeDispatch>> {
-        if !self.gnome_chords {
+    ) -> Option<Arc<DispatchSlot>> {
+        if !self.dispatch_enabled() {
             return None;
         }
         let index = self.dispatch_count.fetch_add(1, Ordering::Relaxed);
@@ -543,13 +602,19 @@ impl Store {
             self.mark_invalid();
             return None;
         };
+        #[cfg(target_os = "linux")]
+        if let Some(witness) = &self.kwin {
+            if !witness.reserve(index, plan, epoch) {
+                self.mark_invalid();
+            }
+        }
         if slot
             .bind(DispatchIdentity {
                 ordinal,
                 plan,
                 seq,
                 epoch,
-                origin: self.gnome_origin.get().copied(),
+                origin: self.wayland_origin.get().copied(),
             })
             .is_err()
         {

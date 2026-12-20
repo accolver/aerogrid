@@ -11,13 +11,14 @@ import unittest
 from loaded_timings import MAX_BYTES, Probe, read_export, summary, validate
 
 
-def evidence(backend="gnome", gnome_chords=False):
+def evidence(backend="gnome", gnome_chords=False, kwin_service=False):
     x11 = backend == "x11"
+    v2 = gnome_chords or kwin_service
     txs, intents, attempts, dispatches = [], [], [], []
-    pairs = 401 if x11 else 202 if gnome_chords else 102
+    pairs = 401 if x11 else 202 if v2 else 102
     targets = [1] + [2, 1] * pairs
     for i, target in enumerate(targets):
-        hotkey = i >= (403 if x11 else 205) if (x11 or gnome_chords) else False
+        hotkey = i >= (403 if x11 else 205) if (x11 or v2) else False
         hides = 25 if x11 and i else 50 if target == 2 else 0
         shows = 25 if x11 and i >= 2 else 50 if target == 1 and i else 0
         if hides:
@@ -33,24 +34,30 @@ def evidence(backend="gnome", gnome_chords=False):
             attempts[-1].update(show_us=base+i if shows else None, hide_us=base+20_000, invalid=False)
             if hotkey:
                 txs[-1]["ingress_us"] = base
-        elif gnome_chords and hotkey:
+        elif v2 and hotkey:
             base = i * 100_000
             txs[-1]["ingress_us"] = base
-            dispatches.append(dict(ordinal=i+1, plan=i, seq=len(intents), epoch=7,
+            proof = (dict(bridge_gen=1, dispatched=True, status="returned") if kwin_service
+                     else dict(epoch=7, admit_called=True, admit_ok=True, accepted=True, status="ok"))
+            dispatches.append(dict(ordinal=i+1, plan=i, seq=len(intents),
                                    shows=shows, unhides=shows, hides=hides,
-                                   admit_called=True, admit_ok=True, accepted=True,
-                                   current=True, status="ok", return_us=base+i))
+                                   current=True, return_us=base+i, **proof))
     capacities = dict(transactions=1024, attempts=2048, intents=2048)
     overflow = dict(transactions=0, attempts=0, intents=0)
-    payload = dict(version=2 if gnome_chords else 1, pid=42, backend=backend,
+    payload = dict(version=2 if v2 else 1, pid=42, backend=backend,
                    restored=True, handoff=True, resumed=0, suspended=0,
                    capacities=capacities, overflow=overflow,
                    transactions=txs, attempts=attempts, intents=intents)
-    if gnome_chords:
+    if v2:
         capacities["dispatches"] = 256
         overflow["dispatches"] = 0
-        payload.update(hellos=1, cancellations=0, unexpected_packets=0,
-                       invalid=False, dispatches=dispatches)
+        payload.update(unexpected_packets=0, invalid=False, dispatches=dispatches)
+        if kwin_service:
+            payload.update(snapshots=1, continuity_faults=0)
+            for row in txs[1:] + intents + attempts + dispatches:
+                row["seq"] += 1
+        else:
+            payload.update(hellos=1, cancellations=0)
     return payload
 
 
@@ -473,11 +480,98 @@ class LoadedTimingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(missing_ingress, "gnome", 42, gnome_chords=True)
 
+    def test_kwin_service(self):
+        data = evidence("kde", kwin_service=True)
+        probe = Probe(self.work, "kde", kwin_service=True)
+        self.assertEqual(probe.env, dict(self.probe.env, AEROGRID_KWIN_SERVICE_TIMINGS="1"))
+        self.assertEqual(validate(data, "kde", 42, kwin_service=True),
+                         validate(evidence("gnome", gnome_chords=True), "gnome", 42, gnome_chords=True))
+        for backend, flag in (("gnome", True), ("x11", True), ("kde", 1), ("kde", "1")):
+            with self.assertRaises(ValueError):
+                Probe(self.work, backend, kwin_service=flag)
+            with self.assertRaises(ValueError):
+                validate(data, backend, 42, kwin_service=flag)
+        with self.assertRaises(ValueError):
+            validate(data, "kde", 42)
+        with self.assertRaises(ValueError):
+            validate(evidence("kde"), "kde", 42, kwin_service=True)
+
+    def test_kwin_exact_generation_across_all_joins(self):
+        # Even mutually consistent joins cannot establish the initial H or the stride.
+        for first, stride in ((1, 1), (3, 1), (2, 51)):
+            data = evidence("kde", kwin_service=True)
+            for section in ("transactions", "intents", "attempts", "dispatches"):
+                for row in data[section]:
+                    if row["seq"]:
+                        row["seq"] = first + (row["seq"] - 2) * stride
+            with self.subTest(first=first, stride=stride), self.assertRaises(ValueError):
+                validate(data, "kde", 42, kwin_service=True)
+
+    def test_kwin_invalid_evidence(self):
+        for section, index, fields in (
+            (None, None, dict(snapshots=True, continuity_faults=False, unexpected_packets=1,
+                              invalid=True, hellos=1, cancellations=0)),
+            ("transactions", 205, dict(ingress_us=True, origin="ipc", plan=204)),
+            ("attempts", 0, dict(release_prunes=50, admission="accepted", seq=1)),
+            ("attempts", -1, dict(verdict="deadline", worker="unfinished")),
+            ("dispatches", 0, dict(bridge_gen=True, dispatched=1, current=False, epoch=1,
+                                   hides=49, shows=1, plan=206, ordinal=207, seq=103,
+                                   status="blocked_wal", return_us=20500000-1)),
+            ("dispatches", 1, dict(bridge_gen=2, dispatched=False, shows=49, unhides=49,
+                                   hides=1, status="ok", return_us=20700000)),
+            ("dispatches", -1, dict(status="unfinished", return_us=None)),
+        ):
+            for key, value in fields.items():
+                data = evidence("kde", kwin_service=True)
+                row = data[section][index] if section else data
+                row[key] = value
+                with self.subTest(section=section, key=key), self.assertRaises(ValueError):
+                    validate(data, "kde", 42, kwin_service=True)
+        for section in ("transactions", "intents", "attempts", "dispatches"):
+            data = evidence("kde", kwin_service=True)
+            rows = data[section]
+            rows[-1] = rows[-2]
+            with self.assertRaises(ValueError):
+                validate(data, "kde", 42, kwin_service=True)
+            rows.pop()
+            with self.assertRaises(ValueError):
+                validate(data, "kde", 42, kwin_service=True)
+
+    def test_kwin_bounded_failure(self):
+        probe = Probe(self.work, "kde", kwin_service=True)
+        data = evidence("kde", kwin_service=True)
+        data.update(continuity_faults=4, snapshots=2)
+        data["dispatches"][0].update(status="blocked_wal", dispatched=False, return_us=None)
+        data["dispatches"][1].update(status="private", title="private", dispatched="private")
+        data["dispatches"].extend([data["dispatches"][-1]] * 60)
+        data["overflow"]["dispatches"] = 4
+        probe.path.write_text(json.dumps(data))
+        probe.path.chmod(0o600)
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(RuntimeError):
+            probe.finish(42)
+        raw = Path(err.getvalue().split()[-1]).read_text()
+        self.assertNotIn("private", raw + err.getvalue())
+        report = json.loads(raw)
+        self.assertEqual(report["scores"], {})
+        self.assertEqual(report["continuity_faults"], 4)
+        self.assertEqual(report["snapshots"], 2)
+        self.assertEqual(report["overflow"]["dispatches"], 4)
+        self.assertEqual(len(report["dispatches"]), 256)
+        self.assertEqual(report["dispatches"][0], data["dispatches"][0])
+        self.assertEqual(report["dispatches"][2], data["dispatches"][2])
+        self.assertEqual(len(report["ingress"]), 200)
+
+    def test_kwin_directional_rank_and_native_failure(self):
+        self.check_directional_rank_and_native_failure("kde", kwin_service=True)
+
     def test_gnome_chords_directional_rank_and_native_failure(self):
-        probe = Probe(self.work, "gnome", gnome_chords=True)
+        self.check_directional_rank_and_native_failure("gnome", gnome_chords=True)
+
+    def check_directional_rank_and_native_failure(self, backend, **mode):
+        probe = Probe(self.work, backend, **mode)
         # Test exact n=100 nearest-rank p95 (95th smallest = 6th largest) for both directions independently.
         for target, offset in ((2, 0), (1, 1)):
-            data = evidence("gnome", gnome_chords=True)
+            data = evidence(backend, **mode)
             # Indices for this direction: offset, offset+2, ..., offset+198 (100 entries).
             # Set 5 entries (ranks 96..100) to 16_000 and vary the 6th (rank 95) at 15_999 vs 16_000.
             for slot in range(5):
@@ -494,7 +588,7 @@ class LoadedTimingTests(unittest.TestCase):
                     if boundary == 15_999:
                         probe.finish(42)
                         self.assertIn(
-                            f"gnome hotkey to={target} dispatch {{'n': 100, 'p95_us': 15999, 'max_us': 16000, 'misses': 5}}",
+                            f"{backend} hotkey to={target} dispatch {{'n': 100, 'p95_us': 15999, 'max_us': 16000, 'misses': 5}}",
                             out.getvalue(),
                         )
                     else:
@@ -509,7 +603,7 @@ class LoadedTimingTests(unittest.TestCase):
 
         # Hotkey Brain and WAL strict gates (n=100, rank 99 = 2nd largest).
         for section, limit in (("transactions", 500_000), ("attempts", 200_000)):
-            data = evidence("gnome", gnome_chords=True)
+            data = evidence(backend, **mode)
             rows = data[section][205::2] if section == "transactions" else data[section][102:]
             rows[-1]["ns"] = limit + 1
             for duration in (limit - 1, limit):
@@ -527,7 +621,7 @@ class LoadedTimingTests(unittest.TestCase):
                         self.addCleanup(path.unlink)
 
         # Native fixture failure keeps dispatch unscored without masking the fixture error.
-        probe.path.write_text(json.dumps(evidence("gnome", gnome_chords=True)))
+        probe.path.write_text(json.dumps(evidence(backend, **mode)))
         probe.path.chmod(0o600)
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             with self.assertRaisesRegex(RuntimeError, "native"):
@@ -541,8 +635,8 @@ class LoadedTimingTests(unittest.TestCase):
         self.addCleanup(path.unlink)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         report = json.loads(path.read_text())
-        self.assertEqual(report["hellos"], 1)
-        self.assertEqual(report["cancellations"], 0)
+        self.assertEqual(report["hellos" if backend == "gnome" else "snapshots"], 1)
+        self.assertEqual(report["cancellations" if backend == "gnome" else "continuity_faults"], 0)
         self.assertEqual(report["unexpected_packets"], 0)
         self.assertIs(report["invalid"], False)
         self.assertEqual(len(report["dispatches"]), 200)

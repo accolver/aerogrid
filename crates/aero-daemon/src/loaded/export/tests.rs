@@ -13,6 +13,9 @@ use super::{ATTEMPTS, DISPATCHES, Owner, Store, TRANSACTIONS};
 use crate::brain::{QueuedTransaction, TransactionOrigin};
 use crate::{BrainConfig, DaemonBrain, DaemonHandle, FaultWalWriter, PlanCoordinator};
 
+#[cfg(target_os = "linux")]
+mod kwin;
+
 fn fixture() -> (
     Owner,
     BrainConfig,
@@ -464,7 +467,7 @@ fn continuation_and_overflow_do_not_replace_first_entry() {
     };
     let tx = QueuedTransaction {
         hotkey_at: Some(aero_platform::SimInstant(17)),
-        gnome_epoch: None,
+        hotkey_epoch: None,
         origin: TransactionOrigin::Hotkey {
             binding_id: 1,
             mode: "main".into(),
@@ -719,6 +722,14 @@ impl aero_platform::PlatformBackend for HookedGnomeBackend {
 
     fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<aero_platform::WindowShowMoveOp>) {
         self.inner.dispatch_show_and_move(plan_id, ops);
+        if let Some(hook) = self
+            .after_show_admit
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            hook();
+        }
     }
 
     fn dispatch_gnome_show(
@@ -794,6 +805,14 @@ impl aero_platform::PlatformBackend for HookedGnomeBackend {
         focus: Option<aero_platform::FocusOp>,
     ) {
         self.inner.dispatch_hide_and_focus(plan_id, hides, focus);
+        if let Some(hook) = self
+            .after_hide_admit
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            hook();
+        }
     }
 
     fn dispatch_warp_pointer(&self, plan_id: u64, point: aero_platform::Point) {
@@ -957,7 +976,7 @@ async fn gnome_chords_opt_in_and_disabled_v1_paths() {
         origin,
         true,
     );
-    assert!(v1_owner.store.gnome_origin.get().is_none());
+    assert!(v1_owner.store.wayland_origin.get().is_none());
     assert!(v1_owner.store.x11_origin.get().is_none());
     v1_handle.stop_actor_without_restore().await;
     let v1 = v1_owner.snapshot(true);
@@ -982,7 +1001,7 @@ async fn gnome_chords_opt_in_and_disabled_v1_paths() {
         origin,
         true,
     );
-    assert_eq!(v2_owner.store.gnome_origin.get().copied(), Some(origin));
+    assert_eq!(v2_owner.store.wayland_origin.get().copied(), Some(origin));
     assert!(v2_owner.store.x11_origin.get().is_none());
     v2_handle.stop_actor_without_restore().await;
     let v2 = v2_owner.snapshot(true);
@@ -1100,7 +1119,7 @@ async fn gnome_chords_v2_happy_path_exact_fields_and_both_directions() {
     let origin = Instant::now()
         .checked_sub(std::time::Duration::from_secs(1))
         .unwrap_or_else(|| panic!("test origin"));
-    assert!(owner.store.gnome_origin.set(origin).is_ok());
+    assert!(owner.store.wayland_origin.set(origin).is_ok());
     let preallocated = [
         Arc::as_ptr(&owner.store.dispatches[0]),
         Arc::as_ptr(&owner.store.dispatches[1]),
@@ -1126,14 +1145,14 @@ async fn gnome_chords_v2_happy_path_exact_fields_and_both_directions() {
     ));
     brain.drain_all(clock.now());
     for packet in brain.take_pending_async_plans() {
-        assert!(packet.gnome_dispatch.is_none());
+        assert!(packet.loaded_dispatch.is_none());
         assert_eq!(coord.clone().execute_packet_async(packet).await, []);
     }
     for (req_id, target) in [(2, "2"), (3, "1")] {
         brain.submit_ipc_request(req_id, request(target), false, clock.advance_ms(1));
         brain.drain_all(clock.now());
         for packet in brain.take_pending_async_plans() {
-            assert!(packet.gnome_dispatch.is_none());
+            assert!(packet.loaded_dispatch.is_none());
             assert_eq!(coord.clone().execute_packet_async(packet).await, []);
         }
     }
@@ -1149,7 +1168,7 @@ async fn gnome_chords_v2_happy_path_exact_fields_and_both_directions() {
         .pop()
         .unwrap_or_else(|| panic!("hide packet"));
     assert_eq!(
-        hide_packet.gnome_dispatch.as_ref().map(Arc::as_ptr),
+        hide_packet.loaded_dispatch.as_ref().map(Arc::as_ptr),
         Some(preallocated[0])
     );
     let hide_id = (hide_packet.plan.plan_id, hide_packet.plan.wal_seq);
@@ -1166,7 +1185,7 @@ async fn gnome_chords_v2_happy_path_exact_fields_and_both_directions() {
         .pop()
         .unwrap_or_else(|| panic!("show packet"));
     assert_eq!(
-        show_packet.gnome_dispatch.as_ref().map(Arc::as_ptr),
+        show_packet.loaded_dispatch.as_ref().map(Arc::as_ptr),
         Some(preallocated[1])
     );
     let show_id = (show_packet.plan.plan_id, show_packet.plan.wal_seq);
@@ -1182,7 +1201,7 @@ async fn gnome_chords_v2_happy_path_exact_fields_and_both_directions() {
 async fn gnome_chords_continuity_batched_hello_and_hotkey_ordering() {
     // Batched [Hello(1), Hotkey(alt-2)] before drain_all: preserves ordering, flags invalid.
     let (owner, cfg, _, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
-    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    assert!(owner.store.wayland_origin.set(Instant::now()).is_ok());
     let clock = SimClock::new(0);
     let monitors = cfg.monitors.clone();
     let mut brain = DaemonBrain::new(
@@ -1217,7 +1236,7 @@ async fn gnome_chords_continuity_batched_hello_and_hotkey_ordering() {
 
     // Batched [Hotkey(alt-2), Hello(2)] after reduced Hello(1): detects enqueue/packet mismatch.
     let (owner, cfg, inner, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
-    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    assert!(owner.store.wayland_origin.set(Instant::now()).is_ok());
     let clock = SimClock::new(0);
     let monitors = cfg.monitors.clone();
     let mut brain = DaemonBrain::new(
@@ -1261,7 +1280,7 @@ async fn gnome_chords_continuity_batched_hello_and_hotkey_ordering() {
 async fn gnome_chords_continuity_same_epoch_refresh_and_between_chord_replacement() {
     // Same-epoch second Hello invalidates via hellos == 2.
     let (owner, cfg, _, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
-    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    assert!(owner.store.wayland_origin.set(Instant::now()).is_ok());
     let clock = SimClock::new(0);
     let monitors = cfg.monitors.clone();
     let mut brain = DaemonBrain::new(
@@ -1288,7 +1307,7 @@ async fn gnome_chords_continuity_same_epoch_refresh_and_between_chord_replacemen
 
     // Between-chord BridgeDragCancelled + Hello(2) replacement.
     let (owner, cfg, inner, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
-    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    assert!(owner.store.wayland_origin.set(Instant::now()).is_ok());
     let clock = SimClock::new(0);
     let monitors = cfg.monitors.clone();
     let mut brain = DaemonBrain::new(
@@ -1350,7 +1369,7 @@ async fn gnome_chords_continuity_same_epoch_refresh_and_between_chord_replacemen
 #[tokio::test]
 async fn gnome_chords_counts_unexpected_packets_from_ordinal_2_including_show_only() {
     let (owner, cfg, _, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
-    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    assert!(owner.store.wayland_origin.set(Instant::now()).is_ok());
     let clock = SimClock::new(0);
     let monitors = cfg.monitors.clone();
     let mut brain = DaemonBrain::new(
@@ -1400,7 +1419,7 @@ async fn gnome_chords_counts_unexpected_packets_from_ordinal_2_including_show_on
     assert_eq!(stray.len(), 1);
     assert_eq!(stray[0].plan.hides.len(), 0);
     assert_eq!(stray[0].plan.show_and_move.len(), 2);
-    assert!(stray[0].gnome_dispatch.is_none());
+    assert!(stray[0].loaded_dispatch.is_none());
     let _ = coord.clone().execute_packet_async(stray[0].clone()).await;
 
     brain.handoff_loaded();
@@ -1422,7 +1441,7 @@ async fn gnome_chords_refusal_admit_failure_and_return_supersession() {
     ] {
         let (owner, cfg, inner, hooked, coord) =
             gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
-        assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+        assert!(owner.store.wayland_origin.set(Instant::now()).is_ok());
         let clock = SimClock::new(0);
         let monitors = cfg.monitors.clone();
         let mut brain = DaemonBrain::new(
@@ -1497,7 +1516,7 @@ async fn gnome_chords_refusal_admit_failure_and_return_supersession() {
 #[tokio::test]
 async fn gnome_chords_no_hello_early_exit() {
     let (owner, cfg, _, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
-    assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+    assert!(owner.store.wayland_origin.set(Instant::now()).is_ok());
     let clock = SimClock::new(0);
     let mut brain = DaemonBrain::new(
         cfg,
@@ -1545,7 +1564,7 @@ async fn gnome_chords_restore_only_filtered_partial_and_mixed_exits() {
         ("mixed", (1, 1, 1)),
     ] {
         let (owner, cfg, _, hooked, coord) = gnome_chord_fixture(Arc::new(FaultWalWriter::new()));
-        assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+        assert!(owner.store.wayland_origin.set(Instant::now()).is_ok());
         let clock = SimClock::new(0);
         let monitors = cfg.monitors.clone();
         let mut brain = DaemonBrain::new(
@@ -1638,7 +1657,7 @@ fn gnome_chords_wal_deadline_with_focus_fallback_blocks_hide_dispatch()
             release: std::sync::Mutex::new(rx),
         });
         let (owner, cfg, inner, hooked, coord) = gnome_chord_fixture(gate.clone());
-        assert!(owner.store.gnome_origin.set(Instant::now()).is_ok());
+        assert!(owner.store.wayland_origin.set(Instant::now()).is_ok());
         let clock = SimClock::new(0);
         let monitors = cfg.monitors.clone();
         let mut brain = DaemonBrain::new(
@@ -1714,7 +1733,7 @@ fn gnome_chords_wal_deadline_with_focus_fallback_blocks_hide_dispatch()
 fn gnome_chords_overflow_and_unfinished_snapshot_invalidate_v2() {
     let (store, receiver) = Store::with_gnome_chords(true);
     let origin = Instant::now();
-    assert!(store.gnome_origin.set(origin).is_ok());
+    assert!(store.wayland_origin.set(origin).is_ok());
     let owner = Owner {
         store: Arc::clone(&store),
         receiver,
@@ -1722,7 +1741,7 @@ fn gnome_chords_overflow_and_unfinished_snapshot_invalidate_v2() {
     };
     for idx in 0..=DISPATCHES {
         let ordinal = 206 + idx;
-        let slot = store.reserve_gnome_dispatch(ordinal, idx as u64 + 1, 1, 1);
+        let slot = store.reserve_dispatch(ordinal, idx as u64 + 1, 1, 1);
         match (idx + 1).cmp(&DISPATCHES) {
             std::cmp::Ordering::Less => {
                 let d = slot.unwrap_or_else(|| panic!("slot {idx}"));
