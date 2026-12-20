@@ -154,9 +154,17 @@ used the original guest package database and byte-identical rebuilds.
 With required dependencies already installed, apt 3.0.4 completed install,
 upgrade, downgrade, removal and purge using `--no-install-recommends`.
 All 11 payload checksums matched after each install. Apt rejected a missing
-dependency without changing dpkg state. Dependency selection from an empty
-database and the default 103-package plan were simulations using signed
-trixie metadata. Historical releases and live desktop login remain untested.
+dependency without changing dpkg state. Selection from an empty database
+was simulated using signed trixie metadata.
+
+In a [networkless Debian 13.8 QEMU guest](https://github.com/accolver/aerogrid/issues/34#issuecomment-7885540922),
+apt installed all 103 packages with recommendations enabled, including
+WirePlumber and PipeWire. After install, upgrade and downgrade, the user
+manager reported AeroGrid disabled and inactive with zero starts and
+restarts. Removal left `config-files`; purge cleared the unit, package
+record, binaries, bridges and helper state. `apt-get check` and `dpkg --audit`
+passed. These local builds do not verify historical releases, graphical
+login, compositor activation or audio functionality.
 
 ### Debian service opt-in
 
