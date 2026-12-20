@@ -137,6 +137,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_PRIORITY=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    ```
    Use `Containerfile.desktop` (`--target kde` or `--target gnome48`) and the
    read-only mounts in [desktop.yml](../../../.github/workflows/desktop.yml)
@@ -147,6 +148,13 @@ This directory provides reproducible headless verification for `aero-backend-lin
    UUIDs regain their original frames and flags after daemon death. The `existing`
    scenario maps both windows before enabling the bridge via KWin reconfigure,
    exercising startup enumeration separately from `windowAdded`.
+
+   The opt-in priority regression (#237) requires KWin 6.3.6, `kscreen-doctor`
+   (`libkscreen-bin` on Debian), Qt 6 Wayland and the GTK fixture dependencies.
+   It passes the verified private KWin socket to KScreen, starts the daemon
+   with the 2× output first in priority, then switches to 1× and back without
+   moving either output. Two fresh observations per state must agree on
+   priority, stable IDs, focus and exact GTK frames.
 
    Both runs replace the installed script while workspace 1 is hidden.
    The private compositor must report the script unloaded, restore both

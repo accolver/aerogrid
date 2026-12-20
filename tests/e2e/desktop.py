@@ -213,6 +213,11 @@ def run(work, daemon, cli, fixture_cmd):
                     or os.environ.get("WAYLAND_DISPLAY") != "aerogrid-test"):
         raise RuntimeError("bridge lifecycle requires the private compositor runner")
     outputs = None
+    priority = kde and os.environ.get("AEROGRID_KWIN_PRIORITY") == "1"
+    if priority:
+        from kwin_priority import doctor, verify
+        doctor(work, "output.Virtual-1.scale.2", "output.Virtual-1.priority.1",
+               "output.Virtual-0.priority.2")
     mixed = os.environ.get("AEROGRID_MIXED")
     if not mac and not kde and mixed in ("1", "occupied", "pending"):
         from mutter import VirtualOutputs
@@ -261,6 +266,8 @@ outer.bottom = 8
 
         def connected():
             names = query("list-monitors", "--format", "%{monitor-name}").splitlines()
+            if priority:
+                return names == ["Virtual-0", "Virtual-1"]
             return len(names) == 1 and names[0] != "Wayland Display"
 
         def snapshot():
@@ -288,7 +295,7 @@ outer.bottom = 8
                             "--object-path", "/KWin", "--method", "org.kde.KWin.reconfigure"],
                            check=True, timeout=5)
 
-        wait("real single display", connected, children, 30)
+        wait("two KWin displays" if priority else "real single display", connected, children, 30)
         if mac and query("list-windows", "--all", "--count") != "0":
             raise RuntimeError("expected an empty disposable Aqua login")
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
@@ -358,6 +365,8 @@ outer.bottom = 8
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
             raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
+        if priority:
+            return verify(work, adopted, query, wait, children, handles)
         if budget == "1":
             from wayland_budgets import measure
             measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
