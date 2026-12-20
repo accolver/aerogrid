@@ -230,6 +230,39 @@ esac
             with self.subTest(index=index, old=old), self.assertRaises(RuntimeError):
                 desktop.verify_collision(bad, 3, True)
 
+    def test_unsubmitted_hide_without_wal(self):
+        row = "gnome_hide: plan=90000 seq=44614 epoch=Some(1) hides=2 decision=stage_a_rejected"
+        cli = self.work / "cli"
+        cli.write_text(f"""#!/bin/sh
+test "$1" = debug-windows || exit 1
+echo query >> "$0.calls"
+echo '{row}'
+""")
+        cli.chmod(0o700)
+        (self.work / "recovery.json").write_text(json.dumps(dict(wal_seq=44613, daemon_pid=43, entries=[])))
+        desktop.save_gnome_failure(self.work, cli, 42, 43, dict(previous_wal=44613), timings=True)
+        evidence = json.loads((self.work / "failure.json").read_text())
+        self.assertEqual((self.work / "cli.calls").read_text(), "query\n")
+        self.assertEqual(evidence["journal"]["wal_seq"], 44613)
+        self.assertEqual(evidence["wal_timings"], [])
+        self.assertEqual(evidence["hide_decisions"], [row])
+        self.assertEqual(desktop.gnome_snapshot("gnome_wal_us: busy\n" + row), (["gnome_wal_us: busy"], [row]))
+        for bad in ("private", row + " private", row.replace("Some(1)", "None"),
+                    row.replace("stage_a_rejected", "no_hello"), row.replace("hides=2", "hides=0"),
+                    row + "\ngnome_wal_us: busy",
+                    row.replace("44614", str(2**64)), row.replace("44614", "-1"),
+                    row.replace("stage_a_rejected", "unknown"), "\n".join([row] * 9)):
+            self.assertEqual(desktop.gnome_snapshot(bad), ([], []))
+        self.assertEqual(desktop.gnome_snapshot(row + "\nprivate"), ([], []))
+        for decision in ("pending", "shutdown", "superseded", "stage_a_superseded", "minimize_failed",
+                         "no_hello", "submitted"):
+            line = row.replace("stage_a_rejected", decision)
+            if decision == "no_hello":
+                line = line.replace("Some(1)", "None")
+            self.assertEqual(desktop.gnome_snapshot(line), ([], [line]))
+        pending = row.replace("Some(1)", "None").replace("stage_a_rejected", "pending")
+        self.assertEqual(desktop.gnome_snapshot(pending), ([], [pending]))
+
     def test_deadlines_after_publication_are_separate_from_frozen_evidence(self):
         rows = [
             f'gnome_wal_us: plan={seq + 10} submitted_us={start} seq={seq} queue=Some(1) '
@@ -264,6 +297,9 @@ case "$1" in
         prefix = rows[0] + " open_sched=complete pre_ns=100 post_ns=200 bracket_ns=1300 "
         sampled = prefix + "cpu_ns=0 rq_ns=12 slices=1 voluntary=0 involuntary=1"
         self.assertEqual(desktop.gnome_wal_lines("\n".join([sampled] * 6)), [sampled] * 6)
+        decisions = ["gnome_hide: plan=19 seq=9 epoch=Some(1) hides=2 decision=submitted"] * 8
+        self.assertEqual(desktop.gnome_snapshot("\n".join([sampled] * 6 + decisions)), ([sampled] * 6, decisions))
+        self.assertEqual(desktop.gnome_snapshot(sampled + "\ngnome_hide: busy"), ([sampled], ["gnome_hide: busy"]))
         for counters in ("schedstat=unavailable voluntary=0 involuntary=1",
                          "cpu_ns=0 rq_ns=0 slices=0 switches=unavailable"):
             self.assertEqual(desktop.gnome_wal_lines(prefix + counters), [prefix + counters])
