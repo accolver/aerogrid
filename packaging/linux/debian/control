@@ -1,7 +1,8 @@
 Source: aerogrid
 Section: x11
 Priority: optional
-Maintainer: AeroGrid Contributors <https://github.com/accolver/aerogrid>
+Maintainer: AeroGrid Contributors <accolver@users.noreply.github.com>
+Rules-Requires-Root: no
 Build-Depends: debhelper-compat (= 13), cargo (>= 1.85), rustc (>= 1.85)
 Standards-Version: 4.7.0
 Homepage: https://github.com/accolver/aerogrid

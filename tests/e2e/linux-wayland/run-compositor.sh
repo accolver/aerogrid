@@ -40,6 +40,7 @@ if [[ $# == 1 ]]; then
 fi
 [[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
 if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
+    [[ ${AEROGRID_GESTURES:-0} == 0 ]]
     root=${XDG_RUNTIME_DIR%/run}
     [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && $GSETTINGS_BACKEND == keyfile &&
@@ -47,6 +48,15 @@ if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
         $(realpath "$root") == "$root" && $(stat -c %a "$root") == 700 &&
         $HOME == "$root/home" && $XDG_DATA_HOME == "$root/data" && $XDG_CONFIG_HOME == "$root/config" &&
         $XDG_CACHE_HOME == "$root/cache" && $XDG_STATE_HOME == "$root/state" &&
+        $(readlink "/proc/$PPID/exe") == */dbus-run-session && -n $DBUS_SESSION_BUS_ADDRESS &&
+        -z ${DISPLAY:-}${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-} ]]
+fi
+if [[ ${AEROGRID_GESTURES:-0} == 1 ]]; then
+    root=${XDG_RUNTIME_DIR%/run}
+    [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+        ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && $GSETTINGS_BACKEND == keyfile &&
+        $HOME == "$root/home" && $XDG_DATA_HOME == "$root/data" && $XDG_CONFIG_HOME == "$root/config" &&
+        -O $root && $(realpath "$root") == "$root" && $(stat -c %a "$root") == 700 &&
         $(readlink "/proc/$PPID/exe") == */dbus-run-session && -n $DBUS_SESSION_BUS_ADDRESS &&
         -z ${DISPLAY:-}${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-} ]]
 fi
@@ -77,10 +87,17 @@ if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
 else
     cp tests/e2e/linux-wayland/observer.js "$observer/extension.js"
 fi
+cp tests/e2e/linux-wayland/virtual-input.js "$observer/"
 cat > "$observer/metadata.json" <<'EOF'
 {"uuid":"observer@aerogrid.test","name":"AeroGrid test observer","description":"Observe fixture frames","shell-version":["46","47","48","49","50","51"]}
 EOF
-gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
+if [[ ${AEROGRID_GESTURES:-0} == 1 ]]; then
+    # Shell temporarily disables later extensions when removing an earlier
+    # one. Load the virtual seat owner first so it survives bridge disable.
+    gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test']"
+else
+    gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
+fi
 gsettings set org.gnome.desktop.interface enable-animations false
 outputs=(--virtual-monitor 1280x800)
 if [[ ${AEROGRID_MIXED:-0} != 0 ]]; then
@@ -133,6 +150,10 @@ trap stop_compositor EXIT
 export WAYLAND_DISPLAY=aerogrid-test
 for ((i=0; i<200; i++)); do
     kill -0 "$shell_pid"
+    if [[ ${AEROGRID_GESTURES:-0} == 1 && -s $XDG_RUNTIME_DIR/frames.json && -z ${enabled:-} ]]; then
+        gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
+        enabled=1
+    fi
     if [[ $1 == kde && -S $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ]] &&
         grep -q 'AG-FRAMES:' "$XDG_RUNTIME_DIR/shell.log"; then
         exec_ready=1

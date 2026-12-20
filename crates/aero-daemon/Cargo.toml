@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "aerospaced"
 path = "src/main.rs"
 
+[[example]]
+name = "x11-load-client"
+path = "../../tests/e2e/linux-x11/client.rs"
+
 [dependencies]
 aero-classify.workspace = true
 aero-cli-args.workspace = true

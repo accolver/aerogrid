@@ -43,6 +43,9 @@ use crate::{
     V2AuthFrame, constant_time_eq, validate_compat_tmp_socket_allowed,
 };
 
+#[cfg(all(test, target_os = "linux"))]
+mod peer_identity;
+
 /// Upper bound on total simultaneous accepted IPC sockets (pre-auth + RPC + subscribers).
 #[cfg(unix)]
 const MAX_TOTAL_CONNECTIONS: usize = MAX_CONCURRENT_RPCS + MAX_SUBSCRIBERS + 32;

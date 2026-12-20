@@ -1227,6 +1227,7 @@ async fn run_gnome_client(
     let (read_half, write_half) = stream.into_split();
     let mut ready = false;
     let mut reader = BufReader::new(read_half);
+    let mut gestures = crate::gesture::Gestures::default();
     let mut line_buf = Vec::new();
     let probes = GoneProbes::default();
     // Keep a single writer pinned across reads: neither a probe wakeup nor
@@ -1274,6 +1275,7 @@ async fn run_gnome_client(
                             &lease.sink,
                             &lease.clock,
                             &probes,
+                            &mut gestures,
                         );
                     }
                     Err(err) => {
@@ -1334,6 +1336,7 @@ fn handle_gnome_incoming_msg(
     sink: &WaylandEventSink,
     clock_now: &Arc<dyn Fn() -> SimInstant + Send + Sync>,
     probes: &GoneProbes,
+    gestures: &mut crate::gesture::Gestures,
 ) {
     let now = (clock_now)();
     // Older extensions used WindowGone both for absent entries and for
@@ -1355,6 +1358,7 @@ fn handle_gnome_incoming_msg(
             ..
         } => {
             probes.clear();
+            gestures.reconcile();
             let mon_infos: Vec<_> = monitors
                 .iter()
                 .map(crate::protocol::WaylandMonitorWire::to_monitor_info)
@@ -1555,19 +1559,26 @@ fn handle_gnome_incoming_msg(
         }
         GnomeBridgeToDaemon::UserDragStarted {
             window_id,
+            gesture_id,
             alt_move_start,
         } => {
-            (sink)(PlatformEvent::UserDragStarted {
+            gestures.start(
+                PlatformWindowHandle(window_id),
+                gesture_id,
                 alt_move_start,
-                handle: PlatformWindowHandle(window_id),
-                at: now,
-            });
+                now,
+                |event| sink(event),
+            );
         }
         GnomeBridgeToDaemon::UserDragEnded {
             window_id,
+            gesture_id,
             final_rect,
             pointer,
         } => {
+            if !gestures.finish(PlatformWindowHandle(window_id), gesture_id) {
+                return;
+            }
             (sink)(PlatformEvent::UserDragEnded {
                 handle: PlatformWindowHandle(window_id),
                 final_rect,
