@@ -1,17 +1,40 @@
-// Appended only to the disposable installed copy. Lose dispatch, not the
-// socket reader: EOF and recovery must run through the real bridge.
+// Appended only to the disposable installed copy. Withhold dispatch in
+// the first scenario only; leave the socket reader and EOF handling live.
 {
     const proto = AeroGridGnomeBridge.prototype;
     const dispatch = proto._handleDaemonMessage;
-    let hide, stream, show;
+    const prune = GLib.getenv('AEROGRID_GNOME_PRUNE') === '1';
+    let hide, stream, show, shownUs, offlineUs, cleanDisconnect;
+    if (prune) {
+        const send = proto._send;
+        proto._send = function (msg) {
+            if (show && msg.type === 'FrameApplied' && msg.window_id === hide.window_id &&
+                msg.tx_gen === show && this._connection === stream &&
+                !this._trackedWindows.get(msg.window_id).win.minimized &&
+                !this._hiddenByAerospace.has(msg.window_id))
+                shownUs ??= GLib.get_monotonic_time();
+            return send.call(this, msg);
+        };
+        const disconnect = proto._handleDisconnect;
+        proto._handleDisconnect = function (conn) {
+            const original = stream && this._connection === stream;
+            disconnect.call(this, conn);
+            if (original && !this._connection) {
+                offlineUs = GLib.get_monotonic_time();
+                cleanDisconnect = !this._hiddenByAerospace.size && !this._modalActive &&
+                    !this._grabbedActions.size && !this._disconnectRestoreTimer;
+            }
+        };
+    }
     proto._handleDaemonMessage = function (msg) {
-        if (show)
+        if (show && !prune)
             return;
         if (msg.type === 'ShowAndMove' && hide) {
             const op = msg.ops.find(o => o.window_id === hide.window_id && o.unhide);
             if (op && this._connection === stream && this._hiddenByAerospace.has(op.window_id)) {
-                show = op.tx_gen;
-                return;
+                show ??= op.tx_gen;
+                if (!prune)
+                    return;
             }
         }
         dispatch.call(this, msg);
@@ -19,6 +42,8 @@
             [hide] = msg.hides;
             stream = this._connection;
             global.aeroGridMidShow = () => ({
+                shownUs, offlineUs, cleanDisconnect, restores: this._nativeRestores ?? 0,
+                nowUs: GLib.get_monotonic_time(),
                 id: hide.window_id, hide: hide.tx_gen, show: show ?? null,
                 connected: this._connection === stream,
                 disconnected: !this._connection && !this._destroyed,

@@ -152,7 +152,8 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
             result["midShow"] = {
                 key: value for key, value in cut.items()
                 if key in ("id", "hide", "show", "connected", "disconnected", "armed",
-                           "armedUs", "firedUs", "timerRestored", "timerFailed")
+                           "armedUs", "firedUs", "timerRestored", "timerFailed",
+                           "shownUs", "nowUs", "offlineUs", "restores", "cleanDisconnect")
                 and (value is None or isinstance(value, int))
             }
             result["midShow"]["owned"] = [int(i) for i in cut["owned"][:2]]
@@ -268,6 +269,10 @@ outer.bottom = 8
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
+        elif not kde and os.getenv("AEROGRID_GNOME_PRUNE") == "1":
+            manager = subprocess.Popen(args, env=dict(
+                os.environ, LD_PRELOAD=str(work.parent / "prune.so"), AG_TEST_WAL=str(wal),
+                AG_TEST_ARM=str(work / "prune.arm"), AG_TEST_CUT=str(work / "prune.cut")))
         else:
             manager = subprocess.Popen(args)
         children.append(manager)

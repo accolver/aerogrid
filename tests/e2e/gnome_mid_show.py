@@ -1,6 +1,7 @@
-"""#35: interrupt an admitted GNOME show before native dispatch."""
+"""#35: interrupt a GNOME show before native dispatch or before WAL publication."""
 
 import json
+import os
 
 
 def interrupt(before, manager, fixture, wal, snapshot, query, wait, children):
@@ -34,7 +35,6 @@ def interrupt(before, manager, fixture, wal, snapshot, query, wait, children):
     changes = initial["windows"][1]["changes"]
     if changes <= control["changes"] or initial["windows"][0]["changes"] <= target["changes"]:
         raise RuntimeError("observer missed control expansion or target minimize")
-    query("enable", "off")
 
     def sample():
         data = snapshot()
@@ -48,6 +48,12 @@ def interrupt(before, manager, fixture, wal, snapshot, query, wait, children):
                 or cut["hide"] != hide or cut["id"] != target["id"]):
             raise RuntimeError(f"native identity, geometry or control changed: {data}")
         return data
+
+    if os.getenv("AEROGRID_GNOME_PRUNE") == "1":
+        from gnome_prune import interrupt_prune
+        return interrupt_prune(initial, entries, manager, wal, sample, query, wait, children)
+
+    query("enable", "off")
 
     def blocked():
         data = sample()

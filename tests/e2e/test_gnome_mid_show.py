@@ -9,6 +9,17 @@ from desktop import save_gnome_failure
 
 
 class MidShowEvidence(unittest.TestCase):
+    def test_prune_must_be_newer_and_remove_only_the_parked_entry(self):
+        from gnome_prune import check_candidate
+        old = dict(schema_version=1, daemon_pid=42, os_boot_id="boot", monitors=[1],
+                   wal_seq=7, updated_at_ms=91, entries=[{"handle": 17}], blake3_hex="a" * 64)
+        new = dict(old, wal_seq=9, updated_at_ms=92, entries=[], blake3_hex="b" * 64)
+        check_candidate(old, new)
+        for key, bad in dict(daemon_pid=43, monitors=[], os_boot_id="other", wal_seq=7,
+                             updated_at_ms=90, entries=old["entries"], blake3_hex="a" * 64).items():
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                check_candidate(old, dict(new, **{key: bad}))
+
     def test_last_observation_survives_later_frames_and_failed_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

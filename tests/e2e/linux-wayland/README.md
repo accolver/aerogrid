@@ -65,6 +65,21 @@ This directory provides reproducible headless verification for `aero-backend-lin
    since the sibling expanded. The one-entry journal must remain byte-identical
    after SIGKILL: compositor recovery does not write daemon storage.
 
+   **Interrupt the prune after native show (#35):**
+   ```bash
+   AEROGRID_GNOME_PRUNE=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   ```
+   Use the same release build plus `cc` and a dynamically linked daemon.
+   Only the disposable daemon loads the rename probe. Arm it after the
+   owned hide; let `enable off` run normally. The writer must reach
+   `rename` with a newer empty candidate after the bridge observes a
+   visible, unowned target sending `FrameApplied`. Verify both native
+   frames while the writer is blocked, then SIGKILL. With no remaining
+   owners, grabs or modal, Shell should arm no timer. Require fresh Mutter
+   observations spanning at least three seconds after disconnect, one
+   target unminimize, no control mutations and unchanged inodes and bytes
+   for both the published journal and the exact rename source.
+
    `AEROGRID_GESTURES=1` runs a separate single-output GTK 3 scenario for
    [#42](https://github.com/accolver/aerogrid/issues/42). The disposable
    observer drives Clutter virtual devices in the new headless Shell only.
