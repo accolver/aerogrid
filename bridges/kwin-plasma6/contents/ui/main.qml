@@ -103,7 +103,8 @@ Item {
 
         onFinished: (replyArgs) => {
             root.pushInFlight = false;
-            if (root.inFlightGrabRisk && replyArgs && replyArgs[0] === false) {
+            const accepted = replyArgs && replyArgs.length === 1 && replyArgs[0] === true;
+            if (root.inFlightGrabRisk && !accepted) {
                 root.reconcilePending = true;
             }
             root.inFlightGrabRisk = false;
