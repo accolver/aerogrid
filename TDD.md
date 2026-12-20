@@ -620,6 +620,10 @@ writers under the rename mutex before the final journal read and lock release.
      of another rename (§10.2). Never dispatch from the old completion. Apply the
      same ACK deadline, supersession checks and exhaustion rules to verification.
      Diagnostics distinguish a verified `reused=true` from fallback publication.
+     A lock, disable or destruction of a current pending X11 hide fences the
+     in-flight packet even when no replacement diff exists. Recompute surviving
+     intent after destruction or unlock without advancing unrelated retry
+     deadlines or resetting exhausted budgets.
 
    - **GNOME async hide failures:** a current `WalFailed` (write error or timeout, including late publication) allows one coalesced fresh solve after 100 ms of simulated time. Only a newly authorized WAL commit may dispatch Stage B. Keep the warning. A replacement hide spends the same per-window budget; persistent failure cannot schedule further attempts for that intent. Suspend while locked, including across refresh. Invalidate stale attribution on visibility reversal, disable, native minimize, destruction, remap or bridge epoch replacement. A superseded show may not have run: retain restoration responsibility through failed re-hide and disable, never infer unhide from synthetic geometry feedback, and exclude user-minimized clients.
    - **GNOME rejected re-hide (#138):** WAL renewal advances the park sequence but preserves accepted show and hide generations for the same Wayland client lifetime. Only hide admission invalidates that show. Serialize real receipt pruning with Stage B and reject stale WAL publication in either phase; a skipped write never authorizes a hide or releases recovery. Report current unadmitted hides (including cancellation by Stage A) separately from WAL failure. Share the one 100 ms fresh-solve budget above, without manufacturing geometry, hide or restore feedback.

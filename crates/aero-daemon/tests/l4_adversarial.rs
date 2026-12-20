@@ -1705,6 +1705,19 @@ async fn x11_retry_verifies_disk_without_republishing_or_reviving_expired_hides(
                 "{action}"
             );
         }
+        if action == "lock" {
+            let at = h.clock.advance_ms(1);
+            h.brain
+                .push_platform_event(PlatformEvent::SessionUnlocked { at });
+            h.brain.drain_all(at);
+            h.brain.drain_all(h.clock.advance_ms(1499));
+            assert!(h.brain.take_pending_async_plans().is_empty());
+            h.brain.drain_all(h.clock.advance_ms(1));
+            let resumed = h.next_hide();
+            assert!(resumed.plan.wal_seq > 3);
+            assert!(h.execute(resumed).await.is_empty());
+            assert!(h.backend.is_hidden(PlatformWindowHandle(10)));
+        }
         if action == "ack" {
             assert_eq!(
                 h.coordinator.current_recovery_entries(),
