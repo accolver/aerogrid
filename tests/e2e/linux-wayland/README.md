@@ -34,6 +34,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_MIXED=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=occupied bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=pending bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   bash tests/e2e/linux-wayland/test-gnome-teardown.sh
    ```
    Requires GNOME Shell, Mesa software rendering, D-Bus, Python GI and GTK 3.
    The Qt run requires `python3-pyqt6` and `qt6-wayland` on either compositor.
@@ -42,6 +43,9 @@ This directory provides reproducible headless verification for `aero-backend-lin
    test-only extension reports Mutter frames, focus and minimized state.
    The lifecycle runs create two native top levels in one fixture process.
    Missing prerequisites or a bridge that fails to load fail the test.
+   A passing fixture also requires Shell to exit normally on SIGTERM. The
+   Debian teardown control withholds SIGTERM to verify that forced cleanup
+   fails a passing run and preserves an earlier readiness failure.
 
    `AEROGRID_GNOME_RESTORE_FAILURE=1` makes the disposable extension throw
    before unminimizing one live fixture. Check the partial shutdown reply,
@@ -56,6 +60,48 @@ This directory provides reproducible headless verification for `aero-backend-lin
    Alt+S. Only the private headless Shell creates the virtual keyboard.
    Writer saturation is covered separately by the `pressure_correction`
    tests in `aero-daemon`'s `l4_adversarial` suite.
+
+   **Interrupt a show before native dispatch ([#35](https://github.com/accolver/aerogrid/issues/35)):**
+   ```bash
+   cargo build --release --locked --bin aerospaced --bin aerospace
+   AEROGRID_MID_SHOW=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   ```
+   Move one GTK window to workspace 2 and keep its sibling visible. On
+   `enable off`, the disposable bridge drops the newer `ShowAndMove` for
+   the owned hide and subsequent commands, leaving socket reads and EOF
+   handling active. Kill only after observing that generation on the same
+   stream, a minimized target and its sole `WaylandMinimize` journal entry.
+   Require the real disconnect timer to arm and fire, both native frames
+   to survive exactly, and zero control position, size or minimize signals
+   since the sibling expanded. The one-entry journal must remain byte-identical
+   after SIGKILL: compositor recovery does not write daemon storage.
+
+   **Interrupt extension replacement (#35, GTK on GNOME 48.7):**
+   ```bash
+   AEROGRID_GNOME_REPLACE=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   ```
+   Use the same release build. The private Shell disables the extension,
+   synchronously restoring its hide, then enables it again. Check the new
+   socket's visible Hello and withhold only the real `WindowHidden` reply
+   for the newer owned re-hide. Kill the daemon while that reply is pending
+   and the matching renewed journal is durable. Require one disconnect
+   restoration after at least three seconds, exact frames and Mutter flags,
+   zero visible sibling changes and an unchanged journal after death.
+
+   **Interrupt the prune after native show (#35):**
+   ```bash
+   AEROGRID_GNOME_PRUNE=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   ```
+   Use the same release build plus `cc` and a dynamically linked daemon.
+   Only the disposable daemon loads the rename probe. Arm it after the
+   owned hide; let `enable off` run normally. The writer must reach
+   `rename` with a newer empty candidate after the bridge observes a
+   visible, unowned target sending `FrameApplied`. Verify both native
+   frames while the writer is blocked, then SIGKILL. With no remaining
+   owners, grabs or modal, Shell should arm no timer. Require fresh Mutter
+   observations spanning at least three seconds after disconnect, one
+   target unminimize, no control mutations and unchanged inodes and bytes
+   for both the published journal and the exact rename source.
 
    `AEROGRID_GESTURES=1` runs a separate single-output GTK 3 scenario for
    [#42](https://github.com/accolver/aerogrid/issues/42). The disposable
