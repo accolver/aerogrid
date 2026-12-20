@@ -12,6 +12,9 @@ function rect(r) {
 export default class Observer extends Extension {
     enable() {
         let seq = 0;
+        const changes = GLib.getenv('AEROGRID_MID_SHOW') === '1' ? new Map() : null;
+        const replacement = GLib.getenv('AEROGRID_GNOME_REPLACE') === '1';
+        this.changes = changes;
         if (GLib.getenv('AEROGRID_GESTURES') === '1')
             this.input = new VirtualInput();
         const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'frames.json']);
@@ -50,16 +53,32 @@ export default class Observer extends Extension {
                     }
                 }
             }
-            const windows = global.get_window_actors().map(actor => actor.meta_window)
-                .filter(w => w?.get_title()?.startsWith('AeroGridFixture-'))
-                .map(w => ({
-                    pid: w.get_pid(),
-                    id: w.get_id(),
-                    title: w.get_title(),
-                    frame: rect(w.get_frame_rect()),
-                    minimized: w.minimized,
-                    focused: global.display.focus_window === w,
-                }));
+            const fixtures = global.get_window_actors().map(actor => actor.meta_window)
+                .filter(w => w?.get_title()?.startsWith('AeroGridFixture-'));
+            if (changes) {
+                for (const w of fixtures) {
+                    if (changes.has(w))
+                        continue;
+                    changes.set(w, 0);
+                    const signals = ['position-changed', 'size-changed', 'notify::minimized'];
+                    if (replacement)
+                        signals.push('notify::fullscreen', 'notify::maximized-horizontally',
+                            'notify::maximized-vertically', 'notify::skip-taskbar', 'notify::above');
+                    for (const signal of signals)
+                        w.connectObject(signal, () => changes.set(w, changes.get(w) + 1), this);
+                }
+            }
+            const windows = fixtures.map(w => ({
+                changes: changes?.get(w),
+                flags: replacement ? [w.is_fullscreen(), w.maximized_horizontally,
+                    w.maximized_vertically, w.is_skip_taskbar(), w.is_above()] : undefined,
+                pid: w.get_pid(),
+                id: w.get_id(),
+                title: w.get_title(),
+                frame: rect(w.get_frame_rect()),
+                minimized: w.minimized,
+                focused: global.display.focus_window === w,
+            }));
             const area = rect(ws.get_work_area_for_monitor(Main.layoutManager.primaryIndex));
             const outputs = Main.layoutManager.monitors.map(rect);
             const primary = Main.layoutManager.primaryIndex + 1;
@@ -81,6 +100,7 @@ export default class Observer extends Extension {
                 }));
             }
             GLib.file_set_contents(path, JSON.stringify({
+                midShow: global.aeroGridMidShow?.(),
                 seq: ++seq, area, windows, outputs, primary, areas, input: this.input?.sample(),
             }));
             // Optional diagnostic flush after independent frame publication.
@@ -90,6 +110,9 @@ export default class Observer extends Extension {
 
     disable() {
         GLib.Source.remove(this.timer);
+        for (const w of this.changes?.keys() ?? [])
+            w.disconnectObject(this);
+        this.changes = null;
         this.input?.close();
         this.input = null;
     }
