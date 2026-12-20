@@ -19,7 +19,8 @@ function minimizeFixture() {
     };
     for (const [, name, body] of qml.matchAll(/^    function (\w+)(\([^\n]*\) \{[\s\S]*?^    \})/gm)) {
         root[name] = runInNewContext(`(function ${body})`, {root, KWin: {Workspace: workspace},
-            Qt: {callLater: fn => later.push(fn)}, roundRect: r => root.roundRect(r),
+            Qt: {callLater: fn => later.push(fn), rect: (x, y, width, height) => ({x, y, width, height})},
+            roundRect: r => root.roundRect(r),
             modalOverlay: {visible: false}, modalFocusTimer: {stop() {}}, eventBatchTimer: {start() {}}});
     }
     function track(internalId) {
@@ -494,6 +495,121 @@ function fixture() {
     root.pollFinished = runInNewContext(`(${poll.match(/onFinished: ([\s\S]*?\n        \})/)[1]})`, context);
     return {root, sent, pollCall, eventBatchTimer, context};
 }
+
+for (const setter of ['setMaximize', 'desktops', 'tile', 'frameGeometry']) {
+    test(`KWin hide during ${setter} supersedes the in-progress move`, () => {
+        const {root, track, workspace, events} = minimizeFixture();
+        const a = track('a');
+        workspace.desktops = [{}];
+        const original = a.frameGeometry;
+        const target = {x: 10, y: 20, width: 400, height: 300};
+        const interrupt = () => root.executeCommand({type: 'HideAndFocus',
+            hides: [{internal_id: 'a', tx_gen: 3}]});
+        let frame = original;
+        a.moveable = a.resizeable = true;
+        a.setMaximize = setter === 'setMaximize' ? interrupt : () => assert.equal(a.minimized, false);
+        if (setter === 'desktops' || setter === 'tile') {
+            Object.defineProperty(a, setter, {set: interrupt});
+        }
+        Object.defineProperty(a, 'frameGeometry', {
+            get: () => frame,
+            set(value) {
+                frame = value;
+                if (setter === 'frameGeometry') interrupt();
+            },
+        });
+        root.executeCommand({type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 2, target_rect: target}]});
+        assert.equal(root.windowSignals.a.txGen, 3);
+        assert.deepEqual(frame, setter === 'frameGeometry' ? target : original);
+        assert.equal(events.some(e => e.type === 'FrameApplied'), false);
+        assert.equal(a.minimized, true);
+        assert.equal(root.restoreAllHiddenSync(), 1);
+        assert.equal(a.minimized, false);
+    });
+}
+
+test('KWin unmaximize cannot let a stale sibling move undo a newer hide', () => {
+    const {root, track, events} = minimizeFixture();
+    const a = track('a'), b = track('b');
+    a.moveable = a.resizeable = true;
+    a.setMaximize = () => root.executeCommand({type: 'HideAndFocus',
+        hides: [{internal_id: 'b', tx_gen: 3}]});
+    root.executeCommand({type: 'ShowAndMove', ops: [
+        {internal_id: 'a', tx_gen: 2, target_rect: {x: 10, y: 20, width: 400, height: 300}},
+        {internal_id: 'b', tx_gen: 2, is_native_fullscreen: true},
+    ]});
+    assert.equal(b.minimized, true);
+    assert.equal(root.windowSignals.b.txGen, 3);
+    assert.deepEqual(events.filter(e => e.type === 'FrameApplied').map(e => e.internal_id), ['a']);
+});
+
+test('KWin later poll command cannot undo a newer hide from an earlier setter', () => {
+    const {root, track, events} = minimizeFixture();
+    const a = track('a'), b = track('b');
+    a.moveable = a.resizeable = true;
+    a.setMaximize = () => root.executeCommand({type: 'HideAndFocus',
+        hides: [{internal_id: 'b', tx_gen: 3}]});
+    root.handlePollEnvelope({commands: [
+        {type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 2, target_rect: {}}]},
+        {type: 'ShowAndMove', ops: [{internal_id: 'b', tx_gen: 2, is_native_fullscreen: true}]},
+    ]});
+    assert.equal(b.minimized, true);
+    assert.equal(root.windowSignals.b.txGen, 3);
+    assert.deepEqual(events.filter(e => e.type === 'FrameApplied').map(e => e.internal_id), ['a']);
+});
+
+test('KWin handshake during a move fences later commands in the same poll', () => {
+    const {root, track, events} = minimizeFixture();
+    const a = track('a');
+    track('b');
+    a.moveable = a.resizeable = true;
+    a.setMaximize = () => root.snapshotFloor++;
+    root.handlePollEnvelope({commands: [
+        {type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 2, target_rect: {}}]},
+        {type: 'ShowAndMove', ops: [{internal_id: 'b', tx_gen: 2, is_native_fullscreen: true}]},
+    ]});
+    assert.equal(root.windowSignals.b.txGen, 0);
+    assert.equal(events.some(e => e.type === 'FrameApplied'), false);
+});
+
+test('KWin stale show observes a delayed user minimize without pinning the window', () => {
+    const {track, workspace, show, events} = minimizeFixture();
+    const a = track('a');
+    workspace.desktops = ['first', 'second'];
+    a.desktops = ['second'];
+    a.delay = true;
+    a.minimized = true;
+    show('a');
+    assert.deepEqual(a.desktops, ['second']);
+    assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true]);
+    a.minimized = false;
+    a.minimizedChanged.emit();
+    assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true, false]);
+});
+
+test('KWin unmaximize cannot move a retired, superseded or user-minimized window', () => {
+    for (const fault of ['replacement', 'teardown', 'handshake', 'minimize', 'newerShow']) {
+        const {root, track, show, events} = minimizeFixture();
+        const a = track('a');
+        const original = a.frameGeometry;
+        a.moveable = a.resizeable = true;
+        a.setMaximize = () => {
+            if (fault === 'replacement') {
+                root.disconnectWindow('a');
+                delete root.trackedWindows.a;
+                track('a');
+            } else if (fault === 'teardown') root.lifetime.live = false;
+            else if (fault === 'handshake') root.snapshotFloor++;
+            else if (fault === 'minimize') a.minimized = true;
+            else show('a');
+        };
+        root.executeCommand({type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 1,
+            target_rect: {x: 10, y: 20, width: 400, height: 300}}]});
+        assert.equal(a.frameGeometry, original, fault);
+        assert.deepEqual(events.filter(e => e.type === 'FrameApplied').map(e => e.tx_gen),
+            fault === 'newerShow' ? [2] : [], fault);
+    }
+});
 
 test('buffered geometry retains its capture generation across two moves and resets at handshake', () => {
     const {root, context} = fixture();
