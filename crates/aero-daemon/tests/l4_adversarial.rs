@@ -2495,7 +2495,15 @@ async fn private_gnome() -> Result<
         cfg,
         conn,
         Arc::new(move |event| {
-            assert!(tx.try_send(event).is_ok());
+            // The runtime may retire the last lease after the test receiver drops.
+            if let Err(err) = tx.try_send(event) {
+                assert!(matches!(
+                    err,
+                    tokio::sync::mpsc::error::TrySendError::Closed(
+                        PlatformEvent::BridgeDragCancelled { .. }
+                    )
+                ));
+            }
         }),
     )?;
     Ok((bus, dir, backend, events))
@@ -2702,6 +2710,10 @@ mod gnome_probe_backpressure {
             let (old, frame) = blocked(&backend, &mut events).await?;
             let mut fresh = UnixStream::connect(backend.socket_path()).await?;
             fresh.write_all(MARK).await?;
+            assert!(matches!(
+                events.recv().await,
+                Some(PlatformEvent::BridgeDragCancelled { .. })
+            ));
             assert!(matches!(
                 events.recv().await,
                 Some(PlatformEvent::RpcResult {
@@ -2954,6 +2966,12 @@ async fn gnome_probe_stall_and_replacement() -> Result<(), Box<dyn std::error::E
         timeout(Duration::from_secs(3), old.read_line(&mut String::new())).await??,
         0
     );
+    // Authenticated replacement retires the previous gesture stream exactly
+    // once, before the new reader can publish any result.
+    assert!(matches!(
+        timeout(Duration::from_secs(3), events.recv()).await?,
+        Some(PlatformEvent::BridgeDragCancelled { .. })
+    ));
     current.write_all(reply(first).as_bytes()).await?;
     current
         .write_all(b"{\"type\":\"WindowTitleChanged\",\"window_id\":7,\"title\":\"new\"}\n")
