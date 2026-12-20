@@ -5,6 +5,7 @@ import gi
 from gi.repository import GLib
 
 loaded = os.environ.get("AEROGRID_BUDGETS") in ("loaded", "loaded-live")
+gestures = os.environ.get("AEROGRID_GESTURES") == "1"
 indices = range(2)
 if sys.argv[1:] == ["--control"]:
     indices = [2]
@@ -20,7 +21,7 @@ windows = []
 for index in indices:
     window = Gtk.Window(title=f"AeroGridFixture-{index}")
     window.set_default_size(360, 240)
-    if os.environ.get("AEROGRID_GESTURES") == "1":
+    if gestures:
         window.set_titlebar(Gtk.HeaderBar(title=window.get_title()))
     else:
         window.set_decorated(False)
@@ -33,5 +34,9 @@ for index in indices:
         scroll.add(editor)
         window.add(scroll)
     window.show_all()
+    if gestures:
+        # GDK 3 can leave the single drag motion queued behind Button1
+        # without requesting a frame-clock flush when both arrive together (#42).
+        window.get_window().set_event_compression(False)
     windows.append(window)
 Gtk.main()

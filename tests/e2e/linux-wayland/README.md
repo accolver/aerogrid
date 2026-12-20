@@ -42,7 +42,8 @@ This directory provides reproducible headless verification for `aero-backend-lin
    The lifecycle runs create two native top levels in one fixture process.
    Missing prerequisites or a bridge that fails to load fail the test.
 
-   `AEROGRID_MODAL=1` uses a separate observer and no client windows. It checks
+   The GNOME 46 and 48 desktop jobs run `AEROGRID_MODAL=1` in a separate
+   headless session with its own observer and no client windows. It checks
    Mutter's Alt+S registration, Shell modal depth and focused actor identity
    against the daemon's mode across extension disable/re-enable. A bare H
    must change modes after replay, and unbound Escape must restore a working
@@ -137,6 +138,9 @@ This directory provides reproducible headless verification for `aero-backend-lin
    bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_PRIORITY=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_OCCUPIED=equal bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_OCCUPIED=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    ```
    Use `Containerfile.desktop` (`--target kde` or `--target gnome48`) and the
    read-only mounts in [desktop.yml](../../../.github/workflows/desktop.yml)
@@ -148,7 +152,25 @@ This directory provides reproducible headless verification for `aero-backend-lin
    scenario maps both windows before enabling the bridge via KWin reconfigure,
    exercising startup enumeration separately from `windowAdded`.
 
-   Both runs replace the installed script while workspace 1 is hidden.
+   The KDE job also runs the priority regression (#237) with KWin 6.3.6, `kscreen-doctor`
+   (`libkscreen-bin` on Debian), Qt 6 Wayland and the GTK fixture dependencies.
+   It passes the verified private KWin socket to KScreen, starts the daemon
+   with the 2× output first in priority, then switches to 1× and back without
+   moving either output. Two fresh observations per state must agree on
+   priority, stable IDs, focus and exact GTK frames.
+
+   The Debian KDE job runs both occupied-output cases (#242, #28) after
+   priority, each in a fresh private KWin 6.3.6 session with its own D-Bus
+   and verified Wayland socket. The 20-minute job budget includes both
+   builds and six individually bounded sessions. `equal` moves the unfocused
+   GTK tile to a 1× secondary and back. `1` repeats the round trip at 2×,
+   reoccupies that output, then disables it. Only the displaced tile may
+   be minimized and journaled.
+   With the daemon killed and the output still disabled, both windows must
+   be reachable with their original flags. Re-enabling the output must
+   preserve reachability and the stationary control's exact frame.
+
+   The single-output GTK and Qt lifecycle runs replace the installed script while workspace 1 is hidden.
    The private compositor must report the script unloaded, restore both
    original frames and skip flags, then load the script and automatically
    hide the same UUIDs under a newer journal sequence on the same daemon.
@@ -171,6 +193,25 @@ This directory provides reproducible headless verification for `aero-backend-lin
    Sources and CLI responses are limited to 64 KiB each, with a one-second
    deadline per CLI request. Run the offline checks with
    `python3 -B tests/e2e/test_kwin_failure.py`.
+
+   For [#212](https://github.com/accolver/aerogrid/issues/212), compare each
+   `reload_1_` / `reload_2_` parked, fence, shown and rehidden sequence with
+   `last_pair_seq` (last two-client probe) and `native.seq` (last complete
+   report, even without both clients). The fence can predate unload. If no
+   newer sample exists, restoration is unknown. During the two reload cycles
+   `scripts_after_failure` records KWin's script registrations after saving
+   the initial evidence, before CLI queries. A loaded observer does not prove
+   its timer fired. `unavailable` means the private owner or reply could not
+   be verified. Each diagnostic D-Bus request has the same limits as the CLI.
+
+   To exercise this failure path in a disposable runner copy, disable
+   `ag-observerEnabled` alongside `aerospace-rsEnabled` in the first
+   `toggle(False)` config write. Run the private Qt command above. Require
+   the unload timeout, both scripts reported `false` and no newer tick.
+   As a separate control, leave the observer enabled but stop its QML
+   timer on the first report with both clients minimized. Require the
+   same timeout with `ag-observer: true` and `aerospace-rs: false`.
+   Neither injected failure counts as a lifecycle pass.
 
 5. **Protocol suite in a container (`Containerfile`)**:
    ```bash
