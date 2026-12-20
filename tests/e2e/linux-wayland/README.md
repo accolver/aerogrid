@@ -24,6 +24,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    ```bash
    cargo build --locked --bin aerospaced --bin aerospace
    bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -37,6 +38,19 @@ This directory provides reproducible headless verification for `aero-backend-lin
    test-only extension reports Mutter frames, focus and minimized state.
    Each invocation creates two native top levels in one fixture process.
    Missing prerequisites or a bridge that fails to load fail the test.
+
+   `AEROGRID_MINIMIZE_REFRESH=1` injects signal loss into the disposable
+   extension copy only. The observer minimizes and restores a real fixture.
+   Each lost delta is replaced by a same-stream Hello. Check the peer's
+   expanded frame, the restored split, and both workspace-owned hides across
+   a third Hello (#89). The installed test copy also sends a Hello on
+   `enable off` with both hides owned. Check both original frames and the
+   empty journal before re-enabling, re-hiding and testing crash recovery
+   (#108). Then disconnect immediately after inactive config, require replay
+   within the three-second recovery timer (#118), and on the next disable
+   send a pre-hide visible Hello followed by both delayed Hidden replies
+   (#117). Check native frames and disk WAL without CLI probes between
+   disable and convergence. L4 holds Stage A to force cancellation ordering.
 
    On GNOME failure after fixture launch, inspect `failure.json` in the private
    runtime directory or the uploaded diagnostics. Unlike `frames.json`, this

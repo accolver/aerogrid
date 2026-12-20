@@ -1467,6 +1467,7 @@ impl DaemonBrain {
         self.config_generation = self.config_generation.saturating_add(1);
         self.sync_runtime_backend_config();
         if want {
+            self.cancel_gnome_disable();
             self.last_dispatched_rects.clear();
             let restore_mode = if self.config.modes.contains_key("main") {
                 Some("main".to_owned())
