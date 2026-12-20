@@ -200,6 +200,7 @@ pub(super) struct GnomePointerOrigin {
 /// Outbound plan queued for async Tokio `PlanCoordinator::execute_packet_async`.
 #[derive(Debug, Clone)]
 pub struct DispatchedPlanPacket {
+    pub(crate) x11_retry: bool,
     pub(crate) gnome_epoch: Option<u64>,
     /// Distinguish pre-Hello GNOME from backends without stream epochs.
     pub(crate) requires_gnome_hello: bool,
@@ -6714,6 +6715,12 @@ impl DaemonBrain {
             self.pending_coordinator_ops
                 .push_back(PendingCoordinatorOp::ExecutePlan(Box::new(
                     DispatchedPlanPacket {
+                        x11_retry: self.profile == TargetProfile::LinuxX11
+                            && !plan.hides.is_empty()
+                            && plan
+                                .hides
+                                .iter()
+                                .all(|op| self.x11_wal_retries.contains_key(&op.handle)),
                         gnome_epoch: self.gnome_retries.epoch,
                         requires_gnome_hello: self.async_gnome(),
                         restore_only: !self.enabled,

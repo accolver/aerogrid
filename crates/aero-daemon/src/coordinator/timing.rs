@@ -105,6 +105,9 @@ impl History {
             let _ = write!(out, " seq={}", t.seq);
             if let Some(handle) = handle {
                 let _ = write!(out, " in_first32={}", t.targets.contains(&handle));
+                if let Some(reused) = t.disk.reused.get() {
+                    let _ = write!(out, " reused={reused}");
+                }
             }
             let _ = write!(
                 out,
