@@ -1715,7 +1715,7 @@ async fn x11_retry_verifies_disk_without_republishing_or_reviving_expired_hides(
             h.brain.drain_all(h.clock.advance_ms(1));
             let resumed = h.next_hide();
             assert!(resumed.plan.wal_seq > 3);
-            assert!(h.execute(resumed).await.is_empty());
+            assert_eq!(h.execute(resumed).await, []);
             assert!(h.backend.is_hidden(PlatformWindowHandle(10)));
         }
         if action == "ack" {
@@ -1759,15 +1759,15 @@ async fn x11_destroy_fences_waiting_ack_and_reauthorizes_surviving_sibling() {
         });
     h.brain.drain_all(at);
     assert!(waiting.release.send(()).is_ok());
-    assert!(staged.await.is_empty());
-    assert!(h.coordinator.current_recovery_entries().is_empty());
+    assert_eq!(staged.await, []);
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
     assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
     assert!(!h.backend.is_hidden(PlatformWindowHandle(20)));
     let replacement = h.next_hide();
     assert_eq!(replacement.plan.hides.len(), 1);
     assert_eq!(replacement.plan.hides[0].handle, PlatformWindowHandle(20));
     assert!(replacement.plan.wal_seq > waiting.doc.payload.wal_seq);
-    assert!(h.execute(replacement).await.is_empty());
+    assert_eq!(h.execute(replacement).await, []);
     assert!(h.backend.is_hidden(PlatformWindowHandle(20)));
     let entries = verified_journal(&path).payload.entries;
     assert_eq!(entries.len(), 1);
