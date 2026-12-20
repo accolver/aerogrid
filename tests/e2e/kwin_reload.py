@@ -47,15 +47,12 @@ def active(data, query, handles):
     return None
 
 
-def replace_script(work, wait, children, snapshot, hidden, query, events, before, last_focus, pid,
-                   checkpoints, shortcut=False):
+def script_toggle(work, wait, children):
     if (not work.match("/tmp/aerogrid-test.*/run")
             or Path(os.environ["XDG_CONFIG_HOME"]) != work.parent / "config"
             or os.environ.get("WAYLAND_DISPLAY") != "aerogrid-test"):
         raise RuntimeError("expected the private KWin runner")
     config = work.parent / "config/kwinrc"
-    originals = {w["id"]: w for w in before["windows"]}
-    handles = {key: w["handle"] for key, w in originals.items()}
 
     def call(dest, path, method, *args):
         return subprocess.check_output(["gdbus", "call", "--session", "--dest", dest,
@@ -80,6 +77,15 @@ def replace_script(work, wait, children, snapshot, hidden, query, events, before
         config.write_text(settings.replace(old, key + str(enabled).lower()))
         call("org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure")
         wait(f"KWin script loaded={enabled}", lambda: loaded() == enabled, children)
+
+    return toggle
+
+
+def replace_script(work, wait, children, snapshot, hidden, query, events, before, last_focus, pid,
+                   checkpoints, shortcut=False):
+    toggle = script_toggle(work, wait, children)
+    originals = {w["id"]: w for w in before["windows"]}
+    handles = {key: w["handle"] for key, w in originals.items()}
 
     def fresh(data, seq):
         if not data:
@@ -169,8 +175,8 @@ def replace_script(work, wait, children, snapshot, hidden, query, events, before
 
     def pruned():
         data = journal()
-        # Phase-2 pruning rewrites the last hide generation; only hides advance it.
-        if not data["entries"] and data["wal_seq"] == parked["wal_seq"]:
+        # A native show receipt publishes a newer journal than the hide.
+        if not data["entries"] and data["wal_seq"] > parked["wal_seq"]:
             return data["wal_seq"]
         return None
 
