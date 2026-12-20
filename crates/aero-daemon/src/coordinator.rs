@@ -309,6 +309,34 @@ impl PlanCoordinator {
         self
     }
 
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn with_kwin_wal_timings(
+        mut self,
+        trace: Arc<aero_backend_linux_wayland::kde::KwinWalTrace>,
+    ) -> Self {
+        self.timings = Some(timing::History::kwin(trace));
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kwin_trace_epoch(&self) -> u64 {
+        self.timings.as_ref().map_or(0, timing::History::epoch)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kwin_debug_enabled(&self) -> Option<&AtomicBool> {
+        self.timings
+            .as_ref()
+            .filter(|h| h.is_kwin())
+            .map(|h| &h.enabled)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kwin_wal_timings(&self) -> Option<String> {
+        self.timings.as_ref()?.kwin_snapshot()
+    }
+
     pub(crate) fn append_wal_timings(&self, handle: PlatformWindowHandle, out: &mut String) {
         if let Some(history) = &self.timings {
             history.append(Some(handle), out);
@@ -1079,7 +1107,11 @@ impl PlanCoordinator {
         monitors: Vec<WalMonitorEntry>,
         now_ms: u64,
     ) -> Vec<ApplyOutcome> {
+        #[cfg(target_os = "linux")]
+        let kwin_trace_epoch = self.kwin_trace_epoch();
         self.execute_packet_async(crate::DispatchedPlanPacket {
+            #[cfg(target_os = "linux")]
+            kwin_trace_epoch,
             x11_retry: false,
             gnome_epoch: None,
             requires_gnome_hello: false,
@@ -1358,6 +1390,8 @@ impl PlanCoordinator {
                 now_ms,
                 Arc::clone(&wal_cancelled),
                 packet.x11_retry,
+                #[cfg(target_os = "linux")]
+                packet.kwin_trace_epoch,
             )
         });
         if has_shows
@@ -1374,8 +1408,15 @@ impl PlanCoordinator {
         }
         self.observe_show_return(wal_future.as_ref(), plan.plan_id, has_shows);
         if has_hides && gnome {
-            wal_future =
-                Some(self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled), false));
+            wal_future = Some(self.start_wal(
+                &plan,
+                &monitors,
+                now_ms,
+                Arc::clone(&wal_cancelled),
+                false,
+                #[cfg(target_os = "linux")]
+                0,
+            ));
         }
         if has_shows
             && has_hides
@@ -1429,6 +1470,16 @@ impl PlanCoordinator {
             hide_dispatch,
         } = telemetry;
         let current = self.current_plan(plan.plan_id);
+        #[cfg(target_os = "linux")]
+        let kwin = trace.filter(|t| t.delivery.is_some());
+        #[cfg(target_os = "linux")]
+        if let Some(t) = kwin {
+            let _ = t.stage.set((
+                Instant::now(),
+                current,
+                current && hides_allowed && !plan.hides.is_empty(),
+            ));
+        }
         let admitted = if !current {
             if let Some(active) = hide_dispatch {
                 active.slot.finish_early("superseded", active.counts);
@@ -1476,6 +1527,12 @@ impl PlanCoordinator {
                 hides_allowed,
                 hide_dispatch,
             );
+            #[cfg(target_os = "linux")]
+            if let Some(t) = kwin.filter(|_| hides_allowed) {
+                let _ = t
+                    .hide_return
+                    .set((Instant::now(), self.current_plan(plan.plan_id)));
+            }
             if let Some(times) = hide_return {
                 times.returned(false, || self.current_plan(plan.plan_id));
             }
@@ -1522,11 +1579,18 @@ impl PlanCoordinator {
         now_ms: u64,
         cancelled: Arc<AtomicBool>,
         x11_retry: bool,
+        #[cfg(target_os = "linux")] kwin_epoch: u64,
     ) -> WalJob {
         let doc =
             self.prepare_wal_doc_with_hides(plan.wal_seq, &plan.recovery_entries, monitors, now_ms);
         let wal = Arc::clone(&self.wal);
-        let trace = self.timings.as_ref().and_then(|h| h.begin(plan));
+        let trace = self.timings.as_ref().and_then(|h| {
+            h.begin(
+                plan,
+                #[cfg(target_os = "linux")]
+                kwin_epoch,
+            )
+        });
         let worker = trace.clone();
         let sample = self.loaded.as_ref().and_then(|store| store.reserve(plan));
         let physical = sample.clone();

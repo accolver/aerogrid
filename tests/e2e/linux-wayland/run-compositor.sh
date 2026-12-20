@@ -3,6 +3,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 umask 077
+case "${AEROGRID_KWIN_WAL_TIMINGS-0}" in
+    0) ;;
+    1)
+        [[ ${1:-} == kde && -n ${AEROGRID_WAYLAND_SOAK_SECONDS-} &&
+            ${AEROGRID_BUDGETS-0} == 0 && ${AEROGRID_MEASURE_LOADED-0} == 0 &&
+            ${AEROGRID_KWIN_LOADED_SERVICE-0} == 0 && ${AEROGRID_GNOME_LOADED_CHORDS-0} == 0 &&
+            ${AEROGRID_KWIN_RELOAD-0} == 0 && ${AEROGRID_BLOCKED_RELOAD-0} == 0 ]] || {
+            echo 'AEROGRID_KWIN_WAL_TIMINGS=1 requires the private kde soak alone' >&2
+            exit 2
+        } ;;
+    *) echo 'AEROGRID_KWIN_WAL_TIMINGS must be 0 or 1' >&2; exit 2 ;;
+esac
 unset AEROGRID_LOADED_TIMINGS AEROGRID_GNOME_CHORD_TIMINGS AEROGRID_KWIN_SERVICE_TIMINGS
 case "${AEROGRID_KWIN_LOADED_SERVICE-0}" in
     0|1) ;;
@@ -201,6 +213,15 @@ if [[ $# == 1 ]]; then
         rm -rf "$work"
     else
         status=$?
+        if [[ ${AEROGRID_KWIN_WAL_TIMINGS-0} == 1 ]]; then
+            # Only export the sanitized projection. Keep raw files private.
+            diagnostics=${AEROGRID_DIAGNOSTICS:-/diagnostics}
+            echo "KWin soak failed; diagnostics retained in $work" >&2
+            if [[ -d $diagnostics && -f $work/run/failure.json ]]; then
+                cp "$work/run/failure.json" "$diagnostics/" || true
+            fi
+            exit "$status"
+        fi
         if [[ $1 == gnome ]]; then
             # Diagnostic collection must not replace the private session's failure.
             set +e

@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from wayland_budgets import WorkspaceJournal, journal_generation, latest
-from wayland_soak import capture, tiles_match, workspace_event
+from wayland_soak import capture, endure, tiles_match, workspace_event
 
 
 class EnduranceEvidence(unittest.TestCase):
@@ -50,6 +51,36 @@ class EnduranceEvidence(unittest.TestCase):
             out.flush()
             with self.assertRaisesRegex(RuntimeError, "wrong workspace event"):
                 workspace_event(stream, "1", "2")
+
+    @patch.dict(os.environ, AEROGRID_SOAK_LOG_PID=str(os.getpid()))
+    @patch("wayland_soak.time")
+    @patch("wayland_soak.subprocess.Popen")
+    def test_native_timeout_retains_only_last_unsettled_frame(self, launch, clock):
+        windows = [dict(id=i, handle=i, pid=193, title="private", focused=i == 1,
+                        frame=[8 + (i-1)*636, 8, 628, 784], minimized=False, flags=[False]*3)
+                   for i in (1, 2)]
+        before = dict(seq=1, area=[0, 0, 1280, 800], windows=windows)
+        failed = dict(before, seq=2, windows=[dict(w, focused=False) for w in windows])
+        settled = dict(before, seq=3)
+        launch.return_value.poll.return_value = None
+        for converges in (False, True):
+            read, write = os.pipe()
+            with os.fdopen(read, "rb") as stream, os.fdopen(write, "wb", buffering=0) as out:
+                out.write(b'{"event":"focused-workspace-changed","workspace":"1","prevWorkspace":"1"}\n')
+                launch.return_value.stdout = stream
+                # Subscription, initial focus loop, then observe's five-second window.
+                clock.monotonic.side_effect = [0, 0, 0, 0, 0, 1, 2, 3, 5]
+                frames = [failed, None, settled if converges else dict(before, seq=2)]
+                retained, checkpoints = {}, {}
+                def query(*args):
+                    raise RuntimeError("after convergence")
+                with patch("wayland_soak.latest", side_effect=frames):
+                    with self.assertRaisesRegex(RuntimeError if converges else TimeoutError,
+                                                "after convergence" if converges else "seq=2"):
+                        endure(self.work, launch.return_value, [], [], query, "cli", before,
+                               True, checkpoints, 1, soak_failure=retained)
+                self.assertEqual(retained, {} if converges else {"native": failed})
+                self.assertNotIn("private", json.dumps(checkpoints))
 
     def test_first_show_and_settled_rechecks(self):
         entry = dict(handle=4, pid=16, hide_method="WaylandMinimize")

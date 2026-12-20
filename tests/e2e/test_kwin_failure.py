@@ -1,16 +1,149 @@
 """Offline replay of the KWin #134 observer shape, with private fields replaced."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from kwin_failure import save_kwin_failure
+from desktop import build_daemon_env
+from kwin_failure import kwin_wal_snapshot, save_kwin_failure
+
+
+class TraceSelection(unittest.TestCase):
+    def test_failure_export_preserves_runner_status_and_only_shares_projection(self):
+        runner = Path(__file__).resolve().parent / "linux-wayland/run-compositor.sh"
+        with tempfile.TemporaryDirectory() as root:
+            diagnostics = Path(root) / "diagnostics"
+            diagnostics.mkdir()
+            timeout = Path(root) / "timeout"
+            timeout.write_text("""#!/bin/sh
+echo raw-shell-marker > "$XDG_RUNTIME_DIR/shell.log"
+echo '{}' > "$XDG_RUNTIME_DIR/failure.json"
+exit 37
+""")
+            timeout.chmod(0o700)
+            # Keep the deliberately failed run inside the test's temporary directory.
+            mktemp = Path(root) / "mktemp"
+            mktemp.write_text('#!/bin/sh\nexec /usr/bin/mktemp -d "$AEROGRID_DIAGNOSTICS/../run.XXXXXXXX"\n')
+            mktemp.chmod(0o700)
+            result = subprocess.run(["bash", runner, "kde"], timeout=3, capture_output=True,
+                                    env=dict(PATH=root + ":" + os.environ["PATH"],
+                                             AEROGRID_DIAGNOSTICS=str(diagnostics),
+                                             AEROGRID_KWIN_WAL_TIMINGS="1",
+                                             AEROGRID_WAYLAND_SOAK_SECONDS="6"))
+            self.assertEqual(result.returncode, 37, result.stderr)
+            self.assertNotIn(b"raw-shell-marker", result.stderr)
+            self.assertEqual(list(diagnostics.iterdir()), [diagnostics / "failure.json"])
+
+    def test_reject_before_private_session(self):
+        runner = Path(__file__).resolve().parent / "linux-wayland/run-compositor.sh"
+        base = dict(PATH=os.environ["PATH"], AEROGRID_KWIN_WAL_TIMINGS="1",
+                    AEROGRID_WAYLAND_SOAK_SECONDS="6")
+        for backend, key, value in [
+                ("gnome", "BUDGETS", "0"), ("kde", "WAYLAND_SOAK_SECONDS", ""),
+                ("kde", "WAYLAND_SOAK_SECONDS", "86401"), ("kde", "KWIN_WAL_TIMINGS", ""),
+                ("kde", "KWIN_WAL_TIMINGS", "yes"), ("kde", "MEASURE_LOADED", "1"),
+                ("kde", "KWIN_LOADED_SERVICE", "1"), ("kde", "BUDGETS", "1"),
+                ("kde", "BUDGETS", "loaded"), ("kde", "BUDGETS", "loaded-live")]:
+            with self.subTest(backend=backend, key=key, value=value):
+                result = subprocess.run(["bash", runner, backend, "--invalid"], timeout=3,
+                                        capture_output=True, env={**base, "AEROGRID_" + key: value})
+                self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_daemon_requires_explicit_selection(self):
+        base = dict(AEROGRID_KWIN_WAL_TIMINGS="1", AEROGRID_LOADED_TIMINGS="private")
+        control = build_daemon_env(base, timings=False)
+        self.assertNotIn("AEROGRID_KWIN_WAL_TIMINGS", control)
+        self.assertNotIn("AEROGRID_LOADED_TIMINGS", control)
+        self.assertEqual(build_daemon_env(base, timings=False, kwin_wal=True),
+                         dict(control, AEROGRID_KWIN_WAL_TIMINGS="1"))
+        with self.assertRaises(RuntimeError):
+            build_daemon_env(base, timings=False, kwin_wal=True, kwin_service=True)
 
 
 class FailureCapture(unittest.TestCase):
+    @patch.dict("os.environ", AEROGRID_KWIN_WAL_TIMINGS="1")
+    def test_unavailable_trace_does_not_erase_pre_query_journal(self):
+        report = self.capture()
+        self.assertEqual(report["journal"]["wal_seq"], 5)
+        self.assertEqual(report["kwin_wal"], "unavailable")
+
+    def trace(self):
+        target = dict(handle=1, tx_gen=2**64-1, inserted=True, superseded_us=None,
+                      retired_us=None, receipt_us=3000, batch=4, receipt="hidden")
+        delivery = dict(epoch=5, dispatch_epoch=5, total=8, translated=8, queued_us=100,
+                        seq=1, poll=2, offered_us=300, ack_us=None, evicted_us=None, replays=0,
+                        targets=[dict(target, handle=i+1) for i in range(8)])
+        attempt = dict(plan=9, wal_seq=5, submitted_us=0, worker_us=1, locked_us=3, rename_us=5,
+                       renamed_us=15, returned_us=16, wait_us=6, verdict_us=30, stage_us=31,
+                       dispatch_return_us=None, published=True, current=True, authorized=True,
+                       current_on_return=None, writer="ok", verdict="ack", delivery=delivery)
+        return dict(pid=42, evicted=False, attempts=[dict(attempt, plan=i) for i in range(6)])
+
+    @patch.dict("os.environ", AEROGRID_KWIN_WAL_TIMINGS="1")
+    def test_bare_debug_first_after_publishing_sanitized_failure(self):
+        (self.work / "shell.log").write_text('qml: AG-FRAMES:{"seq":99,"windows":[]}\n')
+        (self.work / "trace").write_text(json.dumps(self.trace()))
+        cli = self.work / "cli"
+        cli.write_text("""#!/bin/sh
+set -e
+cd "$(dirname "$0")"
+echo "$*" >> calls
+case "$1" in
+  debug-windows)
+    cp failure.json original.json
+    rm recovery.json shell.log
+    cat trace ;;
+  list-workspaces) echo 2 ;;
+esac
+""")
+        cli.chmod(0o700)
+        save_kwin_failure(self.work, cli, 193, 42, {"workspace": "2"},
+                          last_soak_native=dict(seq=98, windows=[self.window]))
+        calls = (self.work / "calls").read_text().splitlines()
+        self.assertEqual(calls[0], "debug-windows")
+        self.assertTrue(calls[1].startswith("list-windows "))
+        original = (self.work / "original.json").read_text()
+        self.assertNotIn("private", original)
+        saved = json.loads(original)
+        self.assertEqual(saved["last_soak_native"]["seq"], 98)
+        self.assertEqual(saved["native"]["seq"], 99)
+        self.assertEqual(saved["journal"]["wal_seq"], 5)
+        report = json.loads((self.work / "failure.json").read_text())
+        self.assertEqual(report["kwin_wal"], self.trace())
+        self.assertEqual(report["after_queries"], dict(native="missing", journal="missing"))
+        for key, value in saved.items():
+            self.assertEqual(report[key], value)
+
+    def test_trace_rejects_invalid_fields_and_limits(self):
+        cli = self.work / "cli"
+        cli.write_text('#!/bin/sh\ncat "$(dirname "$0")/trace"\n')
+        cli.chmod(0o700)
+        trace = self.trace()
+        a = trace["attempts"][0]
+        d = a["delivery"]
+        t = d["targets"][0]
+        for obj, key, bad in [
+                (trace, "pid", 43), (trace, "evicted", 1), (trace, "attempts", [a]*7),
+                (a, "plan", True), (a, "writer", "private"), (a, "verdict", "private"),
+                (a, "authorized", 0), (a, "stage_us", -1), (a, "worker_us", 2**64),
+                (d, "targets", [t]*9), (d, "epoch", None), (d, "ack_us", 1.0),
+                (t, "inserted", None), (t, "receipt", "private"), (t, "title", "private")]:
+            with self.subTest(field=key), patch.dict(obj, {key: bad}):
+                (self.work / "trace").write_text(json.dumps(trace))
+                self.assertEqual(kwin_wal_snapshot(cli, 42), "unreadable")
+        del t["batch"]
+        for raw in (json.dumps(trace), '{"pid":42,"evicted":true,"pid":42,"attempts":[]}',
+                    "private", " " * 65536 + "busy"):
+            (self.work / "trace").write_text(raw)
+            self.assertEqual(kwin_wal_snapshot(cli, 42), "unreadable")
+        (self.work / "trace").write_text("busy\n")
+        self.assertEqual(kwin_wal_snapshot(cli, 42), "busy")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -71,6 +204,7 @@ class FailureCapture(unittest.TestCase):
 set -e
 cd "$(dirname "$0")"
 case "$1" in
+  debug-windows) touch unexpected ;;
   list-windows)
     cp failure.json original.json
     rm recovery.json shell.log
@@ -81,6 +215,7 @@ esac
 """)
         cli.chmod(0o700)
         save_kwin_failure(self.work, cli, {193}, 42, {})
+        self.assertFalse((self.work / "unexpected").exists())
         original = json.loads((self.work / "original.json").read_text())
         report = json.loads((self.work / "failure.json").read_text())
         self.assertEqual(report["native"], original["native"])

@@ -79,6 +79,8 @@ def verify_private_loaded_session(work, shell_pid, env, selector):
         raise RuntimeError("AEROGRID_MEASURE_LOADED must be 0 or 1")
     if env.get("AEROGRID_TOOLKIT", "gtk") != "gtk":
         raise RuntimeError("loaded shortcuts require the GTK fixture")
+    if env.get("AEROGRID_KWIN_WAL_TIMINGS", "0") != "0":
+        raise RuntimeError("AEROGRID_KWIN_WAL_TIMINGS must be 0 for loaded shortcuts")
     for key in ("AEROGRID_GNOME_TRACE", "AEROGRID_GNOME_WAL_TIMINGS", "AEROGRID_X11_WAL_TIMINGS"):
         if env.get(key) != "0":
             raise RuntimeError(f"{key} must be 0 for loaded shortcuts")

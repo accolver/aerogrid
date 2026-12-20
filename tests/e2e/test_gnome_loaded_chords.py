@@ -281,6 +281,12 @@ class SessionIsolationTests(unittest.TestCase):
 
     def test_isolation_guards_reject_host_leaks(self):
         env = make_env(self.root, 4242)
+        for selector in ("1", "", "true"):
+            with self.assertRaisesRegex(RuntimeError, "KWIN_WAL_TIMINGS"):
+                wayland_budgets.verify_private_gnome_session(
+                    self.work, 4242, env={**env, "AEROGRID_KWIN_WAL_TIMINGS": selector},
+                    proc_root=self.proc, dbus_owner=lambda: "(uint32 4242,)"
+                )
         # Wrong D-Bus owner
         with self.assertRaises(RuntimeError):
             wayland_budgets.verify_private_gnome_session(

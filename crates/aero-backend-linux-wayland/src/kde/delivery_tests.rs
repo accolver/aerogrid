@@ -7,6 +7,8 @@ use crate::protocol::{KWinEventBatchRequest, KWinPollRequest};
 use aero_platform::{HideMethod, Rect};
 use serde_json::json;
 
+mod wal;
+
 #[derive(Default)]
 pub(super) struct Gates {
     pub(super) pause: AtomicBool,
@@ -17,18 +19,20 @@ pub(super) struct Gates {
 }
 
 async fn start(bus: &PrivateDbus, sink: WaylandEventSink) -> (Arc<KdeBackend>, Proxy<'static>) {
-    start_with_origin(bus, sink, None).await
+    start_with_origin(bus, sink, None, None).await
 }
 
 async fn start_with_origin(
     bus: &PrivateDbus,
     sink: WaylandEventSink,
     origin: Option<Instant>,
+    trace: Option<Arc<KwinWalTrace>>,
 ) -> (Arc<KdeBackend>, Proxy<'static>) {
     let client = bus.connect().await;
     client.request_name(KDE_KWIN_BUS_NAME).await.unwrap();
     let mut cfg = KdeBackendConfig::new(CompiledKeymap::default());
     cfg.clock_origin = origin;
+    cfg.wal_trace = trace;
     cfg.include_system_lock_bus = false;
     let backend = KdeBackend::start(cfg, bus.connect().await, sink)
         .await
@@ -479,10 +483,12 @@ async fn delayed_hide() {
     let log = events.clone();
     // A future origin pins elapsed() to zero for this bounded test. Neither
     // slow D-Bus calls nor a busy CI host can trigger the 250 ms reaper.
+    let trace = Arc::new(KwinWalTrace::default());
     let (backend, proxy) = start_with_origin(
         &bus,
         Arc::new(move |ev| log.lock().unwrap().push(ev)),
         Some(Instant::now() + LIMIT),
+        Some(trace.clone()),
     )
     .await;
     let old = Rect::new(0, 0, 800, 600);
@@ -507,8 +513,33 @@ async fn delayed_hide() {
     req.monitors = None;
     req.daemon_epoch = first.daemon_epoch;
     req.last_ack_seq = first.seq;
+    let delivery = trace.begin(1, trace.epoch(), Instant::now(), &[hide_op(handle, old)]);
     poll_hide_then_show(&backend, &proxy, req, handle, old, target).await;
     check_configure_feedback(&proxy, first.daemon_epoch, &events, handle, old, target).await;
+    let snapshot = delivery_json(&delivery);
+    assert_eq!(snapshot["seq"], first.seq + 1);
+    assert_eq!(snapshot["poll"], 2);
+    assert_eq!(snapshot["replays"], 0);
+    assert!(snapshot["ack_us"].is_u64());
+    assert!(snapshot["targets"][0]["superseded_us"].is_u64());
+    assert_eq!(snapshot["targets"][0]["receipt"], "hidden");
+    assert_eq!(snapshot["targets"][0]["batch"], 1);
+}
+
+fn delivery_json(delivery: &KwinDelivery) -> serde_json::Value {
+    serde_json::to_value(delivery.try_snapshot().unwrap()).unwrap()
+}
+
+fn hide_op(handle: PlatformWindowHandle, old: Rect) -> WindowHideOp {
+    WindowHideOp {
+        handle,
+        tx_gen: 5,
+        topology_epoch: 1,
+        method: HideMethod::WaylandMinimize,
+        resize_park: None,
+        park_position: None,
+        restore_rect: old,
+    }
 }
 
 async fn poll_hide_then_show(
@@ -519,19 +550,7 @@ async fn poll_hide_then_show(
     old: Rect,
     target: Rect,
 ) {
-    backend.dispatch_hide_and_focus(
-        1,
-        vec![WindowHideOp {
-            handle,
-            tx_gen: 5,
-            topology_epoch: 1,
-            method: HideMethod::WaylandMinimize,
-            resize_park: None,
-            park_position: None,
-            restore_rect: old,
-        }],
-        None,
-    );
+    backend.dispatch_hide_and_focus(1, vec![hide_op(handle, old)], None);
     let hide = poll(proxy.clone(), req.clone()).await;
     assert!(
         matches!(hide.commands.as_slice(), [KWinCommand::HideAndFocus { hides, .. }]

@@ -45,7 +45,7 @@
 
 ### 1.3 Upstream AeroSpace Practices Preserved vs. Intentional Divergence Allowlist
 
-**Private GNOME L5 diagnostics (#92, §6.2).** Only under explicit daemon
+**Private GNOME and KWin L5 diagnostics (#92, #290, §6.2).** Only under explicit daemon
 opt-in, bare `debug-windows` returns local WAL timings instead of inspecting
 the focused client. This works without a responsive bridge or focused window
 and avoids retrieving client data. Explicit `--window-id` retains its meaning.
@@ -660,6 +660,36 @@ and `wait` for acknowledgement delay. `None` means not observed; a late
 rename cannot change a deadline verdict. `hide_dispatch` marks Stage B hide
 submission, not native completion. The Brain only reads a nonblocking snapshot
 on request. These measurements do not participate in scheduling or recovery.
+
+**KWin WAL diagnostics (#290).** `AEROGRID_KWIN_WAL_TIMINGS=1` on the Linux
+KDE daemon, outside loaded measurements, enables a local bare `debug-windows`
+JSON snapshot. Keep the last six async hide WAL submissions, not skipped
+plans or prune writes. Capture the accepted-handshake serial at packet creation
+and the first eight effective `(handle, tx_gen)` pairs after remapping, plus
+total count. Report monotonic microseconds from submission; `submitted_us`
+is relative to the oldest retained submission. Null means unobserved. Preserve
+physical rename/result and writer return independently of timeout, WAL verdict,
+Stage B currency and permission, and currency on return from hide dispatch.
+Neither an ACK followed by supersession nor focus-only fallback proves a hide.
+
+Bind actual translated insertion to the plan under the KDE state lock.
+Every accepted handshake, including same-script replacement, changes the
+serial; a mismatch breaks attribution. In-stream resync retains surviving
+identities. Count offers only for retained commands in non-superseded polls;
+record replay, eviction and capped ACK separately. Never infer delivery from
+an ACK watermark or reconnect reset. Only authenticated, accepted batches can
+provide a matching post-offer `WindowHidden` or `WindowGone` receipt. Preserve
+historical generations through supersession; do not transfer receipts across
+destruction, remap or ambiguous identity. A receipt is not native convergence.
+Only exact unanchored bare IPC requests after authentication bypass the actor
+in the local service handler, even with a full inbox. Enforce connection and
+daemon read-only policy and mirror the enabled flag on each change. Reject
+requests after shutdown. Use nonblocking snapshot
+reads without bridge calls or layout flushes (`busy` on contention); the Brain
+reads the handshake serial atomically, never the bridge lock. Bind only nonempty
+translated hides; pre-handshake serial zero cannot establish delivery. Preserve
+only projected failure samples outside benchmark checkpoints, before queries.
+No timings govern policy.
 
 **GNOME WAL diagnostics (#92).** The private L5 trace opts the GNOME daemon
 into `AEROGRID_GNOME_WAL_TIMINGS=1`. Bare `debug-windows` snapshots the last

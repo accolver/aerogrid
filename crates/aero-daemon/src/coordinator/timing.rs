@@ -1,4 +1,4 @@
-//! Opt-in X11 and GNOME debug-windows evidence. Offsets are microseconds from submission
+//! Opt-in Linux debug-windows evidence. Offsets are microseconds from submission
 //! to `spawn_blocking`, not durations to sum: the arrival barrier overlaps I/O.
 use std::collections::VecDeque;
 use std::fmt::Write;
@@ -6,9 +6,34 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::wal::WalPublication;
+#[cfg(target_os = "linux")]
+use aero_backend_linux_wayland::kde::{KwinDelivery, KwinWalTrace};
 use aero_platform::{DesiredLayoutPlan, PlatformWindowHandle};
 
 const HISTORY: usize = 6;
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn kwin_busy_and_eviction_are_explicit() -> Result<(), Box<dyn std::error::Error>> {
+    let history = History::kwin(Arc::default());
+    for plan_id in 1..=7 {
+        let plan = DesiredLayoutPlan {
+            plan_id,
+            ..Default::default()
+        };
+        history.begin(&plan, 0).ok_or("missing submission")?;
+    }
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&history.kwin_snapshot().ok_or("missing snapshot")?)?;
+    assert_eq!(snapshot["evicted"], true);
+    let rows = snapshot["attempts"].as_array().ok_or("attempts")?;
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0]["plan"], 2);
+    assert_eq!(rows[5]["plan"], 7);
+    let _guard = history.recent.lock().map_err(|_| "lock")?;
+    assert_eq!(history.kwin_snapshot().as_deref(), Some("busy"));
+    Ok(())
+}
 
 #[cfg(all(test, target_os = "linux", debug_assertions))]
 #[test]
@@ -85,6 +110,10 @@ fn in_flight_scheduler_sample_is_not_a_zero_delta() {
 pub(super) struct History {
     recent: Mutex<VecDeque<Arc<Attempt>>>,
     gnome: bool,
+    #[cfg(target_os = "linux")]
+    kwin: Option<Arc<KwinWalTrace>>,
+    #[cfg(target_os = "linux")]
+    pub enabled: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -99,6 +128,79 @@ pub(super) struct Attempt {
     pub wait: OnceLock<Instant>,
     pub verdict: OnceLock<(Instant, &'static str)>,
     pub dispatch: OnceLock<Instant>,
+    #[cfg(target_os = "linux")]
+    pub delivery: Option<Arc<KwinDelivery>>,
+    #[cfg(target_os = "linux")]
+    pub stage: OnceLock<(Instant, bool, bool)>,
+    #[cfg(target_os = "linux")]
+    pub hide_return: OnceLock<(Instant, bool)>,
+    #[cfg(target_os = "linux")]
+    evicted: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl History {
+    pub fn is_kwin(&self) -> bool {
+        self.kwin.is_some()
+    }
+
+    pub fn kwin(trace: Arc<KwinWalTrace>) -> Self {
+        Self {
+            kwin: Some(trace),
+            ..Self::default()
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.kwin.as_ref().map_or(0, |trace| trace.epoch())
+    }
+
+    pub fn kwin_snapshot(&self) -> Option<String> {
+        self.kwin.as_ref()?;
+        Some(self.snapshot_json().unwrap_or_else(|| "busy".to_owned()))
+    }
+
+    fn snapshot_json(&self) -> Option<String> {
+        let snapshot = self.recent.try_lock().ok()?.clone();
+        let mut origin = None;
+        let mut attempts = Vec::with_capacity(snapshot.len());
+        for t in &snapshot {
+            let start = *t.submitted.get()?;
+            let us = |at: &Instant| at.duration_since(start).as_micros();
+            // Read dependents first. Delivery can race the synchronous dispatch
+            // return; neither is a prerequisite for the other.
+            let dispatch = t.hide_return.get();
+            let delivery = t.delivery.as_ref()?.try_snapshot()?;
+            let stage = t.stage.get();
+            let verdict = t.verdict.get();
+            let returned = t.returned.get();
+            let renamed = t.disk.result.get();
+            let rename = t.disk.rename.get();
+            let locked = t.disk.locked.get();
+            attempts.push(serde_json::json!({
+                "plan": t.plan, "wal_seq": t.seq,
+                "submitted_us": start.duration_since(*origin.get_or_insert(start)).as_micros(),
+                "worker_us": t.worker.get().map(us),
+                "locked_us": locked.map(us), "rename_us": rename.map(us),
+                "renamed_us": renamed.map(|v| us(&v.0)), "published": renamed.map(|v| v.1),
+                "returned_us": returned.map(|v| us(&v.0)), "writer": returned.map(|v| v.1),
+                "wait_us": t.wait.get().map(us),
+                "verdict_us": verdict.map(|v| us(&v.0)), "verdict": verdict.map(|v| v.1),
+                "stage_us": stage.map(|v| us(&v.0)), "current": stage.map(|v| v.1),
+                "authorized": stage.map(|v| v.2),
+                "dispatch_return_us": dispatch.map(|v| us(&v.0)),
+                "current_on_return": dispatch.map(|v| v.1), "delivery": delivery,
+            }));
+        }
+        Some(
+            serde_json::json!({
+                "pid": std::process::id(),
+                "evicted": snapshot.back().is_some_and(|t| t.evicted),
+                "attempts": attempts
+            })
+            .to_string(),
+        )
+    }
 }
 
 impl History {
@@ -109,7 +211,13 @@ impl History {
         }
     }
 
-    pub fn begin(&self, plan: &DesiredLayoutPlan) -> Option<Arc<Attempt>> {
+    pub fn begin(
+        &self,
+        plan: &DesiredLayoutPlan,
+        #[cfg(target_os = "linux")] epoch: u64,
+    ) -> Option<Arc<Attempt>> {
+        let mut recent = self.recent.lock().ok()?;
+        let submitted = Instant::now();
         let attempt = Arc::new(Attempt {
             plan: plan.plan_id,
             seq: plan.wal_seq,
@@ -118,15 +226,21 @@ impl History {
                 ..WalPublication::default()
             },
             targets: plan.hides.iter().take(32).map(|e| e.handle).collect(),
+            #[cfg(target_os = "linux")]
+            delivery: self
+                .kwin
+                .as_ref()
+                .map(|trace| trace.begin(plan.plan_id, epoch, submitted, &plan.hides)),
+            #[cfg(target_os = "linux")]
+            evicted: recent.len() == HISTORY,
             ..Attempt::default()
         });
-        let mut recent = self.recent.lock().ok()?;
         if recent.len() == HISTORY {
             recent.pop_front();
         }
         recent.push_back(attempt.clone());
         // Publish the origin before a reader can see this attempt.
-        let _ = attempt.submitted.set(Instant::now());
+        let _ = attempt.submitted.set(submitted);
         Some(attempt)
     }
 

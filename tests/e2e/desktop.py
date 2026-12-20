@@ -401,10 +401,14 @@ alt-1 = 'workspace 1'
     return config
 
 
-def build_daemon_env(base_env, *, timings, probe=None, chords=False, kwin_service=False):
+def build_daemon_env(base_env, *, timings, probe=None, chords=False, kwin_service=False, kwin_wal=False):
     env = {k: v for k, v in base_env.items() if not k.startswith("AEROGRID_")}
     env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
     env["AEROGRID_X11_WAL_TIMINGS"] = "0"
+    if kwin_wal:
+        if timings or probe is not None or chords or kwin_service:
+            raise RuntimeError("KWin WAL timings conflict with loaded or GNOME timings")
+        env["AEROGRID_KWIN_WAL_TIMINGS"] = "1"
     if base_env.get("AEROGRID_GNOME_OPEN_SCHED") == "1":
         if not timings or probe is not None:
             raise RuntimeError("GNOME open sampling requires a traced debug session")
@@ -436,6 +440,17 @@ def run(work, daemon, cli, fixture_cmd):
     if mac and os.environ.get("AEROGRID_DISPOSABLE_AQUA") != "1":
         raise RuntimeError("requires a dedicated disposable Aqua login")
     kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
+    soak = None if mac else os.environ.get("AEROGRID_WAYLAND_SOAK_SECONDS")
+    raw_wal = os.getenv("AEROGRID_KWIN_WAL_TIMINGS", "0")
+    if raw_wal not in ("0", "1"):
+        raise RuntimeError("AEROGRID_KWIN_WAL_TIMINGS must be 0 or 1")
+    kwin_wal = raw_wal == "1"
+    if kwin_wal and (not kde or not re.fullmatch("[1-9][0-9]{0,4}", soak or "") or int(soak) > 86400
+                     or fixture_cmd != ["/usr/bin/python3", "tests/e2e/linux-wayland/fixture.py"]
+                     or any(os.getenv("AEROGRID_" + key, "0") != "0" for key in (
+                         "BUDGETS", "MEASURE_LOADED", "KWIN_LOADED_SERVICE", "GNOME_LOADED_CHORDS",
+                         "KWIN_RELOAD", "BLOCKED_RELOAD", "KWIN_MID_SHOW", "KWIN_REPLACEMENT"))):
+        raise RuntimeError("KWin WAL timings require the private KDE soak alone")
     if kwin_service and (not kde or os.getenv("AEROGRID_BUDGETS") != "loaded"
                          or "AEROGRID_KWIN_DELTA" in os.environ
                          or any(os.getenv("AEROGRID_KWIN_" + key, "0") != "0"
@@ -492,6 +507,7 @@ def run(work, daemon, cli, fixture_cmd):
     checkpoints = {}
     gesture = {}
     last_rehide_probe = None
+    soak_failure = {}
     last_mid_show = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
     raw_chords = os.environ.get("AEROGRID_GNOME_LOADED_CHORDS", "0")
@@ -513,7 +529,6 @@ def run(work, daemon, cli, fixture_cmd):
     if kwin_service:
         from kwin_service import Service
         service = Service(work)
-    soak = None if mac else os.environ.get("AEROGRID_WAYLAND_SOAK_SECONDS")
     shortcut = kde and os.environ.get("AEROGRID_KWIN_SHORTCUT") == "1"
     config = build_config(chords=chords or kwin_service)
     if shortcut:
@@ -566,7 +581,7 @@ def run(work, daemon, cli, fixture_cmd):
                          else Probe(work, "gnome", gnome_chords=True) if chords
                          else Probe(work, "kde" if kde else "gnome"))
             env = build_daemon_env(os.environ, timings=timings, probe=probe, chords=chords,
-                                   kwin_service=kwin_service)
+                                   kwin_service=kwin_service, kwin_wal=kwin_wal)
             if inject:
                 env["LD_PRELOAD"] = str(work.parent / "collision.so")
                 env["AEROGRID_GNOME_WAL_DELAY"] = "1" if delayed else "0"
@@ -695,7 +710,8 @@ def run(work, daemon, cli, fixture_cmd):
         (work / "before.json").write_text(json.dumps(before))
         if soak:
             from wayland_soak import endure
-            endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkpoints, int(soak))
+            endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkpoints, int(soak),
+                   soak_failure=soak_failure if kwin_wal else None)
             return
         if not mac and not kde and os.getenv("AEROGRID_MID_SHOW") == "1":
             from gnome_mid_show import interrupt
@@ -1115,7 +1131,8 @@ def run(work, daemon, cli, fixture_cmd):
                 data if (data := snapshot()) and len(data["outputs"]) == 2 else None), children)
             wait("same recovered frames after re-enabling 2x output", restored, children)
     except Exception:
-        if soak or budget in ("1", "loaded", "loaded-live"):
+        # The traced KWin soak uses only the sanitized failure projection below.
+        if not kwin_wal and (soak or budget in ("1", "loaded", "loaded-live")):
             # Preserve evidence before fixture teardown prunes the journal.
             for name, source in (("checkpoints", None), ("journal", wal), ("native", report)):
                 try:
@@ -1140,7 +1157,8 @@ def run(work, daemon, cli, fixture_cmd):
                 daemon_pid = manager.pid if manager else None
                 if kde:
                     from kwin_failure import save_kwin_failure
-                    save_kwin_failure(work, cli, owners, daemon_pid, checkpoints, last_rehide_probe)
+                    save_kwin_failure(work, cli, owners, daemon_pid, checkpoints, last_rehide_probe,
+                                      last_soak_native=soak_failure.get("native"))
                 else:
                     save_gnome_failure(work, cli, owners, daemon_pid, checkpoints, gesture,
                                        last_mid_show=last_mid_show, timings=timings, wal=wal)

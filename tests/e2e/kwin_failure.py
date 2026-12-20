@@ -63,7 +63,71 @@ def script_status(work):
     return status
 
 
-def save_kwin_failure(work, cli, fixture_pid, daemon_pid, checkpoints, last_probe=None):
+def kwin_wal_snapshot(cli, daemon_pid):
+    """Accept only the complete, bounded diagnostic schema for this daemon."""
+    if daemon_pid is None:
+        return "unavailable"
+    try:
+        raw = inspect(cli, "debug-windows")
+    except (OSError, subprocess.SubprocessError):
+        return "unavailable"
+    except ValueError:
+        return "unreadable"
+    if raw == "busy":
+        return raw
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate field")
+        return obj
+
+    def u64(value):
+        return type(value) is int and 0 <= value < 2**64
+
+    def record(obj, counters, optional, flags, other):
+        return (isinstance(obj, dict) and obj.keys() == set(counters + optional + flags + other)
+                and all(u64(obj[k]) for k in counters)
+                and all(obj[k] is None or u64(obj[k]) for k in optional)
+                and all(obj[k] is None or type(obj[k]) is bool for k in flags))
+
+    def target(t):
+        return (record(t, ("handle", "tx_gen"), ("superseded_us", "retired_us", "receipt_us", "batch"),
+                       (), ("inserted", "receipt"))
+                and type(t["inserted"]) is bool
+                and t["receipt"] in (None, "hidden", "gone", "ambiguous"))
+
+    def delivery(d):
+        return (record(d, ("epoch", "total", "replays"),
+                       ("dispatch_epoch", "translated", "queued_us", "seq", "poll", "offered_us",
+                        "ack_us", "evicted_us"), (), ("targets",))
+                and isinstance(d["targets"], list) and len(d["targets"]) <= 8
+                and all(target(t) for t in d["targets"]))
+
+    def attempt(a):
+        return (record(a, ("plan", "wal_seq", "submitted_us"),
+                       ("worker_us", "locked_us", "rename_us", "renamed_us", "returned_us",
+                        "wait_us", "verdict_us", "stage_us", "dispatch_return_us"),
+                       ("published", "current", "authorized", "current_on_return"),
+                       ("writer", "verdict", "delivery"))
+                and a["writer"] in (None, "ok", "cancelled", "prepare_error", "write_error")
+                and a["verdict"] in (None, "ack", "deadline", "superseded", "write_error", "join_error")
+                and delivery(a["delivery"]))
+
+    try:
+        data = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        return "unreadable"
+    if (isinstance(data, dict) and data.keys() == {"pid", "evicted", "attempts"}
+            and type(data["pid"]) is int and 0 < data["pid"] < 2**32 and data["pid"] == daemon_pid
+            and type(data["evicted"]) is bool and isinstance(data["attempts"], list)
+            and len(data["attempts"]) <= 6 and all(attempt(a) for a in data["attempts"])):
+        return data
+    return "unreadable"
+
+
+def save_kwin_failure(work, cli, fixture_pid, daemon_pid, checkpoints, last_probe=None,
+                      *, last_soak_native=None):
     loaded = isinstance(fixture_pid, set)
     pids = fixture_pid if loaded else {fixture_pid}
     window_limit = 50 if loaded else 2
@@ -126,6 +190,8 @@ def save_kwin_failure(work, cli, fixture_pid, daemon_pid, checkpoints, last_prob
 
     # Even a read-only CLI request can trigger a new layout transaction.
     evidence = checkpoint_summary(checkpoints)
+    if last_soak_native is not None:
+        evidence["last_soak_native"] = sample(None, native, last_soak_native)
     if last_probe is not None:
         data, wal = last_probe
         evidence["last_rehide_probe"] = {
@@ -134,6 +200,9 @@ def save_kwin_failure(work, cli, fixture_pid, daemon_pid, checkpoints, last_prob
         }
     evidence.update(capture())
     publish()
+    if os.getenv("AEROGRID_KWIN_WAL_TIMINGS") == "1":
+        evidence["kwin_wal"] = kwin_wal_snapshot(cli, daemon_pid)
+        publish()
     if "reload_1_parked_seq" in checkpoints and "reload_2_rehidden_seq" not in checkpoints:
         evidence["scripts_after_failure"] = script_status(work)
         publish()
