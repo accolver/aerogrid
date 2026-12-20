@@ -209,9 +209,10 @@ export function mapGnomeWindowType(windowType, metaObj) {
  *
  * @param {any} win
  * @param {any} metaObj
+ * @param {boolean} [minimized] State already sampled by the caller.
  * @returns {object}
  */
-export function extractGnomeWindowSnapshot(win, metaObj) {
+export function extractGnomeWindowSnapshot(win, metaObj, minimized = Boolean(win.minimized)) {
     const frame = typeof win.get_frame_rect === 'function' ? toPlainRect(win.get_frame_rect()) : { x: 0, y: 0, width: 0, height: 0 };
     const clientType = typeof win.get_client_type === 'function' ? win.get_client_type() : null;
     const isXwayland =
@@ -254,7 +255,7 @@ export function extractGnomeWindowSnapshot(win, metaObj) {
         allows_resize: typeof win.allows_resize === 'function' ? Boolean(win.allows_resize()) : true,
         is_fullscreen:
             typeof win.is_fullscreen === 'function' ? Boolean(win.is_fullscreen()) : false,
-        is_minimized: Boolean(win.minimized),
+        is_minimized: minimized,
         is_xwayland: isXwayland,
         wm_role: wmRole,
         is_above: isAbove,
