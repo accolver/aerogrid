@@ -1630,8 +1630,50 @@ test('KWin same-generation nested show and hide invalidate outer attempts withou
     }
 });
 
+for (const boundary of ['refused', 'restore', 'sibling']) {
+    test(`KWin same-generation hide survives RestoreAll at ${boundary}`, () => {
+        const fx = stagingFixture();
+        const a = fx.managed('a', F_RED);
+        const target = boundary === 'sibling' ? fx.managed('b', T_RED) : a;
+        target.skipPager = false;
+        fx.hide(...(target === a ? ['a'] : ['a', 'b']));
+        fx.resetTrace(a, target);
+        const replay = value => { if (!value) fx.hide(target.internalId); };
+        if (boundary === 'refused') {
+            a.refuse = true;
+            a.onSkipTaskbar = replay;
+        } else {
+            a.onMinimized = replay;
+        }
+        fx.root.executeCommand({type: 'RestoreAll', token: 77});
+        assert.deepEqual(fx.events.filter(e => e.type === 'WindowHidden').map(e => e.internal_id), [target.internalId]);
+        assert.deepEqual([target.minimized, target.skipTaskbar, target.skipSwitcher, target.skipPager],
+            [true, true, true, true]);
+        assert.equal(fx.events.at(-1).failed, 1);
+        a.refuse = false;
+        a.onMinimized = a.onSkipTaskbar = null;
+        assert.equal(fx.root.restoreAllHiddenSync(), 1);
+        assert.deepEqual([target.minimized, target.skipTaskbar, target.skipSwitcher, target.skipPager],
+            [false, false, false, false]);
+    });
+}
+
+test('KWin rejected nested move cannot interrupt fullscreen flag restoration', () => {
+    const fx = stagingFixture();
+    const a = fx.managed('a', F_RED);
+    a.fullScreen = true;
+    a.skipPager = false;
+    fx.hide('a');
+    a.onSkipTaskbar = () => fx.move([{internal_id: 'a', tx_gen: 2, target_rect: T_RED}]);
+    fx.show('a');
+    assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false, false]);
+    assert.deepEqual(a.writes, []);
+    assert.deepEqual(fx.applied('a').map(e => e.tx_gen), [2]);
+    assert.equal(fx.root.restoreAllHiddenSync(), 0);
+});
+
 test('KWin authority fences (focusFence, snapshotFloor, teardown, newer show/hide) stop attempts and remaining siblings at every mutation boundary', () => {
-    const boundaries = ['restore', 'skipTaskbar', 'skipSwitcher', 'desktops', 'tile', 'setMaximize', 'P', 'T'];
+    const boundaries = ['restore', 'skipTaskbar', 'skipSwitcher', 'skipPager', 'desktops', 'tile', 'setMaximize', 'P', 'T'];
     const fenceFaults = ['disableReenable', 'disable', 'restoreAll', 'fullRefresh', 'floor', 'teardown'];
 
     for (const fault of fenceFaults) {
@@ -1640,7 +1682,8 @@ test('KWin authority fences (focusFence, snapshotFloor, teardown, newer show/hid
             const a = fx.managed('a', F_RED);
             const b = fx.managed('b', {x: 20, y: 20, width: 300, height: 300});
             const bTarget = {x: 40, y: 40, width: 320, height: 320};
-            if (boundary === 'restore' || boundary === 'skipTaskbar' || boundary === 'skipSwitcher') {
+            if (boundary === 'restore' || boundary.startsWith('skip')) {
+                a.skipPager = false;
                 fx.hide('a');
             }
             fx.resetTrace(a, b);
@@ -1667,6 +1710,7 @@ test('KWin authority fences (focusFence, snapshotFloor, teardown, newer show/hid
             if (boundary === 'restore') a.onMinimized = value => { if (!value) inject(); };
             else if (boundary === 'skipTaskbar') a.onSkipTaskbar = () => inject();
             else if (boundary === 'skipSwitcher') a.onSkipSwitcher = () => inject();
+            else if (boundary === 'skipPager') a.onSkipPager = inject;
             else if (boundary === 'desktops') a.onDesktops = inject;
             else if (boundary === 'tile') a.onTile = inject;
             else if (boundary === 'setMaximize') a.onMaximize = inject;
@@ -1685,7 +1729,7 @@ test('KWin authority fences (focusFence, snapshotFloor, teardown, newer show/hid
             // in the interrupted attempt may write after that call returns.
             assert.deepEqual(a.trace, afterInterrupt, tag);
             if (fault === 'restoreAll' && boundary.startsWith('skip')) {
-                assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true], tag);
+                assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false], tag);
             } else if (boundary === 'restore') {
                 if (fault !== 'restoreAll') {
                     assert.equal(a.trace.some(s => s.startsWith('skip')), false, tag);
@@ -1717,7 +1761,10 @@ test('KWin authority fences (focusFence, snapshotFloor, teardown, newer show/hid
             const fx = stagingFixture();
             const a = fx.managed('a', F_RED);
             const newerTarget = {x: 1300, y: 20, width: 500, height: 300};
-            if (boundary === 'restore' || boundary === 'skipTaskbar' || boundary === 'skipSwitcher') fx.hide('a');
+            if (boundary === 'restore' || boundary.startsWith('skip')) {
+                a.skipPager = false;
+                fx.hide('a');
+            }
             fx.resetTrace(a);
             let fired = false;
             const inject = () => {
@@ -1729,6 +1776,7 @@ test('KWin authority fences (focusFence, snapshotFloor, teardown, newer show/hid
             if (boundary === 'restore') a.onMinimized = value => { if (!value) inject(); };
             else if (boundary === 'skipTaskbar') a.onSkipTaskbar = () => inject();
             else if (boundary === 'skipSwitcher') a.onSkipSwitcher = () => inject();
+            else if (boundary === 'skipPager') a.onSkipPager = inject;
             else if (boundary === 'desktops') a.onDesktops = inject;
             else if (boundary === 'tile') a.onTile = inject;
             else if (boundary === 'setMaximize') a.onMaximize = inject;
@@ -1791,22 +1839,31 @@ test('KWin permission loss, fullscreen, manipulation, user minimize, sibling rep
         }
     }
 
-    // User minimize (immediate and delayed) at setMaximize, P and T stops continuation and publishes state.
+    // Publish the user edge even if its notification is delayed until after recovery.
     for (const delay of [false, true]) {
-        for (const when of ['setMaximize', 'P', 'T']) {
+        for (const when of ['restore', 'skipTaskbar', 'skipSwitcher', 'skipPager', 'setMaximize', 'P', 'T']) {
             const fx = stagingFixture();
             const a = fx.managed('a', F_RED);
+            a.skipPager = false;
+            fx.hide('a');
+            fx.resetTrace(a);
             const triggerMinimize = () => {
                 a.delay = delay;
                 a.minimized = true;
             };
-            if (when === 'setMaximize') a.onMaximize = triggerMinimize;
+            if (when === 'restore') a.onMinimized = value => { if (!value) triggerMinimize(); };
+            else if (when.startsWith('skip')) a[`onS${when.slice(1)}`] = triggerMinimize;
+            else if (when === 'setMaximize') a.onMaximize = triggerMinimize;
             else if (when === 'P') a.afterFrameWrite = (_r, i) => { if (i === 0) triggerMinimize(); };
             else a.afterFrameWrite = (_r, i) => { if (i === 1) triggerMinimize(); };
             fx.move([{internal_id: 'a', tx_gen: 5, target_rect: T_RED}]);
             const tag = `minimize(delay=${delay})@${when}`;
-            assert.deepEqual(a.writes, when === 'setMaximize' ? [] : when === 'P' ? [P_RED] : [P_RED, T_RED], tag);
+            assert.deepEqual(a.writes, when === 'T' ? [P_RED, T_RED] : when === 'P' ? [P_RED] : [], tag);
             assert.deepEqual(fx.applied('a'), [], tag);
+            assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [true, false, false, false], tag);
+            assert.equal(fx.root.restoreAllHiddenSync(), 0, tag);
+            assert.equal(a.minimized, true, tag);
+            a.minimizedChanged.emit();
             assert.deepEqual(
                 fx.events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized),
                 [true],
