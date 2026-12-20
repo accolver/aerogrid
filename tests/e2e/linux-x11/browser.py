@@ -725,7 +725,8 @@ alt-shift-2 = 'move-node-to-workspace 2'
             if fixture:
                 if not source:
                     raise RuntimeError("no detached source before release")
-                fixture.settle([a, b, source], source, frame, focused)
+                if frame(source)[2:] != (640, 1080):
+                    raise RuntimeError("unexpected held source size")
                 pointer_at(px, py + 576, held=True)
         finally:
             xtest.fake_input(x, X.ButtonRelease, 1)
@@ -733,6 +734,8 @@ alt-shift-2 = 'move-node-to-workspace 2'
 
         if fixture:
             fixture.released = time.monotonic()
+            fixture.position_released(source)
+            print("release sync to position ms", round(1000 * (time.monotonic() - fixture.released)))
 
         def detached():
             windows = clients()
@@ -767,8 +770,8 @@ alt-shift-2 = 'move-node-to-workspace 2'
         print("detached XID", tab.id, "frames", sorted(map(frame, (a, b, tab))))
         if detached() != (tab, token):
             raise RuntimeError("detached client changed before next gesture")
-        if fixture and source != tab:
-            raise RuntimeError("independent detached source replaced")
+        if fixture and (source != tab or sorted((a, b, tab), key=frame) != [a, b, tab]):
+            raise RuntimeError("independent detached source replaced or misplaced")
         return tab, token
 
     def merge_trace(tab):

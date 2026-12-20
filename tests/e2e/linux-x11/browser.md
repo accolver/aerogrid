@@ -337,10 +337,17 @@ frame policy, minimal EWMH hints (including `_NET_WM_MOVERESIZE`), normal
 `WM_STATE` and separate test lifetime markers. It never selects
 `SubstructureRedirect`, grabs input or implements a move. It explicitly sets
 geometry and focus during setup, including when the real detached document
-appears during extraction. Chrome can move the source while held; the
-fixture checks geometry and focus for three consecutive samples before
-release, correcting setup drift for up to two seconds. This extends the
-extraction hold. After release it requires the stable A/B/source
+appears during extraction. [Chrome 158 at `6d7e655`](https://github.com/accolver/aerogrid/actions/runs/50621090664/job/156198691051)
+kept restoring the source to (0,576) at the final held pointer (419,597).
+The caption control timed out during setup, before any drag-back.
+The fixture now sizes the source while held but leaves its origin alone
+at the last sample. After release it waits up to one second for the source's
+[X11 ping reply](https://github.com/chromium/chromium/blob/158.0.8127.88/ui/ozone/platform/x11/x11_window.cc#L2427-L2432)
+then sets its position once, without resizing or refocusing. This orders
+the request behind the release on X11, not behind animation completion.
+The barrier cost is logged and included in release-to-press time; a slow
+reply can move a nominally early press outside the transition. There is
+no extra settling interval. The original three samples must show the stable A/B/source
 layout at x=0/640/1280, each 640×1080, and actual X input focus on the source.
 Both genuine detach cycles, document tokens and drag-back schedules use the
 same driver as the managed tests. Release times start at the X sync reply.

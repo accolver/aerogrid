@@ -6,9 +6,12 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import secrets
+import select
 import tempfile
+import time
 
 from Xlib import X, Xatom, error
+from Xlib.protocol import event
 
 import browser
 
@@ -98,6 +101,45 @@ class StaticDesktop:
 
         browser.wait("stable independent setup", stable, samples=3, timeout=2)
         print("setup corrections", corrections)
+
+    def position_released(self, tab):
+        # Chrome keeps restoring the pointer-relative origin while dragging.
+        # Order the position correction after the browser receives release,
+        # not just after the X server processes our XTEST request.
+        if self.root.query_pointer().mask & X.Button1Mask:
+            raise RuntimeError("cannot place source while held")
+        atom = self.x.intern_atom
+        ping = atom("_NET_WM_PING")
+        protocols = atom("WM_PROTOCOLS")
+        if ping not in self.prop(tab, "WM_PROTOCOLS"):
+            raise RuntimeError("detached source lacks _NET_WM_PING")
+        clock = atom("_X11_FIXTURE_TIME")
+        deadline = time.monotonic() + 1
+
+        def receive(matches):
+            self.x.flush()
+            while (remaining := deadline - time.monotonic()) > 0:
+                if self.x.pending_events():
+                    item = self.x.next_event()
+                    if matches(item):
+                        return item
+                elif not select.select([self.x], [], [], remaining)[0]:
+                    break
+            raise RuntimeError("timeout: independent release barrier")
+
+        self.root.change_attributes(event_mask=X.SubstructureNotifyMask | X.PropertyChangeMask)
+        try:
+            self.root.change_property(clock, Xatom.CARDINAL, 32, [tab.id])
+            stamp = receive(lambda e: e.type == X.PropertyNotify and e.atom == clock).time
+            data = [ping, stamp, tab.id, 0, 0]
+            tab.send_event(event.ClientMessage(window=tab, client_type=protocols, data=(32, data)))
+            receive(lambda e: e.type == X.ClientMessage and e.window == self.root
+                    and e.client_type == protocols and e.data[0] == 32 and list(e.data[1]) == data)
+        finally:
+            self.root.change_attributes(event_mask=0)
+        left, _, top, _ = self.prop(tab, "_GTK_FRAME_EXTENTS") or [0] * 4
+        tab.configure(x=1280 - left, y=-top)
+        self.x.sync()
 
     def outcome(self, tab, sx, sy):
         move = self.x.intern_atom("_NET_WM_MOVERESIZE")

@@ -1,10 +1,12 @@
 """Private Xvfb merge timing, isolation, readiness and properties (#96, #111, #114, #120)."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import subprocess
@@ -24,6 +26,61 @@ from browser import isolate, property_snapshot
 
 
 class IndependentDesktop(unittest.TestCase):
+    def test_release_before_final_position(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.callback(os.chdir, Path.cwd())
+            stack.callback(os.environ.update, os.environ.copy())
+            stack.callback(os.environ.clear)
+            x = isolate(stack, Path(directory))
+            desktop = StaticDesktop(x)
+            client = display.Display()
+            stack.callback(client.close)
+            root = client.screen().root
+            tab = root.create_window(0, 576, 640, 1080, 0, X.CopyFromParent,
+                                     event_mask=X.ButtonPressMask | X.ButtonReleaseMask)
+            protocols = client.intern_atom("WM_PROTOCOLS")
+            ping = client.intern_atom("_NET_WM_PING")
+            tab.change_property(protocols, Xatom.ATOM, 32, [ping])
+            tab.map()
+            tab.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+            client.sync()
+            source = x.create_resource_object("window", tab.id)
+
+            def next_event():
+                if not client.pending_events() and not select.select([client], [], [], 2)[0]:
+                    self.fail("missing X11 event")
+                return client.next_event()
+
+            def reply():
+                self.assertEqual(next_event().type, X.ButtonPress)
+                self.assertEqual(next_event().type, X.ButtonRelease)
+                request = next_event()
+                self.assertEqual((request.window, request.client_type), (tab, protocols))
+                data = list(request.data[1])
+                self.assertEqual((data[0], data[2]), (ping, tab.id))
+                self.assertNotEqual(data[1], X.CurrentTime)
+                # The client's last configure must precede fixture placement.
+                tab.configure(x=0, y=576)
+                root.send_event(event.ClientMessage(window=root, client_type=protocols,
+                                                    data=(32, data)),
+                                event_mask=X.SubstructureNotifyMask | X.SubstructureRedirectMask)
+                client.sync()
+
+            xtest.fake_input(x, X.MotionNotify, x=419, y=597)
+            xtest.fake_input(x, X.ButtonPress, 1)
+            x.sync()
+            with self.assertRaisesRegex(RuntimeError, "held"):
+                desktop.position_released(source)
+            xtest.fake_input(x, X.ButtonRelease, 1)
+            x.sync()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                responder = pool.submit(reply)
+                desktop.position_released(source)
+                responder.result()
+            bounds = tab.get_geometry()
+            self.assertEqual((bounds.x, bounds.y, bounds.width, bounds.height), (1280, 0, 640, 1080))
+            self.assertEqual(client.get_input_focus().focus, tab)
+
     def test_native_request_is_observed_without_a_move(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             stack.callback(os.chdir, Path.cwd())
