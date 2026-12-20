@@ -1035,12 +1035,17 @@ impl DaemonBrain {
         self.pending_exec_jobs.drain(..).collect()
     }
 
-    /// Synchronizes effective dynamic runtime config toggles (`C4`, `C6`, `H4`, `H1`, `H2`) to the platform backend.
-    pub(super) fn sync_runtime_backend_config(&self) {
+    // Close diagnostic admission before any handoff which can wait for KDE.
+    fn set_enabled(&mut self, value: bool) {
         #[cfg(target_os = "linux")]
         if let Some(enabled) = self.coordinator.kwin_debug_enabled() {
-            enabled.store(self.enabled, Ordering::Release);
+            enabled.store(value, Ordering::Release);
         }
+        self.enabled = value;
+    }
+
+    /// Synchronizes effective dynamic runtime config toggles (`C4`, `C6`, `H4`, `H1`, `H2`) to the platform backend.
+    pub(super) fn sync_runtime_backend_config(&self) {
         self.backend
             .on_runtime_config_changed(RuntimeBackendConfig {
                 automatically_unhide_macos_hidden_apps: self.enabled
@@ -3917,7 +3922,7 @@ impl DaemonBrain {
                 self.cancel_active_transaction("disabled via tray");
             }
             self.abort_active_user_drag();
-            self.enabled = false;
+            self.set_enabled(false);
             self.active_mode = None;
             let tok = self.alloc_cmd_token();
             self.pending_bg_rpc_tokens.insert(

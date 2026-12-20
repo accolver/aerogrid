@@ -1476,7 +1476,7 @@ impl DaemonBrain {
             }
             return ok_outcome(String::new());
         }
-        self.enabled = want;
+        self.set_enabled(want);
         self.config_generation = self.config_generation.saturating_add(1);
         self.sync_runtime_backend_config();
         if want {

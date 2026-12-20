@@ -7,6 +7,54 @@ use crate::loaded::KdeServiceWitness;
 
 mod releases;
 
+#[test]
+fn wal_trace_closes_before_tray_binding_handoff() -> Result<(), Box<dyn std::error::Error>> {
+    let writer = Arc::new(FaultWalWriter::new());
+    let (_, cfg, inner, _) = linux_fixture(
+        TargetProfile::LinuxKde,
+        GNOME_CHORD_BINDINGS,
+        writer.clone(),
+    );
+    let hooked = HookedGnomeBackend::new(inner);
+    let coord = Arc::new(
+        PlanCoordinator::new(
+            hooked.clone(),
+            writer,
+            crate::PlanCoordinatorConfig::default(),
+        )
+        .with_kwin_wal_timings(Arc::default()),
+    );
+    let clock = SimClock::new(0);
+    let mut brain = DaemonBrain::new(
+        cfg,
+        hooked.clone(),
+        coord.clone(),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+    let enabled = || {
+        coord
+            .kwin_debug_enabled()
+            .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire))
+    };
+    assert!(enabled());
+    let c = coord.clone();
+    *hooked.before_bindings.lock().map_err(|_| "hook")? = Some(Box::new(move || {
+        assert!(
+            !c.kwin_debug_enabled()
+                .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire))
+        );
+    }));
+    brain.push_platform_event(PlatformEvent::TrayAction {
+        action: aero_platform::TrayAction::ToggleEnable,
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    assert!(hooked.before_bindings.lock().map_err(|_| "hook")?.is_none());
+    assert!(!enabled());
+    Ok(())
+}
+
 // Reuse the external dispatch hook, but never attach a loaded scoring probe.
 #[tokio::test]
 async fn wal_trace_distinguishes_lost_currency_on_return_from_focus_only_fallback()
@@ -70,7 +118,14 @@ async fn wal_trace_distinguishes_lost_currency_on_return_from_focus_only_fallbac
             });
         }
         let c = coord.clone();
-        hooked.after_next_hide_admit(move || c.mark_latest_plan_id(id + 1));
+        hooked.after_next_hide_admit(move || {
+            let raw = c.kwin_wal_timings().unwrap_or_default();
+            let snapshot: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+            let attempt = &snapshot["attempts"][0];
+            assert_eq!(attempt["dispatch_us"].is_u64(), !blocked);
+            assert!(attempt["dispatch_return_us"].is_null());
+            c.mark_latest_plan_id(id + 1);
+        });
         let outcomes = coord.clone().execute_packet_async(packet).await;
         assert_eq!(
             matches!(outcomes.as_slice(), [ApplyOutcome::WalFailed { .. }]),

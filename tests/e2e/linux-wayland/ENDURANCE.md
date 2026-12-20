@@ -30,7 +30,7 @@ to an existing `AEROGRID_DIAGNOSTICS` directory. Keep raw files private.
 
 Read `kwin_wal.attempts` oldest first (six submissions, first eight targets
 each). Match the same daemon and WAL sequence, then check `verdict`, `current`,
-`authorized`, actual `delivery.seq` and per-target `inserted`, first poll offer,
+`authorized`, dispatch entry (`dispatch_us`), actual `delivery.seq` and per-target `inserted`, first poll offer,
 ACK and target receipts separately. A successful `published` result timestamp
 marks rename **return**, not when the file became visible. A deadline stands
 even if the writer later returns successfully. Offsets are microseconds from

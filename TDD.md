@@ -669,7 +669,8 @@ and the first eight effective `(handle, tx_gen)` pairs after remapping, plus
 total count. Report monotonic microseconds from submission; `submitted_us`
 is relative to the oldest retained submission. Null means unobserved. Preserve
 physical rename/result and writer return independently of timeout, WAL verdict,
-Stage B currency and permission, and currency on return from hide dispatch.
+Stage B currency and permission, entry to hide dispatch (`dispatch_us`),
+and currency on return from hide dispatch.
 Neither an ACK followed by supersession nor focus-only fallback proves a hide.
 
 Bind actual translated insertion to the plan under the KDE state lock.

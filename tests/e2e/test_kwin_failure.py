@@ -80,7 +80,7 @@ class FailureCapture(unittest.TestCase):
                         targets=[dict(target, handle=i+1) for i in range(8)])
         attempt = dict(plan=9, wal_seq=5, submitted_us=0, worker_us=1, locked_us=3, rename_us=5,
                        renamed_us=15, returned_us=16, wait_us=6, verdict_us=30, stage_us=31,
-                       dispatch_return_us=None, published=True, current=True, authorized=True,
+                       dispatch_us=32, dispatch_return_us=None, published=True, current=True, authorized=True,
                        current_on_return=None, writer="ok", verdict="ack", delivery=delivery)
         return dict(pid=42, evicted=False, attempts=[dict(attempt, plan=i) for i in range(6)])
 
@@ -130,7 +130,7 @@ esac
         for obj, key, bad in [
                 (trace, "pid", 43), (trace, "evicted", 1), (trace, "attempts", [a]*7),
                 (a, "plan", True), (a, "writer", "private"), (a, "verdict", "private"),
-                (a, "authorized", 0), (a, "stage_us", -1), (a, "worker_us", 2**64),
+                (a, "authorized", 0), (a, "stage_us", -1), (a, "dispatch_us", False), (a, "worker_us", 2**64),
                 (d, "targets", [t]*9), (d, "epoch", None), (d, "ack_us", 1.0),
                 (t, "inserted", None), (t, "receipt", "private"), (t, "title", "private")]:
             with self.subTest(field=key), patch.dict(obj, {key: bad}):

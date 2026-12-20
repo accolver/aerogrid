@@ -107,7 +107,7 @@ def kwin_wal_snapshot(cli, daemon_pid):
     def attempt(a):
         return (record(a, ("plan", "wal_seq", "submitted_us"),
                        ("worker_us", "locked_us", "rename_us", "renamed_us", "returned_us",
-                        "wait_us", "verdict_us", "stage_us", "dispatch_return_us"),
+                        "wait_us", "verdict_us", "stage_us", "dispatch_us", "dispatch_return_us"),
                        ("published", "current", "authorized", "current_on_return"),
                        ("writer", "verdict", "delivery"))
                 and a["writer"] in (None, "ok", "cancelled", "prepare_error", "write_error")

@@ -147,6 +147,7 @@ impl History {
     pub fn kwin(trace: Arc<KwinWalTrace>) -> Self {
         Self {
             kwin: Some(trace),
+            enabled: std::sync::atomic::AtomicBool::new(true),
             ..Self::default()
         }
     }
@@ -171,6 +172,7 @@ impl History {
             // return; neither is a prerequisite for the other.
             let dispatch = t.hide_return.get();
             let delivery = t.delivery.as_ref()?.try_snapshot()?;
+            let dispatch_entry = t.dispatch.get();
             let stage = t.stage.get();
             let verdict = t.verdict.get();
             let returned = t.returned.get();
@@ -188,6 +190,7 @@ impl History {
                 "verdict_us": verdict.map(|v| us(&v.0)), "verdict": verdict.map(|v| v.1),
                 "stage_us": stage.map(|v| us(&v.0)), "current": stage.map(|v| v.1),
                 "authorized": stage.map(|v| v.2),
+                "dispatch_us": dispatch_entry.map(us),
                 "dispatch_return_us": dispatch.map(|v| us(&v.0)),
                 "current_on_return": dispatch.map(|v| v.1), "delivery": delivery,
             }));
