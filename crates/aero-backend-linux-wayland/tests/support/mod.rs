@@ -12,12 +12,16 @@ pub(super) struct PrivateDbus {
 
 impl PrivateDbus {
     pub(super) async fn start() -> Self {
+        Self::with_policy("--session").await
+    }
+
+    pub(super) async fn with_policy(policy: &str) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("session-bus.sock");
         let address = format!("unix:path={}", sock.display());
         let child = Command::new("dbus-daemon")
             .args([
-                "--session",
+                policy,
                 "--nofork",
                 "--nopidfile",
                 &format!("--address={address}"),

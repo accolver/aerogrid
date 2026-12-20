@@ -87,7 +87,17 @@ async fn kwin_resnapshot_releases_discarded_restore_before_deadline() {
                          "last_ack_seq":initial.seq});
     tokio::time::timeout(Duration::from_secs(2), async {
         let _token = token(&await_restore(&proxy, request).await);
-        poll(&proxy, snapshot).await;
+        let reconnect = poll(&proxy, snapshot).await;
+        assert!(
+            reconnect.commands.iter().any(|cmd| matches!(
+                cmd,
+                KWinCommand::UpdateRuntimeConfig {
+                    wm_active: false,
+                    ..
+                }
+            )),
+            "shutdown replay re-enabled the window manager"
+        );
         let result = pending.await.unwrap();
         assert_eq!((result.restored, result.failed), (0, 1));
     })

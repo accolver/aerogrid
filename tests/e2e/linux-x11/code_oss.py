@@ -54,7 +54,17 @@ def stop(process):
         process.wait(timeout=3)
 
 
-def exercise(stack, binary, daemon):
+def daemon_env(cli):
+    return dict(os.environ, AEROGRID_X11_WAL_TIMINGS="1") if cli else None
+
+
+def transitions(wal, wm, targets, cli, sock, *, timeout=30):
+    diagnostic = (cli, sock) if cli else None
+    return partial(wait_for_workspace, wal=wal, daemon=wm, targets=targets,
+                   diagnostic=diagnostic, timeout=timeout)
+
+
+def exercise(stack, binary, daemon, cli=None):
     home = Path.home()
     x = display.Display()
     stack.callback(x.close)
@@ -69,8 +79,8 @@ def exercise(stack, binary, daemon):
     finally:
         os.environ["XAUTHORITY"] = auth
 
-    def start(*args):
-        child = sp.Popen(args, start_new_session=True)
+    def start(*args, env=None):
+        child = sp.Popen(args, start_new_session=True, env=env)
         stack.callback(stop, child)
         return child
 
@@ -84,8 +94,10 @@ alt-1 = 'workspace 1'
 alt-2 = 'workspace 2'
 """)
     wal = home / "state/recovery.json"
+    sock = home / "run/s.sock"
     wm = start(daemon, "--backend", "x11", "--display", os.environ["DISPLAY"],
-               "--config-path", cfg, "--socket", home / "run/s.sock", "--wal-path", wal)
+               "--config-path", cfg, "--socket", sock, "--wal-path", wal,
+               env=daemon_env(cli))
     root = x.screen().root
     atom = x.intern_atom
 
@@ -173,7 +185,7 @@ alt-2 = 'workspace 2'
     marker, control = prop(a, lifetime), prop(b, lifetime)
     targets = {"A": (a.id, first.pid, marker), "B": (b.id, second.pid, control)}
     # On failure sample native state and WAL before cleanup or any daemon query.
-    transition = partial(wait_for_workspace, wal=wal, daemon=wm, targets=targets, timeout=30)
+    transition = transitions(wal, wm, targets, cli, sock)
 
     def same_clients():
         return (first.poll() is None and second.poll() is None
@@ -252,6 +264,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("codium", type=Path)
     parser.add_argument("daemon", type=Path)
+    parser.add_argument("--diagnostic-cli", type=Path, help="Capture bounded X11 traces after failure snapshots")
     args = parser.parse_args()
     if not os.getuid():
         parser.error("requires a non-root account")
@@ -265,5 +278,6 @@ if __name__ == "__main__":
                 "sys.path.insert(0, sys.argv[1]); from code_oss import exercise\n"
                 "with ExitStack() as stack:\n"
                 "    exercise(stack, *sys.argv[2:])",
-                Path(__file__).resolve().parent, args.codium.absolute(), args.daemon.absolute()],
+                Path(__file__).resolve().parent, args.codium.absolute(), args.daemon.absolute(),
+                *([args.diagnostic_cli.absolute()] if args.diagnostic_cli else [])],
                env=env, cwd=home, check=True)
