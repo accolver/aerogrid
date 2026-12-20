@@ -596,6 +596,9 @@ outer.bottom = 8
                             for w in data["windows"]))
 
         wait("both original frames restored after SIGKILL", restored, children, 15 if mac else 7)
+        if kde:
+            from kwin_reload import check_unconfirmed_shutdown
+            check_unconfirmed_shutdown(work, args, wal, query, wait, children)
         if outputs:
             outputs.configure(True)
             after_exit = wait("Mutter reports two logical displays", lambda: (

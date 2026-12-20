@@ -512,6 +512,12 @@ pub enum KWinBridgeEvent {
     },
     WindowGeometryObserved {
         internal_id: String,
+        #[serde(
+            default,
+            deserialize_with = "batch_number",
+            skip_serializing_if = "Option::is_none"
+        )]
+        tx_gen: Option<u64>,
         rect: Rect,
         #[serde(default)]
         left_mouse_down: bool,
@@ -736,6 +742,7 @@ mod tests {
     #[test]
     fn kwin_batch_numbers_are_optional_safe_integers() {
         for value in ["null", "-1", "1.5", "9007199254740992"] {
+            assert!(parse_kwin_event_batch(&format!(r#"{{"bridge_id":"b","events":[{{"type":"WindowGeometryObserved","internal_id":"a","rect":{{"x":0,"y":0,"width":1,"height":1}},"tx_gen":{value}}}]}}"#)).is_err());
             assert!(
                 parse_kwin_event_batch(&format!(r#"{{"bridge_id":"b","batch_seq":{value}}}"#))
                     .is_err()

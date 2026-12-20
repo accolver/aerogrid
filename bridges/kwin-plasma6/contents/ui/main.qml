@@ -565,7 +565,7 @@ Item {
             return;
         }
         root.trackedWindows[id] = win;
-        const registration = { live: true, pairs: [] };
+        const registration = { live: true, pairs: [], txGen: 0 };
         root.windowSignals[id] = registration;
         function listen(signal, callback) {
             const handler = () => {
@@ -598,6 +598,7 @@ Item {
             root.queueEvent({
                 type: "WindowGeometryObserved",
                 internal_id: id,
+                tx_gen: registration.txGen,
                 rect: root.roundRect(win.frameGeometry),
                 left_mouse_down: Boolean(win.move || win.resize)
             });
@@ -839,6 +840,7 @@ Item {
             for (let i = 0; i < ids.length; i++) {
                 const w = root.trackedWindows[ids[i]];
                 if (w && !w.deleted && !w.internalWindow && !w.dock) {
+                    root.windowSignals[ids[i]].txGen = 0;
                     wins.push(root.snapshotWindow(w));
                 }
             }
@@ -962,7 +964,9 @@ Item {
                         delete root.hiddenSavedFlags[op.internal_id];
                     }
                     root.pinWindowToDesktop0(win);
+                    const registration = root.windowSignals[op.internal_id];
                     if (op.is_native_fullscreen) {
+                        registration.txGen = op.tx_gen;
                         // Never touch `frameGeometry` or `setMaximize` on fullscreen unhide (`R2-H2`).
                         root.queueEvent({
                             type: "FrameApplied",
@@ -977,6 +981,9 @@ Item {
                         // Clear KWin quick-tile AND maximize BEFORE writing `frameGeometry` (`R1-C7`).
                         win.tile = null;
                         win.setMaximize(false, false);
+                        // A synchronous frame signal belongs to this write,
+                        // not to the preceding unmaximize or a later poll.
+                        registration.txGen = op.tx_gen;
                         win.frameGeometry = Qt.rect(
                             Math.round(r.x),
                             Math.round(r.y),
@@ -986,12 +993,15 @@ Item {
                     } else if (win.moveable) {
                         // Reposition fixed-size floating windows while preserving current dimensions (`R1-M4`).
                         const cur = win.frameGeometry;
+                        registration.txGen = op.tx_gen;
                         win.frameGeometry = Qt.rect(
                             Math.round(r.x),
                             Math.round(r.y),
                             Math.round(cur.width),
                             Math.round(cur.height)
                         );
+                    } else {
+                        registration.txGen = op.tx_gen;
                     }
                     root.queueEvent({
                         type: "FrameApplied",
@@ -1031,6 +1041,7 @@ Item {
                             skipPager: Boolean(win.skipPager)
                         };
                     }
+                    root.windowSignals[h.internal_id].txGen = h.tx_gen;
                     win.skipTaskbar = true;
                     win.skipSwitcher = true;
                     win.skipPager = true;

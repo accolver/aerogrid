@@ -539,7 +539,9 @@ pub struct DaemonBrain {
     pub(super) hidden_handles: BTreeSet<PlatformWindowHandle>,
     pub(super) last_dispatched_rects: BTreeMap<PlatformWindowHandle, Rect>,
     /// Invalidate only on independent intent, never on a sibling's retry.
-    gnome_unobserved: BTreeSet<PlatformWindowHandle>,
+    unobserved_moves: BTreeSet<PlatformWindowHandle>,
+    /// Latest `KWin` show/hide, retained through silent expiry and monitor refresh.
+    kwin_generation: BTreeMap<PlatformWindowHandle, u64>,
     pub(super) last_dispatched_floating: BTreeMap<PlatformWindowHandle, bool>,
     pub(super) last_dispatched_focus: Option<PlatformWindowHandle>,
     pub(super) last_observed_native_focus: Option<PlatformWindowHandle>,
@@ -687,7 +689,8 @@ impl DaemonBrain {
             next_cmd_token: 1,
             hidden_handles: BTreeSet::new(),
             last_dispatched_rects: BTreeMap::new(),
-            gnome_unobserved: BTreeSet::new(),
+            unobserved_moves: BTreeSet::new(),
+            kwin_generation: BTreeMap::new(),
             last_dispatched_floating: BTreeMap::new(),
             last_dispatched_focus: None,
             last_observed_native_focus: None,
@@ -1228,6 +1231,18 @@ impl DaemonBrain {
     /// Pushes an incoming [`PlatformEvent`] into its proper scheduling lane (`TDD.md §6.2.1`).
     pub fn push_platform_event(&mut self, event: PlatformEvent) {
         match event {
+            PlatformEvent::ConfigureGeometryObserved {
+                handle,
+                tx_gen,
+                rect,
+                left_mouse_down,
+                at,
+            } => {
+                if !self.superseded_geometry(handle, tx_gen) {
+                    self.bg_geometry
+                        .insert(handle, (rect, left_mouse_down, at, tx_gen));
+                }
+            }
             PlatformEvent::WindowGeometryObserved {
                 handle,
                 rect,
@@ -1505,8 +1520,8 @@ impl DaemonBrain {
         // 4. Geometry Echo FSM deadline sweep (`Applying` retries & `Clamped` breaker).
         let geo_effects = self
             .geometry_fsm
-            .expire_configures(self.now, self.async_gnome());
-        self.gnome_unobserved
+            .expire_configures(self.now, self.async_gnome() || self.async_kde());
+        self.unobserved_moves
             .extend(geo_effects.exhausted_unobserved);
         for (handle, min_size) in geo_effects.newly_clamped {
             if let Some(wk) = self.world.window_by_handle(handle) {
@@ -1913,6 +1928,16 @@ impl DaemonBrain {
                 self.advance_now(at);
                 self.confirm_gnome_frame(handle, tx_gen, epoch);
             }
+            PlatformEvent::LateConfigureReadback {
+                handle,
+                tx_gen,
+                rect,
+                at,
+            } => {
+                self.advance_now(at);
+                let tol = self.tolerance_for_handle(Some(handle));
+                self.confirm_kwin_geometry(handle, tx_gen, rect, tol);
+            }
             PlatformEvent::ApplyOutcome { outcome, at } => {
                 self.advance_now(at);
                 self.reduce_apply_outcome(outcome, at);
@@ -1945,6 +1970,7 @@ impl DaemonBrain {
                 }
             }
             PlatformEvent::WindowGeometryObserved { .. }
+            | PlatformEvent::ConfigureGeometryObserved { .. }
             | PlatformEvent::WindowTitleChanged { .. }
             | PlatformEvent::FullRefreshRequested { .. }
             | PlatformEvent::HotkeyTriggered { .. } => {}
@@ -2195,7 +2221,8 @@ impl DaemonBrain {
         self.gnome_retries.pending.clear();
         self.gnome_retries.deadlines.clear();
         self.gnome_retries.restore.clear();
-        self.gnome_unobserved.clear();
+        self.unobserved_moves.clear();
+        self.kwin_generation.clear();
         if self.enabled {
             // Hello invalidated the old show generation. Carry only fresh
             // positive ownership into the first visible solve after thaw.
@@ -2519,6 +2546,8 @@ impl DaemonBrain {
             self.active_user_drag = None;
         }
         self.bg_geometry.remove(&handle);
+        self.kwin_generation.remove(&handle);
+        self.unobserved_moves.remove(&handle);
         self.bg_titles.remove(&handle);
         self.hidden_handles.remove(&handle);
         self.xwayland_handles.remove(&handle);
@@ -2792,9 +2821,11 @@ impl DaemonBrain {
         if self.xwayland_handles.remove(&old_handle) {
             self.xwayland_handles.insert(new_handle);
         }
-        self.gnome_unobserved.remove(&new_handle);
-        if self.gnome_unobserved.remove(&old_handle) {
-            self.gnome_unobserved.insert(new_handle);
+        self.unobserved_moves.remove(&new_handle);
+        self.kwin_generation.remove(&new_handle);
+        self.kwin_generation.remove(&old_handle);
+        if self.unobserved_moves.remove(&old_handle) {
+            self.unobserved_moves.insert(new_handle);
         }
         if let Some(rect) = self.last_dispatched_rects.remove(&old_handle) {
             self.last_dispatched_rects.insert(new_handle, rect);
@@ -3713,6 +3744,8 @@ impl DaemonBrain {
         self.confirm_corner_show(&outcome);
         match outcome {
             ApplyOutcome::WindowGone { handle, tx_gen }
+                if self.async_kde() && self.kwin_generation.get(&handle) != Some(&tx_gen) => {}
+            ApplyOutcome::WindowGone { handle, tx_gen }
             | ApplyOutcome::AccessDenied { handle, tx_gen }
                 if self.profile == TargetProfile::MacOs
                     && self.mac_geometry_generation.get(&handle)
@@ -3813,7 +3846,7 @@ impl DaemonBrain {
 
     fn forget_gnome_intent(&mut self, handle: PlatformWindowHandle) {
         if self.async_gnome() {
-            self.gnome_unobserved.remove(&handle);
+            self.unobserved_moves.remove(&handle);
             self.gnome_retries.obligations.remove(&handle);
             self.interrupt_gnome_hides(Some(handle));
             self.handle_last_plan_id.remove(&handle);
@@ -3943,15 +3976,38 @@ impl DaemonBrain {
         }
     }
 
+    fn async_kde(&self) -> bool {
+        self.profile == TargetProfile::LinuxKde && !self.sync_plan_execution
+    }
+
     // A Lane 1 mismatch may dispatch a retry before this sample drains.
     // Fence only the superseded handle, not unrelated plan generations.
     fn superseded_geometry(&self, handle: PlatformWindowHandle, queued_gen: u64) -> bool {
-        self.async_gnome()
-            && matches!(
+        if self.async_gnome() {
+            return matches!(
                 self.geometry_fsm.state(handle),
                 Some(crate::echo::GeometryState::Applying { expected_gen, .. })
                     if *expected_gen > queued_gen
-            )
+            );
+        }
+        self.async_kde()
+            && self
+                .kwin_generation
+                .get(&handle)
+                .is_some_and(|latest| *latest > queued_gen)
+    }
+
+    fn confirm_kwin_geometry(
+        &mut self,
+        handle: PlatformWindowHandle,
+        generation: u64,
+        rect: Rect,
+        tolerance: i32,
+    ) {
+        if self.async_kde() && self.kwin_generation.get(&handle) == Some(&generation) {
+            self.geometry_fsm
+                .confirm_matching_configure(handle, generation, rect, tolerance, self.now);
+        }
     }
 
     fn drain_background(&mut self) -> bool {
@@ -4001,6 +4057,7 @@ impl DaemonBrain {
                 == Some(handle);
             let tol = self.tolerance_for_handle(Some(handle));
             let baseline = self.geometry_fsm.clamped_observed_rect(handle);
+            self.confirm_kwin_geometry(handle, queued_gen, rect, tol);
             match self.geometry_fsm.on_geometry_observed(
                 handle,
                 rect,
@@ -5352,7 +5409,7 @@ impl DaemonBrain {
     fn invalidate_unobserved_moves(&mut self) {
         // An automatic retry solves the whole desktop. Consuming exhausted
         // siblings there could keep two silent clients retrying forever.
-        for handle in std::mem::take(&mut self.gnome_unobserved) {
+        for handle in std::mem::take(&mut self.unobserved_moves) {
             if matches!(
                 self.geometry_fsm.state(handle),
                 Some(crate::echo::GeometryState::Idle {
@@ -6184,12 +6241,32 @@ impl DaemonBrain {
         }
     }
 
+    fn record_kwin_generations(&mut self, plan: &DesiredLayoutPlan) {
+        if !self.async_kde() {
+            return;
+        }
+        let shows = plan.show_and_move.iter().map(|op| (op.handle, op.tx_gen));
+        let hides = plan.hides.iter().map(|op| (op.handle, op.tx_gen));
+        for (handle, generation) in shows.chain(hides) {
+            self.kwin_generation.insert(handle, generation);
+            // Mouse-up can consume a sample directly, before background drain.
+            if self
+                .bg_geometry
+                .get(&handle)
+                .is_some_and(|g| g.3 < generation)
+            {
+                self.bg_geometry.remove(&handle);
+            }
+        }
+    }
+
     fn dispatch_built_plan(
         &mut self,
         mut plan: DesiredLayoutPlan,
         gnome_shows: BTreeMap<PlatformWindowHandle, GnomeShowGuard>,
     ) {
         self.stamp_x11_lifetimes(&mut plan);
+        self.record_kwin_generations(&plan);
         self.plan_id = plan.plan_id;
         self.coordinator.mark_latest_plan_id(plan.plan_id);
         if self.profile == TargetProfile::MacOs {

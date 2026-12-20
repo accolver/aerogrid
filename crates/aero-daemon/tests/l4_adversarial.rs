@@ -5449,9 +5449,9 @@ async fn gnome_unobserved_show_does_not_discharge_restore() {
 }
 
 #[test]
-fn kde_silent_deadline_policy_is_unchanged() {
+fn synchronous_kde_silence_still_clamps() {
     let mut h =
-        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, true);
     h.spawn_window(100, 300, "live");
     for _ in 0..2 {
         h.brain.expire_deadlines(h.clock.advance_ms(501));
@@ -13447,4 +13447,215 @@ fn macos_short_readback_waits_for_screen_change_and_retries_once() {
         h.brain.expire_deadlines(h.clock.advance_ms(700));
         assert_eq!(last(&h).tx_gen, retry.tx_gen);
     }
+}
+
+#[test]
+fn silence_still_clamps_outside_async_wayland() {
+    for (profile, sync) in [
+        (TargetProfile::LinuxGnome, true),
+        (TargetProfile::LinuxX11, false),
+    ] {
+        let mut h = L4Harness::with_execution("config-version = 2", profile, false, sync);
+        h.spawn_window(100, 300, "live");
+        for _ in 0..2 {
+            h.brain.expire_deadlines(h.clock.advance_ms(501));
+        }
+        assert!(
+            matches!(
+                h.brain.geometry_fsm().state(PlatformWindowHandle(100)),
+                Some(GeometryState::Clamped { .. })
+            ),
+            "{profile:?}"
+        );
+    }
+}
+
+#[test]
+fn kde_unobserved_deadlines() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    let handle = PlatformWindowHandle(100);
+    let first = h.pending_moves().remove(0);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let retry = h.pending_moves();
+    assert_eq!(retry.len(), 1);
+    assert!(retry[0].tx_gen > first.tx_gen);
+    h.report_frame(&first, first.target_rect);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let state = h.brain.geometry_fsm().state(handle);
+    assert!(
+        matches!(
+            state,
+            Some(GeometryState::Idle {
+                last_expected_rect: None
+            })
+        ),
+        "{state:?}"
+    );
+    for _ in 0..4 {
+        h.brain.expire_deadlines(h.clock.advance_ms(1201));
+        assert_eq!(h.pending_moves(), []);
+        let answer = h.run_ipc_sync(&["list-windows", "--all"]);
+        assert_eq!(answer.exit_code, 0);
+        assert_eq!(h.pending_moves(), []);
+    }
+    h.brain
+        .push_platform_event(PlatformEvent::FullRefreshRequested { epoch: 1 });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let fresh = h.pending_moves();
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].target_rect, first.target_rect);
+    h.report_frame(&retry[0], first.target_rect);
+    assert!(
+        matches!(h.brain.geometry_fsm().state(handle), Some(GeometryState::Applying { expected_gen, last_observed_rect: None, .. }) if *expected_gen == fresh[0].tx_gen)
+    );
+    h.report_frame(&fresh[0], fresh[0].target_rect);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    assert!(
+        matches!(h.brain.geometry_fsm().state(handle), Some(GeometryState::Idle { last_expected_rect: Some(r) }) if *r == first.target_rect)
+    );
+}
+
+#[test]
+fn kde_retry_rejects_queued_geometry() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    let first = h.pending_moves().remove(0);
+    let actual = Rect::new(0, 0, 800, 600);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowGeometryObserved {
+            handle: first.handle,
+            rect: actual,
+            left_mouse_down: false,
+            at: h.clock.advance_ms(1),
+        });
+    h.report_frame(&first, actual);
+    assert_eq!(h.pending_moves().len(), 1);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let state = h.brain.geometry_fsm().state(first.handle);
+    assert!(
+        matches!(
+            state,
+            Some(GeometryState::Idle {
+                last_expected_rect: None
+            })
+        ),
+        "{state:?}"
+    );
+}
+
+#[test]
+fn kde_inspection_is_not_layout_intent() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    for _ in 0..2 {
+        h.brain.expire_deadlines(h.clock.advance_ms(501));
+    }
+    assert_eq!(h.pending_moves().len(), 2);
+    assert_eq!(h.run_ipc_sync(&["list-exec-env-vars"]).exit_code, 0);
+    assert_eq!(h.pending_moves(), []);
+    let id = h.send_ipc(&["debug-windows"]);
+    assert!(h.brain.has_active_transaction());
+    assert_eq!(h.pending_moves(), []);
+    let token = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .find_map(|d| match d {
+            MockDispatch::DumpDebugInfo {
+                token,
+                handle: PlatformWindowHandle(100),
+            } => Some(token),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no debug RPC"));
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token,
+        result: Ok(RpcPayload::WindowDebugInfo("live".into())),
+        at,
+    });
+    h.brain.drain_all(at);
+    assert!(
+        h.brain
+            .take_completed_ipc()
+            .iter()
+            .any(|r| r.request_id == id
+                && r.answer.exit_code == 0
+                && r.answer.stdout.contains("live"))
+    );
+    assert_eq!(h.pending_moves(), []);
+}
+
+#[test]
+fn kde_sibling_retry_cannot_renew_exhausted_move() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "first");
+    h.spawn_window(200, 301, "second");
+    let first = h
+        .pending_moves()
+        .into_iter()
+        .rev()
+        .find(|op| op.handle == PlatformWindowHandle(100))
+        .unwrap_or_else(|| panic!("no first move"));
+    h.report_frame(&first, Rect::new(0, 0, 800, 600));
+    assert_eq!(h.pending_moves().len(), 1);
+    // First retry exhausted in the same sweep that retries its sibling.
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let moves = h.pending_moves();
+    assert_eq!(moves.len(), 1);
+    assert_eq!(moves[0].handle, PlatformWindowHandle(200));
+    for _ in 0..4 {
+        h.brain.expire_deadlines(h.clock.advance_ms(501));
+        assert_eq!(h.pending_moves(), []);
+    }
+}
+
+#[test]
+fn kde_retry_with_a_real_mismatch_still_clamps() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let retry = h.pending_moves().remove(1);
+    let actual = Rect::new(0, 0, 800, 600);
+    h.report_frame(&retry, actual);
+    assert_eq!(
+        h.brain.geometry_fsm().clamped_observed_rect(retry.handle),
+        Some(actual)
+    );
+}
+
+#[test]
+fn kde_stale_gone_and_focus_reconciliation_do_not_restart_moves() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    let first = h.pending_moves().remove(0);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    assert_eq!(h.pending_moves().len(), 1);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::WindowGone {
+            handle: first.handle,
+            tx_gen: first.tx_gen,
+        },
+        at,
+    });
+    h.brain.drain_all(at);
+    assert!(h.brain.world().window_by_handle(first.handle).is_some());
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    assert_eq!(h.pending_moves(), []);
+    h.brain.expire_deadlines(h.clock.advance_ms(201));
+    let plans = h.brain.take_pending_async_plans();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].plan.show_and_move, []);
+    assert_eq!(
+        plans[0].plan.focus.as_ref().and_then(|f| f.target),
+        Some(first.handle)
+    );
 }

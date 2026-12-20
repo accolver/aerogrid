@@ -672,6 +672,26 @@ impl GeometryEchoFsm {
         GeometryOutcomeAction::None
     }
 
+    /// A tagged commit can arrive after `KWin`'s silent 250 ms sweep but before
+    /// the Brain deadline. Only convergence is a receipt; divergent samples
+    /// still follow the normal geometry and deadline paths.
+    pub(crate) fn confirm_matching_configure(
+        &mut self,
+        handle: PlatformWindowHandle,
+        generation: u64,
+        rect: Rect,
+        tolerance: i32,
+        now: SimInstant,
+    ) {
+        if matches!(self.state(handle),
+            Some(GeometryState::Applying { expected_gen, req_rect, settle_deadline, .. })
+                if *expected_gen == generation && now < *settle_deadline
+                    && rects_within_tolerance(rect, *req_rect, tolerance))
+        {
+            self.reduce_applied(handle, generation, rect, tolerance, now);
+        }
+    }
+
     /// Reduces an OS `WindowGeometryObserved` event against the per-window FSM (`TDD.md §6.3 B`).
     pub fn on_geometry_observed(
         &mut self,
@@ -881,7 +901,7 @@ impl GeometryEchoFsm {
     pub(crate) fn expire_configures(
         &mut self,
         now: SimInstant,
-        async_gnome: bool,
+        silent_expiry: bool,
     ) -> GeometryDeadlineEffects {
         let mut effects = GeometryDeadlineEffects::default();
         for (&handle, entry) in &mut self.windows {
@@ -905,7 +925,7 @@ impl GeometryEchoFsm {
                     } else {
                         *mismatch_count = mismatch_count.saturating_add(1);
                         if *mismatch_count >= CLAMP_MISMATCH_THRESHOLD {
-                            if async_gnome && last_observed_rect.is_none() {
+                            if silent_expiry && last_observed_rect.is_none() {
                                 entry.state = GeometryState::Idle {
                                     last_expected_rect: None,
                                 };

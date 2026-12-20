@@ -350,6 +350,14 @@ impl AsyncConfigureTracker {
 
     /// Always disarm at 250 ms. Silence leaves Brain's own deadline in charge.
     pub fn expire(&mut self, now: SimInstant) -> Vec<(PlatformWindowHandle, u64, Rect)> {
+        self.expire_with_silence(now, |_, _| {})
+    }
+
+    pub(crate) fn expire_with_silence(
+        &mut self,
+        now: SimInstant,
+        mut silent: impl FnMut(PlatformWindowHandle, u64),
+    ) -> Vec<(PlatformWindowHandle, u64, Rect)> {
         let expired: Vec<PlatformWindowHandle> = self
             .in_flight
             .iter()
@@ -360,6 +368,8 @@ impl AsyncConfigureTracker {
             if let Some(p) = self.in_flight.remove(&h) {
                 if let Some(rect) = p.last_observed_rect {
                     out.push((h, p.tx_gen, rect));
+                } else {
+                    silent(h, p.tx_gen);
                 }
             }
         }
@@ -380,6 +390,14 @@ impl AsyncConfigureTracker {
         {
             self.remove(handle);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_snapshot(&mut self, live: impl Fn(PlatformWindowHandle) -> bool) {
+        self.in_flight.retain(|&handle, pending| {
+            pending.last_observed_rect = None;
+            live(handle)
+        });
     }
 
     pub fn clear(&mut self) {
