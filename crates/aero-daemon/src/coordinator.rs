@@ -85,7 +85,7 @@ pub struct ShowReceipt {
 }
 
 #[derive(Debug, Clone)]
-pub struct DestroyReceipt {
+pub struct RetirementReceipt {
     pub lifetime: Option<[u32; 4]>,
     pub handle: PlatformWindowHandle,
     pub pid: u32,
@@ -525,14 +525,33 @@ impl PlanCoordinator {
         }
     }
 
-    pub(crate) fn confirm_destroy(&self, receipt: DestroyReceipt) {
+    pub(crate) fn confirm_destroy(&self, receipt: RetirementReceipt) {
+        self.retire(receipt, None);
+    }
+
+    /// A minimize retires only its exact marked epoch. The acknowledgement
+    /// describes WAL membership, never the result of a native marker query.
+    pub(crate) fn retire(&self, receipt: RetirementReceipt, ack: Option<&AtomicBool>) {
+        let complete = || {
+            if let Some(done) = ack {
+                done.store(true, Ordering::Release);
+            }
+        };
         let entries = {
             let Ok(g) = self.hidden_entries.lock() else {
                 return;
             };
             let Some(t) = g.get(&receipt.handle) else {
+                complete();
                 return;
             };
+            if ack.is_some()
+                && !matches!(t.entry.hide_method, HideMethod::X11UnmapMarked(token)
+                    if Some(token) == receipt.lifetime)
+            {
+                complete();
+                return;
+            }
             if !matches!(
                 t.entry.hide_method,
                 HideMethod::CornerPark
@@ -553,19 +572,30 @@ impl PlanCoordinator {
         };
         if self.write_pruned_snapshot(entries, receipt.wal_seq, receipt.monitors, receipt.now_ms) {
             self.forget_handle(receipt.handle);
+            complete();
         }
     }
 
-    pub async fn confirm_destroy_async(self: Arc<Self>, receipt: DestroyReceipt) {
+    pub async fn confirm_destroy_async(self: Arc<Self>, receipt: RetirementReceipt) {
+        self.retire_async(receipt, None).await;
+    }
+
+    pub(crate) async fn retire_async(
+        self: Arc<Self>,
+        receipt: RetirementReceipt,
+        ack: Option<Arc<AtomicBool>>,
+    ) {
         let _guard = self.stage_lock.lock().await;
         if !self.shutting_down.load(Ordering::SeqCst) {
             let this = Arc::clone(&self);
             let _ = tokio::task::spawn_blocking(move || {
                 #[cfg(target_os = "macos")]
-                if !aero_backend_macos::native::ax::window_definitely_absent(receipt.handle) {
+                if ack.is_none()
+                    && !aero_backend_macos::native::ax::window_definitely_absent(receipt.handle)
+                {
                     return;
                 }
-                this.confirm_destroy(receipt);
+                this.retire(receipt, ack.as_deref());
             })
             .await;
         }
