@@ -351,6 +351,24 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn exec_dispatcher_reports_reaped_exit_status() {
+        let dispatcher = ExecDispatcher::spawn();
+        let mut state = dispatcher.spawn_state.clone();
+        dispatcher.try_dispatch(PendingExecJob::ShellScript {
+            shell: vec!["/bin/sh".to_owned(), "-c".to_owned()],
+            script: "exit 17".to_owned(),
+            env: BTreeMap::new(),
+        });
+        let observed = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.wait_for(|s| s.contains("reaped=exit status: 17")),
+        )
+        .await;
+        assert!(matches!(observed, Ok(Ok(_))), "missing child exit status");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn exec_dispatcher_runs_off_brain_honors_clean_env_and_survives_drop() {
         let dir = match tempfile::tempdir() {
             Ok(d) => d,
