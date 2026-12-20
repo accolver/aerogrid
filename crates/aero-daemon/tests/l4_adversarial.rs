@@ -303,6 +303,141 @@ impl L4Harness {
     }
 }
 
+#[test]
+fn per_monitor_gaps_resolve_spatially_across_reorder_and_replacement() {
+    let mut h = L4Harness::new(
+        r"
+config-version = 2
+[gaps.outer]
+left = [{ monitor.1 = 11 }, 2]
+top = [{ monitor.'^panel' = 13 }, 3]
+right = [{ monitor.main = 17 }, 5]
+",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    let mut snapshots = Vec::new();
+    // Input order, spatial rank and arena order are independent. The first
+    // entry stays primary even when both origins coincide.
+    for (epoch, first, x, second, y) in [
+        (1, "panel-b", 1280, "panel-a", 0),
+        (2, "panel-b", 0, "panel-a", 1280),
+        (3, "panel-b", 0, "panel-a", 0),
+        (4, "panel-a", 0, "panel-b", 0),
+        (5, "panel-c", 1280, "panel-a", 0),
+    ] {
+        let mut main = test_monitor(first, x, 1280, 800, 1.0);
+        let mut other = test_monitor(second, y, 1280, 800, 1.0);
+        main.is_primary = true;
+        other.is_primary = false;
+        h.brain
+            .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+                epoch,
+                monitors: vec![main, other],
+            });
+        h.brain.drain_all(h.clock.advance_ms(1));
+        let world = h.brain.world();
+        world.assert_invariants(true, true);
+        let mut frames = BTreeMap::new();
+        for mon in world.monitors().values() {
+            let Some((_, frame, _)) = world.workspace_root_rects(mon.visible_workspace()) else {
+                panic!("missing workspace root");
+            };
+            frames.insert(mon.info.id.clone(), frame);
+        }
+        snapshots.push((frames[first], frames[second]));
+    }
+    let main_right = Rect::new(1282, 3, 1261, 797);
+    let other_left = Rect::new(11, 13, 1264, 787);
+    let main_left = Rect::new(11, 13, 1252, 787);
+    assert_eq!(
+        snapshots,
+        [
+            (main_right, other_left),
+            (main_left, Rect::new(1282, 3, 1273, 797)),
+            (Rect::new(2, 3, 1261, 797), other_left),
+            (main_left, Rect::new(2, 3, 1273, 797)),
+            (main_right, other_left),
+        ]
+    );
+}
+
+#[test]
+fn per_monitor_gaps_follow_primary_changes_without_moving_outputs() {
+    let mut h = L4Harness::new(
+        r"
+config-version = 2
+persistent-workspaces = ['1', '2']
+[gaps]
+inner.horizontal = 8
+inner.vertical = 8
+outer.left = 8
+outer.right = [{ monitor.main = 8 }, 625]
+outer.top = 8
+outer.bottom = 8
+",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    let mut left = test_monitor("m1", 0, 1280, 800, 1.0);
+    let mut right = test_monitor("m2", 1280, 1280, 800, 1.0);
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 1,
+            monitors: vec![left.clone(), right.clone()],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let control = h.spawn_window(1, 111, "Control");
+    let migrant = h.spawn_window(2, 222, "Migrant");
+    assert_eq!(
+        h.run_ipc_sync(&["focus", "--window-id", &control.0.to_string()])
+            .exit_code,
+        0
+    );
+    let targets_since = |h: &L4Harness, start| {
+        h.brain.world().assert_invariants(true, true);
+        let mut targets = BTreeMap::new();
+        for dispatch in h.backend.dispatches().into_iter().skip(start) {
+            if let MockDispatch::ShowAndMove { ops, .. } = dispatch {
+                for op in ops {
+                    targets.insert(op.handle.0, op.target_rect);
+                }
+            }
+        }
+        targets
+    };
+    let start = h.backend.dispatches().len();
+    assert_eq!(
+        h.run_ipc_sync(&[
+            "move-node-to-monitor",
+            "--window-id",
+            &migrant.0.to_string(),
+            "--fail-if-noop",
+            "2",
+        ])
+        .exit_code,
+        0
+    );
+    let before = targets_since(&h, start);
+    let start = h.backend.dispatches().len();
+    left.is_primary = false;
+    right.is_primary = true;
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 2,
+            monitors: vec![left, right],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let after = targets_since(&h, start);
+    let frames = |left_width, right_width| {
+        BTreeMap::from([
+            (1, Rect::new(8, 8, left_width, 784)),
+            (2, Rect::new(1288, 8, right_width, 784)),
+        ])
+    };
+    assert_eq!([before, after], [frames(1264, 647), frames(647, 1264)]);
+}
+
 #[tokio::test]
 async fn docking_superseded_first_hide_does_not_claim_recovery_after_disk_failure() {
     let mut h = L4Harness::with_execution("config-version = 2", TargetProfile::MacOs, false, false);
