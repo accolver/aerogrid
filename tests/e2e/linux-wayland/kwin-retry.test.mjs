@@ -13,7 +13,7 @@ function fixture() {
     const root = {
         connected: true, bridgeId: 'one', daemonEpoch: 7, batchSerial: 0,
         pushFailCount: 0, inFlightBatch: '', pendingEvents: [{type: 'FullSnapshot'}],
-        trackedWindows: {}, snapshotMonitors: () => [],
+        trackedWindows: {}, lifetime: {live: true}, snapshotMonitors: () => [],
     };
     const pushCall = {call() { sent.push(this.arguments[0]); }};
     const pollCall = {call() {}};
@@ -22,7 +22,7 @@ function fixture() {
         reconnectTimer: {start() { this.running = true; }},
         disconnectRestoreTimer: {start() { this.running = true; }, stop() { this.running = false; }},
         modalFocusTimer: {stop() {}}, modalOverlay: {visible: true}};
-    for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'handlePollEnvelope', 'queueEvent', 'affectsGrab', 'pollFailed']) {
+    for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'handlePollEnvelope', 'executeCommand', 'queueEvent', 'affectsGrab', 'pollFailed']) {
         const source = qml.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n    \\}`))[0];
         root[name] = runInNewContext(`(${source})`, context);
     }
@@ -157,6 +157,25 @@ test('an old modal close cannot restore focus across snapshot capture', () => {
     root.startPoll();
     restore();
     assert.equal(context.KWin.Workspace.activeWindow, 'current');
+});
+
+test('queued modal and layout focus are inert after script destruction', () => {
+    const {root, context} = fixture();
+    const queued = [];
+    context.KWin = {Workspace: {activeWindow: 'current'}};
+    context.Qt.callLater = fn => queued.push(fn);
+    root.pendingModalToken = 0;
+    root.preModalWindow = {};
+    root.closeModalOverlay();
+    root.trackedWindows.tile = {};
+    root.pendingEvents = [];
+    root.executeCommand({type: 'HideAndFocus', focus: {internal_id: 'tile', focus_gen: 8}});
+    assert.equal(queued.length, 2);
+    root.lifetime.live = false;
+    context.root = null;
+    queued.forEach(fn => fn());
+    assert.equal(context.KWin.Workspace.activeWindow, 'current');
+    assert.deepEqual(root.pendingEvents, []);
 });
 
 test('epoch replacement retires modal input before capture and preserves a new grab', () => {
