@@ -12,6 +12,12 @@ function minimizeFixture() {
     const events = [];
     const later = [];
     const workspace = {desktops: [], activeWindow: null};
+    const modalOverlay = {visible: false};
+    const calls = [];
+    const cleanup = {};
+    for (const id of ['cleanupGetCompCall', 'cleanupNamesCall', 'cleanupUnregCall', 'cleanupFinishCall']) {
+        cleanup[id] = {call() { calls.push(id); }};
+    }
     const root = {
         trackedWindows: {}, windowSignals: {}, hiddenSavedFlags: {},
         lifetime: {live: true}, pendingEvents: events, snapshotFloor: 0, latestFocusGen: 0,
@@ -22,7 +28,7 @@ function minimizeFixture() {
             Qt: {callLater: fn => later.push(fn), rect: (x, y, width, height) => ({x, y, width, height}),
                 point: (x, y) => ({x, y})},
             roundRect: r => root.roundRect(r),
-            modalOverlay: {visible: false}, modalFocusTimer: {stop() {}}, eventBatchTimer: {start() {}}});
+            ...cleanup, modalOverlay, modalFocusTimer: {stop() {}}, eventBatchTimer: {start() {}}});
     }
     function track(internalId) {
         let minimized = false;
@@ -53,8 +59,273 @@ function minimizeFixture() {
     const focus = (internal_id, focus_gen, hides = []) =>
         root.executeCommand({type: 'HideAndFocus', hides, focus: {internal_id, focus_gen}});
     const receipts = () => events.filter(e => e.type === 'FocusApplied').map(e => [e.internal_id, e.focus_gen]);
-    return {root, track, hide, show, events, activations, workspace, focus, later, receipts};
+    return {root, track, hide, show, events, activations, workspace, focus, later, receipts,
+        modalOverlay, cleanup, calls};
 }
+
+test('RestoreAll retries only the refused window and reports both release generations', () => {
+    const {root, track, hide, events, workspace} = minimizeFixture();
+    workspace.desktops = ['first', 'second'];
+    const a = track('a');
+    const b = track('b');
+    hide('a', 'b');
+    b.refuse = true;
+    root.executeCommand({type: 'RestoreAll', token: 42});
+    assert.equal(root.wmActive, false);
+    const next = {desktops: ['second']};
+    root.pinWindowToDesktop0(next);
+    assert.deepEqual(next.desktops, ['second']);
+    assert.deepEqual(structuredClone(events.at(-1)), {
+        type: 'RestoreSummary', token: 42, restored: 1, failed: 1, releases: {a: 1},
+    });
+    assert.equal(a.minimized, false);
+    assert.equal(b.minimized, true);
+    assert.deepEqual(Object.keys(root.hiddenSavedFlags), ['b']);
+    b.refuse = false;
+    root.executeCommand({type: 'RestoreAll', token: 43});
+    assert.deepEqual(structuredClone(events.at(-1)), {
+        type: 'RestoreSummary', token: 43, restored: 1, failed: 0, releases: {a: 1, b: 1},
+    });
+    assert.equal(b.minimized, false);
+    assert.deepEqual(Object.keys(root.hiddenSavedFlags), []);
+});
+
+test('KWin reports native restoration only after visibility and saved flags read back', () => {
+    for (const fault of ['none', 'refuse', 'flags', 'user']) {
+        const {track, hide, show, events} = minimizeFixture();
+        const win = track('a');
+        if (fault === 'user') win.minimized = true;
+        else hide('a');
+        if (fault === 'refuse') win.refuse = true;
+        if (fault === 'flags') {
+            Object.defineProperty(win, 'skipSwitcher', {get: () => true, set() {}});
+        }
+        show('a');
+        const confirmed = () => events.some(e => e.type === 'FrameApplied' &&
+            e.internal_id === 'a' && e.tx_gen === 2 && e.restored_hide === 1);
+        assert.equal(confirmed(), fault === 'none', fault);
+        if (fault === 'flags') {
+            show('a');
+            assert.equal(confirmed(), false, 'a retry must not forget refused flags');
+        }
+    }
+});
+
+test('KWin remembers only the latest applied hide on the same registration', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const a = track('a');
+    hide('a');
+    root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+    const offer = tx_gen => root.executeCommand({type: 'ShowAndMove',
+        ops: [{internal_id: 'a', tx_gen, is_native_fullscreen: true, unhide: true}]});
+    offer(4);
+    offer(5);
+    assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true]);
+    root.disconnectWindow('a');
+    delete root.trackedWindows.a;
+    track('a');
+    offer(6);
+    assert.deepEqual(events.filter(e => e.restored_hide).map(e => [e.tx_gen, e.restored_hide]),
+        [[4, 3], [5, 3]]);
+});
+
+test('Plasma Quit cannot finish a stale restore after deactivation starts a new epoch', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const win = track('a');
+    hide('a');
+    root.daemonEpoch = 1;
+    Object.defineProperty(root, 'wmActive', {set(active) {
+        assert.equal(active, false);
+        root.daemonEpoch++;
+    }});
+    root.executeCommand({type: 'RestoreAll', token: 42});
+    assert.equal(win.minimized, true);
+    assert.equal(events.some(e => e.type === 'RestoreSummary'), false);
+});
+
+test('closing an old overlay preserves the replacement modal and cannot steal focus', () => {
+    for (const deferred of [false, true]) {
+        const {root, modalOverlay, workspace, later} = minimizeFixture();
+        root.connected = false;
+        root.pendingModalToken = 0;
+        root.preModalWindow = {};
+        const replacement = {};
+        function reconnect() {
+            root.connected = true;
+            root.preModalWindow = replacement;
+            root.modalBindings = ['new'];
+        }
+        if (!deferred) Object.defineProperty(modalOverlay, 'visible', {set: reconnect});
+        root.closeModalOverlay();
+        if (deferred) reconnect();
+        for (const fn of later) fn();
+        assert.equal(root.preModalWindow, replacement);
+        assert.deepEqual(root.modalBindings, ['new']);
+        assert.equal(workspace.activeWindow, null);
+    }
+});
+
+test('KWin disconnect cleanup stops issuing calls on a stale reply at every stage', () => {
+    for (const reset of ['connected', 'epoch', 'floor', 'destroy', 'none']) {
+        for (const stage of [0, 1, 2, 3]) {
+            const {root, cleanup, calls} = minimizeFixture();
+            root.connected = false;
+            root.daemonEpoch = 1;
+            root.startKGlobalAccelCleanup();
+            const chain = ['cleanupGetCompCall', 'cleanupNamesCall', 'cleanupUnregCall',
+                'cleanupUnregCall', 'cleanupFinishCall'];
+            for (const [i, id] of chain.entries()) {
+                assert.equal(calls[i], id);
+                if (stage === i) {
+                    if (reset === 'connected') root.connected = true;
+                    if (reset === 'epoch') root.daemonEpoch++;
+                    if (reset === 'floor') root.snapshotFloor++;
+                    if (reset === 'destroy') root.lifetime.live = false;
+                }
+                const signal = i === 2 ? 'onFailed' : 'onFinished';
+                const body = qml.split(`id: ${id}`)[1].split('\n    }')[0]
+                    .split(`${signal}: `)[1].split(/\n        on/)[0];
+                runInNewContext(`(${body})`, {root, ...cleanup})(i === 0 ? ['/component'] : [['a', 'b']]);
+                if (stage === i && reset !== 'none') {
+                    assert.equal(calls.length, i + 1, `${reset} at ${id}`);
+                    break;
+                }
+            }
+            if (reset !== 'destroy') assert.equal(root.cleanupInFlight, false);
+        }
+    }
+});
+
+test('KWin disconnect watchdog cannot clean up shortcuts or spend retries after reconnect', () => {
+    const source = qml.split('id: disconnectRestoreTimer')[1].match(/onTriggered: (\{[\s\S]*?\n        \})/)[1];
+    for (const reset of ['overlay', 'connected', 'floor', 'epoch', 'none']) {
+        const {root, track, hide, modalOverlay} = minimizeFixture();
+        const a = track('a');
+        const b = track('b');
+        hide('a', 'b');
+        root.connected = false;
+        root.daemonEpoch = 1;
+        root.recoveryAttempts = 1;
+        let cleanups = 0;
+        root.startKGlobalAccelCleanup = () => cleanups++;
+        if (reset === 'overlay') Object.defineProperty(modalOverlay, 'visible', {
+            set() { root.connected = true; },
+        });
+        a.afterWrite = () => {
+            if (reset === 'connected') {
+                root.connected = true;
+                root.recoveryAttempts = 0;
+            } else if (reset === 'epoch') root.daemonEpoch++;
+            else if (reset === 'floor') root.snapshotFloor++;
+        };
+        runInNewContext(`(() => ${source})()`, {root});
+        assert.equal(a.minimized, reset === 'overlay', reset);
+        assert.equal(b.minimized, reset !== 'none', reset);
+        if (reset === 'connected') {
+            assert.ok(root.hiddenSavedFlags.a);
+            assert.equal(a.skipTaskbar, true);
+        }
+        assert.equal(cleanups, reset === 'none' ? 1 : 0, reset);
+        assert.equal(root.recoveryAttempts, reset === 'connected' ? 0 : reset === 'none' ? 2 : 1, reset);
+    }
+});
+
+test('KWin stale recovery cannot release or certify a sibling re-hidden at the same generation', () => {
+    for (const reset of ['floor', 'epoch', 'both']) {
+        const {root, track, hide, events} = minimizeFixture();
+        const a = track('a'), b = track('b');
+        root.daemonEpoch = 1;
+        hide('a', 'b');
+        a.afterWrite = () => {
+            if (reset !== 'epoch') root.snapshotFloor++;
+            if (reset !== 'floor') root.daemonEpoch++;
+            for (const registration of Object.values(root.windowSignals)) registration.txGen = 0;
+            root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
+            hide('b');
+        };
+        root.executeCommand({type: 'RestoreAll', token: 42});
+        assert.equal(b.minimized, true, reset);
+        assert.equal(root.hiddenSavedFlags.b.hideGen, 1);
+        assert.equal(root.hiddenSavedFlags.b.epoch, root.daemonEpoch);
+        assert.equal(events.some(e => e.type === 'RestoreSummary'), false, reset);
+        root.executeCommand({type: 'RestoreAll', token: 43});
+        assert.equal(b.minimized, false);
+        assert.equal(events.at(-1).token, 43);
+        assert.equal(events.at(-1).releases.b, 1);
+    }
+});
+
+test('KWin shutdown repair cannot release a newer sibling hide', () => {
+    const {root, track, hide, show, events} = minimizeFixture();
+    const a = track('a'), b = track('b');
+    hide('a');
+    let blocked = true, skip = true;
+    Object.defineProperty(a, 'skipSwitcher', {
+        get() { return skip; },
+        set(value) {
+            if (blocked) throw Error('refused');
+            skip = value;
+            root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
+            root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'b', tx_gen: 3}]});
+        },
+    });
+    show('a');
+    blocked = false;
+    root.executeCommand({type: 'RestoreAll', token: 42});
+    assert.equal(b.minimized, true);
+    assert.equal(events.at(-1).failed, 1);
+    assert.deepEqual({...events.at(-1).releases}, {a: 1});
+});
+
+test('KWin new epoch during minimize cannot certify the old hide', () => {
+    const {root, track, hide, show, events} = minimizeFixture();
+    const a = track('a');
+    root.daemonEpoch = 1;
+    a.afterWrite = minimized => {
+        if (!minimized) return;
+        root.snapshotFloor++;
+        root.daemonEpoch++;
+    };
+    hide('a');
+    show('a');
+    assert.equal(events.some(e => e.type === 'WindowHidden' || e.restored_hide), false);
+});
+
+test('KWin epoch replacement during a setter fences sibling commands and deferred focus', () => {
+    const {root, track, workspace, later} = minimizeFixture();
+    const a = track('a'), b = track('b');
+    track('c');
+    a.afterWrite = () => root.handlePollEnvelope({daemon_epoch: 2, commands: []});
+    root.handlePollEnvelope({daemon_epoch: 1, commands: [
+        {type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 1}],
+            focus: {internal_id: 'c', focus_gen: 1}},
+        {type: 'HideAndFocus', hides: [{internal_id: 'b', tx_gen: 1}]},
+    ]});
+    later.forEach(fn => fn());
+    assert.equal(root.daemonEpoch, 2);
+    assert.equal(b.minimized, false);
+    assert.equal(workspace.activeWindow, null);
+    assert.equal(root.pendingEvents.some(e => e.type === 'WindowHidden' || e.type === 'FocusApplied'), false);
+});
+
+test('KWin repair retries skip flags without consuming user minimization', () => {
+    const {root, track, hide, show, events} = minimizeFixture();
+    const a = track('a');
+    hide('a');
+    let blocked = true, skip = true;
+    Object.defineProperty(a, 'skipSwitcher', {
+        get() { return skip; },
+        set(value) { if (blocked) throw Error('refused'); skip = value; },
+    });
+    show('a');
+    assert.equal(a.minimized, false);
+    a.minimized = true;
+    blocked = false;
+    root.restoreAllHiddenSync();
+    assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager],
+        [true, false, false, true]);
+    assert.equal(events.some(e => e.restored_hide), false);
+});
 
 test('KWin priority changes only primary, preserving screen order and older API fallback', () => {
     const {root, workspace} = minimizeFixture();
@@ -173,12 +444,13 @@ test('KWin owned restore ignores duplicate signals without swallowing nested ext
 });
 
 test('KWin delayed hide notification cannot consume a later external unminimize', () => {
-    const {track, hide, show, events, activations} = minimizeFixture();
+    const {root, track, hide, show, events, activations} = minimizeFixture();
     const a = track('a');
     a.delay = true;
     hide('a');
     show('a');
-    hide('a');
+    root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+    assert.equal(a.minimized, true);
     a.delay = false;
     a.minimized = false;
     a.minimizedChanged.emit();
@@ -232,15 +504,21 @@ test('KWin nested user minimize during show or recovery survives subsequent rest
 
 test('KWin failed recovery restores manual access and keeps unresolved evidence through retry', () => {
     for (const fault of ['refuse', 'fail']) {
-        const {root, track, hide, events, activations} = minimizeFixture();
+        const {root, track, hide, events, activations, workspace} = minimizeFixture();
+        workspace.desktops = ['first', 'second'];
         const a = track('a'), b = track('b');
         hide('a', 'b');
         a[fault] = true;
         const saved = root.hiddenSavedFlags.a;
         for (const token of [41, 42]) {
             root.executeCommand({type: 'RestoreAll', token});
-            assert.deepEqual({...events.at(-1)}, {
+            assert.equal(root.wmActive, false, 'Quit must release desktop pinning');
+            const next = {desktops: ['second']};
+            root.pinWindowToDesktop0(next);
+            assert.deepEqual(next.desktops, ['second']);
+            assert.deepEqual(structuredClone(events.at(-1)), {
                 type: 'RestoreSummary', token, restored: token === 41 ? 1 : 0, failed: 1,
+                releases: {b: 1},
             });
             assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true]);
             assert.equal(a.minimized, true);
@@ -250,8 +528,9 @@ test('KWin failed recovery restores manual access and keeps unresolved evidence 
         a[fault] = false;
         if (fault === 'refuse') a.minimized = false;
         root.executeCommand({type: 'RestoreAll', token: 43});
-        assert.deepEqual({...events.at(-1)}, {
+        assert.deepEqual(structuredClone(events.at(-1)), {
             type: 'RestoreSummary', token: 43, restored: fault === 'refuse' ? 0 : 1, failed: 0,
+            releases: {a: 1, b: 1},
         });
         assert.deepEqual(activations(), fault === 'refuse' ? ['a'] : []);
         assert.equal(a.minimized, false);
@@ -270,10 +549,11 @@ test('KWin recovery cannot restore a successor installed while processing an ear
         delete root.trackedWindows.b;
         delete root.hiddenSavedFlags.b;
         successor = track('b');
+        root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
         hide('b');
     };
     root.executeCommand({type: 'RestoreAll', token: 44});
-    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 44, restored: 1, failed: 1});
+    assert.deepEqual(structuredClone(events.at(-1)), {type: 'RestoreSummary', token: 44, restored: 1, failed: 1, releases: {a: 1}});
     assert.equal(successor.minimized, true);
     assert.equal(successor.skipTaskbar, true);
     assert.equal(root.hiddenSavedFlags.b.skipTaskbar, false);
@@ -292,11 +572,12 @@ test('KWin failed recovery cannot overwrite a newer hide during manual flag rest
             taskbar = value;
             if (!once) return;
             once = false;
+            root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
             root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
         },
     });
     root.executeCommand({type: 'RestoreAll', token: 45});
-    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 45, restored: 0, failed: 1});
+    assert.deepEqual(structuredClone(events.at(-1)), {type: 'RestoreSummary', token: 45, restored: 0, failed: 1, releases: {}});
     assert.equal(root.windowSignals.a.txGen, 3);
     assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [true, true, true]);
     a.refuse = false;
@@ -315,18 +596,19 @@ test('KWin newer show during successful recovery keeps its generation and finish
         set(value) {
             taskbar = value;
             if (!value) root.executeCommand({type: 'ShowAndMove', ops: [
-                {internal_id: 'a', tx_gen: next, is_native_fullscreen: true},
+                {internal_id: 'a', tx_gen: next, unhide: true, is_native_fullscreen: true},
             ]});
         },
     });
     root.executeCommand({type: 'RestoreAll', token: 46});
     assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false, false]);
     assert.equal(root.windowSignals.a.txGen, 2);
-    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 46, restored: 1, failed: 0});
+    assert.deepEqual(structuredClone(events.at(-1)), {type: 'RestoreSummary', token: 46, restored: 1, failed: 0, releases: {a: 1}});
     next = 5;
+    root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
     root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
     events.length = 0;
-    root.executeCommand({type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 4, is_native_fullscreen: true}]});
+    root.executeCommand({type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 4, unhide: true, is_native_fullscreen: true}]});
     assert.deepEqual(events.filter(e => e.type === 'FrameApplied').map(e => e.tx_gen), [5]);
     assert.equal(root.windowSignals.a.txGen, 5);
 });
@@ -503,7 +785,7 @@ function fixture() {
         reconnectTimer: {start() { this.running = true; }},
         disconnectRestoreTimer: {start() { this.running = true; }, stop() { this.running = false; }},
         modalFocusTimer: {stop() {}}, modalOverlay: {visible: true}};
-    for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'handlePollEnvelope', 'executeCommand',
+    for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'recoveryFence', 'verifiedRelease', 'handlePollEnvelope', 'executeCommand',
         'applyShowMove', 'crossOutputStage', 'outputForFrame', 'queueEvent', 'affectsGrab', 'pollFailed']) {
         const source = qml.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n    \\}`))[0];
         root[name] = runInNewContext(`(${source})`, context);
@@ -547,6 +829,24 @@ for (const setter of ['setMaximize', 'desktops', 'tile', 'frameGeometry']) {
         assert.equal(a.minimized, false);
     });
 }
+
+test('KWin reentrant sibling restore reports the original hide only for the winning show', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const a = track('a');
+    const b = track('b');
+    hide('b');
+    const restore = tx_gen => ({internal_id: 'b', tx_gen, unhide: true, is_native_fullscreen: true});
+    a.moveable = a.resizeable = true;
+    a.setMaximize = () => root.executeCommand({type: 'ShowAndMove', ops: [restore(3)]});
+    root.executeCommand({type: 'ShowAndMove', ops: [
+        {internal_id: 'a', tx_gen: 2, target_rect: {x: 10, y: 20, width: 400, height: 300}},
+        restore(2),
+    ]});
+    assert.equal(root.windowSignals.b.txGen, 3);
+    assert.deepEqual([b.minimized, b.skipTaskbar, b.skipSwitcher, b.skipPager], [false, false, false, true]);
+    assert.deepEqual(events.filter(e => e.type === 'FrameApplied' && e.internal_id === 'b')
+        .map(e => [e.tx_gen, e.restored_hide]), [[3, 1]]);
+});
 
 test('KWin unmaximize cannot let a stale sibling move undo a newer hide', () => {
     const {root, track, events} = minimizeFixture();
@@ -672,6 +972,16 @@ test('buffered geometry retains its capture generation across two moves and rese
     root.startPoll();
     win.frameGeometryChanged.emit();
     assert.deepEqual(tags(), [0]);
+});
+
+test('a superseded poll cannot replenish the recovery budget', () => {
+    const {root} = fixture();
+    root.startPoll();
+    root.recoveryAttempts = 2;
+    root.pollFinished([JSON.stringify({daemon_epoch: 7, seq: 2, commands: [],
+        superseded: true, resync_required: false})]);
+    assert.equal(root.recoveryAttempts, 2);
+    assert.equal(root.connected, false);
 });
 
 test('only a valid poll reply releases events behind the snapshot floor', () => {
@@ -816,6 +1126,17 @@ test('queued modal and layout focus are inert after script destruction', () => {
     queued.forEach(fn => fn());
     assert.equal(context.KWin.Workspace.activeWindow, 'current');
     assert.deepEqual(root.pendingEvents, []);
+});
+
+test('epoch replacement discards unsent native receipts but retains window events', () => {
+    const {root, sent} = fixture();
+    root.pendingEvents = [];
+    for (const type of ['FrameApplied', 'WindowHidden', 'RestoreSummary', 'FocusApplied']) {
+        root.queueEvent({type, token: 42, restored_hide: 1});
+    }
+    root.queueEvent({type: 'WindowDestroyed', internal_id: 'a'});
+    root.handlePollEnvelope({daemon_epoch: 8, seq: 1});
+    assert.deepEqual(JSON.parse(sent[0]).events, [{type: 'WindowDestroyed', internal_id: 'a'}]);
 });
 
 test('epoch replacement retires modal input before capture and preserves a new grab', () => {
@@ -980,6 +1301,124 @@ function stagingFixture(customScreens) {
     };
 }
 
+for (const fault of ['show', 'minimize']) {
+    test(`KWin repair completes across a nested ${fault} without moving dirty frames`, () => {
+        const fx = stagingFixture();
+        const a = fx.managed('a');
+        a.skipPager = false;
+        fx.hide('a');
+        a.onSkipTaskbar = () => { throw Error('interrupted'); };
+        fx.show('a');
+        fx.resetTrace(a);
+        const move = tx_gen => fx.move([{internal_id: 'a', tx_gen, unhide: true, target_rect: T_RED}]);
+        a.onSkipSwitcher = () => {
+            if (fault === 'show') move(4);
+            else {
+                a.delay = true;
+                a.minimized = true;
+            }
+        };
+        move(3);
+        assert.deepEqual(a.writes, []);
+        assert.deepEqual(fx.applied('a'), []);
+        assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false]);
+        assert.equal(fx.root.outstandingRestores(), 0);
+        assert.deepEqual(fx.events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized),
+            fault === 'minimize' ? [true] : []);
+    });
+}
+
+test('KWin movement permission cannot strand an owned release', () => {
+    for (const fault of ['alreadyFullscreen', 'fullScreen', 'moveable', 'resizeable', 'move', 'resize']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a');
+        fx.hide('a');
+        if (fault === 'alreadyFullscreen') a.fullScreen = true;
+        else a.onMinimized = () => { a[fault] = !a[fault]; };
+        fx.move([{internal_id: 'a', tx_gen: 2, unhide: true, target_rect: T_RED}]);
+        assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher], [false, false, false], fault);
+        assert.equal(fx.root.outstandingRestores(), 0, fault);
+        assert.deepEqual(a.writes, [], fault);
+        assert.deepEqual(fx.applied('a'), [], fault);
+    }
+});
+
+test('KWin hide batches cannot outlive recovery or supersede a same-generation sibling move', () => {
+    for (const fault of ['restore', 'disable', 'sibling']) {
+        const fx = stagingFixture();
+        const a = fx.managed('a'), b = fx.managed('b');
+        a.onMinimized = value => {
+            if (!value) return;
+            if (fault === 'restore') fx.root.executeCommand({type: 'RestoreAll', token: 19});
+            if (fault === 'disable') fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+            if (fault === 'sibling') fx.move([{internal_id: 'b', tx_gen: 1, target_rect: T_RED}]);
+        };
+        fx.hide('a', 'b');
+        assert.equal(b.minimized, false, fault);
+        assert.equal(fx.root.hiddenSavedFlags.b, undefined, fault);
+        assert.deepEqual(fx.events.filter(e => e.type === 'WindowHidden').map(e => e.internal_id),
+            fault === 'sibling' ? ['a'] : [], fault);
+    }
+});
+
+test('KWin disabled ordinary move cannot release an owned hide', () => {
+    const fx = stagingFixture();
+    const a = fx.managed('a');
+    fx.hide('a');
+    fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+    fx.resetTrace(a);
+    fx.move([{internal_id: 'a', tx_gen: 2, unhide: false, target_rect: T_RED}]);
+    assert.equal(a.minimized, true);
+    assert.deepEqual(a.trace, []);
+    assert.deepEqual(fx.applied('a'), []);
+});
+
+test('KWin disabled bridge rejects stale hide commands after terminal restore', () => {
+    const fx = stagingFixture();
+    const a = fx.managed('a');
+    fx.root.executeCommand({type: 'RestoreAll', token: 18});
+    fx.resetTrace(a);
+    fx.hide('a');
+    assert.deepEqual(a.trace, []);
+    assert.equal(fx.root.outstandingRestores(), 0);
+});
+
+test('KWin interrupted flag repair cannot start a cross-output move or certify release', () => {
+    const fx = stagingFixture();
+    const a = fx.managed('a');
+    fx.hide('a');
+    a.onSkipTaskbar = () => { throw Error('interrupted'); };
+    fx.move([{internal_id: 'a', tx_gen: 2, unhide: true, target_rect: T_RED}]);
+    assert.deepEqual(a.writes, []);
+    assert.deepEqual(fx.applied('a'), []);
+    assert.equal(fx.root.hiddenSavedFlags.a, undefined);
+    a.onSkipTaskbar = null;
+    fx.move([{internal_id: 'a', tx_gen: 3, unhide: true, target_rect: T_RED}]);
+    assert.deepEqual(a.writes, [P_RED, T_RED]);
+    assert.deepEqual(fx.applied('a').map(e => [e.tx_gen, e.restored_hide]), [[3, 1]]);
+});
+
+test('KWin cross-output release stops at epoch replacement and disabled proof never repositions', () => {
+    for (const replace of [true, false]) {
+        const fx = stagingFixture();
+        const a = fx.managed('a');
+        fx.root.daemonEpoch = 7;
+        fx.hide('a');
+        if (replace) a.afterFrameWrite = () => { fx.root.daemonEpoch++; };
+        fx.move([{internal_id: 'a', tx_gen: 2, unhide: true, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, replace ? [P_RED] : [P_RED, T_RED]);
+        assert.deepEqual(fx.applied('a').map(e => e.restored_hide), replace ? [] : [1]);
+        fx.resetTrace(a);
+        fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: false});
+        fx.move([{internal_id: 'a', tx_gen: 3, unhide: true, target_rect: F_RED}]);
+        assert.deepEqual(a.trace, []);
+        assert.deepEqual(fx.applied('a'), [{
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 3, observed_rect: replace ? P_RED : T_RED,
+            ...(replace ? {} : {restored_hide: 1}),
+        }]);
+    }
+});
+
 test('KWin cross-output staging centers oversized, fractional and negative frames without hitting a third output', () => {
     // Canonical #242 red case with a third output below secondary, hidden restore, and post-unmaximize F.
     {
@@ -1001,7 +1440,7 @@ test('KWin cross-output staging centers oversized, fractional and negative frame
         assert.ok(fx.screenAtCalls.length >= 2);
         assert.equal(fx.screenAtCalls.some(pt => containsPoint(below.geometry, pt)), false);
         assert.deepEqual(fx.applied('a'), [{
-            type: 'FrameApplied', internal_id: 'a', tx_gen: 5, observed_rect: T_RED,
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 5, restored_hide: 1, observed_rect: T_RED,
         }]);
         assert.equal(fx.activeWrites(), 0);
     }
@@ -1106,7 +1545,7 @@ test('KWin staging eligibility disqualifies same output, unchanged size or posit
         assert.equal(a.trace.some(step => step === 'tile' || step.startsWith('setMaximize')), false);
         assert.equal(a.minimized, false);
         assert.deepEqual(fx.applied('a'), [{
-            type: 'FrameApplied', internal_id: 'a', tx_gen: 4, observed_rect: F_RED,
+            type: 'FrameApplied', internal_id: 'a', tx_gen: 4, restored_hide: 1, observed_rect: F_RED,
         }]);
     }
     // Preserved move-only path (moveable && !resizeable) and immovable window (!moveable).
@@ -1539,6 +1978,7 @@ test('KWin same-generation nested show and hide invalidate outer attempts withou
             assert.deepEqual(a.frameGeometry, nestedTarget, `${initialGen}:${boundary}`);
             assert.deepEqual(fx.applied('a'), [{
                 type: 'FrameApplied', internal_id: 'a', tx_gen: 5, observed_rect: nestedTarget,
+                ...(['restore', 'skipTaskbar'].includes(boundary) ? {restored_hide: initialGen || 1} : {}),
             }], `${initialGen}:${boundary}`);
             if (boundary === 'P') {
                 assert.ok(fx.observed('a').some(e => e.tx_gen === 5 && e.rect.x === P_RED.x && e.rect.y === P_RED.y),
@@ -1638,7 +2078,11 @@ for (const boundary of ['refused', 'restore', 'sibling']) {
         target.skipPager = false;
         fx.hide(...(target === a ? ['a'] : ['a', 'b']));
         fx.resetTrace(a, target);
-        const replay = value => { if (!value) fx.hide(target.internalId); };
+        const replay = value => {
+            if (value) return;
+            fx.root.executeCommand({type: 'UpdateRuntimeConfig', wm_active: true});
+            fx.hide(target.internalId);
+        };
         if (boundary === 'refused') {
             a.refuse = true;
             a.onSkipTaskbar = replay;
@@ -1789,6 +2233,7 @@ test('KWin authority fences (focusFence, snapshotFloor, teardown, newer show/hid
                 assert.deepEqual(a.frameGeometry, newerTarget, tag);
                 assert.deepEqual(fx.applied('a'), [{
                     type: 'FrameApplied', internal_id: 'a', tx_gen: 6, observed_rect: newerTarget,
+                    ...(boundary === 'restore' || boundary.startsWith('skip') ? {restored_hide: 1} : {}),
                 }], tag);
             } else {
                 assert.equal(a.minimized, true, tag);

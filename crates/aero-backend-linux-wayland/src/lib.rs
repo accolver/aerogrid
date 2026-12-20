@@ -72,6 +72,7 @@ pub const fn gnome_capabilities() -> BackendCapabilities {
 #[must_use]
 pub const fn kde_capabilities(modal_overlay: bool) -> BackendCapabilities {
     let base = BackendCapabilities::DYNAMIC_HOTKEY_RELOAD
+        .union(BackendCapabilities::KWIN_SHOW_RECEIPTS)
         .union(BackendCapabilities::ASYNC_CONFIGURE)
         .union(BackendCapabilities::NATIVE_FULLSCREEN)
         .union(BackendCapabilities::NATIVE_MINIMIZE)
