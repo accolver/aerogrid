@@ -15,6 +15,8 @@ python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium targe
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source multi
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source direct
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source early-held
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source late-press
 ```
 
 ## Hosted smoke (#85)
@@ -171,8 +173,8 @@ title, focus and exact 1920×1080 frame. Ctrl+W must yield exit status zero,
 an empty managed list and no visible InputOutput root children, including
 override-redirect popups. The WM's InputOnly focus window is allowed.
 
-Chrome then runs `multi`, `single` and `direct` once each, even after an
-earlier failure. All four browser steps are required and use separate displays,
+Chrome then runs `multi`, `single`, `direct`, `early-held` and `late-press`
+once each, even after an earlier failure. All six browser steps are required and use separate displays,
 buses, homes, profiles and WM processes. Host caches may be warm; these merges do not verify
 cold tab selection. To reproduce the original ordering, run multi first
 on a fresh runner without the adoption step.
@@ -228,17 +230,46 @@ confirmed held press (including the 80 ms XTEST delay), not browser readiness.
 This checks the pointer's XID but cannot independently prove a tab hit.
 Compare with `single` on the same revision. A difference may reflect timing
 or source interaction, but does not identify who initiated a native move.
-Hosted `direct` runs last, with potentially warm host caches. To investigate
+Hosted `direct` runs after `single`, with potentially warm host caches. To investigate
 cold-start effects, run `direct` first on a fresh runner.
 
-The other two modes click the document tab while a spare is selected.
+On [Chrome 158.0.8127.88 at `6cbd2c2`](https://github.com/accolver/aerogrid/actions/runs/50614331237/job/156177567165),
+`single` and `multi` passed. `direct` confirmed the held press 82 ms after
+detachment verification. The first observed root event was `_NET_WM_MOVERESIZE`
+for 6291554 at (1422,21), direction 8, eight pixels left of the press.
+Configure events tracked the drag. The source retained the document and focus
+at x=0, A moved to x=1280, and B stayed at x=640. This proves a native move
+and swap, not Chrome's internal hit-test result. A tab can be outside its
+[hit-test container](https://github.com/chromium/chromium/blob/158.0.8127.88/chrome/browser/ui/views/tabs/tab_container.cc#L1643-L1654)
+during [drag-end animation](https://github.com/chromium/chromium/blob/158.0.8127.88/chrome/browser/ui/views/tabs/tab_strip.cc#L749-L776).
+
+Both timing controls omit the spare, like `direct`. XTEST delays are relative:
+
+| Mode | Press delay | Delay to first motion after press | Scheduled first motion |
+| --- | ---: | ---: | ---: |
+| `direct` | 80 ms | 16 ms | 96 ms |
+| `early-held` | 80 ms | 240 ms | 320 ms |
+| `late-press` | 320 ms | 0 ms | 320 ms |
+
+Both controls then move another five 4 px steps left at 16 ms intervals,
+finishing the first leg at nominal 400 ms, and follow the same path to A.
+The schedule starts after source targeting. Logged elapsed times start at
+verified detachment and end at held-pointer checks after press and first leg.
+They include setup, X round trips and scheduling; they are not input delivery
+timestamps, time since the original release, or animation completion signals.
+An early-held swap with a late-press merge supports a press-time effect;
+two merges suggest motion timing may matter. Neither result isolates the
+browser's internal state or rules out run-to-run variation. Each run must
+merge on its first gesture. No control substitutes for a failed `direct`.
+
+The two preflight modes click the document tab while a spare is selected.
 Default `--merge-source single` closes the spare before the drag and still
 requires A to gain focus and the document with no intervening focus command.
 `--merge-source multi` leaves the spare open. Before cleanup it requires the
 same three windows at their original frames, the document on A and the
 spare title on the original source. It records whether A or the source has
 focus, explicitly visits A and the source, then closes only the verified
-spare. All three must pass the original split, title round trip and recovery checks.
+spare. All five must pass the original split, title round trip and recovery checks.
 
 The observer logs root `_NET_WM_MOVERESIZE` messages (x, y, direction,
 button, source; direction 8 = move, 11 = cancel) alongside native frame

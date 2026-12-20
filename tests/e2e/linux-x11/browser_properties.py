@@ -21,6 +21,48 @@ import browser
 from browser import isolate, property_snapshot
 
 
+class MergeTiming(unittest.TestCase):
+    def test_controls_deliver_same_held_path(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.callback(os.chdir, Path.cwd())
+            stack.callback(os.environ.update, os.environ.copy())
+            stack.callback(os.environ.clear)
+            x = isolate(stack, Path(directory))
+            root = x.screen().root
+            root.change_attributes(event_mask=X.ButtonPressMask | X.Button1MotionMask |
+                                   X.ButtonReleaseMask)
+            for mode in ("early-held", "late-press"):
+                with self.subTest(mode=mode):
+                    xtest.fake_input(x, X.MotionNotify, x=1430, y=21)
+                    for request in browser.merge_start(mode, 1430, 21):
+                        xtest.fake_input(x, **request)
+                    xtest.fake_input(x, X.ButtonRelease, 1)
+                    x.sync()
+                    events = [x.next_event() for _ in range(x.pending_events())]
+                    self.assertEqual([(e.type, e.root_x, e.root_y, e.state) for e in events], [
+                        (X.ButtonPress, 1430, 21, 0),
+                        *((X.MotionNotify, x_pos, 21, X.Button1Mask)
+                          for x_pos in range(1426, 1405, -4)),
+                        (X.ButtonRelease, 1406, 21, X.Button1Mask),
+                    ])
+
+    def test_matched_motion_after_different_presses(self):
+        # Check the XTEST requests, not elapsed time on a loaded runner.
+        for mode, press_ms, first_motion_ms in (
+                ("direct", 80, 96), ("single", 80, 96), ("multi", 80, 96),
+                ("early-held", 80, 320), ("late-press", 320, 320)):
+            with self.subTest(mode=mode):
+                press, *motions = browser.merge_start(mode, 1430, 21)
+                self.assertEqual(press, dict(event_type=X.ButtonPress, detail=1, time=press_ms))
+                self.assertEqual(len(motions), 6)
+                elapsed = press["time"]
+                for i, motion in enumerate(motions):
+                    elapsed += motion["time"]
+                    self.assertEqual(elapsed, first_motion_ms + i * 16)
+                    self.assertEqual((motion["event_type"], motion["x"], motion["y"]),
+                                     (X.MotionNotify, 1426 - i * 4, 21))
+
+
 class StartupReadiness(unittest.TestCase):
     def test_partial_line_deadline(self):
         # Keep stdout open even after a second fragment. The child's alarm

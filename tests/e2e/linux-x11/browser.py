@@ -408,6 +408,21 @@ def wait_for_b(stage, probe, wal, daemon, targets, **options):
         raise
 
 
+def merge_motion(sx, sy, ex, ey, steps, first_delay=16):
+    for i in range(1, steps + 1):
+        yield dict(event_type=X.MotionNotify, x=sx + (ex - sx) * i // steps,
+                   y=sy + (ey - sy) * i // steps, time=first_delay if i == 1 else 16)
+
+
+def merge_start(mode, sx, sy):
+    # XTEST delays are relative. Move the same 240 ms across the press,
+    # not across the first motion or any later point of the trajectory.
+    press = 320 if mode == "late-press" else 80
+    first_motion = 320 if mode in ("early-held", "late-press") else 96
+    yield dict(event_type=X.ButtonPress, detail=1, time=press)
+    yield from merge_motion(sx, sy, sx - 24, sy, 6, first_motion - press)
+
+
 def exercise(stack, args, home, x):
     cfg = home / ".aerospace.toml"
     cfg.write_text("""config-version = 2
@@ -781,9 +796,8 @@ alt-shift-2 = 'move-node-to-workspace 2'
             return (prop(tab, "_AEROGRID_WINDOW_LIFETIME") == token
                     and prop(tab, "_NET_WM_PID") == [first.pid] and visible(tab))
 
-        # Reproduce #96 before any spare-tab interaction or extra settling.
-        # The other modes independently prove the narrow source tab hit.
-        if args.merge_source != "direct":
+        # Only the preflight modes interact with a spare before drag-back.
+        if args.merge_source in ("single", "multi"):
             key("Control_L", "t")
             spare = wait("source spare tab", lambda: focused(tab) and (name := title(tab))
                          and name != nonce and name, samples=6)
@@ -813,27 +827,31 @@ alt-shift-2 = 'move-node-to-workspace 2'
             x.next_event()
         xtest.fake_input(x, X.MotionNotify, x=sx, y=sy)
         pointer_at(sx, sy, target=tab)
-        xtest.fake_input(x, X.ButtonPress, 1, time=80)
+        press, *initial = merge_start(args.merge_source, sx, sy)
+        xtest.fake_input(x, **press)
         try:
             pointer_at(sx, sy, held=True)
-            print("detached verification to held press ms", round(1000 * (time.monotonic() - detached_at)))
+            held_ms = round(1000 * (time.monotonic() - detached_at))
             # The control may be between these tiles. Cross below the tab
             # strips and only approach the original browser's strip from below.
-            def move(ex, ey, steps):
+            def move(motions):
                 nonlocal sx, sy
-                for i in range(1, steps + 1):
-                    xtest.fake_input(x, X.MotionNotify, x=sx + (ex - sx) * i // steps,
-                                     y=sy + (ey - sy) * i // steps, time=16)
-                pointer_at(ex, ey, held=True)
-                sx, sy = ex, ey
+                for motion in motions:
+                    xtest.fake_input(x, **motion)
+                    sx, sy = motion["x"], motion["y"]
+                pointer_at(sx, sy, held=True)
+                elapsed = round(1000 * (time.monotonic() - detached_at))
                 print("merge held", sx, sy, "A frame", frame(a), "clients", [w.id for w in clients()])
+                return elapsed
 
-            move(sx - 24, sy, 6)
-            move(sx, 160, 16)
+            leg_ms = move(initial)
+            print("detached verification to held press ms", held_ms,
+                  "first leg complete ms", leg_ms)
+            move(merge_motion(sx, sy, sx, 160, 16))
             # Chrome can provision a fourth tile during multi-tab extraction.
-            move(frame(a)[0] + 210, 160, 64)
+            move(merge_motion(sx, sy, frame(a)[0] + 210, 160, 64))
             live = frame(a)
-            move(live[0] + 210, live[1] + 21, 24)
+            move(merge_motion(sx, sy, live[0] + 210, live[1] + 21, 24))
         finally:
             xtest.fake_input(x, X.ButtonRelease, 1)
             x.sync()
@@ -947,7 +965,8 @@ if __name__ == "__main__":
                         help="require Chromium renderer isolation in a private PID namespace")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--adoption-only", action="store_true")
-    scenario.add_argument("--merge-source", choices=("single", "multi", "direct"), default="single")
+    scenario.add_argument("--merge-source", default="single",
+                          choices=("single", "multi", "direct", "early-held", "late-press"))
     options = parser.parse_args()
     if options.require_renderer_sandbox and options.browser != "chromium":
         parser.error("renderer sandbox check requires Chromium")

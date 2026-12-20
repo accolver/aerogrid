@@ -16,7 +16,7 @@ permissions: {}
 jobs:
   chrome:
     runs-on: ubuntu-24.04
-    timeout-minutes: 19
+    timeout-minutes: 23
     permissions:
       contents: read
     steps:
@@ -61,7 +61,19 @@ jobs:
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
             /opt/google/chrome/chrome target/debug/aerospaced --merge-source direct
-      - name: Verify X11 property snapshots during title changes
+      - name: Early press held stationary until matched drag motion
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source early-held
+      - name: Late press immediately before matched drag motion
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source late-press
+      - name: Verify X11 property snapshots and merge timing
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 1
         run: /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_properties.py
