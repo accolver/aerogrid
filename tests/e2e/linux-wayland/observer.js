@@ -1,5 +1,6 @@
 // Test-only GNOME extension: independent observations, no AeroGrid protocol access.
 import GLib from 'gi://GLib';
+import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {VirtualInput} from './virtual-input.js';
@@ -15,8 +16,15 @@ export default class Observer extends Extension {
             this.input = new VirtualInput();
         const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'frames.json']);
         this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            // The first gesture frame enables the bridge. Hiding the overview
+            // during startup can strand Shell's reactive cover above the tiles.
+            const starting = this.input && seq === 0;
+            if (starting && Main.layoutManager._startingUp)
+                return GLib.SOURCE_CONTINUE;
             if (Main.overview.visible)
                 Main.overview.hide();
+            if (starting && (Main.overview.visible || Main.actionMode !== Shell.ActionMode.NORMAL))
+                return GLib.SOURCE_CONTINUE;
             const ws = global.workspace_manager.get_workspace_by_index(0);
             if (GLib.getenv('AEROGRID_MINIMIZE_REFRESH') === '1') {
                 for (const action of ['minimize', 'unminimize']) {
