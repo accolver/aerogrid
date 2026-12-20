@@ -182,6 +182,21 @@ This directory provides reproducible headless verification for `aero-backend-lin
    advance during cleanup. The ring retains separate reconnect, close, disable
    and WAL warning summaries. Only the warning class and sequence are included.
 
+   For Qt initial adoption (#274), `failure.json` also freezes `native.area`
+   and `adoption` before diagnostic queries. The separate 64-event history
+   records `created` (initial frame), `destroyed`, `target` (batch receipt),
+   `readback` (immediate `FrameApplied`
+   attempt), `geometry` (actual `WindowGeometryObserved` attempt), and focus
+   events. Rectangles are `[x,y,width,height]`. Match by stream, native ID and
+   `tx` (targets and readbacks only). `focus` and `focus-attempt` use a
+   separate focus generation. Desktop focus omits `id`. Compare monotonic `us` across histories;
+   `order` is local to each ring. This does not establish daemon receipt.
+   Check `sameSample` (observer sequence), `bridgeAligned` (re-hide order),
+   `dropped`, `errors` and `flushErrors` before interpreting a missing event.
+   The Qt heartbeat updates every sample even when the bridge is quiet.
+   `AEROGRID_GNOME_TRACE=keep` also retains `adoption-live.json` on success
+   in the specified diagnostics directory; cleanup can advance this file.
+
    Compare `hide` and `show` receipts by `id`, `tx` and `unhide`; compare their
    immediate `-result` states with Mutter `notify`, `pending`, `owned` and
    independent native frames. `focus` uses its own generation. An `-attempt`
@@ -296,12 +311,15 @@ This directory provides reproducible headless verification for `aero-backend-lin
    and the still-published two-entry original must retain their inodes and bytes
    through disconnect recovery. A missing rename or unrelated write fails the run.
 
-   The opt-in GTK shortcut check (#30) verifies Ctrl+Alt+Shift+9 through
+   The opt-in GTK shortcut check (#30, #269) verifies Ctrl+Alt+Shift+9 through
    KGlobalAccel `shortcutKeys` and calls `invokeShortcut` on the private
    virtual KWin's verified bus connection before and after script replacement.
    Each invocation must switch to workspace 2 with a fresh subscriber event,
    exact native frames, focus and visibility checks, and both WAL entries.
-   This tests service dispatch, not physical key recognition or #32 latency.
+   It then kills the daemon and requires the old action to lose its keys
+   before restart. The replacement daemon must register a distinct action
+   and switch workspaces on invocation. This tests service dispatch, not
+   physical key recognition or #32 latency.
 
    The KDE job also runs the priority regression (#237) with KWin 6.3.6, `kscreen-doctor`
    (`libkscreen-bin` on Debian), Qt 6 Wayland and the GTK fixture dependencies.
