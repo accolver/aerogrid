@@ -221,8 +221,11 @@ Item {
         repeat: false
         onTriggered: {
             if (!root.connected) {
+                const sameSession = root.recoveryFence();
                 root.restoreAllHiddenSync();
+                if (!sameSession() || root.connected) return;
                 root.startKGlobalAccelCleanup();
+                if (!sameSession() || root.connected) return;
                 root.recoveryAttempts++;
                 if (root.recoveryAttempts < 3 && root.outstandingRestores()) {
                     disconnectRestoreTimer.restart();

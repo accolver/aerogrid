@@ -94,6 +94,31 @@ test('KWin remembers only the latest applied hide on the same registration', () 
         [[4, 3], [5, 3]]);
 });
 
+test('KWin disconnect watchdog cannot clean up shortcuts or spend retries after reconnect', () => {
+    const source = qml.split('id: disconnectRestoreTimer')[1].match(/onTriggered: (\{[\s\S]*?\n        \})/)[1];
+    for (const reset of ['connected', 'floor', 'epoch', 'none']) {
+        const {root, track, hide} = minimizeFixture();
+        const a = track('a');
+        hide('a');
+        root.connected = false;
+        root.daemonEpoch = 1;
+        root.recoveryAttempts = 1;
+        let cleanups = 0;
+        root.startKGlobalAccelCleanup = () => cleanups++;
+        a.afterWrite = () => {
+            if (reset === 'connected') {
+                root.connected = true;
+                root.recoveryAttempts = 0;
+            } else if (reset === 'epoch') root.daemonEpoch++;
+            else if (reset === 'floor') root.snapshotFloor++;
+        };
+        runInNewContext(`(() => ${source})()`, {root});
+        assert.equal(a.minimized, false);
+        assert.equal(cleanups, reset === 'none' ? 1 : 0, reset);
+        assert.equal(root.recoveryAttempts, reset === 'connected' ? 0 : reset === 'none' ? 2 : 1, reset);
+    }
+});
+
 test('KWin stale recovery cannot release or certify a sibling re-hidden at the same generation', () => {
     for (const reset of ['floor', 'epoch', 'both']) {
         const {root, track, hide, events} = minimizeFixture();

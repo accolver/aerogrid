@@ -51,13 +51,12 @@ def instrument():
             root.connected = true;""")
     inject(bridge, "disconnectRestoreTimer.start();", """disconnectRestoreTimer.start();
             if (root.held) root.trace("armed", 0)""")
-    inject(bridge, "root.restoreAllHiddenSync();\n                root.startKGlobalAccelCleanup();",
-           """const count = root.restoreAllHiddenSync();
+    inject(bridge, "                root.restoreAllHiddenSync();",
+           """                const count = root.restoreAllHiddenSync();
                 if (root.held) {
                     root.trace("fired", count)
                     root.held = null
-                }
-                root.startKGlobalAccelCleanup();""")
+                }""")
     # Independent native signal counters catch changes reversed between samples.
     inject(observer, "property int seq: 0", """property int seq: 0
     property var changes: ({})""")
