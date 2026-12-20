@@ -40,7 +40,7 @@ def instrument():
     }
 """)
     mode = os.environ["AEROGRID_KWIN_MID_SHOW"]
-    if mode in ("partial", "no-receipt"):
+    if mode in ("partial", "partial-before", "no-receipt"):
         from kwin_partial import install
         install(bridge, inject, mode == "no-receipt")
     else:
@@ -87,6 +87,10 @@ def interrupt(before, manager, fixture, wal, snapshot, query, wait, children):
         if manager.poll() is None:
             manager.kill()
             manager.wait(timeout=5)
+        if os.environ["AEROGRID_KWIN_MID_SHOW"] == "partial-before":
+            # Never disarm a live writer. Preserve regular files for failure diagnostics.
+            for suffix in (".pending", ".arm"):
+                Path(str(wal) + suffix).unlink(missing_ok=True)
 
 
 def run(before, manager, fixture, wal, snapshot, query, wait, children):
@@ -97,7 +101,7 @@ def run(before, manager, fixture, wal, snapshot, query, wait, children):
     rows = query("list-windows", "--workspace", "1", "--pid", str(fixture.pid),
                  "--format", "%{window-id-native}|%{window-id}")
     ids = dict(row.split("|") for row in rows.splitlines())
-    if mode in ("partial", "no-receipt"):
+    if mode in ("partial", "partial-before", "no-receipt"):
         from kwin_partial import partial
         query("focus", "--window-id", ids[str(control["handle"])])
         return partial(before, manager, fixture, wal, snapshot, query, wait, children, mode)

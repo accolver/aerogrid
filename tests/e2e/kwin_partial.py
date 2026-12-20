@@ -1,7 +1,10 @@
-"""Real KWin workspace return: cut after publishing a one-survivor WAL (#35)."""
+"""Real KWin workspace return: cut before or after one-survivor WAL publication (#35)."""
 
+from contextlib import ExitStack
 import json
 import os
+import re
+import stat
 import time
 
 
@@ -53,8 +56,40 @@ def install(bridge, inject, drop):
             if (root.inFlightGrabRisk && !accepted)""")
 
 
+def pending_candidate(wal, marker, pid, initial, survivor, stack):
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        return None
+    # The temporary filename has a writer-local counter, not the WAL sequence.
+    # Never follow the marker or retry a bad candidate as a transient read.
+    try:
+        src = os.readlink(marker)
+        prefix = str(wal.with_name(f".{wal.name}.tmp.{pid}."))
+        if not re.fullmatch(re.escape(prefix) + r"[1-9][0-9]*", src):
+            raise RuntimeError(f"unexpected rename source: {src}")
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                or info.st_nlink != 1 or not 0 < info.st_size <= 65536 or os.path.samefile(wal, fd)):
+            raise RuntimeError("expected separate private regular WAL candidate")
+        data = os.pread(fd, info.st_size + 1, 0)
+        doc = json.loads(data)
+        if (len(data) != info.st_size or doc["daemon_pid"] != pid
+                or doc["wal_seq"] != initial["wal_seq"] + 1 or doc["entries"] != [survivor]
+                or any(doc[k] != initial[k] for k in ("schema_version", "os_boot_id", "monitors"))
+                or not re.fullmatch("[0-9a-f]{64}", doc["blake3_hex"])
+                or doc["blake3_hex"] == initial["blake3_hex"]):
+            raise RuntimeError(f"wrong rename candidate: {doc}")
+        return src, fd, data
+    except (OSError, ValueError) as error:
+        raise RuntimeError("invalid marked WAL candidate") from error
+
+
 def partial(before, manager, fixture, wal, snapshot, query, wait, children, mode):
     negative = mode == "no-receipt"
+    pre = mode == "partial-before"
     original = sorted(before["windows"], key=lambda w: w["title"])
     target = original[1]
     ids = [w["id"] for w in original]
@@ -169,13 +204,25 @@ def partial(before, manager, fixture, wal, snapshot, query, wait, children, mode
         return dict(bridge=bridge, epoch=epoch, batch=batch, receipt=receipt,
                     transmitted=sent[0]["ev"], held=holds[-1], cuts=cuts)
 
-    with wal.open("rb") as prior:
+    with wal.open("rb") as prior, ExitStack() as stack:
         raw = prior.read()
         if json.loads(raw) != initial or not os.path.samefile(wal, prior.fileno()):
             raise RuntimeError("original WAL changed before return")
+        marker = wal.with_name(wal.name + ".pending")
+        if pre:
+            if os.path.lexists(marker) or any(wal.parent.glob(f".{wal.name}.tmp.*")):
+                raise RuntimeError("stale rename evidence before arming")
+            # Include the final CLI call and all live probes in a single budget
+            # shorter than kwin-prune.c's 20-second fail-closed timeout.
+            cutoff = time.monotonic() + 15
+            os.mkfifo(str(wal) + ".arm", 0o600)
+
+        def live_wait(label, probe, timeout=15):
+            return wait(label, probe, children, min(timeout, cutoff - time.monotonic()) if pre else timeout)
+
         query("workspace", "1")  # Last CLI command.
-        wait("owned show withheld and control receipt " + ("dropped" if negative else "accepted"),
-             lambda: evidence("live"), children)
+        live_wait("owned show withheld and control receipt " + ("dropped" if negative else "accepted"),
+                  lambda: evidence("live"))
         deadline = time.monotonic() + 2
 
         def published():
@@ -195,21 +242,35 @@ def partial(before, manager, fixture, wal, snapshot, query, wait, children, mode
                 raise RuntimeError("partial prune without newer sequence and replacement inode")
             return data
 
-        published_bytes = wait("published exact retained entries", published, children)
+        candidate = None
+        if pre:
+            src, fd, data = live_wait("closed one-entry candidate blocked at rename",
+                                      lambda: pending_candidate(wal, marker, manager.pid, initial, survivor, stack))
+            candidate = dict(source=os.path.basename(src), inode=os.fstat(fd).st_ino, document=json.loads(data))
+            published_bytes = raw
+        else:
+            published_bytes = live_wait("published exact retained entries", published)
         with wal.open("rb") as live:
             def verify():
+                if pre and (os.readlink(marker) != src
+                            or not os.path.samestat(os.stat(src, follow_symlinks=False), os.fstat(fd))
+                            or os.pread(fd, len(data) + 1, 0) != data
+                            or not os.path.samestat(wal.lstat(), os.fstat(prior.fileno()))):
+                    raise RuntimeError("rename source or destination changed across cut")
                 if (not os.path.samefile(wal, live.fileno()) or wal.read_bytes() != published_bytes
                         or os.pread(prior.fileno(), len(raw) + 1, 0) != raw):
                     raise RuntimeError("journal changed across cut")
 
             verify()
-            fence, _ = wait("observer fence after WAL read", sample, children, 2)
-            confirmed, middle = wait("fresh native split after publication",
-                                     lambda: state(max(hidden, fence), (True, False)), children)
-            wait("same live session at cut", lambda: evidence("live"), children, 2)
+            fence, _ = live_wait("observer fence after WAL read", sample, 2)
+            confirmed, middle = live_wait("fresh native split at WAL boundary",
+                                          lambda: state(max(hidden, fence), (True, False)))
+            live_wait("same live session at cut", lambda: evidence("live"), 2)
             if middle[1]["changes"] != parked_windows[1]["changes"]:
                 raise RuntimeError("held tile changed")
             verify()
+            if pre and time.monotonic() >= cutoff:
+                raise TimeoutError("missed pre-rename kill deadline")
             manager.kill()
             if manager.wait(timeout=5) != -9:
                 raise RuntimeError("expected daemon SIGKILL")
@@ -230,4 +291,4 @@ def partial(before, manager, fixture, wal, snapshot, query, wait, children, mode
                 inodes=[os.fstat(f.fileno()).st_ino for f in (prior, live)],
                 mode=mode, handles=handles, original=original, hidden=parked_windows, split=middle,
                 restored=windows, wal_seq=[initial["wal_seq"], json.loads(published_bytes)["wal_seq"]],
-                retained=len(expected), **result)), flush=True)
+                retained=len(json.loads(published_bytes)["entries"]), candidate=candidate, **result)), flush=True)

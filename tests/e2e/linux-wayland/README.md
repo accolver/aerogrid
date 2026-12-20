@@ -96,6 +96,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_KWIN_MID_SHOW=before bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_MID_SHOW=live bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_MID_SHOW=partial bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_MID_SHOW=partial-before bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_MID_SHOW=no-receipt bash tests/e2e/linux-wayland/run-compositor.sh kde
    ```
    Use `Containerfile.desktop` (`--target kde` or `--target gnome48`) and the
@@ -132,6 +133,12 @@ This directory provides reproducible headless verification for `aero-backend-lin
    both entries to survive a two-second observation window despite the native
    show. Neither mode interposes on rename. Both verify the disconnect timer
    restores only fixture 1 and preserves the published bytes and visible tile.
+
+   `partial-before` repeats the accepted-receipt case with the private `cc`
+   rename barrier. It requires a closed one-entry temporary file at the next
+   WAL sequence and kills the daemon **before replacement**. Both that candidate
+   and the still-published two-entry original must retain their inodes and bytes
+   through disconnect recovery. A missing rename or unrelated write fails the run.
 
    The standard runs replace the installed script while workspace 1 is hidden.
    The private compositor must report the script unloaded, restore both

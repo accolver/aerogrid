@@ -33,11 +33,11 @@ if [[ ${AEROGRID_BUDGETS:-0} != 0 ]]; then
 fi
 case ${AEROGRID_KWIN_MID_SHOW:-0} in
     0) ;;
-    before|live|partial|no-receipt)
+    before|live|partial|partial-before|no-receipt)
         [[ $1 == kde && $fixture == fixture.py && ${AEROGRID_KWIN_EXISTING:-0} == 0 &&
            ${AEROGRID_BUDGETS:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
            ${AEROGRID_MIXED:-0} == 0 && ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 ]] || exit 2 ;;
-    *) echo 'AEROGRID_KWIN_MID_SHOW must be before, live, partial or no-receipt' >&2; exit 2 ;;
+    *) echo 'AEROGRID_KWIN_MID_SHOW must be before, live, partial, partial-before or no-receipt' >&2; exit 2 ;;
 esac
 if [[ $# == 1 ]]; then
     work=$(mktemp -d /tmp/aerogrid-test.XXXXXXXX)
@@ -126,7 +126,7 @@ else
     cp tests/e2e/linux-wayland/observer.qml "$observer/contents/ui/main.qml"
     if [[ ${AEROGRID_KWIN_MID_SHOW:-0} != 0 ]]; then
         /usr/bin/python3 -B tests/e2e/kwin_mid_show.py
-        if [[ $AEROGRID_KWIN_MID_SHOW == before ]]; then
+        if [[ $AEROGRID_KWIN_MID_SHOW == before || $AEROGRID_KWIN_MID_SHOW == partial-before ]]; then
             cc -shared -fPIC -Wall -Wextra -Werror tests/e2e/linux-wayland/kwin-prune.c \
                 -o "$XDG_RUNTIME_DIR/kwin-prune.so"
         fi
