@@ -102,6 +102,37 @@ impl Drop for PrivateDbus {
     }
 }
 
+fn assert_gesture_order(events: &[PlatformEvent], alt: bool, same_tick: bool) {
+    let mut trace = Vec::new();
+    for event in events {
+        match event {
+            PlatformEvent::UserDragStarted {
+                alt_move_start, at, ..
+            } => trace.push((
+                if alt_move_start.is_some() {
+                    "alt"
+                } else {
+                    "plain"
+                },
+                *at,
+            )),
+            PlatformEvent::BridgeDragCancelled { at } => trace.push(("cancel", *at)),
+            PlatformEvent::UserDragEnded { final_rect, at, .. } => {
+                assert_eq!(final_rect.x, 77);
+                trace.push(("end", *at));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        trace.iter().map(|t| t.0).collect::<Vec<_>>(),
+        ["plain", "cancel", if alt { "alt" } else { "plain" }, "end"]
+    );
+    if same_tick {
+        assert!(trace.iter().all(|t| t.1 == trace[0].1));
+    }
+}
+
 fn sample_monitor() -> WaylandMonitorWire {
     WaylandMonitorWire {
         id: "mon-0".to_owned(),
@@ -111,6 +142,197 @@ fn sample_monitor() -> WaylandMonitorWire {
         work_area: Rect::new(0, 32, 1920, 1048),
         scale_factor: 2.0,
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gnome_accept_fd_pressure() {
+    const CHILD: &str = "AEROGRID_ACCEPT_PRESSURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Keep the private bus in the parent so even a stalled child is reaped cleanly.
+        let bus = PrivateDbus::start().await;
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "gnome_accept_fd_pressure", "--nocapture"])
+            .env(CHILD, &bus.address)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(15), child.output())
+            .await
+            .expect("child stalled under descriptor pressure")
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr
+                .matches("GNOME bridge accept failed, retrying:")
+                .count(),
+            2,
+            "{stderr}"
+        );
+        return;
+    }
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        exercise_accept_pressure(&std::env::var(CHILD).unwrap()),
+    )
+    .await
+    .expect("GNOME bridge did not recover");
+}
+
+fn queue_under_pressure(backend: &GnomeBackend) -> (UnixStream, Vec<std::fs::File>) {
+    // No yield on this single-thread runtime between queuing a connection and
+    // exhausting the child process's descriptor table: accept must hit EMFILE.
+    let next = std::os::unix::net::UnixStream::connect(backend.socket_path()).unwrap();
+    next.set_nonblocking(true).unwrap();
+    let next = UnixStream::from_std(next).unwrap();
+    let mut pressure = Vec::new();
+    loop {
+        match std::fs::File::open("/dev/null") {
+            Ok(fd) => pressure.push(fd),
+            Err(err) => {
+                assert_eq!(
+                    rustix::io::Errno::from_io_error(&err),
+                    Some(rustix::io::Errno::MFILE)
+                );
+                return (next, pressure);
+            }
+        }
+    }
+}
+
+async fn pending_close(backend: &GnomeBackend, peer: &mut BufReader<UnixStream>, id: u64) {
+    backend.close_window_async(
+        aero_platform::CommandToken(id),
+        PlatformWindowHandle(7),
+        false,
+    );
+    let mut line = String::new();
+    peer.read_line(&mut line).await.unwrap();
+    assert!(matches!(serde_json::from_str(&line).unwrap(),
+        DaemonToGnomeBridge::CloseWindow { token, window_id: 7 } if token == id));
+}
+
+async fn start_drag(
+    peer: &mut BufReader<UnixStream>,
+    events: &mut tokio::sync::mpsc::Receiver<PlatformEvent>,
+) {
+    peer.write_all(b"{\"type\":\"Hello\",\"protocol_version\":1}\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.recv().await,
+        Some(PlatformEvent::BridgeReconnected { .. })
+    ));
+    for runtime in [true, false] {
+        let mut frame = String::new();
+        peer.read_line(&mut frame).await.unwrap();
+        let msg = serde_json::from_str(&frame).unwrap();
+        if runtime {
+            assert!(matches!(
+                msg,
+                DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+            ));
+        } else {
+            assert!(matches!(msg, DaemonToGnomeBridge::SetBindings { .. }));
+        }
+    }
+    peer.write_all(b"{\"type\":\"UserDragStarted\",\"window_id\":7}\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.recv().await,
+        Some(PlatformEvent::UserDragStarted { .. })
+    ));
+}
+
+async fn assert_retired(events: &mut tokio::sync::mpsc::Receiver<PlatformEvent>, token: u64) {
+    assert!(matches!(
+        events.recv().await,
+        Some(PlatformEvent::BridgeDragCancelled { .. })
+    ));
+    assert!(matches!(
+        events.recv().await,
+        Some(PlatformEvent::RpcResult {
+            token: aero_platform::CommandToken(id),
+            result: Err(aero_platform::PlatformError::BridgeDisconnected), ..
+        }) if id == token
+    ));
+}
+
+async fn exercise_accept_pressure(address: &str) {
+    use aero_platform::{CommandToken, RpcPayload};
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let connect = || connection::Builder::address(address).unwrap().build();
+    let shell = connect().await.unwrap();
+    let name = "io.aerogrid.test.AcceptPressure";
+    shell.request_name(name).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = GnomeBackendConfig::new(
+        dir.path().join("state"),
+        CompiledKeymap {
+            mode: "main".into(),
+            bindings: vec![],
+        },
+    );
+    cfg.expected_shell_bus_name = name.into();
+    cfg.include_system_lock_bus = false;
+    let (sink, mut events) = tokio::sync::mpsc::channel(16);
+    let backend = GnomeBackend::start(
+        cfg,
+        connect().await.unwrap(),
+        Arc::new(move |ev| {
+            sink.try_send(ev).unwrap();
+        }),
+    )
+    .unwrap();
+    let mut live = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    start_drag(&mut live, &mut events).await;
+    pending_close(&backend, &mut live, 1).await;
+
+    let mut limit = getrlimit(Resource::Nofile);
+    limit.current = Some(limit.current.unwrap_or(64).min(64));
+    setrlimit(Resource::Nofile, limit).unwrap();
+    let (mut rejected, pressure) = queue_under_pressure(&backend);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), live.fill_buf())
+            .await
+            .is_err(),
+        "transient accept failure closed the authenticated client"
+    );
+    live.write_all(b"{\"type\":\"CloseResult\",\"token\":1,\"closed\":true}\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.recv().await,
+        Some(PlatformEvent::RpcResult {
+            token: CommandToken(1),
+            result: Ok(RpcPayload::CloseDispatched { closed: true }),
+            ..
+        })
+    ));
+    // A retry must look up the bus owner again, not trust the prior PID.
+    shell.release_name(name).await.unwrap();
+    drop(pressure);
+    assert_eq!(
+        tokio::io::AsyncReadExt::read(&mut rejected, &mut [0])
+            .await
+            .unwrap(),
+        0
+    );
+    pending_close(&backend, &mut live, 2).await;
+    shell.request_name(name).await.unwrap();
+    let mut next = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    assert_retired(&mut events, 2).await;
+    start_drag(&mut next, &mut events).await;
+    pending_close(&backend, &mut next, 3).await;
+    let (_queued, _pressure) = queue_under_pressure(&backend);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), next.fill_buf())
+            .await
+            .is_err()
+    );
+    backend.shutdown();
+    assert_retired(&mut events, 3).await;
+    assert!(events.try_recv().is_err());
 }
 
 async fn wait_until<F>(timeout: Duration, mut pred: F)
@@ -409,26 +631,41 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     // Real bridge frames from both older and Alt-aware GNOME extensions.
     write_half.write_all(concat!(
         "{\"type\":\"UserDragStarted\",\"window_id\":101}\n",
-        "{\"type\":\"UserDragStarted\",\"window_id\":102,\"alt_move_start\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n"
+        "{\"type\":\"UserDragStarted\",\"window_id\":102,\"alt_move_start\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":102,\"final_rect\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n"
     ).as_bytes()).await.unwrap();
     wait_until(Duration::from_secs(2), || {
         let events = events.lock().unwrap();
-        events.iter().any(|e| {
-            matches!(
-                e,
-                PlatformEvent::UserDragStarted {
-                    handle: PlatformWindowHandle(101),
-                    alt_move_start: None,
-                    ..
-                }
-            )
-        }) && events.iter().any(|e| {
-            matches!(e, PlatformEvent::UserDragStarted {
+        events
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::UserDragEnded { .. }))
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    PlatformEvent::UserDragStarted {
+                        handle: PlatformWindowHandle(101),
+                        alt_move_start: None,
+                        ..
+                    }
+                )
+            })
+            && events.iter().any(|e| {
+                matches!(e, PlatformEvent::UserDragStarted {
             handle: PlatformWindowHandle(102), alt_move_start: Some(frame), ..
         } if *frame == Rect::new(960,32,960,1048))
-        })
+            })
     })
     .await;
+
+    let before = events.lock().unwrap().len();
+    write_half.write_all(concat!(
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":2,\"alt_move_start\":{\"x\":0,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":2}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":1,\"final_rect\":{\"x\":1,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":2,\"final_rect\":{\"x\":77,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n"
+    ).as_bytes()).await.unwrap();
 
     // Send `FrameApplied` back and assert `ApplyOutcome::Applied`.
     let mut ack = serde_json::to_vec(&GnomeBridgeToDaemon::FrameApplied {
@@ -452,6 +689,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     })
     .await;
 
+    assert_gesture_order(&events.lock().unwrap()[before..], true, false);
     // #107: the bridge has read the hide, but its acknowledgement is still in flight
     // when a newer show arms the async configure tracker.
     let start = events.lock().unwrap().len();
@@ -629,10 +867,43 @@ except (BrokenPipeError, ConnectionResetError):
         "unauthorized different-PID peer MUST be rejected on gnome-bridge.sock (`R1-H8`)"
     );
 
-    // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
-    let before_eof = events.lock().unwrap().len();
+    // Replace an active reader, reuse ID 1 and close the old socket late.
+    let before = events.lock().unwrap().len();
+    write_half
+        .write_all(b"{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":3}\n")
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::UserDragStarted { .. }))
+    })
+    .await;
+    let mut next = UnixStream::connect(backend.socket_path()).await.unwrap();
+    next.write_all(b"{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n")
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .filter(|ev| matches!(ev, PlatformEvent::UserDragStarted { .. }))
+            .count()
+            == 2
+    })
+    .await;
     drop(write_half);
     drop(reader);
+    next.write_all(b"{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":1,\"final_rect\":{\"x\":77,\"y\":0,\"width\":10,\"height\":10}}\n").await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::UserDragEnded { .. }))
+    })
+    .await;
+    assert_gesture_order(&events.lock().unwrap()[before..], false, false);
+    // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
+    let before_eof = events.lock().unwrap().len();
+    drop(next);
     wait_until(Duration::from_secs(2), || {
         events.lock().unwrap()[before_eof..]
             .iter()
@@ -1146,6 +1417,47 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             ..
         }
     )));
+    // All events in a KWin batch have exactly the same SimInstant.
+    let gestures = serde_json::json!({
+        "bridge_id": batch.bridge_id, "daemon_epoch": batch.daemon_epoch,
+        "events": [
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":1},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":2},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":2},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":1,"final_rect":{"x":4,"y":0,"width":10,"height":10}},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":3,"final_rect":{"x":5,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":3},
+            {"type":"UserDragEnded","internal_id":"{unknown}","gesture_id":4,"final_rect":{"x":5,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":4},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":9_007_199_254_740_992_u64},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","final_rect":{"x":6,"y":0,"width":10,"height":10}},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":2,"final_rect":{"x":77,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":1}
+        ]
+    });
+    let before = events.lock().unwrap().len();
+    assert!(
+        proxy
+            .call::<_, _, bool>("PushEventBatch", &(gestures.to_string(),))
+            .await
+            .unwrap()
+    );
+    assert_gesture_order(&events.lock().unwrap()[before..], false, true);
+    let _: String = proxy
+        .call(
+            "PollCommands",
+            &(serde_json::to_string(&init_req).unwrap(),),
+        )
+        .await
+        .unwrap();
+    let before = events.lock().unwrap().len();
+    let mut retry: KWinEventBatchRequest = serde_json::from_value(gestures).unwrap();
+    assert!(push(&retry).await);
+    assert_eq!(
+        events.lock().unwrap().len(),
+        before,
+        "snapshot reopened replay"
+    );
     let mut replacement = init_req.clone();
     replacement.bridge_id.clone_from(&other.bridge_id);
     let accepted: String = proxy
@@ -1197,6 +1509,9 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     assert_eq!(events.lock().unwrap().len(), count);
     assert!(push(&other).await);
     assert_eq!(events.lock().unwrap().len(), count + 2);
+    retry.bridge_id.clone_from(&other.bridge_id);
+    assert!(push(&retry).await);
+    assert_gesture_order(&events.lock().unwrap()[count + 2..], false, true);
 
     // 4. `recover_kde_via_kwin_scripting` creates exclusive 0600 script, runs & unloads it, and deletes temp file (`R2-C5`).
     let tmp = tempfile::tempdir().unwrap();
