@@ -67,6 +67,14 @@ struct L4Harness {
 }
 
 impl L4Harness {
+    fn pending_moves(&mut self) -> Vec<aero_platform::WindowShowMoveOp> {
+        self.brain
+            .take_pending_async_plans()
+            .into_iter()
+            .flat_map(|p| p.plan.show_and_move)
+            .collect()
+    }
+
     async fn run_disable_queue(&mut self) {
         let before = self.backend.dispatches().len();
         for op in self.brain.take_pending_coordinator_ops() {
@@ -4469,6 +4477,16 @@ impl Drop for PrivateBus {
 }
 
 #[cfg(target_os = "linux")]
+struct PrivateGnome {
+    _dir: tempfile::TempDir,
+    _bus: PrivateBus,
+    backend: Arc<aero_backend_linux_wayland::gnome::GnomeBackend>,
+    events: tokio::sync::mpsc::Receiver<PlatformEvent>,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+    write: tokio::net::unix::OwnedWriteHalf,
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn private_gnome_reaps_bus_before_runtime_shutdown() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -5096,24 +5114,15 @@ async fn gnome_probe_stall_and_replacement() -> Result<(), Box<dyn std::error::E
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn gnome_delayed_gone() -> Result<(), Box<dyn std::error::Error>> {
-    use aero_backend_linux_wayland::protocol::{
-        DaemonToGnomeBridge, GnomeBridgeToDaemon, GnomeTitleEntryWire,
-    };
-    use aero_platform::PlatformBackend;
+async fn connected_gnome() -> Result<PrivateGnome, Box<dyn std::error::Error>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let wait = Duration::from_secs(3);
-    let (_bus, _dir, backend, mut events) = private_gnome().await?;
+    let (bus, dir, backend, mut events) = private_gnome().await?;
     let mut socket = tokio::net::UnixStream::connect(backend.socket_path()).await?;
     gnome_hello(&mut socket, &mut events, 1, None).await?;
     let (read, mut write) = socket.into_split();
-    let mut lines = BufReader::new(read).lines();
-    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
-    let handle = PlatformWindowHandle(100);
-    h.spawn_window(100, 300, "live");
+    let lines = BufReader::new(read).lines();
     write
         .write_all(b"{\"type\":\"WindowTitleChanged\",\"window_id\":100,\"title\":\"ready\"}\n")
         .await?;
@@ -5121,6 +5130,364 @@ async fn gnome_delayed_gone() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::timeout(wait, events.recv()).await?,
         Some(PlatformEvent::WindowTitleChanged { .. })
     ));
+    Ok(PrivateGnome {
+        _dir: dir,
+        _bus: bus,
+        backend,
+        events,
+        lines,
+        write,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gnome_unobserved_transport() -> Result<(), Box<dyn std::error::Error>> {
+    use aero_backend_linux_wayland::protocol::{DaemonToGnomeBridge, GnomeBridgeToDaemon};
+    use aero_platform::PlatformBackend;
+    use tokio::io::AsyncWriteExt;
+    let mut peer = connected_gnome().await?;
+    let mut h = L4Harness::with_execution(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+    );
+    h.spawn_window(100, 300, "live");
+    let op = h.pending_moves().pop().ok_or("no move")?;
+    let actual = test_window(100, 300, "live").frame;
+    assert_ne!(op.target_rect, actual);
+    // Another handle's divergent readback is a positive reaper barrier:
+    // both entries expire together, in handle order, without a blind sleep.
+    let mut witness = op.clone();
+    witness.handle = PlatformWindowHandle(200);
+    peer.backend
+        .dispatch_show_and_move(1, vec![op.clone(), witness]);
+    let wait = Duration::from_secs(3);
+    let line = tokio::time::timeout(wait, peer.lines.next_line())
+        .await??
+        .ok_or("EOF")?;
+    assert!(
+        matches!(serde_json::from_str(&line)?, DaemonToGnomeBridge::ShowAndMove { ops } if ops.len() == 2 && ops[0].tx_gen == op.tx_gen)
+    );
+    let reply = GnomeBridgeToDaemon::FrameApplied {
+        window_id: 200,
+        tx_gen: op.tx_gen,
+        observed_rect: actual,
+    };
+    peer.write
+        .write_all(format!("{}\n", serde_json::to_string(&reply)?).as_bytes())
+        .await?;
+    assert!(matches!(
+        tokio::time::timeout(wait, peer.events.recv()).await?,
+        Some(PlatformEvent::GnomeFrameApplied { handle: PlatformWindowHandle(200), tx_gen, epoch: 1, .. }) if tx_gen == op.tx_gen
+    ));
+    let event = tokio::time::timeout(wait, peer.events.recv())
+        .await?
+        .ok_or("no expiry")?;
+    let expected = matches!(&event, PlatformEvent::ApplyOutcome { outcome: ApplyOutcome::Applied { handle: PlatformWindowHandle(200), observed_rect, .. }, .. } if *observed_rect == actual);
+    h.brain.push_platform_event(event);
+    h.brain.drain_all(h.clock.advance_ms(251));
+    let state = h.brain.geometry_fsm().state(op.handle);
+    assert!(
+        matches!(
+            state,
+            Some(GeometryState::Applying {
+                worker_acked: false,
+                last_observed_rect: None,
+                ..
+            })
+        ),
+        "{state:?}"
+    );
+    assert!(expected);
+    assert!(h.brain.world().window_by_handle(op.handle).is_some());
+    Ok(())
+}
+
+#[test]
+fn gnome_unobserved_deadlines() {
+    let mut h = L4Harness::with_execution(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+    );
+    h.spawn_window(100, 300, "live");
+    let handle = PlatformWindowHandle(100);
+    let first = h.pending_moves().remove(0);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let retry = h.pending_moves();
+    assert_eq!(retry.len(), 1);
+    assert!(retry[0].tx_gen > first.tx_gen);
+    h.report_frame(&first, first.target_rect);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let state = h.brain.geometry_fsm().state(handle);
+    assert!(
+        matches!(
+            state,
+            Some(GeometryState::Idle {
+                last_expected_rect: None
+            })
+        ),
+        "{state:?}"
+    );
+    for _ in 0..4 {
+        h.brain.expire_deadlines(h.clock.advance_ms(1201));
+        assert_eq!(h.pending_moves(), []);
+        let answer = h.run_ipc_sync(&["list-windows", "--all"]);
+        assert_eq!(answer.exit_code, 0);
+        assert_eq!(h.pending_moves(), []);
+    }
+    h.brain
+        .push_platform_event(PlatformEvent::FullRefreshRequested { epoch: 1 });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let fresh = h.pending_moves();
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].target_rect, first.target_rect);
+    h.report_frame(&retry[0], first.target_rect);
+    assert!(
+        matches!(h.brain.geometry_fsm().state(handle), Some(GeometryState::Applying { expected_gen, last_observed_rect: None, .. }) if *expected_gen == fresh[0].tx_gen)
+    );
+    h.report_frame(&fresh[0], fresh[0].target_rect);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    assert!(
+        matches!(h.brain.geometry_fsm().state(handle), Some(GeometryState::Idle { last_expected_rect: Some(r) }) if *r == first.target_rect)
+    );
+}
+
+#[test]
+fn gnome_unobserved_retry_rejects_queued_geometry() {
+    let mut h = L4Harness::with_execution(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+    );
+    h.spawn_window(100, 300, "live");
+    let first = h.pending_moves().remove(0);
+    let actual = Rect::new(0, 0, 800, 600);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowGeometryObserved {
+            handle: first.handle,
+            rect: actual,
+            left_mouse_down: false,
+            at: h.clock.advance_ms(1),
+        });
+    h.report_frame(&first, actual);
+    assert_eq!(h.pending_moves().len(), 1);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let state = h.brain.geometry_fsm().state(first.handle);
+    assert!(
+        matches!(
+            state,
+            Some(GeometryState::Idle {
+                last_expected_rect: None
+            })
+        ),
+        "{state:?}"
+    );
+}
+
+#[test]
+fn gnome_unobserved_focus_is_not_layout_intent() {
+    let mut h = L4Harness::with_execution(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+    );
+    h.spawn_window(100, 300, "first");
+    h.spawn_window(200, 301, "second");
+    for _ in 0..2 {
+        h.brain.expire_deadlines(h.clock.advance_ms(501));
+    }
+    h.pending_moves();
+    for (args, success) in [
+        (&["focus-monitor", "2"][..], false),
+        (&["focus", "--window-id", "999999"], false),
+        (&["focus", "left"], true),
+        (&["focus-back-and-forth"], true),
+    ] {
+        let answer = h.run_ipc_sync(args);
+        assert_eq!(answer.exit_code == 0, success, "{args:?}: {answer:?}");
+        assert_eq!(h.pending_moves(), [], "{args:?}");
+    }
+    assert_eq!(h.run_ipc_sync(&["balance-sizes"]).exit_code, 0);
+    assert_eq!(h.pending_moves().len(), 2);
+}
+
+#[test]
+fn gnome_unobserved_inspection_is_not_layout_intent() {
+    let mut h = L4Harness::with_execution(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+    );
+    h.spawn_window(100, 300, "live");
+    for _ in 0..2 {
+        h.brain.expire_deadlines(h.clock.advance_ms(501));
+    }
+    assert_eq!(h.pending_moves().len(), 2);
+    assert_eq!(h.run_ipc_sync(&["list-exec-env-vars"]).exit_code, 0);
+    assert_eq!(h.pending_moves(), []);
+    let id = h.send_ipc(&["debug-windows"]);
+    assert!(h.brain.has_active_transaction());
+    assert_eq!(h.pending_moves(), []);
+    let token = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .find_map(|d| match d {
+            MockDispatch::DumpDebugInfo {
+                token,
+                handle: PlatformWindowHandle(100),
+            } => Some(token),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no debug RPC"));
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token,
+        result: Ok(RpcPayload::WindowDebugInfo("live".into())),
+        at,
+    });
+    h.brain.drain_all(at);
+    assert!(
+        h.brain
+            .take_completed_ipc()
+            .iter()
+            .any(|r| r.request_id == id
+                && r.answer.exit_code == 0
+                && r.answer.stdout.contains("live"))
+    );
+    assert_eq!(h.pending_moves(), []);
+}
+
+#[test]
+fn gnome_unobserved_sibling_retry_cannot_renew_exhausted_move() {
+    let mut h = L4Harness::with_execution(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+    );
+    h.spawn_window(100, 300, "first");
+    h.spawn_window(200, 301, "second");
+    let first = h
+        .pending_moves()
+        .into_iter()
+        .rev()
+        .find(|op| op.handle == PlatformWindowHandle(100))
+        .unwrap_or_else(|| panic!("no first move"));
+    h.report_frame(&first, Rect::new(0, 0, 800, 600));
+    assert_eq!(h.pending_moves().len(), 1);
+    // First retry exhausted in the same sweep that retries its sibling.
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let moves = h.pending_moves();
+    assert_eq!(moves.len(), 1);
+    assert_eq!(moves[0].handle, PlatformWindowHandle(200));
+    for _ in 0..4 {
+        h.brain.expire_deadlines(h.clock.advance_ms(501));
+        assert_eq!(h.pending_moves(), []);
+    }
+}
+
+#[test]
+fn gnome_retry_with_a_real_mismatch_still_clamps() {
+    let mut h = L4Harness::with_execution(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+    );
+    h.spawn_window(100, 300, "live");
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let retry = h.pending_moves().remove(1);
+    let actual = Rect::new(0, 0, 800, 600);
+    h.report_frame(&retry, actual);
+    assert_eq!(
+        h.brain.geometry_fsm().clamped_observed_rect(retry.handle),
+        Some(actual)
+    );
+}
+
+#[tokio::test]
+async fn gnome_unobserved_show_does_not_discharge_restore() {
+    let mut h = L4Harness::with_execution(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+    );
+    let handle = PlatformWindowHandle(100);
+    empty_gnome_snapshot(&mut h);
+    h.spawn_window(100, 300, "live");
+    h.run_ipc_sync(&["workspace", "2"]);
+    let hide = h.next_hide();
+    assert_eq!(h.execute(hide).await, []);
+    assert!(h.backend.is_hidden(handle));
+    h.run_ipc_sync(&["workspace", "1"]);
+    // Neither unhide is delivered to the compositor.
+    for _ in 0..2 {
+        let shows = h.pending_moves();
+        assert_eq!(shows.len(), 1);
+        assert_eq!(shows[0].handle, handle);
+        assert!(shows[0].unhide);
+        h.brain.expire_deadlines(h.clock.advance_ms(501));
+    }
+    assert_eq!(h.pending_moves(), []);
+    assert!(h.backend.is_hidden(handle));
+    assert_eq!(h.wal.latest().map(|doc| doc.payload.entries.len()), Some(1));
+    assert!(matches!(
+        h.brain.geometry_fsm().state(handle),
+        Some(GeometryState::Idle {
+            last_expected_rect: None
+        })
+    ));
+    h.run_ipc_sync(&["enable", "off"]);
+    for packet in h.brain.take_pending_async_plans() {
+        assert_eq!(h.execute(packet).await, []);
+    }
+    assert!(!h.backend.is_hidden(handle));
+}
+
+#[test]
+fn kde_silent_deadline_policy_is_unchanged() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    for _ in 0..2 {
+        h.brain.expire_deadlines(h.clock.advance_ms(501));
+    }
+    assert!(matches!(
+        h.brain.geometry_fsm().state(PlatformWindowHandle(100)),
+        Some(GeometryState::Clamped { .. })
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn gnome_delayed_gone() -> Result<(), Box<dyn std::error::Error>> {
+    use aero_backend_linux_wayland::protocol::{
+        DaemonToGnomeBridge, GnomeBridgeToDaemon, GnomeTitleEntryWire,
+    };
+    use aero_platform::PlatformBackend;
+    use tokio::io::AsyncWriteExt;
+    let PrivateGnome {
+        _dir,
+        _bus,
+        backend,
+        mut events,
+        mut lines,
+        mut write,
+    } = connected_gnome().await?;
+    let wait = Duration::from_secs(3);
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
+    let handle = PlatformWindowHandle(100);
+    h.spawn_window(100, 300, "live");
     let mut shows = Vec::new();
     for id in [100, 200] {
         if id == 200 {
