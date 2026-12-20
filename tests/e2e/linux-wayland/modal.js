@@ -27,8 +27,14 @@ export default class ModalObserver extends Extension {
         const backend = global.stage.context?.get_backend?.() ?? Clutter.get_default_backend();
         const keyboard = backend.get_default_seat().create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
         this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            // Dismissing Overview during startup can leave the Shell cover
+            // intercepting input. Keep reporting later mode changes on rebase.
+            if (seq === 0 && Main.layoutManager._startingUp)
+                return GLib.SOURCE_CONTINUE;
             if (Main.overview.visible)
                 Main.overview.hide();
+            if (seq === 0 && (Main.overview.visible || Main.actionMode !== Shell.ActionMode.NORMAL))
+                return GLib.SOURCE_CONTINUE;
             const grab = global.stage.get_grab_actor();
             if (grab && !actors.has(grab))
                 actors.set(grab, seq + 1);

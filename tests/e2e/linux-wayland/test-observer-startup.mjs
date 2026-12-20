@@ -46,3 +46,41 @@ assert.equal(frames[0].seq, 1);
 Main.actionMode = 0;
 tick();
 assert.equal(frames[1].input.mode, 0, 'lost post-startup failure diagnostics');
+
+// The modal fixture runs its own observer, including across bridge replacement.
+frames.length = 0;
+Main.layoutManager._startingUp = true;
+Main.overview.visible = true;
+const modal = readFileSync(new URL('./modal.js', import.meta.url), 'utf8');
+const backend = {get_default_seat: () => ({create_virtual_device: () => ({})})};
+runInNewContext(modal.replace(/^import .*;$/gm, '').replace('export default ', '') +
+    '\nnew ModalObserver().enable();', {
+    Main, Extension: class {}, TextDecoder,
+    Shell: {ActionMode: {NORMAL: 1}}, Meta: {KeyBindingAction: {NONE: 0}},
+    Clutter: {InputDeviceType: {KEYBOARD_DEVICE: 1}, ModifierType: {MOD1_MASK: 8}},
+    global: {
+        stage: {context: {get_backend: () => backend}, get_grab_actor: () => null},
+        display: {get_keybinding_action: () => 1},
+    },
+    GLib: {
+        ...GLib, getenv: key => ({AEROGRID_MODAL: '1', AEROGRID_HEADLESS_PID: '123'})[key],
+        get_user_runtime_dir: () => '/tmp/aerogrid-test.abcdefgh/run',
+        file_read_link: () => '123', FileTest: {EXISTS: 1}, file_test: () => false,
+        file_get_contents: () => [true, Buffer.from('--headless\0--virtual-monitor\0--no-x11\0aerogrid-test\0')],
+    },
+});
+assert.equal(tick(), true);
+assert.equal(Main.overview.visible, true, 'modal observer interrupted Shell startup');
+assert.equal(frames.length, 0);
+Main.layoutManager._startingUp = false;
+Main.actionMode = 2;
+tick();
+assert.equal(Main.overview.visible, false);
+assert.equal(frames.length, 0);
+Main.actionMode = 1;
+tick();
+assert.equal(frames[0].seq, 1);
+assert.equal(frames[0].ready, true);
+Main.actionMode = 0;
+tick();
+assert.equal(frames[1].ready, false);
