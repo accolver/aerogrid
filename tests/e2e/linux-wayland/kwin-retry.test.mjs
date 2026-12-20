@@ -13,11 +13,6 @@ function minimizeFixture() {
     const later = [];
     const workspace = {desktops: [], activeWindow: null};
     const modalOverlay = {visible: false};
-    const calls = [];
-    const cleanup = {};
-    for (const id of ['cleanupGetCompCall', 'cleanupNamesCall', 'cleanupUnregCall', 'cleanupFinishCall']) {
-        cleanup[id] = {call() { calls.push(id); }};
-    }
     const root = {
         trackedWindows: {}, windowSignals: {}, hiddenSavedFlags: {},
         lifetime: {live: true}, pendingEvents: events, snapshotFloor: 0, latestFocusGen: 0,
@@ -28,7 +23,7 @@ function minimizeFixture() {
             Qt: {callLater: fn => later.push(fn), rect: (x, y, width, height) => ({x, y, width, height}),
                 point: (x, y) => ({x, y})},
             roundRect: r => root.roundRect(r),
-            ...cleanup, modalOverlay, modalFocusTimer: {stop() {}}, eventBatchTimer: {start() {}}});
+            modalOverlay, modalFocusTimer: {stop() {}}, eventBatchTimer: {start() {}}});
     }
     function track(internalId) {
         let minimized = false;
@@ -60,7 +55,7 @@ function minimizeFixture() {
         root.executeCommand({type: 'HideAndFocus', hides, focus: {internal_id, focus_gen}});
     const receipts = () => events.filter(e => e.type === 'FocusApplied').map(e => [e.internal_id, e.focus_gen]);
     return {root, track, hide, show, events, activations, workspace, focus, later, receipts,
-        modalOverlay, cleanup, calls};
+        modalOverlay};
 }
 
 test('KWin reports native restoration only after visibility and saved flags read back', () => {
@@ -138,35 +133,209 @@ test('closing an old overlay preserves the replacement modal and cannot steal fo
     }
 });
 
-test('KWin disconnect cleanup stops issuing calls on a stale reply at every stage', () => {
-    for (const reset of ['connected', 'epoch', 'floor', 'destroy', 'none']) {
+const scope = `_k_session:${'a'.repeat(32)}`;
+const orphanA = `${scope}:1.43:mode-main-id-1`;
+const orphanB = `${scope}:1.43:mode-main-id-2`;
+const replacement = `${scope}:1.44:mode-main-id-1`;
+const cleanupReplies = [['/component/aerospace_rs'], [[orphanA, orphanB]], [false], [true], [true]];
+
+function cleanupFixture() {
+    const {root, context, pollCall} = fixture();
+    context.Qt.callLater = () => {};
+    root.connected = false;
+    root.connectionToken = {};
+    root.snapshotFloor = 0;
+    root.recoveryAttempts = 0;
+    const calls = [];
+    let pending;
+    for (const id of ['cleanupGetCompCall', 'cleanupNamesCall', 'cleanupUnregCall', 'cleanupOwnerCall']) {
+        context[id] = {call() {
+            assert.equal(pending, undefined, 'overlapping cleanup');
+            pending = id;
+            calls.push([id, ...this.arguments]);
+        }};
+    }
+    for (const [, name, body] of qml.matchAll(/^    function (\w+)(\([^\n]*\) \{[\s\S]*?^    \})/gm)) {
+        if (!root[name]) root[name] = runInNewContext(`(function ${body})`, context);
+    }
+    function reply(args, signal = 'onFinished') {
+        const body = qml.split(`id: ${pending}`)[1].split('\n    }')[0]
+            .split(`${signal}: `)[1].split(/\n        on/)[0];
+        pending = undefined;
+        runInNewContext(`(${body})`, context)(args);
+    }
+    const fail = runInNewContext(`(${poll.split('onFailed: ')[1].trim()})`, context);
+    function failedPoll() {
+        const floor = root.snapshotFloor;
+        root.startPoll();
+        assert.equal(JSON.parse(pollCall.arguments[0]).batch_floor, floor + 1);
+        fail();
+        assert.equal(root.connected, false);
+    }
+    function accept(superseded = false, epoch = root.daemonEpoch) {
+        root.pollFinished([JSON.stringify({daemon_epoch: epoch, seq: 1, commands: [],
+            superseded, resync_required: false})]);
+    }
+    const retry = context.cleanupRetryTimer;
+    retry.fire = () => runInNewContext(qml.split('id: cleanupRetryTimer')[1].match(/onTriggered: (.*)/)[1], context);
+    return {root, calls, reply, failedPoll, fail, accept, retry};
+}
+
+test('KWin delayed component reply survives failed snapshot polls before action enumeration', () => {
+    const {root, calls, reply, failedPoll} = cleanupFixture();
+    root.startKGlobalAccelCleanup();
+    failedPoll();
+    failedPoll();
+    reply(['/component/aerospace_rs']);
+    assert.deepEqual(calls.map(([id]) => id), ['cleanupGetCompCall', 'cleanupNamesCall']);
+});
+
+test('KWin delayed shortcut cleanup survives repeated failed reconnect snapshots', () => {
+    const {root, calls, reply, failedPoll} = cleanupFixture();
+    root.startKGlobalAccelCleanup();
+    for (const [i, args] of cleanupReplies.entries()) {
+        failedPoll();
+        failedPoll();
+        root.startKGlobalAccelCleanup();
+        reply(args, i === 3 ? 'onFailed' : 'onFinished');
+        assert.equal(calls.length, Math.min(i + 2, 5), 'failed polls cannot retire cleanup');
+    }
+    assert.deepEqual(calls, [
+        ['cleanupGetCompCall', 'aerospace-rs'], ['cleanupNamesCall', 'default'],
+        ['cleanupOwnerCall', ':1.43'], ['cleanupUnregCall', 'aerospace-rs', orphanA],
+        ['cleanupUnregCall', 'aerospace-rs', orphanB],
+    ]);
+    assert.equal(root.cleanupRun, null);
+});
+
+test('KWin cleanup cannot dispatch destructive calls during an unresolved snapshot', () => {
+    for (const result of ['failure', 'same epoch', 'replacement', 'superseded']) {
         for (const stage of [0, 1, 2, 3]) {
-            const {root, cleanup, calls} = minimizeFixture();
-            root.connected = false;
-            root.daemonEpoch = 1;
+            const {root, calls, reply, fail, accept} = cleanupFixture();
             root.startKGlobalAccelCleanup();
-            const chain = ['cleanupGetCompCall', 'cleanupNamesCall', 'cleanupUnregCall',
-                'cleanupUnregCall', 'cleanupFinishCall'];
-            for (const [i, id] of chain.entries()) {
-                assert.equal(calls[i], id);
+            const replies = cleanupReplies;
+            for (const args of replies.slice(0, stage)) reply(args);
+            root.startPoll();
+            reply(replies[stage]);
+            assert.equal(calls.length, stage + 1, result);
+            assert.ok(root.cleanupRun && !root.cleanupRun.pending, 'retain the paused continuation');
+            if (result === 'failure') {
+                fail();
+                assert.equal(calls.length, stage + 2);
+            } else {
+                accept(result === 'superseded', result === 'replacement' ? 8 : 7);
+                assert.equal(calls.length, stage + 1);
+                assert.equal(root.cleanupRun, null);
+            }
+        }
+    }
+});
+
+test('KWin reconnect then disconnect drains the original callback before a fresh cleanup', () => {
+    for (const signal of ['onFinished', 'onFailed']) {
+        for (const stage of [0, 1, 2, 3, 4]) {
+            const {root, calls, reply, fail, accept} = cleanupFixture();
+            root.startKGlobalAccelCleanup();
+            const replies = cleanupReplies;
+            for (const args of replies.slice(0, stage)) reply(args);
+            root.startPoll();
+            accept();
+            root.startPoll();
+            fail();
+            root.startKGlobalAccelCleanup();
+            assert.equal(calls.length, stage + 1);
+            reply(replies[stage], signal);
+            assert.equal(calls.length, stage + 2, 'drain starts only the queued fresh cleanup');
+            assert.deepEqual(calls[stage + 1], ['cleanupGetCompCall', 'aerospace-rs']);
+        }
+    }
+});
+
+test('KWin disconnect cleanup stops issuing calls on a stale reply at every stage', () => {
+    for (const reset of ['connected', 'epoch', 'accepted floor', 'superseded', 'destroy', 'none']) {
+        for (const stage of [0, 1, 2, 3, 4]) {
+            const {root, reply, calls, accept} = cleanupFixture();
+            root.startKGlobalAccelCleanup();
+            for (const [i, args] of cleanupReplies.entries()) {
+                assert.equal(calls.length, i + 1);
                 if (stage === i) {
                     if (reset === 'connected') root.connected = true;
                     if (reset === 'epoch') root.daemonEpoch++;
-                    if (reset === 'floor') root.snapshotFloor++;
+                    if (reset === 'accepted floor' || reset === 'superseded') {
+                        root.startPoll();
+                        accept(reset === 'superseded');
+                    }
                     if (reset === 'destroy') root.lifetime.live = false;
                 }
-                const signal = i === 2 ? 'onFailed' : 'onFinished';
-                const body = qml.split(`id: ${id}`)[1].split('\n    }')[0]
-                    .split(`${signal}: `)[1].split(/\n        on/)[0];
-                runInNewContext(`(${body})`, {root, ...cleanup})(i === 0 ? ['/component'] : [['a', 'b']]);
+                reply(args, i === 3 ? 'onFailed' : 'onFinished');
                 if (stage === i && reset !== 'none') {
-                    assert.equal(calls.length, i + 1, `${reset} at ${id}`);
+                    if (reset === 'superseded') root.startKGlobalAccelCleanup();
+                    assert.equal(calls.length, i + 1, `${reset} at ${i}`);
                     break;
                 }
             }
-            if (reset !== 'destroy') assert.equal(root.cleanupInFlight, false);
+            if (reset !== 'destroy') assert.equal(root.cleanupRun, null);
         }
     }
+});
+
+test('KWin only unregisters known dead owners, even after a lost replacement poll reply', () => {
+    for (const result of [[true], [], [0], ['false'], [false, false], null]) {
+        const {root, reply, calls, fail, retry} = cleanupFixture();
+        root.recoveryAttempts = 3;
+        root.startKGlobalAccelCleanup();
+        reply(cleanupReplies[0]);
+        reply([['mode-main-id-1', ':1.44:mode-main-id-1', `${scope}:1:mode-main-id-2`, replacement, orphanA]]);
+        root.startPoll();
+        reply(result, result ? 'onFinished' : 'onFailed');
+        fail();
+        reply([false]);
+        reply([true]);
+        assert.deepEqual(calls.slice(2), [['cleanupOwnerCall', ':1.44'], ['cleanupOwnerCall', ':1.43'],
+            ['cleanupUnregCall', 'aerospace-rs', orphanA]]);
+        assert.equal(retry.running, true, 'retry independent of window recovery budget');
+        root.startPoll();
+        retry.fire();
+        assert.equal(calls.length, 5, 'wait for outstanding poll before starting');
+        fail();
+        reply(cleanupReplies[0]);
+        reply([[replacement]]);
+        reply([false]);
+        assert.deepEqual(calls.at(-1), ['cleanupUnregCall', 'aerospace-rs', replacement]);
+    }
+});
+
+test('KWin releases dead-owner actions for empty and multiline mode names', () => {
+    const {root, reply, calls} = cleanupFixture();
+    const names = ['', 'a\u2028b', 'a\u2029b', 'a\nb'].map((mode, i) =>
+        `${scope}:1.43:mode-${mode}-id-${i}`);
+    root.startKGlobalAccelCleanup();
+    reply(cleanupReplies[0]);
+    reply([[...names, `${scope}:1.43:mode-main-id-`, `${scope}:1.43:mode-main-id-2x`]]);
+    assert.deepEqual(calls.at(-1), ['cleanupOwnerCall', ':1.43']);
+    reply([false]);
+    for (const name of names) {
+        assert.deepEqual(calls.at(-1), ['cleanupUnregCall', 'aerospace-rs', name]);
+        reply([true]);
+    }
+    assert.equal(calls.length, names.length + 3);
+});
+
+test('KWin discovers late orphans after an empty pass and cannot target a reused bus number', () => {
+    const {root, reply, calls, failedPoll, retry} = cleanupFixture();
+    root.recoveryAttempts = 3;
+    root.startKGlobalAccelCleanup();
+    reply(cleanupReplies[0]);
+    reply([[]]);
+    assert.equal(retry.running, true);
+    failedPoll();
+    retry.fire();
+    reply(cleanupReplies[0]);
+    reply([[orphanA]]);
+    reply([false]);
+    const newAction = orphanA.replace('a'.repeat(32), 'b'.repeat(32));
+    assert.deepEqual(calls.at(-1), ['cleanupUnregCall', 'aerospace-rs', orphanA]);
+    assert.ok(!calls.flat().includes(newAction));
 });
 
 test('KWin disconnect watchdog cannot clean up shortcuts or spend retries after reconnect', () => {
@@ -756,6 +925,7 @@ function fixture() {
     const eventBatchTimer = {start() { this.running = true; }};
     const context = {root, pushCall, pollCall, eventBatchTimer, Qt: {callLater: fn => fn()},
         reconnectTimer: {start() { this.running = true; }},
+        cleanupRetryTimer: {restart() { this.running = true; }, stop() { this.running = false; }},
         disconnectRestoreTimer: {start() { this.running = true; }, stop() { this.running = false; }},
         modalFocusTimer: {stop() {}}, modalOverlay: {visible: true}};
     for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'recoveryFence', 'verifiedRelease', 'handlePollEnvelope', 'executeCommand',
