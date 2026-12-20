@@ -4,7 +4,7 @@ import json
 import os
 
 
-def interrupt(before, manager, fixture, wal, snapshot, query, wait, children):
+def interrupt(before, manager, fixture, wal, snapshot, query, wait, children, set_bridge):
     target, control = before["windows"]
     rows = query("list-windows", "--workspace", "1", "--pid", str(fixture.pid),
                  "--format", "%{window-id-native}|%{window-id}")
@@ -35,6 +35,11 @@ def interrupt(before, manager, fixture, wal, snapshot, query, wait, children):
     changes = initial["windows"][1]["changes"]
     if changes <= control["changes"] or initial["windows"][0]["changes"] <= target["changes"]:
         raise RuntimeError("observer missed control expansion or target minimize")
+
+    if os.getenv("AEROGRID_GNOME_REPLACE") == "1":
+        from gnome_replacement import interrupt_replacement
+        return interrupt_replacement(before, initial, entries, manager, wal, snapshot,
+                                     wait, children, set_bridge)
 
     def sample():
         data = snapshot()

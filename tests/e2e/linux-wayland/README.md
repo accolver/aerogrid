@@ -65,6 +65,18 @@ This directory provides reproducible headless verification for `aero-backend-lin
    since the sibling expanded. The one-entry journal must remain byte-identical
    after SIGKILL: compositor recovery does not write daemon storage.
 
+   **Interrupt extension replacement (#35, GTK on GNOME 48.7):**
+   ```bash
+   AEROGRID_GNOME_REPLACE=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   ```
+   Use the same release build. The private Shell disables the extension,
+   synchronously restoring its hide, then enables it again. Check the new
+   socket's visible Hello and withhold only the real `WindowHidden` reply
+   for the newer owned re-hide. Kill the daemon while that reply is pending
+   and the matching renewed journal is durable. Require one disconnect
+   restoration after at least three seconds, exact frames and Mutter flags,
+   zero visible sibling changes and an unchanged journal after death.
+
    **Interrupt the prune after native show (#35):**
    ```bash
    AEROGRID_GNOME_PRUNE=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
