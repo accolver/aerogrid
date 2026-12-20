@@ -174,20 +174,18 @@ impl Session {
                     self.coordinator.clone().confirm_destroy_async(r).await;
                 }
                 PendingCoordinatorOp::PruneAllHidden {
+                    retain_gnome,
                     wal_seq,
                     monitors,
                     now_ms,
                 } => {
                     self.coordinator
                         .clone()
-                        .prune_all_hidden_async(wal_seq, monitors, now_ms)
+                        .prune_all_hidden_async(wal_seq, monitors, now_ms, retain_gnome)
                         .await;
                 }
                 PendingCoordinatorOp::ExecutePlan(packet) => assert_eq!(
-                    self.coordinator
-                        .clone()
-                        .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
-                        .await,
+                    self.coordinator.clone().execute_packet_async(*packet).await,
                     []
                 ),
                 _ => panic!("unexpected coordinator operation"),
@@ -610,7 +608,7 @@ async fn kwin_bulk_prune_and_rehide_do_not_release_a_live_registration() {
         let seq = s.wal.latest().unwrap().payload.wal_seq;
         s.coordinator
             .clone()
-            .prune_all_hidden_async(seq + 1, vec![], 0)
+            .prune_all_hidden_async(seq + 1, vec![], 0, None)
             .await;
         s.check_hidden(true);
         let first_hide = s.hide_generation();

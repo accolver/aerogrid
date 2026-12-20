@@ -21,16 +21,16 @@ def install(bridge, inject, drop):
             root.connected = true;""")
     inject(bridge, "saved.epoch = epoch;", """saved.epoch = epoch;
                     root.evidence("hide", {id: h.internal_id, hide: saved.hideGen})""")
-    inject(bridge, "root.restoreOwned(win, op.internal_id);", """
+    inject(bridge, "root.restoreOwned(win, id, () => live(previous));", """
                         const show = {internal_id: op.internal_id, tx_gen: op.tx_gen,
                                       unhide: op.unhide, hide: saved.hideGen}
                         if (win.caption === "AeroGridFixture-1") {
                             root.held = show
                             root.evidence("hold", show)
-                            continue
+                            return
                         }
                         root.evidence("show", show)
-                        root.restoreOwned(win, op.internal_id);""")
+                        root.restoreOwned(win, id, () => live(previous));""")
     # Keep geometry settlement live, removing only the ownership proof from
     # every genuine receipt for this generation (including later layouts).
     if drop:

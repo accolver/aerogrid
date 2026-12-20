@@ -81,7 +81,8 @@ def script_toggle(work, wait, children):
     return toggle
 
 
-def replace_script(work, wait, children, snapshot, hidden, query, events, before, last_focus, pid):
+def replace_script(work, wait, children, snapshot, hidden, query, events, before, last_focus, pid,
+                   checkpoints):
     toggle = script_toggle(work, wait, children)
     originals = {w["id"]: w for w in before["windows"]}
     handles = {key: w["handle"] for key, w in originals.items()}
@@ -121,15 +122,21 @@ def replace_script(work, wait, children, snapshot, hidden, query, events, before
             for line in events.read_bytes()[offset:].splitlines()), children)
 
     parked = wait("both clients hidden before script unload", hidden, children)
-    for _ in range(2):
+    for cycle in (1, 2):
+        prefix = f"reload_{cycle}_"
+        checkpoints[prefix + "parked_seq"] = parked["seq"]
         toggle(False)
         fence = wait("observer after unload", snapshot, children)
+        # The latest line may predate reconfigure. Only a later tick can prove restoration.
+        checkpoints[prefix + "fence_seq"] = fence["seq"]
         shown = wait("unload restored both frames and original flags",
                      lambda: visible(max(fence["seq"], parked["seq"])), children)
+        checkpoints[prefix + "shown_seq"] = shown["seq"]
         baseline = journal()["wal_seq"]
         toggle(True)
         parked = wait("replacement automatically re-hid both clients with fresh WAL",
                       lambda: rehidden(shown["seq"], baseline), children)
+        checkpoints[prefix + "rehidden_seq"] = parked["seq"]
     switch("1")
     shown = wait("replacement restored both frames, flags and focus",
                  lambda: visible(parked["seq"], True), children)
