@@ -50,7 +50,7 @@ def report(label, samples):
     return values[1]
 
 
-def measure(daemon, env, cli):
+def measure(daemon, env, cli, probe=None):
     query = idle.ready(daemon, env, cli)
     owners = {}
     groups = {1: set(), 2: set()}
@@ -133,9 +133,14 @@ def measure(daemon, env, cli):
                 visible = groups[target]
                 hidden = groups[3 - target]
                 converge(hidden)
+                if mode == "CLI" and probe:
+                    probe.begin(turn)
                 start = time.perf_counter_ns()
                 if mode == "CLI":
-                    query("workspace", str(target))
+                    if probe:
+                        probe.switch(target)
+                    else:
+                        query("workspace", str(target))
                     replies.append((time.perf_counter_ns() - start) / 1e6)
                 else:
                     exchange(clients[0], str(target))
@@ -144,6 +149,8 @@ def measure(daemon, env, cli):
                 journal(hidden)
                 verified.append((time.perf_counter_ns() - start) / 1e6)
                 converge(visible, recheck=True)
+                if mode == "CLI" and probe:
+                    probe.finish(turn, target, replies[-1], native[-1], verified[-1])
                 if turn % 100 == 99:
                     snapshots.append(resources(daemon.pid)[1])
             final_calls, final_chars = writes(daemon.pid)
