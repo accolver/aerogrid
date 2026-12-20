@@ -183,11 +183,12 @@ esac
     def test_collision_requires_two_authorized_hides_and_no_failed_dispatch(self):
         def row(seq, start, verdict, dispatch):
             failed = verdict == "write_error"
-            rename = "rename=None renamed=None" if failed else "rename=Some(4) renamed=Some((80000, true))"
+            rename = ("opened=None write_done=None closed=None rename=None renamed=None" if failed else
+                      "opened=Some(4) write_done=Some(4) closed=Some(4) rename=Some(4) renamed=Some((80000, true))")
             status = "write_error" if failed else "ok"
             end = 51000 if verdict == "deadline" else 81000
             return (f'gnome_wal_us: plan={seq} submitted_us={start} seq={seq} queue=Some(1) locked=Some(2) '
-                    f'{rename} returned=Some((80001, "{status}")) wait=Some(3) '
+                    f'dir_ready=Some(3) encoded=Some(3) {rename} returned=Some((80001, "{status}")) wait=Some(3) '
                     f'verdict=Some(({end}, "{verdict}")) hide_dispatch={dispatch}')
 
         rows = [row(2, 0, "deadline", "None"), row(3, 160000, "ack", "Some(82000)"),
@@ -197,6 +198,7 @@ esac
                                   row(5, 700000, "ack", "Some(82000)")], 2, False)
         for index, old, new in ((0, "80000", "51000"), (0, "dispatch=None", "dispatch=Some(6)"),
                                 (1, "Some(82000)", "None"), (2, "rename=None", "rename=Some(4)"),
+                                (2, "opened=None", "opened=Some(4)"), (2, "encoded=Some(3)", "encoded=None"),
                                 (2, "dispatch=None", "dispatch=Some(6)"), (3, "seq=6", "seq=7")):
             bad = rows.copy()
             bad[index] = bad[index].replace(old, new)
@@ -206,7 +208,8 @@ esac
     def test_deadlines_after_publication_are_separate_from_frozen_evidence(self):
         rows = [
             f'gnome_wal_us: plan={seq + 10} submitted_us={start} seq={seq} queue=Some(1) '
-            'locked=Some(2) rename=Some(51000) renamed=Some((52000, true)) '
+            'locked=Some(2) dir_ready=Some(4) encoded=Some(5) opened=Some(6) '
+            'write_done=Some(7) closed=Some(8) rename=Some(51000) renamed=Some((52000, true)) '
             'returned=Some((53000, "ok")) wait=Some(3) verdict=Some((50500, "deadline")) '
             'hide_dispatch=None'
             for seq, start in ((9, 0), (10, 151000))
@@ -234,6 +237,11 @@ case "$1" in
         pending = rows[1].replace("151000", "0").replace('Some((50500, "deadline"))', "None")
         self.assertEqual(desktop.gnome_wal_lines(rows[0] + "\n" + pending), [rows[0], pending])
         for bad in ("private\n" + rows[0], rows[0] + " private", rows[0].replace("ok", "private"),
+                    rows[0].replace("opened=Some(6)", "opened=private"),
+                    rows[0].replace("encoded=Some(5) ", ""),
+                    rows[0].replace("closed=Some(8)", "closed=None"),
+                    rows[0].replace("rename=Some(51000)", "rename=None"),
+                    rows[0].replace("write_done=Some(7)", "write_done=Some(9)"),
                     rows[1], "\n".join([*rows, pending]), rows[0].replace("submitted_us=0 ", ""),
                     rows[0].replace("Some(1)", "Some(" + "1" * 100 + ")"),
                     "\n".join(rows * 4), "x" * 65537 + "\n" + rows[0]):

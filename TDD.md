@@ -659,6 +659,13 @@ An absent stamp alone cannot distinguish rejection from supersession or a
 pending dispatch. Freeze failure observations before querying; retain only validated timing
 lines and correlate by WAL sequence, not the compositor's clock.
 
+Only this GNOME diagnostic adds offsets between `locked` and `rename` (#243, #281):
+`dir_ready` after private-directory checks, `encoded` after serialization,
+`opened` after exclusive temporary creation, `write_done` after the write/flush
+attempt, and `closed` after dropping the file. A collision stops at `encoded`.
+The last two stamps do not imply successful I/O or durability. Read the writer
+result separately. Never export paths, payloads or error text.
+
 For GNOME only, `submitted_us` is relative to the oldest retained submission
 in that snapshot (#230). Add it to each attempt-local offset to compare
 milestones within the snapshot. Eviction rebases the origin. Warning receipt

@@ -139,9 +139,11 @@ def gnome_wal_lines(text):
 
     writer = result('"ok"|"cancelled"|"prepare_error"|"write_error"')
     verdict = result('"ack"|"superseded"|"write_error"|"join_error"|"deadline"')
+    stages = ("queue", "locked", "dir_ready", "encoded", "opened", "write_done", "closed", "rename")
+    publication = " ".join(rf"{key}=(?:None|Some\(({number})\))" for key in stages)
     row = re.compile(
-        rf"gnome_wal_us: plan={number} submitted_us=({number}) seq={number} queue={stamp} locked={stamp} "
-        rf"rename={stamp} renamed={result('true|false')} returned={writer} "
+        rf"gnome_wal_us: plan={number} submitted_us=({number}) seq={number} {publication} "
+        rf"renamed=(?:None|Some\(\(({number}), (?:true|false)\)\)) returned={writer} "
         rf"wait={stamp} verdict={verdict} hide_dispatch={stamp}"
     )
     previous = None
@@ -152,6 +154,11 @@ def gnome_wal_lines(text):
         start = int(match[1])
         if (previous is None and start != 0) or (previous is not None and start < previous):
             return []
+        # A concurrent snapshot can end at any stage. Wait and verdict run independently.
+        offsets = match.groups()[1:]
+        for earlier, later in zip(offsets, offsets[1:]):
+            if later is not None and (earlier is None or int(later) < int(earlier)):
+                return []
         previous = start
     return lines
 
@@ -169,7 +176,8 @@ def verify_collision(rows, visible_seq, delayed):
                 and '"ok")) wait=' in row and '"ack")) hide_dispatch=Some(' in row):
             raise RuntimeError(f"missing GNOME WAL authorization for hide {seq}")
     failed = attempt(visible_seq + 2)
-    if not ('rename=None renamed=None returned=Some(' in failed
+    if not (re.search(r'encoded=Some\([0-9]+\) opened=None write_done=None closed=None '
+                      r'rename=None renamed=None returned=Some\(', failed)
             and '"write_error")) wait=' in failed
             and failed.endswith('"write_error")) hide_dispatch=None')):
         raise RuntimeError("missing GNOME WAL collision timing evidence")

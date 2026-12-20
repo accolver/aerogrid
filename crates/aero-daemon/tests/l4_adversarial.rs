@@ -228,7 +228,9 @@ impl L4Harness {
             writer.unwrap_or_else(|| wal.clone()),
             PlanCoordinatorConfig::default(),
         );
-        let coordinator = Arc::new(if trace {
+        let coordinator = Arc::new(if trace && profile == TargetProfile::LinuxGnome {
+            coordinator.with_gnome_wal_timings()
+        } else if trace {
             coordinator.with_wal_timings()
         } else {
             coordinator
@@ -2291,7 +2293,7 @@ async fn gnome_two_late_publications_preserve_both_deadlines_without_bridge_prob
     // retry intervals aren't wall-clock lower bounds on the measured gap.
     let offset = |line: &str, key: &str| {
         line.split_once(key)
-            .and_then(|(_, value)| value.split([' ', ',']).next())
+            .and_then(|(_, value)| value.split([' ', ',', ')']).next())
             .and_then(|digits| digits.parse::<u128>().ok())
             .unwrap_or_else(|| panic!("missing {key}"))
     };
@@ -2299,6 +2301,19 @@ async fn gnome_two_late_publications_preserve_both_deadlines_without_bridge_prob
     assert!(offset(lines[1], "submitted_us=") >= offset(lines[0], "verdict=Some(("));
     for (line, seq) in lines.iter().zip(sequences) {
         assert!(line.contains(&format!(" seq={seq} queue=Some(")));
+        let mut previous = offset(line, "locked=Some(");
+        for field in [
+            "dir_ready",
+            "encoded",
+            "opened",
+            "write_done",
+            "closed",
+            "rename",
+        ] {
+            let current = offset(line, &format!(" {field}=Some("));
+            assert!(current >= previous, "{field} out of order: {line}");
+            previous = current;
+        }
         assert!(line.contains("renamed=Some((") && line.contains(", true))"));
         assert!(line.ends_with("\"deadline\")) hide_dispatch=None"));
     }
