@@ -10,11 +10,19 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 aero-cli-args = { path = "../crates/aero-cli-args" }
+aero-backend-linux-wayland = { path = "../crates/aero-backend-linux-wayland" }
 aero-config = { path = "../crates/aero-config" }
 aero-daemon = { path = "../crates/aero-daemon" }
 aero-ipc = { path = "../crates/aero-ipc" }
 aero-platform = { path = "../crates/aero-platform" }
 serde_json = "1.0"
+
+[[bin]]
+name = "fuzz_kwin_batch"
+path = "fuzz_targets/fuzz_kwin_batch.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "fuzz_shell_parser"

@@ -591,6 +591,57 @@ fn stale_native_start_cannot_reopen_a_completed_gesture() {
 }
 
 #[test]
+fn x11_cancelled_minimize_does_not_commit_or_poison_the_next_drag() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxX11, false);
+    h.spawn_window(1, 111, "Client");
+    let handle = PlatformWindowHandle(1);
+    let press = |at| PlatformEvent::UserDragStarted {
+        handle,
+        alt_move_start: Some(Rect::new(0, 0, 1920, 1080)),
+        at,
+    };
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(press(at));
+    h.brain.drain_all(at);
+    assert!(h.brain.geometry_fsm().has_any_user_manipulating());
+    let cancel = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::BridgeDragCancelled { at: cancel });
+    h.brain.drain_all(cancel);
+    assert!(!h.brain.geometry_fsm().has_any_user_manipulating());
+    let wk = h
+        .brain
+        .world()
+        .window_by_handle(handle)
+        .unwrap_or_else(|| panic!("lost client"));
+    assert!(matches!(
+        h.brain.world().windows()[wk].placement(),
+        aero_core::WindowPlacement::Tiling { .. }
+    ));
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(press(at));
+    h.brain
+        .push_platform_event(PlatformEvent::BridgeDragCancelled { at: cancel });
+    h.brain.drain_all(at);
+    assert!(h.brain.geometry_fsm().has_any_user_manipulating());
+    // Translate without resizing: a size change selects the resize path.
+    let final_rect = Rect::new(20, 30, 1920, 1080);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+        handle,
+        final_rect,
+        pointer: None,
+        at,
+    });
+    h.brain.drain_all(at);
+    assert_eq!(
+        h.brain.world().windows()[wk].floating_rect,
+        Some(final_rect)
+    );
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
 fn bridge_disconnect_aborts_only_the_old_grab_and_mixed_scale_drop_keeps_focus() {
     let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
     h.brain
@@ -850,6 +901,362 @@ async fn check_x11_replacement(command: &[&str], focused: u64) {
     );
 }
 
+fn delayed_ack_harness(
+    path: &std::path::Path,
+    panic_on_retry: bool,
+) -> (
+    L4Harness,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    use aero_daemon::{DiskWalWriter, WalDocument, WalWriter};
+    use std::sync::{Mutex, mpsc};
+    // Real atomic rename, then withhold only the writer's acknowledgement.
+    // This produces a correct journal even though Stage B must be aborted.
+    struct DelayedAck {
+        disk: DiskWalWriter,
+        panic_on_retry: bool,
+        published: mpsc::SyncSender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+    impl WalWriter for DelayedAck {
+        fn write_wal(&self, doc: &WalDocument) -> std::io::Result<()> {
+            self.disk.write_wal(doc)?;
+            if doc.payload.wal_seq == 2 {
+                assert!(!self.panic_on_retry, "injected writer panic after rename");
+                self.published.send(()).unwrap_or_else(|e| panic!("{e}"));
+                self.resume
+                    .lock()
+                    .unwrap_or_else(|e| panic!("{e}"))
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+            Ok(())
+        }
+        fn prune_wal(&self, doc: &WalDocument) -> std::io::Result<()> {
+            self.disk.prune_wal(doc)
+        }
+    }
+    let state = path
+        .parent()
+        .unwrap_or_else(|| panic!("no state directory"));
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
+    }
+    assert!(dir.recursive(false).create(state).is_ok());
+    let collision = path.with_file_name(format!(".recovery.json.tmp.{}.1", std::process::id()));
+    assert!(std::fs::write(collision, b"reserved").is_ok());
+    let disk = DiskWalWriter::new(path.to_owned());
+    let (published, ready) = mpsc::sync_channel(1);
+    let (resume, release) = mpsc::sync_channel(1);
+    let writer = Arc::new(DelayedAck {
+        disk,
+        panic_on_retry,
+        published,
+        resume: Mutex::new(release),
+    });
+    let h = L4Harness::with_writer(
+        "config-version = 2",
+        TargetProfile::LinuxX11,
+        false,
+        false,
+        Some(writer),
+    );
+    (h, ready, resume)
+}
+
+async fn collide_first_hide(h: &mut L4Harness) {
+    h.spawn_window(10, 100, "Editor");
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    let first = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing hide"));
+    let failures = h
+        .coordinator
+        .clone()
+        .execute_plan_async(first.plan, first.monitors, first.now_ms)
+        .await;
+    assert!(matches!(
+        failures.as_slice(),
+        [ApplyOutcome::WalFailed {
+            kind: aero_platform::backend::WalFailure::Write,
+            wal_seq: 1,
+            ..
+        }]
+    ));
+    let at = h.clock.advance_ms(1);
+    for outcome in failures {
+        h.brain
+            .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+    }
+    h.brain.drain_all(at);
+    h.brain.drain_all(h.clock.advance_ms(100));
+}
+
+#[tokio::test]
+async fn x11_late_wal_ack_after_collision_requires_fresh_authorization() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = tmp.path().join("state/recovery.json");
+    let (mut h, ready, resume) = delayed_ack_harness(&path, false);
+    let tile = PlatformWindowHandle(10);
+    collide_first_hide(&mut h).await;
+    let retry = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing retry"));
+    tokio::time::pause();
+    let mut staged = std::pin::pin!(h.coordinator.clone().execute_plan_async(
+        retry.plan,
+        retry.monitors,
+        retry.now_ms
+    ));
+    // Start the writer without advancing the paused coordinator deadline.
+    tokio::select! {
+        biased;
+        _ = &mut staged => panic!("ack was not held"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(matches!(
+        tokio::task::spawn_blocking(move || ready.recv_timeout(Duration::from_secs(5))).await,
+        Ok(Ok(()))
+    ));
+    tokio::time::advance(Duration::from_millis(251)).await;
+    let outcomes = staged.await;
+    tokio::time::resume();
+    assert!(resume.send(()).is_ok());
+    assert!(matches!(
+        outcomes.as_slice(),
+        [ApplyOutcome::WalFailed {
+            kind: aero_platform::backend::WalFailure::Deadline,
+            wal_seq: 2,
+            ..
+        }]
+    ));
+    let at = h.clock.advance_ms(251);
+    for outcome in outcomes {
+        h.brain
+            .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+    }
+    h.brain.drain_all(at);
+    let doc = || {
+        aero_daemon::read_and_verify_wal(&path)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("missing journal"))
+            .payload
+    };
+    assert_eq!(doc().wal_seq, 2);
+    assert_eq!(doc().entries[0].handle, tile);
+    assert!(!h.backend.is_hidden(tile));
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    h.brain.drain_all(h.clock.advance_ms(499));
+    assert!(h.brain.take_pending_async_plans().is_empty());
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let mut plans = h.brain.take_pending_async_plans();
+    assert_eq!(
+        plans.len(),
+        1,
+        "published WAL alone did not hide the outgoing window"
+    );
+    let fresh = plans.remove(0);
+    assert_eq!(fresh.plan.wal_seq, 3);
+    assert_eq!(
+        h.coordinator
+            .clone()
+            .execute_plan_async(fresh.plan, fresh.monitors, fresh.now_ms)
+            .await,
+        []
+    );
+    assert!(h.backend.is_hidden(tile));
+    assert_eq!(doc().wal_seq, 3);
+    assert_eq!(doc().entries, h.coordinator.current_recovery_entries());
+}
+
+#[tokio::test]
+async fn x11_worker_panic_after_rename_does_not_grant_timeout_allowance() {
+    use aero_platform::backend::WalFailure;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = tmp.path().join("state/recovery.json");
+    let (mut h, _, _) = delayed_ack_harness(&path, true);
+    collide_first_hide(&mut h).await;
+    let packet = h
+        .brain
+        .take_pending_async_plans()
+        .pop()
+        .unwrap_or_else(|| panic!("missing retry"));
+    let outcomes = Arc::clone(&h.coordinator)
+        .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+        .await;
+    assert!(matches!(
+        outcomes.as_slice(),
+        [ApplyOutcome::WalFailed {
+            kind: WalFailure::Worker,
+            ..
+        }]
+    ));
+    let at = h.clock.advance_ms(1);
+    for outcome in outcomes {
+        h.brain
+            .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+    }
+    h.brain.drain_all(at);
+    h.brain.drain_all(h.clock.advance_ms(2000));
+    assert!(h.brain.take_pending_async_plans().is_empty());
+    assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    assert!(
+        matches!(aero_daemon::read_and_verify_wal(&path), Ok(Some(doc)) if doc.payload.wal_seq == 2)
+    );
+}
+
+#[test]
+fn x11_mixed_retry_deadlines_do_not_accelerate_other_windows() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+    let a = PlatformWindowHandle(10);
+    let b = PlatformWindowHandle(20);
+    h.spawn_window(10, 100, "A");
+    h.run_ipc_sync(&["workspace", "2"]);
+    h.spawn_window(20, 200, "B");
+    for (step, count) in [(0, 1), (1, 2)] {
+        let plan = h
+            .brain
+            .take_pending_async_plans()
+            .pop()
+            .unwrap_or_else(|| panic!("no plan"))
+            .plan;
+        assert_eq!(plan.hides.len(), count);
+        assert!(plan.hides.iter().any(|op| op.handle == a));
+        let at = h.clock.advance_ms(1);
+        h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            at,
+            outcome: ApplyOutcome::WalFailed {
+                plan_id: plan.plan_id,
+                wal_seq: plan.wal_seq,
+                kind: aero_platform::backend::WalFailure::Deadline,
+                reason: "deadline".into(),
+            },
+        });
+        h.brain.drain_all(at);
+        if step == 0 {
+            // A new workspace change independently supersedes A's first retry.
+            h.run_ipc_sync(&["workspace", "3"]);
+        }
+    }
+    h.brain.drain_all(h.clock.advance_ms(100));
+    let mut plans = h.brain.take_pending_async_plans();
+    assert_eq!(plans.len(), 1);
+    let plan = plans.remove(0).plan;
+    assert_eq!(plan.hides.len(), 1);
+    assert_eq!(plan.hides[0].handle, b);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        at,
+        outcome: ApplyOutcome::Hidden {
+            handle: b,
+            tx_gen: plan.hides[0].tx_gen,
+        },
+    });
+    h.brain.drain_all(at);
+    h.brain.drain_all(h.clock.advance_ms(398));
+    assert!(h.brain.take_pending_async_plans().is_empty());
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let plans = h.brain.take_pending_async_plans();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].plan.hides.len(), 1);
+    assert_eq!(plans[0].plan.hides[0].handle, a);
+}
+
+#[test]
+fn x11_timeout_budget_ends_on_final_failure_reversal_or_destroy() {
+    use aero_platform::backend::WalFailure;
+    for end in ["exhaust", "reverse", "disable", "destroy", "lock"] {
+        let mut h =
+            L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+        h.spawn_window(10, 100, "Editor");
+        h.run_ipc_sync(&["workspace", "2"]);
+        let tile = PlatformWindowHandle(10);
+        for step in 0..=2 {
+            let plan = h
+                .brain
+                .take_pending_async_plans()
+                .pop()
+                .unwrap_or_else(|| panic!("missing {end} attempt {step}"))
+                .plan;
+            assert_eq!(plan.hides.len(), 1);
+            assert_eq!(plan.hides[0].handle, tile);
+            let at = h.clock.advance_ms(1);
+            let failure = PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::WalFailed {
+                    kind: WalFailure::Deadline,
+                    plan_id: plan.plan_id,
+                    wal_seq: plan.wal_seq,
+                    reason: "deadline".into(),
+                },
+                at,
+            };
+            h.brain.push_platform_event(failure.clone());
+            h.brain.drain_all(at);
+            h.brain.push_platform_event(failure);
+            h.brain.drain_all(at);
+            if step == 0 {
+                h.brain.drain_all(h.clock.advance_ms(100));
+                continue;
+            }
+            if step == 2 {
+                break;
+            }
+            match end {
+                "reverse" => {
+                    h.run_ipc_sync(&["workspace", "1"]);
+                }
+                "disable" => {
+                    h.run_ipc_sync(&["enable", "off"]);
+                }
+                "destroy" => {
+                    h.brain
+                        .push_platform_event(PlatformEvent::WindowDestroyed { handle: tile, at });
+                    h.brain.drain_all(at);
+                }
+                "lock" => {
+                    h.brain
+                        .push_platform_event(PlatformEvent::SessionLocked { at });
+                    h.brain.drain_all(h.clock.advance_ms(600));
+                    assert!(h.brain.take_pending_async_plans().is_empty());
+                    let at = h.clock.advance_ms(1);
+                    h.brain
+                        .push_platform_event(PlatformEvent::SessionUnlocked { at });
+                    h.brain.drain_all(h.clock.advance_ms(1499));
+                    assert!(h.brain.take_pending_async_plans().is_empty());
+                    h.brain.drain_all(h.clock.advance_ms(1));
+                    continue;
+                }
+                _ => {
+                    h.brain.drain_all(h.clock.advance_ms(500));
+                    continue;
+                }
+            }
+            break;
+        }
+        h.brain.drain_all(h.clock.advance_ms(5000));
+        h.run_ipc_sync(&["list-windows", "--all"]);
+        assert!(
+            h.brain
+                .take_pending_async_plans()
+                .iter()
+                .all(|p| p.plan.hides.is_empty()),
+            "{end}"
+        );
+        assert!(!h.backend.is_hidden(tile));
+    }
+}
+
 #[tokio::test]
 async fn x11_transient_wal_failure_retries_once_without_another_command() {
     for (failures, supersede) in [(1, false), (2, false), (2, true)] {
@@ -902,6 +1309,22 @@ async fn x11_transient_wal_failure_retries_once_without_another_command() {
                 assert_eq!(retries.len(), 0);
                 h.brain.drain_all(h.clock.advance_ms(2000));
                 assert_eq!(h.brain.take_pending_async_plans().len(), 0);
+                // A real replacement after storage recovers must still reconcile.
+                h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+                let mut plans = h.brain.take_pending_async_plans();
+                assert_eq!(plans.len(), 1);
+                let next = plans.remove(0);
+                assert_eq!(next.plan.hides.len(), 1);
+                assert_eq!(next.plan.hides[0].handle, tile);
+                let outcomes = Arc::clone(&h.coordinator)
+                    .execute_plan_async(next.plan, next.monitors, next.now_ms)
+                    .await;
+                assert_eq!(outcomes, []);
+                assert!(h.backend.is_hidden(tile));
+                assert_eq!(
+                    h.wal.latest().map(|d| d.payload.entries[0].handle),
+                    Some(tile)
+                );
                 break;
             }
             assert_eq!(retries.len(), 1);
@@ -2876,6 +3299,457 @@ async fn x11_failed_retry_must_not_forget_a_hide_already_sent() {
 }
 
 #[test]
+fn x11_minimize_restore_survives_superseding_activation() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+    let handle = PlatformWindowHandle(10);
+    let at = h.clock.advance_ms(1);
+    let mut info = test_window(10, 100, "Editor");
+    info.is_minimized = true;
+    h.brain
+        .push_platform_event(PlatformEvent::X11WindowCreated {
+            info: Box::new(info),
+            lifetime: [1; 4],
+            at,
+        });
+    h.brain.drain_all(at);
+    drop(h.brain.take_pending_async_plans());
+    // Saturate external Lane 2 before the first MapRequest. The activation
+    // must survive admission pressure without displacing earlier commands.
+    for _ in 0..256 {
+        h.brain
+            .push_platform_event(PlatformEvent::ExternalDesktopSwitchRequested {
+                workspace: "2".into(),
+                at,
+            });
+    }
+    for _ in 0..2 {
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle, at });
+        h.brain.drain_all(at);
+        let packet = h
+            .brain
+            .take_pending_async_plans()
+            .pop()
+            .unwrap_or_else(|| panic!("no activation"));
+        assert_eq!(packet.plan.focus.and_then(|f| f.target), Some(handle));
+        assert!(
+            packet
+                .plan
+                .show_and_move
+                .iter()
+                .any(|op| op.handle == handle && op.unhide)
+        );
+    }
+}
+
+#[test]
+fn x11_retirement_releases_current_hide_without_a_command() {
+    for end in ["release", "exhaust", "repeat", "reverse", "disable"] {
+        check_retirement_release(end);
+    }
+}
+
+fn check_retirement_release(end: &str) {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxX11, false);
+    let handle = PlatformWindowHandle(10);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::X11WindowCreated {
+            info: Box::new(test_window(10, 100, "Editor")),
+            lifetime: [1; 4],
+            at,
+        });
+    h.brain.drain_all(at);
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    assert!(h.backend.is_hidden(handle));
+    h.wal
+        .fail_next_prunes(if end == "exhaust" { 3 } else { 2 }, "retirement failure");
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::X11Minimized {
+        handle,
+        previous: [1; 4],
+        lifetime: [2; 4],
+        at,
+    });
+    h.brain.drain_all(at);
+    if end == "repeat" {
+        // B has no journal entry. Its successful retirement must not
+        // release C while A's record is still pending.
+        h.brain.push_platform_event(PlatformEvent::X11Minimized {
+            handle,
+            previous: [2; 4],
+            lifetime: [3; 4],
+            at,
+        });
+        h.brain.drain_all(at);
+    }
+    h.brain
+        .push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle, at });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert!(!h.backend.is_hidden(handle));
+    h.spawn_window(20, 200, "Sibling");
+    // Explicit activation restored the client onto the current workspace (2).
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    let marker = |h: &L4Harness| {
+        h.wal.latest().and_then(|d| {
+            d.payload
+                .entries
+                .iter()
+                .find(|entry| entry.handle == handle)
+                .map(|entry| entry.hide_method)
+        })
+    };
+    for ms in [101, 499] {
+        h.brain.drain_all(h.clock.advance_ms(ms));
+        assert_eq!(
+            marker(&h),
+            Some(aero_platform::HideMethod::X11UnmapMarked([1; 4]))
+        );
+        assert!(!h.backend.is_hidden(handle));
+        assert!(h.backend.is_hidden(PlatformWindowHandle(20)));
+    }
+    if end == "reverse" {
+        assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    } else if end == "disable" {
+        assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0);
+    }
+    h.brain.drain_all(h.clock.advance_ms(1));
+    if end == "exhaust" {
+        h.brain.drain_all(h.clock.advance_ms(2000));
+        assert!(!h.backend.is_hidden(handle));
+        assert_eq!(
+            marker(&h),
+            Some(aero_platform::HideMethod::X11UnmapMarked([1; 4]))
+        );
+        assert!(
+            h.brain
+                .wal_warning()
+                .is_some_and(|w| w.contains("unresolved prior X11 lifetime"))
+        );
+        h.brain.world().assert_invariants(true, true);
+        return;
+    }
+    if matches!(end, "reverse" | "disable") {
+        h.brain.drain_all(h.clock.advance_ms(2000));
+        assert!(!h.backend.is_hidden(handle));
+        assert_eq!(marker(&h), None);
+        h.brain.world().assert_invariants(true, true);
+        return;
+    }
+    assert!(
+        h.backend.is_hidden(handle),
+        "retirement stranded the restored client"
+    );
+    assert!(h.backend.is_hidden(PlatformWindowHandle(20)));
+    assert_eq!(
+        marker(&h),
+        Some(aero_platform::HideMethod::X11UnmapMarked(
+            [if end == "repeat" { 3 } else { 2 }; 4]
+        ))
+    );
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(2));
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[tokio::test]
+async fn x11_retirement_wakeup_preserves_sibling_wal_budget() {
+    use aero_daemon::PendingCoordinatorOp::RetireX11;
+    for exhausted in [false, true] {
+        let mut h =
+            L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+        let handle = PlatformWindowHandle(10);
+        let sibling = PlatformWindowHandle(20);
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::X11WindowCreated {
+                info: Box::new(test_window(10, 100, "Editor")),
+                lifetime: [1; 4],
+                at,
+            });
+        h.brain.drain_all(at);
+        h.brain.push_platform_event(PlatformEvent::X11Minimized {
+            handle,
+            previous: [1; 4],
+            lifetime: [2; 4],
+            at,
+        });
+        h.brain.drain_all(at);
+        h.brain.drain_all(h.clock.advance_ms(100));
+        h.brain.drain_all(h.clock.advance_ms(500));
+        let receipts: Vec<_> = h
+            .brain
+            .take_pending_coordinator_ops()
+            .into_iter()
+            .filter_map(|op| match op {
+                RetireX11(_, ack) => Some(ack),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(receipts.len(), 3);
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle, at });
+        h.brain.drain_all(at);
+        h.spawn_window(20, 200, "Sibling");
+        drop(h.brain.take_pending_async_plans());
+        h.run_ipc_sync(&["workspace", "2"]);
+        for attempt in 0..=usize::from(exhausted) {
+            if attempt == 1 {
+                h.brain.drain_all(h.clock.advance_ms(100));
+            }
+            let packet = h
+                .brain
+                .take_pending_async_plans()
+                .pop()
+                .unwrap_or_else(|| panic!("missing sibling hide"));
+            assert_eq!(packet.plan.hides.len(), 1);
+            assert_eq!(packet.plan.hides[0].handle, sibling);
+            h.wal.fail_next_writes(1, "storage unavailable");
+            let outcomes = Arc::clone(&h.coordinator)
+                .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+                .await;
+            assert!(matches!(&outcomes[..], [ApplyOutcome::WalFailed { .. }]));
+            let at = h.clock.advance_ms(1);
+            for outcome in outcomes {
+                h.brain
+                    .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+            }
+            h.brain.drain_all(at);
+        }
+        drop(receipts);
+        h.brain.drain_all(h.clock.advance_ms(50));
+        let packet = h
+            .brain
+            .take_pending_async_plans()
+            .pop()
+            .unwrap_or_else(|| panic!("missing successor hide"));
+        assert_eq!(
+            packet
+                .plan
+                .hides
+                .iter()
+                .map(|op| op.handle)
+                .collect::<Vec<_>>(),
+            [handle]
+        );
+        assert_eq!(
+            Arc::clone(&h.coordinator)
+                .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+                .await,
+            []
+        );
+        assert!(h.backend.is_hidden(handle));
+        assert!(!h.backend.is_hidden(sibling));
+        h.brain.drain_all(h.clock.advance_ms(50));
+        let due = h.brain.take_pending_async_plans();
+        assert_eq!(
+            due.iter()
+                .any(|p| p.plan.hides.iter().any(|op| op.handle == sibling)),
+            !exhausted
+        );
+        h.brain.world().assert_invariants(true, true);
+    }
+}
+
+#[test]
+fn x11_retirement_final_drop_unblocks_never_hidden_client_after_thaw() {
+    use aero_daemon::PendingCoordinatorOp::RetireX11;
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+    let handle = PlatformWindowHandle(10);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::X11WindowCreated {
+            info: Box::new(test_window(10, 100, "Editor")),
+            lifetime: [1; 4],
+            at,
+        });
+    h.brain.drain_all(at);
+    h.brain.push_platform_event(PlatformEvent::X11Minimized {
+        handle,
+        previous: [1; 4],
+        lifetime: [2; 4],
+        at,
+    });
+    h.brain.drain_all(at);
+    let retirement = |h: &mut L4Harness| {
+        h.brain
+            .take_pending_coordinator_ops()
+            .into_iter()
+            .find_map(|op| match op {
+                RetireX11(r, ack) if r.lifetime == Some([1; 4]) => Some(ack),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing retirement"))
+    };
+    drop(retirement(&mut h));
+    h.brain
+        .push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle, at });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    let hides = |h: &mut L4Harness| {
+        h.brain
+            .take_pending_async_plans()
+            .into_iter()
+            .flat_map(|p| p.plan.hides)
+            .map(|op| (op.handle, op.method))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hides(&mut h), []);
+    h.brain.drain_all(h.clock.advance_ms(100));
+    drop(retirement(&mut h));
+    h.brain.drain_all(h.clock.advance_ms(500));
+    let outstanding = retirement(&mut h);
+    h.brain.drain_all(h.clock.advance_ms(2000));
+    assert_eq!(hides(&mut h), []);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionLocked { at });
+    h.brain.drain_all(at);
+    drop(outstanding);
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionUnlocked { at });
+    h.brain.drain_all(at);
+    assert!(h.brain.world().is_lock_frozen());
+    assert_eq!(hides(&mut h), []);
+    h.brain.drain_all(h.clock.advance_ms(1501));
+    assert!(!h.brain.world().is_lock_frozen());
+    assert_eq!(
+        hides(&mut h),
+        [(handle, aero_platform::HideMethod::X11UnmapMarked([2; 4]))]
+    );
+    h.brain.drain_all(h.clock.advance_ms(2000));
+    assert_eq!(hides(&mut h), []);
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
+fn x11_minimize_retries_dropped_retirement_while_locked() {
+    use aero_daemon::PendingCoordinatorOp::RetireX11;
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxX11, false, false);
+    let handle = PlatformWindowHandle(10);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::X11WindowCreated {
+            info: Box::new(test_window(10, 100, "Editor")),
+            lifetime: [1; 4],
+            at,
+        });
+    h.brain.drain_all(at);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionLocked { at });
+    h.brain.push_platform_event(PlatformEvent::X11Minimized {
+        handle,
+        previous: [1; 4],
+        lifetime: [2; 4],
+        at,
+    });
+    h.brain
+        .push_platform_event(PlatformEvent::ExternalActivateWindowRequested { handle, at });
+    h.brain.drain_all(at);
+    let take = |h: &mut L4Harness| {
+        h.brain
+            .take_pending_coordinator_ops()
+            .into_iter()
+            .filter_map(|op| {
+                if let RetireX11(r, _) = op {
+                    assert_eq!((r.handle, r.lifetime), (handle, Some([1; 4])));
+                    Some(r.wal_seq)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut seq = take(&mut h);
+    for ms in [100, 500, 1000] {
+        h.brain.drain_all(h.clock.advance_ms(ms));
+        seq.extend(take(&mut h));
+    }
+    assert!(matches!(&seq[..], [a, b, c] if a < b && b < c));
+    let world = h.brain.world();
+    let wk = world
+        .window_by_handle(handle)
+        .unwrap_or_else(|| panic!("lost client"));
+    assert!(world.is_lock_frozen());
+    assert!(matches!(
+        world.windows()[wk].placement(),
+        aero_core::WindowPlacement::NativeMinimized { .. }
+    ));
+    world.assert_invariants(true, true);
+}
+
+#[test]
+fn x11_minimize_fences_queued_activation_and_retries_exact_retirement() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxX11, false);
+    let handle = PlatformWindowHandle(10);
+    h.brain
+        .push_platform_event(PlatformEvent::X11WindowCreated {
+            info: Box::new(test_window(10, 100, "Editor")),
+            lifetime: [1; 4],
+            at: h.clock.advance_ms(1),
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    let show = h.last_unhide();
+    let at = h.clock.advance_ms(1);
+    let minimize = |previous, lifetime| PlatformEvent::X11Minimized {
+        handle,
+        previous: [previous; 4],
+        lifetime: [lifetime; 4],
+        at,
+    };
+    let activate = PlatformEvent::ExternalActivateWindowRequested { handle, at };
+    h.wal.fail_next_prunes(1, "disk full");
+    for event in [
+        minimize(1, 2),
+        activate.clone(),
+        minimize(2, 3),
+        minimize(1, 4),
+        PlatformEvent::X11Viewable {
+            lifetime: Some([1; 4]),
+            handle,
+            tx_gen: show.tx_gen,
+            topology_epoch: show.topology_epoch,
+            pid: 100,
+            start: 1100,
+        },
+    ] {
+        h.brain.push_platform_event(event);
+    }
+    h.brain.drain_all(at);
+    let wk = h
+        .brain
+        .world()
+        .window_by_handle(handle)
+        .unwrap_or_else(|| panic!("lost client"));
+    assert!(matches!(
+        h.brain.world().windows()[wk].placement(),
+        aero_core::WindowPlacement::NativeMinimized { .. }
+    ));
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(1));
+    h.brain.drain_all(h.clock.advance_ms(101));
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries.len()), Some(0));
+    h.brain.push_platform_event(activate);
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert_eq!(h.brain.world().global_focus().window, Some(wk));
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    assert_eq!(
+        h.wal
+            .latest()
+            .and_then(|d| d.payload.entries.first().map(|e| e.hide_method)),
+        Some(aero_platform::HideMethod::X11UnmapMarked([3; 4]))
+    );
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
 fn x11_recycled_lifetime_cannot_release_pending_show_or_destroy_successor() {
     let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxX11, false);
     let token = [1, 2, 3, 4];
@@ -4640,9 +5514,10 @@ async fn runtime_reload_config_dynamically_starts_and_stops_auto_reload_watcher(
             .contains("while_disabled"),
         "watcher must NOT apply reloads while daemon is disabled (`enable off`)"
     );
-    // Verify watcher genuinely restarted on `enable on` by applying a new edit now!
+    // Only the restarted watcher can install this mode. Have that same edit
+    // stop watching so it cannot race the explicit chained reload below (#179).
     atomic_write(
-        "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.re_enabled.binding]\nesc = ['reload-config', 'mode main']\n",
+        "config-version = 2\nauto-reload-config = false\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.re_enabled.binding]\nesc = ['reload-config', 'mode main']\n",
         "re_enabled",
     );
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -4666,11 +5541,27 @@ async fn runtime_reload_config_dynamically_starts_and_stops_auto_reload_watcher(
     // 4. Chained `trigger-binding` (`esc = ['reload-config', 'mode main']`) runs off-Brain and switches mode!
     assert_eq!(send_ipc(&["mode", "re_enabled"]).await.exit_code, 0);
     atomic_write(
-        "config-version = 2\nauto-reload-config = false\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.stopped.binding]\nesc = 'mode main'\n",
+        "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.chained.binding]\nesc = ['reload-config', 'mode main']\n",
         "chained",
+    );
+    assert_eq!(
+        send_ipc(&["list-modes", "--current"]).await.stdout,
+        "re_enabled"
     );
     let trig = send_ipc(&["trigger-binding", "--mode", "re_enabled", "esc"]).await;
     assert_eq!(trig.exit_code, 0, "chained esc reload failed: {trig:?}");
+    assert_eq!(send_ipc(&["list-modes", "--current"]).await.stdout, "main");
+    assert!(send_ipc(&["list-modes"]).await.stdout.contains("chained"));
+
+    // Exercise the chain with watching enabled too. Preserve its binding in
+    // both revisions so either delivery order must run the same command.
+    assert_eq!(send_ipc(&["mode", "chained"]).await.exit_code, 0);
+    atomic_write(
+        "config-version = 2\nauto-reload-config = false\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.chained.binding]\nesc = ['reload-config', 'mode main']\n[mode.stopped.binding]\nesc = 'mode main'\n",
+        "stop",
+    );
+    let stop = send_ipc(&["trigger-binding", "--mode", "chained", "esc"]).await;
+    assert_eq!(stop.exit_code, 0, "chained watcher stop failed: {stop:?}");
     assert_eq!(send_ipc(&["list-modes", "--current"]).await.stdout, "main");
     assert!(send_ipc(&["list-modes"]).await.stdout.contains("stopped"));
 
@@ -8669,6 +9560,9 @@ persistent-workspaces = ['1', '2']
     // Execute FIFO in exact order (mirroring `run_coordinator_worker`).
     for op in ops {
         match op {
+            aero_daemon::PendingCoordinatorOp::RetireX11(..) => {
+                panic!("unexpected X11 retirement during native tab remap");
+            }
             aero_daemon::PendingCoordinatorOp::ConfirmDestroy(receipt) => {
                 Arc::clone(&coord2).confirm_destroy_async(receipt).await;
             }
