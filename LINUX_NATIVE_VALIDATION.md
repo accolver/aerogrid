@@ -80,6 +80,13 @@ KDE jobs verified reversed startup and 2× → 1× → 2× priority changes.
 KScreen, KWin and AeroGrid agreed twice per state. Monitor IDs, GTK
 identities, frames and focus stayed stable. No output was disconnected.
 
+The [occupied-output probe](https://github.com/accolver/aerogrid/issues/242)
+failed before disconnect in two runs on `e3369e1`. The CLI assigned the
+unfocused tile to monitor 2, but KWin reported `(644,8,628,784)` on monitor 1
+for all 70 samples in each run. It overlapped the expanded control. A separate
+[command regression](https://github.com/accolver/aerogrid/issues/242#issuecomment-7887426412)
+produced both expected frames, including `(1288,8,624,384)` for the moved tile.
+
 ### Loaded X11 controls
 
 At [`3be17a4`](https://github.com/accolver/aerogrid/pull/210) the baseline
@@ -222,6 +229,18 @@ failed twice. Early-held requested a move instead of merging. Direct stopped
 before detachment: the first title persisted after the second-tab click
 ([#238](https://github.com/accolver/aerogrid/issues/238)). Only the former
 provides drag-back evidence.
+
+At `fb4db68`, the [cold click failed without AeroGrid](https://github.com/accolver/aerogrid/actions/runs/50628670619/job/156222717745).
+The pointer reached the expected child and released at 40 ms, but the first
+title persisted for 12 seconds. Caption and late-transfer controls passed.
+Both [managed immediate gestures](https://github.com/accolver/aerogrid/actions/runs/50628671194/job/156222258999)
+selected the tab, then requested native movement instead of merging.
+
+[Debian Chromium at `f351ba8`](https://github.com/accolver/aerogrid/actions/runs/50627162555/job/156217569989)
+transferred the document and remapped B, then timed out returning to A.
+[Both cases passed at `fb4db68`](https://github.com/accolver/aerogrid/actions/runs/50628667363/job/156222241389)
+with the same browser fixture. `9e2b719` adds failure snapshots for that
+return direction; the original timeout remains unexplained.
 
 All eight `browser_properties.py` checks passed on `66e5a0b` with
 `-Walways::ResourceWarning` and no resource warnings. They cover shrinking
