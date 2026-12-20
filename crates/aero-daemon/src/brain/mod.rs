@@ -2433,19 +2433,22 @@ impl DaemonBrain {
             self.topology_epoch = self.topology_epoch.max(epoch).saturating_add(1);
         }
         self.abort_active_user_drag();
-        let prev_scales: Vec<(String, u64)> = self
-            .world
-            .monitors()
-            .values()
-            .map(|m| (m.info.id.clone(), m.info.scale_factor.to_bits()))
-            .collect();
-        let new_scales: Vec<(String, u64)> = monitors
-            .iter()
-            .map(|m| (m.id.clone(), m.scale_factor.to_bits()))
-            .collect();
-        self.world.settings = build_core_settings(&self.config, &monitors);
+        let settings = build_core_settings(&self.config, &monitors);
+        let reset_clamps = settings.gaps != self.world.settings.gaps
+            || settings.monitor_gaps != self.world.settings.monitor_gaps
+            || self.world.monitor_order().len() != monitors.len()
+            || self
+                .world
+                .monitor_order()
+                .iter()
+                .zip(&monitors)
+                .any(|(&mk, new)| {
+                    let old = &self.world.monitors()[mk].info;
+                    old.id != new.id || old.scale_factor.to_bits() != new.scale_factor.to_bits()
+                });
+        self.world.settings = settings;
         self.world.sync_monitors(monitors);
-        if prev_scales != new_scales {
+        if reset_clamps {
             let cleared = self.geometry_fsm.clear_all_clamped();
             for h in cleared {
                 if let Some(wk) = self.world.window_by_handle(h) {

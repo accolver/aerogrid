@@ -313,6 +313,10 @@ Runs on every workspace after every command and every refresh:
    - Preserve the one-based `NSScreen.screens` index in `MonitorInfo.appkit_screen_index` before spatial sorting. Refresh it with every topology snapshot. Only `%{monitor-appkit-nsscreen-screens-id}` uses this value, falling back to spatial order when absent. Monitor selectors and `%{monitor-id}` retain spatial order.
    - `unit_scale = match monitor.coord_space { Logical => 1.0, Physical => monitor.scale_factor }`.
    - Every user-configured length (`gaps.{inner,outer}.*`, `accordion-padding`, `resize` units, `min_tile_px = round(32.0 * unit_scale)`, `5pt` mouse drag deadzone, and floating-window cross-monitor size transfers) scales uniformly by `unit_scale` inside `aero-core`.
+   - **Per-monitor gaps (#263).** Upstream `a35cf19` (`DynamicConfigValue.getValue`, `MonitorDescriptionEx.swift`, `layoutRecursive.swift`) resolves each of the six lengths for the **workspace's monitor**. The Brain resolves each output against a separate spatial view of the complete real snapshot, ordered by `(rect.x, rect.y)` as in `globalSortedMonitorInfos`. Break equal-origin ties by ID then input position, consistent with X11 and AeroGrid's existing distinct-ID mirrored-output tests (upstream's monitor tree assumes unique origins). In this private view only, after sorting, use unique nonempty snapshot indices as comparison IDs for `resolve_for_monitor` on both sides of the match. This preserves compiled regex reuse and distinguishes duplicate or absent IDs even at the same origin. Each regex selects the first matching name, then the first applicable rule wins per field. Never alter platform IDs, sort primary first or reorder CLI/force-assignment indices to implement gaps.
+   - Store logical `GapConfig` values in **original snapshot order**, not spatial rank. `WorldState::new` and `sync_monitors` populate `monitor_order` in input order even on adoption. Find the workspace's current generational `MonitorKey` in that order once per workspace pass. Never index by arena slot, persist ranks across snapshots, or key a map solely by `MonitorInfo.id` (possibly empty, duplicated, or index-derived). Rebuild settings together with startup, accepted reload, authoritative reconnect and topology snapshots, even when only primary changes. Preserve scalar gaps for uniform callers and the existing no-output behavior: an empty startup/topology slice yields zero gaps, a reconnect without monitor data retains the current topology, and reload resolves against the world's current order (including a lone synthetic monitor).
+   - Share one pure root calculation between `workspace_root_rects`, floating focus, background virtual layout for resize/drag and visible layout. Carry the same gaps and scale through recursive children, including nested tiles inside accordions. Apply outer insets once, preserve fullscreen bypass and floating placement, and never modify the backend's work area. On topology changes compare the previous and incoming resolved gaps and `(id, scale)` in snapshot order, never arena order. A gap change uses the existing scale-change reset of clamped windows and dispatch targets, even at equal scale, so small changes within echo tolerance can be applied. Reconnect and reload already reset clamps.
+   - Verify exact dispatched and native frames on two 1280×800 logical outputs: with all gaps 8 except `outer.right = [{ monitor.main = 8 }, 625]`, widths must change from `(1264, 647)` to `(647, 1264)` when only priority reverses. Exercise unsorted enumeration, equal-origin ties, reversed positions, slot reuse, primary-only changes, hidden workspace reload, clamp tolerance, dynamic inner gaps, extreme insets, scale and transfers in L1/L4; require L3 (§12.1).
    - Workspace physical tiling root starts at `work_area` minus scaled `outer_gaps`, subtracting `monitor.tiling_height_inset` **once** from root tiling physical height while leaving `virtual_rect`, `fullscreen`, `floating`, and `visible_rect` exact (`last_physical_rect == actual AX frame`).
 2. **`WEIGHT_AUTO` & `balance-sizes`:**
    - `WEIGHT_AUTO` on insertion computes `mean(inhabited_siblings.weight)`, falling back to `mean(all_siblings.weight)`, else `1.0`.
@@ -638,6 +642,30 @@ and `wait` for acknowledgement delay. `None` means not observed; a late
 rename cannot change a deadline verdict. `hide_dispatch` marks Stage B hide
 submission, not native completion. The Brain only reads a nonblocking snapshot
 on request. These measurements do not participate in scheduling or recovery.
+
+**X11 scheduler diagnostic (#200).** In the existing X11 Chrome manual dispatch,
+`suite=x11-workspace-sched` adds accounting to the `x11-workspace` workload
+(the same three-run limit, default features, 49-test gate and first-failure stop).
+The runner reports the fixture temp parent's filesystem and selected flags,
+plus the process's own cgroup v2 `cpu.max` (quota and period in µs, not an
+effective limit across ancestors), once. Missing metadata is `unavailable`.
+The L5 harness translates `AEROGRID_L5_X11_SCHED=1` into `AEROGRID_X11_WAL_SCHED=1`
+only on its debug X11 test daemons. No samples on plain writes, prunes or
+loaded probes. When combining with #231/#243, keep this opt-in on the X11
+`write_observed` path behind `export.is_none()`; never enable it on GNOME's
+shared history or the loaded collector's physical `write_wal` path.
+
+On that worker only, bounded `/proc/thread-self/{schedstat,status}` reads
+surround, but are outside, the existing `rename`/`renamed` timestamps.
+`bracket_ns` spans both samples and the call, including `pre_ns` and `post_ns`
+sampling overhead. The `sched=complete` suffix reports nondecreasing counter
+deltas: `cpu_ns`, runnable queue `rq_ns`, timeslices and voluntary/involuntary
+switches. Missing, truncated or regressing counter groups are `unavailable`,
+not zero. `sched=incomplete` is an in-flight observation, not a final result.
+The counters are sampled at different instants and CPU accounting can lag;
+the residual is unattributed, **not** a filesystem latency measurement.
+Probes can themselves affect deadlines; compare against `x11-workspace`.
+Only validated fields are retained in bounded failure logs, never raw proc data.
 
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 

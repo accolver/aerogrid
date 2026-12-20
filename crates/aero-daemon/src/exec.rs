@@ -301,7 +301,14 @@ mod tests {
             Ok(s) => s,
             Err(err) => panic!("child.wait failed: {err}"),
         };
-        assert!(status.success());
+        assert!(
+            status.success(),
+            "direct exec child failed: {status}; output bytes: {:?}",
+            out_file
+                .metadata()
+                .map(|meta| meta.len())
+                .map_err(|e| e.kind())
+        );
         assert!(
             !pwn_file.exists(),
             "malicious workspace name MUST NOT be executed as shell command substitution"
