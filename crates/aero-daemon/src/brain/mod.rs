@@ -491,6 +491,15 @@ struct QueuedMacShow {
     park: MacPark,
 }
 
+#[derive(Clone, Copy)]
+struct GeometrySample {
+    rect: Rect,
+    down: bool,
+    at: SimInstant,
+    generation: u64,
+    before_mac_show: bool,
+}
+
 struct MacPark {
     transfer_deadline: SimInstant,
     held: bool,
@@ -652,7 +661,7 @@ pub struct DaemonBrain {
     pub(super) lane1_os_queue: VecDeque<PlatformEvent>,
     pub(super) lane2_tx_queue: VecDeque<QueuedTransaction>,
     pub(super) active_tx: Option<ActiveTransaction>,
-    pub(super) bg_geometry: BTreeMap<PlatformWindowHandle, (Rect, bool, SimInstant, u64)>,
+    bg_geometry: BTreeMap<PlatformWindowHandle, GeometrySample>,
     pub(super) bg_pointer_moved: Option<(Point, PointerHit, SimInstant)>,
     pub(super) bg_titles: BTreeMap<PlatformWindowHandle, (String, SimInstant)>,
     pub(super) bg_full_refresh_epoch: Option<u64>,
@@ -1311,8 +1320,16 @@ impl DaemonBrain {
                 at,
             } => {
                 if !self.superseded_geometry(handle, tx_gen) {
-                    self.bg_geometry
-                        .insert(handle, (rect, left_mouse_down, at, tx_gen));
+                    self.bg_geometry.insert(
+                        handle,
+                        GeometrySample {
+                            rect,
+                            down: left_mouse_down,
+                            at,
+                            generation: tx_gen,
+                            before_mac_show: false,
+                        },
+                    );
                 }
             }
             PlatformEvent::WindowGeometryObserved {
@@ -1321,8 +1338,26 @@ impl DaemonBrain {
                 left_mouse_down,
                 at,
             } => {
-                self.bg_geometry
-                    .insert(handle, (rect, left_mouse_down, at, self.tx_gen));
+                // Coalesce releases even if Stage A claims before the drain.
+                // An older sample must not resurrect a superseded press.
+                let before_mac_show = self.mac_show_queued(handle);
+                if self
+                    .bg_geometry
+                    .get(&handle)
+                    .is_some_and(|s| (before_mac_show || s.before_mac_show) && s.at > at)
+                {
+                    return;
+                }
+                self.bg_geometry.insert(
+                    handle,
+                    GeometrySample {
+                        rect,
+                        down: left_mouse_down,
+                        at,
+                        generation: self.tx_gen,
+                        before_mac_show,
+                    },
+                );
             }
             PlatformEvent::PointerMoved { point, hit, at } => {
                 self.bg_pointer_moved = Some((point, hit, at));
@@ -3488,9 +3523,13 @@ impl DaemonBrain {
                 if self.world.window_by_handle(m.handle) == Some(m.window)
                     && m.generation == self.tx_gen
                 {
-                    self.bg_geometry
-                        .entry(m.handle)
-                        .or_insert((frame, false, at, m.generation));
+                    self.bg_geometry.entry(m.handle).or_insert(GeometrySample {
+                        rect: frame,
+                        down: false,
+                        at,
+                        generation: m.generation,
+                        before_mac_show: false,
+                    });
                 }
             }
         }
@@ -3584,11 +3623,7 @@ impl DaemonBrain {
         self.mac_move = self.mac_press(point, alt);
     }
 
-    fn handle_left_mouse_up(&mut self, point: Point, at: SimInstant) {
-        self.last_pointer_pos = Some(point);
-        self.left_mouse_down = false;
-        self.last_left_mouse_up_at = Some(at);
-
+    fn promote_queued_drag(&mut self, at: SimInstant) {
         // If a drag sample is still queued in `bg_geometry` (same-batch or suspended-tx delivery
         // before `drain_background`, `H1`), promote it into `active_user_drag` immediately so
         // `LeftMouseUp` commits it cleanly instead of letting `drain_background` wedge `UserManipulating`!
@@ -3599,48 +3634,59 @@ impl DaemonBrain {
                 .window
                 .and_then(|wk| self.world.windows()[wk].platform_handle());
             if let Some(fh) = focused_handle {
-                if self
-                    .bg_geometry
-                    .get(&fh)
-                    .is_some_and(|&(_, down, observed, _)| {
-                        down && observed <= at
-                            && self
-                                .last_left_mouse_down_at
-                                .is_none_or(|press| observed >= press)
-                    })
-                {
-                    if let Some((rect, _down, obs_at, _)) = self.bg_geometry.remove(&fh) {
-                        self.advance_now(obs_at);
+                if self.bg_geometry.get(&fh).is_some_and(|sample| {
+                    sample.down
+                        && sample.at <= at
+                        && self
+                            .last_left_mouse_down_at
+                            .is_none_or(|press| sample.at >= press)
+                        && !self.ignore_queued_mac_geometry(fh, sample.before_mac_show, true)
+                }) {
+                    if let Some(sample) = self.bg_geometry.remove(&fh) {
+                        self.advance_now(sample.at);
                         let tol = self.tolerance_for_handle(Some(fh));
                         let baseline = self.geometry_fsm.clamped_observed_rect(fh);
                         if matches!(
-                            self.geometry_fsm
-                                .on_geometry_observed(fh, rect, true, true, tol, obs_at),
+                            self.geometry_fsm.on_geometry_observed(
+                                fh,
+                                sample.rect,
+                                true,
+                                true,
+                                tol,
+                                sample.at
+                            ),
                             GeometryObservationAction::EnterUserDrag
                         ) {
-                            self.begin_user_drag_tracking(fh, Some(rect), baseline);
+                            self.begin_user_drag_tracking(fh, Some(sample.rect), baseline);
                         }
                     }
                 }
             }
         }
+    }
+
+    fn handle_left_mouse_up(&mut self, point: Point, at: SimInstant) {
+        self.last_pointer_pos = Some(point);
+        self.left_mouse_down = false;
+        self.last_left_mouse_up_at = Some(at);
+        self.promote_queued_drag(at);
 
         // Flush any queued `bg_geometry` for the actively dragged window first (`C1`).
         if let Some(drag_handle) = self.active_user_drag.as_ref().map(|d| d.handle) {
-            if let Some((rect, _down, obs_at, _)) = self
+            if let Some(sample) = self
                 .bg_geometry
                 .get(&drag_handle)
                 .copied()
-                .filter(|(_, _, obs, _)| *obs <= at)
+                .filter(|sample| sample.at <= at)
             {
                 self.bg_geometry.remove(&drag_handle);
-                self.advance_now(obs_at);
+                self.advance_now(sample.at);
                 if let Some(drag) = self.active_user_drag.as_mut() {
                     if self
                         .last_left_mouse_down_at
-                        .is_none_or(|press| obs_at >= press)
+                        .is_none_or(|press| sample.at >= press)
                     {
-                        drag.last_observed_rect = rect;
+                        drag.last_observed_rect = sample.rect;
                     }
                 }
             }
@@ -4332,7 +4378,14 @@ impl DaemonBrain {
     fn drain_background_geometry(&mut self) -> bool {
         let mut did_work = false;
         let geom_items: Vec<_> = std::mem::take(&mut self.bg_geometry).into_iter().collect();
-        for (handle, (rect, left_mouse_down, at, queued_gen)) in geom_items {
+        for (handle, sample) in geom_items {
+            let GeometrySample {
+                rect,
+                down: left_mouse_down,
+                at,
+                generation: queued_gen,
+                before_mac_show,
+            } = sample;
             did_work = true;
             self.advance_now(at);
             if self.superseded_geometry(handle, queued_gen) {
@@ -4374,6 +4427,13 @@ impl DaemonBrain {
                 .window
                 .and_then(|wk| self.world.windows()[wk].platform_handle())
                 == Some(handle);
+            if self.ignore_queued_mac_geometry(
+                handle,
+                before_mac_show,
+                effective_down && is_focused,
+            ) {
+                continue;
+            }
             let tol = self.tolerance_for_handle(Some(handle));
             let baseline = self.geometry_fsm.clamped_observed_rect(handle);
             self.confirm_kwin_geometry(handle, queued_gen, rect, tol);
@@ -5845,6 +5905,28 @@ impl DaemonBrain {
         }
     }
 
+    fn mac_show_queued(&self, handle: PlatformWindowHandle) -> bool {
+        self.queued_mac_shows
+            .get(&handle)
+            .is_some_and(|show| !show.claimed.load(Ordering::Acquire))
+    }
+
+    // A parked frame cannot settle the unstarted move or clear its timeout
+    // clamp. Check drag eligibility before mutating the echo FSM, not after.
+    fn ignore_queued_mac_geometry(
+        &self,
+        handle: PlatformWindowHandle,
+        before_show: bool,
+        drag: bool,
+    ) -> bool {
+        (before_show || self.mac_show_queued(handle))
+            && !(drag
+                && self
+                    .world
+                    .window_by_handle(handle)
+                    .is_some_and(|wk| self.can_drag(wk)))
+    }
+
     fn take_mac_show(&mut self, handle: PlatformWindowHandle) -> Option<MacPark> {
         let queued = self.queued_mac_shows.remove(&handle)?;
         (!queued.claimed.swap(true, Ordering::AcqRel)).then_some(queued.park)
@@ -5871,11 +5953,15 @@ impl DaemonBrain {
         }
         for op in diff.mac_replacements.drain(..) {
             if let Some(park) = self.take_mac_show(op.handle) {
-                if self.geometry_fsm.transfer_queued_show(&op) {
-                    self.mac_parks.insert(op.handle, park);
-                    diff.show_and_move.push(op);
-                    carried = true;
-                }
+                // The claim, not the echo FSM, authorizes this already-budgeted
+                // attempt. Only an active deadline needs a new expected generation.
+                self.geometry_fsm.transfer_queued_show(&op);
+                self.last_dispatched_rects.insert(op.handle, op.target_rect);
+                self.last_dispatched_floating
+                    .insert(op.handle, op.is_floating);
+                self.mac_parks.insert(op.handle, park);
+                diff.show_and_move.push(op);
+                carried = true;
             }
         }
         carried
@@ -5883,9 +5969,11 @@ impl DaemonBrain {
 
     fn needs_show_epoch_refresh(&self, diff: &LayoutDiffBatch) -> bool {
         diff.mac_replacements.iter().any(|op| {
-            self.mac_geometry_generation
-                .get(&op.handle)
-                .is_some_and(|&(_, epoch)| epoch != self.topology_epoch)
+            self.last_dispatched_rects.get(&op.handle) != Some(&op.target_rect)
+                || self
+                    .mac_geometry_generation
+                    .get(&op.handle)
+                    .is_some_and(|&(_, epoch)| epoch != self.topology_epoch)
         }) || diff.retry_shows.iter().any(|(_, op)| {
             self.pending_native_shows
                 .get(&op.handle)
@@ -6327,11 +6415,11 @@ impl DaemonBrain {
                         continue;
                     }
                 }
-                let queued_mac = !changed
-                    && self
-                        .queued_mac_shows
-                        .get(&handle)
-                        .is_some_and(|show| !show.claimed.load(Ordering::Acquire));
+                let queued_mac = self.mac_show_queued(handle)
+                    && (!changed
+                        || matches!(self.geometry_fsm.state(handle),
+                        Some(crate::echo::GeometryState::Clamped { last_req_rect, .. })
+                        if crate::echo::rects_within_tolerance(*last_req_rect, target_rect, tol)));
                 if changed || retry || queued_mac {
                     let request = SetFrameRequest {
                         handle,
@@ -6863,7 +6951,7 @@ impl DaemonBrain {
             if self
                 .bg_geometry
                 .get(&handle)
-                .is_some_and(|g| g.3 < generation)
+                .is_some_and(|g| g.generation < generation)
             {
                 self.bg_geometry.remove(&handle);
             }

@@ -663,9 +663,16 @@ fn change_other_work_area(h: &mut L4Harness, epoch: u64) {
 }
 
 async fn queued_mac_restore() -> L4Harness {
+    queued_mac_restore_with_layout(false).await
+}
+
+async fn queued_mac_restore_with_layout(floating: bool) -> L4Harness {
     let mut h = L4Harness::with_execution("config-version = 2", TargetProfile::MacOs, false, false);
     change_other_work_area(&mut h, 2);
     h.spawn_window(1, 111, "Parked");
+    if floating {
+        assert_eq!(h.run_ipc_sync(&["layout", "floating"]).exit_code, 0);
+    }
     assert_eq!(h.run_ipc_sync(&["focus-monitor", "2"]).exit_code, 0);
     h.spawn_window(2, 222, "Other");
     assert_eq!(h.run_ipc_sync(&["focus-monitor", "1"]).exit_code, 0);
@@ -676,6 +683,156 @@ async fn queued_mac_restore() -> L4Harness {
     assert!(h.backend.is_hidden(PlatformWindowHandle(1)));
     assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
     h
+}
+
+#[tokio::test]
+async fn docking_queued_show_release_survives_late_press_across_stage_a() {
+    let mut h = queued_mac_restore().await;
+    let handle = PlatformWindowHandle(1);
+    let down = h.clock.advance_ms(1);
+    let up = h.clock.advance_ms(1);
+    let sample = |at, left_mouse_down| PlatformEvent::WindowGeometryObserved {
+        handle,
+        rect: Rect::new(1919, 1047, 400, 300),
+        left_mouse_down,
+        at,
+    };
+    h.brain.push_platform_event(sample(up, false));
+    let packet = h.brain.take_pending_async_plans().remove(0);
+    assert_eq!(h.execute(packet).await, []);
+    h.brain.push_platform_event(sample(down, true));
+    h.brain.drain_all(up);
+    assert!(!h.brain.geometry_fsm().has_any_user_manipulating());
+    let show = h.last_unhide();
+    h.report_frame(&show, show.target_rect);
+    h.run_disable_queue().await;
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+}
+
+#[tokio::test]
+async fn docking_queued_show_coalesced_release_cancels_stale_drag_sample() {
+    let mut h = queued_mac_restore().await;
+    let handle = PlatformWindowHandle(1);
+    for left_mouse_down in [true, false] {
+        h.brain
+            .push_platform_event(PlatformEvent::WindowGeometryObserved {
+                handle,
+                rect: Rect::new(1919, 1047, 400, 300),
+                left_mouse_down,
+                at: h.clock.advance_ms(1),
+            });
+    }
+    h.brain.drain_all(h.clock.now());
+    assert!(!h.brain.geometry_fsm().has_any_user_manipulating());
+    change_other_work_area(&mut h, 3);
+    for packet in h.brain.take_pending_async_plans() {
+        assert_eq!(h.execute(packet).await, []);
+    }
+    assert!(!h.backend.is_hidden(handle));
+    assert_eq!(h.last_unhide().topology_epoch, 3);
+}
+
+#[tokio::test]
+async fn docking_queued_show_rejected_drag_preserves_restore() {
+    for same_batch_up in [false, true] {
+        let mut h = queued_mac_restore().await;
+        let handle = PlatformWindowHandle(1);
+        assert_eq!(h.run_ipc_sync(&["fullscreen", "on"]).exit_code, 0);
+        let at = h.clock.advance_ms(10);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowGeometryObserved {
+                handle,
+                rect: Rect::new(1919, 1047, 400, 300),
+                left_mouse_down: true,
+                at,
+            });
+        if same_batch_up {
+            h.brain.push_platform_event(PlatformEvent::LeftMouseUp {
+                point: Point::new(10, 10),
+                at: h.clock.advance_ms(1),
+            });
+        }
+        h.brain.drain_all(h.clock.now());
+        change_other_work_area(&mut h, 3);
+        for packet in h.brain.take_pending_async_plans() {
+            assert_eq!(h.execute(packet).await, []);
+        }
+        assert!(
+            !h.backend.is_hidden(handle),
+            "{:?}",
+            h.brain.geometry_fsm().state(handle)
+        );
+        assert_eq!(h.last_unhide().topology_epoch, 3);
+    }
+}
+
+#[tokio::test]
+async fn docking_queued_show_ignores_shrinking_park_echo_after_timeout() {
+    let mut h = queued_mac_restore_with_layout(true).await;
+    let handle = PlatformWindowHandle(1);
+    let mut packets = h.brain.take_pending_async_plans();
+    let first = packets[0].plan.show_and_move[0].clone();
+    assert!(first.is_floating && first.unhide);
+    for _ in 0..2 {
+        h.brain.expire_deadlines(h.clock.advance_ms(350));
+        packets.extend(h.brain.take_pending_async_plans());
+    }
+    assert!(matches!(
+        h.brain.geometry_fsm().state(handle),
+        Some(GeometryState::Clamped { .. })
+    ));
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowGeometryObserved {
+            handle,
+            rect: Rect::new(1919, 1047, 400, 300),
+            left_mouse_down: false,
+            at,
+        });
+    h.brain.drain_all(at);
+    change_other_work_area(&mut h, 3);
+    packets.extend(h.brain.take_pending_async_plans());
+    for packet in packets {
+        assert_eq!(h.execute(packet).await, []);
+    }
+    assert!(
+        !h.backend.is_hidden(handle),
+        "{:?}",
+        h.brain.geometry_fsm().state(handle)
+    );
+    let show = h.last_unhide();
+    assert_eq!(show.target_rect, first.target_rect);
+    assert_eq!(show.topology_epoch, 3);
+    assert_eq!(h.coordinator.current_recovery_entries().len(), 1);
+    h.report_frame(&show, show.target_rect);
+    h.run_disable_queue().await;
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+}
+
+#[tokio::test]
+async fn docking_queued_show_one_point_change_after_timeout() {
+    let mut h = queued_mac_restore().await;
+    let mut packets = h.brain.take_pending_async_plans();
+    for _ in 0..2 {
+        h.brain.expire_deadlines(h.clock.advance_ms(350));
+        packets.extend(h.brain.take_pending_async_plans());
+    }
+    let mut main = test_monitor("m1", 0, 1920, 1080, 1.0);
+    main.work_area.y = 1;
+    main.work_area.height -= 1;
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 3,
+            monitors: vec![main.clone(), test_monitor("m2", 1920, 1280, 800, 1.0)],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    packets.extend(h.brain.take_pending_async_plans());
+    for packet in packets {
+        assert_eq!(h.execute(packet).await, []);
+    }
+    let show = h.last_unhide();
+    assert_eq!(show.topology_epoch, 3);
+    assert_eq!(show.target_rect, main.work_area);
 }
 
 #[tokio::test]
