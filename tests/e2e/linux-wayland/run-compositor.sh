@@ -68,6 +68,11 @@ if [[ $# == 1 ]]; then
         fi
         rm -rf "$work"
     else
+        status=$?
+        if [[ $1 == gnome ]]; then
+            # Diagnostic collection must not replace the private session's failure.
+            set +e
+        fi
         echo "$1 test failed; diagnostics retained in $work" >&2
         grep -v 'AG-FRAMES:' "$work/run/shell.log" | uniq | tail -100 >&2 || true
         tail -2 "$work/run/shell.log" >&2 || true
@@ -76,6 +81,7 @@ if [[ $# == 1 ]]; then
         if [[ -d $diagnostics ]]; then
             find "$work/run" -maxdepth 1 -type f -exec cp '{}' "$diagnostics/" \;
         fi
+        if [[ $1 == gnome ]]; then exit "$status"; fi
         exit 1
     fi
     exit
@@ -200,17 +206,28 @@ shell_pid=$!
 exec 3>&-
 export AEROGRID_SHELL_PID=$shell_pid
 stop_compositor() {
-    local failed=0
+    local status=$? term_rc=0 shell_rc=0 failed=0 i
     if [[ $soak != 0 ]]; then
         kill -0 "$AEROGRID_SOAK_LOG_PID" 2>/dev/null || failed=1
     fi
-    kill "$shell_pid" 2>/dev/null || true
+    kill "$shell_pid" 2>/dev/null || term_rc=$?
     for ((i=0; i<50; i++)); do
         kill -0 "$shell_pid" 2>/dev/null || break
         sleep 0.1
     done
-    kill -KILL "$shell_pid" 2>/dev/null || true
-    wait "$shell_pid" || true
+    if ((i == 50)) || [[ $XDG_CURRENT_DESKTOP == KDE ]]; then
+        kill -KILL "$shell_pid" 2>/dev/null || true
+    fi
+    wait "$shell_pid" || shell_rc=$?
+    if [[ $XDG_CURRENT_DESKTOP == GNOME ]] && ((term_rc || shell_rc)); then
+        echo "GNOME Shell teardown: TERM=$term_rc wait=$shell_rc" >&2
+        # Only override a passing fixture. Prefer the actual child status
+        # if Shell had already crashed before we could send TERM.
+        if ((status == 0)); then
+            status=${shell_rc}
+            if ((status == 0)); then status=$term_rc; fi
+        fi
+    fi
     if [[ $soak != 0 ]]; then
         for ((i=0; i<50; i++)); do
             kill -0 "$AEROGRID_SOAK_LOG_PID" 2>/dev/null || break
@@ -220,9 +237,10 @@ stop_compositor() {
         wait "$AEROGRID_SOAK_LOG_PID" || failed=1
         if [[ $failed != 0 || -e $XDG_RUNTIME_DIR/shell.error ]]; then
             echo 'Compositor logger failed or recorded script errors' >&2
-            exit 1
+            if ((status == 0)); then status=1; fi
         fi
     fi
+    exit "$status"
 }
 trap stop_compositor EXIT
 export WAYLAND_DISPLAY=aerogrid-test

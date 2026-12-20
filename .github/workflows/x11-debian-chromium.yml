@@ -63,8 +63,8 @@ jobs:
       - name: Build and stage as runner
         run: |
           git rev-parse HEAD
-          cargo build --locked --bin aerospaced
-          install -m 755 target/debug/aerospaced /srv/trixie/test/
+          cargo build --locked --bin aerospaced --bin aerospace
+          install -m 755 target/debug/aerospaced target/debug/aerospace /srv/trixie/test/
           install -m 644 tests/e2e/linux-x11/browser.py /srv/trixie/test/
       - name: Require sandboxed adoption and both native merge lifecycles
         shell: bash
@@ -82,6 +82,6 @@ jobs:
           }
           failed=0
           run_browser --adoption-only || failed=1
-          run_browser --merge-source multi || failed=1
-          run_browser --merge-source single || failed=1
+          run_browser --merge-source multi --diagnostic-cli /test/aerospace || failed=1
+          run_browser --merge-source single --diagnostic-cli /test/aerospace || failed=1
           exit "$failed"
