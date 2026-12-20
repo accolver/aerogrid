@@ -520,6 +520,21 @@ outer.bottom = 8
                            check=True, timeout=3)
         close(subscriber)
         children.remove(subscriber)
+        if not mac and not kde and os.getenv("AEROGRID_GNOME_TRAY_QUIT") == "1":
+            request = work / "tray-quit"
+            deadline = time.monotonic() + 2.9
+            request.touch(exist_ok=False)
+            if manager.wait(timeout=deadline - time.monotonic()) != 0 or request.exists():
+                raise RuntimeError("GNOME tray Quit did not stop the daemon cleanly")
+            children.remove(manager)
+            sock = Path(socket)
+            if wal.exists() or sock.exists() or sock.with_name("gnome-bridge.sock").exists():
+                raise RuntimeError("GNOME tray Quit left a journal or socket behind")
+            # Require native restoration before the 3s disconnect fallback.
+            wait("GNOME tray Quit restored both hidden tiles", lambda: visible(False), children,
+                 deadline - time.monotonic())
+            return
+
         def still_hidden():
             fresh = hidden()
             if not fresh:

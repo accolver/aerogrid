@@ -14,6 +14,17 @@ export default class Observer extends Extension {
         this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             if (Main.overview.visible)
                 Main.overview.hide();
+            if (GLib.getenv('AEROGRID_GNOME_TRAY_QUIT') === '1') {
+                const request = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'tray-quit']);
+                if (GLib.file_test(request, GLib.FileTest.EXISTS)) {
+                    const items = Main.panel.statusArea['aerospace-rs']?.menu._getMenuItems() ?? [];
+                    const quit = items.find(item => item.label?.text === 'Quit AeroGrid');
+                    if (quit) {
+                        GLib.unlink(request);
+                        quit.activate(null);
+                    }
+                }
+            }
             const ws = global.workspace_manager.get_workspace_by_index(0);
             if (GLib.getenv('AEROGRID_MINIMIZE_REFRESH') === '1') {
                 for (const action of ['minimize', 'unminimize']) {

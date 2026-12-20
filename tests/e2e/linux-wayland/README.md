@@ -28,6 +28,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_GNOME_RESTORE_FAILURE=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_GNOME_TRAY_QUIT=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=occupied bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=pending bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -44,6 +45,10 @@ This directory provides reproducible headless verification for `aero-backend-lin
    before unminimizing one live fixture. Check the partial shutdown reply,
    unchanged journal across shutdown and a failed D-Bus recovery, then
    a successful one-window `--recover-only` retry and journal removal (#166).
+
+   `AEROGRID_GNOME_TRAY_QUIT=1` activates the Shell panel’s **Quit AeroGrid**
+   menu item instead of sending SIGKILL. Both hidden tiles must return before
+   disconnect recovery, with a clean daemon exit, no WAL and both sockets gone.
 
    `AEROGRID_MINIMIZE_REFRESH=1` injects signal loss into the disposable
    extension copy only. The observer minimizes and restores a real fixture.
