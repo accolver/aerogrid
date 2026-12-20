@@ -516,8 +516,7 @@ class ChordSettlingAndTeardownTests(unittest.TestCase):
             state["ipc_calls"].append(target)
             state["workspace"] = target
             state["hidden"] = target == "2"
-            if target == "2":
-                state["wal_seq"] += 1
+            state["wal_seq"] += 1 if target == "2" else 50
             write_journal()
             return 100, 1_000_000
 
@@ -539,8 +538,7 @@ class ChordSettlingAndTeardownTests(unittest.TestCase):
                     "press_us": press_us,
                     "release_us": release_us,
                 }
-                if req["target"] == "2":
-                    state["wal_seq"] += 1
+                state["wal_seq"] += 1 if req["target"] == "2" else 50
                 write_journal()
             state["seq"] += 1
             actions = {"2": 0, "1": 0} if state["terminated"] else {"2": 71, "1": 72}
@@ -589,7 +587,7 @@ class ChordSettlingAndTeardownTests(unittest.TestCase):
         self.assertEqual(state["ipc_calls"], ["2", "1"] * 102)
         self.assertEqual(len(state["chord_calls"]), 200)
         self.assertEqual(state["chord_calls"], [(i + 1, "2" if i % 2 == 0 else "1") for i in range(200)])
-        self.assertEqual(state["wal_seq"], 202)
+        self.assertEqual(state["wal_seq"], 202 * 51)
         self.assertTrue(self.manager.terminated)
         stdout_text = out.getvalue()
         self.assertIn("chord workspace 2 request-to-receipt (100 ms observer) n=100", stdout_text)

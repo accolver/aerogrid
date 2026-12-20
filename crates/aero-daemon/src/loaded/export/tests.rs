@@ -1390,8 +1390,8 @@ async fn gnome_chords_counts_unexpected_packets_from_ordinal_2_including_show_on
     brain.drain_all(clock.now());
     let stray = brain.take_pending_async_plans();
     assert_eq!(stray.len(), 1);
-    assert!(stray[0].plan.hides.is_empty());
-    assert!(!stray[0].plan.show_and_move.is_empty());
+    assert_eq!(stray[0].plan.hides.len(), 0);
+    assert_eq!(stray[0].plan.show_and_move.len(), 1);
     assert!(stray[0].gnome_dispatch.is_none());
     let _ = coord.clone().execute_packet_async(stray[0].clone()).await;
 
@@ -1715,27 +1715,29 @@ fn gnome_chords_overflow_and_unfinished_snapshot_invalidate_v2() {
     for idx in 0..=DISPATCHES {
         let ordinal = 206 + idx;
         let slot = store.reserve_gnome_dispatch(ordinal, idx as u64 + 1, 1, 1);
-        if idx + 1 < DISPATCHES {
-            let d = slot.unwrap_or_else(|| panic!("slot {idx}"));
-            d.finish_return(
-                crate::loaded::DispatchCounts {
-                    shows: 0,
-                    unhides: 0,
-                    hides: 50,
-                },
-                crate::loaded::AdmitState {
-                    called: true,
-                    ok: true,
-                },
-                true,
-                true,
-                origin + std::time::Duration::from_micros(idx as u64 + 1),
-            );
-        } else if idx + 1 == DISPATCHES {
-            // Leave the final reserved slot unfinished before snapshot.
-            assert!(slot.is_some());
-        } else {
-            assert!(slot.is_none());
+        match (idx + 1).cmp(&DISPATCHES) {
+            std::cmp::Ordering::Less => {
+                let d = slot.unwrap_or_else(|| panic!("slot {idx}"));
+                d.finish_return(
+                    crate::loaded::DispatchCounts {
+                        shows: 0,
+                        unhides: 0,
+                        hides: 50,
+                    },
+                    crate::loaded::AdmitState {
+                        called: true,
+                        ok: true,
+                    },
+                    true,
+                    true,
+                    origin + std::time::Duration::from_micros(idx as u64 + 1),
+                );
+            }
+            std::cmp::Ordering::Equal => {
+                // Leave the final reserved slot unfinished before snapshot.
+                assert!(slot.is_some());
+            }
+            std::cmp::Ordering::Greater => assert!(slot.is_none()),
         }
     }
     let data = owner.snapshot(true);

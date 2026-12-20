@@ -53,6 +53,7 @@ impl StageGnomeDispatch {
     }
 }
 
+#[derive(Clone, Copy)]
 struct FinishTelemetry<'a> {
     trace: Option<&'a timing::Attempt>,
     sample: Option<&'a crate::loaded::Attempt>,

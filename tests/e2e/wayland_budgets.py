@@ -540,10 +540,13 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
 
     def verify(name, focused, *, exact_wal_seq=False):
         nonlocal wal_seq
-        # A show prunes the preceding hide's generation. Only hides must
-        # advance it. Read before any CLI probes can cause another layout.
+        # GNOME's show packet reuses the hide sequence, but each confirmed
+        # frame advances the on-disk prune generation (confirm_gnome_frame).
+        # Read before any CLI probes can cause another layout.
         deadline = time.monotonic() + 5
         expected_wal = wal_seq + int(name == "2")
+        if exact_wal_seq and name == "1":
+            expected_wal += len(handles)
         while time.monotonic() < deadline:
             if manager.poll() is not None or any(client.poll() is not None for client in clients):
                 raise RuntimeError("lost daemon or fixture")
