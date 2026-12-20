@@ -74,6 +74,8 @@ pub struct GnomeBackendConfig {
     pub socket_filename: String,
     /// D-Bus well-known name whose PID must match `peer_cred().pid()` (default `"org.gnome.Shell"`).
     pub expected_shell_bus_name: String,
+    /// Session bus for disposable recovery calls. Private buses must supply their own address.
+    pub recovery_bus_address: Option<zbus::Address>,
     /// Subscribe to system-bus `login1` in addition to session `ScreenSaver` (false in unit tests).
     pub include_system_lock_bus: bool,
     pub initial_keymap: CompiledKeymap,
@@ -89,6 +91,7 @@ impl GnomeBackendConfig {
             state_dir,
             socket_filename: GNOME_BRIDGE_SOCKET_FILENAME.to_owned(),
             expected_shell_bus_name: GNOME_SHELL_BUS_NAME.to_owned(),
+            recovery_bus_address: zbus::Address::session().ok(),
             include_system_lock_bus: true,
             initial_keymap,
             use_physical_preset: false,
@@ -225,10 +228,53 @@ impl GnomeSharedState {
     }
 }
 
+#[derive(Clone)]
+struct RecoveryBus {
+    path: PathBuf,
+    guid: zbus::OwnedGuid,
+}
+
+impl RecoveryBus {
+    fn new(address: &zbus::Address, conn: &Connection) -> Option<Self> {
+        use zbus::address::{Transport, transport::UnixSocket};
+        let Transport::Unix(unix) = address.transport() else {
+            return None;
+        };
+        let path = match unix.path() {
+            UnixSocket::File(path) => path.clone(),
+            UnixSocket::Abstract(name) => {
+                let mut path = std::ffi::OsString::from("\0");
+                path.push(name);
+                PathBuf::from(path)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            path,
+            guid: conn.server_guid().clone(),
+        })
+    }
+
+    async fn recover(self, bus: &str, deadline: Instant) -> Option<u32> {
+        // zbus 5.13's address builder uses a blocking connect that can survive
+        // cancellation when the listener backlog is full. Supply a Tokio stream.
+        let stream = UnixStream::connect(self.path).await.ok()?;
+        let conn = zbus::connection::Builder::unix_stream(stream)
+            .build()
+            .await
+            .ok()?;
+        if conn.server_guid() != &self.guid || Instant::now() >= deadline {
+            return None;
+        }
+        recover_gnome_via_dbus(&conn, bus).await.ok()
+    }
+}
+
 /// Live GNOME Shell 46-51 Wayland [`PlatformBackend`].
 pub struct GnomeBackend {
     socket_guard: BridgeSocketGuard,
-    dbus_conn: Connection,
+    recovery_bus: Option<RecoveryBus>,
+    shutting_down: tokio::sync::watch::Sender<bool>,
     expected_shell_bus_name: String,
     shared: Arc<Mutex<GnomeSharedState>>,
     configure_notify: Arc<Notify>,
@@ -335,29 +381,24 @@ impl GnomeBackend {
             Arc::clone(&clock_now),
         ));
 
-        let accept_shared = Arc::clone(&shared);
-        let accept_epoch = Arc::clone(&conn_epoch);
-        let accept_sink = Arc::clone(&event_sink);
-        let accept_clock = Arc::clone(&clock_now);
-        let accept_dbus = dbus_conn.clone();
-        let accept_bus_name = cfg.expected_shell_bus_name.clone();
-
-        tasks.push(tokio::spawn(async move {
-            run_gnome_accept_loop(
-                listener,
-                accept_dbus,
-                accept_bus_name,
-                accept_shared,
-                accept_epoch,
-                accept_sink,
-                accept_clock,
-            )
-            .await;
-        }));
+        let recovery_bus = cfg
+            .recovery_bus_address
+            .as_ref()
+            .and_then(|addr| RecoveryBus::new(addr, &dbus_conn));
+        tasks.push(tokio::spawn(run_gnome_accept_loop(
+            listener,
+            dbus_conn,
+            cfg.expected_shell_bus_name.clone(),
+            Arc::clone(&shared),
+            Arc::clone(&conn_epoch),
+            Arc::clone(&event_sink),
+            Arc::clone(&clock_now),
+        )));
 
         Ok(Arc::new(Self {
             socket_guard,
-            dbus_conn,
+            recovery_bus,
+            shutting_down: tokio::sync::watch::Sender::new(false),
             expected_shell_bus_name: cfg.expected_shell_bus_name,
             shared,
             configure_notify,
@@ -378,6 +419,7 @@ impl GnomeBackend {
 
     /// Stops background tasks and auxiliary worker cleanly.
     pub fn shutdown(&self) {
+        self.shutting_down.send_replace(true);
         if let Ok(mut tasks) = self.tasks.lock() {
             for t in tasks.drain(..) {
                 t.abort();
@@ -791,7 +833,17 @@ impl PlatformBackend for GnomeBackend {
     ) -> RestoreSummary {
         // Share ONE cumulative deadline across UDS + D-Bus fallback and clean up `pending_restore`
         // on timeout (`R1-L1`).
-        let deadline = Instant::now() + timeout;
+        // The shell may own hides absent from the coordinator snapshot.
+        let unconfirmed = RestoreSummary {
+            restored: 0,
+            failed: entries.len().max(1),
+        };
+        if *self.shutting_down.borrow() {
+            return unconfirmed;
+        }
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return unconfirmed;
+        };
         let tok = self.next_internal_token.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
         let sent = {
@@ -821,36 +873,46 @@ impl PlatformBackend for GnomeBackend {
                 .max(Duration::from_millis(200))
                 .min(deadline.saturating_duration_since(Instant::now()));
             if let Ok(summary) = reply_rx.recv_timeout(uds_budget) {
+                if Instant::now() >= deadline || *self.shutting_down.borrow() {
+                    return unconfirmed;
+                }
                 return summary;
             }
             if let Ok(mut g) = self.shared.lock() {
                 let _ = g.pending_restore.remove(&tok);
             }
         }
-        // The shell may own hidden windows even when the coordinator has
-        // no entries. Only a confirmed restore may authorize WAL removal.
-        let unconfirmed = RestoreSummary {
-            restored: 0,
-            failed: entries.len().max(1),
+        let Some(recovery_bus) = self.recovery_bus.clone() else {
+            return unconfirmed;
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline || *self.shutting_down.borrow() {
             return unconfirmed;
         }
-        // Fallback: direct D-Bus recovery call to GNOME Shell's exported `/org/aerospace_rs/GnomeBridge`.
-        let conn = self.dbus_conn.clone();
+        // Cancellation can interrupt a partial write. Never share this connection
+        // with the bridge authenticator or lock watcher.
         let bus = self.expected_shell_bus_name.clone();
-        let handle = self.runtime.clone();
+        let mut shutdown = self.shutting_down.subscribe();
         let (fb_tx, fb_rx) = std_mpsc::sync_channel(1);
-        handle.spawn(async move {
-            let res = recover_gnome_via_dbus(&conn, &bus).await;
-            let _ = fb_tx.send(res);
+        let task = self.runtime.spawn(async move {
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => {}
+                () = tokio::time::sleep_until(deadline.into()) => {}
+                result = recovery_bus.recover(&bus, deadline) => { let _ = fb_tx.send(result); }
+            }
         });
-        match fb_rx.recv_timeout(remaining) {
-            Ok(Ok(restored)) => RestoreSummary {
-                restored: usize::try_from(restored).unwrap_or(usize::MAX),
-                failed: 0,
-            },
+        let result = fb_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        task.abort();
+        match result {
+            Ok(Some(restored)) if Instant::now() < deadline && !*self.shutting_down.borrow() => {
+                RestoreSummary {
+                    restored: usize::try_from(restored).unwrap_or(usize::MAX),
+                    failed: 0,
+                }
+            }
             _ => unconfirmed,
         }
     }
