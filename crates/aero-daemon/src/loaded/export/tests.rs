@@ -1382,6 +1382,14 @@ async fn gnome_chords_counts_unexpected_packets_from_ordinal_2_including_show_on
         let _ = coord.clone().execute_packet_async(p).await;
     }
 
+    // Return before changing the tile set: while on 2, an unconfirmed hide
+    // of window 10 could be retried as part of the next layout.
+    brain.submit_ipc_request(3, request("1"), false, clock.advance_ms(1));
+    brain.drain_all(clock.now());
+    let mut back = brain.take_pending_async_plans();
+    assert_eq!(back.len(), 1);
+    assert_eq!(coord.clone().execute_packet_async(back.remove(0)).await, []);
+
     // Stray show-only packet outside a scheduled workspace transaction (no WAL attempt).
     brain.push_platform_event(PlatformEvent::WindowCreated {
         info: window(20),
@@ -1391,7 +1399,7 @@ async fn gnome_chords_counts_unexpected_packets_from_ordinal_2_including_show_on
     let stray = brain.take_pending_async_plans();
     assert_eq!(stray.len(), 1);
     assert_eq!(stray[0].plan.hides.len(), 0);
-    assert_eq!(stray[0].plan.show_and_move.len(), 1);
+    assert_eq!(stray[0].plan.show_and_move.len(), 2);
     assert!(stray[0].gnome_dispatch.is_none());
     let _ = coord.clone().execute_packet_async(stray[0].clone()).await;
 
