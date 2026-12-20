@@ -1629,20 +1629,25 @@ async fn run_wayland_daemon_async(
         coordinator.wait_in_flight_idle().await;
     })
     .await;
-    let summary = if flags.read_only {
-        None
+    let (summary, kde_entries) = if flags.read_only {
+        (None, None)
     } else {
         let recovery_entries = coordinator.current_recovery_entries();
         let restoring = Arc::clone(&backend);
         wayland_shutdown_step(tokio::task::spawn_blocking(move || {
-            restoring.restore_all_windows_blocking(&recovery_entries, Duration::from_millis(1500))
+            let summary = restoring
+                .restore_all_windows_blocking(&recovery_entries, Duration::from_millis(1500));
+            (
+                Some(summary),
+                (kind == WaylandBackendKind::Kde).then_some(recovery_entries),
+            )
         }))
         .await
-        .ok()
+        .unwrap_or_default()
     };
     // Stage drain does not join a timed-out or superseded blocking WAL write.
     let finalized = wayland_shutdown_step(tokio::task::spawn_blocking(move || {
-        wal.finish_wayland(summary)
+        wal.finish_wayland(summary, kde_entries.as_deref())
     }))
     .await;
 
