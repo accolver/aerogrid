@@ -9,6 +9,32 @@ an active user's WM. No physical display or session settings were changed.
 These revisions are separate candidates. No single build has passed every
 release gate.
 
+### Merged Wayland checks
+
+`35586c9` has the same tree as `d7a59ba` from [#103](https://github.com/accolver/aerogrid/pull/103).
+[Shell 46](https://github.com/accolver/aerogrid/actions/runs/50603847680/job/156147424437)
+re-hid both windows after an injected WAL collision without a CLI probe.
+[Shell 48](https://github.com/accolver/aerogrid/actions/runs/50603847680/job/156147426127)
+restored owned windows and pruned the journal after fast reconnect.
+[Transport and daemon tests](https://github.com/accolver/aerogrid/actions/runs/50603847635/job/156147273738)
+covered delayed hide receipts, legacy probe pressure, silent configure
+expiry, authenticated replacement and stale modal replies. The original
+[#92](https://github.com/accolver/aerogrid/issues/92) timeout remains unexplained.
+
+On `323389c` (same tree as `b2a1ac9`), [KWin delivery tests](https://github.com/accolver/aerogrid/actions/runs/50600327404/job/156133667124)
+verified stale epoch rejection, ACK limits, lost reply deduplication and
+gesture cancellation on a fresh snapshot. [Native KWin](https://github.com/accolver/aerogrid/actions/runs/50600327421/job/156133566788)
+passed repeated unload and crash recovery. A later [unload timeout](https://github.com/accolver/aerogrid/issues/212)
+on `f08a857` ended with no observer samples after tick 22.
+
+### Loaded X11 controls
+
+At [`3be17a4`](https://github.com/accolver/aerogrid/pull/210) the baseline
+and paired diagnostic each verified 800 transitions and restored 50 windows.
+Workspace 2/1 CLI p95 was 1.630/1.660 ms and 1.694/1.703 ms respectively.
+All 300 concurrent control intervals overlapped. Neither run reproduced
+the [earlier slowdown](https://github.com/accolver/aerogrid/issues/70).
+
 ### Wayland endurance
 
 The [release fixture at `f07b161`](https://github.com/accolver/aerogrid/pull/204)
