@@ -266,6 +266,27 @@ pub struct DiskWalWriter {
     path: PathBuf,
     temp_seq: AtomicU64,
     last_written_seq: Mutex<Option<u64>>,
+    #[cfg(target_os = "linux")]
+    closing: std::sync::atomic::AtomicBool,
+    #[cfg(all(test, target_os = "linux"))]
+    write_gate: Option<WriteGate>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WritePoint {
+    BeforeLock,
+    Staged,
+    Admitted,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Debug)]
+struct WriteGate {
+    point: WritePoint,
+    entered: tokio::sync::Notify,
+    finishing: tokio::sync::Notify,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl DiskWalWriter {
@@ -275,6 +296,10 @@ impl DiskWalWriter {
             path,
             temp_seq: AtomicU64::new(1),
             last_written_seq: Mutex::new(Some(0)),
+            #[cfg(target_os = "linux")]
+            closing: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(test, target_os = "linux"))]
+            write_gate: None,
         }
     }
 
@@ -286,6 +311,10 @@ impl DiskWalWriter {
     /// Off-actor shutdown barrier: reject queued writes and join any rename
     /// already inside the writer lock before releasing the session lock.
     pub fn finish(&self) -> io::Result<()> {
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(gate) = &self.write_gate {
+            gate.finishing.notify_one();
+        }
         let mut guard = self
             .last_written_seq
             .lock()
@@ -294,11 +323,53 @@ impl DiskWalWriter {
         Ok(())
     }
 
+    /// Stop admitting Wayland publications without waiting for disk I/O.
+    /// A rename past the final check still holds the lock; `finish` joins it.
+    #[cfg(target_os = "linux")]
+    pub fn begin_close(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    /// Off-actor, under the session lock. `None` denotes no confirmed restore.
+    #[cfg(target_os = "linux")]
+    pub fn finish_wayland(&self, summary: Option<aero_platform::RestoreSummary>) -> io::Result<()> {
+        self.finish()?;
+        if summary.is_some_and(aero_platform::RestoreSummary::all_restored) {
+            remove_wal_if_present(self.path())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn pause_write(&self, point: WritePoint) -> io::Result<()> {
+        if let Some(gate) = self.write_gate.as_ref().filter(|g| g.point == point) {
+            gate.entered.notify_one();
+            gate.release
+                .lock()
+                .map_err(|_| io::Error::other("rename gate poisoned"))?
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     fn write_atomic(&self, doc: &WalDocument) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.closing.load(Ordering::Acquire) {
+            return Err(io::Error::other("WAL writer closed"));
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        self.pause_write(WritePoint::BeforeLock)?;
         let mut seq_guard = self
             .last_written_seq
             .lock()
             .map_err(|_| io::Error::other("WAL write lock poisoned"))?;
+        // A writer queued behind another publication may have passed the
+        // fast check before shutdown. Don't start new I/O in that case.
+        #[cfg(target_os = "linux")]
+        if self.closing.load(Ordering::Acquire) {
+            return Err(io::Error::other("WAL writer closed"));
+        }
         let last = seq_guard
             .as_mut()
             .ok_or_else(|| io::Error::other("WAL writer closed"))?;
@@ -341,6 +412,15 @@ impl DiskWalWriter {
             return Err(err);
         }
 
+        #[cfg(all(test, target_os = "linux"))]
+        self.pause_write(WritePoint::Staged)?;
+        #[cfg(target_os = "linux")]
+        if self.closing.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(io::Error::other("WAL writer closed"));
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        self.pause_write(WritePoint::Admitted)?;
         if let Err(err) = fs::rename(&tmp_path, &self.path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
@@ -592,6 +672,182 @@ mod tests {
         assert!(outgoing.write_wal(&old).is_err());
         assert!(outgoing.prune_wal(&old).is_err());
         assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(new));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wayland_hide(entry: &RecoveryEntry) -> aero_platform::DesiredLayoutPlan {
+        aero_platform::DesiredLayoutPlan {
+            plan_id: 2,
+            wal_seq: 2,
+            hides: vec![aero_platform::WindowHideOp {
+                handle: entry.handle,
+                tx_gen: 2,
+                topology_epoch: 0,
+                method: entry.hide_method,
+                resize_park: None,
+                park_position: None,
+                restore_rect: entry.restore_rect,
+            }],
+            recovery_entries: vec![entry.clone()],
+            ..Default::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn wayland_shutdown_joins_timed_out_publication() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use aero_config::TargetProfile;
+        use aero_platform::mock::MockPlatformBackend;
+        use aero_platform::{ApplyOutcome, RestoreSummary, SimClock};
+
+        use crate::{PlanCoordinator, PlanCoordinatorConfig};
+
+        for (point, confirmed) in [
+            (WritePoint::Staged, false),
+            (WritePoint::Admitted, false),
+            (WritePoint::Admitted, true),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("state/recovery.json");
+            let mut disk = DiskWalWriter::new(path.clone());
+            disk.write_wal(&WalDocument::seal(sample_payload(1))?)?;
+            let original = fs::read(&path)?;
+            let (release, rx) = std::sync::mpsc::sync_channel(1);
+            disk.write_gate = Some(WriteGate {
+                point,
+                entered: tokio::sync::Notify::new(),
+                finishing: tokio::sync::Notify::new(),
+                release: Mutex::new(rx),
+            });
+            let disk = Arc::new(disk);
+            let backend = Arc::new(MockPlatformBackend::new(
+                TargetProfile::LinuxGnome.default_capabilities(),
+            ));
+            let config = PlanCoordinatorConfig::default();
+            let timeout = config.wal_timeout + Duration::from_millis(1);
+            let coordinator = Arc::new(PlanCoordinator::new(backend.clone(), disk.clone(), config));
+            let mut entry = sample_payload(2).entries.remove(0);
+            entry.hide_method = HideMethod::WaylandMinimize;
+            entry.parked_corner_pos = None;
+            let clock = SimClock::new(0);
+            let start = clock.advance_ms(123);
+            let mut task = tokio::spawn(coordinator.clone().execute_plan_async(
+                wayland_hide(&entry),
+                vec![],
+                start.0 / 1_000,
+            ));
+            let gate = disk.write_gate.as_ref().ok_or("missing gate")?;
+            tokio::select! {
+                () = gate.entered.notified() => {}
+                result = &mut task => panic!("plan ended before rename: {result:?}"),
+            }
+            let now = clock.advance_ms(timeout.as_millis().try_into()?);
+            tokio::time::advance(Duration::from_micros(
+                now.saturating_duration_since_us(start),
+            ))
+            .await;
+            assert!(matches!(task.await?.as_slice(),
+                [ApplyOutcome::WalFailed { wal_seq: 2, reason, .. }] if reason.contains("bounded timeout")));
+            assert!(!backend.is_hidden(entry.handle));
+            disk.begin_close();
+            coordinator.wait_in_flight_idle().await;
+            assert_eq!(coordinator.current_recovery_entries(), []);
+            let staged = fs::read(
+                path.with_file_name(format!(".recovery.json.tmp.{}.2", std::process::id())),
+            )?;
+            let doc: WalDocument = serde_json::from_slice(&staged)?;
+            doc.verify()?;
+            assert_eq!(doc.payload.updated_at_ms, 123);
+            assert_eq!(doc.payload.entries, [entry]);
+            let outgoing = disk.clone();
+            let summary = RestoreSummary {
+                restored: 1,
+                failed: usize::from(!confirmed),
+            };
+            let mut finish =
+                tokio::task::spawn_blocking(move || outgoing.finish_wayland(Some(summary)));
+            tokio::select! {
+                () = gate.finishing.notified() => {}
+                result = &mut finish => panic!("shutdown skipped finish: {result:?}"),
+            }
+            assert!(!finish.is_finished());
+            assert_eq!(fs::read(&path)?, original);
+            release.send(())?;
+            finish.await??;
+            if confirmed {
+                assert!(!path.try_exists()?);
+                DiskWalWriter::new(path.clone())
+                    .write_wal(&WalDocument::seal(sample_payload(1))?)?;
+            }
+            let expected = if point == WritePoint::Admitted && !confirmed {
+                staged
+            } else {
+                original
+            };
+            let stale = WalDocument::seal(sample_payload(3))?;
+            assert!(disk.write_wal(&stale).is_err());
+            assert!(disk.prune_wal(&stale).is_err());
+            assert_eq!(fs::read(&path)?, expected);
+            assert_eq!(
+                fs::read_dir(path.parent().ok_or("missing parent")?)?.count(),
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wayland_close_rejects_queued_prune_before_disk_io()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let mut disk = DiskWalWriter::new(state.join("recovery.json"));
+        let (release, rx) = std::sync::mpsc::sync_channel(1);
+        disk.write_gate = Some(WriteGate {
+            point: WritePoint::BeforeLock,
+            entered: tokio::sync::Notify::new(),
+            finishing: tokio::sync::Notify::new(),
+            release: Mutex::new(rx),
+        });
+        let disk = std::sync::Arc::new(disk);
+        let queued = disk.clone();
+        let doc = WalDocument::seal(sample_payload(1))?;
+        let mut task = tokio::task::spawn_blocking(move || queued.prune_wal(&doc));
+        let gate = disk.write_gate.as_ref().ok_or("missing gate")?;
+        tokio::select! {
+            () = gate.entered.notified() => {}
+            result = &mut task => panic!("prune did not queue: {result:?}"),
+        }
+        disk.begin_close();
+        release.send(())?;
+        assert!(task.await?.is_err());
+        assert!(!state.try_exists()?);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_poisoned_writer_never_authorizes_removal() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let disk = DiskWalWriter::new(tmp.path().join("state/recovery.json"));
+        disk.write_wal(&WalDocument::seal(sample_payload(1))?)?;
+        let original = fs::read(disk.path())?;
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = disk.last_written_seq.lock();
+            panic!("interrupted writer");
+        });
+        assert!(
+            disk.finish_wayland(Some(aero_platform::RestoreSummary::default()))
+                .is_err()
+        );
+        assert_eq!(fs::read(disk.path())?, original);
+        Ok(())
     }
 
     #[test]

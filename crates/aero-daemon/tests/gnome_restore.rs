@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use aero_backend_linux_wayland::protocol::DaemonToGnomeBridge;
 use aero_daemon::{DiskWalWriter, WAL_SCHEMA_VERSION, WalDocument, WalPayload, WalWriter};
+use aero_ipc::unix_sec::{SocketLockAttempt, try_acquire_socket_lock};
 use aero_platform::{HideMethod, PlatformWindowHandle, RecoveryEntry, Rect};
 use rustix::process::{Pid, Signal, kill_process};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -38,10 +39,19 @@ fn seed_journal(path: &std::path::Path) -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
-async fn shutdown_with_private_shell(address: &str, confirmed: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum Shutdown {
+    Confirmed,
+    Partial,
+    Stale,
+    ReadOnly,
+}
+
+async fn shutdown_with_private_shell(address: &str, scenario: Shutdown) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let state = home.join("state");
+    let ipc = state.join("s.sock");
     let wal = state.join("recovery.json");
     let before = seed_journal(&wal);
     let mut child = Command::new(env!("CARGO_BIN_EXE_aerospaced"))
@@ -50,8 +60,9 @@ async fn shutdown_with_private_shell(address: &str, confirmed: bool) {
         .env("XDG_RUNTIME_DIR", &state)
         .env("DBUS_SESSION_BUS_ADDRESS", address)
         .env("DBUS_SYSTEM_BUS_ADDRESS", address)
+        .args((scenario == Shutdown::ReadOnly).then_some("--read-only"))
         .args(["--backend", "gnome", "--socket"])
-        .arg(state.join("s.sock"))
+        .arg(&ipc)
         .arg("--wal-path")
         .arg(&wal)
         .kill_on_drop(true)
@@ -90,20 +101,34 @@ async fn shutdown_with_private_shell(address: &str, confirmed: bool) {
     .unwrap();
     let token = loop {
         line.clear();
-        assert!(peer.read_line(&mut line).await.unwrap() > 0);
+        if peer.read_line(&mut line).await.unwrap() == 0 {
+            assert!(scenario == Shutdown::ReadOnly);
+            assert!(child.wait().await.unwrap().success());
+            assert_eq!(std::fs::read(&wal).unwrap(), before);
+            return;
+        }
         if let DaemonToGnomeBridge::RestoreAll { token } = serde_json::from_str(&line).unwrap() {
+            assert!(scenario != Shutdown::ReadOnly, "read-only sent RestoreAll");
             break token;
         }
     };
+    assert!(matches!(
+        try_acquire_socket_lock(&ipc).unwrap(),
+        SocketLockAttempt::HeldByAnotherProcess
+    ));
     let reply = serde_json::json!({
-        "type": "RestoreSummary", "token": if confirmed { token } else { token - 1 },
-        "restored": 0, "failed": 0
+        "type": "RestoreSummary", "token": if scenario == Shutdown::Stale { token - 1 } else { token },
+        "restored": 0, "failed": usize::from(scenario == Shutdown::Partial)
     });
     peer.write_all(format!("{reply}\n").as_bytes())
         .await
         .unwrap();
     assert!(child.wait().await.unwrap().success());
-    if confirmed {
+    assert!(matches!(
+        try_acquire_socket_lock(&ipc).unwrap(),
+        SocketLockAttempt::Acquired(_)
+    ));
+    if scenario == Shutdown::Confirmed {
         assert!(!wal.try_exists().unwrap());
     } else {
         let after = std::fs::read(&wal).unwrap_or_else(|e| panic!("lost journal: {e}"));
@@ -137,8 +162,14 @@ async fn gnome_restore_shutdown_requires_confirmation_to_clear_journal() {
             .await
             .unwrap();
         shell.request_name("org.gnome.Shell").await.unwrap();
-        shutdown_with_private_shell(address, true).await;
-        shutdown_with_private_shell(address, false).await;
+        for scenario in [
+            Shutdown::Confirmed,
+            Shutdown::Partial,
+            Shutdown::Stale,
+            Shutdown::ReadOnly,
+        ] {
+            shutdown_with_private_shell(address, scenario).await;
+        }
         bus.kill().await.unwrap();
     })
     .await
