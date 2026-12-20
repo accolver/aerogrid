@@ -29,6 +29,7 @@ Item {
     property var inFlightBatch: []
     property int pushFailCount: 0
     property var pendingEvents: []
+    property double gestureSerial: 0
     property var trackedWindows: ({})       // internalId -> KWin Window
     property var hiddenSavedFlags: ({})     // internalId -> { skipTaskbar, skipSwitcher, skipPager }
     property var pendingMinimizeOps: ({})   // internalId -> count of our own minimize/unminimize ops
@@ -580,18 +581,22 @@ Item {
                 });
             }
         });
+        let grab = 0;
         win.interactiveMoveResizeStarted.connect(() => {
             if (!win.deleted) {
-                root.queueEvent({ type: "UserDragStarted", internal_id: id });
+                grab = ++root.gestureSerial;
+                root.queueEvent({ type: "UserDragStarted", internal_id: id, gesture_id: grab });
             }
         });
         win.interactiveMoveResizeFinished.connect(() => {
-            if (!win.deleted) {
+            if (!win.deleted && grab !== 0) {
                 root.queueEvent({
                     type: "UserDragEnded",
+                    gesture_id: grab,
                     internal_id: id,
                     final_rect: root.roundRect(win.frameGeometry)
                 });
+                grab = 0;
             }
         });
 

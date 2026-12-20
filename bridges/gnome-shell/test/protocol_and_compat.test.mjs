@@ -229,6 +229,31 @@ test('unmanaged, replaced and disabled callbacks cannot admit or cancel another 
     assert.equal(timers.size, 0);
 });
 
+test('skipped or re-minimized focus targets never receive FocusApplied', async () => {
+    const { bridge, drain } = heldBridge();
+    const focus = focus_gen => bridge._cmdHideAndFocus([], { window_id: 42, focus_gen });
+    focus(1); // Already unmanaged.
+    const win = { minimized: true, activate() { assert.fail('activated minimized window'); } };
+    bridge._trackedWindows.set(42, { win });
+    focus(2);
+    win.minimized = false;
+    win.activate = () => { win.minimized = true; };
+    focus(3);
+    win.minimized = false;
+    win.activate = () => { bridge._trackedWindows.set(42, { win }); };
+    focus(4);
+    let activated = false;
+    win.activate = () => { activated = true; };
+    focus(5);
+    assert.equal(activated, true);
+    bridge._cmdHideAndFocus([], { focus_gen: 6 });
+    bridge._cmdHideAndFocus([], { window_id: null, focus_gen: 7 });
+    assert.deepEqual(await drain(), [
+        { type: 'FocusApplied', window_id: 42, focus_gen: 5 },
+        { type: 'FocusApplied', window_id: null, focus_gen: 7 },
+    ]);
+});
+
 test('a delayed workspace hide, show and focus cannot claim a native minimize', () => {
     const { bridge } = heldBridge();
     bridge._pendingMinimizeOps = new Map();

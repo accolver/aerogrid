@@ -799,6 +799,9 @@ async fn run_gnome_accept_loop(
     event_sink: WaylandEventSink,
     clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync>,
 ) {
+    // Serialize reader publication (including Hello and EOF) with ownership
+    // transfer. Never hold the backend state lock while calling the sink.
+    let publication = Arc::new(Mutex::new(None));
     loop {
         let Ok((stream, _addr)) = listener.accept().await else {
             break;
@@ -809,6 +812,9 @@ async fn run_gnome_accept_loop(
             continue;
         }
 
+        let mut owner = publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let epoch = conn_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let (out_tx, mut out_rx) =
             tokio_mpsc::channel::<DaemonToGnomeBridge>(MAX_OUTBOUND_BRIDGE_MSGS);
@@ -824,6 +830,10 @@ async fn run_gnome_accept_loop(
             g.pending_rpcs.clear();
             tokens
         };
+        if owner.replace(epoch).is_some() {
+            (event_sink)(PlatformEvent::BridgeDragCancelled { at: (clock_now)() });
+        }
+        drop(owner);
         for token in superseded_rpcs {
             (event_sink)(PlatformEvent::RpcResult {
                 token,
@@ -846,7 +856,7 @@ async fn run_gnome_accept_loop(
         });
 
         let r_shared = Arc::clone(&shared);
-        let r_epoch = Arc::clone(&conn_epoch);
+        let r_epoch = Arc::clone(&publication);
         let r_sink = Arc::clone(&event_sink);
         let r_clock = Arc::clone(&clock_now);
         tokio::spawn(run_gnome_client_reader(
@@ -921,11 +931,12 @@ async fn run_gnome_client_reader(
     writer_task: JoinHandle<()>,
     epoch: u64,
     r_shared: Arc<Mutex<GnomeSharedState>>,
-    r_epoch: Arc<AtomicU64>,
+    r_epoch: Arc<Mutex<Option<u64>>>,
     r_sink: WaylandEventSink,
     r_clock: Arc<dyn Fn() -> SimInstant + Send + Sync>,
 ) {
     let mut reader = BufReader::new(read_half);
+    let mut gestures = crate::gesture::Gestures::default();
     let mut line_buf = Vec::new();
     loop {
         line_buf.clear();
@@ -942,12 +953,22 @@ async fn run_gnome_client_reader(
                     eprintln!("WARN: GNOME bridge frame exceeded 1 MiB cap; closing connection");
                     break;
                 }
-                if r_epoch.load(Ordering::Acquire) != epoch {
-                    break;
-                }
                 match parse_gnome_line(&line_buf) {
                     Ok(msg) => {
-                        handle_gnome_incoming_msg(msg, epoch, &r_shared, &r_sink, &r_clock);
+                        let owner = r_epoch
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if *owner != Some(epoch) {
+                            break;
+                        }
+                        handle_gnome_incoming_msg(
+                            msg,
+                            epoch,
+                            &r_shared,
+                            &r_sink,
+                            &r_clock,
+                            &mut gestures,
+                        );
                     }
                     Err(err) => {
                         eprintln!("WARN: malformed GNOME bridge message: {err}");
@@ -961,6 +982,12 @@ async fn run_gnome_client_reader(
     writer_task.abort();
     // Bridge EOF NEVER emits `WindowDestroyed` (`R2-C1`)!
     // Fail only pending in-flight RPC tokens so Brain transactions don't stall for 1.5s.
+    let mut owner = r_epoch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *owner != Some(epoch) {
+        return;
+    }
     let disconnected_at = (r_clock)();
     let stale_rpcs: Vec<CommandToken> = {
         let mut g = match r_shared.lock() {
@@ -977,11 +1004,11 @@ async fn run_gnome_client_reader(
             return;
         }
     };
-    if r_epoch.load(Ordering::Acquire) == epoch {
-        (r_sink)(PlatformEvent::BridgeDragCancelled {
-            at: disconnected_at,
-        });
-    }
+    *owner = None;
+    (r_sink)(PlatformEvent::BridgeDragCancelled {
+        at: disconnected_at,
+    });
+    drop(owner);
     for token in stale_rpcs {
         (r_sink)(PlatformEvent::RpcResult {
             token,
@@ -998,6 +1025,7 @@ fn handle_gnome_incoming_msg(
     shared: &Arc<Mutex<GnomeSharedState>>,
     sink: &WaylandEventSink,
     clock_now: &Arc<dyn Fn() -> SimInstant + Send + Sync>,
+    gestures: &mut crate::gesture::Gestures,
 ) {
     let now = (clock_now)();
     match msg {
@@ -1007,6 +1035,7 @@ fn handle_gnome_incoming_msg(
             is_reconnect,
             ..
         } => {
+            gestures.reconcile();
             let mon_infos: Vec<_> = monitors
                 .iter()
                 .map(crate::protocol::WaylandMonitorWire::to_monitor_info)
@@ -1195,19 +1224,26 @@ fn handle_gnome_incoming_msg(
         }
         GnomeBridgeToDaemon::UserDragStarted {
             window_id,
+            gesture_id,
             alt_move_start,
         } => {
-            (sink)(PlatformEvent::UserDragStarted {
+            gestures.start(
+                PlatformWindowHandle(window_id),
+                gesture_id,
                 alt_move_start,
-                handle: PlatformWindowHandle(window_id),
-                at: now,
-            });
+                now,
+                |event| sink(event),
+            );
         }
         GnomeBridgeToDaemon::UserDragEnded {
             window_id,
+            gesture_id,
             final_rect,
             pointer,
         } => {
+            if !gestures.finish(PlatformWindowHandle(window_id), gesture_id) {
+                return;
+            }
             (sink)(PlatformEvent::UserDragEnded {
                 handle: PlatformWindowHandle(window_id),
                 final_rect,
