@@ -13,10 +13,10 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: Chrome smoke or independent X11 gesture diagnostic
+        description: Chrome smoke, strict immediate merges, or independent X11 diagnostic
         type: choice
         default: chrome
-        options: [chrome, chrome-independent]
+        options: [chrome, chrome-immediate, chrome-independent]
 
 permissions: {}
 
@@ -51,29 +51,59 @@ jobs:
           done
           exit "$failed"
 
-  chrome:
-    if: github.event_name != 'workflow_dispatch' || !inputs.suite || inputs.suite == 'chrome'
+  chrome-immediate:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'chrome-immediate'
     runs-on: ubuntu-24.04
-    timeout-minutes: 28
+    timeout-minutes: 12
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Identify preinstalled Google Chrome and tested revision
+      - &identify
+        name: Identify preinstalled Google Chrome and tested revision
         run: |
           git rev-parse HEAD
           /opt/google/chrome/chrome --version
-      - name: Install private display and session prerequisites
+      - &install
+        name: Install private display and session prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb xauth dbus-daemon python3-xlib
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      - &toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
-      - id: build
+      - &build
+        id: build
         run: cargo build --locked --bin aerospaced
+      - name: Direct first-gesture merge required
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source direct
+      - name: Early-held first-gesture merge required
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source early-held
+
+  chrome:
+    if: github.event_name != 'workflow_dispatch' || !inputs.suite || inputs.suite == 'chrome'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *identify
+      - *install
+      - *toolchain
+      - *build
       - name: Cold browser adoption, rendering and clean exit
         timeout-minutes: 2
         run: |
@@ -93,18 +123,12 @@ jobs:
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
             /opt/google/chrome/chrome target/debug/aerospaced
-      - name: Drag the newly detached single tab back without a spare-tab preflight
+      - name: Settled caption must move and swap the end tiles
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source direct
-      - name: Early press held stationary until matched drag motion
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        timeout-minutes: 3
-        run: |
-          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source early-held
+            /opt/google/chrome/chrome target/debug/aerospaced --caption-swap
       - name: Late press immediately before matched drag motion
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 3

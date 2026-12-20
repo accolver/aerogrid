@@ -187,6 +187,86 @@ class IndependentDesktop(unittest.TestCase):
                 desktop.outcome(b, 1430, 21)
 
 
+class ManagedCaption(unittest.TestCase):
+    def test_caption_cannot_replace_a_merge(self):
+        for mode in ("single", "multi", "direct", "early-held", "late-press", "direct-short"):
+            with self.subTest(mode=mode):
+                run = subprocess.run([sys.executable, "-B", browser.__file__, "chromium",
+                                      "/nonexistent", "/nonexistent", "--caption-swap",
+                                      "--merge-source", mode], capture_output=True, timeout=3)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn(b"not allowed with argument --caption-swap", run.stderr)
+
+    def test_request_and_live_motion_are_both_required(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.callback(os.chdir, Path.cwd())
+            stack.callback(os.environ.update, os.environ.copy())
+            stack.callback(os.environ.clear)
+            x = isolate(stack, Path(directory))
+            client = display.Display()
+            stack.callback(client.close)
+            root = client.screen().root
+            windows = [root.create_window(i * 640, 0, 640, 1080, 0, X.CopyFromParent)
+                       for i in range(3)]
+            for w in windows:
+                w.map()
+            client.sync()
+            a, b, source = [x.create_resource_object("window", w.id) for w in windows]
+            root_mask = X.SubstructureNotifyMask
+            x.screen().root.change_attributes(event_mask=root_mask)
+            move = x.intern_atom("_NET_WM_MOVERESIZE")
+            title = x.intern_atom("_NET_WM_NAME")
+            b.change_attributes(event_mask=X.PropertyChangeMask)
+            x.sync()
+
+            def observe():
+                client.sync()
+                x.sync()
+                return [x.next_event() for _ in range(x.pending_events())]
+
+            def request(window=windows[2], data=(1702, 21, 8, 0, 0), fmt=32):
+                root.send_event(event.ClientMessage(window=window, client_type=move,
+                                                    data=(fmt, data)), event_mask=root_mask)
+                return observe()
+
+            valid = request()
+            windows[2].configure(x=1264, y=139)
+            motion = observe()
+            windows[0].configure(x=1280)
+            windows[2].configure(x=0, y=0)
+            swap = observe()
+
+            def verify(before, after):
+                browser.verify_caption_trace(before + after, len(before), move, (a, b, source),
+                                             (1710, 21), (640, 0, 640, 1080), {title})
+
+            verify(valid + motion, swap)
+            windows[1].configure(x=641)
+            windows[1].configure(x=640)
+            drift = observe()
+            windows[1].change_property(title, Xatom.STRING, 8, b"changed")
+            changed = observe()
+            windows[2].unmap()
+            windows[2].map()
+            remap = observe()
+            for label, before, after in (
+                    ("no request", motion, swap), ("snap only", valid, swap),
+                    ("movement too late", valid, motion + swap),
+                    ("movement before request", motion + valid, swap),
+                    ("wrong XID", request(windows[0]) + motion, swap),
+                    ("wrong coordinates", request(data=(1422, 21, 8, 0, 0)) + motion, swap),
+                    ("wrong button", request(data=(1702, 21, 8, 2, 0)) + motion, swap),
+                    ("wrong origin", request(data=(1702, 21, 8, 0, 99)) + motion, swap),
+                    ("wrong format", request(data=[0] * 10, fmt=16) + motion, swap),
+                    ("cancel", valid + motion, request(data=(0, 0, 11, 0, 0)) + swap),
+                    ("duplicate", valid + motion, valid + swap),
+                    ("source remap", valid + motion, remap + swap),
+                    ("control title", valid + motion, changed + swap),
+                    ("control drift", valid + motion + drift, swap)):
+                with self.subTest(label=label), self.assertRaises(RuntimeError):
+                    verify(before, after)
+
+
 class MergeTiming(unittest.TestCase):
     def test_short_animation_only_changes_chromium_source(self):
         scale = "--animation-duration-scale=0.25"

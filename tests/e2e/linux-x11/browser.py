@@ -176,9 +176,20 @@ addEventListener('keydown', e => {
 });
 </script>"""
         # A fresh document load (including a URL drop) cannot reproduce this title.
-        (profile / "merge.html").write_text("""<!doctype html><script>
+        document = """<!doctype html><script>
 document.title = 'merge-' + crypto.getRandomValues(new Uint32Array(4)).join('-');
-</script>""")
+</script>"""
+        if getattr(args, "caption_swap", False):
+            document += """<script>
+const original = document.title;
+addEventListener('click', e => {
+  if (e.isTrusted && e.button === 0) document.title = original + '-clicked';
+});
+addEventListener('keydown', e => {
+  if (e.isTrusted && e.key === 'r') document.title = original;
+});
+</script>"""
+        (profile / "merge.html").write_text(document)
     page.write_text(content)
     if args.browser == "firefox":
         prefs = {
@@ -439,7 +450,38 @@ def merge_start(mode, sx, sy):
     yield from merge_motion(sx, sy, sx - 24, sy, 6, first_delay)
 
 
+def verify_caption_trace(events, held_count, move, tiles, press, control_bounds, watched):
+    """Check the full root stream, including events omitted from the log."""
+    a, b, source = tiles
+    sx, sy = press
+    requested = moved = False
+    for index, event in enumerate(events):
+        if event.type == X.ClientMessage and event.client_type == move:
+            data = list(event.data[1])
+            if (requested or index >= held_count or event.window != source or not event.send_event
+                    or event.data[0] != 32 or len(data) != 5 or data[2] != 8
+                    or data[3] not in (0, 1) or data[4] not in (0, 1)
+                    or data[0] not in range(sx, sx - 25, -4) or data[1] != sy):
+                raise RuntimeError("invalid, late or conflicting caption request")
+            requested = True
+        elif event.type in (X.MapNotify, X.UnmapNotify, X.DestroyNotify) and event.window in tiles:
+            raise RuntimeError("caption client remapped or destroyed")
+        elif event.type == X.ConfigureNotify:
+            bounds = (event.x, event.y, event.width, event.height)
+            if event.window == b and bounds != control_bounds:
+                raise RuntimeError("caption control moved")
+            if (event.window == source and index < held_count and requested
+                    and not event.send_event and event.y > 0):
+                moved = True
+        elif (event.type == X.FocusIn and event.window == b
+              or event.type == X.PropertyNotify and event.window == b and event.atom in watched):
+            raise RuntimeError("caption control disturbed")
+    if not moved:
+        raise RuntimeError("missing native caption request followed by live movement")
+
+
 def exercise(stack, args, home, x, *, fixture=None):
+    managed_caption = fixture is None and args.caption_swap
     cfg = home / ".aerospace.toml"
     cfg.write_text("""config-version = 2
 [mode.main.binding]
@@ -448,7 +490,7 @@ alt-2 = 'workspace 2'
 alt-h = 'focus left'
 alt-l = 'focus right'
 alt-shift-2 = 'move-node-to-workspace 2'
-""")
+""" + ("alt-shift-h = 'move left'\n" if managed_caption else ""))
     wal = home / "state/recovery.json"
     if fixture is None:
         daemon = start(stack, args.daemon, "--backend", "x11", "--display", os.environ["DISPLAY"],
@@ -779,11 +821,13 @@ alt-shift-2 = 'move-node-to-workspace 2'
         # Observe (never redirect) root events during the gesture only. A WM
         # request and a resulting ConfigureNotify are different evidence.
         root.change_attributes(event_mask=0)
+        if managed_caption:
+            b.change_attributes(event_mask=0)
         x.sync()
         move = atom("_NET_WM_MOVERESIZE")
         events = []
-        for _ in range(x.pending_events()):
-            event = x.next_event()
+        observed = [x.next_event() for _ in range(x.pending_events())]
+        for event in observed:
             if event.type == X.ClientMessage and event.client_type == move and event.data[0] == 32:
                 events.append(("WM moveresize", event.window.id, list(event.data[1])))
             elif event.type in (X.MapNotify, X.UnmapNotify, X.DestroyNotify, X.ConfigureNotify):
@@ -796,6 +840,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
         for i, event in enumerate(events):
             if i < 8 or i >= len(events) - 12 or event[0] == "WM moveresize":
                 print("merge event", i, *event)
+        return observed
 
     def close_spare(tab, spare, source_alive, nonce, control_title, tiles):
         # A surviving source can keep focus (Firefox). Prove the transfer
@@ -832,16 +877,17 @@ alt-shift-2 = 'move-node-to-workspace 2'
 
     def merge_back(previous, previous_document):
         control_title = title(b)
-        nonce, _, (tab, token) = open_drag_document(previous_document)
+        original_title = title(a)
+        nonce, document, (tab, token) = open_drag_document(previous_document)
         detached_at = time.monotonic()
         if tab == previous[0] or token == previous[1]:
             raise RuntimeError("detached identity reused across cycles")
         source, target = frame(tab), frame(a)
-        caption = fixture and args.mode == "caption"
+        caption = managed_caption or (fixture and args.mode == "caption")
         sx, sy = source[0] + (430 if caption else 150), source[1] + 21
         start_point = sx, sy
         multi = args.merge_source == "multi"
-        print("merge source mode", args.mode if fixture else args.merge_source)
+        print("merge source mode", "caption" if caption else args.merge_source)
 
         def source_alive():
             return (prop(tab, lifetime_key) == token
@@ -871,8 +917,23 @@ alt-shift-2 = 'move-node-to-workspace 2'
                 and sorted((source, target, frame(b))) == [(i * 640, 0, 640, 1080) for i in range(3)]):
             raise RuntimeError("merge source changed")
         tiles = sorted((a, b, tab), key=frame)
-        if fixture and tiles != [a, b, tab]:
-            raise RuntimeError("unexpected independent tile order")
+        if (fixture or managed_caption) and tiles != [a, b, tab]:
+            raise RuntimeError("unexpected initial tile order")
+        if managed_caption:
+            def preserved(expected):
+                return (same_clients() and source_alive() and focused(tab) and visible(a) and visible(b)
+                        and prop(a, "_NET_WM_PID") == [first.pid] and prop(b, "_NET_WM_PID") == [second.pid]
+                        and title(a) == original_title and title(b) == control_title and title(tab) == expected
+                        and sorted(w.id for w in clients()) == sorted(w.id for w in tiles))
+
+            thirds = [(i * 640, 0, 640, 1080) for i in range(3)]
+            if not (preserved(nonce) and list(map(frame, tiles)) == thirds):
+                raise RuntimeError("caption requires exact A/B/source tiles")
+            control_bounds = raw(b)
+            watched = {atom(name) for name in ("WM_STATE", "_NET_WM_STATE", "_NET_WM_NAME",
+                                               "_NET_WM_PID", lifetime_key)}
+            b.change_attributes(event_mask=X.FocusChangeMask | X.PropertyChangeMask)
+            live_motion = False
         print("merge XID", tab.id, "source", source, "target", a.id, target, "control", b.id)
         root.change_attributes(event_mask=X.SubstructureNotifyMask)
         x.sync()
@@ -888,12 +949,19 @@ alt-shift-2 = 'move-node-to-workspace 2'
             # The control may be between these tiles. Cross below the tab
             # strips and only approach the original browser's strip from below.
             def move(motions):
-                nonlocal sx, sy
+                nonlocal sx, sy, live_motion
                 for motion in motions:
                     xtest.fake_input(x, **motion)
                     sx, sy = motion["x"], motion["y"]
                 pointer_at(sx, sy, held=True)
                 elapsed = round(1000 * (time.monotonic() - detached_at))
+                if managed_caption:
+                    moving = frame(tab)
+                    print("caption held source", moving)
+                    if (not preserved(nonce) or frame(b) != thirds[1] or frame(a) != thirds[0]
+                            or moving[2:] != (640, 1080)):
+                        raise RuntimeError("caption clients changed while held")
+                    live_motion |= moving[1] > 0
                 print("merge held", sx, sy, "A frame", frame(a), "clients", [w.id for w in clients()])
                 return elapsed
 
@@ -911,6 +979,9 @@ alt-shift-2 = 'move-node-to-workspace 2'
             move(merge_motion(sx, sy, frame(a)[0] + 210, 160, 64))
             live = frame(a)
             move(merge_motion(sx, sy, live[0] + 210, live[1] + 21, 24))
+            if managed_caption:
+                x.sync()
+                held_count = x.pending_events()
         finally:
             xtest.fake_input(x, X.ButtonRelease, 1)
             x.sync()
@@ -920,6 +991,26 @@ alt-shift-2 = 'move-node-to-workspace 2'
 
         def original():
             return original_pair() and title(b) == control_title and b"blank-A" in title(a)
+
+        def swapped(expected):
+            return (preserved(expected) and list(map(frame, (tab, b, a))) == thirds
+                    and root.query_pointer().mask == 0)
+
+        def close_moved_source():
+            # The verified swap leaves B/A in that order after closing the leftmost tile.
+            key("Control_L", "w")
+            wait("moved source closed, exact B/A split", lambda: same_clients()
+                 and sorted(w.id for w in clients()) == sorted((a.id, b.id))
+                 and tab not in root.query_tree().children and visible(a) and visible(b)
+                 and title(a) == original_title and title(b) == control_title
+                 and frame(b) == (0, 0, 960, 1080) and frame(a) == (960, 0, 960, 1080)
+                 and (focused(a) or focused(b)), samples=4)
+            if focused(b):
+                key("Alt_L", "l")
+            wait("focus surviving A", lambda: focused(a))
+            key("Alt_L", "Shift_L", "h")
+            wait("restored A/B after caption", lambda: original() and title(a) == original_title,
+                 samples=4)
 
         def independent_move():
             outcome = fixture.outcome(tab, *start_point)
@@ -945,9 +1036,24 @@ alt-shift-2 = 'move-node-to-workspace 2'
         try:
             if fixture and independent_move():
                 return
-            if multi:
-                close_spare(tab, spare, source_alive, nonce, control_title, tiles)
-            wait("merged tab focused on original A, split restored", merged, samples=4)
+            if managed_caption:
+                if not live_motion:
+                    raise RuntimeError("no live source motion while held")
+                wait("caption released, focused source/B/A", lambda: swapped(nonce), samples=4)
+                # A stale active grab can survive a zero button mask. Prove delivery to the document.
+                xtest.fake_input(x, X.MotionNotify, x=320, y=540)
+                pointer_at(320, 540, target=tab)
+                xtest.fake_input(x, X.ButtonPress, 1)
+                xtest.fake_input(x, X.ButtonRelease, 1, time=40)
+                pointer_at(320, 540)
+                clicked = nonce.replace(document, document + b"-clicked", 1)
+                wait("moved document received click", lambda: swapped(clicked), samples=3)
+                key("r")
+                wait("moved document received key", lambda: swapped(nonce), samples=3)
+            else:
+                if multi:
+                    close_spare(tab, spare, source_alive, nonce, control_title, tiles)
+                wait("merged tab focused on original A, split restored", merged, samples=4)
         except RuntimeError:
             for w in clients():
                 try:
@@ -958,7 +1064,12 @@ alt-shift-2 = 'move-node-to-workspace 2'
             raise
         finally:
             if not fixture:
-                merge_trace(tab)
+                observed = merge_trace(tab)
+        if managed_caption:
+            verify_caption_trace(observed, held_count, atom("_NET_WM_MOVERESIZE"), tiles,
+                                 start_point, control_bounds, watched)
+            close_moved_source()
+            return
         key("Control_L", "Page_Up")
         wait("original tab beside merged tab", original, samples=3)
         key("Control_L", "Page_Down")
@@ -1055,8 +1166,13 @@ if __name__ == "__main__":
                         help="require Chromium renderer isolation in a private PID namespace")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--adoption-only", action="store_true")
+    scenario.add_argument("--caption-swap", action="store_true")
     scenario.add_argument("--merge-source", default="single", choices=tuple(MERGE_DELAYS))
     options = parser.parse_args()
+    if options.caption_swap:
+        if options.browser != "chromium":
+            parser.error("caption swap requires Chromium")
+        options.merge_source = "late-press"
     if options.merge_source == "direct-short" and options.browser != "chromium":
         parser.error("direct-short requires Chromium animation scaling")
     if options.require_renderer_sandbox and options.browser != "chromium":

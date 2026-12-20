@@ -14,6 +14,7 @@ python3 tests/e2e/linux-x11/browser.py firefox /usr/lib/firefox-esr/firefox-esr 
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --adoption-only
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source multi
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --caption-swap
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source direct
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source early-held
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source late-press
@@ -174,9 +175,9 @@ title, focus and exact 1920×1080 frame. Ctrl+W must yield exit status zero,
 an empty managed list and no visible InputOutput root children, including
 override-redirect popups. The WM's InputOnly focus window is allowed.
 
-Chrome then runs `multi`, `single`, `direct`, `early-held`, `late-press` and
-`direct-short` once each, even after an earlier failure. All seven browser
-steps are required and use separate displays,
+The PR and default `suite=chrome` job then runs `multi`, `single`,
+`--caption-swap`, `late-press` and `direct-short` once each, even after an
+earlier failure. All six browser steps are required and use separate displays,
 buses, homes, profiles and WM processes. Host caches may be warm; these merges do not verify
 cold tab selection. To reproduce the original ordering, run multi first
 on a fresh runner without the adoption step.
@@ -232,8 +233,12 @@ confirmed held press (including the 80 ms XTEST delay), not browser readiness.
 This checks the pointer's XID but cannot independently prove a tab hit.
 Compare with `single` on the same revision. A difference may reflect timing
 or source interaction, but does not identify who initiated a native move.
-Hosted `direct` runs after `single`, with potentially warm host caches. To investigate
-cold-start effects, run `direct` first on a fresh runner.
+The manual **`suite=chrome-immediate`** job runs `direct` first, followed by
+`early-held` even if `direct` fails. Both require a first-gesture merge,
+original split, title round trip and full lifecycle. A swap fails the job.
+These experiments track the early interaction in #96 separately from the
+mandatory default-speed `late-press` and quarter-duration `direct-short`
+merges. There are no gesture retries or fallback outcomes.
 
 On [Chrome 158.0.8127.88 at `6cbd2c2`](https://github.com/accolver/aerogrid/actions/runs/50614331237/job/156177567165),
 `single` and `multi` passed. `direct` confirmed the held press 82 ms after
@@ -289,7 +294,7 @@ requires A to gain focus and the document with no intervening focus command.
 same three windows at their original frames, the document on A and the
 spare title on the original source. It records whether A or the source has
 focus, explicitly visits A and the source, then closes only the verified
-spare. All six must pass the original split, title round trip and recovery checks.
+spare. All six managed merge modes must pass the original split, title round trip and recovery checks.
 
 The observer logs root `_NET_WM_MOVERESIZE` messages (x, y, direction,
 button, source; direction 8 = move, 11 = cancel) alongside native frame
@@ -308,7 +313,33 @@ The merge assertion rejected it. This validates the observer, not the cause
 of Chrome's swap.
 Neither a multi-tab pass nor a Firefox pass resolves [#96](https://github.com/accolver/aerogrid/issues/96).
 
+### Managed caption swap (required)
+
+`--caption-swap` presses the settled caption at source-relative (430,21)
+using the `late-press` schedule. This is a separate native window gesture;
+a merge fails it. Starting with A/B/source at x=0/640/1280, require one
+32-bit direction-8 request on the source along the first horizontal path,
+followed by native configuration **and** observed source movement while
+held. Check the complete event stream for conflicts, cancellation, remaps
+and disturbance of B, including movement that was later undone.
+
+Release over A must leave source/B/A in the exact three 640×1080 tiles,
+with the original IDs, lifetimes, titles and source focus. A zero button
+mask alone cannot exclude a stuck grab. A trusted click on the moved page
+must change its random document title; a trusted `r` key must restore it.
+Ctrl+W must destroy the moved source and leave B/A in two 960×1080 tiles.
+Only then focus A and use the caption fixture's `Alt+Shift+H` (`move left`)
+to restore A/B for the existing chooser, stalled-client, remap and kill-9
+watchdog checks. This cleanup cannot turn a failed swap into a pass.
+
 ### Independent Chrome comparison (manual `suite=chrome-independent`)
+
+In the [no-daemon Chrome 158 run at `327db48`](https://github.com/accolver/aerogrid/actions/runs/50622423129/job/156202834456),
+the settled caption requested direction 8 at (1702,21). Both `direct` and
+`early-held` requested direction 8 at (1422,21) without AeroGrid, whereas
+`late-press` and `direct-short` transferred the document. This distinguishes
+an upstream native move request from AeroGrid's response. It does **not**
+prove Chrome's internal hit test or resolve #96.
 
 The [Chrome 158 run at `69b7e2a`](https://github.com/accolver/aerogrid/actions/runs/50618299524/job/156189976247)
 swapped at default speed (`direct` 83/186 ms, `early-held` 83/408 ms) and
