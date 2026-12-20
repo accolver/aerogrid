@@ -77,8 +77,35 @@ def fixture_snapshot(data, fixture_pid, gesture):
     return data
 
 
+def checkpoint_summary(checkpoints):
+    def counters(source, keys):
+        return {key: source[key] for key in keys
+                if type(source.get(key)) is int
+                and (-1 if key == "previous_wal" else 0) <= source[key] < 2**64}
+
+    evidence = counters(checkpoints, (
+        "before_seq", "first_hide_seq", "shown_seq", "after_wal_seq", "pair",
+        "switches", "seq", "wal_seq", "previous_seq", "previous_wal"))
+    seconds = checkpoints.get("seconds")
+    if type(seconds) in (float, int) and 0 <= seconds < 2**64:
+        evidence["seconds"] = seconds
+    workspace = checkpoints.get("workspace")
+    if type(workspace) in (str, int) and workspace in ("1", "2", 1, 2):
+        evidence["workspace"] = int(workspace)
+    for name in ("daemon", "compositor"):
+        metrics = checkpoints.get(name)
+        if isinstance(metrics, dict):
+            evidence[name] = counters(metrics, ("private_KiB", "pss_KiB", "rss_KiB", "fds", "tasks"))
+    return evidence
+
+
 def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
+    from kwin_failure import inspect  # Same byte and time limits for both Wayland CLIs.
+
+    loaded = isinstance(fixture_pid, set)
+    pids = fixture_pid if loaded else {fixture_pid}
+
     def sample(name, read):
         try:
             with (work / name).open("rb") as stream:
@@ -97,7 +124,7 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
             "windows": [
                 {"id": int(w["id"]), "frame": list(map(int, w["frame"])),
                  "minimized": w["minimized"] is True, "focused": w["focused"] is True}
-                for w in data["windows"] if w["pid"] == fixture_pid
+                for w in data["windows"] if w["pid"] in pids
             ],
         }
         if "input" in data:
@@ -107,44 +134,59 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
 
     def journal(data):
         return {
-            "wal_seq": int(data["wal_seq"]), "same_daemon": data["daemon_pid"] == daemon_pid,
+            "wal_seq": int(data["wal_seq"]),
+            "same_daemon": daemon_pid is not None and data["daemon_pid"] == daemon_pid,
             "total_entries": len(data["entries"]),
             "entries": [
                 {"handle": int(e["handle"]), "wayland_minimize": e["hide_method"] == "WaylandMinimize"}
-                for e in data["entries"] if e["pid"] == fixture_pid
+                for e in data["entries"] if e["pid"] in pids
             ],
         }
 
     def capture():
         return {"native": sample("frames.json", native), "journal": sample("recovery.json", journal)}
 
+    def publish():
+        tmp = work / "failure.json.tmp"
+        tmp.write_text(json.dumps(evidence, allow_nan=False))
+        tmp.replace(work / "failure.json")
+
     # Even a read-only CLI request can trigger a new layout transaction. Keep
     # the failing observation separate and never use the queries as a probe.
-    evidence = {key: int(value) for key, value in checkpoints.items()}
+    evidence = checkpoint_summary(checkpoints)
     if gesture:
         evidence["gesture"] = gesture
     evidence.update(capture())
-
-    def inspect(*args):
-        return subprocess.check_output([cli, *args], timeout=1, text=True,
-                                       stderr=subprocess.DEVNULL).strip()
+    publish()
+    if daemon_pid is None:
+        return
 
     try:
-        rows = inspect("list-windows", "--monitor", "all", "--pid", str(fixture_pid), "--format",
-                       "%{window-id-native}|%{workspace}|%{window-layout}")
+        fields = "%{window-id-native}|%{workspace}|%{window-layout}"
+        scope = [] if loaded else ["--pid", str(fixture_pid)]
+        if loaded:
+            fields = "%{app-pid}|" + fields
+        rows = inspect(cli, "list-windows", "--monitor", "all", *scope, "--format", fields)
         layouts = {"h_tiles", "v_tiles", "h_accordion", "v_accordion", "floating",
                    "fullscreen", "minimized", "hidden", "popup"}
-        evidence["logical"] = [
-            {"id": int(handle), "workspace": ws if ws in ("1", "2") else "other",
-             "layout": layout if layout in layouts else "other"}
-            for handle, ws, layout in (row.split("|") for row in rows.splitlines())
-        ]
-        focused = inspect("list-workspaces", "--focused", "--format", "%{workspace}")
+        logical = []
+        for row in rows.splitlines():
+            if loaded:
+                pid, _, row = row.partition("|")
+                if int(pid) not in pids:
+                    continue
+            handle, ws, layout = row.split("|")
+            logical.append({"id": int(handle), "workspace": ws if ws in ("1", "2") else "other",
+                            "layout": layout if layout in layouts else "other"})
+            if len(logical) > 100:
+                raise ValueError("oversize window list")
+        evidence["logical"] = logical
+        focused = inspect(cli, "list-workspaces", "--focused", "--format", "%{workspace}")
         evidence["focused_workspace"] = focused if focused in ("1", "2") else "other"
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         evidence["cli_error"] = type(error).__name__
     evidence["after_queries"] = capture()
-    (work / "failure.json").write_text(json.dumps(evidence))
+    publish()
 
 
 def run(work, daemon, cli, fixture_cmd):
@@ -188,6 +230,7 @@ outer.bottom = 8
     args = [daemon, "--config-path", cfg, "--socket", socket, "--wal-path", wal]
     args += ["--backend", "macos", "--no-ax-prompt"] if mac else ["--backend", "kde" if kde else "gnome"]
     children = []
+    manager = None
     fixture = None
     checkpoints = {}
     gesture = {}
@@ -509,21 +552,30 @@ outer.bottom = 8
     except Exception:
         if soak or budget in ("1", "loaded", "loaded-live"):
             # Preserve evidence before fixture teardown prunes the journal.
-            (work / "budget-checkpoints.json").write_text(json.dumps(checkpoints))
-            if wal.exists():
-                (work / "budget-journal.json").write_bytes(wal.read_bytes())
-            # KWin already retains every report in shell.log.
-            if report.exists():
-                (work / "budget-native.json").write_bytes(report.read_bytes())
+            for name, source in (("checkpoints", None), ("journal", wal), ("native", report)):
+                try:
+                    dest = work / f"budget-{name}.json"
+                    if source is None:
+                        dest.write_text(json.dumps(checkpoints))
+                    elif source.exists():
+                        with source.open("rb") as stream:
+                            raw = stream.read(65537)
+                        dest.write_bytes(raw if len(raw) <= 65536 else b'"oversize"')
+                except Exception as error:
+                    print(f"Budget {name} capture unavailable:", type(error).__name__, file=sys.stderr)
         if kde and fixture is not None:
             try:
                 from kwin_failure import save_kwin_failure
                 save_kwin_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_rehide_probe)
             except Exception as error:
                 print("KWin failure capture unavailable:", type(error).__name__, file=sys.stderr)
-        if not mac and not kde and fixture is not None:
+        if not mac and not kde and (fixture is not None or budget in ("loaded", "loaded-live")):
             try:
-                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints, gesture)
+                # Loaded runs only launch GTK clients and the daemon. Even a
+                # partial pre-mapped launch can fail before the daemon starts.
+                owners = fixture.pid if fixture else {c.pid for c in children if c is not manager}
+                save_gnome_failure(work, cli, owners, manager.pid if manager else None,
+                                   checkpoints, gesture)
             except Exception as error:
                 print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
         raise
