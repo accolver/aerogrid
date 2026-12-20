@@ -3046,8 +3046,149 @@ async fn l5_x11_dual_monitor_deletes_net_workarea() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::too_many_lines)]
 async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
+    chrome_unspecified_button_swap().await;
+    explicit_button_move_resize().await;
+}
+
+// Round-trip to X first so the message is queued before the worker drains events for the RPC.
+fn sync_x11_worker(conn: &RustConnection, sock: &Path) {
+    assert!(
+        conn.get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some()
+    );
+    assert_eq!(ipc_cmd(sock, &["debug-windows"]).exit_code, 0);
+}
+
+// #96: Chrome's single-tab title-bar move specifies neither button nor source indication.
+#[allow(clippy::too_many_lines)]
+async fn chrome_unspecified_button_swap() {
+    use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KeyButMask};
+
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_ewmh_test_config(tmp.path());
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    wait_for_socket(&sock).await;
+    let Ok((conn, screen)) = RustConnection::connect(Some(&xvfb.display)) else {
+        panic!("connect failed");
+    };
+    let root = conn.setup().roots[screen].root;
+    let Ok(atoms) = intern_all_atoms(&conn) else {
+        panic!("atoms failed");
+    };
+    let windows = ["Original", "Middle", "Detached"].map(|title| {
+        create_test_window(
+            &conn,
+            root,
+            &atoms,
+            title,
+            atoms._NET_WM_WINDOW_TYPE_NORMAL,
+            None,
+            None,
+        )
+    });
+    let [_, middle, source] = windows;
+    let focused = |win, title| {
+        read_input_focus(&conn) == win
+            && read_net_active_window(&conn, root, &atoms) == Some(win)
+            && ipc_cmd(
+                &sock,
+                &["list-windows", "--focused", "--format", "%{window-title}"],
+            )
+            .stdout
+            .trim()
+                == title
+    };
+    let frames = || windows.map(|w| read_geom(&conn, w));
+    let [left, center, right] = [0, 640, 1280].map(|x| (x, 0, 640, 1080));
+    let timeout = Duration::from_secs(4);
+    assert!(
+        poll_until(timeout, || frames() == [left, center, right]
+            && focused(source, "Detached"))
+        .await
+    );
+    let lifetimes =
+        || windows.map(|w| read_cardinal_vec(&conn, w, atoms._AEROGRID_WINDOW_LIFETIME));
+    let original = lifetimes();
+    assert!(
+        original
+            .iter()
+            .all(|m| m.as_ref().is_some_and(|v| v.len() == 4))
+    );
+    while conn.poll_for_event().ok().flatten().is_some() {}
+
+    let request = |held| {
+        let Some(ptr) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) else {
+            panic!("query pointer failed");
+        };
+        assert_eq!((ptr.root_x, ptr.root_y, ptr.child), (1422, 21, source));
+        assert_eq!(ptr.mask.contains(KeyButMask::BUTTON1), held);
+        send_root_client_message(
+            &conn,
+            root,
+            source,
+            atoms._NET_WM_MOVERESIZE,
+            [1422, 21, 8, 0, 0],
+        );
+        sync_x11_worker(&conn, &sock);
+    };
+    inject_xtest_click(&conn, root, 960, 21);
+    assert!(poll_until(timeout, || focused(middle, "Middle")).await);
+    inject_xtest_motion(&conn, root, 1422, 21);
+    request(false);
+    assert!(focused(middle, "Middle"));
+    assert_eq!(frames(), [left, center, right]);
+
+    let button = |kind| {
+        assert!(
+            conn.xtest_fake_input(kind, 1, 0, x11rb::NONE, 0, 0, 0)
+                .is_ok_and(|c| c.check().is_ok())
+        );
+    };
+    button(BUTTON_PRESS_EVENT);
+    assert!(poll_until(timeout, || focused(source, "Detached")).await);
+    request(true);
+    inject_xtest_motion(&conn, root, 242, 21);
+    assert!(
+        poll_until(timeout, || {
+            frames() == [left, center, (100, 0, 640, 1080)] && focused(source, "Detached")
+        })
+        .await,
+        "only the source should track the pointer: {:?}",
+        frames()
+    );
+    button(BUTTON_RELEASE_EVENT);
+    assert!(
+        poll_until(timeout, || {
+            frames() == [right, center, left] && focused(source, "Detached")
+        })
+        .await,
+        "expected ordered swap on release: {:?}",
+        frames()
+    );
+    inject_xtest_click(&conn, root, 960, 21);
+    assert!(poll_until(timeout, || focused(middle, "Middle")).await);
+    assert_eq!(frames(), [right, center, left]);
+    assert_eq!(lifetimes(), original);
+    assert!(
+        windows
+            .iter()
+            .all(|&w| read_map_state(&conn, w) == MapState::VIEWABLE)
+    );
+    assert_controls_untouched(&conn, &atoms, &[(middle, center)]);
+    daemon.send_sigterm();
+    assert!(poll_until(timeout, || daemon.try_wait().is_some()).await);
+}
+
+#[allow(clippy::too_many_lines)]
+async fn explicit_button_move_resize() {
     let xvfb = XvfbSession::start(1920, 1080).await;
     let Ok(tmp) = tempfile::tempdir() else {
         panic!("tempdir failed");
@@ -3095,14 +3236,6 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
         read_geom(&conn, win_a),
         read_geom(&conn, win_b)
     );
-
-    // Sync X server so `_NET_WM_MOVERESIZE` is queued on `aerospaced`'s X11 socket, then run one
-    // `debug-windows` RPC (which `X11Worker` executes strictly AFTER draining all pending X11
-    // events) — a deterministic happens-before barrier with zero pointer-grab contention!
-    let sync_x11_worker = |c: &RustConnection, s: &Path| {
-        let _ = c.get_input_focus().ok().and_then(|ck| ck.reply().ok());
-        assert_eq!(ipc_cmd(s, &["debug-windows"]).exit_code, 0);
-    };
 
     // 1. Stale/released-button `_NET_WM_MOVERESIZE` on unfocused WinA MUST NOT steal focus from
     //    WinB (`H1`) and MUST NOT leak pointer grab (`C4`, `M4`).
