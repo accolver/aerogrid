@@ -1,7 +1,9 @@
 import contextlib
 import io
 import json
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -9,6 +11,26 @@ import x11_wal
 
 
 class Diagnostic(unittest.TestCase):
+    def test_fixture_metadata_is_allowlisted_and_uses_process_cgroup(self):
+        self.assertEqual(x11_wal.mount_summary('overlay rw,lowerdir=/private,dirsync\n'),
+                         'overlay flags=dirsync,rw')
+        self.assertEqual(x11_wal.mount_summary('secret rw'), 'unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            member = root / 'membership'
+            member.write_text('0::/worker\n')
+            (root / 'cpu.max').write_text('max 100000\n')
+            (root / 'worker').mkdir()
+            quota = root / 'worker/cpu.max'
+            quota.write_text('200000 100000\n')
+            self.assertEqual(x11_wal.cpu_quota(member, root), '200000 100000')
+            for invalid in ('200000 10', 'private 10\n', '1 2\n3 4\n'):
+                quota.write_text(invalid)
+                self.assertEqual(x11_wal.cpu_quota(member, root), 'unavailable')
+            for invalid in ('0::/../\n', '0::/\n0::/worker\n', '0::/worker', '1:cpu:/\n'):
+                member.write_text(invalid)
+                self.assertEqual(x11_wal.cpu_quota(member, root), 'unavailable')
+
     def test_workspace_requires_complete_named_x11_target(self):
         header = ('\x1b[1m\x1b[92m     Running\x1b[0m tests/l5_linux_x11_e2e.rs '
                   '(target/debug/deps/l5_linux_x11_e2e-abc123)\n')
@@ -23,6 +45,13 @@ class Diagnostic(unittest.TestCase):
             self.assertEqual(x11_wal.main('x11-workspace'), 0)
             cmd = ['cargo', 'test', '--locked', '--workspace', '--all-targets']
             self.assertEqual([call.args[0] for call in run.call_args_list], [cmd] * 3)
+            self.assertEqual(run.call_args.kwargs['env']['AEROGRID_L5_X11_SCHED'], '0')
+        with patch('subprocess.run', return_value=success) as run, \
+                patch('x11_wal.host_context') as context, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(x11_wal.main('x11-workspace-sched'), 0)
+            context.assert_called_once_with()
+            self.assertEqual([call.args[0] for call in run.call_args_list], [cmd] * 3)
+            self.assertEqual(run.call_args.kwargs['env']['AEROGRID_L5_X11_SCHED'], '1')
         deadline = 'x11_last_wal_error: plan=10 seq=12 failure=Deadline'
         unrelated = other + deadline.replace('seq=12', 'seq=99') + '\n'
         failed = subprocess.CompletedProcess([], 101, unrelated + header + count + deadline)
@@ -60,6 +89,16 @@ class Diagnostic(unittest.TestCase):
         panic = f'journal=WalPayload {{ os_boot_id: "private", wal_seq: 27 }}, traces={traces}'
         self.assertEqual(list(x11_wal.evidence(panic)), ['wal_seq: 27', row, error])
         self.assertFalse(list(x11_wal.evidence(row.replace('deadline', 'private'))))
+        sampled = (row + ' sched=complete pre_ns=2300 post_ns=1800 bracket_ns=60000000 '
+                   'cpu_ns=0 rq_ns=53000000 slices=2 voluntary=1 involuntary=0')
+        unavailable = row + (' sched=complete pre_ns=10 post_ns=20 bracket_ns=40 '
+                             'schedstat=unavailable switches=unavailable')
+        for sample in (sampled, unavailable, row + ' sched=incomplete'):
+            self.assertEqual(list(x11_wal.evidence(json.dumps([sample]))), [sample])
+        for bad in (sampled + ' private', sampled[:-1], sampled.replace('cpu_ns=0', 'cpu_ns=-1'),
+                    row + ' sched=complete', sampled.replace('voluntary=1', 'voluntary=private')):
+            self.assertFalse(list(x11_wal.evidence(bad)))
+        self.assertEqual(list(x11_wal.evidence((sampled + '\n') * 100)), [sampled] * 96)
 
     def test_stop_on_failure_or_incomplete_suite(self):
         ok = ('test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; '

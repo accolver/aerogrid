@@ -198,6 +198,13 @@ fn spawn_aerospaced(
     spawn_with_stderr(display, sock, wal, cfg, extra_args, Stdio::inherit())
 }
 
+fn scheduler_diagnostic() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var_os("AEROGRID_L5_X11_SCHED").is_some_and(|v| v == "1")
+        && std::env::var_os("AEROGRID_MEASURE_LOADED").is_none()
+        && std::env::var_os("AEROGRID_LOADED_TIMINGS").is_none()
+}
+
 fn spawn_with_stderr(
     display: &str,
     sock: &Path,
@@ -221,8 +228,12 @@ fn spawn_with_stderr(
     ])
     .args(extra_args)
     .env("AEROGRID_X11_WAL_TIMINGS", "1")
+    .env_remove("AEROGRID_X11_WAL_SCHED")
     .stdout(Stdio::null())
     .stderr(stderr);
+    if scheduler_diagnostic() {
+        cmd.env("AEROGRID_X11_WAL_SCHED", "1");
+    }
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => panic!("failed to spawn aerospaced: {err}"),
@@ -1699,6 +1710,17 @@ async fn x11_fullscreen_recovers_after_first_wal_write_collision() {
         );
         if turn == 0 {
             let trace = hide_trace(&sock, "Editor");
+            if scheduler_diagnostic() {
+                let row = trace
+                    .lines()
+                    .find(|line| {
+                        line.contains(" sched=complete ") && line.contains("hide_dispatch=Some(")
+                    })
+                    .unwrap_or_else(|| panic!("missing completed scheduler bracket: {trace}"));
+                println!("{row}");
+            } else {
+                assert!(!trace.contains(" sched="));
+            }
             assert!(
                 (trace.contains("hide_result=unmapped")
                     || trace.contains("hide_result=already-hidden"))

@@ -15,6 +15,9 @@ use aero_platform::{RecoveryEntry, Rect};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+mod scheduler;
+
 /// Current WAL JSON schema version.
 pub const WAL_SCHEMA_VERSION: u32 = 1;
 /// Hard cap on on-disk `recovery.json` file size (`16 MiB`, prevents OOM on corrupted files).
@@ -253,6 +256,8 @@ pub struct WalPublication {
     pub(crate) locked: OnceLock<Instant>,
     pub(crate) rename: OnceLock<Instant>,
     pub(crate) result: OnceLock<(Instant, bool)>,
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    pub(crate) scheduler: OnceLock<OnceLock<scheduler::Report>>,
 }
 
 /// Abstraction over the 2-phase WAL writer so L4 tests can inject deterministic write/timeout faults
@@ -279,6 +284,8 @@ pub struct DiskWalWriter {
     path: PathBuf,
     temp_seq: AtomicU64,
     last_written_seq: Mutex<Option<u64>>,
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    sample_scheduler: bool,
 }
 
 impl DiskWalWriter {
@@ -288,7 +295,18 @@ impl DiskWalWriter {
             path,
             temp_seq: AtomicU64::new(1),
             last_written_seq: Mutex::new(Some(0)),
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            sample_scheduler: false,
         }
+    }
+
+    /// Only the diagnostic X11 fixture opts in. Plain writes and prunes
+    /// never have a publication trace, even on this writer.
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[must_use]
+    pub fn with_x11_scheduler(mut self) -> Self {
+        self.sample_scheduler = true;
+        self
     }
 
     #[must_use]
@@ -363,12 +381,22 @@ impl DiskWalWriter {
             return Err(err);
         }
 
+        #[cfg(all(target_os = "linux", debug_assertions))]
+        let probe = trace.filter(|_| self.sample_scheduler).map(|t| {
+            let slot = t.scheduler.get_or_init(OnceLock::new);
+            (slot, scheduler::Sample::begin())
+        });
         if let Some(t) = trace {
             let _ = t.rename.set(Instant::now());
         }
         let renamed = fs::rename(&tmp_path, &self.path);
         if let Some(t) = trace {
-            let _ = t.result.set((Instant::now(), renamed.is_ok()));
+            let end = Instant::now();
+            let _ = t.result.set((end, renamed.is_ok()));
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            if let (Some((slot, sample)), Some(start)) = (probe, t.rename.get()) {
+                let _ = slot.set(sample.finish(*start, end));
+            }
         }
         if let Err(err) = renamed {
             let _ = fs::remove_file(&tmp_path);
