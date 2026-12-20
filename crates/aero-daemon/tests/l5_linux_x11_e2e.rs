@@ -29,6 +29,9 @@ use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
+#[path = "x11/plan_reversal.rs"]
+mod plan_reversal;
+
 struct ChildGuard {
     child: Child,
 }
