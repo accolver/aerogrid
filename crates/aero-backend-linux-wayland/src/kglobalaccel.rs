@@ -108,6 +108,12 @@ pub async fn register_mode_shortcuts(
     use_physical_preset: bool,
     allow_bare_single_key: bool,
 ) -> Result<KGlobalAccelApplyReport, String> {
+    // KWin may still be draining a previous daemon's disconnect cleanup.
+    // Unique names cannot be reassigned within a bus lifetime. KDE skips
+    // persistence for _k_session: actions; the GUID also scopes prior buses.
+    let owner = conn
+        .unique_name()
+        .ok_or("KGlobalAccel registration requires a session bus unique name")?;
     let _ = cleanup_aerospace_shortcuts(conn, service_name).await;
 
     let mut report = KGlobalAccelApplyReport::default();
@@ -132,7 +138,11 @@ pub async fn register_mode_shortcuts(
                 continue;
             }
         };
-        let unique_name = format!("mode-{mode}-id-{}", b.id);
+        let unique_name = format!(
+            "_k_session:{}{owner}:mode-{mode}-id-{}",
+            conn.server_guid(),
+            b.id
+        );
         let friendly_action = format!("AeroGrid [{mode}] {}", b.raw_notation);
         let action_id: Vec<&str> = vec![
             KGLOBALACCEL_COMPONENT,
