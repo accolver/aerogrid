@@ -1576,7 +1576,7 @@ async fn run_wayland_daemon_async(
     let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
     let coordinator = Arc::new(PlanCoordinator::new(
         Arc::clone(&backend),
-        wal,
+        wal.clone(),
         PlanCoordinatorConfig::default(),
     ));
     let handle = DaemonHandle::spawn_with_clock_origin_and_options(
@@ -1624,18 +1624,15 @@ async fn run_wayland_daemon_async(
     coordinator.wait_in_flight_idle().await;
     let recovery_entries = coordinator.current_recovery_entries();
     let backend_for_restore = Arc::clone(&backend);
-    let summary = tokio::task::spawn_blocking(move || {
-        backend_for_restore
-            .restore_all_windows_blocking(&recovery_entries, Duration::from_millis(1500))
+    let _ = tokio::task::spawn_blocking(move || {
+        let covered = kind != WaylandBackendKind::Kde || wal.finish_matching(&recovery_entries);
+        let summary = backend_for_restore
+            .restore_all_windows_blocking(&recovery_entries, Duration::from_millis(1500));
+        if covered && summary.all_restored() {
+            let _ = remove_wal_if_present(&wal_path);
+        }
     })
-    .await
-    .unwrap_or(aero_platform::RestoreSummary {
-        restored: 0,
-        failed: 1,
-    });
-    if summary.all_restored() {
-        let _ = remove_wal_if_present(&wal_path);
-    }
+    .await;
     // Strictly shut down and drop `handle`, `coordinator`, and `backend` (off the Tokio worker via
     // `spawn_blocking`!) BEFORE releasing `s.lock` (`socket_guard`) so a restarting `aerospaced`
     // can never race `gnome-bridge.sock` unlink or KDE `NameAlreadyInUse` (`R2-H1`)!
@@ -1825,11 +1822,15 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
 
     let backend = x11_start.backend;
     let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
-    let coordinator = Arc::new(PlanCoordinator::new(
+    let mut coordinator = PlanCoordinator::new(
         backend.clone(),
         wal.clone(),
         PlanCoordinatorConfig::default(),
-    ));
+    );
+    if std::env::var_os("AEROGRID_X11_WAL_TIMINGS").is_some_and(|v| v == "1") {
+        coordinator = coordinator.with_x11_wal_timings();
+    }
+    let coordinator = Arc::new(coordinator);
     // `defer_shutdown_restore = true`: `serve_x11_until_shutdown` runs the single authoritative
     // clean-shutdown restore pass strictly AFTER stopping Brain and draining `PlanCoordinator` (`H3`).
     let handle = DaemonHandle::spawn_with_clock_origin_and_options(
