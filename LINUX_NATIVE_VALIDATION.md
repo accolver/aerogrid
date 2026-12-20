@@ -4,20 +4,73 @@ Release status: **blocked**. See [Linux release gates](LINUX_TODO.md).
 All local desktops below are disposable. Never use these commands to replace
 an active user's WM. No physical display or session settings were changed.
 
-## Integrated Linux checks (2026-12-19 update)
+## Linux recovery and performance evidence (2026-12-19)
+
+These revisions are separate candidates. No single build has passed every
+release gate.
+
+### Recovery during a pending show
+
+- **GNOME Shell 48.7:** [#187 at `869782c`](https://github.com/accolver/aerogrid/issues/35#issuecomment-7881967973)
+  passed five release trials. The bridge received the show but had not
+  dispatched it when the daemon died. Journal sequence 2 retained the sole
+  record. The disconnect timer restored exactly one target after
+  3,000,125–3,000,175 µs without changing the visible control. The test
+  rejected a 1,200 ms timer. Before #116, the same journal assertion failed
+  on Shell 46 and 48.
+- **KWin 6.3.6:** [#177 at `08cfea7`](https://github.com/accolver/aerogrid/issues/177#issuecomment-7881760024)
+  failed. Before rename, sequence 2 still had one entry but the pending
+  sequence 3 was empty. After rename, a new inode held zero entries while
+  KWin still owned the minimized target. The timer later restored the target
+  with the original flags and no visible-control changes. This confirms
+  premature journal removal even though recovery succeeded.
+- **X11:** [Ubuntu on `f266fab`](https://github.com/accolver/aerogrid/actions/runs/50589350783/job/156099618466)
+  failed two of 27 Xvfb cases on a branch without #79. Churn turn 4 and
+  fullscreen collision both left the intended hidden client visible.
+  Sequences 17 and 11 each contained the matching lifetime-marked entry,
+  unlike the earlier empty-journal reports.
+
+### Restore confirmation and ownership
+
+[KWin `ef65b04`](https://github.com/accolver/aerogrid/pull/170#issuecomment-7881568191)
+preserved both crash records after restarting without a bridge and shutting
+down with zero managed windows. Both hosted KWin 6.6 adoption paths passed.
+[KWin `615e04c`](https://github.com/accolver/aerogrid/pull/174#issuecomment-7881604903)
+passed 32 QML cases, both native 6.3.6 recovery paths and all 27 hosted
+checks after unchanged registry retries.
+
+[GNOME `96841fb`](https://github.com/accolver/aerogrid/pull/186) combines
+the timeout handling in #182 with native refusal reporting. Shell 48.7
+retained the journal through partial shutdown and failed D-Bus recovery in
+three trials. A successful retry restored the remaining window. GTK and Qt
+crash recovery, 19 bridge tests and 12 Rust 1.85 transport/shutdown tests
+passed. Outstanding checks include [shutdown writer ordering](https://github.com/accolver/aerogrid/issues/183)
+and [D-Bus task lifetime](https://github.com/accolver/aerogrid/issues/184).
+
+### Integrated checks and latency
 
 Local integration `80e0bf6` passed 49 release Xvfb tests, 162 Rust 1.85
 adversarial tests, four browser fixture tests and both KWin crash-journal
 scenarios. With 50 tiles across 15 GTK clients opened after connection,
 KWin preserved exact frames and focus over 100 measured switches each way.
 CLI p95 was 1.632/1.462 ms, peak private memory 10,208 KiB and idle CPU
-zero ticks over 60 seconds. This does not settle the separate
-[pre-mapped latency case](https://github.com/accolver/aerogrid/issues/147).
+zero ticks over 60 seconds. The [new X11 endurance campaign](https://github.com/accolver/aerogrid/issues/33#issuecomment-7881596314)
+on this revision has no final result yet.
+
+[Three pre-mapped runs on `f9a07f3`](https://github.com/accolver/aerogrid/issues/147#issuecomment-7881845929)
+used the original 50-window cadence. All 612 transitions preserved identity,
+geometry, visibility, focus and journal state. Workspace 2/1 CLI exit p95
+was 2.054/2.333, 1.641/1.456 and 1.852/2.151 ms. Peak private memory was
+10,328 KiB; all three 60-second idle samples recorded zero ticks at 100 Hz.
+The shared host was 30–33% busy. Earlier latency misses remain unexplained.
 
 [GNOME `f994a6d`](https://github.com/accolver/aerogrid/pull/169#issuecomment-7881524879)
 also tested disabling shortcuts before a pending correction could be sent.
 All 130 Rust 1.85 adversarial cases, ten transport tests and four GNOME
-46/48 GTK/Qt recovery runs passed. Native modal-grab testing remains open.
+46/48 GTK/Qt recovery runs passed. [The native fixture at `ebd7b2c`](https://github.com/accolver/aerogrid/pull/169#issuecomment-7881904143)
+passed ten Shell 48.7 checks, including grab release, a distinct replacement
+actor, bare H, Escape and restored Alt+S. Queue saturation was tested on the
+private transport separately.
 
 On `cef3b3e`, [Debian Chromium](https://github.com/accolver/aerogrid/actions/runs/49896172521/job/153769961326)
 passed, but [Chrome](https://github.com/accolver/aerogrid/actions/runs/49896136975/job/153769834038)
