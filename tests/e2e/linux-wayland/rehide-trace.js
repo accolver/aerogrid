@@ -49,27 +49,30 @@
         if (conn && !sockets.has(conn))
             sockets.set(conn, ++trace.streams);
         const id = number(op.window_id);
-        const win = bridge._trackedWindows?.get(id)?.win;
         const event = {
             kind, us: GLib.get_monotonic_time(), stream: sockets.get(conn) ?? 0,
-            locked: Main.sessionMode.isLocked === true,
-            depth: number(bridge._writeQueue?.length), refresh: bridge._refreshPending === true,
             ...extra,
         };
-        if (id !== null) {
+        if (id !== null)
             event.id = id;
-            event.minimized = win ? Boolean(win.minimized) : null;
-            event.owned = bridge._hiddenByAerospace?.has(id) === true;
-            event.pending = number(bridge._pendingMinimizeOps?.get(id) ?? 0);
-        }
         if (op.tx_gen !== undefined)
             event.tx = number(op.tx_gen);
-        if (op.unhide !== undefined)
-            event.unhide = op.unhide === true;
+        // Freeze payload evidence before any potentially reentrant Mutter read.
         if (adoption)
             recordAdoption(event, op);
         if (['geometry', 'created', 'destroyed'].includes(kind))
             return;
+        event.locked = Main.sessionMode.isLocked === true;
+        event.depth = number(bridge._writeQueue?.length);
+        event.refresh = bridge._refreshPending === true;
+        if (id !== null) {
+            const win = bridge._trackedWindows?.get(id)?.win;
+            event.minimized = win ? Boolean(win.minimized) : null;
+            event.owned = bridge._hiddenByAerospace?.has(id) === true;
+            event.pending = number(bridge._pendingMinimizeOps?.get(id) ?? 0);
+        }
+        if (op.unhide !== undefined)
+            event.unhide = op.unhide === true;
         event.order = ++trace.order;
         if (trace.events.length === 96) {
             trace.events.shift();
