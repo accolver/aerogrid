@@ -960,7 +960,8 @@ Item {
                 for (let i = 0; i < value.length; i++) {
                     const name = value[i];
                     if (typeof name !== "string") continue;
-                    const match = /^_k_session:[0-9a-fA-F]{32}(:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+):mode-.+-id-\d+$/.exec(name);
+                    // Quoted TOML mode keys may be empty or include line separators.
+                    const match = /^_k_session:[0-9a-fA-F]{32}(:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+):mode-[\s\S]*-id-\d+$/.exec(name);
                     if (!match || match[1].length > 255) continue;
                     const owner = match[1];
                     if (!run.groups[owner]) {

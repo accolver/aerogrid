@@ -332,6 +332,22 @@ test('KWin only unregisters known dead owners, even after a lost replacement pol
     }
 });
 
+test('KWin releases dead-owner actions for empty and multiline mode names', () => {
+    const {root, reply, calls} = cleanupFixture();
+    const names = ['', 'a\u2028b', 'a\u2029b', 'a\nb'].map((mode, i) =>
+        `${scope}:1.43:mode-${mode}-id-${i}`);
+    root.startKGlobalAccelCleanup();
+    reply(cleanupReplies[0]);
+    reply([[...names, `${scope}:1.43:mode-main-id-`, `${scope}:1.43:mode-main-id-2x`]]);
+    assert.deepEqual(calls.at(-1), ['cleanupOwnerCall', ':1.43']);
+    reply([false]);
+    for (const name of names) {
+        assert.deepEqual(calls.at(-1), ['cleanupUnregCall', 'aerospace-rs', name]);
+        reply([true]);
+    }
+    assert.equal(calls.length, names.length + 3);
+});
+
 test('KWin discovers late orphans after an empty pass and cannot target a reused bus number', () => {
     const {root, reply, calls, failedPoll, retry} = cleanupFixture();
     root.recoveryAttempts = 3;
