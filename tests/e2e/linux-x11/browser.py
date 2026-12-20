@@ -450,7 +450,7 @@ def merge_start(mode, sx, sy):
     yield from merge_motion(sx, sy, sx - 24, sy, 6, first_delay)
 
 
-def verify_caption_trace(events, held_count, move, tiles, press, control_bounds, watched):
+def verify_caption_trace(events, held_count, move, tiles, press, control_bounds, watched, source_y):
     """Check the full root stream, including events omitted from the log."""
     a, b, source = tiles
     sx, sy = press
@@ -471,7 +471,7 @@ def verify_caption_trace(events, held_count, move, tiles, press, control_bounds,
             if event.window == b and bounds != control_bounds:
                 raise RuntimeError("caption control moved")
             if (event.window == source and index < held_count and requested
-                    and not event.send_event and event.y > 0):
+                    and not event.send_event and event.y > source_y):
                 moved = True
         elif (event.type == X.FocusIn and event.window == b
               or event.type == X.PropertyNotify and event.window == b and event.atom in watched):
@@ -930,6 +930,8 @@ alt-shift-2 = 'move-node-to-workspace 2'
             if not (preserved(nonce) and list(map(frame, tiles)) == thirds):
                 raise RuntimeError("caption requires exact A/B/source tiles")
             control_bounds = raw(b)
+            source_y = raw(tab)[1]
+            held_count = None
             watched = {atom(name) for name in ("WM_STATE", "_NET_WM_STATE", "_NET_WM_NAME",
                                                "_NET_WM_PID", lifetime_key)}
             b.change_attributes(event_mask=X.FocusChangeMask | X.PropertyChangeMask)
@@ -985,6 +987,8 @@ alt-shift-2 = 'move-node-to-workspace 2'
         finally:
             xtest.fake_input(x, X.ButtonRelease, 1)
             x.sync()
+            if managed_caption and held_count is None:
+                merge_trace(tab)
 
         def merged():
             return original_pair() and title(b) == control_title and title(a) == nonce
@@ -1067,7 +1071,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
                 observed = merge_trace(tab)
         if managed_caption:
             verify_caption_trace(observed, held_count, atom("_NET_WM_MOVERESIZE"), tiles,
-                                 start_point, control_bounds, watched)
+                                 start_point, control_bounds, watched, source_y)
             close_moved_source()
             return
         key("Control_L", "Page_Up")

@@ -54,30 +54,25 @@ jobs:
   chrome-immediate:
     if: github.event_name == 'workflow_dispatch' && inputs.suite == 'chrome-immediate'
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      - &checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - &identify
-        name: Identify preinstalled Google Chrome and tested revision
+      - name: Identify preinstalled Google Chrome and tested revision
         run: |
           git rev-parse HEAD
           /opt/google/chrome/chrome --version
-      - &install
-        name: Install private display and session prerequisites
+      - name: Install private display and session prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb xauth dbus-daemon python3-xlib
-      - &toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
-      - &build
-        id: build
+      - id: build
         run: cargo build --locked --bin aerospaced
       - name: Direct first-gesture merge required
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -95,15 +90,26 @@ jobs:
   chrome:
     if: github.event_name != 'workflow_dispatch' || !inputs.suite || inputs.suite == 'chrome'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
-      - *checkout
-      - *identify
-      - *install
-      - *toolchain
-      - *build
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Identify preinstalled Google Chrome and tested revision
+        run: |
+          git rev-parse HEAD
+          /opt/google/chrome/chrome --version
+      - name: Install private display and session prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth dbus-daemon python3-xlib
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - id: build
+        run: cargo build --locked --bin aerospaced
       - name: Cold browser adoption, rendering and clean exit
         timeout-minutes: 2
         run: |

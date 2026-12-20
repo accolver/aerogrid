@@ -196,6 +196,11 @@ class ManagedCaption(unittest.TestCase):
                                       "--merge-source", mode], capture_output=True, timeout=3)
                 self.assertEqual(run.returncode, 2)
                 self.assertIn(b"not allowed with argument --caption-swap", run.stderr)
+        run = subprocess.run([sys.executable, "-B", browser.__file__, "firefox",
+                              "/nonexistent", "/nonexistent", "--caption-swap"],
+                             capture_output=True, timeout=3)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn(b"caption swap requires Chromium", run.stderr)
 
     def test_request_and_live_motion_are_both_required(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
@@ -216,7 +221,7 @@ class ManagedCaption(unittest.TestCase):
             x.screen().root.change_attributes(event_mask=root_mask)
             move = x.intern_atom("_NET_WM_MOVERESIZE")
             title = x.intern_atom("_NET_WM_NAME")
-            b.change_attributes(event_mask=X.PropertyChangeMask)
+            b.change_attributes(event_mask=X.PropertyChangeMask | X.FocusChangeMask)
             x.sync()
 
             def observe():
@@ -229,7 +234,11 @@ class ManagedCaption(unittest.TestCase):
                                                     data=(fmt, data)), event_mask=root_mask)
                 return observe()
 
+            windows[2].configure(y=-16)
+            observe()
             valid = request()
+            windows[2].configure(x=1276, y=-8)
+            inset_motion = observe()
             windows[2].configure(x=1264, y=139)
             motion = observe()
             windows[0].configure(x=1280)
@@ -238,9 +247,18 @@ class ManagedCaption(unittest.TestCase):
 
             def verify(before, after):
                 browser.verify_caption_trace(before + after, len(before), move, (a, b, source),
-                                             (1710, 21), (640, 0, 640, 1080), {title})
+                                             (1710, 21), (640, 0, 640, 1080), {title}, source_y=-16)
 
             verify(valid + motion, swap)
+            verify(valid + inset_motion, swap)
+            root.send_event(event.ConfigureNotify(event=root, window=windows[2], above_sibling=X.NONE,
+                                                   x=1264, y=139, width=640, height=1080,
+                                                   border_width=0, override=0), event_mask=root_mask)
+            synthetic = observe()
+            self.assertTrue(synthetic[0].send_event)
+            windows[1].set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+            focus = observe()
+            self.assertTrue(any(e.type == X.FocusIn for e in focus))
             windows[1].configure(x=641)
             windows[1].configure(x=640)
             drift = observe()
@@ -253,7 +271,14 @@ class ManagedCaption(unittest.TestCase):
                     ("no request", motion, swap), ("snap only", valid, swap),
                     ("movement too late", valid, motion + swap),
                     ("movement before request", motion + valid, swap),
+                    ("synthetic motion", valid + synthetic, swap),
+                    ("held duplicate", valid + valid + motion, swap),
+                    ("resize", request(data=(1702, 21, 4, 0, 0)) + motion, swap),
+                    ("held cancel", valid + request(data=(1702, 21, 11, 0, 0)) + motion, swap),
                     ("wrong XID", request(windows[0]) + motion, swap),
+                    ("off step", request(data=(1703, 21, 8, 0, 0)) + motion, swap),
+                    ("wrong y", request(data=(1702, 22, 8, 0, 0)) + motion, swap),
+                    ("pager", request(data=(1702, 21, 8, 0, 2)) + motion, swap),
                     ("wrong coordinates", request(data=(1422, 21, 8, 0, 0)) + motion, swap),
                     ("wrong button", request(data=(1702, 21, 8, 2, 0)) + motion, swap),
                     ("wrong origin", request(data=(1702, 21, 8, 0, 99)) + motion, swap),
@@ -262,6 +287,7 @@ class ManagedCaption(unittest.TestCase):
                     ("duplicate", valid + motion, valid + swap),
                     ("source remap", valid + motion, remap + swap),
                     ("control title", valid + motion, changed + swap),
+                    ("control focus", valid + motion + focus, swap),
                     ("control drift", valid + motion + drift, swap)):
                 with self.subTest(label=label), self.assertRaises(RuntimeError):
                     verify(before, after)

@@ -301,8 +301,9 @@ button, source; direction 8 = move, 11 = cancel) alongside native frame
 changes. A request alone does not prove acceptance; absence does not rule
 out a client-driven move or a message sent only to the WM. The trace also
 includes spare-window cleanup in multi mode and is printed after convergence
-or timeout. A failed pointer check before or during injection skips this
-trace. If the pointer is over the root with no child, there is no child
+or timeout. The managed caption test also prints the trace on failure
+while held. A failed pointer check before pressing skips the trace.
+If the pointer is over the root with no child, there is no child
 geometry to print. Treat these failures as inconclusive for native moves.
 
 Local Firefox ESR passed both modes and retained source focus after
