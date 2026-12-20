@@ -99,8 +99,10 @@ def run_occupied(work, before, snapshot, query, wait, children, manager, wal, pi
         return (sorted([c["frame"], m["frame"]]) == PAIR and not m["minimized"]
                 and m["flags"] == migrant["flags"] and membership(data, 2, 1) == "1")
 
+    secondary = SECONDARY.copy()
+
     def split(data, c, m):
-        if (c["frame"] == FIXED and m["frame"] == SECONDARY
+        if (c["frame"] == FIXED and m["frame"] == secondary
                 and not m["minimized"] and m["flags"] == migrant["flags"]):
             ws = membership(data, 2, 2)
             return ws if ws != "1" else None
@@ -109,6 +111,55 @@ def run_occupied(work, before, snapshot, query, wait, children, manager, wal, pi
     try:
         query("focus", "--window-id", ids[str(control["handle"])])
         confirm("focused control", OUTPUTS, paired)
+        if "AEROGRID_KWIN_DELTA" in os.environ:
+            from kwin_delta import bridge_counts, gtk_counts, samples
+            delta = int(os.environ["AEROGRID_KWIN_DELTA"])
+            reverse = os.environ.get("AEROGRID_KWIN_REVERSE") == "1"
+            secondary[2] = 628 + delta
+            if reverse:
+                query("resize", "width", "+64")
+                confirm("unequal start", OUTPUTS,
+                        lambda data, c, m: c["frame"][2] == 692 and m["frame"][2] == 564)
+                move(2)
+                confirm("staged setup", OUTPUTS, split)
+
+            def original(data, c, m):
+                return [c["frame"], m["frame"]] == PAIR and paired(data, c, m)
+
+            dest = original if reverse else split
+            target = PAIR if reverse else [FIXED, secondary]
+            start = seq
+            gtk = work / "gtk"
+            bus = work / "bus"
+            offset = gtk.stat().st_size
+            mark = bus.stat().st_size
+            print("probe", migrant["id"], start, offset, mark, target, flush=True)
+            move(1 if reverse else 2)
+            timeout = None
+            try:
+                confirm("exact target", OUTPUTS, dest)
+                for _ in range(4):
+                    confirm("stable target", OUTPUTS, dest)
+            except TimeoutError as err:
+                timeout = err
+            failures = []
+            for check, args in (
+                (samples, (work, before, start, control, migrant, target)),
+                (gtk_counts, (gtk.read_bytes(), offset, migrant["title"], -delta if reverse else delta)),
+                (bridge_counts, (bus.read_bytes(), mark, control["id"], migrant["id"], target[1])),
+            ):
+                try:
+                    if not check(*args):
+                        failures.append(check.__name__)
+                except Exception as err:
+                    failures.append(f"{check.__name__}: {err!r}")
+            if failures:
+                print("missing evidence:", failures, flush=True)
+            if timeout:
+                raise timeout
+            if failures:
+                raise RuntimeError("missing native, GTK or bridge confirmation")
+            return
         move(2)
         workspace = confirm(f"occupied {SCALE}× secondary", OUTPUTS, split)
         move(1)

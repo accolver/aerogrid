@@ -31,7 +31,13 @@ fn setup_watchdog_fixture() -> WatchdogTestFixture {
     let bin_dir = tmp.path().join("bin");
     assert!(std::fs::create_dir_all(&bin_dir).is_ok());
     let copied_watchdog = bin_dir.join("aerospaced-watchdog");
-    assert!(std::fs::copy(&watchdog_bin, &copied_watchdog).is_ok());
+    if let Err(err) = std::fs::copy(&watchdog_bin, &copied_watchdog) {
+        panic!(
+            "failed to copy watchdog from {} to {}: {err}",
+            watchdog_bin.display(),
+            copied_watchdog.display()
+        );
+    }
     let marker_path = tmp.path().join("recovered.args");
 
     let real_aerospaced = watchdog_bin.with_file_name("aerospaced");
