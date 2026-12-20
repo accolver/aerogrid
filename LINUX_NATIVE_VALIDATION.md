@@ -163,8 +163,17 @@ WirePlumber and PipeWire. After install, upgrade and downgrade, the user
 manager reported AeroGrid disabled and inactive with zero starts and
 restarts. Removal left `config-files`; purge cleared the unit, package
 record, binaries, bridges and helper state. `apt-get check` and `dpkg --audit`
-passed. These local builds do not verify historical releases, graphical
-login, compositor activation or audio functionality.
+passed. The guest did not test graphical login or audio functionality.
+
+The [packaged Wayland matrix](https://github.com/accolver/aerogrid/issues/34#issuecomment-7885616052)
+passed 12/12 private sessions: GNOME 48.7 and KWin 6.3.6, each with GTK
+and Qt 6.8.2, across `66e5a0b` → `35586c9` → `66e5a0b`. Each sequence
+reused its private user data directory. All eight transitions retained the
+old bridge until the packaged CLI refreshed it. The refreshed files matched
+the package before and after each run. All runs verified focus transfer,
+re-hide and restoration of both original frames after SIGKILL. These
+extracted packages ran in fresh compositor sessions, not during a live
+desktop upgrade.
 
 ### Debian service opt-in
 
