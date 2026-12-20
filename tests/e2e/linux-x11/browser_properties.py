@@ -80,22 +80,30 @@ class RendererSandbox(unittest.TestCase):
     def test_flattened_renderer_still_requires_isolation(self):
         # Present a single argv[0] like Chromium's setproctitle, using a real
         # unsandboxed descendant. It must reach, and fail, the kernel checks.
+        self.check_renderer_failure("/usr/lib/chromium/chromium --type=renderer --lang=en-US",
+                                    "lacks sandbox evidence", 1)
+
+    def test_unknown_renderer_title_cannot_be_skipped(self):
+        self.check_renderer_failure("/opt/chromium --type=renderer --lang=en-US",
+                                    "unrecognized renderer", 0)
+
+    def check_renderer_failure(self, title, message, recognized):
         parent = """
 import subprocess, sys
 with subprocess.Popen([sys.argv[1]], executable="/bin/cat", stdin=subprocess.PIPE):
     print("ready", flush=True)
     sys.stdin.buffer.read(1)
 """
-        title = "/usr/lib/chromium/chromium --type=renderer --lang=en-US"
         with subprocess.Popen([sys.executable, "-I", "-c", parent, title],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             try:
                 self.assertEqual(browser.ready(child), "ready")
                 counts = {}
-                with self.assertRaisesRegex(RuntimeError, "lacks sandbox evidence"):
+                with self.assertRaisesRegex(RuntimeError, message):
                     browser.wait("renderer detection", lambda: browser.renderer_sandbox(child, counts),
                                  timeout=1)
-                self.assertEqual((counts["title"], counts["verified"]), (1, 0))
+                self.assertEqual((counts["markers"], counts["title"], counts["verified"]),
+                                 (1, recognized, 0))
             finally:
                 child.stdin.close()
                 child.wait(timeout=3)

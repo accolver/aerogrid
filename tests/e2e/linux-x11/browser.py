@@ -238,10 +238,14 @@ def renderer_sandbox(browser, counts):
                 continue
             counts["descendants"] += 1
             cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
-            # Count possible markers for diagnostics only, never as proof.
-            counts["markers"] += int(b"--type=renderer" in cmdline)
+            # An ambiguous marker cannot prove isolation or be silently
+            # omitted when another renderer passes the kernel checks.
+            marker = re.search(rb"(?:^|[\0\s])--type=renderer(?=$|[\0\s])", cmdline)
+            counts["markers"] += int(marker is not None)
             form = renderer_form(cmdline)
             if not form:
+                if marker:
+                    raise RuntimeError("unrecognized renderer command line")
                 continue
             counts[form] += 1
             info = status(pid)

@@ -38,7 +38,9 @@ the distribution's unmodified setuid helper. Chromium selects its sandbox.
 
 `--require-renderer-sandbox` is for a private PID namespace. After each ready
 title, two samples must agree on a nonempty set of renderer descendants of
-that browser. Every renderer needs a deeper PID namespace, `NoNewPrivs`,
+that browser. An unrecognized command line containing a standalone
+`--type=renderer` marker fails the check even if other renderers pass.
+Every renderer needs a deeper PID namespace, `NoNewPrivs`,
 zero effective capabilities and seccomp filter mode with more filters than
 the UI process. This samples active isolation at launch, not continuously.
 Missing evidence fails the run. Record the revision, Debian package versions,
