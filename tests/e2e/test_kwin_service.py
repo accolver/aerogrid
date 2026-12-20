@@ -50,10 +50,15 @@ class Selection(unittest.TestCase):
 
 class Registration(unittest.TestCase):
     def test_readback(self):
-        a, b = "mode-main-id-6", "mode-main-id-9"
+        scope = "_k_session:" + "a" * 32 + ":1.43:"
+        a, b = scope + "mode-main-id-6", scope + "mode-main-id-9"
         one, two = [([134217777, 0, 0, 0],)], [([134217778, 0, 0, 0],)]
         keys = {a: one, b: two}
         self.assertEqual(registration([b, a], keys.get), {"1": a, "2": b})
+        for invalid in ("mode-main-id-9", b.replace(":1.43:", ":1.44:"),
+                        b.replace("a" * 32, "b" * 32), b + "x", b.replace("main", "other")):
+            with self.assertRaisesRegex(RuntimeError, "action"):
+                registration([a, invalid], lambda name: one if name == a else two)
         keys[b] = []
         self.assertIsNone(registration([a, b], keys.get))
         for keys[b] in (one, two + two, [([134217778],)], [([134217778, 1, 0, 0],)]):
