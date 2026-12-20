@@ -308,8 +308,12 @@ impl KWinBridgeIface {
                         })
                         .collect();
                     recon_ev = Some(PlatformEvent::BridgeReconnected {
+                        gnome: None,
                         monitors,
                         live_windows,
+                        minimize_ownership_known: windows_wire
+                            .iter()
+                            .all(|w| w.hidden_by_aerospace.is_some()),
                         at: (self.clock_now)(),
                     });
                     // Replay cached runtime config + active bindings on reconnect (`R2-C1`, `R1-C4`).
@@ -1338,8 +1342,10 @@ fn reduce_kwin_event(
                 })
                 .collect();
             out.push(PlatformEvent::BridgeReconnected {
+                gnome: None,
                 monitors: mon_infos,
                 live_windows,
+                minimize_ownership_known: windows.iter().all(|w| w.hidden_by_aerospace.is_some()),
                 at: now,
             });
         }
