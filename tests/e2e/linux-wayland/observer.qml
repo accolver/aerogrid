@@ -26,6 +26,7 @@ Item {
                 windows.push({
                     id: String(win.internalId), title: win.caption, pid: win.pid,
                     frame: [r.x, r.y, r.width, r.height], minimized: win.minimized,
+                    focused: KWin.Workspace.activeWindow === win,
                     flags: [win.skipTaskbar, win.skipSwitcher, win.skipPager]
                 })
             }

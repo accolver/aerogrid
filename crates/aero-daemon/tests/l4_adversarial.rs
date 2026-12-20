@@ -445,6 +445,60 @@ fn drag_abort_and_late_down_geometry_do_not_leave_manipulation_active() {
 }
 
 #[test]
+fn same_tick_bridge_replacement_commits_only_the_new_move_intent() {
+    for alt in [false, true] {
+        let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
+        h.spawn_window(1, 111, "Client");
+        h.spawn_window(2, 222, "Sibling");
+        let handle = PlatformWindowHandle(1);
+        let start = Rect::new(0, 0, 960, 1080);
+        let end = Rect::new(800, 0, 960, 1080);
+        let at = h.clock.advance_ms(1);
+        let press = |modifier: bool| PlatformEvent::UserDragStarted {
+            handle,
+            alt_move_start: modifier.then_some(start),
+            at,
+        };
+        h.brain.push_platform_event(press(!alt));
+        h.brain
+            .push_platform_event(PlatformEvent::BridgeDragCancelled { at });
+        h.brain.push_platform_event(press(alt));
+        h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+            handle,
+            final_rect: end,
+            pointer: None,
+            at,
+        });
+        h.brain.drain_all(at);
+        let world = h.brain.world();
+        world.assert_invariants(true, true);
+        assert!(!h.brain.geometry_fsm().has_any_user_manipulating());
+        let source = world
+            .window_by_handle(handle)
+            .unwrap_or_else(|| panic!("source"));
+        let sibling = world
+            .window_by_handle(PlatformWindowHandle(2))
+            .unwrap_or_else(|| panic!("sibling"));
+        assert_eq!(
+            world.windows()[source].last_physical_rect,
+            Some(if alt {
+                end
+            } else {
+                Rect::new(960, 0, 960, 1080)
+            })
+        );
+        assert_eq!(
+            world.windows()[sibling].last_physical_rect,
+            Some(if alt {
+                Rect::new(0, 0, 1920, 1080)
+            } else {
+                start
+            })
+        );
+    }
+}
+
+#[test]
 fn stale_native_start_cannot_reopen_a_completed_gesture() {
     let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
     h.spawn_window(1, 111, "Client");

@@ -1,0 +1,247 @@
+# Browser lifecycle on private X11 (#29)
+
+Run as a non-root user with Python 3, python3-xlib, Xvfb, xauth, dbus-daemon,
+GTK, fonts and a working sandbox-capable browser. Pass the actual executable,
+not a launcher that forks and exits. The harness creates its own authenticated
+display, session bus, HOME, runtime directory and profiles. It uses local
+blank HTML fixtures and browser new tabs. Use the default horizontal
+tab strip at 1×; the drag coordinates target the second horizontal tab.
+
+```sh
+cargo build --locked --bin aerospaced --bin aerospace
+python3 -B tests/e2e/linux-x11/browser_properties.py
+python3 tests/e2e/linux-x11/browser.py firefox /usr/lib/firefox-esr/firefox-esr target/debug/aerospaced
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --adoption-only
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source multi
+```
+
+## Hosted smoke (#85)
+
+`x11-chrome.yml` runs on selected X11 pull-request paths or manual dispatch.
+It passes Ubuntu's preinstalled **Google Chrome** executable to the harness's
+`chromium` mode. The job fails if Chrome cannot start with its normal sandbox.
+Record the logged revision, Chrome version and successful job URL in #85;
+the final control-window assertions run after the watchdog message.
+This exercises the Chromium engine, not Debian Chromium packaging.
+
+### Property snapshot regression (#111)
+
+On `0ba57be` [Chrome restored the multi-tab split](https://github.com/accolver/aerogrid/actions/runs/49854054531/job/153620884198)
+then failed reading `_NET_WM_NAME` during Ctrl+PageUp. On private Xvfb,
+replacing a 96-byte title with five bytes after the first reply reproduced
+the same `GetProperty` error (opcode 20, `BadValue` code 2, offset 10 words,
+reported by python-xlib as `BadRRModeError`). The old second request began
+past the end of the replacement.
+
+`browser_properties.py` forces that change between real server reads.
+Each read must return a complete title at offset zero, first the original
+then the replacement. All browser harness properties, including root client
+lists and lifetime markers, share a single-request 64 KiB limit. The test
+checks the exact boundary, explicit rejection of one excess byte, missing
+properties, 32-bit values and propagation of `BadWindow`.
+
+**Hosted baseline:** [run 49836545338](https://github.com/accolver/aerogrid/actions/runs/49836545338)
+passed on Ubuntu 24.04 with Google Chrome 158.0.8127.88 at
+`48c21a15b2737651d87c5b4a8d7cbe81adf89339`. It covered tab open/close,
+the focused chooser `(0,0,1124,822)`, focus during a stopped UI process,
+workspace remaps and watchdog restoration. It predates Chrome tab detachment.
+
+The additional XTEST drag must produce a focused third XID from A's process
+with the new tab's title and a distinct lifetime. Three consecutive observations
+must agree on that client, the restored title of A and three 640×1080 tiles.
+Ctrl+W must restore the original pair, split and focus on A. Record the
+extended hosted result separately from the baseline.
+
+**First Chrome drag attempt:** [job 153564375443](https://github.com/accolver/aerogrid/actions/runs/49838224330/job/153564375443)
+at `c4bb335` timed out with the original pair still tiled and A focused on
+the new tab. That run did not establish whether the fixed point hit the tab
+or a detachment was canceled. The harness switches back to A's first tab and
+requires a pointer click to reselect the new tab by title. It starts the drag with
+horizontal motion, then logs the pointer, title match and managed XIDs while
+held. Some browsers only map the new client on release; the three-window
+checks run after release. No screenshots or raw titles are retained.
+
+**Hosted detachment:** [run 49840030622](https://github.com/accolver/aerogrid/actions/runs/49840030622)
+passed with Google Chrome 158.0.8127.88 at `77891ae`. A click at `(395,21)`
+selected the second tab. Three 640×1080 tiles appeared at x=0,640,1280;
+Ctrl+W restored the split and the watchdog checks passed. This run predates
+merge-back coverage.
+
+### Tab selection without pixel sampling (#102)
+
+On `4935efa`, Chrome 158.0.8127.88 passed both merge modes in
+[attempt 1](https://github.com/accolver/aerogrid/actions/runs/49845773342/attempts/1).
+All four second-tab clicks were at `(395,21)`. The unchanged
+[attempt 2](https://github.com/accolver/aerogrid/actions/runs/49845773342/attempts/2)
+failed **before dragging** in both modes: the previous fill comparison
+found zero changed columns. This is distinct from the swap in #96.
+
+On the exact 960×1080 split, the harness now clicks one frame-relative
+candidate `(395,21)` for Chrome or `(382,21)` for Firefox. It requires
+the exact new title, then the exact original title via Ctrl+PageUp and
+the new title again via Ctrl+PageDown, on the original focused client
+with the same two lifetimes and frames. A miss fails without another click.
+
+Local Firefox ESR 153.5.1 controls on private Xvfb:
+
+- In a disposable profile with `toolkit.legacyUserProfileCustomizations.stylesheets`
+  enabled, style `.tab-background` in `chrome/userChrome.css` with identical
+  `#eee` backgrounds and no border, shadow or outline (`!important`).
+  The old check failed with zero changed columns. Both single and multi
+  passed through watchdog recovery with this style and with default styling.
+- At `a645a07`, caption `720` and first tab `157` failed the click-title
+  check. Plus `515` matched the generic new-tab title but failed the
+  predecessor check. All three stopped before any drag.
+
+### Local document identity for both drags
+
+On `a645a07`, [run 49848803296](https://github.com/accolver/aerogrid/actions/runs/49848803296)
+passed the single-tab source through recovery. Multi-tab failed the first
+click-title check before dragging. That log cannot distinguish a changing
+new-tab title from a missed click or stale focus.
+
+Ctrl+T/Ctrl+W now runs separately before dragging and again after remapping.
+Each drag uses a fresh local document. Its four-number token must differ
+between cycles, and the entire native title must match within a cycle.
+A failed selection logs one snapshot: actual managed client count and
+the two original XIDs' frames, membership, visibility, native input focus
+(including descendants), EWMH active status and title/token match flags.
+No raw titles or document tokens are logged.
+
+Firefox ESR 153.5.1 passed both modes locally. In separate disposable copies:
+
+- Caption `(720,21)`, plus `(515,21)` and first tab `(157,21)` all failed the
+  click-title check before dragging. Only plus lost the original title.
+- Alt+L after clicking left A's title and token matching but focus on B.
+  Changing the title suffix on page hide preserved the token but failed
+  exact title matching. Both failed before dragging.
+- Reusing a constant document token failed before the second drag.
+
+### Cold adoption and pointer targeting (#102)
+
+At `e6da3ba` in [run 49851761012](https://github.com/accolver/aerogrid/actions/runs/49851761012),
+Chrome took about 9.2 s to map A. The first multi-mode click left A on
+its original title with native and EWMH focus and the exact two-tile split.
+The subsequent single-mode run passed through recovery. This does not
+establish a startup race, overlay or title change.
+
+The first hosted browser session now runs `--adoption-only` under the real
+WM. A local page changes its loading title after two animation callbacks.
+The sole managed window must have the launched PID, stable lifetime, ready
+title, focus and exact 1920×1080 frame. Ctrl+W must yield exit status zero,
+an empty managed list and no visible InputOutput root children, including
+override-redirect popups. The WM's InputOnly focus window is allowed.
+
+Both merge modes then run once each, even after an earlier failure. All
+three steps are required and use separate displays, buses, homes, profiles
+and WM processes. Host caches may now be warm; these merges do not verify
+cold tab selection. To reproduce the original ordering, run multi first
+on a fresh runner without the adoption step.
+
+Before each press the pointer's root child must be the expected XID.
+Bounds and override-redirect status help identify overlays, but cannot
+prove browser-internal hit testing or event delivery. The title and
+neighbor checks still decide selection. On Firefox ESR, a 20×20
+override-redirect window at `(372,11)` reproduced the old first-title
+timeout. The new guard rejected it before pressing. Adoption and both
+merge modes passed locally; withholding the ready title or leaving a
+visible popup after exit failed adoption.
+
+## Separate merge-back cycle (#29)
+
+For each cycle, an XTEST `m` on A opens a sibling local file in a new tab.
+Its script generates a random title on each document load.
+The second detachment must produce a different XID and lifetime from the first.
+The harness drags the document back to A, crossing below B's tab strip.
+It checks the exact original pair and split, A's focus and the same document
+title, then switches to the original tab and back before closing the merged
+tab. A dropped URL that reloads the page would generate a different title.
+The chooser, stalled-process, workspace and WAL checks follow this cycle.
+
+Local Firefox ESR 153.5.1 passed three consecutive full runs on the private
+display. The merge source at `(1280,0,640,1080)` returned its tab to A at
+`(0,0,640,1080)` across the intervening control. A negative control reloaded
+the merged document before switching tabs and failed the title round trip.
+The distinct-XID requirement is deliberately strict: a browser that recycles
+an XID even with a new lifetime will fail this scenario. Hosted Chrome
+merge-back requires a separate run from the detachment evidence above.
+
+### Chrome source-window investigation (#96)
+
+Google Chrome 158.0.8127.88, Ubuntu 24.04, `6687fe6`:
+
+- [Attempt 1](https://github.com/accolver/aerogrid/actions/runs/49841849538/attempts/1)
+  timed out waiting for A. The first Chrome startup messages were about
+  11.8 s apart. Each browser now has 45 s to produce its first managed
+  client, then the usual 12 s for title and focus. Early process exit fails.
+- [Attempt 2](https://github.com/accolver/aerogrid/actions/runs/49841849538/attempts/2)
+  detached both tabs. On drag-back, XID 6291552 moved from x=1280 to 0
+  and retained focus and the merge title. A (6291458) moved from 0 to
+  1280 with its original title. B (16777218) stayed at 640. All three
+  remained 640×1080. This is a tile swap, not a merge. The run did not
+  capture the initiating X11 request.
+
+Both hosted steps use separate profiles and displays and fail independently.
+Each clicks the document tab on the narrow source while a spare is selected.
+Default `--merge-source single` closes the spare before the drag and still
+requires A to gain focus and the document with no intervening focus command.
+`--merge-source multi` leaves the spare open. Before cleanup it requires the
+same three windows at their original frames, the document on A and the
+spare title on the original source. It records whether A or the source has
+focus, explicitly visits A and the source, then closes only the verified
+spare. Both must pass the original split, title round trip and recovery checks.
+
+The observer logs root `_NET_WM_MOVERESIZE` messages (x, y, direction,
+button, source; direction 8 = move, 11 = cancel) alongside native frame
+changes. A request alone does not prove acceptance; absence does not rule
+out a client-driven move or a message sent only to the WM. The trace also
+includes spare-window cleanup in multi mode and is printed after convergence
+or timeout, not if pointer injection itself fails.
+
+Local Firefox ESR passed both modes and retained source focus after
+multi-tab transfer. A separate negative control moving the press to the
+empty caption (source-relative x=430 instead of 150) produced direction 8,
+continuous ConfigureNotify events and the same end-tile swap as Chrome.
+The merge assertion rejected it. This validates the observer, not the cause
+of Chrome's swap.
+Neither a multi-tab pass nor a Firefox pass resolves [#96](https://github.com/accolver/aerogrid/issues/96).
+
+## Observations, 2026-12-16
+
+Daemon revision `2c2512c44186cb22370fc915bf496c87fa534e90`, Debian 13 amd64,
+1920×1080×24 Xvfb. Debian trixie `InRelease` verified with `sqv`; package index
+and downloads checked against SHA-256. Used `dpkg-deb -x` into a disposable
+user directory, including runtime dependencies. With extracted libraries, put
+Firefox's own NSS directory first for Firefox only. Set `XDG_DATA_DIRS` to
+include the extracted `usr/share`, run `glib-compile-schemas` on its
+`glib-2.0/schemas` and `update-mime-database` on its `mime` directory, and
+point `FONTCONFIG_FILE` to the extracted fonts. Before the MIME cache was
+built, GTK aborted loading an icon on Ctrl+O.
+
+**Firefox ESR 153.5.1esr-1~deb13u1:** four consecutive passes. Firefox logged
+`CanCreateUserNamespace() ... EPERM`; no sandbox override was used. Focus
+checks require both native X input focus (including descendants) and EWMH
+active window. Frames below are root-relative with GTK shadow extents removed.
+
+- A filled `(0,0,1920,1080)`; B took focus at `(960,0,960,1080)` with A at
+  `(0,0,960,1080)`. Alt+H focused A. Ctrl+T and dragging the second tab out
+  produced a focused third client from A's PID. Frames were 640×1080 at
+  x=0,640,1280 and y=0. Ctrl+W removed that client and restored the split.
+- Ctrl+O focused a managed transient of A at `(0,129,1124,822)` without
+  retiling either browser. Escape restored focus to A. With A's UI process
+  confirmed stopped, Alt+L focused B. A resumed before moving B to workspace 2.
+- Alt+Shift+2 left A full and focused. Alt+2, Alt+1 and Alt+2 remapped and
+  focused the incoming window and hid the other. A handled Ctrl+T/Ctrl+W
+  again after resume and remap.
+- Before SIGKILL, A was unmapped, iconic and hidden, with its XID, PID,
+  process start time and lifetime token matched to the sole journal entry.
+  The watchdog retired the journal and restored A without daemon restart.
+  Both original clients were viewable, normal and full-screen-sized; B had
+  no unmap, state-property write or frame displacement during recovery.
+
+**Chromium 156.0.8078.79-1~deb13u1:** exited 1 before adoption, “No usable
+sandbox!” Unprivileged user namespaces were unavailable and a user extraction
+cannot supply a root-owned setuid helper. Rerun on a sandbox-capable host
+([#85](https://github.com/accolver/aerogrid/issues/85)).
+Physical desktops, hardware shortcuts and IDE coverage remain open in #29.

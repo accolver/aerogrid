@@ -35,12 +35,12 @@ use crate::drag::{
     resolve_initiating_button,
 };
 use crate::icccm::{
-    IcccmFocusResult, InspectedX11Window, WM_STATE_ICONIC, WM_STATE_NORMAL, WM_STATE_WITHDRAWN,
-    WindowGrab, WmOwnership, acquire_wm_ownership, apply_icccm_focus, clamp_i16, clamp_u16_dim,
-    close_x11_window, establish_lifetime, format_x11_debug_info, handle_to_x11_window,
-    inspect_window, is_managed_decision, poll_event_with_seq_before_deadline, publish_client_lists,
-    read_gtk_frame_extents, read_lifetime, read_net_wm_state, read_proc_start_time,
-    read_window_name, read_window_strut, replace_lifetime, restore_entry,
+    IcccmFocusResult, InspectedX11Window, ReplayAuthority, WM_STATE_ICONIC, WM_STATE_NORMAL,
+    WM_STATE_WITHDRAWN, WindowGrab, WmOwnership, acquire_wm_ownership, apply_icccm_focus,
+    clamp_i16, clamp_u16_dim, close_x11_window, establish_lifetime, format_x11_debug_info,
+    handle_to_x11_window, inspect_window, is_managed_decision, poll_event_with_seq_before_deadline,
+    publish_client_lists, read_gtk_frame_extents, read_lifetime, read_net_wm_state,
+    read_proc_start_time, read_window_name, read_window_strut, replace_lifetime, restore_entry,
     send_synthetic_configure_notify, set_net_active_window, set_net_wm_state_atom,
     set_net_wm_state_hidden, set_visibility, set_wm_state,
 };
@@ -200,11 +200,11 @@ struct ActiveX11Drag {
 #[allow(clippy::struct_excessive_bools)]
 struct TrackedWindow {
     lifetime: [u32; 4],
+    last_hide: Option<(u64, &'static str)>,
+    last_verified_show: Option<u64>,
     /// Keep the Brain identity for teardown if a partial handoff forces
     /// the native identity to the never-valid zero sentinel.
     quarantined_from: Option<[u32; 4]>,
-    last_hide: Option<(u64, &'static str)>,
-    last_verified_show: Option<u64>,
     window: Window,
     identity: (u32, u64),
     is_floating: bool,
@@ -267,7 +267,7 @@ impl X11Claim {
                 win,
                 entry,
                 &mut summary,
-                Some(&self.ownership),
+                ReplayAuthority::Claim(&self.ownership),
             );
         }
         summary
@@ -1071,9 +1071,9 @@ fn register_inspected_window(
     let process_start_time = 0;
     let tracked = TrackedWindow {
         lifetime,
-        quarantined_from: None,
         last_hide: None,
         last_verified_show: None,
+        quarantined_from: None,
         window: info.window,
         identity: (info.pid, process_start_time),
         is_floating,
@@ -3682,7 +3682,14 @@ impl X11Worker {
                     .get(&win)
                     .is_none_or(|t| entry.hide_method != HideMethod::X11UnmapMarked(t.lifetime))
             {
-                restore_entry(&self.conn, &self.atoms, win, entry, summary, None);
+                restore_entry(
+                    &self.conn,
+                    &self.atoms,
+                    win,
+                    entry,
+                    summary,
+                    ReplayAuthority::Standalone,
+                );
             }
         }
     }
