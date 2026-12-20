@@ -1349,16 +1349,16 @@ async fn x11_late_wal_ack_after_collision_requires_fresh_authorization() {
     assert!(h.backend.is_hidden(tile));
     assert_eq!(doc().wal_seq, 3);
     assert_eq!(doc().entries, h.coordinator.current_recovery_entries());
-    assert_late_ack_trace(&mut h);
+    assert_late_ack_trace(&mut h).await;
 }
 
-fn assert_late_ack_trace(h: &mut L4Harness) {
-    let window = h.run_ipc_sync(&["list-windows", "--all", "--format", "%{window-id}"]);
-    let id = h.send_ipc(&["debug-windows", "--window-id", window.stdout.trim()]);
+fn read_ack_trace(h: &mut L4Harness, window: &str) -> String {
+    let id = h.send_ipc(&["debug-windows", "--window-id", window]);
     let token = h
         .backend
         .dispatches()
         .into_iter()
+        .rev()
         .find_map(|d| match d {
             MockDispatch::DumpDebugInfo {
                 token,
@@ -1380,25 +1380,35 @@ fn assert_late_ack_trace(h: &mut L4Harness) {
         .into_iter()
         .find(|r| r.request_id == id)
         .unwrap_or_else(|| panic!("missing debug reply"));
-    assert!(
-        reply
-            .answer
-            .stdout
-            .lines()
-            .any(|l| l.contains("seq=2 in_first32=true")
-                && l.contains("renamed=Some((")
-                && l.contains("\"deadline\"")
-                && l.contains("hide_dispatch=None"))
-    );
-    assert!(
-        reply
-            .answer
-            .stdout
-            .lines()
-            .any(|l| l.contains("seq=3 in_first32=true")
-                && l.contains("\"ack\"")
-                && l.contains("hide_dispatch=Some("))
-    );
+    reply.answer.stdout
+}
+
+async fn assert_late_ack_trace(h: &mut L4Harness) {
+    let window = h.run_ipc_sync(&["list-windows", "--all", "--format", "%{window-id}"]);
+    // Releasing the detached writer does not join it. Wait for its return
+    // without assuming the fresh retry finishes after the previous worker.
+    let trace = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let trace = read_ack_trace(h, window.stdout.trim());
+            if trace
+                .lines()
+                .any(|l| l.contains("seq=2 in_first32=true") && l.contains("returned=Some(("))
+            {
+                break trace;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("late writer return was not recorded"));
+    assert!(trace.lines().any(|l| l.contains("seq=2 in_first32=true")
+        && l.contains("renamed=Some((")
+        && l.contains("\"ok\"")
+        && l.contains("\"deadline\"")
+        && l.contains("hide_dispatch=None")));
+    assert!(trace.lines().any(|l| l.contains("seq=3 in_first32=true")
+        && l.contains("\"ack\"")
+        && l.contains("hide_dispatch=Some(")));
 }
 
 #[tokio::test]

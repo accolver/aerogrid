@@ -55,21 +55,22 @@ impl History {
                 continue;
             };
             let us = |at: &Instant| at.duration_since(*start).as_micros();
-            let result = |(at, ok): &(Instant, bool)| (us(at), *ok);
+            // Sample dependents first: a concurrent completion must not show an
+            // ACK without its writer return, or a dispatch without its ACK.
+            let dispatch = t.dispatch.get().map(us);
+            let verdict = t.verdict.get().map(|(at, kind)| (us(at), kind));
+            let wait = t.wait.get().map(us);
+            let returned = t.returned.get().map(|(at, kind)| (us(at), kind));
+            let renamed = t.disk.result.get().map(|(at, ok)| (us(at), ok));
+            let rename = t.disk.rename.get().map(us);
+            let locked = t.disk.locked.get().map(us);
+            let queue = t.worker.get().map(us);
             let _ = write!(
                 out,
-                "\nx11_wal_us: plan={} seq={} in_first32={} queue={:?} locked={:?} rename={:?} renamed={:?} returned={:?} wait={:?} verdict={:?} hide_dispatch={:?}",
+                "\nx11_wal_us: plan={} seq={} in_first32={} queue={queue:?} locked={locked:?} rename={rename:?} renamed={renamed:?} returned={returned:?} wait={wait:?} verdict={verdict:?} hide_dispatch={dispatch:?}",
                 t.plan,
                 t.seq,
                 t.targets.contains(&handle),
-                t.worker.get().map(us),
-                t.disk.locked.get().map(us),
-                t.disk.rename.get().map(us),
-                t.disk.result.get().map(result),
-                t.returned.get().map(|(at, kind)| (us(at), kind)),
-                t.wait.get().map(us),
-                t.verdict.get().map(|(at, kind)| (us(at), kind)),
-                t.dispatch.get().map(us)
             );
         }
     }
