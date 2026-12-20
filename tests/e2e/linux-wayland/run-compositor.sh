@@ -201,7 +201,7 @@ if [[ ${exec_ready:-0} != 1 ]]; then
             cat "$XDG_RUNTIME_DIR/modal-startup.json" >&2
         fi
         timeout 2 gdbus call --session --dest org.gnome.Shell \
-            --object-path /org/gnome/Shell/Extensions \
+            --object-path /org/gnome/Shell \
             --method org.gnome.Shell.Extensions.GetExtensionInfo observer@aerogrid.test \
             | head -c 2048 >&2 || true
     fi
