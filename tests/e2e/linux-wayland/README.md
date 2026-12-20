@@ -24,6 +24,8 @@ This directory provides reproducible headless verification for `aero-backend-lin
    ```bash
    cargo build --locked --bin aerospaced --bin aerospace
    bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   # Private Clutter keyboard: Alt+S, bridge reload, bare H, Escape, Alt+S, Escape.
+   AEROGRID_MODAL=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -36,8 +38,16 @@ This directory provides reproducible headless verification for `aero-backend-lin
    The runner starts its own headless Shell, user data directories and session
    bus. It installs the production bridge using the daemon installer. A second,
    test-only extension reports Mutter frames, focus and minimized state.
-   Each invocation creates two native top levels in one fixture process.
+   The lifecycle runs create two native top levels in one fixture process.
    Missing prerequisites or a bridge that fails to load fail the test.
+
+   `AEROGRID_MODAL=1` uses a separate observer and no client windows. It checks
+   Mutter's Alt+S registration, Shell modal depth and focused actor identity
+   against the daemon's mode across extension disable/re-enable. A bare H
+   must change modes after replay, and unbound Escape must restore a working
+   Alt+S. Only the private headless Shell creates the virtual keyboard.
+   Writer saturation is covered separately by the `pressure_correction`
+   tests in `aero-daemon`'s `l4_adversarial` suite.
 
    `AEROGRID_MINIMIZE_REFRESH=1` injects signal loss into the disposable
    extension copy only. The observer minimizes and restores a real fixture.

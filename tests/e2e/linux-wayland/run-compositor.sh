@@ -19,6 +19,8 @@ if [[ $# == 1 ]]; then
     export XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/state"
     mkdir "$HOME" "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS AEROSPACE_SOCKET WAYLAND_SOCKET
+    unset XAUTHORITY SESSION_MANAGER XDG_SESSION_ID XDG_SEAT XDG_VTNR DBUS_SYSTEM_BUS_ADDRESS
+    unset DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE AT_SPI_BUS_ADDRESS GNOME_DESKTOP_SESSION_ID
     export GSETTINGS_BACKEND=keyfile XDG_SESSION_TYPE=wayland
     export LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland NO_AT_BRIDGE=1
     if timeout -k 10 120 dbus-run-session -- bash tests/e2e/linux-wayland/run-compositor.sh "$1" --private-session; then
@@ -37,6 +39,17 @@ if [[ $# == 1 ]]; then
     exit
 fi
 [[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
+if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
+    root=${XDG_RUNTIME_DIR%/run}
+    [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+        ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && $GSETTINGS_BACKEND == keyfile &&
+        $root =~ ^/tmp/aerogrid-test\.[[:alnum:]]{8}$ && -O $root &&
+        $(realpath "$root") == "$root" && $(stat -c %a "$root") == 700 &&
+        $HOME == "$root/home" && $XDG_DATA_HOME == "$root/data" && $XDG_CONFIG_HOME == "$root/config" &&
+        $XDG_CACHE_HOME == "$root/cache" && $XDG_STATE_HOME == "$root/state" &&
+        $(readlink "/proc/$PPID/exe") == */dbus-run-session && -n $DBUS_SESSION_BUS_ADDRESS &&
+        -z ${DISPLAY:-}${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-} ]]
+fi
 # Shell opens a system-bus connection even in headless mode. Route it to the
 # disposable bus, never to the host's login manager or power services.
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
@@ -59,7 +72,11 @@ if [[ ${AEROGRID_MINIMIZE_REFRESH:-0} == 1 ]]; then
 fi
 observer="$XDG_DATA_HOME/gnome-shell/extensions/observer@aerogrid.test"
 mkdir "$observer"
-cp tests/e2e/linux-wayland/observer.js "$observer/extension.js"
+if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
+    cp tests/e2e/linux-wayland/modal.js "$observer/extension.js"
+else
+    cp tests/e2e/linux-wayland/observer.js "$observer/extension.js"
+fi
 cat > "$observer/metadata.json" <<'EOF'
 {"uuid":"observer@aerogrid.test","name":"AeroGrid test observer","description":"Observe fixture frames","shell-version":["46","47","48","49","50","51"]}
 EOF
@@ -79,7 +96,8 @@ debug=()
 if [[ ${AEROGRID_MIXED:-0} == pending ]]; then
     debug=(WAYLAND_DEBUG=server)
 fi
-env "${debug[@]}" gnome-shell --wayland --no-x11 --headless "${outputs[@]}" --wayland-display aerogrid-test \
+(export AEROGRID_HEADLESS_PID=$BASHPID
+exec env "${debug[@]}" gnome-shell --wayland --no-x11 --headless "${outputs[@]}" --wayland-display aerogrid-test) \
     >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
 else
     observer="$XDG_DATA_HOME/kwin/scripts/ag-observer"
@@ -128,5 +146,9 @@ for ((i=0; i<200; i++)); do
     sleep 0.1
 done
 [[ ${exec_ready:-0} == 1 ]] || { echo 'Shell extensions did not become ready' >&2; exit 1; }
+if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
+    /usr/bin/python3 -B tests/e2e/linux-wayland/modal.py "$shell_pid" "$bin"
+    exit
+fi
 AEROGRID_SHELL_PID=$shell_pid /usr/bin/python3 -B tests/e2e/desktop.py "$XDG_RUNTIME_DIR" "$bin/aerospaced" "$bin/aerospace" \
     /usr/bin/python3 "tests/e2e/linux-wayland/$fixture"
