@@ -329,6 +329,16 @@ Item {
 
     // --- KWin Workspace Signal Wiring ---
 
+    // KWin 6.3+ exposes priority independently of screen geometry.
+    Connections {
+        target: KWin.Workspace
+        enabled: workspaceSignals.enabled
+        ignoreUnknownSignals: true
+        function onScreenOrderChanged() {
+            monitorDebounceTimer.restart();
+        }
+    }
+
     Connections {
         id: workspaceSignals
         target: KWin.Workspace
@@ -422,6 +432,20 @@ Item {
 
     function snapshotMonitors() {
         const screens = KWin.Workspace.screens || [];
+        // Older wrappers lack screenOrder. Skip stale outputs during hotplug
+        // without reordering screens (which would renumber monitor IDs).
+        const order = typeof KWin.Workspace.screenOrder === "undefined"
+            ? [] : KWin.Workspace.screenOrder || [];
+        let primary = 0;
+        for (const candidate of order) {
+            if (candidate) {
+                const index = screens.indexOf(candidate);
+                if (index >= 0) {
+                    primary = index;
+                    break;
+                }
+            }
+        }
         const desktops = KWin.Workspace.desktops || [];
         const desktop0 = desktops.length > 0 ? desktops[0] : null;
         const out = [];
@@ -442,7 +466,7 @@ Item {
             out.push({
                 id: s.name ? "kde-" + String(s.name) : "kde-mon-" + i,
                 name: s.name ? String(s.name) : "screen-" + i,
-                is_primary: i === 0,
+                is_primary: i === primary,
                 rect: rect,
                 work_area: workArea,
                 scale_factor: isFinite(scale) && scale > 0 ? scale : 1.0
