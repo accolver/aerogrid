@@ -22,7 +22,8 @@ attempts with their reruns; the private directory is retained on failure.
 
 Each complete `2 → 1` pair checks the subscription stream, logical handles,
 native IDs, owners, exact frames, focus, visibility and KWin flags, plus
-the same daemon's advancing hide journal and completed prune. A second
+the same daemon's advancing hide journal and completed prune. KWin must
+advance the generation again on show; GNOME may prune in place. A second
 fresh observation checks for regression. Only churn counts toward monotonic
 duration. `SOAK` lines record baseline, minute and final samples of private
 memory, PSS, RSS, descriptors and threads. Compare trends across the whole
