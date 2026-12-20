@@ -127,6 +127,8 @@ Latch Option on the existing AppKit mouse-down event and consume it only for a f
 
 Reject native starts older than the last completed grab. A GNOME reader that still owns its connection epoch on EOF emits `BridgeDragCancelled`; unwind manipulation without a synthetic drop, hiding or destroying windows. A newer grab must survive delayed cancellation of the previous stream.
 
+Wayland bridges pair start/end with an optional positive JS-safe `gesture_id`, increasing per GNOME connection or KWin script. Each transport retains only a high-water mark and active `(handle, id)`. Reject replayed starts and unmatched ends; a newer end fences its delayed start without dropping another active grab. After tagged traffic ignore legacy starts; only an outstanding legacy grab can accept an untagged end. Publish cancel before a superseding start, preserving actual timestamps even when equal. Serialize GNOME reader publication with replacement and EOF. Reconciliation clears active grabs but preserves the watermark until connection/script replacement. Legacy streams retain ordered, untagged brackets.
+
 ## 2. Workspace & Crate Dependency Architecture
 
 ```mermaid

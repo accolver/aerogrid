@@ -327,6 +327,8 @@ export default class AeroGridGnomeBridge extends Extension {
     }
 
     _connectGlobalSignals() {
+        this._gestureSerial = 0;
+        this._grabWindowId = null;
         this._connectSignal(global.display, 'window-created', (_disp, win) => {
             this._onWindowCreated(win, true);
         });
@@ -352,9 +354,11 @@ export default class AeroGridGnomeBridge extends Extension {
             const moving = grabOp === Meta.GrabOp.MOVING ||
                 grabOp === Meta.GrabOp.MOVING_UNCONSTRAINED;
             const alt = Boolean(global.get_pointer()[2] & Clutter.ModifierType.MOD1_MASK);
+            this._grabWindowId = Number(win.get_id());
             this._send({
                 type: 'UserDragStarted',
-                window_id: Number(win.get_id()),
+                window_id: this._grabWindowId,
+                gesture_id: ++this._gestureSerial,
                 alt_move_start: moving && alt ? toPlainRect(win.get_frame_rect()) : null,
             });
         });
@@ -362,9 +366,14 @@ export default class AeroGridGnomeBridge extends Extension {
             if (!win || !this._isInteractiveDragGrab(grabOp)) {
                 return;
             }
+            if (this._grabWindowId !== Number(win.get_id())) {
+                return;
+            }
+            this._grabWindowId = null;
             const [px, py] = global.get_pointer();
             this._send({
                 type: 'UserDragEnded',
+                gesture_id: this._gestureSerial,
                 window_id: Number(win.get_id()),
                 final_rect: toPlainRect(win.get_frame_rect()),
                 pointer: { x: Math.round(px), y: Math.round(py) },
@@ -650,6 +659,8 @@ export default class AeroGridGnomeBridge extends Extension {
         }
         this._closeSocket();
         this._connection = conn;
+        this._grabWindowId = null;
+        this._gestureSerial = 0;
         this._inputStream = conn.get_input_stream();
         this._outputStream = conn.get_output_stream();
         this._reader.reset();
