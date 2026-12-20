@@ -9,6 +9,16 @@ an active user's WM. No physical display or session settings were changed.
 These revisions are separate candidates. No single build has passed every
 release gate.
 
+### Wayland endurance
+
+The [release fixture at `f07b161`](https://github.com/accolver/aerogrid/pull/204)
+passed 326 switches each on GNOME 48.7 (65.290 s) and KWin 6.3.6
+(65.196 s). Each final hide reached journal sequence 165. After SIGKILL,
+both originals returned without disturbing the focused control. All 30
+hosted checks passed. The [24-hour GNOME run](https://github.com/accolver/aerogrid/issues/33#issuecomment-7883587732)
+started separately on the shared host. The short runs do not establish
+long-term resource stability.
+
 ### Recovery during a pending show
 
 - **GNOME Shell 48.7:** [#187 at `869782c`](https://github.com/accolver/aerogrid/issues/35#issuecomment-7881967973)
@@ -105,11 +115,17 @@ failed the test on both desktops at `12aa1a0`.
   Shell 48.7 reproduced that signature. On the [same forced schedule](https://github.com/accolver/aerogrid/pull/113#issuecomment-7882938348),
   `4a41c16` passed all six gestures, as did an unmodified run. The separate
   [Mutter grab timeout](https://github.com/accolver/aerogrid/issues/42#issuecomment-7882936600)
-  occurred **after** a valid target and button press.
+  occurred **after** a valid target and button press. On [the GTK fixture
+  at `f08a857`](https://github.com/accolver/aerogrid/pull/209), all six
+  gestures passed under normal and delayed dispatch on Shell 48.7.
 - [Plasma 6.3.6](https://github.com/accolver/aerogrid/issues/168#issuecomment-7882509103):
   the sender of a real panel click on an inert test item matched the
   `org.kde.plasmashell` owner, distinct from the watcher. This establishes
-  the observed sender, not authorization after host replacement.
+  the observed sender. On [the authorization candidate at `52e5b51`](https://github.com/accolver/aerogrid/pull/203),
+  a panel Quit restored both original windows and their flags before
+  disconnect recovery, issued one `RestoreAll` and removed the journal
+  and socket. Private-bus tests covered host replacement. The combined
+  shutdown and native release proof remains a separate gate.
 
 ### Integrated checks and latency
 
