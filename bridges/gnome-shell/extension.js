@@ -47,6 +47,10 @@ const BRIDGE_DBUS_XML = `
     <method name="RecoverWindows">
       <arg type="u" direction="out" name="restored"/>
     </method>
+    <method name="FenceAndRecoverWindows">
+      <arg type="u" direction="in" name="daemon_pid"/>
+      <arg type="u" direction="out" name="restored"/>
+    </method>
   </interface>
 </node>`;
 
@@ -59,8 +63,11 @@ const MODAL_ESCAPE_FAILSAFE_MS = 500;
 export default class AeroGridGnomeBridge extends Extension {
     enable() {
         this._destroyed = false;
-        this._cancellable = new Gio.Cancellable();
+        this._cancellable = null;
+        this._daemonPid = null;
+        this._recovering = false;
         this._connection = null;
+        this._dispatchingCommand = false;
         this._inputStream = null;
         this._outputStream = null;
         this._writeQueue = [];
@@ -172,9 +179,13 @@ export default class AeroGridGnomeBridge extends Extension {
 
         // 6. Synchronously restore every window hidden by AeroGrid so screen lock never strands windows.
         for (const [winId, entry] of trackedSnapshot) {
-            if (this._hiddenByAerospace.has(winId) && entry.win.minimized) {
+            if (this._hiddenByAerospace.has(winId) || entry.unresolvedHide) {
                 try {
-                    const actor = entry.win.get_compositor_private?.();
+                    // Last chance to undo an uninterrupted hide. Unminimize is
+                    // idempotent; never suppress a future effect on an unknown state.
+                    const minimized = this._readMinimized(entry.win);
+                    if (minimized === false) continue;
+                    const actor = minimized && entry.win.get_compositor_private?.();
                     if (actor) {
                         Main.wm.skipNextEffect(actor);
                     }
@@ -195,67 +206,116 @@ export default class AeroGridGnomeBridge extends Extension {
 
     _setupDbusRecovery() {
         const impl = {
-            RecoverWindows: () => this._recoverAllHiddenSync(),
+            // A separate member lets shutdown reject an unfenced legacy bridge.
+            FenceAndRecoverWindows: daemonPid => {
+                // A timed-out method call may still arrive after s.lock handoff.
+                if (!daemonPid || (this._daemonPid && this._daemonPid !== daemonPid)) {
+                    throw new Error('FenceAndRecoverWindows: different daemon');
+                }
+                return impl.RecoverWindows();
+            },
+            RecoverWindows: () => {
+                // D-Bus can overtake even a fully decoded UDS batch. Retire
+                // the reader before inspecting ownership, including at zero.
+                if (this._destroyed || this._dispatchingCommand || this._recovering) {
+                    throw new Error('RecoverWindows: bridge not quiescent');
+                }
+                this._closeSocket();
+                this._clearDisconnectTimer();
+                try {
+                    const { restored, failed } = this._recoverAllHiddenSync();
+                    if (failed) {
+                        throw new Error(`RecoverWindows: ${failed} owned hides unresolved`);
+                    }
+                    return restored;
+                } finally {
+                    this._retryDisconnected();
+                }
+            },
         };
         this._dbusExport = Gio.DBusExportedObject.wrapJSObject(BRIDGE_DBUS_XML, impl);
         this._dbusExport.export(Gio.DBus.session, BRIDGE_DBUS_PATH);
     }
 
-    _restoreOwnedHide(winId, entry) {
-        if (!this._hiddenByAerospace.has(winId)) {
-            return true;
+    _readMinimized(win) {
+        try {
+            return Boolean(win.minimized);
+        } catch {
+            return null;
         }
+    }
+
+    _resolveHide(winId, entry, evidence, minimized) {
+        // A read can synchronously retire the registration or its evidence.
+        if (this._trackedWindows.get(winId) !== entry || entry.unresolvedHide !== evidence) return false;
+        if (evidence) {
+            delete entry.unresolvedHide;
+            if (minimized) this._hiddenByAerospace.add(winId);
+        }
+        return true;
+    }
+
+    _restoreOwnedHide(winId, entry, recovery = null) {
+        if (entry.readingMinimize) return false;
+        const evidence = entry.unresolvedHide;
+        if (!evidence && !this._hiddenByAerospace.has(winId)) return true;
         const { win } = entry;
-        if (win.minimized) {
+        const minimized = win.minimized;
+        if (!this._resolveHide(winId, entry, evidence, minimized)) return false;
+        const owned = () => this._trackedWindows.get(winId) === entry && this._hiddenByAerospace.has(winId);
+        if (minimized) {
+            if (!owned()) return false;
             const actor = win.get_compositor_private?.();
+            if (!owned()) return false;
             if (actor) {
                 Main.wm.skipNextEffect(actor);
             }
-            const pending = this._pendingMinimizeOps.get(winId) || 0;
-            this._incPendingMinimize(winId);
-            try {
-                win.unminimize();
-            } catch (err) {
-                // Mutter can throw before or after synchronous notify::minimized.
-                if (this._trackedWindows.get(winId) === entry) {
-                    if (this._pendingMinimizeOps.get(winId) > pending) {
-                        if (pending) this._pendingMinimizeOps.set(winId, pending);
-                        else this._pendingMinimizeOps.delete(winId);
-                    }
-                    if (!win.minimized) this._hiddenByAerospace.delete(winId);
-                }
-                throw err;
-            }
-            if (this._trackedWindows.get(winId) !== entry) return false;
-            // A refused show must still be recoverable on refresh/disconnect.
-            if (win.minimized) {
-                this._pendingMinimizeOps.delete(winId);
-                return false;
-            }
+            if (!owned()) return false;
+            const stillMinimized = win.minimized;
+            if (!owned()) return false;
+            if (stillMinimized) return this._setMinimized(winId, entry, false, recovery);
         }
         this._hiddenByAerospace.delete(winId);
         return true;
     }
 
     _recoverAllHiddenSync() {
+        this._recovering = true;
+        this._wmActive = false;
+        try {
+            return this._releaseHiddenSync();
+        } finally {
+            this._recovering = false;
+        }
+    }
+
+    _releaseHiddenSync() {
         this._exitModalMode();
         this._clearAllAccelerators();
-        let restored = 0;
-        for (const winId of Array.from(this._hiddenByAerospace)) {
-            const entry = this._trackedWindows.get(winId);
-            if (!entry) {
+        const summary = { restored: 0, failed: 0 };
+        // Restoring one window can synchronously release or replace another.
+        const owners = Array.from(this._hiddenByAerospace, id => [id, this._trackedWindows.get(id)]);
+        for (const [id, entry] of this._trackedWindows) {
+            if (entry.unresolvedHide) owners.push([id, entry]);
+        }
+        for (const [winId, entry] of owners) {
+            if (!entry || this._trackedWindows.get(winId) !== entry) {
                 continue;
             }
             try {
-                const wasMinimized = entry.win.minimized;
-                if (this._restoreOwnedHide(winId, entry) && wasMinimized) {
-                    restored++;
-                }
+                this._restoreOwnedHide(winId, entry, summary);
             } catch {
-                // Ignore windows destroyed concurrently.
+                // Continue the batch. Only remaining live ownership is a failure.
             }
         }
-        return restored;
+        for (const id of this._hiddenByAerospace) {
+            if (this._trackedWindows.has(id)) summary.failed++;
+            else this._hiddenByAerospace.delete(id);
+        }
+        for (const entry of this._trackedWindows.values()) {
+            if (entry.unresolvedHide) summary.failed++;
+        }
+        return summary;
     }
 
     // --- Panel Tray Indicator (`PanelMenu.Button`, constructed in `enable()` only) ---
@@ -649,9 +709,104 @@ export default class AeroGridGnomeBridge extends Extension {
         this._pendingMinimizeOps.set(winId, (this._pendingMinimizeOps.get(winId) || 0) + 1);
     }
 
+    _setMinimized(winId, entry, target, recovery = null) {
+        if (entry.minimizeAttempt) return false;
+        const { win } = entry;
+        const attempt = { target, observed: false, interrupted: false };
+        entry.minimizeAttempt = attempt;
+        this._incPendingMinimize(winId);
+        let applied = false;
+        try {
+            if (target) {
+                win.minimize();
+            } else {
+                win.unminimize();
+            }
+        } finally {
+            // Mutter can throw after notifying. A refused restore retains ownership,
+            // but a restore followed by a user minimize must never be retried.
+            const current = () => this._trackedWindows.get(winId) === entry;
+            let minimized;
+            try {
+                if (current()) minimized = win.minimized;
+            } catch {
+                // Fall back to a confirmed notification. Without one, leave a
+                // refused restore retryable and never acknowledge an unknown hide.
+                if (attempt.observed) minimized = target;
+            } finally {
+                delete entry.minimizeAttempt;
+            }
+            if (current()) {
+                applied = !attempt.interrupted && minimized === target;
+                if (!applied) this._pendingMinimizeOps.delete(winId);
+                if (target && !attempt.interrupted && minimized === undefined) {
+                    // Keep recovery evidence on this registration only. No
+                    // WindowHidden or restore authority until a read confirms it.
+                    entry.unresolvedHide = attempt;
+                    this._hiddenByAerospace.delete(winId);
+                } else if (target && applied) {
+                    this._hiddenByAerospace.add(winId);
+                } else if (target || minimized === false || attempt.observed) {
+                    const owned = this._hiddenByAerospace.delete(winId);
+                    if (owned && applied && recovery) recovery.restored++;
+                }
+            }
+        }
+        return applied;
+    }
+
     _onWindowMinimizedChanged(win, winId) {
+        const entry = this._trackedWindows.get(winId);
+        if (entry?.win !== win) return;
+        // A delayed echo is indistinguishable from a new user minimize. Give
+        // the user priority before any fallible or reentrant property read.
+        delete entry.unresolvedHide;
+        const attempt = entry.minimizeAttempt;
+        const revoke = () => {
+            if (attempt) attempt.interrupted = true;
+            this._hiddenByAerospace.delete(winId);
+            this._pendingMinimizeOps.delete(winId);
+        };
+        // A property read can dispatch more notifications. Classify the newest
+        // sample only after all reads unwind, preserving known duplicates.
+        const read = entry.readingMinimize ?? { count: 0, mixed: false };
+        entry.readingMinimize = read;
+        const sequence = ++read.count;
+        const sample = this._readMinimized(win);
+        if (read.previous !== undefined && read.previous !== sample) read.mixed = true;
+        read.previous = sample;
+        if (sequence === read.count) read.latest = sample;
+        if (sequence !== 1) return;
+        delete entry.readingMinimize;
+        if (this._trackedWindows.get(winId) !== entry) return;
+        const minimized = read.latest;
+        if (read.mixed || (read.count > 1 && minimized === null) || attempt?.unreadableEcho) revoke();
+        if (minimized === null) {
+            // A single unreadable echo consumes the setter's notification but
+            // needs a final read for proof. Any later change supersedes it.
+            if (attempt && !attempt.observed && !attempt.interrupted) {
+                attempt.unreadableEcho = true;
+                this._pendingMinimizeOps.delete(winId);
+            } else {
+                revoke();
+            }
+            return;
+        }
+        if (attempt && !attempt.interrupted) {
+            if (minimized === attempt.target) {
+                attempt.observed = true;
+                this._pendingMinimizeOps.delete(winId);
+                return;
+            }
+            // A duplicate of the initial state is not a transition.
+            if (!attempt.observed) return;
+            revoke();
+        }
         const pending = this._pendingMinimizeOps.get(winId) || 0;
-        if (pending > 0) {
+        if (pending > 0 && minimized !== this._hiddenByAerospace.has(winId)) {
+            // A lost echo must not swallow a later transition in the opposite direction.
+            this._pendingMinimizeOps.delete(winId);
+        } else if (pending > 0) {
             if (pending === 1) {
                 this._pendingMinimizeOps.delete(winId);
             } else {
@@ -660,7 +815,7 @@ export default class AeroGridGnomeBridge extends Extension {
             return;
         }
         if (this._hiddenByAerospace.has(winId)) {
-            if (!win.minimized) {
+            if (!minimized) {
                 // External activation (e.g. clicking an icon in Dash/Overview) un-minimized a
                 // window on an inactive workspace (`R1-H2`).
                 this._hiddenByAerospace.delete(winId);
@@ -671,7 +826,7 @@ export default class AeroGridGnomeBridge extends Extension {
         this._send({
             type: 'WindowStateChanged',
             window_id: winId,
-            is_minimized: Boolean(win.minimized),
+            is_minimized: minimized,
         });
     }
 
@@ -711,26 +866,34 @@ export default class AeroGridGnomeBridge extends Extension {
         }
         this._reconnectTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
             this._reconnectTimer = 0;
-            if (!this._destroyed) {
-                this._connectToDaemon().catch(() => {
-                    this._handleDisconnect(null);
+            if (!this._destroyed && !this._recovering) {
+                const attempt = new Gio.Cancellable();
+                this._connectToDaemon(attempt).catch(() => {
+                    if (this._cancellable === attempt) {
+                        this._handleDisconnect(null);
+                    }
                 });
+            } else if (this._recovering) {
+                this._scheduleReconnect(delayMs);
             }
             return GLib.SOURCE_REMOVE;
         });
     }
 
-    async _connectToDaemon() {
+    async _connectToDaemon(attempt) {
+        this._cancellable = attempt;
         const sockPath = this._resolveSocketPath();
         const client = new Gio.SocketClient();
         const addr = new Gio.UnixSocketAddress({ path: sockPath });
-        const conn = await client.connect_async(addr, this._cancellable);
-        if (this._destroyed) {
+        const conn = await client.connect_async(addr, attempt);
+        // A successful connect can already be queued when recovery cancels it.
+        if (this._destroyed || this._cancellable !== attempt) {
             conn.close(null);
             return;
         }
-        this._closeSocket();
         this._connection = conn;
+        // Retain the peer through the reconnect grace period.
+        this._daemonPid = conn.get_socket().get_credentials().get_unix_pid();
         this._grabWindowId = null;
         this._gestureSerial = 0;
         this._inputStream = conn.get_input_stream();
@@ -749,7 +912,14 @@ export default class AeroGridGnomeBridge extends Extension {
         const windows = [];
         for (const [winId, entry] of this._trackedWindows) {
             if (entry.pending) continue;
-            const snapshot = extractGnomeWindowSnapshot(entry.win, Meta);
+            const evidence = entry.unresolvedHide;
+            const minimized = this._readMinimized(entry.win);
+            if (this._trackedWindows.get(winId) !== entry) continue;
+            // Hello has no unknown state. Keep the window out of layout while
+            // preserving recovery evidence, without claiming a confirmed hide.
+            const snapshot = extractGnomeWindowSnapshot(entry.win, Meta, minimized ?? true);
+            if (this._trackedWindows.get(winId) !== entry) continue;
+            if (minimized !== null) this._resolveHide(winId, entry, evidence, minimized);
             snapshot.hidden_by_aerospace = this._hiddenByAerospace.has(winId);
             windows.push(snapshot);
         }
@@ -786,6 +956,10 @@ export default class AeroGridGnomeBridge extends Extension {
                 break;
             }
             for (const msg of res.messages) {
+                // The previous command can synchronously drop this stream.
+                if (this._destroyed || this._connection !== conn) {
+                    return;
+                }
                 // Each synchronous command produces at most one token reply.
                 // Reserve the last slot for an asynchronous modal exit.
                 // Once dirty, fence new commands behind the authoritative
@@ -796,7 +970,13 @@ export default class AeroGridGnomeBridge extends Extension {
                         return;
                     }
                 }
-                this._handleDaemonMessage(msg);
+                const wasDispatching = this._dispatchingCommand;
+                this._dispatchingCommand = true;
+                try {
+                    this._handleDaemonMessage(msg);
+                } finally {
+                    this._dispatchingCommand = wasDispatching;
+                }
             }
         }
         this._handleDisconnect(conn);
@@ -811,10 +991,18 @@ export default class AeroGridGnomeBridge extends Extension {
             return;
         }
         this._closeSocket();
+        this._retryDisconnected();
+    }
+
+    _retryDisconnected() {
+        if (this._destroyed || this._connection) {
+            return;
+        }
         // Arm 3s auto-restore timer so a crashed `aerospaced` NEVER strands hidden windows (`TDD.md §8.3`).
         if (
             this._disconnectRestoreTimer === 0 &&
-            (this._hiddenByAerospace.size > 0 || this._modalActive || this._grabbedActions.size > 0)
+            (this._hiddenByAerospace.size > 0 || this._modalActive || this._grabbedActions.size > 0 ||
+                Array.from(this._trackedWindows.values()).some(entry => entry.unresolvedHide))
         ) {
             this._disconnectRestoreTimer = GLib.timeout_add(
                 GLib.PRIORITY_DEFAULT,
@@ -828,6 +1016,9 @@ export default class AeroGridGnomeBridge extends Extension {
                 }
             );
         }
+        if (this._reconnectTimer) {
+            return;
+        }
         const delay =
             RECONNECT_BACKOFF_MS[Math.min(this._reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)];
         this._reconnectAttempt++;
@@ -835,6 +1026,9 @@ export default class AeroGridGnomeBridge extends Extension {
     }
 
     _closeSocket() {
+        const attempt = this._cancellable;
+        this._cancellable = null;
+        attempt?.cancel();
         this._writeQueue = [];
         this._refreshPending = false;
         this._resumeReader?.();
@@ -981,8 +1175,8 @@ export default class AeroGridGnomeBridge extends Extension {
                 break;
             }
             case 'RestoreAll': {
-                const restored = this._recoverAllHiddenSync();
-                this._send({ type: 'RestoreSummary', token: msg.token, restored, failed: 0 });
+                const summary = this._recoverAllHiddenSync();
+                this._send({ type: 'RestoreSummary', token: msg.token, ...summary });
                 break;
             }
             default:
@@ -990,38 +1184,44 @@ export default class AeroGridGnomeBridge extends Extension {
         }
     }
 
-    _cmdShowAndMove(ops) {
-        for (const op of ops) {
+    _snapshotTargets(ops) {
+        return ops.map(op => {
             const winId = Number(op.window_id);
             const entry = this._trackedWindows.get(winId);
-            if (!entry) {
+            return { op, winId, entry, pending: entry?.pending };
+        });
+    }
+
+    _cmdShowAndMove(ops) {
+        for (const { op, winId, entry, pending } of this._snapshotTargets(ops)) {
+            if (this._trackedWindows.get(winId) !== entry || entry?.pending !== pending) continue;
+            if (!entry || pending) {
                 this._send({ type: 'WindowDestroyed', window_id: winId });
                 continue;
             }
             const win = entry.win;
+            const current = () => this._trackedWindows.get(winId) === entry;
             try {
-                if (!this._restoreOwnedHide(winId, entry)) {
+                if (!this._restoreOwnedHide(winId, entry) || !current()) {
                     continue;
                 }
                 this._pinWindowToWorkspace0(win);
-                if (op.is_native_fullscreen) {
-                    // Fullscreen window unhide MUST NOT call `unmaximize` or `move_resize_frame` (`R2-H2`).
-                    this._send({
-                        type: 'FrameApplied',
-                        window_id: winId,
-                        tx_gen: op.tx_gen,
-                        observed_rect: toPlainRect(win.get_frame_rect()),
-                    });
-                    continue;
+                if (!current()) continue;
+                // A fullscreen unhide must leave native geometry alone (`R2-H2`).
+                if (!op.is_native_fullscreen) {
+                    safeUnmaximize(win);
+                    if (!current()) continue;
+                    const r = op.target_rect;
+                    win.move_resize_frame(false, r.x, r.y, r.width, r.height);
+                    if (!current()) continue;
                 }
-                safeUnmaximize(win);
-                const r = op.target_rect;
-                win.move_resize_frame(false, r.x, r.y, r.width, r.height);
+                const observed = toPlainRect(win.get_frame_rect());
+                if (!current()) continue;
                 this._send({
                     type: 'FrameApplied',
                     window_id: winId,
                     tx_gen: op.tx_gen,
-                    observed_rect: toPlainRect(win.get_frame_rect()),
+                    observed_rect: observed,
                 });
             } catch (err) {
                 // Only unmanaged (or a missing entry) proves destruction. Let the
@@ -1032,54 +1232,47 @@ export default class AeroGridGnomeBridge extends Extension {
     }
 
     _cmdHideAndFocus(hides, focus) {
-        for (const h of hides) {
-            const winId = Number(h.window_id);
-            const entry = this._trackedWindows.get(winId);
-            if (!entry) {
+        const focusEntry = focus && this._trackedWindows.get(Number(focus.window_id));
+        const focusPending = focusEntry?.pending;
+        for (const { op: h, winId, entry, pending } of this._snapshotTargets(hides)) {
+            if (this._trackedWindows.get(winId) !== entry || entry?.pending !== pending) continue;
+            if (!entry || pending) {
                 this._send({ type: 'WindowDestroyed', window_id: winId });
                 continue;
             }
             const win = entry.win;
-            // A workspace switch can race a lost native minimize signal.
-            // Never acquire restore authority over an already minimized window.
-            if (win.minimized && !this._hiddenByAerospace.has(winId)) {
+            // Native calls can synchronously unmanage and re-register the same ID.
+            const current = () => this._trackedWindows.get(winId) === entry;
+            const evidence = entry.unresolvedHide;
+            let minimized = this._readMinimized(win);
+            if (minimized === null || !this._resolveHide(winId, entry, evidence, minimized)) continue;
+            if (!minimized) {
+                const actor = win.get_compositor_private?.();
+                if (!current()) continue;
+                if (actor) {
+                    Main.wm.skipNextEffect(actor);
+                    if (!current()) continue;
+                }
+                minimized = this._readMinimized(win);
+                if (minimized === null || !current()) continue;
+            }
+            // A native minimize can race effect setup even if its signal was lost.
+            if (minimized && !this._hiddenByAerospace.has(winId)) {
                 this._send({ type: 'WindowStateChanged', window_id: winId, is_minimized: true });
                 continue;
             }
-            if (!win.minimized) {
-                const actor = win.get_compositor_private?.();
-                if (actor) {
-                    Main.wm.skipNextEffect(actor);
-                }
-                this._incPendingMinimize(winId);
-                try {
-                    win.minimize();
-                } finally {
-                    if (win.minimized) {
-                        this._hiddenByAerospace.add(winId);
-                    } else {
-                        this._hiddenByAerospace.delete(winId);
-                        this._pendingMinimizeOps.delete(winId);
-                    }
-                }
-                if (!win.minimized) {
-                    continue;
-                }
-            }
+            if (!minimized && !this._setMinimized(winId, entry, true)) continue;
             this._send({ type: 'WindowHidden', window_id: winId, tx_gen: h.tx_gen });
         }
         if (focus) {
             if (focus.window_id !== null) {
                 const winId = Number(focus.window_id);
-                const entry = this._trackedWindows.get(winId);
-                if (!entry || entry.win.minimized) {
-                    return;
-                }
-                entry.win.activate(global.get_current_time());
+                const current = () => this._trackedWindows.get(winId) === focusEntry;
+                const focusable = () => current() && this._readMinimized(focusEntry.win) === false && current();
+                if (!focusEntry || focusPending || !focusable()) return;
+                focusEntry.win.activate(global.get_current_time());
                 // Activation can synchronously retire or re-minimize the target.
-                if (this._trackedWindows.get(winId) !== entry || entry.win.minimized) {
-                    return;
-                }
+                if (!focusable()) return;
             }
             this._send({
                 type: 'FocusApplied',

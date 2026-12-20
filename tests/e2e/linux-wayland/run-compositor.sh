@@ -267,8 +267,28 @@ if [[ $1 == gnome ]]; then
 if [[ $collision == 1 ]]; then
     cc -Wall -Wextra -Werror -shared -fPIC tests/e2e/linux-wayland/gnome-collision.c -o "$root/collision.so"
 fi
+bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
+if [[ ${AEROGRID_GNOME_RESTORE_FAILURE:-0} == 1 ]]; then
+    # Refuse one live window only in this disposable Shell. Log the actual UDS reply.
+    sed -i '/^    _setMinimized(/,/^    }$/ {
+        /^                win\.unminimize();$/i\
+                if (!this._allowRetry && GLib.file_test(`${GLib.getenv("XDG_RUNTIME_DIR")}/refuse`, GLib.FileTest.EXISTS)) {\
+                    this._refusedId ??= winId;\
+                    if (winId === this._refusedId) {\
+                        console.log("AG-REFUSED");\
+                        throw new Error("test refusal");\
+                    }\
+                }
+    }
+    /^            RecoverWindows: () => {$/a\
+                this._allowRetry = GLib.file_test(`${GLib.getenv("XDG_RUNTIME_DIR")}/allow-retry`, GLib.FileTest.EXISTS);
+    /^    _send(msg) {$/a\
+        if (msg.type === "RestoreSummary") console.log(`AG-RESTORE:${msg.restored}:${msg.failed}`);
+    ' "$bridge"
+    grep -q 'test refusal' "$bridge"
+fi
 if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
-    bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
+    [[ ${AEROGRID_GNOME_RESTORE_FAILURE:-0} == 0 ]]
     if [[ ${AEROGRID_GNOME_PRUNE:-0} == 1 ]]; then
         cc -Wall -Wextra -Werror -shared -fPIC tests/e2e/linux-wayland/gnome-prune.c -o "$root/prune.so"
         # Count even redundant native calls that emit no minimize signal.
@@ -294,7 +314,6 @@ if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
 fi
 if [[ ${AEROGRID_MINIMIZE_REFRESH:-0} == 1 ]]; then
     # Fault injection only in the disposable installed copy.
-    bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
     grep -Fxq '    _send(msg) {' "$bridge"
     sed -i '/^    _send(msg) {$/r tests/e2e/linux-wayland/minimize-refresh.js' "$bridge"
     sed -i '/^    _cmdHideAndFocus(hides, focus) {$/a\
@@ -302,8 +321,8 @@ if [[ ${AEROGRID_MINIMIZE_REFRESH:-0} == 1 ]]; then
             this._visibleBeforeHide = this._snapshot(false);\
             this._lateHidden = [];\
         }' "$bridge"
-    grep -Fxq '                this._handleDaemonMessage(msg);' "$bridge"
-    sed -i '/^                this\._handleDaemonMessage(msg);$/r tests/e2e/linux-wayland/disable-refresh.js' "$bridge"
+    [[ $(grep -Ec '^[[:space:]]+this\._handleDaemonMessage\(msg\);$' "$bridge") == 1 ]]
+    sed -i '/^[[:space:]]\+this\._handleDaemonMessage(msg);$/r tests/e2e/linux-wayland/disable-refresh.js' "$bridge"
 fi
 observer="$XDG_DATA_HOME/gnome-shell/extensions/observer@aerogrid.test"
 mkdir "$observer"
