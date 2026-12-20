@@ -78,6 +78,7 @@ and keep the hashes and complete logs. Allow eight minutes plus cleanup per
 run. Do not combine this selector with other scenarios.
 
 ```sh
+dbus-run-session -- /usr/bin/python3 -B tests/e2e/linux-wayland/kwin-service-bus.py
 git rev-parse HEAD
 sha256sum target/release/aerospaced target/release/aerospace
 AEROGRID_BUDGETS=loaded AEROGRID_KWIN_LOADED_SERVICE=1 AEROGRID_MEASURE_LOADED=0 \

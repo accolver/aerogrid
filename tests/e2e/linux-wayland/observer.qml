@@ -33,7 +33,8 @@ Item {
             }
             const screen = KWin.Workspace.screens[0].geometry
             console.log("AG-FRAMES:" + JSON.stringify({
-                instance: instance, seq: ++seq, windows: windows, area: [screen.x, screen.y, screen.width, screen.height]
+                instance: instance, seq: ++seq, windows: windows, screens: KWin.Workspace.screens.length,
+                area: [screen.x, screen.y, screen.width, screen.height]
             }))
         }
     }

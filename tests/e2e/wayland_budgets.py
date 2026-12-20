@@ -508,11 +508,15 @@ def journal_matches(journal, pid, previous, name, handles, *, exact, service):
     if exact and name == "1" and not service:
         generation += len(handles)
     current = journal["wal_seq"]
-    if service and (journal["daemon_pid"] != pid or type(current) is not int or current < previous):
+    entries = journal["entries"]
+    if service and (type(journal["daemon_pid"]) is not int or journal["daemon_pid"] != pid
+                    or type(current) is not int or current < previous
+                    or not isinstance(entries, list)
+                    or any(not isinstance(e, dict) or type(e.get("handle")) is not int
+                           or type(e.get("pid")) is not int for e in entries)):
         raise RuntimeError("KWin journal identity or generation changed")
     if exact and journal["daemon_pid"] == pid and current > generation:
         raise RuntimeError(f"unexpected wal_seq {current}, expected {generation}")
-    entries = journal["entries"]
     return (journal["daemon_pid"] == pid and (current == generation if exact else current >= generation)
             and len(entries) == len(expected)
             and {(e["handle"], e["pid"]) for e in entries} == expected
@@ -577,7 +581,12 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
         while time.monotonic() < deadline:
             if manager.poll() is not None or any(client.poll() is not None for client in clients):
                 raise RuntimeError("lost daemon or fixture")
-            journal = json.loads((work / "recovery.json").read_bytes())
+            raw = (work / "recovery.json").read_bytes()
+            if service:
+                from loaded_timings import unique
+                journal = json.loads(raw, object_pairs_hook=unique)
+            else:
+                journal = json.loads(raw)
             if journal_matches(journal, manager.pid, wal_seq, name, handles,
                                exact=exact_wal_seq, service=bool(service)):
                 wal_seq = journal["wal_seq"]

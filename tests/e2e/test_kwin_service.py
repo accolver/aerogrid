@@ -74,6 +74,14 @@ class Registration(unittest.TestCase):
         observed.expected = expected
         observed.record(*press)
         observed.check()
+        for _ in range(199):
+            observed.expected = expected
+            observed.record(*press)
+        observed.check()
+        observed.expected = expected
+        observed.record(*press)
+        self.assertTrue(observed.failed)
+        self.assertEqual(observed.count, 200)
         for event in (press, (":1.3", *press[1:]), (*press[:4], "(ssu)", press[5]),
                       (*press[:5], (APP, "other", 0))):
             signals = Signals()
@@ -106,7 +114,7 @@ class Observer(unittest.TestCase):
         self.frames.original = {"uuid": self.window}
 
     def row(self, seq, instance="first", **window):
-        return b"qml: AG-FRAMES:" + json.dumps(dict(instance=instance, seq=seq, area=[0, 0, 8016, 800],
+        return b"qml: AG-FRAMES:" + json.dumps(dict(instance=instance, seq=seq, screens=1, area=[0, 0, 8016, 800],
                                                   windows=[dict(self.window, **window)])).encode() + b"\n"
 
     def test_fence_fragment_and_intermediate_mismatch(self):
@@ -124,7 +132,8 @@ class Observer(unittest.TestCase):
         settle(self.frames, fence, self.frames.original, False, [], [], time.monotonic() + 1)
 
     def test_reject_hidden_gap_restart_or_identity_change(self):
-        for middle in (self.row(1), self.row(3), self.row(2, "replacement"), self.row(2, pid=24),
+        for middle in (self.row(2).replace(b'"screens": 1', b'"screens": 2'),
+                       self.row(1), self.row(3), self.row(2, "replacement"), self.row(2, pid=24),
                        b"AG-FRAMES:bad\n", b"x" * 65537):
             self.path.write_bytes(self.row(1) + middle + self.row(3))
             cursor = Frames(self.path)
@@ -145,6 +154,16 @@ class Observer(unittest.TestCase):
 
 
 class Journal(unittest.TestCase):
+    def test_malformed_service_journal(self):
+        for pid, target, entries in (
+            (42, "1", {}), (42, "1", ""), (42.0, "1", []),
+            (42, "2", [dict(handle=True, pid=53, hide_method="WaylandMinimize")]),
+            (42, "2", [dict(handle=1, pid=53.0, hide_method="WaylandMinimize")]),
+        ):
+            with self.subTest(entries=entries, pid=pid), self.assertRaises(RuntimeError):
+                journal_matches(dict(daemon_pid=pid, wal_seq=2, entries=entries),
+                                42, 2 if target == "1" else 1, target, {(1, 53)}, exact=True, service=True)
+
     def test_pre_receipt_recurrence(self):
         handles = {(i, 500 + i % 15) for i in range(1, 51)}
         entries = [dict(handle=h, pid=p, hide_method="WaylandMinimize") for h, p in handles]

@@ -87,6 +87,7 @@ class Frames:
                     raise RuntimeError("malformed KWin report") from error
                 if (not isinstance(data, dict) or not isinstance(data.get("instance"), str)
                         or not data["instance"] or data.get("area") != [0, 0, 8016, 800]
+                        or type(data.get("screens")) is not int or data["screens"] != 1
                         or type(data.get("seq")) is not int or not isinstance(data.get("windows"), list)
                         or data["seq"] != (self.last["seq"] + 1 if self.last else 1)
                         or (self.last and data["instance"] != self.last["instance"])):
@@ -171,12 +172,12 @@ class Signals:
     def closed(self, *_):
         self.failed = True
 
-    def pressed(self, _, sender, path, interface, member, body):
-        self.record(sender, path, interface, member, body.get_type_string(), body.unpack())
-
     def record(self, sender, path, interface, member, signature, body):
+        if self.count >= 200:
+            self.failed = True
+            return
         self.count += 1
-        if (self.count > 200 or signature != "(ssx)"
+        if (signature != "(ssx)"
                 or (sender, path, interface, member, *body[:2]) != self.expected):
             self.failed = True
         self.expected = None
@@ -188,31 +189,55 @@ class Signals:
 
 class Service:
     def __init__(self, work):
-        from gi.repository import Gio, GLib
-
         self.work = work
         self.pid = int(os.environ["AEROGRID_SHELL_PID"])
         private_kwin(work, self.pid)
         self.frames = Frames(work / "shell.log")
         if not self.frames.latest():
             raise RuntimeError("no KWin observer")
+        self.connect()
+
+    def connect(self):
+        import atexit
+        from gi.repository import Gio, GLib
+
         self.Gio, self.GLib = Gio, GLib
-        self.conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        flags = Gio.DBusConnectionFlags
+        self.conn = Gio.DBusConnection.new_for_address_sync(
+            os.environ["DBUS_SESSION_BUS_ADDRESS"],
+            flags.AUTHENTICATION_CLIENT | flags.MESSAGE_BUS_CONNECTION, None, None)
         self.signals = Signals()
         self.conn.set_exit_on_close(False)
         self.conn.connect("closed", self.signals.closed)
-        # Install checked match rules: a silently failed AddMatch would hide owner churn.
+        # Fold signals directly on Gio's reader thread. Nothing accumulates on
+        # the default context during idle or IPC, and replies fence prior input.
+        token = self.conn.add_filter(self.observe)
+        atexit.register(self.conn.remove_filter, token)
         for name in SERVICES:
-            self.conn.signal_subscribe(BUS, BUS, "NameOwnerChanged", BUS_PATH, name,
-                                       Gio.DBusSignalFlags.NO_MATCH_RULE, self.signals.closed)
             self.bus("AddMatch", f"type='signal',sender='{BUS}',path='{BUS_PATH}',"
                      f"interface='{BUS}',member='NameOwnerChanged',arg0='{name}'", "()")
-        self.conn.signal_subscribe(None, COMPONENT, "globalShortcutPressed", None, None,
-                                   Gio.DBusSignalFlags.NO_MATCH_RULE, self.signals.pressed)
         self.bus("AddMatch", f"type='signal',interface='{COMPONENT}',member='globalShortcutPressed'", "()")
         self.owners = self.resolve()
         self.owner = self.owners[1]
         self.pinned = None
+
+    def observe(self, _connection, message, incoming, *_):
+        if not incoming or message.get_message_type() != self.Gio.DBusMessageType.SIGNAL:
+            return message
+        try:
+            sender, path = message.get_sender(), message.get_path()
+            interface, member = message.get_interface(), message.get_member()
+            if (sender, path, interface, member) == (BUS, BUS_PATH, BUS, "NameOwnerChanged"):
+                self.signals.closed()
+            elif (interface, member) == (COMPONENT, "globalShortcutPressed"):
+                body = message.get_body()
+                if body.get_type_string() != "(ssx)":
+                    self.signals.closed()
+                else:
+                    self.signals.record(sender, path, interface, member, "(ssx)", body.unpack())
+        except Exception:
+            self.signals.closed()
+        return None  # Private connection; no further signal consumers.
 
     def call(self, dest, path, interface, method, sig, args, reply):
         result = self.conn.call_sync(dest, path, interface, method, self.GLib.Variant(sig, args),
@@ -234,12 +259,6 @@ class Service:
         # The bus replies follow earlier signals on this same connection.
         if self.resolve() != self.owners:
             raise RuntimeError("KWin bus owners changed")
-        context = self.GLib.MainContext.default()
-        for _ in range(256):
-            if not context.iteration(False):
-                break
-        else:
-            raise RuntimeError("KWin observation overflow")
         if self.conn.is_closed():
             raise RuntimeError("KWin bus disconnected")
         self.signals.check()
