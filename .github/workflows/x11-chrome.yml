@@ -10,11 +10,18 @@ on:
       - 'crates/aero-classify/src/x11.rs'
       - 'crates/aero-daemon/src/wal.rs'
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Chrome smoke or up to five full Xvfb suites (stop on failure)
+        type: choice
+        default: chrome
+        options: [chrome, x11-default, x11-all-features]
 
 permissions: {}
 
 jobs:
   chrome:
+    if: github.event_name != 'workflow_dispatch' || !inputs.suite || inputs.suite == 'chrome'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -59,3 +66,28 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 1
         run: /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_properties.py
+
+  x11-wal:
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'x11-default' || inputs.suite == 'x11-all-features')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      RUSTFLAGS: "-D warnings"
+      AEROGRID_X11_WAL_TIMINGS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - run: bash .github/scripts/install-ubuntu-packages.sh xvfb x11-xserver-utils dbus
+      - run: python3 -B -m unittest discover -s .github/scripts -p test_x11_wal.py
+      - name: Repeat the debug X11 suite with normal libtest concurrency
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          git rev-parse HEAD
+          python3 -Bu .github/scripts/x11_wal.py "$SUITE"
