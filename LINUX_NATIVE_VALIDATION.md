@@ -4,7 +4,7 @@ Release status: **blocked**. See [Linux release gates](LINUX_TODO.md).
 All local desktops below are disposable. Never use these commands to replace
 an active user's WM. No physical display or session settings were changed.
 
-## Linux recovery and performance evidence (2026-12-19)
+## Linux recovery and performance evidence (2026-12-20)
 
 These revisions are separate candidates. No single build has passed every
 release gate.
@@ -17,18 +17,24 @@ release gate.
   record. The disconnect timer restored exactly one target after
   3,000,125–3,000,175 µs without changing the visible control. The test
   rejected a 1,200 ms timer. Before #116, the same journal assertion failed
-  on Shell 46 and 48.
+  on Shell 46 and 48. The [hosted Shell 46 run](https://github.com/accolver/aerogrid/actions/runs/50591779952/job/156107080957)
+  passed with 3,000,324 µs grace, one restoration and no control mutations.
 - **KWin 6.3.6:** [#177 at `08cfea7`](https://github.com/accolver/aerogrid/issues/177#issuecomment-7881760024)
   failed. Before rename, sequence 2 still had one entry but the pending
   sequence 3 was empty. After rename, a new inode held zero entries while
   KWin still owned the minimized target. The timer later restored the target
   with the original flags and no visible-control changes. This confirms
-  premature journal removal even though recovery succeeded.
+  premature journal removal even though recovery succeeded. With the
+  [receipt fix at `07cc18f`](https://github.com/accolver/aerogrid/issues/177#issuecomment-7882463247),
+  both crash probes retained the original inode and sole entry. The 50-window
+  run measured 1.44/1.47 ms CLI p95 for hide/show. The newer base `2bd50b5`
+  reproduced both failures before the fix was ported.
 - **X11:** [Ubuntu on `f266fab`](https://github.com/accolver/aerogrid/actions/runs/50589350783/job/156099618466)
   failed two of 27 Xvfb cases on a branch without #79. Churn turn 4 and
   fullscreen collision both left the intended hidden client visible.
   Sequences 17 and 11 each contained the matching lifetime-marked entry,
-  unlike the earlier empty-journal reports.
+  unlike the earlier empty-journal reports. The [unchanged retry](https://github.com/accolver/aerogrid/actions/runs/50589350783/job/156106874719)
+  passed without identifying the cause.
 
 ### Restore confirmation and ownership
 
@@ -44,8 +50,29 @@ the timeout handling in #182 with native refusal reporting. Shell 48.7
 retained the journal through partial shutdown and failed D-Bus recovery in
 three trials. A successful retry restored the remaining window. GTK and Qt
 crash recovery, 19 bridge tests and 12 Rust 1.85 transport/shutdown tests
-passed. Outstanding checks include [shutdown writer ordering](https://github.com/accolver/aerogrid/issues/183)
-and [D-Bus task lifetime](https://github.com/accolver/aerogrid/issues/184).
+passed. Both this branch and [bounded D-Bus fallback `8351153`](https://github.com/accolver/aerogrid/pull/190)
+passed all 23 hosted checks each. Client cancellation cannot retract an
+already delivered recovery request.
+
+[Shutdown barrier `8a9d004`](https://github.com/accolver/aerogrid/pull/194)
+passed ten journal tests, including a late rename after a timed-out hide.
+An empty KWin reply previously removed that late publication. Removal now
+requires the same daemon PID, sequence and entries. This disk check still
+needs #177's per-window native release evidence. [Tray and runtime `c5a1872`](https://github.com/accolver/aerogrid/pull/195)
+was tested on the earlier barrier `c1a632a`. With a reload FIFO held open,
+GNOME 48.7 and KWin 6.3.6 restored both clients and exited. A successor
+authenticated on the same socket, hid both clients and restored them.
+
+### Input and tray observations
+
+- [GNOME 46 gesture failure](https://github.com/accolver/aerogrid/issues/139#issuecomment-7882547451):
+  eight pre-cleanup samples showed the pointer at (322, 60), mode 0, no
+  window owner and no button press. Hiding Overview before allocation on
+  Shell 48.7 reproduced that signature. The hosted ordering is unproven.
+- [Plasma 6.3.6](https://github.com/accolver/aerogrid/issues/168#issuecomment-7882509103):
+  the sender of a real panel click on an inert test item matched the
+  `org.kde.plasmashell` owner, distinct from the watcher. This establishes
+  the observed sender, not authorization after host replacement.
 
 ### Integrated checks and latency
 
