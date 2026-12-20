@@ -597,7 +597,7 @@ async fn held_recovery(stream: &mut zbus::MessageStream) -> zbus::Message {
     }
 }
 
-async fn wait_for_client_exit(shell: &Connection, call: &zbus::Message) {
+async fn wait_for_client_exit(shell: &zbus::Connection, call: &zbus::Message) {
     let dbus = zbus::fdo::DBusProxy::new(shell).await.unwrap();
     let sender = call.header().sender().unwrap().to_owned();
     tokio::time::timeout(Duration::from_secs(2), async {
