@@ -46,7 +46,25 @@ All eight `browser_properties.py` checks passed on `66e5a0b` with
 titles, startup timeouts, cleanup, renderer identification and failure snapshots.
 The [sandboxed VSCodium run](https://github.com/accolver/aerogrid/actions/runs/50598893423/job/156129098910)
 on `78c0696` passed both remaps and the journal identity check. The watchdog
-restored both 1920×1080 frames. The original #185 timeout did not recur.
+restored both 1920×1080 frames. The [independent PR job](https://github.com/accolver/aerogrid/actions/runs/50598868849/job/156129021544)
+passed the same checks. Neither run reproduced the original #185 timeout.
+
+### Debian service opt-in
+
+The [Debian package at `66e5a0b`](https://github.com/accolver/aerogrid/issues/82)
+was built with `dpkg-buildpackage -d -us -uc -b` and debhelper 13.24.2
+(compat 13). Package SHA-256:
+`c39d02bdd4500d2b3b8bf9186bf0b47498ac1c5dc8dd3499752305247af34fb2`.
+The pre-fix control enabled the service globally. Eight disposable-root
+cases passed: fresh install, untouched upgrade, and enabled and disabled
+upgrades for legacy, per-user and global configurations. Prior packages
+were unit-only fixtures with generated maintainer scripts.
+
+In a networkless QEMU guest with Linux 6.12.117, systemd 257.13, private
+D-Bus and Xvfb, the fresh install was disabled globally and per user and
+had never started. Explicit `enable --now` started the packaged daemon;
+the CLI returned `main` with zero service restarts. `disable --now` left
+the unit inactive and disabled. Physical login remains a separate check.
 
 ### Restore confirmation and ownership
 
