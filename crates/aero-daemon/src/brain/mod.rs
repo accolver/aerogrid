@@ -1197,7 +1197,7 @@ impl DaemonBrain {
         self.after_startup_dispatched = true;
         self.lane2_tx_queue.push_back(QueuedTransaction {
             hotkey_at: None,
-            gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
+            gnome_epoch: None,
             origin: TransactionOrigin::Internal,
             shell: self.config.after_startup_command.clone(),
             anchor_window: None,
@@ -1392,7 +1392,7 @@ impl DaemonBrain {
 
         self.lane2_tx_queue.push_back(QueuedTransaction {
             hotkey_at: None,
-            gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
+            gnome_epoch: None,
             origin: TransactionOrigin::Ipc {
                 request_id,
                 read_only: effective_ro,
@@ -1760,9 +1760,7 @@ impl DaemonBrain {
         let gnome_epoch = self
             .loaded
             .as_ref()
-            .map_or(crate::loaded::HotkeyEpoch::Unchecked, |probe| {
-                probe.capture_hotkey_epoch(self.gnome_retries.epoch)
-            });
+            .and_then(|probe| probe.capture_hotkey_epoch(self.gnome_retries.epoch));
         self.lane2_tx_queue.push_back(QueuedTransaction {
             hotkey_at: Some(at),
             gnome_epoch,
@@ -3079,7 +3077,7 @@ impl DaemonBrain {
                 {
                     self.lane2_tx_queue.push_back(QueuedTransaction {
                         hotkey_at: None,
-                        gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
+                        gnome_epoch: None,
                         origin: TransactionOrigin::Internal,
                         shell: self.config.on_focused_monitor_changed.clone(),
                         anchor_window: None,
@@ -3090,7 +3088,7 @@ impl DaemonBrain {
                 {
                     self.lane2_tx_queue.push_back(QueuedTransaction {
                         hotkey_at: None,
-                        gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
+                        gnome_epoch: None,
                         origin: TransactionOrigin::Internal,
                         shell: self.config.on_focus_changed.clone(),
                         anchor_window: None,
@@ -3312,7 +3310,7 @@ impl DaemonBrain {
             {
                 self.lane2_tx_queue.push_back(QueuedTransaction {
                     hotkey_at: None,
-                    gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
+                    gnome_epoch: None,
                     origin: TransactionOrigin::Internal,
                     shell: self.config.on_focused_monitor_changed.clone(),
                     anchor_window: None,
@@ -3322,7 +3320,7 @@ impl DaemonBrain {
             if prev_focus != new_focus && !matches!(self.config.on_focus_changed, Shell::Empty) {
                 self.lane2_tx_queue.push_back(QueuedTransaction {
                     hotkey_at: None,
-                    gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
+                    gnome_epoch: None,
                     origin: TransactionOrigin::Internal,
                     shell: self.config.on_focus_changed.clone(),
                     anchor_window: None,
@@ -3623,7 +3621,7 @@ impl DaemonBrain {
     fn enqueue_internal_cmd(&mut self, cmd: CmdArgs) {
         self.lane2_tx_queue.push_back(QueuedTransaction {
             hotkey_at: None,
-            gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
+            gnome_epoch: None,
             origin: TransactionOrigin::Internal,
             shell: Shell::Cmd(cmd),
             anchor_window: None,
@@ -3731,7 +3729,7 @@ impl DaemonBrain {
     fn queue_activation(&mut self, wid: WindowId, lifetime: Option<[u32; 4]>) {
         self.lane2_tx_queue.push_back(QueuedTransaction {
             hotkey_at: None,
-            gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
+            gnome_epoch: None,
             origin: TransactionOrigin::InternalActivate(wid, lifetime),
             shell: Shell::Empty,
             anchor_window: Some(wid),
@@ -3786,7 +3784,7 @@ impl DaemonBrain {
         if !matches!(self.config.on_mode_changed, Shell::Empty) {
             self.lane2_tx_queue.push_back(QueuedTransaction {
                 hotkey_at: None,
-                gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
+                gnome_epoch: None,
                 origin: TransactionOrigin::Internal,
                 shell: self.config.on_mode_changed.clone(),
                 anchor_window: None,
@@ -4337,7 +4335,7 @@ impl DaemonBrain {
         for shell in to_run {
             self.lane2_tx_queue.push_back(QueuedTransaction {
                 hotkey_at: None,
-                gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
+                gnome_epoch: None,
                 origin: TransactionOrigin::WindowDetected { window_id: wid },
                 shell,
                 anchor_window: Some(wid),

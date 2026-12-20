@@ -464,7 +464,7 @@ fn continuation_and_overflow_do_not_replace_first_entry() {
     };
     let tx = QueuedTransaction {
         hotkey_at: Some(aero_platform::SimInstant(17)),
-        gnome_epoch: crate::loaded::HotkeyEpoch::Unchecked,
+        gnome_epoch: None,
         origin: TransactionOrigin::Hotkey {
             binding_id: 1,
             mode: "main".into(),

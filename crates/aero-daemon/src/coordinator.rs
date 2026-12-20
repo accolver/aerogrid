@@ -31,6 +31,49 @@ struct ActiveGnomeDispatch {
     counts: crate::loaded::DispatchCounts,
 }
 
+impl ActiveGnomeDispatch {
+    fn observe(
+        active: Option<&Self>,
+        admit: impl Fn() -> bool,
+        dispatch: impl FnOnce(&dyn Fn() -> bool) -> bool,
+        current: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(active) = active else {
+            return dispatch(&admit);
+        };
+        // The backend borrows the callback only for this synchronous call.
+        let witness = std::cell::Cell::new(None);
+        let accepted = dispatch(&|| {
+            let ok = admit();
+            witness.set(Some(ok));
+            ok
+        });
+        let end = Instant::now();
+        let current = current();
+        let admit = crate::loaded::AdmitState {
+            called: witness.get().is_some(),
+            ok: witness.get() == Some(true),
+        };
+        active
+            .slot
+            .finish_return(active.counts, admit, accepted, current, end);
+        accepted
+    }
+}
+
+#[test]
+fn disabled_dispatch_observer_forwards_admission_without_sampling_authority() {
+    for allowed in [true, false] {
+        let result = ActiveGnomeDispatch::observe(
+            None,
+            || allowed,
+            |admit| admit(),
+            || panic!("disabled probe read return authority"),
+        );
+        assert_eq!(result, allowed);
+    }
+}
+
 enum StageGnomeDispatch {
     None,
     Show(ActiveGnomeDispatch),
@@ -1014,30 +1057,15 @@ impl PlanCoordinator {
                 return false;
             }
             let generations: Vec<_> = ops.iter().map(|op| (op.handle, op.tx_gen)).collect();
-            let admit_called = AtomicBool::new(false);
-            let admit_ok = AtomicBool::new(false);
-            let accepted =
-                self.backend
-                    .dispatch_gnome_show(epoch, plan.plan_id, ops, restore_only, &|| {
-                        let ok = self.admit_gnome(plan.plan_id, epoch, &generations, true);
-                        if show_dispatch.is_some() {
-                            admit_called.store(true, Ordering::Relaxed);
-                            admit_ok.store(ok, Ordering::Relaxed);
-                        }
-                        ok
-                    });
-            if let Some(active) = show_dispatch {
-                let end = Instant::now();
-                let current = self.current_plan(plan.plan_id);
-                let admit = crate::loaded::AdmitState {
-                    called: admit_called.load(Ordering::Relaxed),
-                    ok: admit_ok.load(Ordering::Relaxed),
-                };
-                active
-                    .slot
-                    .finish_return(active.counts, admit, accepted, current, end);
-            }
-            return accepted;
+            return ActiveGnomeDispatch::observe(
+                show_dispatch,
+                || self.admit_gnome(plan.plan_id, epoch, &generations, true),
+                |admit| {
+                    self.backend
+                        .dispatch_gnome_show(epoch, plan.plan_id, ops, restore_only, admit)
+                },
+                || self.current_plan(plan.plan_id),
+            );
         }
         self.backend.dispatch_show_with_lifetimes(
             plan.plan_id,
@@ -1127,6 +1155,8 @@ impl PlanCoordinator {
     ) {
         let gnome = plan_state.gnome_epoch.is_some();
         let has_hides = !plan_state.plan.hides.is_empty();
+        // A superseded GNOME writer can still publish. Await its WAL verdict
+        // and compensate any unadmitted hide under stage_lock before the next plan.
         let superseded = !gnome && self.superseded(plan_state.plan.plan_id);
         let trace = wal_future.as_ref().and_then(|job| job.trace.clone());
         let sample = wal_future.as_ref().and_then(|job| job.sample.clone());
@@ -1450,29 +1480,15 @@ impl PlanCoordinator {
             return true;
         }
         let generations: Vec<_> = hides.iter().map(|op| (op.handle, op.tx_gen)).collect();
-        let admit_called = AtomicBool::new(false);
-        let admit_ok = AtomicBool::new(false);
-        let admitted = self
-            .backend
-            .dispatch_gnome_hide(epoch, plan_id, hides, focus, &|| {
-                let ok = self.admit_gnome(plan_id, epoch, &generations, false);
-                if hide_dispatch.is_some() {
-                    admit_called.store(true, Ordering::Relaxed);
-                    admit_ok.store(ok, Ordering::Relaxed);
-                }
-                ok
-            });
-        if let Some(active) = hide_dispatch {
-            let end = Instant::now();
-            let still_current = self.current_plan(plan_id);
-            let admit = crate::loaded::AdmitState {
-                called: admit_called.load(Ordering::Relaxed),
-                ok: admit_ok.load(Ordering::Relaxed),
-            };
-            active
-                .slot
-                .finish_return(active.counts, admit, admitted, still_current, end);
-        }
+        let admitted = ActiveGnomeDispatch::observe(
+            hide_dispatch,
+            || self.admit_gnome(plan_id, epoch, &generations, false),
+            |admit| {
+                self.backend
+                    .dispatch_gnome_hide(epoch, plan_id, hides, focus, admit)
+            },
+            || self.current_plan(plan_id),
+        );
         if !admitted && !generations.is_empty() && self.current_plan(plan_id) {
             outcomes.push(ApplyOutcome::GnomeHideRejected {
                 plan_id,

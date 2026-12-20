@@ -22,13 +22,9 @@ const ATTEMPTS: usize = 2048;
 #[cfg(any(target_os = "linux", test))]
 const DISPATCHES: usize = 256;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum HotkeyEpoch {
-    #[default]
-    Unchecked,
-    Valid(u64),
-    Invalid,
-}
+// Only the chord probe requires an epoch. A missing value is invalid there
+// and ignored elsewhere, so no separate discriminator is needed in the queue.
+pub(crate) type HotkeyEpoch = Option<std::num::NonZeroU64>;
 
 #[derive(Serialize)]
 struct Transaction {
@@ -103,18 +99,10 @@ impl Actor {
     }
 
     pub(crate) fn capture_hotkey_epoch(&self, brain_epoch: Option<u64>) -> HotkeyEpoch {
-        if !self.gnome_chords {
-            return HotkeyEpoch::Unchecked;
+        if !self.gnome_chords || self.pending_hellos > 0 || self.intake_epoch != brain_epoch {
+            return None;
         }
-        if self.pending_hellos > 0 {
-            return HotkeyEpoch::Invalid;
-        }
-        match (self.intake_epoch, brain_epoch) {
-            (Some(intake), Some(brain)) if intake != 0 && intake == brain => {
-                HotkeyEpoch::Valid(intake)
-            }
-            _ => HotkeyEpoch::Invalid,
-        }
+        brain_epoch.and_then(std::num::NonZeroU64::new)
     }
 
     fn note_hotkey_epoch(&mut self, epoch: u64) {
@@ -163,9 +151,9 @@ impl Actor {
             }
             if origin == "hotkey" {
                 match queued.gnome_epoch {
-                    HotkeyEpoch::Valid(ep) if ep != 0 && self.pending_hellos == 0 => {
-                        self.active_enqueue_epoch = Some(ep);
-                        self.note_hotkey_epoch(ep);
+                    Some(ep) if self.pending_hellos == 0 => {
+                        self.active_enqueue_epoch = Some(ep.get());
+                        self.note_hotkey_epoch(ep.get());
                     }
                     _ => {
                         self.invalid.store(true, Ordering::Release);
