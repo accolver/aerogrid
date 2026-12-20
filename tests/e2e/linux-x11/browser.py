@@ -746,10 +746,13 @@ alt-shift-2 = 'move-node-to-workspace 2'
                 return None
             try:
                 token = prop(tab, lifetime_key)
-                if (len(token) == 4 and token not in (marker, control)
-                        and prop(tab, "_NET_WM_PID") == [first.pid] and title(tab) == new_title
-                        and sorted(map(frame, windows)) == [(i * 640, 0, 640, 1080) for i in range(3)]
-                        and focused(tab)):
+                if not (len(token) == 4 and token not in (marker, control)
+                        and prop(tab, "_NET_WM_PID") == [first.pid] and title(tab) == new_title):
+                    return None
+                if fixture and tab != source:
+                    return None
+                frames = list(map(frame, (a, b, tab))) if fixture else sorted(map(frame, windows))
+                if frames == [(i * 640, 0, 640, 1080) for i in range(3)] and focused(tab):
                     return tab, token
             except (error.BadWindow, error.BadDrawable):
                 # A temporary drag surface can disappear during discovery.
@@ -770,8 +773,6 @@ alt-shift-2 = 'move-node-to-workspace 2'
         print("detached XID", tab.id, "frames", sorted(map(frame, (a, b, tab))))
         if detached() != (tab, token):
             raise RuntimeError("detached client changed before next gesture")
-        if fixture and (source != tab or sorted((a, b, tab), key=frame) != [a, b, tab]):
-            raise RuntimeError("independent detached source replaced or misplaced")
         return tab, token
 
     def merge_trace(tab):

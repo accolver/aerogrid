@@ -36,31 +36,45 @@ class IndependentDesktop(unittest.TestCase):
             client = display.Display()
             stack.callback(client.close)
             root = client.screen().root
-            tab = root.create_window(0, 576, 640, 1080, 0, X.CopyFromParent,
+            tab = root.create_window(0, 576, 500, 700, 0, X.CopyFromParent,
                                      event_mask=X.ButtonPressMask | X.ButtonReleaseMask)
+            other = root.create_window(0, 0, 100, 100, 0, X.CopyFromParent)
             protocols = client.intern_atom("WM_PROTOCOLS")
             ping = client.intern_atom("_NET_WM_PING")
-            tab.change_property(protocols, Xatom.ATOM, 32, [ping])
+            active = client.intern_atom("_NET_ACTIVE_WINDOW")
+            tab.change_property(client.intern_atom("_GTK_FRAME_EXTENTS"), Xatom.CARDINAL,
+                                32, [3, 4, 5, 6])
             tab.map()
-            tab.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+            other.map()
+            other.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+            root.change_property(active, Xatom.WINDOW, 32, [other.id])
             client.sync()
             source = x.create_resource_object("window", tab.id)
+            with self.assertRaisesRegex(RuntimeError, "lacks _NET_WM_PING"):
+                desktop.position_released(source)
+            tab.change_property(protocols, Xatom.ATOM, 32, [ping])
+            client.sync()
 
             def next_event():
                 if not client.pending_events() and not select.select([client], [], [], 2)[0]:
                     self.fail("missing X11 event")
                 return client.next_event()
 
-            def reply():
-                self.assertEqual(next_event().type, X.ButtonPress)
-                self.assertEqual(next_event().type, X.ButtonRelease)
+            def reply(valid):
                 request = next_event()
                 self.assertEqual((request.window, request.client_type), (tab, protocols))
+                self.assertEqual(request.data[0], 32)
                 data = list(request.data[1])
                 self.assertEqual((data[0], data[2]), (ping, tab.id))
+                self.assertEqual(data[3:], [0, 0])
                 self.assertNotEqual(data[1], X.CurrentTime)
-                # The client's last configure must precede fixture placement.
-                tab.configure(x=0, y=576)
+                before = tab.get_geometry()
+                self.assertEqual((before.x, before.y), (0, 576))
+                if valid:
+                    # The client's last configure must precede fixture placement.
+                    tab.configure(x=1, y=576)
+                else:
+                    data[2] = other.id
                 root.send_event(event.ClientMessage(window=root, client_type=protocols,
                                                     data=(32, data)),
                                 event_mask=X.SubstructureNotifyMask | X.SubstructureRedirectMask)
@@ -73,13 +87,25 @@ class IndependentDesktop(unittest.TestCase):
                 desktop.position_released(source)
             xtest.fake_input(x, X.ButtonRelease, 1)
             x.sync()
+            self.assertEqual(next_event().type, X.ButtonPress)
+            self.assertEqual(next_event().type, X.ButtonRelease)
             with ThreadPoolExecutor(max_workers=1) as pool:
-                responder = pool.submit(reply)
-                desktop.position_released(source)
-                responder.result()
+                for valid in (False, True):
+                    responder = pool.submit(reply, valid)
+                    try:
+                        if valid:
+                            desktop.position_released(source)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "timeout: independent release"):
+                                desktop.position_released(source)
+                    finally:
+                        responder.result()
+                    self.assertEqual(root.get_attributes().all_event_masks, 0)
+                    self.assertEqual(x.pending_events(), 0)
             bounds = tab.get_geometry()
-            self.assertEqual((bounds.x, bounds.y, bounds.width, bounds.height), (1280, 0, 640, 1080))
-            self.assertEqual(client.get_input_focus().focus, tab)
+            self.assertEqual((bounds.x, bounds.y, bounds.width, bounds.height), (1277, -5, 500, 700))
+            self.assertEqual(client.get_input_focus().focus, other)
+            self.assertEqual(property_snapshot(root, active), [other.id])
 
     def test_native_request_is_observed_without_a_move(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:

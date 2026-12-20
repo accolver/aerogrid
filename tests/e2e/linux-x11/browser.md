@@ -340,11 +340,12 @@ geometry and focus during setup, including when the real detached document
 appears during extraction. [Chrome 158 at `6d7e655`](https://github.com/accolver/aerogrid/actions/runs/50621090664/job/156198691051)
 kept restoring the source to (0,576) at the final held pointer (419,597).
 The caption control timed out during setup, before any drag-back.
-The fixture now sizes the source while held but leaves its origin alone
-at the last sample. After release it waits up to one second for the source's
+The fixture places the source once on discovery while held, then checks
+size without correcting its origin. After release it waits up to one second for the source's
 [X11 ping reply](https://github.com/chromium/chromium/blob/158.0.8127.88/ui/ozone/platform/x11/x11_window.cc#L2427-L2432)
 then sets its position once, without resizing or refocusing. This orders
-the request behind the release on X11, not behind animation completion.
+the request behind the release on X11, not behind move-loop teardown or
+animation completion. Later browser geometry changes can still fail verification.
 The barrier cost is logged and included in release-to-press time; a slow
 reply can move a nominally early press outside the transition. There is
 no extra settling interval. The original three samples must show the stable A/B/source

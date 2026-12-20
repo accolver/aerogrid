@@ -115,28 +115,39 @@ class StaticDesktop:
             raise RuntimeError("detached source lacks _NET_WM_PING")
         clock = atom("_X11_FIXTURE_TIME")
         deadline = time.monotonic() + 1
+        gone = error.CatchError(error.BadWindow)
 
         def receive(matches):
             self.x.flush()
-            while (remaining := deadline - time.monotonic()) > 0:
-                if self.x.pending_events():
+            while True:
+                for _ in range(self.x.pending_events()):
                     item = self.x.next_event()
+                    if item.type == X.DestroyNotify and item.window == tab:
+                        raise RuntimeError("source destroyed during release")
                     if matches(item):
                         return item
-                elif not select.select([self.x], [], [], remaining)[0]:
+                if gone.get_error():
+                    raise RuntimeError("source vanished during release")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([self.x], [], [], remaining)[0]:
                     break
             raise RuntimeError("timeout: independent release barrier")
 
         self.root.change_attributes(event_mask=X.SubstructureNotifyMask | X.PropertyChangeMask)
         try:
             self.root.change_property(clock, Xatom.CARDINAL, 32, [tab.id])
-            stamp = receive(lambda e: e.type == X.PropertyNotify and e.atom == clock).time
+            stamp = receive(lambda e: e.type == X.PropertyNotify and e.window == self.root
+                            and e.atom == clock and e.state == X.PropertyNewValue).time
             data = [ping, stamp, tab.id, 0, 0]
-            tab.send_event(event.ClientMessage(window=tab, client_type=protocols, data=(32, data)))
+            tab.send_event(event.ClientMessage(window=tab, client_type=protocols, data=(32, data)),
+                           onerror=gone)
             receive(lambda e: e.type == X.ClientMessage and e.window == self.root
                     and e.client_type == protocols and e.data[0] == 32 and list(e.data[1]) == data)
         finally:
             self.root.change_attributes(event_mask=0)
+            self.x.sync()
+            for _ in range(self.x.pending_events()):
+                self.x.next_event()
         left, _, top, _ = self.prop(tab, "_GTK_FRAME_EXTENTS") or [0] * 4
         tab.configure(x=1280 - left, y=-top)
         self.x.sync()
