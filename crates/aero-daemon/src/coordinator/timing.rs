@@ -57,6 +57,8 @@ impl History {
         };
         let snapshot = recent.clone();
         drop(recent);
+        // One monotonic origin for this snapshot, even after ring eviction.
+        let mut origin = None;
         for t in snapshot {
             let Some(start) = t.submitted.get() else {
                 continue;
@@ -72,7 +74,12 @@ impl History {
             let rename = t.disk.rename.get().map(us);
             let locked = t.disk.locked.get().map(us);
             let queue = t.worker.get().map(us);
-            let _ = write!(out, "\n{label}: plan={} seq={}", t.plan, t.seq);
+            let _ = write!(out, "\n{label}: plan={}", t.plan);
+            if handle.is_none() {
+                let submitted = start.duration_since(*origin.get_or_insert(*start));
+                let _ = write!(out, " submitted_us={}", submitted.as_micros());
+            }
+            let _ = write!(out, " seq={}", t.seq);
             if let Some(handle) = handle {
                 let _ = write!(out, " in_first32={}", t.targets.contains(&handle));
             }
