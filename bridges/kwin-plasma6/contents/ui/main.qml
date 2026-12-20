@@ -1047,10 +1047,11 @@ Item {
         }
         const script = root.lifetime;
         const floor = root.snapshotFloor;
+        const epoch = root.daemonEpoch;
         const cmds = Array.isArray(env.commands) ? env.commands : [];
         for (let i = 0; i < cmds.length; i++) {
             root.executeCommand(cmds[i]);
-            if (!script.live || floor !== root.snapshotFloor) return;
+            if (!script.live || floor !== root.snapshotFloor || epoch !== root.daemonEpoch) return;
         }
         if (root.pendingEvents.length > 0) {
             root.flushEvents();
@@ -1262,6 +1263,7 @@ Item {
                 }
                 if (newest) {
                     const current = () => script.live && focusFloor === root.snapshotFloor
+                        && epoch === root.daemonEpoch
                         && fence === root.focusFence && root.wmActive
                         && focus.focus_gen === root.latestFocusGen
                         && (targetId === null || (listener && listener.live && target

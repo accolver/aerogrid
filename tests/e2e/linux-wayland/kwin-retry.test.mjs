@@ -129,6 +129,23 @@ test('KWin new epoch during minimize cannot certify the old hide', () => {
     assert.equal(events.some(e => e.type === 'WindowHidden' || e.restored_hide), false);
 });
 
+test('KWin epoch replacement during a setter fences sibling commands and deferred focus', () => {
+    const {root, track, workspace, events, later} = minimizeFixture();
+    const a = track('a'), b = track('b');
+    track('c');
+    a.afterWrite = () => root.handlePollEnvelope({daemon_epoch: 2, commands: []});
+    root.handlePollEnvelope({daemon_epoch: 1, commands: [
+        {type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 1}],
+            focus: {internal_id: 'c', focus_gen: 1}},
+        {type: 'HideAndFocus', hides: [{internal_id: 'b', tx_gen: 1}]},
+    ]});
+    later.forEach(fn => fn());
+    assert.equal(root.daemonEpoch, 2);
+    assert.equal(b.minimized, false);
+    assert.equal(workspace.activeWindow, null);
+    assert.equal(events.some(e => e.type === 'WindowHidden' || e.type === 'FocusApplied'), false);
+});
+
 test('KWin repair retries skip flags without consuming user minimization', () => {
     const {root, track, hide, show, events} = minimizeFixture();
     const a = track('a');
