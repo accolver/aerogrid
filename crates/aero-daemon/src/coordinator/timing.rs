@@ -20,7 +20,7 @@ fn in_flight_scheduler_sample_is_not_a_zero_delta() {
     let _ = attempt.disk.rename.set(Instant::now());
     let _ = attempt.disk.result.set((Instant::now(), true));
     history
-        .0
+        .recent
         .lock()
         .unwrap_or_else(|e| panic!("{e}"))
         .push_back(attempt);
@@ -32,7 +32,10 @@ fn in_flight_scheduler_sample_is_not_a_zero_delta() {
 }
 
 #[derive(Default)]
-pub(super) struct History(Mutex<VecDeque<Arc<Attempt>>>);
+pub(super) struct History {
+    recent: Mutex<VecDeque<Arc<Attempt>>>,
+    gnome: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Attempt {
@@ -49,14 +52,25 @@ pub(super) struct Attempt {
 }
 
 impl History {
+    pub fn gnome() -> Self {
+        Self {
+            gnome: true,
+            ..Self::default()
+        }
+    }
+
     pub fn begin(&self, plan: &DesiredLayoutPlan) -> Option<Arc<Attempt>> {
         let attempt = Arc::new(Attempt {
             plan: plan.plan_id,
             seq: plan.wal_seq,
+            disk: WalPublication {
+                gnome: self.gnome.then(Default::default),
+                ..WalPublication::default()
+            },
             targets: plan.hides.iter().take(32).map(|e| e.handle).collect(),
             ..Attempt::default()
         });
-        let mut recent = self.0.lock().ok()?;
+        let mut recent = self.recent.lock().ok()?;
         if recent.len() == HISTORY {
             recent.pop_front();
         }
@@ -72,7 +86,7 @@ impl History {
         } else {
             "gnome_wal_us"
         };
-        let Ok(recent) = self.0.try_lock() else {
+        let Ok(recent) = self.recent.try_lock() else {
             let _ = write!(out, "\n{label}: busy");
             return;
         };
@@ -95,6 +109,14 @@ impl History {
             let sample = t.disk.scheduler.get().and_then(OnceLock::get);
             let renamed = t.disk.result.get().map(|(at, ok)| (us(at), ok));
             let rename = t.disk.rename.get().map(us);
+            let preparation = t.disk.gnome.as_ref().map(|p| {
+                let closed = p.closed.get().map(us);
+                let write_done = p.write_done.get().map(us);
+                let opened = p.opened.get().map(us);
+                let encoded = p.encoded.get().map(us);
+                let dir_ready = p.dir_ready.get().map(us);
+                (dir_ready, encoded, opened, write_done, closed)
+            });
             let locked = t.disk.locked.get().map(us);
             let queue = t.worker.get().map(us);
             let _ = write!(out, "\n{label}: plan={}", t.plan);
@@ -109,9 +131,16 @@ impl History {
                     let _ = write!(out, " reused={reused}");
                 }
             }
+            let _ = write!(out, " queue={queue:?} locked={locked:?}");
+            if let Some((dir_ready, encoded, opened, write_done, closed)) = preparation {
+                let _ = write!(
+                    out,
+                    " dir_ready={dir_ready:?} encoded={encoded:?} opened={opened:?} write_done={write_done:?} closed={closed:?}"
+                );
+            }
             let _ = write!(
                 out,
-                " queue={queue:?} locked={locked:?} rename={rename:?} renamed={renamed:?} returned={returned:?} wait={wait:?} verdict={verdict:?} hide_dispatch={dispatch:?}"
+                " rename={rename:?} renamed={renamed:?} returned={returned:?} wait={wait:?} verdict={verdict:?} hide_dispatch={dispatch:?}"
             );
             #[cfg(all(target_os = "linux", debug_assertions))]
             if let Some(report) = sample {

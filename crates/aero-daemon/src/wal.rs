@@ -255,10 +255,20 @@ pub fn is_linux_pid_alive(pid: u32) -> bool {
 pub struct WalPublication {
     pub(crate) reused: OnceLock<bool>,
     pub(crate) locked: OnceLock<Instant>,
+    pub(crate) gnome: Option<GnomePreparation>,
     pub(crate) rename: OnceLock<Instant>,
     pub(crate) result: OnceLock<(Instant, bool)>,
     #[cfg(all(target_os = "linux", debug_assertions))]
     pub(crate) scheduler: OnceLock<OnceLock<scheduler::Report>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GnomePreparation {
+    pub dir_ready: OnceLock<Instant>,
+    pub encoded: OnceLock<Instant>,
+    pub opened: OnceLock<Instant>,
+    pub write_done: OnceLock<Instant>,
+    pub closed: OnceLock<Instant>,
 }
 
 /// Abstraction over the 2-phase WAL writer so L4 tests can inject deterministic write/timeout faults
@@ -535,9 +545,16 @@ impl DiskWalWriter {
             ));
         };
         ensure_private_dir(parent)?;
+        let preparation = trace.and_then(|t| t.gnome.as_ref());
+        if let Some(p) = preparation {
+            let _ = p.dir_ready.set(Instant::now());
+        }
 
         let bytes = serde_json::to_vec(doc)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if let Some(p) = preparation {
+            let _ = p.encoded.set(Instant::now());
+        }
         let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
         let file_name = self
             .path
@@ -555,8 +572,17 @@ impl DiskWalWriter {
         }
         // Only clean up a temporary file we successfully created.
         let mut file = opts.open(&tmp_path)?;
+        if let Some(p) = preparation {
+            let _ = p.opened.set(Instant::now());
+        }
         let write_result = file.write_all(&bytes).and_then(|()| file.flush());
+        if let Some(p) = preparation {
+            let _ = p.write_done.set(Instant::now());
+        }
         drop(file);
+        if let Some(p) = preparation {
+            let _ = p.closed.set(Instant::now());
+        }
 
         if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp_path);

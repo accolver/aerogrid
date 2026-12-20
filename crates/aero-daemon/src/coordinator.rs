@@ -303,6 +303,12 @@ impl PlanCoordinator {
         self
     }
 
+    #[must_use]
+    pub fn with_gnome_wal_timings(mut self) -> Self {
+        self.timings = Some(timing::History::gnome());
+        self
+    }
+
     pub(crate) fn append_wal_timings(&self, handle: PlatformWindowHandle, out: &mut String) {
         if let Some(history) = &self.timings {
             history.append(Some(handle), out);
