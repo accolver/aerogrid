@@ -416,12 +416,58 @@ async fn kwin_exhausted_storage_retry_needs_a_new_hide_intent() {
         s.brain.expire_deadlines(s.clock.advance_ms(600));
         s.command(&["workspace", "3"]);
         s.enqueue().await;
-        assert!(s.wal.recorded_writes().is_empty());
+        assert_eq!(s.wal.recorded_writes().len(), 0);
         s.command(&["workspace", "1"]);
         s.enqueue().await;
         s.command(&["workspace", "2"]);
         s.enqueue().await;
         s.check_hidden(true);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn kwin_successor_carries_a_queued_storage_retry() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        s.dispatch().await;
+        s.command(&["workspace", "2"]);
+        s.fail_hide().await;
+        s.brain.expire_deadlines(s.clock.advance_ms(100));
+        s.feedback(1, json!([{"type":"WindowCreated","window":window("peer", 555)}])).await;
+        s.check_hidden(true);
+        s.next_poll().await;
+        assert!(s.last.commands.iter().any(|cmd| matches!(cmd,
+            KWinCommand::HideAndFocus { hides, .. } if hides.iter().any(|h| h.internal_id == "silent"))));
+        assert_eq!(s.wal.recorded_writes().len(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn kwin_cancelled_first_hide_does_not_reposition_visible_client_on_disable() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        s.dispatch().await;
+        s.command(&["workspace", "2"]);
+        s.command(&["workspace", "1"]);
+        let show = s.dispatch().await.remove(0);
+        assert_eq!(s.wal.recorded_writes().len(), 0);
+        s.feedback(
+            1,
+            json!([{"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":show.tx_gen,"observed_rect":show.target_rect}]),
+        )
+        .await;
+        s.command(&["enable", "off"]);
+        assert!(matches!(
+            s.brain.take_pending_coordinator_ops().as_slice(),
+            [PendingCoordinatorOp::PruneAllHidden { .. }]
+        ));
     })
     .await
     .unwrap();

@@ -397,6 +397,14 @@ impl PlanCoordinator {
         })
     }
 
+    pub(crate) fn kwin_hide_staged(&self, handle: PlatformWindowHandle, generation: u64) -> bool {
+        self.hidden_entries.lock().is_ok_and(|g| {
+            g.get(&handle)
+                .and_then(|t| t.pending_hide)
+                .is_some_and(|(tx_gen, _)| tx_gen == generation)
+        })
+    }
+
     pub(crate) fn pending_kwin_hide(
         &self,
         handle: PlatformWindowHandle,

@@ -1841,6 +1841,7 @@ impl DaemonBrain {
             } => {
                 self.advance_now(at);
                 let tol = self.tolerance_for_handle(Some(handle));
+                self.retire_provisional_kwin_show(handle, tx_gen);
                 self.confirm_kwin_geometry(handle, tx_gen, rect, tol);
             }
             PlatformEvent::ApplyOutcome { outcome, at } => {
@@ -3480,7 +3481,7 @@ impl DaemonBrain {
     }
 
     fn reduce_apply_outcome(&mut self, outcome: ApplyOutcome, at: SimInstant) {
-        self.confirm_corner_show(&outcome);
+        self.handle_show_readback(&outcome);
         match outcome {
             ApplyOutcome::WindowGone { handle, tx_gen }
                 if self.async_kde() && self.kwin_generation.get(&handle) != Some(&tx_gen) => {}
@@ -5327,7 +5328,19 @@ impl DaemonBrain {
         }
     }
 
-    fn confirm_corner_show(&mut self, outcome: &ApplyOutcome) {
+    fn retire_provisional_kwin_show(&mut self, handle: PlatformWindowHandle, tx_gen: u64) {
+        // The offered show staged after the earlier hide. If that hide was
+        // canceled, no release token exists. Never prune on geometry alone.
+        if self.kwin_generation.get(&handle) == Some(&tx_gen)
+            && self.pending_native_shows.get(&handle) == Some(&(tx_gen, self.topology_epoch))
+            && self.coordinator.kwin_receipts()
+            && self.coordinator.kwin_identity(handle).is_none()
+        {
+            self.pending_native_shows.remove(&handle);
+        }
+    }
+
+    fn handle_show_readback(&mut self, outcome: &ApplyOutcome) {
         let (ApplyOutcome::Applied {
             handle,
             tx_gen,
@@ -5348,6 +5361,8 @@ impl DaemonBrain {
                 tx_gen,
                 crate::coordinator::ShowEvidence::Corner(observed),
             );
+        } else {
+            self.retire_provisional_kwin_show(handle, tx_gen);
         }
     }
 
@@ -5511,9 +5526,20 @@ impl DaemonBrain {
                 WindowPlacement::Tiling { .. } | WindowPlacement::Floating { .. }
             ) || (wm_manages_native_fs
                 && matches!(win.placement(), WindowPlacement::NativeFullscreen { .. })))
-                && (!self.hidden_handles.contains(&handle) || self.mac_parks.contains_key(&handle))
                 && !win.is_pending_native_transition()
             {
+                let already_hidden = self.hidden_handles.contains(&handle);
+                let carry_kwin = already_hidden
+                    && self.coordinator.kwin_receipts()
+                    && self
+                        .kwin_generation
+                        .get(&handle)
+                        .is_some_and(|&generation| {
+                            !self.coordinator.kwin_hide_staged(handle, generation)
+                        });
+                if already_hidden && !carry_kwin && !self.mac_parks.contains_key(&handle) {
+                    continue;
+                }
                 if self.x11_handoffs.outstanding.contains_key(&handle) {
                     if let Some(&token) = self.x11_lifetimes.get(&handle) {
                         self.x11_handoffs.blocked_hides.insert(handle, token);
@@ -5530,9 +5556,9 @@ impl DaemonBrain {
                     continue;
                 }
                 if let Some(deadline) = self.kwin_wal_retries.get(&handle)
-                    && (!retry_hide
-                        || self.world.is_lock_frozen()
-                        || deadline.is_none_or(|at| self.now < at))
+                    && (self.world.is_lock_frozen()
+                        || (!carry_kwin
+                            && (!retry_hide || deadline.is_none_or(|at| self.now < at))))
                 {
                     continue;
                 }
@@ -5663,6 +5689,12 @@ impl DaemonBrain {
                     parked_size: park_size,
                     taskbar_removed: hide_method == HideMethod::Win32Cloak,
                 };
+                if carry_kwin {
+                    // Only ride along with a successor that would otherwise
+                    // supersede this queued hide, never start a plan for it.
+                    diff.retry_parks.push((op, entry));
+                    continue;
+                }
                 if let Some(p) = prior {
                     if p.op.topology_epoch == self.topology_epoch
                         && p.op.park_position == park_pos
