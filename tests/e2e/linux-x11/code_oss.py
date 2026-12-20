@@ -55,7 +55,7 @@ def stop(process):
 
 
 def daemon_env(cli):
-    return dict(os.environ, AEROGRID_X11_WAL_TIMINGS="1") if cli else None
+    return dict(os.environ, AEROGRID_X11_WAL_TIMINGS="1", AEROGRID_X11_WAL_SCHED="1") if cli else None
 
 
 def transitions(wal, wm, targets, cli, sock, *, timeout=30):

@@ -925,6 +925,7 @@ impl PlanCoordinator {
         now_ms: u64,
     ) -> Vec<ApplyOutcome> {
         self.execute_packet_async(crate::DispatchedPlanPacket {
+            x11_retry: false,
             gnome_epoch: None,
             requires_gnome_hello: false,
             restore_only: false,
@@ -1021,8 +1022,15 @@ impl PlanCoordinator {
         let focus_lifetime = plan.focus_lifetime();
 
         let wal_cancelled = Arc::new(AtomicBool::new(false));
-        let mut wal_future = (has_hides && packet.gnome_epoch.is_none())
-            .then(|| self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled)));
+        let mut wal_future = (has_hides && packet.gnome_epoch.is_none()).then(|| {
+            self.start_wal(
+                &plan,
+                &monitors,
+                now_ms,
+                Arc::clone(&wal_cancelled),
+                packet.x11_retry,
+            )
+        });
 
         if has_shows && !self.dispatch_stage_a(&mut plan, packet.gnome_epoch, packet.restore_only) {
             wal_cancelled.store(true, Ordering::Release);
@@ -1040,7 +1048,8 @@ impl PlanCoordinator {
         }
 
         if has_hides && packet.gnome_epoch.is_some() {
-            wal_future = Some(self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled)));
+            wal_future =
+                Some(self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled), false));
         }
         if has_shows
             && has_hides
@@ -1169,6 +1178,7 @@ impl PlanCoordinator {
         monitors: &[WalMonitorEntry],
         now_ms: u64,
         cancelled: Arc<AtomicBool>,
+        x11_retry: bool,
     ) -> WalJob {
         let doc =
             self.prepare_wal_doc_with_hides(plan.wal_seq, &plan.recovery_entries, monitors, now_ms);
@@ -1189,7 +1199,9 @@ impl PlanCoordinator {
                 finish("cancelled");
                 return Err("WAL commit cancelled after timeout".to_owned());
             }
-            let written = if let Some(t) = &worker {
+            let written = if x11_retry {
+                wal.write_x11_retry(&doc, worker.as_ref().map(|t| &t.disk))
+            } else if let Some(t) = &worker {
                 wal.write_observed(&doc, &t.disk)
             } else {
                 wal.write_wal(&doc)

@@ -253,6 +253,7 @@ pub fn is_linux_pid_alive(pid: u32) -> bool {
 /// Passive phase-one disk milestones. A skipped write has no rename timestamps.
 #[derive(Debug, Default)]
 pub struct WalPublication {
+    pub(crate) reused: OnceLock<bool>,
     pub(crate) locked: OnceLock<Instant>,
     pub(crate) rename: OnceLock<Instant>,
     pub(crate) result: OnceLock<(Instant, bool)>,
@@ -270,8 +271,54 @@ pub trait WalWriter: Send + Sync {
         self.write_wal(doc)
     }
 
+    /// Fresh phase-one authorization for an X11 retry. Writers without
+    /// serialized readback support must publish normally.
+    fn write_x11_retry(&self, doc: &WalDocument, trace: Option<&WalPublication>) -> io::Result<()> {
+        if let Some(t) = trace {
+            let _ = t.reused.set(false);
+            self.write_observed(doc, t)
+        } else {
+            self.write_wal(doc)
+        }
+    }
+
     /// Phase-2 non-blocking follow-up prune AFTER Stage A shows succeed.
     fn prune_wal(&self, doc: &WalDocument) -> io::Result<()>;
+}
+
+#[derive(Debug)]
+struct PublicationState {
+    // A retry can advance the ordering fence without changing the shutdown image.
+    logical_seq: u64,
+    physical_seq: u64,
+    #[cfg(unix)]
+    physical_stamp: Option<(u64, String)>,
+}
+
+impl PublicationState {
+    #[cfg(unix)]
+    fn covers(&self, path: &Path, doc: &WalDocument) -> bool {
+        let Some((time, seal)) = &self.physical_stamp else {
+            return false;
+        };
+        // Reconstruct the exact canonical image, varying only sequence and time.
+        // Check its seal before reading; a different snapshot needs a real write.
+        let mut payload = doc.payload.clone();
+        payload.wal_seq = self.physical_seq;
+        payload.updated_at_ms = *time;
+        let Ok(expected) = WalDocument::seal(payload) else {
+            return false;
+        };
+        if expected.blake3_hex != *seal {
+            return false;
+        }
+        let Ok(bytes) = serde_json::to_vec(&expected) else {
+            return false;
+        };
+        u64::try_from(bytes.len()).is_ok_and(|n| n <= MAX_WAL_FILE_BYTES)
+            && aero_ipc::unix_sec::read_private_file_0600_bounded(path, bytes.len())
+                .is_ok_and(|actual| actual == bytes)
+    }
 }
 
 /// Real page-cache atomic WAL writer (`O_CREAT | O_EXCL` `0600` temp file + atomic `rename`,
@@ -283,9 +330,30 @@ pub trait WalWriter: Send + Sync {
 pub struct DiskWalWriter {
     path: PathBuf,
     temp_seq: AtomicU64,
-    last_written_seq: Mutex<Option<u64>>,
+    publication: Mutex<Option<PublicationState>>,
     #[cfg(all(target_os = "linux", debug_assertions))]
     sample_scheduler: bool,
+    #[cfg(target_os = "linux")]
+    closing: std::sync::atomic::AtomicBool,
+    #[cfg(all(test, target_os = "linux"))]
+    write_gate: Option<WriteGate>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WritePoint {
+    BeforeLock,
+    Staged,
+    Admitted,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Debug)]
+struct WriteGate {
+    point: WritePoint,
+    entered: tokio::sync::Notify,
+    finishing: tokio::sync::Notify,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl DiskWalWriter {
@@ -294,9 +362,18 @@ impl DiskWalWriter {
         Self {
             path,
             temp_seq: AtomicU64::new(1),
-            last_written_seq: Mutex::new(Some(0)),
+            publication: Mutex::new(Some(PublicationState {
+                logical_seq: 0,
+                physical_seq: 0,
+                #[cfg(unix)]
+                physical_stamp: None,
+            })),
             #[cfg(all(target_os = "linux", debug_assertions))]
             sample_scheduler: false,
+            #[cfg(target_os = "linux")]
+            closing: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(test, target_os = "linux"))]
+            write_gate: None,
         }
     }
 
@@ -317,55 +394,140 @@ impl DiskWalWriter {
     /// Off-actor shutdown barrier: reject queued writes and join any rename
     /// already inside the writer lock before releasing the session lock.
     pub fn finish(&self) -> io::Result<()> {
+        self.finish_sequence().map(|_| ())
+    }
+
+    fn finish_sequence(&self) -> io::Result<Option<u64>> {
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(gate) = &self.write_gate {
+            gate.finishing.notify_one();
+        }
         let mut guard = self
-            .last_written_seq
+            .publication
             .lock()
             .map_err(|_| io::Error::other("WAL write lock poisoned"))?;
-        *guard = None;
+        Ok(guard.take().map(|state| state.physical_seq))
+    }
+
+    /// Stop admitting Wayland publications without waiting for disk I/O.
+    /// A rename past the final check still holds the lock; `finish` joins it.
+    #[cfg(target_os = "linux")]
+    pub fn begin_close(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    /// Off-actor under the session lock. `KWin` receipts cover only the exact
+    /// snapshot sent for restoration; GNOME reports all live bridge ownership.
+    /// `Ok(false)` means shutdown completed without proof of a clean journal.
+    #[cfg(target_os = "linux")]
+    pub fn finish_wayland(
+        &self,
+        summary: Option<aero_platform::RestoreSummary>,
+        kde_entries: Option<&[RecoveryEntry]>,
+    ) -> io::Result<bool> {
+        let Some(seq) = self.finish_sequence()? else {
+            return Ok(false);
+        };
+        if !summary.is_some_and(aero_platform::RestoreSummary::all_restored) {
+            return Ok(false);
+        }
+        if let Some(entries) = kde_entries {
+            if seq == 0 {
+                // This writer has no claim on a previous daemon's file.
+                return Ok(entries.is_empty()
+                    && fs::symlink_metadata(self.path())
+                        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound));
+            }
+            let Some(doc) = read_and_verify_wal(self.path()).map_err(io::Error::other)? else {
+                return Ok(false);
+            };
+            if doc.payload.daemon_pid != std::process::id()
+                || doc.payload.wal_seq != seq
+                || doc.payload.entries != entries
+            {
+                return Ok(false);
+            }
+        }
+        remove_wal_if_present(self.path())?;
+        Ok(true)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn pause_write(&self, point: WritePoint) -> io::Result<()> {
+        if let Some(gate) = self.write_gate.as_ref().filter(|g| g.point == point) {
+            gate.entered.notify_one();
+            gate.release
+                .lock()
+                .map_err(|_| io::Error::other("rename gate poisoned"))?
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(io::Error::other)?;
+        }
         Ok(())
     }
 
-    /// Fence late renames before deciding whether this daemon's native
-    /// restoration receipts can authorize removal of the on-disk journal.
-    #[must_use]
-    pub fn finish_matching(&self, entries: &[RecoveryEntry]) -> bool {
-        let Ok(mut guard) = self.last_written_seq.lock() else {
-            return false;
-        };
-        let Some(seq) = guard.take() else {
-            return false;
-        };
-        seq != 0
-            && read_and_verify_wal(&self.path).is_ok_and(|doc| {
-                doc.is_some_and(|doc| {
-                    doc.payload.daemon_pid == std::process::id()
-                        && doc.payload.wal_seq == seq
-                        && doc.payload.entries == entries
-                })
-            })
-    }
-
-    fn write_atomic(&self, doc: &WalDocument) -> io::Result<()> {
-        self.publish(doc, None)
-    }
-
-    fn publish(&self, doc: &WalDocument, trace: Option<&WalPublication>) -> io::Result<()> {
+    fn publish(
+        &self,
+        doc: &WalDocument,
+        trace: Option<&WalPublication>,
+        retry: bool,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.closing.load(Ordering::Acquire) {
+            return Err(io::Error::other("WAL writer closed"));
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        self.pause_write(WritePoint::BeforeLock)?;
         let mut seq_guard = self
-            .last_written_seq
+            .publication
             .lock()
             .map_err(|_| io::Error::other("WAL write lock poisoned"))?;
         if let Some(t) = trace {
             let _ = t.locked.set(Instant::now());
         }
+        // A writer queued behind another publication may have passed the
+        // fast check before shutdown. Don't start new I/O in that case.
+        #[cfg(target_os = "linux")]
+        if self.closing.load(Ordering::Acquire) {
+            return Err(io::Error::other("WAL writer closed"));
+        }
         let last = seq_guard
             .as_mut()
             .ok_or_else(|| io::Error::other("WAL writer closed"))?;
-        if doc.payload.wal_seq < *last {
+        if doc.payload.wal_seq < last.logical_seq {
             // A successful phase 1 authorizes hiding; a successful phase 2
             // releases recovery. Neither is true for a skipped publication.
             return Err(io::Error::other("superseded WAL sequence"));
         }
 
+        if retry {
+            doc.verify().map_err(io::Error::other)?;
+            #[cfg(unix)]
+            if last.covers(&self.path, doc) {
+                #[cfg(target_os = "linux")]
+                if self.closing.load(Ordering::Acquire) {
+                    return Err(io::Error::other("WAL writer closed"));
+                }
+                last.logical_seq = doc.payload.wal_seq;
+                if let Some(t) = trace {
+                    let _ = t.reused.set(true);
+                }
+                return Ok(());
+            }
+            if let Some(t) = trace {
+                let _ = t.reused.set(false);
+            }
+        }
+        self.write_atomic(doc, trace)?;
+        last.logical_seq = doc.payload.wal_seq;
+        last.physical_seq = doc.payload.wal_seq;
+        #[cfg(unix)]
+        {
+            last.physical_stamp = Some((doc.payload.updated_at_ms, doc.blake3_hex.clone()));
+        }
+        Ok(())
+    }
+
+    fn write_atomic(&self, doc: &WalDocument, trace: Option<&WalPublication>) -> io::Result<()> {
         let Some(parent) = self.path.parent() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -401,6 +563,15 @@ impl DiskWalWriter {
             return Err(err);
         }
 
+        #[cfg(all(test, target_os = "linux"))]
+        self.pause_write(WritePoint::Staged)?;
+        #[cfg(target_os = "linux")]
+        if self.closing.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(io::Error::other("WAL writer closed"));
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        self.pause_write(WritePoint::Admitted)?;
         #[cfg(all(target_os = "linux", debug_assertions))]
         let probe = trace.filter(|_| self.sample_scheduler).map(|t| {
             let slot = t.scheduler.get_or_init(OnceLock::new);
@@ -422,22 +593,25 @@ impl DiskWalWriter {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        *last = doc.payload.wal_seq;
         Ok(())
     }
 }
 
 impl WalWriter for DiskWalWriter {
     fn write_wal(&self, doc: &WalDocument) -> io::Result<()> {
-        self.write_atomic(doc)
+        self.publish(doc, None, false)
     }
 
     fn write_observed(&self, doc: &WalDocument, trace: &WalPublication) -> io::Result<()> {
-        self.publish(doc, Some(trace))
+        self.publish(doc, Some(trace), false)
+    }
+
+    fn write_x11_retry(&self, doc: &WalDocument, trace: Option<&WalPublication>) -> io::Result<()> {
+        self.publish(doc, trace, true)
     }
 
     fn prune_wal(&self, doc: &WalDocument) -> io::Result<()> {
-        self.write_atomic(doc)
+        self.publish(doc, None, false)
     }
 }
 
@@ -583,13 +757,16 @@ impl WalWriter for FaultWalWriter {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod retry_tests;
+
 #[cfg(test)]
 mod tests {
     use aero_platform::{HideMethod, PlatformWindowHandle, Point};
 
     use super::*;
 
-    fn sample_payload(seq: u64) -> WalPayload {
+    pub(super) fn sample_payload(seq: u64) -> WalPayload {
         WalPayload {
             schema_version: WAL_SCHEMA_VERSION,
             daemon_pid: 4242,
@@ -660,23 +837,6 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_never_uses_current_receipts_for_prior_or_unmatched_disk_entries() {
-        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        let path = tmp.path().join("state/recovery.json");
-        let mut payload = sample_payload(2);
-        payload.daemon_pid = std::process::id();
-        let doc = WalDocument::seal(payload).unwrap_or_else(|e| panic!("{e}"));
-        let writer = DiskWalWriter::new(path.clone());
-        assert!(writer.write_wal(&doc).is_ok());
-        assert!(!DiskWalWriter::new(path.clone()).finish_matching(&doc.payload.entries));
-        assert!(!writer.finish_matching(&[]));
-        assert!(writer.write_wal(&doc).is_err());
-        let current = DiskWalWriter::new(path);
-        assert!(current.write_wal(&doc).is_ok());
-        assert!(current.finish_matching(&doc.payload.entries));
-    }
-
-    #[test]
     fn shutdown_fences_late_rename_after_successor_takes_lock() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let path = tmp.path().join("state/recovery.json");
@@ -690,6 +850,254 @@ mod tests {
         assert!(outgoing.write_wal(&old).is_err());
         assert!(outgoing.prune_wal(&old).is_err());
         assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(new));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wayland_hide(entry: &RecoveryEntry) -> aero_platform::DesiredLayoutPlan {
+        aero_platform::DesiredLayoutPlan {
+            plan_id: 2,
+            wal_seq: 2,
+            hides: vec![aero_platform::WindowHideOp {
+                handle: entry.handle,
+                tx_gen: 2,
+                topology_epoch: 0,
+                method: entry.hide_method,
+                resize_park: None,
+                park_position: None,
+                restore_rect: entry.restore_rect,
+            }],
+            recovery_entries: vec![entry.clone()],
+            ..Default::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gate_writer(disk: &mut DiskWalWriter, point: WritePoint) -> std::sync::mpsc::SyncSender<()> {
+        let (release, rx) = std::sync::mpsc::sync_channel(1);
+        disk.write_gate = Some(WriteGate {
+            point,
+            entered: tokio::sync::Notify::new(),
+            finishing: tokio::sync::Notify::new(),
+            release: Mutex::new(rx),
+        });
+        release
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn wayland_shutdown_joins_timed_out_publication() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use aero_config::TargetProfile;
+        use aero_platform::mock::MockPlatformBackend;
+        use aero_platform::{ApplyOutcome, RestoreSummary, SimClock};
+
+        use crate::{PlanCoordinator, PlanCoordinatorConfig};
+
+        for (point, confirmed, profile) in [
+            (WritePoint::Staged, false, TargetProfile::LinuxGnome),
+            (WritePoint::Admitted, false, TargetProfile::LinuxGnome),
+            (WritePoint::Admitted, true, TargetProfile::LinuxGnome),
+            (WritePoint::Admitted, true, TargetProfile::LinuxKde),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("state/recovery.json");
+            let mut disk = DiskWalWriter::new(path.clone());
+            disk.write_wal(&WalDocument::seal(sample_payload(1))?)?;
+            let original = fs::read(&path)?;
+            let release = gate_writer(&mut disk, point);
+            let disk = Arc::new(disk);
+            let backend = Arc::new(MockPlatformBackend::new(profile.default_capabilities()));
+            let config = PlanCoordinatorConfig::default();
+            let timeout = config.wal_timeout + Duration::from_millis(1);
+            let coordinator = Arc::new(PlanCoordinator::new(backend.clone(), disk.clone(), config));
+            let mut entry = sample_payload(2).entries.remove(0);
+            entry.hide_method = HideMethod::WaylandMinimize;
+            entry.parked_corner_pos = None;
+            let clock = SimClock::new(0);
+            let start = clock.advance_ms(123);
+            let mut task = tokio::spawn(coordinator.clone().execute_plan_async(
+                wayland_hide(&entry),
+                vec![],
+                start.0 / 1_000,
+            ));
+            let gate = disk.write_gate.as_ref().ok_or("missing gate")?;
+            tokio::select! {
+                () = gate.entered.notified() => {}
+                result = &mut task => panic!("plan ended before rename: {result:?}"),
+            }
+            let now = clock.advance_ms(timeout.as_millis().try_into()?);
+            tokio::time::advance(Duration::from_micros(
+                now.saturating_duration_since_us(start),
+            ))
+            .await;
+            assert!(matches!(task.await?.as_slice(),
+                [ApplyOutcome::WalFailed { wal_seq: 2, reason, .. }] if reason.contains("bounded timeout")));
+            assert!(!backend.is_hidden(entry.handle));
+            disk.begin_close();
+            coordinator.wait_in_flight_idle().await;
+            assert_eq!(coordinator.current_recovery_entries(), []);
+            let staged = fs::read(
+                path.with_file_name(format!(".recovery.json.tmp.{}.2", std::process::id())),
+            )?;
+            let doc: WalDocument = serde_json::from_slice(&staged)?;
+            doc.verify()?;
+            assert_eq!(doc.payload.updated_at_ms, 123);
+            assert_eq!(doc.payload.entries, [entry]);
+            let outgoing = disk.clone();
+            let summary = RestoreSummary {
+                restored: usize::from(profile == TargetProfile::LinuxGnome),
+                failed: usize::from(!confirmed),
+            };
+            let snapshot = coordinator.current_recovery_entries();
+            let mut finish = tokio::task::spawn_blocking(move || {
+                let kde = (profile == TargetProfile::LinuxKde).then_some(snapshot.as_slice());
+                outgoing.finish_wayland(Some(summary), kde)
+            });
+            tokio::select! {
+                () = gate.finishing.notified() => {}
+                result = &mut finish => panic!("shutdown skipped finish: {result:?}"),
+            }
+            assert!(!finish.is_finished());
+            assert_eq!(fs::read(&path)?, original);
+            release.send(())?;
+            let removed = confirmed && profile == TargetProfile::LinuxGnome;
+            assert_eq!(finish.await??, removed);
+            if removed {
+                assert!(!path.try_exists()?);
+                DiskWalWriter::new(path.clone())
+                    .write_wal(&WalDocument::seal(sample_payload(1))?)?;
+            }
+            let expected = if point == WritePoint::Admitted && !removed {
+                staged
+            } else {
+                original
+            };
+            let stale = WalDocument::seal(sample_payload(3))?;
+            assert!(disk.write_wal(&stale).is_err());
+            assert!(disk.prune_wal(&stale).is_err());
+            assert_eq!(fs::read(&path)?, expected);
+            assert_eq!(
+                fs::read_dir(path.parent().ok_or("missing parent")?)?.count(),
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wayland_close_rejects_queued_prune_before_disk_io()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let mut disk = DiskWalWriter::new(state.join("recovery.json"));
+        let release = gate_writer(&mut disk, WritePoint::BeforeLock);
+        let disk = std::sync::Arc::new(disk);
+        let queued = disk.clone();
+        let doc = WalDocument::seal(sample_payload(1))?;
+        let mut task = tokio::task::spawn_blocking(move || queued.prune_wal(&doc));
+        let gate = disk.write_gate.as_ref().ok_or("missing gate")?;
+        tokio::select! {
+            () = gate.entered.notified() => {}
+            result = &mut task => panic!("prune did not queue: {result:?}"),
+        }
+        disk.begin_close();
+        release.send(())?;
+        assert!(task.await?.is_err());
+        assert!(!state.try_exists()?);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kwin_idle_shutdown_distinguishes_absence_from_unclaimed_journal() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("recovery.json");
+        let summary = Some(aero_platform::RestoreSummary::default());
+        let finish = || DiskWalWriter::new(path.clone()).finish_wayland(summary, Some(&[]));
+        assert!(finish()?);
+        fs::write(&path, b"unclaimed")?;
+        assert!(!finish()?);
+        assert_eq!(fs::read(&path)?, b"unclaimed");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kwin_shutdown_only_removes_matching_publication() -> Result<(), Box<dyn std::error::Error>> {
+        for case in [
+            "match",
+            "pid",
+            "seq",
+            "entries",
+            "prior",
+            "read-only",
+            "failed",
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let disk = DiskWalWriter::new(tmp.path().join("state/recovery.json"));
+            let mut payload = sample_payload(1);
+            payload.daemon_pid = std::process::id();
+            let snapshot = payload.entries.clone();
+            disk.write_wal(&WalDocument::seal(payload.clone())?)?;
+            let mut summary = Some(aero_platform::RestoreSummary {
+                restored: 1,
+                failed: 0,
+            });
+            match case {
+                "pid" => payload.daemon_pid ^= 1,
+                "seq" => payload.wal_seq += 1,
+                "entries" => payload.entries[0].pid += 1,
+                "read-only" => summary = None,
+                "failed" => {
+                    summary = Some(aero_platform::RestoreSummary {
+                        restored: 0,
+                        failed: 1,
+                    });
+                }
+                _ => {}
+            }
+            let other = DiskWalWriter::new(disk.path().to_owned());
+            other.write_wal(&WalDocument::seal(payload)?)?;
+            let before = fs::read(disk.path())?;
+            let fresh = DiskWalWriter::new(disk.path().to_owned());
+            let writer = if case == "prior" { &fresh } else { &disk };
+            writer.begin_close();
+            assert_eq!(
+                writer.finish_wayland(summary, Some(&snapshot))?,
+                case == "match",
+                "{case}"
+            );
+            if case == "match" {
+                assert!(!disk.path().try_exists()?);
+            } else {
+                assert_eq!(fs::read(disk.path())?, before, "{case}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_poisoned_writer_never_authorizes_removal() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let disk = DiskWalWriter::new(tmp.path().join("state/recovery.json"));
+        disk.write_wal(&WalDocument::seal(sample_payload(1))?)?;
+        let original = fs::read(disk.path())?;
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = disk.publication.lock();
+            panic!("interrupted writer");
+        });
+        assert!(
+            disk.finish_wayland(Some(aero_platform::RestoreSummary::default()), Some(&[]))
+                .is_err()
+        );
+        assert_eq!(fs::read(disk.path())?, original);
+        Ok(())
     }
 
     #[test]

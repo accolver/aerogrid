@@ -26,7 +26,7 @@ SCHED = (
     rf"(?:switches=unavailable|voluntary={NUMBER} involuntary={NUMBER}))"
 )
 TIMING = (
-    rf"x11_wal_us: plan={NUMBER} seq={NUMBER} in_first32={BOOL} queue={STAMP} "
+    rf"x11_wal_us: plan={NUMBER} seq={NUMBER} in_first32={BOOL}(?: reused={BOOL})? queue={STAMP} "
     rf"locked={STAMP} rename={STAMP} renamed={result(BOOL)} returned={WRITER} "
     rf"wait={STAMP} verdict={VERDICT} hide_dispatch={STAMP}(?:{SCHED})?"
     r'(?=$|"(?=, |\]|$))'
@@ -44,9 +44,12 @@ EVIDENCE = re.compile(
     re.MULTILINE,
 )
 PASS = re.compile(
-    r"test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored; 0 measured; "
+    r"test result: ok\. ([0-9]+) passed; 0 failed; ([01]) ignored; 0 measured; "
     r"0 filtered out; finished in [0-9]+(?:\.[0-9]+)?s"
 )
+LOCK_FIXTURE = ('test runtime_lock_test::blocked_reload_daemon ... ignored, v0.5.0 L5 #191: '
+                'started by the disposable blocked-reload compositor fixture')
+DAEMON = re.compile(r'unittests src/main\.rs \((?:[^()]+/)?aerospaced-[0-9a-f]+\)')
 
 
 def evidence(output):
@@ -64,15 +67,28 @@ def x11_summary(output, workspace):
     # Keep them ordered so another binary's success cannot fill a missing result.
     blocks = re.split(r"(?m)^ *Running ", output)[1:] if workspace else [output]
     found = []
+    fixture_seen = False
     for block in blocks:
         lines = block.splitlines()
         summaries = [s for s in lines if s.startswith("test result:")]
         if len(summaries) != 1 or not (passed := PASS.fullmatch(summaries[0])):
             return None
+        ignored = int(passed[2])
+        ignored_rows = [s for s in lines if s.startswith("test ") and " ... ignored" in s]
+        if len(ignored_rows) != ignored:
+            return None
+        if ignored:
+            # #191 launches this entry point only inside a disposable compositor.
+            if (not workspace or fixture_seen or not DAEMON.fullmatch(lines[0])
+                    or ignored_rows != [LOCK_FIXTURE]):
+                return None
+            fixture_seen = True
         if workspace:
             counts = [s for s in lines if re.fullmatch(r"running [0-9]+ tests?", s)]
-            if (len(counts) != 1 or counts[0].split()[1] != passed[1]
-                    or lines.index(counts[0]) > lines.index(summaries[0])):
+            if (len(counts) != 1 or counts[0].split()[1] != str(int(passed[1]) + ignored)
+                    or lines.index(counts[0]) > lines.index(summaries[0])
+                    or (ignored and not lines.index(counts[0]) < lines.index(LOCK_FIXTURE)
+                        < lines.index(summaries[0]))):
                 return None
             if not lines[0].startswith("tests/l5_linux_x11_e2e.rs ("):
                 continue

@@ -690,7 +690,8 @@ class RemapDiagnostics(unittest.TestCase):
                       "unmap-failed", "unmapped", "minimized"):
             row = worker.replace("=none", "=" + state)
             self.assertEqual(trace([row, "geometry_fsm: PRIVATE", plan]), [row, plan])
-        for sample in ("x11_wal_us: busy", timing, timing + " sched=incomplete",
+        for sample in ("x11_wal_us: busy", timing, timing.replace(" queue=", " reused=true queue="),
+                       timing + " sched=incomplete",
                        timing + " sched=complete pre_ns=1 post_ns=2 bracket_ns=3 "
                        "schedstat=unavailable switches=unavailable",
                        timing + " sched=complete pre_ns=1 post_ns=2 bracket_ns=3 "
