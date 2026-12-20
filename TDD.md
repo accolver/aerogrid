@@ -127,8 +127,6 @@ Latch Option on the existing AppKit mouse-down event and consume it only for a f
 
 Reject native starts older than the last completed grab. A GNOME reader that still owns its connection epoch on EOF emits `BridgeDragCancelled`; unwind manipulation without a synthetic drop, hiding or destroying windows. A newer grab must survive delayed cancellation of the previous stream.
 
-Wayland bridges pair start/end with an optional positive JS-safe `gesture_id`, increasing per GNOME connection or KWin script. Each transport retains only a high-water mark and active `(handle, id)`. Reject replayed starts and unmatched ends; a newer end fences its delayed start without dropping another active grab. After tagged traffic ignore legacy starts; only an outstanding legacy grab can accept an untagged end. Publish cancel before a superseding start, preserving actual timestamps even when equal. Serialize GNOME reader publication with replacement and EOF. Reconciliation clears active grabs but preserves the watermark until connection/script replacement. Legacy streams retain ordered, untagged brackets.
-
 ## 2. Workspace & Crate Dependency Architecture
 
 ```mermaid
@@ -449,6 +447,14 @@ All **45 upstream commands** (+ aliases `move-through`, `move-workspace-to-displ
 
 ### 6.1 `PlatformBackend` Trait, `BackendCapabilities` & `PlatformError`
 
+For X11, the native lifetime token identifies a recovery/visibility epoch within
+an adoption. `X11Minimized { handle, previous, lifetime, at }` is causal evidence
+of an ownership handoff, not destruction or viewability. Both client and RPC
+minimizes produce it, including successful repeats; emit before the RPC result,
+after releasing the server grab. A timed-out RPC cannot suppress this evidence.
+Carry the existing epoch on shows, hides, focus and native RPCs; no reverse
+acknowledgement is needed.
+
 X11 lifetime evidence (§10.2) travels with creation, destruction and native
 viewability events. `dispatch_show_with_lifetimes`, `dispatch_hide_with_focus_lifetime`,
 `close_with_lifetime` and `set_native_state_with_lifetime` carry the originating marker through
@@ -553,6 +559,21 @@ pub trait PlatformBackend: Send + Sync {
 ```
 
 ### 6.2 2-Lane Brain Actor, Serialized `ShellTransaction` & Non-Blocking `PlanCoordinator`
+
+Accept `X11Minimized` only for the matching previous lifetime. Retire that
+recovery epoch, clear its pending visibility/retry and geometry state, install
+the successor and reduce native minimize without changing `WindowId`. Cancel
+queued internal activations for that client, even on repeated minimizes. Admit
+later X11 MapRequest/pager activations causally (backpressure outside grabs,
+coalesce to one queued activation per live client), preserving enable/read-only
+and lock guards at execution. The following RPC result reports command status;
+it cannot replay a superseded placement. Shutdown and replacement retain their
+existing standalone remap versus takeover distinction.
+Never exceed the 256-entry external admission threshold for an activation.
+At capacity retain a pending bit per live marked window, drain in `WindowId`
+order as slots open, and invalidate stale queued epochs on minimize, disable
+or destruction. A restore remains a pending show across plan supersession
+until matching native viewability, another hide or lifetime retirement.
 
 For marked X11 creations, bypass handle-only closed-window restoration. Stamp
 ordinary, retry and disable plans before dispatch. Fence outstanding disk
@@ -699,6 +720,51 @@ Unify strictly on **`madsmtm/objc2`** (`objc2 0.6`, `block2 0.6`, `dispatch2 0.3
    - Linux `VOLUME_CONTROL` (`aero-backend-linux-common`, wired into X11, GNOME, and KDE): zero-FFI PipeWire/PulseAudio runner invoking `wpctl` (`-l 1.0`, `0.0625+`/`0.0625-`) with automatic `pactl` fallback on `NotFound` OR non-zero exit (Rust-side `0..=100%` clamp), always forcing `LC_ALL=C`/`LANG=C`, unmuting on `Up` / `Set(> 0)`, bounded to `1.0 s` on a dedicated off-worker serial queue (max backlog 8 — never blocking `aero-x11-worker`!).
 
 ### 8.2 Linux X11 Backend (`aero-backend-linux-x11` — 100% AeroSpace Parity)
+
+**Minimize fence (#136).** X events can run before an already submitted layout.
+Prepare a distinct nonzero random token before the grab, verify the current marker under a server grab,
+transfer focus before unmapping, set checked iconic/hidden properties, and
+check actual map state. Unmap only a mapped client, recording the exact echo
+sequence, and verify unmapped. Replace `_AEROGRID_WINDOW_LIFETIME` with a
+checked write and exact readback under that grab. Update tracked state before
+release. Fail closed on unverifiable identity; never acknowledge a partial
+handoff or run old operations after an ambiguous replacement. Reject stale
+Stage A/B and focus independently before mutation; continue siblings and use
+the existing focus fallback before hiding an outgoing focused window. Direct
+disabled/read-only restore keeps the new epoch. No IPC, disk access or event
+delivery under the grab. A lost write acknowledgement is reconciled by exact
+marker readback; if that too fails or the handoff aborts after unmapping,
+quarantine native mutations for that adoption. Never authorize a map from
+uncertain state. Preserve the iconic state of a previously visible client
+without a journal (the user requested minimize); retain the old WAL for a
+workspace-hidden client. Real destruction/re-adoption resolves quarantine.
+Cancel deferred maps (including a 4096-event scan deferral) on minimize and
+withdrawal, even when a synthetic withdrawal predates the adoption boundary.
+Suppress `FocusApplied` on failed native lifetime verification (#146). Park
+focus before hiding the outgoing focused client; otherwise leave focus alone.
+If minimize interrupts the client's native drag, release the pointer and emit
+`BridgeDragCancelled` before grabbing the server, even if verification later
+fails. Never commit the interrupted drop (#149).
+Genuine new MapRequest adoption replaces any previous valid marker
+with a fresh token, unlike startup/takeover adoption. Route maps of existing
+clients by tracked ownership before inspecting mutable window type or struts.
+Ignore fullscreen while minimized, including stale RPC results; only explicit activation may restore.
+Treat recovery retirement completion (or proven token mismatch/absence) as
+positive acknowledgement. Keep bounded retry state until then; a matching
+conflict must still block the entire WAL-dependent hide batch.
+
+**Dependent hides (#155).** While an earlier minimize retirement is pending,
+defer that handle's next hide before staging geometry, ownership or WAL entries.
+Track the current successor token, not a cached hide. Independent siblings
+can still hide. Count overlapping retirements per handle and check both new
+and carried hides. After the last attempt, retain its receipt until success
+or until the coordinator releases its last reference. Dropped work is not an
+acknowledgement: terminal failure only permits a fresh ordinary solve, still
+subject to the exact-token WAL conflict check. Coalesce releases into a timer
+solve, preserving unrelated retry budgets. Revalidate the current successor
+and live layout after thaw; discard obsolete intent on reversal, destruction,
+another minimize or disable. Keep retirement bookkeeping bounded even when
+admission fails.
 On reaching the map verification scan limit, defer rather than discard the
 request. Coalesce by XID, cancel on destruction (even before the adoption
 boundary), and revalidate after the FIFO drains with a fresh server grab.
@@ -722,8 +788,13 @@ Shared `#![forbid(unsafe_code)]` async-configure reconciler (`250 ms` client-com
 #### B. KDE Plasma 6 KWin Bridge (`bridges/kwin-plasma6/`, Plasma 6.0–6.6+)
 - **Pure `X-Plasma-API=declarativescript` (`metadata.json` with nested `KPlugin.Id: "aerospace-rs"`, `contents/ui/main.qml`, `import org.kde.kwin as KWin`):** Uses PascalCase **`KWin.Workspace.*`** and dedicated `KWin.DBusCall` objects (`pollCall`, `pushCall` 16ms frame-coalesced, and serialized `cleanupCall` for 3s disconnect recovery).
   - Enumerate existing windows through the QML list property `KWin.Workspace.windows`. Only the standalone JavaScript recovery script uses `workspace.windowList()`; that method is absent from the declarative wrapper in KWin 6.3.
+  - KWin windows outlive script reloads. Retire each registration on window removal and disconnect its exact signal handlers. On script destruction, invalidate queued callbacks and deferred focus before disconnecting listeners, then restore hidden clients while their window references remain available.
 - **QML-Safe `s -> s` `PollCommands` (`&self` Lock-Free Waiter) & Fresh D-Bus-PID Auth:** `zbus` service `org.aerospace_rs.KWinBridge` declares **all `#[zbus::interface]` methods with `&self`** (short-lived `Arc<Mutex<KWinBridgeState>>`, never held across `.await`, avoiding `zbus` `&mut self` write-lock deadlocks!) and authenticates every call via fresh `GetConnectionUnixUser(sender) == geteuid()` AND `GetConnectionUnixProcessID(sender) == GetConnectionUnixProcessID("org.kde.KWin")` (NixOS-safe & KWin-restart-safe!). Pure QML-native string signatures avoid QV4 `i`/`d` vs `t` and `QDBusArgument` mismatches:
   - `PollCommands(s request_json) -> s response_json` (JSON encodes `bridge_instance_id`, `daemon_epoch`, `last_ack_seq`, `next_seq`, `superseded`, `resync_required`, `commands`), backed by a 256-entry `VecDeque` replay buffer, instant oneshot supersession, and a **12 s** server-side heartbeat ceiling (`<` KWin's 25 s `DBusCall` timeout!).
+    - At admission, cap each acknowledgement at the highest sequence already offered to this script in a non-superseded reply (including resync). Queuing a command does not offer it. A full reconnect resets replay and offers fresh config at a new sequence. Every accepted poll supersedes earlier waiters, even after wakeup or a same-script reconnect. Recheck the poll generation under the replay lock before taking a delayed reply. Publish accepted event batches and reconnect snapshots serially, outside the replay lock.
+    - KWin sends optional `batch_seq` (1 through 2^53−1) per serialized `PushEventBatch`, independent of gesture identity. Retry the identical payload at most three times, keeping later events separate. Within an authenticated script and daemon epoch, acknowledge a retry of the latest accepted sequence without repeating any effects. Reject older sequences and unnumbered batches after opt-in. Gaps are valid after abandoned calls.
+    - A reconnect poll reserves a fresh `batch_floor` from the same counter (0 through 2^53−1). At snapshot capture discard prior queued and retry data; preserve later events and ownership of any outstanding D-Bus call until its callback. Fence all batches through the floor under the publication lock, including never-received calls. Reject missing or non-increasing floors for the same numbered script. A new script ID has its own sequence space. Legacy scripts omitting both fields retain legacy behavior; explicit null is invalid.
+    - Losing a drag boundary or window destruction (2048-event queue eviction, rejected push or exhausted retries) blocks further pushes and requests one numbered snapshot on the next poll cycle. Do not interrupt the existing long poll or retry abandoned actions. Keep pushes blocked through snapshot acceptance; a new loss after capture requires another snapshot. Ordinary command feedback loss must not trigger a reconnect loop.
   - Only a complete monitor/window snapshot can replace the active script. Retire replaced script IDs for the daemon lifetime (1–128 bytes per ID, 4096 replacements, then require daemon restart rather than evicting IDs). Superseded polls return no commands; scripts back off before retrying.
   - `PushEventBatch(s batch_json) -> b` (`1 MiB` payload & `4096` event cap). After caller verification, accept only the current script instance and daemon epoch. Order publication with handshake replacement, never holding the state lock while delivering events or awaiting a poll. The bridge waits for its initial epoch, discards obsolete feedback on daemon replacement and sends a fresh snapshot. A rejected batch is not replayed under a new identity.
 - **Exact Plasma 6 `org.kde.kglobalaccel` `zbus` Contract (Avoids KDE Bug #524700 `SIGABRT`!):**
@@ -801,11 +872,26 @@ The pure classifier consumes a snapshot, never an HWND. The backend bounds UTF-1
 
 ### 10.2 2-Phase WAL 4-Layer Crash-Recovery Architecture (All 4 Backends Covered!)
 
+Client/RPC minimize ends **workspace recovery ownership**, not management.
+Server-side marker replacement (even if its reply is lost) is the commit point:
+before it, the previous WAL remains
+authoritative; after it, even death before Brain delivery or failed journal
+pruning cannot remap the now user-owned iconic client. Serialize explicit
+retirement after prior hides, matching old token, handle, PID/start and WAL
+sequence. Persist before forgetting; use bounded retries on queue pressure or
+transient failure. On exhaustion retain evidence and fail conflicting hides
+closed. Never relabel the old entry with the new token. Preserve each A→B→C
+handoff in causal order; exact previous-token matching also fences reuse.
+Old plans already staging can publish only the invalidated token, and the
+retirement runs behind them. Retry each failed/drop independently with fresh
+WAL sequence numbers and bounded SimClock deadlines, never by replaying a
+minimize or reusing a newer lifetime's ownership.
+
 1. **Layer 1 — 2-Phase Page-Cache Atomic Write-Ahead Log (`recovery.json`):**
    - **X11 replay (§6, §8.2, #46):** PID/start cannot identify a recycled XID. Bind each native adoption to `_AEROGRID_WINDOW_LIFETIME` (four random CARDINAL/32 words, checked write and exact readback). This protects against accidental reuse, not a malicious X client copying the value. Missing or malformed proof never authorizes a hide. Carry the token via `X11WindowCreated`, `X11UnmapMarked` in both operation and WAL, and per-plan show identities through an additive backend dispatch hook. Compare originating, tracked and native tokens under a short RAII server grab before mutation. Never wait for disk, IPC or WAL under that grab. Match show and destroy receipts to the same lifetime; never merge unresolved lifetimes.
    - On live replacement claim WM ownership, then acquire the socket lock and reconcile the old WAL on the WM connection **before** adoption. Never infer ownership of an unrelated iconic window. Verify replay identity through mutation and require checked `VIEWABLE`, including cleanup. A matching marker allows a PID-less survivor. Retire vanished windows or confirmed different lifetimes. Retain ambiguous hidden legacy `X11Unmap` records, missing/malformed evidence and failed mappings. A cached `SelectionClear` result cannot certify late entries it did not verify. Refuse startup with exit 2 if the old journal remains after replay. A private temporary name collision must never unlink the other writer's file.
    - **X11 shutdown and watchdog fence (#35):** Register SIGTERM/SIGINT before serving IPC. Pipe EOF and `s.lock` acquisition do not prove that X has processed the dead WM's disconnect. Only the standalone watchdog waits for root `all_event_masks` to lose `SubstructureRedirect`, outside server grabs, with one 500 ms polling budget for the journal (not a timeout on individual X RPCs). Recheck under each entry grab before mutation. On timeout, query failure or a new redirect, retain unresolved evidence. Never rely on `WM_Sn` alone: a redirect can exist without a selection owner.
-   - **X11 release evidence:** Stage A submission, geometry echoes and bulk cleanup cannot release an `X11Unmap` record. The X worker checks `MapWindow` and queries `VIEWABLE` on the same connection. Match the pending transaction, topology and adopted process identity; serialize release after the original hide and persist before forgetting. A new hide invalidates earlier observations. Renew verification on subsequent shows. Only an ordered end of management (including ICCCM withdrawal) may retire the corresponding lifetime without map evidence. During replay skip already viewable controls and withdrawn windows. PID/start checks cannot distinguish same-process XID reuse across a crash.
+   - **X11 release evidence:** Stage A submission, geometry echoes and bulk cleanup cannot release an `X11Unmap` record. The X worker checks `MapWindow` and queries `VIEWABLE` on the same connection. Match the pending transaction, topology and adopted process identity; serialize release after the original hide and persist before forgetting. A new hide invalidates earlier observations. Renew verification on subsequent shows. Only an ordered end of management (including ICCCM withdrawal) or verified minimize handoff (§8.2) may retire the corresponding lifetime without map evidence. During replay skip already viewable controls and withdrawn windows. PID/start checks cannot distinguish same-process XID reuse across a crash.
    - Paths: macOS `~/Library/Application Support/io.aerospace-rs/recovery.json`; Linux `${XDG_STATE_HOME:-$HOME/.local/state}/aerospace-rs/recovery.json`; Windows `%LOCALAPPDATA%\AeroSpaceRS\s<session-id>\recovery.json` (`FILE_SHARE_READ|DELETE` + bounded rename retry).
    - **2-Phase Lifecycle:** (1) `PlanCoordinator` awaits `< 0.2 ms` page-cache atomic `write` + `rename` WAL **before** dispatching Stage B Hides (fail-safe: aborts hides if WAL fails); (2) after Stage A Show succeeds (including show-only plans & `enable off`), issues a non-blocking follow-up WAL prune removing newly visible windows.
    - **CornerPark evidence:** Queue submission is not completion. Before Stage A record the pending `(handle, tx_gen, topology_epoch)` on the tracked entry. Replace it on subsequent moves and invalidate it on re-hide, destruction or remap. Only prune on matching AX readback fully inside a current work area, rechecking under the serialized coordinator lock; keep ambiguous frames (including straddling displays) for idempotent recovery. Blanket prunes cannot release corner entries. Persist before forgetting. Fresh recovery accepts an applied or clamped write only when the observed frame passes the live, non-parked visibility test. Missing live topology, ambiguous identity or incomplete enumeration must preserve recovery evidence. Refuse startup over unresolved or unreadable recovery data rather than replacing it with a fresh journal.

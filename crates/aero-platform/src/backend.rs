@@ -413,6 +413,14 @@ impl RepeatPermit {
 /// Normalized platform events fed into the Brain actor's Causal & Coalesced queues (TDD.md §6.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlatformEvent {
+    /// Verified X11 ownership transfer. The XID stays managed, but no work
+    /// stamped before this minimize may mutate it or restore it on replay.
+    X11Minimized {
+        handle: PlatformWindowHandle,
+        previous: [u32; 4],
+        lifetime: [u32; 4],
+        at: SimInstant,
+    },
     X11WindowDestroyed {
         handle: PlatformWindowHandle,
         lifetime: [u32; 4],
@@ -517,7 +525,7 @@ pub enum PlatformEvent {
         alt_move_start: Option<Rect>,
         at: SimInstant,
     },
-    /// A compositor lost its input stream. Do not commit an unobserved drop.
+    /// A native grab was cancelled or its input stream lost. Do not commit a drop.
     BridgeDragCancelled {
         at: SimInstant,
     },
