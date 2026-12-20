@@ -184,6 +184,12 @@ This directory provides reproducible headless verification for `aero-backend-lin
    bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_MID_SHOW=before bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_MID_SHOW=live bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_REPLACEMENT=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_MID_SHOW=partial bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_MID_SHOW=partial-before bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_MID_SHOW=no-receipt bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_PRIORITY=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_SHORTCUT=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_OCCUPIED=equal bash tests/e2e/linux-wayland/run-compositor.sh kde
@@ -198,6 +204,45 @@ This directory provides reproducible headless verification for `aero-backend-lin
    UUIDs regain their original frames and flags after daemon death. The `existing`
    scenario maps both windows before enabling the bridge via KWin reconfigure,
    exercising startup enumeration separately from `windowAdded`.
+
+   The `before` and `live` GTK mid-show runs (#35) move one tile to workspace 2
+   and issue `enable off`. Only the private installed QML withholds the owned
+   `ShowAndMove` before native restore while acknowledging poll delivery.
+   `before` requires `cc` and preloads a test rename barrier in the child daemon:
+   if reached, the closed candidate and original single-entry WAL must both
+   survive SIGKILL (`pre-rename`). `live` uses the unmodified writer and checks
+   for a replacement inode with a newer sequence (`post-rename`). An empty
+   published WAL before native restore fails even if disconnect recovery succeeds
+   (#177). If no write occurs within two seconds of observing the withheld show,
+   both modes require the original inode and bytes through recovery. This
+   `no-rename` result verifies retention, not a rename boundary. Both require
+   the actual disconnect timer to restore one target, exact original skip flags,
+   unchanged hidden frame and no native changes to the expanded visible control.
+   The rename barrier is a fault injection, not proof of normal WAL retention.
+
+   The replacement crash run (#35) unloads the script with one hidden tile.
+   After native release, the new script re-hides it. The disposable QML holds
+   the queued `WindowHidden` and the next poll ACK until daemon death. Only
+   then does it resume polling to exercise normal disconnect recovery. The
+   observer checks both releases and uninterrupted expanded sibling visibility.
+   The fresh single-entry WAL is verified at the held cut and through recovery;
+   this run does not measure publication order relative to the native hide.
+
+   `partial` focuses fixture 0, switches to empty workspace 2 to hide both
+   tiles, then returns to 1. The installed bridge withholds fixture 1's owned shows.
+   Fixture 0 must restore normally and send its matching `FrameApplied` in an
+   accepted numbered batch. The test kills the daemon **after publication** of
+   a newer WAL inode containing only fixture 1's original entry. `no-receipt`
+   strips only `restored_hide`, requires the geometry-only batch to be accepted, and requires
+   both entries to survive a two-second observation window despite the native
+   show. Neither mode interposes on rename. Both verify the disconnect timer
+   restores only fixture 1 and preserves the published bytes and visible tile.
+
+   `partial-before` repeats the accepted-receipt case with the private `cc`
+   rename barrier. It requires a closed one-entry temporary file at the next
+   WAL sequence and kills the daemon **before replacement**. Both that candidate
+   and the still-published two-entry original must retain their inodes and bytes
+   through disconnect recovery. A missing rename or unrelated write fails the run.
 
    The opt-in GTK shortcut check (#30) verifies Ctrl+Alt+Shift+9 through
    KGlobalAccel `shortcutKeys` and calls `invokeShortcut` on the private
