@@ -603,6 +603,17 @@ rules:
       - pattern-regex: '"/proc/[^"]*/(?:exe|cmdline|comm)"'
       - pattern-regex: '(?s)"/proc/?"[^;]{0,120}"(?:exe|cmdline|comm)"'
 
+  - id: aerospace.rust.plasma-tray-role
+    languages: [rust]
+    severity: ERROR
+    message: Require the current Plasma owner and UID before dispatching tray actions.
+    paths:
+      include:
+        - "crates/aero-backend-linux-wayland/src/sni_tray.rs"
+    patterns:
+      - pattern-regex: '(?s)\bfn\s+(?:activate|event)\s*\([^{}]*\{.*?\bself\.event_sink\b'
+      - pattern-not-regex: '(?s)\bfn\s+(?:activate|event)\s*\([^{}]*\{(?:(?!self\.event_sink).)*?\bauthorize_plasma\([^;]+\)\.await\?;.*?\bself\.event_sink\b'
+
   - id: aerospace.rust.kde-unsafe-kglobalaccel-flags
     languages: [rust]
     severity: ERROR
