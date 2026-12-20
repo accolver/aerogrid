@@ -1939,6 +1939,16 @@ async fn gnome_two_late_publications_preserve_both_deadlines_without_bridge_prob
     assert!(!trace.contains("private"));
     let lines: Vec<_> = trace.trim().lines().collect();
     assert_eq!(lines.len(), 2);
+    // The fresh solve was submitted after the first deadline. Simulated
+    // retry intervals aren't wall-clock lower bounds on the measured gap.
+    let offset = |line: &str, key: &str| {
+        line.split_once(key)
+            .and_then(|(_, value)| value.split([' ', ',']).next())
+            .and_then(|digits| digits.parse::<u128>().ok())
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    assert_eq!(offset(lines[0], "submitted_us="), 0);
+    assert!(offset(lines[1], "submitted_us=") >= offset(lines[0], "verdict=Some(("));
     for (line, seq) in lines.iter().zip(sequences) {
         assert!(line.contains(&format!(" seq={seq} queue=Some(")));
         assert!(line.contains("renamed=Some((") && line.contains(", true))"));
@@ -2527,6 +2537,7 @@ async fn gnome_wal_history_bounds_rejected_admissions_and_preserves_window_debug
     let snapshot = h.run_ipc_sync(&["debug-windows"]).stdout;
     let lines: Vec<_> = snapshot.trim().lines().collect();
     assert_eq!(lines.len(), 6);
+    assert!(lines[0].contains(" submitted_us=0 "));
     for (line, seq) in lines.iter().zip(&sequences[1..]) {
         assert!(line.contains(&format!(" seq={seq} ")));
         assert!(line.ends_with("\"ack\")) hide_dispatch=None"));

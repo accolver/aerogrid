@@ -655,6 +655,15 @@ An absent stamp alone cannot distinguish rejection from supersession or a
 pending dispatch. Freeze failure observations before querying; retain only validated timing
 lines and correlate by WAL sequence, not the compositor's clock.
 
+For GNOME only, `submitted_us` is relative to the oldest retained submission
+in that snapshot (#230). Add it to each attempt-local offset to compare
+milestones within the snapshot. Eviction rebases the origin. Warning receipt
+spacing in Shell cannot measure the daemon's retry or deadline spacing.
+On same-stream refresh, sample the native and same-daemon WAL watermarks
+before switching away again. Require newer observations of both original
+clients and a newer journal, without waiting for pruning or probing via CLI
+during convergence.
+
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 
 For X11, match native viewability by marker as well as topology, transaction

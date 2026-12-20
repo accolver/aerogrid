@@ -140,11 +140,20 @@ def gnome_wal_lines(text):
     writer = result('"ok"|"cancelled"|"prepare_error"|"write_error"')
     verdict = result('"ack"|"superseded"|"write_error"|"join_error"|"deadline"')
     row = re.compile(
-        rf"gnome_wal_us: plan={number} seq={number} queue={stamp} locked={stamp} "
+        rf"gnome_wal_us: plan={number} submitted_us=({number}) seq={number} queue={stamp} locked={stamp} "
         rf"rename={stamp} renamed={result('true|false')} returned={writer} "
         rf"wait={stamp} verdict={verdict} hide_dispatch={stamp}"
     )
-    return lines if all(row.fullmatch(line) for line in lines) else []
+    previous = None
+    for line in lines:
+        match = row.fullmatch(line)
+        if not match:
+            return []
+        start = int(match[1])
+        if (previous is None and start != 0) or (previous is not None and start < previous):
+            return []
+        previous = start
+    return lines
 
 
 def gnome_wal_snapshot(cli):
@@ -515,9 +524,20 @@ outer.bottom = 8
             wait("same-stream refresh of owned hides",
                  lambda: "AG-REFRESH-HIDDEN" in (work / "shell.log").read_text(errors="replace"), children)
             query("workspace", "1")
-            wait("both owned hides return after refresh", adopted, children)
+            shown = wait("both owned hides return after refresh", adopted, children)
+            # Sample once, without waiting for prune: that would change the race.
+            journal = json.loads(wal.read_text())
+            if (journal["daemon_pid"] != manager.pid or shown["seq"] <= parked["seq"]
+                    or {w["id"] for w in shown["windows"]} != set(original)):
+                raise RuntimeError("lost original GNOME clients or daemon across refresh")
+            checkpoints.update(shown_seq=shown["seq"], after_wal_seq=journal["wal_seq"])
             query("workspace", "2")
-            parked = wait("both tiles hidden again", hidden, children)
+
+            def refreshed_hide():
+                data = hidden(after_seq=checkpoints["after_wal_seq"])
+                return data if data and data["seq"] > shown["seq"] else None
+
+            parked = wait("both tiles hidden again", refreshed_hide, children)
             query("enable", "off")
             wait("same-stream Hello during disable",
                  lambda: "AG-DISABLE-REFRESH" in (work / "shell.log").read_text(errors="replace"), children)

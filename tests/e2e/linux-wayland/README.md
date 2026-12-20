@@ -83,6 +83,10 @@ This directory provides reproducible headless verification for `aero-backend-lin
    send a pre-hide visible Hello followed by both delayed Hidden replies
    (#117). Check native frames and disk WAL without CLI probes between
    disable and convergence. L4 holds Stage A to force cancellation ordering.
+   For the second hide after the same-stream refresh (#230), retain the
+   returned visible frame sequence and the current same-daemon WAL sequence
+   before switching away. Both must advance. Do not wait for an empty journal
+   here: that would serialize the hide behind the preceding prune.
 
    On GNOME failure after fixture launch, inspect `failure.json` in the private
    runtime directory or the uploaded diagnostics. Unlike `frames.json`, this
@@ -130,7 +134,14 @@ This directory provides reproducible headless verification for `aero-backend-lin
    without asking Shell for client details. `failure.json` stores only
    validated `wal_timings` lines (up to six; `[]` if unavailable). Match
    `seq` to each warning, including both the original attempt and retry.
-   Offsets are microseconds from each submission, not Shell timestamps.
+   `submitted_us` is the start relative to the oldest retained submission
+   in this snapshot. Other offsets are microseconds from each submission.
+   For example, subtract `submitted_us + verdict` of the first deadline
+   from the next `submitted_us` to measure the gap before the retry. Add
+   the second verdict offset for the spacing between deadlines. Compare
+   that spacing with the interval between matching Shell warning receipts
+   to detect bunched delivery. Do not subtract Shell timestamps from daemon
+   offsets or compare origins across snapshots; eviction rebases the clock.
    Compare `queue` (worker entry), `locked`, `rename`/`renamed` and `returned`
    with `wait` and `verdict`. A return before the deadline verdict can indicate
    delayed acknowledgement; a later rename does not authorize a hide.
