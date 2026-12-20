@@ -83,6 +83,16 @@ This directory provides reproducible headless verification for `aero-backend-lin
    send a pre-hide visible Hello followed by both delayed Hidden replies
    (#117). Check native frames and disk WAL without CLI probes between
    disable and convergence. L4 holds Stage A to force cancellation ordering.
+   **Manual Debian 13 repeat (#260):** On a ref containing this diagnostic, run
+   `gh workflow run desktop.yml --ref BRANCH -f diagnostic=gnome48-refresh`.
+   This Linux-only job builds once and runs ten fresh GNOME 48 GTK containers.
+   It stops on the first failed or incomplete sequence through SIGKILL recovery.
+   Check `attempt-NN/failure.json` in the three-day failure artifact for the
+   passed checkpoints, filtered pre-query evidence, WAL timings and the
+   focused workspace reported by the subsequent CLI query, when available.
+   For #260 the last pass is `new workspace 2 event` **after** reload and prune.
+   Default dispatch, push and PR runs use the normal desktop suite.
+
    For the second hide after the same-stream refresh (#230), retain the
    returned visible frame sequence and the current same-daemon WAL sequence
    before switching away. Both must advance. Do not wait for an empty journal
