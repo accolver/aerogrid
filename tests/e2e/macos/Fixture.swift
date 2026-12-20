@@ -89,11 +89,18 @@ final class Fixture: NSObject, NSApplicationDelegate {
         }
     }
 
+    private static func validateLaunch() {
+        guard CommandLine.arguments.count == 2, NSScreen.screens.count == 1 else {
+            FileHandle.standardError.write(Data("Fixture requires 1 screen(s) and a report path\n".utf8))
+            exit(2)
+        }
+    }
+
     static func main() {
         let app = NSApplication.shared
+        validateLaunch()
         if CommandLine.arguments.dropFirst().first == "--empty-desktop" {
-            guard NSScreen.screens.count == 1,
-                  let windows = CGWindowListCopyWindowInfo(
+            guard let windows = CGWindowListCopyWindowInfo(
                     [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
                   ) as? [[String: Any]],
                   !windows.contains(where: { ($0[kCGWindowLayer as String] as? Int) == 0 })
@@ -107,9 +114,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard NSScreen.screens.count == 1, CommandLine.arguments.count == 2 else {
-            fatalError("Fixture requires one screen and a report path")
-        }
+        Self.validateLaunch()
         for index in 0..<2 {
             let window = FixtureWindow(
                 contentRect: NSRect(x: 100, y: 100, width: 360, height: 240),
