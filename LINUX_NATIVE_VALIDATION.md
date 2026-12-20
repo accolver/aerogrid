@@ -80,7 +80,10 @@ long-term resource stability.
   [receipt fix at `07cc18f`](https://github.com/accolver/aerogrid/issues/177#issuecomment-7882463247),
   both crash probes retained the original inode and sole entry. The 50-window
   run measured 1.44/1.47 ms CLI p95 for hide/show. The newer base `2bd50b5`
-  reproduced both failures before the fix was ported.
+  reproduced both failures before the fix was ported. At [the published
+  port `695f3d3`](https://github.com/accolver/aerogrid/issues/177#issuecomment-7884014551)
+  both release probes retained sequence 2, the inode and the sole entry.
+  The timer restored one window and the visible control never changed.
 - **X11:** [Ubuntu on `f266fab`](https://github.com/accolver/aerogrid/actions/runs/50589350783/job/156099618466)
   failed two of 27 Xvfb cases on a branch without #79. Churn turn 4 and
   fullscreen collision both left the intended hidden client visible.
@@ -93,6 +96,12 @@ long-term resource stability.
 
 ### X11 application fixtures
 
+On `35586c9`, [Chrome 158](https://github.com/accolver/aerogrid/actions/runs/50606605901/job/156153235717)
+and [sandboxed Debian Chromium](https://github.com/accolver/aerogrid/actions/runs/50606605941/job/156153235783)
+passed cold adoption and both single- and multi-tab merges on the first
+attempt. All four merge scenarios verified document identity, the original
+pair after close, move and remap of B, and watchdog restoration.
+
 All eight `browser_properties.py` checks passed on `66e5a0b` with
 `-Walways::ResourceWarning` and no resource warnings. They cover shrinking
 titles, startup timeouts, cleanup, renderer identification and failure snapshots.
@@ -100,6 +109,18 @@ The [sandboxed VSCodium run](https://github.com/accolver/aerogrid/actions/runs/5
 on `78c0696` passed both remaps and the journal identity check. The watchdog
 restored both 1920×1080 frames. The [independent PR job](https://github.com/accolver/aerogrid/actions/runs/50598868849/job/156129021544)
 passed the same checks. Neither run reproduced the original #185 timeout.
+
+### Debian package lifecycle
+
+[Full local packages](https://github.com/accolver/aerogrid/issues/34#issuecomment-7884841132)
+passed `66e5a0b` → `35586c9` → rollback → remove → purge and a separate
+fresh install and direct purge in disposable Debian 13 roots. The four
+[installed X11 starts](https://github.com/accolver/aerogrid/issues/44#issuecomment-7884841137)
+verified dotfile discovery, reload, `cmd-h = []` and mode switching.
+Package operations preserved both users' TOML and per-user bridge files.
+Run `install-bridge` again after upgrade or rollback to refresh user copies.
+Dependency records were seeded; these unsigned builds do not verify apt
+resolution, historical releases or live desktop login.
 
 ### Debian service opt-in
 
@@ -166,8 +187,12 @@ failed the test on both desktops at `12aa1a0`.
   the observed sender. On [the authorization candidate at `52e5b51`](https://github.com/accolver/aerogrid/pull/203),
   a panel Quit restored both original windows and their flags before
   disconnect recovery, issued one `RestoreAll` and removed the journal
-  and socket. Private-bus tests covered host replacement. The combined
-  shutdown and native release proof remains a separate gate.
+  and socket. Private-bus tests covered host replacement. [Local integration
+  `f258680`](https://github.com/accolver/aerogrid/issues/168#issuecomment-7884701524)
+  repeated panel Quit, crash recovery and runtime lock handoff with
+  [reconnect fencing](https://github.com/accolver/aerogrid/pull/222).
+  The old 500 ms cap ended cleanup before registration returned; the fixed
+  test held registration for 650 ms within the original shutdown deadline.
 
 ### Integrated checks and latency
 
