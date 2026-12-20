@@ -1,0 +1,146 @@
+"""Deterministic private-export replays, independent of the compositor."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from loaded_timings import Probe, read_export, summary, validate
+
+
+def evidence(backend="gnome"):
+    x11 = backend == "x11"
+    txs, intents, attempts = [], [], []
+    targets = [1] + [2, 1] * (401 if x11 else 102)
+    for i, target in enumerate(targets):
+        hides = 25 if x11 and i else 50 if target == 2 else 0
+        shows = 25 if x11 and i >= 2 else 50 if target == 1 and i else 0
+        if hides:
+            intents.append(dict(plan=i, seq=len(intents)+1, hides=hides, disposition="submitted"))
+            attempts.append(dict(ordinal=len(intents), plan=i, seq=len(intents), ns=i,
+                                 worker="ok", verdict="ack",
+                                 admission="accepted" if backend == "gnome" else "dispatched"))
+        txs.append(dict(ordinal=i+1, origin="hotkey" if i >= 403 else "ipc", target=target,
+                        ns=i+1, outcome="ok", plan=i, seq=len(intents), hides=hides,
+                        shows=shows, kind="hide" if hides else "show" if i else "none"))
+    return dict(version=1, pid=42, backend=backend, restored=True, handoff=True,
+                resumed=0, suspended=0, capacities=dict(transactions=1024, attempts=2048, intents=2048),
+                overflow=dict(transactions=0, attempts=0, intents=0),
+                transactions=txs, attempts=attempts, intents=intents)
+
+
+class LoadedTimingTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        self.probe = Probe(self.work, "gnome")
+
+    def test_exact_coverage(self):
+        for backend in ("gnome", "kde"):
+            self.assertEqual(validate(evidence(backend), backend, 42), {
+                ("ipc", 2, "brain"): list(range(6, 206, 2)),
+                ("ipc", 1, "brain"): list(range(7, 207, 2)),
+                ("ipc", 2, "wal"): list(range(5, 205, 2)),
+            })
+        data = evidence("x11")
+        samples = validate(data, "x11", 42)
+        self.assertEqual(len(samples), 8)
+        for origin, start in (("ipc", 3), ("hotkey", 403)):
+            for target, first in ((2, start), (1, start+1)):
+                for metric, offset in (("brain", 1), ("wal", 0)):
+                    self.assertEqual(samples[origin, target, metric],
+                                     list(range(first+offset, first+offset+400, 2)))
+        data["transactions"][403]["origin"] = "ipc"
+        with self.assertRaises(ValueError):
+            validate(data, "x11", 42)
+
+    def test_reject_incomplete_or_inconsistent(self):
+        for section in ("transactions", "attempts", "intents"):
+            for change in ("drop", "extra", "duplicate", "reorder"):
+                data = evidence()
+                rows = data[section]
+                if change == "drop":
+                    rows.pop()
+                elif change == "extra":
+                    rows.append(rows[-1])
+                elif change == "duplicate":
+                    rows[2] = rows[1]
+                else:
+                    rows[2], rows[1] = rows[1], rows[2]
+                with self.subTest(section=section, change=change), self.assertRaises(ValueError):
+                    validate(data, "gnome", 42)
+        for section, fields in (
+            (None, dict(pid=43, backend="kde", restored=False, handoff=False, version=True,
+                        resumed=1, suspended=1, capacities={}, overflow=dict.fromkeys(
+                            ("transactions", "intents", "attempts"), 1))),
+            ("transactions", dict(origin="hotkey", ordinal=0, target=True, outcome="error",
+                                  kind="none", seq=0, plan=0, hides=0, shows=1, ns=-1)),
+            ("intents", dict(plan=99, seq=99, hides=49, disposition="superseded")),
+            ("attempts", dict(plan=99, seq=99, ordinal=True, admission="dispatched",
+                              worker="write_error", verdict="deadline", ns=None)),
+        ):
+            for key, value in fields.items():
+                data = evidence()
+                row = data[section][0 if section != "transactions" else 1] if section else data
+                row[key] = value
+                with self.subTest(section=section, key=key), self.assertRaises(ValueError):
+                    validate(data, "gnome", 42)
+
+    def test_private_export(self):
+        path = self.probe.path
+        path.write_text('{"a":1,"a":2}')
+        path.chmod(0o600)
+        with self.assertRaises(ValueError):
+            read_export(path)
+        with self.assertRaises(ValueError):
+            Probe(self.work, "gnome")
+        path.write_text("{}")
+        path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            read_export(path)
+        link = self.work / "link"
+        link.symlink_to(path)
+        with self.assertRaises(OSError):
+            read_export(link)
+
+    def test_rank_and_strict_gate(self):
+        self.assertEqual(summary([999, 500] + [499]*198, 500),
+                         dict(n=200, p99_ns=499, max_ns=999, misses=2))
+        for section, limit in (("transactions", 500_000), ("attempts", 200_000)):
+            data = evidence()
+            rows = data[section][1::2] if section == "transactions" else data[section]
+            rows[-1]["ns"] = limit+1
+            for duration in (limit-1, limit):
+                rows[-2]["ns"] = duration
+                self.probe.path.write_text(json.dumps(data))
+                self.probe.path.chmod(0o600)
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                    if duration < limit:
+                        self.probe.finish(42)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            self.probe.finish(42)
+                        path = Path(errors.getvalue().split()[-1])
+                        self.addCleanup(path.unlink)
+                        self.assertEqual(len(json.loads(path.read_text())["physical_ns"]), 102)
+
+    def test_late_success_preserved_without_masking_fixture_error(self):
+        data = evidence()
+        data["attempts"][0].update(verdict="deadline", admission="blocked", ns=1234567)
+        data["attempts"][1].update(worker="write_error", ns=999999)
+        data["transactions"][1]["origin"] = "private-content"
+        self.probe.path.write_text(json.dumps(data))
+        self.probe.path.chmod(0o600)
+        with redirect_stderr(io.StringIO()) as errors, self.assertRaisesRegex(RuntimeError, "native"):
+            try:
+                raise RuntimeError("native")
+            finally:
+                self.probe.finish(42)
+        path = Path(errors.getvalue().split()[-1])
+        self.addCleanup(path.unlink)
+        self.assertNotIn("private-content", errors.getvalue() + path.read_text())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(path.read_text())["physical_ns"], [1234567, *range(5, 205, 2)])

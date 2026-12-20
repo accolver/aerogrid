@@ -292,6 +292,7 @@ outer.bottom = 8
     gesture = {}
     last_rehide_probe = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
+    probe = manager = None
     timings = (not mac and not kde and budget in (None, "0")
                and os.getenv("AEROGRID_GNOME_TRACE") != "0")
     try:
@@ -304,7 +305,12 @@ outer.bottom = 8
             manager = AquaDaemon(args, work)
         else:
             env = os.environ.copy()
+            env.pop("AEROGRID_LOADED_TIMINGS", None)
             env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
+            if budget == "loaded" and os.getenv("AEROGRID_MEASURE_LOADED") == "1":
+                from loaded_timings import Probe
+                probe = Probe(work, "kde" if kde else "gnome")
+                env.update(probe.env)
             manager = subprocess.Popen(args, env=env)
         children.append(manager)
 
@@ -699,6 +705,8 @@ outer.bottom = 8
     finally:
         for child in reversed(children):
             close(child)
+        if probe and manager:
+            probe.finish(manager.pid)
 
 
 def set_bridge(enabled, children):

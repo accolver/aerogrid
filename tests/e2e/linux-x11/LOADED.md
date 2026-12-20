@@ -6,7 +6,15 @@ keymap), `dbus-run-session` and readable `/proc`:
 ```sh
 cargo build --locked --release --bin aerospaced --bin aerospace --example x11-load-client
 dbus-run-session -- python3 -B tests/e2e/linux-x11/loaded.py
+# Separate instrumented run for the Brain and Stage B p99 gates:
+AEROGRID_MEASURE_LOADED=1 dbus-run-session -- python3 -B tests/e2e/linux-x11/loaded.py
 ```
+
+Keep both runs, including failures, with revision, host load and filesystem.
+Use the first for resource claims. The second validates setup `1,2,1` and
+all 802 hide writes after SIGTERM. Only the 800 measured switches enter the
+four origin/direction groups (200 each). See the [shared timing
+rules](../linux-wayland/BUDGETS.md#loaded-timing-gates).
 
 Use the default `target/` directory. The launcher uses a fresh bus, temporary
 HOME, configuration, socket and recovery file, and Xvfb `-displayfd` at

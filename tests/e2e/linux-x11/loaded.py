@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -174,4 +175,9 @@ def measure(daemon, env, cli):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
-        idle.run(Path(directory), measure)
+        probe = None
+        if os.environ.get("AEROGRID_MEASURE_LOADED") == "1":
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from loaded_timings import Probe
+            probe = Probe(Path(directory), "x11")
+        idle.run(Path(directory), measure, probe=probe)

@@ -13,6 +13,32 @@ AEROGRID_BUDGETS=loaded bash tests/e2e/linux-wayland/run-compositor.sh gnome
 AEROGRID_BUDGETS=loaded bash tests/e2e/linux-wayland/run-compositor.sh kde
 ```
 
+### Loaded timing gates
+
+Run separately with the same binaries and record the filesystem too:
+
+```sh
+AEROGRID_MEASURE_LOADED=1 AEROGRID_BUDGETS=loaded bash tests/e2e/linux-wayland/run-compositor.sh gnome
+AEROGRID_MEASURE_LOADED=1 AEROGRID_BUDGETS=loaded bash tests/e2e/linux-wayland/run-compositor.sh kde
+python3 -B -m unittest discover -s tests/e2e -p test_loaded_timings.py
+```
+
+For matched uninstrumented controls set `AEROGRID_GNOME_TRACE=0` and omit
+`AEROGRID_MEASURE_LOADED`. Use controls for resource claims. The instrumented
+runner disables competing traces and passes a fresh private file path only
+to the daemon. It validates setup and both warmup pairs before scoring 100
+switches per direction and 100 hide writes to workspace 2. No WAL percentile
+applies to restores. `loaded-live` is a different workload.
+
+On both Linux probes, `misses` counts samples at or above the limit. The
+nearest-rank p99 must be below 500000 ns (Brain) and 200000 ns (Stage B).
+Require a clean harness exit, including native and journal checks. On failure
+the runner prints a private diagnostics filename with successful physical
+write durations, including late or rejected writes. Keep these with the run
+log; never treat this list as a passing sample. See TDD §12.2 for intervals.
+
+### Fixture modes
+
 Both modes replace the crash test and use a private bus, temporary home,
 software rendering and GTK 3. Preserve failures alongside reruns.
 

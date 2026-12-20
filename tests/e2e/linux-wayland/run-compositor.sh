@@ -3,6 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 umask 077
+unset AEROGRID_LOADED_TIMINGS
+if [[ ${AEROGRID_MEASURE_LOADED:-0} == 1 ]]; then
+    [[ ${AEROGRID_BUDGETS:-0} == loaded ]] || {
+        echo 'AEROGRID_MEASURE_LOADED=1 requires AEROGRID_BUDGETS=loaded' >&2
+        exit 2
+    }
+    export AEROGRID_GNOME_TRACE=0 AEROGRID_GNOME_WAL_TIMINGS=0 AEROGRID_X11_WAL_TIMINGS=0
+fi
 case "${1:-}" in
     gnome) export XDG_CURRENT_DESKTOP=GNOME ;;
     kde) export XDG_CURRENT_DESKTOP=KDE ;;
@@ -53,7 +61,7 @@ if [[ $# == 1 ]]; then
         if [[ -s $work/run/frames.json ]]; then cat "$work/run/frames.json" >&2; fi
         diagnostics=${AEROGRID_DIAGNOSTICS:-/diagnostics}
         if [[ -d $diagnostics ]]; then
-            find "$work/run" -maxdepth 1 -type f -exec cp '{}' "$diagnostics/" \;
+            find "$work/run" -maxdepth 1 -type f ! -name loaded-timings.json -exec cp '{}' "$diagnostics/" \;
         fi
         exit 1
     fi
