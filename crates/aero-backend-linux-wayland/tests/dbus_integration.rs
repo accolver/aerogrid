@@ -346,6 +346,11 @@ struct MockGnomeRecovery {
 
 #[interface(name = "org.aerospace_rs.GnomeBridge")]
 impl MockGnomeRecovery {
+    fn fence_and_recover_windows(&self, daemon_pid: u32) -> u32 {
+        assert_eq!(daemon_pid, std::process::id());
+        self.recover_windows()
+    }
+
     fn recover_windows(&self) -> u32 {
         let mut g = self.calls.lock().unwrap();
         *g += 1;
@@ -395,19 +400,21 @@ async fn restore_gnome(
         .unwrap()
 }
 
-async fn restore_peer(backend: &GnomeBackend) -> BufReader<UnixStream> {
+async fn restore_peer(backend: &GnomeBackend, active: bool) -> BufReader<UnixStream> {
     let mut peer = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
     peer.write_all(b"{\"type\":\"Hello\",\"protocol_version\":1}\n")
         .await
         .unwrap();
     assert!(matches!(
         read_command(&mut peer).await,
-        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+        DaemonToGnomeBridge::UpdateRuntimeConfig { wm_active, .. } if wm_active == active
     ));
-    assert!(matches!(
-        read_command(&mut peer).await,
-        DaemonToGnomeBridge::SetBindings { .. }
-    ));
+    if active {
+        assert!(matches!(
+            read_command(&mut peer).await,
+            DaemonToGnomeBridge::SetBindings { .. }
+        ));
+    }
     peer
 }
 
@@ -437,7 +444,7 @@ async fn gnome_restore_case(budget: Duration) {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = restore_config(&tmp, &bus, name);
     let backend = GnomeBackend::start(cfg, bus.connect().await, Arc::new(|_| {})).unwrap();
-    let mut peer = restore_peer(&backend).await;
+    let mut peer = restore_peer(&backend, true).await;
 
     // Authenticated but silent UDS. The shell owns the name without
     // exporting RecoverWindows, so any fallback must fail too.
@@ -518,6 +525,37 @@ async fn gnome_restore_dbus_fallback() {
 }
 
 #[tokio::test]
+async fn gnome_restore_unfenced_count_is_only_for_standalone_recovery() {
+    struct Legacy {
+        restored: u32,
+    }
+    #[interface(name = "org.aerospace_rs.GnomeBridge")]
+    impl Legacy {
+        fn recover_windows(&self) -> u32 {
+            self.restored
+        }
+    }
+    let bus = PrivateDbus::start().await;
+    let shell = bus.connect().await;
+    let name = "io.aerogrid.test.Legacy";
+    shell
+        .object_server()
+        .at(GNOME_RECOVERY_DBUS_PATH, Legacy { restored: 0 })
+        .await
+        .unwrap();
+    shell.request_name(name).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let conn = bus.connect().await;
+    assert_eq!(recover_gnome_via_dbus(&conn, name).await.unwrap(), 0);
+    let backend =
+        GnomeBackend::start(restore_config(&tmp, &bus, name), conn, Arc::new(|_| {})).unwrap();
+    let mut peer = restore_peer(&backend, true).await;
+    let summary = restore_gnome(&backend, &mut peer, 1, Duration::from_secs(1), None).await;
+    assert!(!summary.all_restored());
+    backend.shutdown();
+}
+
+#[tokio::test]
 async fn gnome_restore_no_late_connect_after_backlog_clears() {
     let bus = PrivateDbus::start().await;
     let tmp = tempfile::tempdir().unwrap();
@@ -591,7 +629,7 @@ async fn held_recovery(stream: &mut zbus::MessageStream) -> zbus::Message {
         let header = msg.header();
         if header.message_type() == zbus::message::Type::MethodCall {
             assert_eq!(header.path().unwrap().as_str(), GNOME_RECOVERY_DBUS_PATH);
-            assert_eq!(header.member().unwrap().as_str(), "RecoverWindows");
+            assert_eq!(header.member().unwrap().as_str(), "FenceAndRecoverWindows");
             return msg;
         }
     }
@@ -672,7 +710,9 @@ async fn gnome_restore_bounds_pending_clients() {
     );
 
     // A silent UDS uses half of the same second, not an extra half-second.
-    let mut peer = restore_peer(&backend).await;
+    // A reconnect after terminal restoration must not re-arm hotkeys.
+    // restore_gnome requires RestoreAll to be the next command.
+    let mut peer = restore_peer(&backend, false).await;
     let (result, late) = timeout(Duration::from_millis(1300), async {
         tokio::join!(
             restore_gnome(&backend, &mut peer, 2, Duration::from_secs(1), None),
@@ -1327,25 +1367,18 @@ except (BrokenPipeError, ConnectionResetError):
             ..
         }
     ));
-    line.clear();
-    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
-        DaemonToGnomeBridge::SetBindings { .. }
-    ));
-    assert!(!backend.dispatch_gnome_show(1, 118, restore(), true, &|| true));
-    assert!(!backend.dispatch_gnome_hide(1, 118, vec![], None, &|| true));
-    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
-    assert!(!backend.dispatch_gnome_warp(1, 137, point, &|| panic!("old stream")));
-    assert!(!backend.query_gnome_pointer(1, aero_platform::CommandToken(137)));
+    // Terminal RestoreAll retired the active keymap. The next frame must be
+    // our explicit query, never a replay that grabs shortcuts after shutdown.
     backend.query_pointer_position_async(aero_platform::CommandToken(140));
     assert_eq!(
         read_command(&mut replacement).await,
         DaemonToGnomeBridge::QueryPointer { token: 140 }
     );
+    assert!(!backend.dispatch_gnome_show(1, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_hide(1, 118, vec![], None, &|| true));
+    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_warp(1, 137, point, &|| panic!("old stream")));
+    assert!(!backend.query_gnome_pointer(1, aero_platform::CommandToken(137)));
     assert!(backend.query_gnome_pointer(3, aero_platform::CommandToken(138)));
     line.clear();
     tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))

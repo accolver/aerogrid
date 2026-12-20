@@ -308,7 +308,19 @@ impl RecoveryBus {
         if conn.server_guid() != &self.guid || Instant::now() >= deadline {
             return None;
         }
-        recover_gnome_via_dbus(&conn, bus).await.ok()
+        // A legacy count cannot certify shutdown: D-Bus can overtake hides
+        // buffered in either process or the socket, even after writer abort.
+        let reply = conn
+            .call_method(
+                Some(bus),
+                GNOME_RECOVERY_DBUS_PATH,
+                Some(GNOME_RECOVERY_DBUS_IFACE),
+                "FenceAndRecoverWindows",
+                &(std::process::id(),),
+            )
+            .await
+            .ok()?;
+        reply.body().deserialize().ok()
     }
 }
 
@@ -374,7 +386,7 @@ impl GnomeBackend {
             },
             ..BridgeReconnectCache::default()
         };
-        if !cfg.initial_keymap.mode.is_empty() {
+        if !cfg.read_only && !cfg.initial_keymap.mode.is_empty() {
             initial_cache.active_bindings = Some((
                 cfg.initial_keymap.mode.clone(),
                 Arc::new(cfg.initial_keymap),
@@ -991,6 +1003,13 @@ impl PlatformBackend for GnomeBackend {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
+            // The actor has stopped. A replacement Hello during terminal
+            // restoration must not re-enable pinning or grab shortcuts.
+            g.cache.runtime_config.wm_active = false;
+            g.cache.active_bindings = None;
+            g.foreground = None;
+            g.binding_replay.revoke();
+            g.binding_replay.deferred = false;
             if let Some((_, tx)) = &g.outbound {
                 if tx
                     .try_send(DaemonToGnomeBridge::RestoreAll { token: tok })

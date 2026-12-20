@@ -7,8 +7,9 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use aero_platform::{RecoveryEntry, Rect};
 use serde::{Deserialize, Serialize};
@@ -246,11 +247,23 @@ pub fn is_linux_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Passive phase-one disk milestones. A skipped write has no rename timestamps.
+#[derive(Debug, Default)]
+pub struct WalPublication {
+    pub(crate) locked: OnceLock<Instant>,
+    pub(crate) rename: OnceLock<Instant>,
+    pub(crate) result: OnceLock<(Instant, bool)>,
+}
+
 /// Abstraction over the 2-phase WAL writer so L4 tests can inject deterministic write/timeout faults
 /// without mocking internal daemon logic (`TDD.md §10.2`, `AGENTS.md §2.4`).
 pub trait WalWriter: Send + Sync {
     /// Phase-1 WAL commit BEFORE Stage B window hides.
     fn write_wal(&self, doc: &WalDocument) -> io::Result<()>;
+
+    fn write_observed(&self, doc: &WalDocument, _trace: &WalPublication) -> io::Result<()> {
+        self.write_wal(doc)
+    }
 
     /// Phase-2 non-blocking follow-up prune AFTER Stage A shows succeed.
     fn prune_wal(&self, doc: &WalDocument) -> io::Result<()>;
@@ -379,6 +392,10 @@ impl DiskWalWriter {
     }
 
     fn write_atomic(&self, doc: &WalDocument) -> io::Result<()> {
+        self.publish(doc, None)
+    }
+
+    fn publish(&self, doc: &WalDocument, trace: Option<&WalPublication>) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         if self.closing.load(Ordering::Acquire) {
             return Err(io::Error::other("WAL writer closed"));
@@ -389,6 +406,9 @@ impl DiskWalWriter {
             .last_written_seq
             .lock()
             .map_err(|_| io::Error::other("WAL write lock poisoned"))?;
+        if let Some(t) = trace {
+            let _ = t.locked.set(Instant::now());
+        }
         // A writer queued behind another publication may have passed the
         // fast check before shutdown. Don't start new I/O in that case.
         #[cfg(target_os = "linux")]
@@ -448,7 +468,14 @@ impl DiskWalWriter {
         }
         #[cfg(all(test, target_os = "linux"))]
         self.pause_write(WritePoint::Admitted)?;
-        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+        if let Some(t) = trace {
+            let _ = t.rename.set(Instant::now());
+        }
+        let renamed = fs::rename(&tmp_path, &self.path);
+        if let Some(t) = trace {
+            let _ = t.result.set((Instant::now(), renamed.is_ok()));
+        }
+        if let Err(err) = renamed {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -460,6 +487,10 @@ impl DiskWalWriter {
 impl WalWriter for DiskWalWriter {
     fn write_wal(&self, doc: &WalDocument) -> io::Result<()> {
         self.write_atomic(doc)
+    }
+
+    fn write_observed(&self, doc: &WalDocument, trace: &WalPublication) -> io::Result<()> {
+        self.publish(doc, Some(trace))
     }
 
     fn prune_wal(&self, doc: &WalDocument) -> io::Result<()> {
