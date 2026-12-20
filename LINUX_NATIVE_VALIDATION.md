@@ -87,6 +87,14 @@ for all 70 samples in each run. It overlapped the expanded control. A separate
 [command regression](https://github.com/accolver/aerogrid/issues/242#issuecomment-7887426412)
 produced both expected frames, including `(1288,8,624,384)` for the moved tile.
 
+### Plasma shortcut service
+
+On [KWin 6.3.6 at `88f2f47`](https://github.com/accolver/aerogrid/pull/246),
+the private compositor registered Ctrl+Alt+Shift+9. KGlobalAccel's
+`invokeShortcut` switched workspaces before and after script replacement.
+The test checked subscriber events, frames, focus, visibility and both
+journal entries. This opt-in local run bypasses physical key recognition.
+
 ### Loaded X11 controls
 
 At [`3be17a4`](https://github.com/accolver/aerogrid/pull/210) the baseline
@@ -172,6 +180,12 @@ long-term resource stability.
   port `695f3d3`](https://github.com/accolver/aerogrid/issues/177#issuecomment-7884014551)
   both release probes retained sequence 2, the inode and the sole entry.
   The timer restored one window and the visible control never changed.
+- **KWin partial recovery:** [Private KWin 6.3.6 at `69a9caa`](https://github.com/accolver/aerogrid/pull/248)
+  showed one of two hidden windows. With the matching restoration receipt,
+  the new journal retained only the hidden sibling. Withholding that receipt
+  while preserving geometry feedback left the two-entry journal byte-identical.
+  In both cases, killing the daemon restored exactly one window and left the
+  visible control unchanged.
 - **X11:** [Ubuntu on `f266fab`](https://github.com/accolver/aerogrid/actions/runs/50589350783/job/156099618466)
   failed two of 27 Xvfb cases on a branch without #79. Churn turn 4 and
   fullscreen collision both left the intended hidden client visible.
