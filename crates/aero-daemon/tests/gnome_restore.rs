@@ -45,9 +45,20 @@ enum Shutdown {
     Partial,
     Stale,
     ReadOnly,
+    KdeNoPeer,
 }
 
-async fn shutdown_with_private_shell(address: &str, scenario: Shutdown) {
+fn request_shutdown(pid: u32) {
+    kill_process(
+        Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+        Signal::TERM,
+    )
+    .unwrap();
+}
+
+async fn shutdown_on_private_bus(address: &str, scenario: Shutdown) {
+    let kde = scenario == Shutdown::KdeNoPeer;
+    let backend = if kde { "kde" } else { "gnome" };
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let state = home.join("state");
@@ -61,7 +72,7 @@ async fn shutdown_with_private_shell(address: &str, scenario: Shutdown) {
         .env("DBUS_SESSION_BUS_ADDRESS", address)
         .env("DBUS_SYSTEM_BUS_ADDRESS", address)
         .args((scenario == Shutdown::ReadOnly).then_some("--read-only"))
-        .args(["--backend", "gnome", "--socket"])
+        .args(["--backend", backend, "--socket"])
         .arg(&ipc)
         .arg("--wal-path")
         .arg(&wal)
@@ -69,7 +80,11 @@ async fn shutdown_with_private_shell(address: &str, scenario: Shutdown) {
         .spawn()
         .unwrap();
     let pid = child.id().unwrap();
-    let socket = state.join("gnome-bridge.sock");
+    let socket = if kde {
+        ipc.clone()
+    } else {
+        state.join("gnome-bridge.sock")
+    };
     // Wait for the daemon's SIGTERM handler before requesting graceful exit.
     loop {
         assert!(child.try_wait().unwrap().is_none());
@@ -85,6 +100,14 @@ async fn shutdown_with_private_shell(address: &str, scenario: Shutdown) {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    if kde {
+        // No KWin bridge has connected. The empty live snapshot cannot
+        // authorize deleting the previous process's journal (#163).
+        request_shutdown(pid);
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(std::fs::read(&wal).unwrap(), before);
+        return;
+    }
     let mut peer = BufReader::new(UnixStream::connect(socket).await.unwrap());
     // No live windows: the new coordinator has no entries, independently
     // of the previous process's on-disk recovery responsibilities.
@@ -94,11 +117,7 @@ async fn shutdown_with_private_shell(address: &str, scenario: Shutdown) {
     let mut line = String::new();
     assert!(peer.read_line(&mut line).await.unwrap() > 0);
     assert_eq!(std::fs::read(&wal).unwrap(), before);
-    kill_process(
-        Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
-        Signal::TERM,
-    )
-    .unwrap();
+    request_shutdown(pid);
     let token = loop {
         line.clear();
         if peer.read_line(&mut line).await.unwrap() == 0 {
@@ -167,8 +186,9 @@ async fn gnome_restore_shutdown_requires_confirmation_to_clear_journal() {
             Shutdown::Partial,
             Shutdown::Stale,
             Shutdown::ReadOnly,
+            Shutdown::KdeNoPeer,
         ] {
-            shutdown_with_private_shell(address, scenario).await;
+            shutdown_on_private_bus(address, scenario).await;
         }
         bus.kill().await.unwrap();
     })
