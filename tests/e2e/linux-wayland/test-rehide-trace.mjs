@@ -87,6 +87,24 @@ test('Qt adoption separates requests, synchronous geometry and immediate replies
     assert.ok(!JSON.stringify(full).includes('private'));
     assert.equal(files.get('rehide-live.json').warning.warning, 'collision');
     assert.equal(files.get('rehide-live.json').dropped, 0);
+
+    // The observer must not trigger another Mutter notification while tracing
+    // an already assembled lifecycle or geometry message.
+    let reads = 0;
+    Object.defineProperty(win, 'minimized', {get() {
+        reads++;
+        throw new Error('unreadable minimized state');
+    }});
+    const rect = win.get_frame_rect();
+    bridge._send({type: 'WindowCreated', window: {window_id: 17, frame: rect}});
+    bridge._send({type: 'WindowGeometryObserved', window_id: 17, rect});
+    bridge._send({type: 'WindowDestroyed', window_id: 17});
+    runInNewContext(flush, context);
+    assert.equal(reads, 0);
+    const observed = files.get('adoption-live.json');
+    assert.deepEqual(observed.events.slice(-3).map(e => e.kind), ['created', 'geometry', 'destroyed']);
+    assert.equal(observed.errors, full.errors);
+    assert.equal(observed.bridgeOrder, full.bridgeOrder);
 });
 
 // Drive the installed-copy hooks through actual bridge handlers, including
