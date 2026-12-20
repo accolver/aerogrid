@@ -102,6 +102,10 @@ def gestures(work, before, snapshot, query, children, wait, set_bridge):
             raise RuntimeError((end, target))
         return target
 
+    # On Mutter 51 a fresh headless seat can start in the top-left hot
+    # corner. Leave it horizontally before aiming at the GTK header bar.
+    if (before["input"]["x"], before["input"]["y"]) == (0, 0):
+        motion(first[0] + first[2] // 2, 0)
     drag(a, first, "plain")
     verify("plain swap", {a: second, b: first})
     drag(b, first, "cancel")
