@@ -121,7 +121,7 @@ touch first
     def test_partial_evidence_keeps_timings_and_source_status(self):
         rows = [
             f'gnome_wal_us: plan={seq} submitted_us={start} seq={seq} queue=Some(21) '
-            'locked=Some(24) dir_ready=Some(30) encoded=Some(40) opened=Some(70) '
+            'locked=Some(24) dir_ready=Some(30) encoded=Some(40) opening=Some(45) opened=Some(70) '
             'write_done=Some(86) closed=Some(95) rename=Some(101) renamed=Some((85234, true)) '
             'returned=Some((85240, "ok")) wait=Some(8) verdict=Some((51406, "deadline")) '
             'hide_dispatch=None' for seq, start in ((38, 0), (39, 175918))

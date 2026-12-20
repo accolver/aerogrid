@@ -187,7 +187,17 @@ def gnome_wal_lines(text):
 
     writer = result('"ok"|"cancelled"|"prepare_error"|"write_error"')
     verdict = result('"ack"|"superseded"|"write_error"|"join_error"|"deadline"')
-    stages = ("queue", "locked", "dir_ready", "encoded", "opened", "write_done", "closed", "rename")
+    # Linux debug builds add opening. Require a single format across the snapshot.
+    debug = " opening=" in lines[0]
+    stages = ("queue", "locked", "dir_ready", "encoded")
+    if debug:
+        stages += ("opening",)
+    stages += ("opened", "write_done", "closed", "rename")
+    scheduler = re.compile(
+        rf"complete pre_ns=({number}) post_ns=({number}) bracket_ns=({number}) "
+        rf"(?:schedstat=unavailable|cpu_ns={number} rq_ns={number} slices={number}) "
+        rf"(?:switches=unavailable|voluntary={number} involuntary={number})"
+    )
     publication = " ".join(rf"{key}=(?:None|Some\(({number})\))" for key in stages)
     row = re.compile(
         rf"gnome_wal_us: plan={number} submitted_us=({number}) seq={number} {publication} "
@@ -196,7 +206,8 @@ def gnome_wal_lines(text):
     )
     previous = None
     for line in lines:
-        match = row.fullmatch(line)
+        timing, separator, sample = line.partition(" open_sched=")
+        match = row.fullmatch(timing)
         if not match:
             return []
         start = int(match[1])
@@ -207,16 +218,39 @@ def gnome_wal_lines(text):
         for earlier, later in zip(offsets, offsets[1:]):
             if later is not None and (earlier is None or int(later) < int(earlier)):
                 return []
+        if separator:
+            if not debug or offsets[stages.index("encoded")] is None:
+                return []
+            stamps = dict(zip(stages, offsets))
+            if sample == "incomplete":
+                if stamps["write_done"] is not None or " returned=None " not in timing:
+                    return []
+            else:
+                report = scheduler.fullmatch(sample)
+                if not report or stamps["opening"] is None:
+                    return []
+                pre, post, bracket = map(int, report.groups())
+                duration = bracket - pre - post
+                if duration < 0:
+                    return []
+                if stamps["opened"] is not None:
+                    # The two offsets are independently truncated to microseconds.
+                    elapsed = int(stamps["opened"]) - int(stamps["opening"])
+                    if abs(duration - elapsed * 1000) >= 1000:
+                        return []
         previous = start
     return lines
 
 
 def verify_collision(rows, visible_seq, delayed):
+    if not rows or gnome_wal_lines("\n".join(rows)) != rows:
+        raise RuntimeError("malformed GNOME WAL collision snapshot")
+
     def attempt(seq):
         matches = [line for line in rows if f" seq={seq} " in line]
         if len(matches) != 1:
             raise RuntimeError(f"expected one GNOME WAL attempt for sequence {seq}")
-        return matches[0]
+        return matches[0].partition(" open_sched=")[0]
 
     for seq in (visible_seq, visible_seq + 3):
         row = attempt(seq)
@@ -224,7 +258,7 @@ def verify_collision(rows, visible_seq, delayed):
                 and '"ok")) wait=' in row and '"ack")) hide_dispatch=Some(' in row):
             raise RuntimeError(f"missing GNOME WAL authorization for hide {seq}")
     failed = attempt(visible_seq + 2)
-    if not (re.search(r'encoded=Some\([0-9]+\) opened=None write_done=None closed=None '
+    if not (re.search(r'encoded=Some\([0-9]+\) (?:opening=Some\([0-9]+\) )?opened=None write_done=None closed=None '
                       r'rename=None renamed=None returned=Some\(', failed)
             and '"write_error")) wait=' in failed
             and failed.endswith('"write_error")) hide_dispatch=None')):

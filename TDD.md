@@ -673,10 +673,23 @@ lines and correlate by WAL sequence, not the compositor's clock.
 
 Only this GNOME diagnostic adds offsets between `locked` and `rename` (#243, #281):
 `dir_ready` after private-directory checks, `encoded` after serialization,
-`opened` after exclusive temporary creation, `write_done` after the write/flush
-attempt, and `closed` after dropping the file. A collision stops at `encoded`.
+`opened` after successful exclusive temporary creation, `write_done` after the write/flush
+attempt, and `closed` after dropping the file. Linux debug builds also record
+`opening` immediately before exclusive creation, after path and options preparation.
+A collision stops at `opening` (`encoded` in release), never `opened`.
 The last two stamps do not imply successful I/O or durability. Read the writer
 result separately. Never export paths, payloads or error text.
+
+With GNOME timings enabled and no loaded collector, Linux debug daemons can
+add `AEROGRID_GNOME_OPEN_SCHED=1` (#281). Only the observed GNOME writer
+samples the worker counters described in #200 around exclusive creation,
+including errors, outside the call timestamps. `open_sched=incomplete` means
+sampling is in flight. `open_sched=complete` carries the same bounded fields
+as #200, with `bracket_ns - pre_ns - post_ns` measuring the open attempt.
+The pre-read contributes to `encoded` → `opening`, the post-read to `opened`
+→ `write_done` on success. These probes can perturb deadlines. Compare
+against unsampled runs; residual time cannot establish directory contention.
+Never enable the probe on loaded workloads, plain writes or prunes.
 
 For GNOME only, `submitted_us` is relative to the oldest retained submission
 in that snapshot (#230). Add it to each attempt-local offset to compare

@@ -1,5 +1,5 @@
-//! Diagnostic Linux X11 worker only. Both proc reads are outside the
-//! rename timestamps. Publish deltas together, never absolute counters.
+//! Diagnostic Linux worker only. Proc reads are outside the X11 rename
+//! or GNOME open timestamps. Publish deltas together, never absolute counters.
 use std::fmt::Write;
 use std::fs::File;
 use std::io::Read;
@@ -95,12 +95,12 @@ impl Sample {
         }
     }
 
-    pub(super) fn finish(self, rename: Instant, renamed: Instant) -> Report {
+    pub(super) fn finish(self, start: Instant, finish: Instant) -> Report {
         let after = Counters::read();
         let end = Instant::now();
         Report {
-            pre_ns: rename.duration_since(self.start).as_nanos(),
-            post_ns: end.duration_since(renamed).as_nanos(),
+            pre_ns: start.duration_since(self.start).as_nanos(),
+            post_ns: end.duration_since(finish).as_nanos(),
             bracket_ns: end.duration_since(self.start).as_nanos(),
             stat: delta(self.before.stat, after.stat),
             switches: delta(self.before.switches, after.switches),
@@ -109,10 +109,10 @@ impl Sample {
 }
 
 impl Report {
-    pub(crate) fn append(&self, out: &mut String) {
+    pub(crate) fn append(&self, out: &mut String, label: &str) {
         let _ = write!(
             out,
-            " sched=complete pre_ns={} post_ns={} bracket_ns={}",
+            " {label}=complete pre_ns={} post_ns={} bracket_ns={}",
             self.pre_ns, self.post_ns, self.bracket_ns
         );
         if let Some([cpu, rq, slices]) = self.stat {
