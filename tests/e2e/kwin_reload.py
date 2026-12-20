@@ -1,9 +1,41 @@
-"""Replace only the production script in the private virtual KWin."""
+"""KWin script replacement and daemon restart checks in the private runner."""
 
 import json
 import os
 from pathlib import Path
 import subprocess
+
+
+def check_unconfirmed_shutdown(work, args, wal, query, wait, children):
+    # The compositor timer restores windows but cannot clear the crashed daemon's WAL.
+    # Start a new coordinator on a bus without a bridge so RestoreAll gets no reply.
+    journal = wal.read_bytes()
+    if len(json.loads(journal)["entries"]) != 2:
+        raise RuntimeError("expected both KWin crash records")
+    address = f"unix:path={work / 'restart-bus.sock'}"
+    bus = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--nopidfile",
+                            f"--address={address}"])
+    children.append(bus)
+
+    def no_kwin():
+        return subprocess.check_output(
+            ["gdbus", "call", "--address", address, "--dest", "org.freedesktop.DBus",
+             "--object-path", "/org/freedesktop/DBus",
+             "--method", "org.freedesktop.DBus.NameHasOwner", "org.kde.KWin"],
+            text=True, timeout=3, stderr=subprocess.STDOUT).strip() == "(false,)"
+
+    wait("isolated restart bus ready without KWin", no_kwin, children)
+    restart = subprocess.Popen(args, env=dict(os.environ, DBUS_SESSION_BUS_ADDRESS=address))
+    children.append(restart)
+    wait("restart without bridge has no windows",
+         lambda: query("list-windows", "--all", "--count") == "0", children)
+    if wal.read_bytes() != journal:
+        raise RuntimeError("KWin startup changed crash records")
+    restart.terminate()
+    if restart.wait(timeout=6) != 0 or not wal.exists() or wal.read_bytes() != journal:
+        raise RuntimeError("unconfirmed KWin shutdown failed to preserve crash records")
+    children.remove(restart)
+    print("PASS: unconfirmed KWin shutdown preserved both crash records", flush=True)
 
 
 def active(data, query, handles):

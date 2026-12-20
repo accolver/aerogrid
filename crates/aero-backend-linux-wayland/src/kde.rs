@@ -121,6 +121,19 @@ impl BatchCursor {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DirectReadback {
+    Fullscreen,
+    SilentExpiry,
+}
+
+#[derive(Clone, Copy)]
+struct WindowCommand {
+    seq: u64,
+    tx_gen: u64,
+    readback: Option<DirectReadback>,
+}
+
 #[derive(Default)]
 struct KWinBridgeState {
     batch_cursor: BatchCursor,
@@ -143,6 +156,9 @@ struct KWinBridgeState {
     pending_rpcs: BTreeMap<u64, (CommandToken, Option<String>)>,
     pending_restore: BTreeMap<u64, std_mpsc::SyncSender<RestoreSummary>>,
     configure_tracker: AsyncConfigureTracker,
+    /// Latest show or hide per live handle, independent of replay acknowledgement.
+    window_commands: BTreeMap<PlatformWindowHandle, WindowCommand>,
+    configure_notify: Arc<Notify>,
     xwayland_handles: BTreeSet<PlatformWindowHandle>,
     max_scale_ceil: i32,
 }
@@ -173,6 +189,9 @@ impl KWinBridgeState {
         if self.replay_buffer.len() >= MAX_KWIN_PENDING_CMDS {
             if let Some((dropped_seq, _)) = self.replay_buffer.pop_front() {
                 self.dropped_through_seq = self.dropped_through_seq.max(dropped_seq);
+                if dropped_seq > self.offered_through_seq {
+                    self.window_commands.retain(|_, cmd| cmd.seq != dropped_seq);
+                }
             }
         }
         self.replay_buffer.push_back((self.next_seq, cmd));
@@ -191,7 +210,72 @@ impl KWinBridgeState {
         }
     }
 
-    fn snapshot_unacked(&mut self, last_ack_seq: u64) -> KWinPollResponse {
+    fn supersede(&mut self, handle: PlatformWindowHandle, tx_gen: u64, fullscreen: bool) {
+        self.configure_tracker.remove(handle);
+        self.window_commands.insert(
+            handle,
+            WindowCommand {
+                seq: self.next_seq.saturating_add(1),
+                tx_gen,
+                readback: fullscreen.then_some(DirectReadback::Fullscreen),
+            },
+        );
+    }
+
+    fn offered(&self, handle: PlatformWindowHandle, tx_gen: u64) -> Option<WindowCommand> {
+        self.window_commands
+            .get(&handle)
+            .copied()
+            .filter(|cmd| cmd.seq <= self.offered_through_seq && cmd.tx_gen == tx_gen)
+    }
+
+    fn expire_configures(
+        &mut self,
+        now: SimInstant,
+    ) -> Vec<(PlatformWindowHandle, u64, aero_platform::Rect)> {
+        self.configure_tracker
+            .expire_with_silence(now, |handle, tx_gen| {
+                if let Some(cmd) = self
+                    .window_commands
+                    .get_mut(&handle)
+                    .filter(|c| c.tx_gen == tx_gen)
+                {
+                    cmd.readback = Some(DirectReadback::SilentExpiry);
+                }
+            })
+    }
+
+    fn offer_configures(&mut self, now: SimInstant) {
+        // Replay never extends (or resurrects) an expectation. A single reply
+        // can contain multiple generations for the same window.
+        for (seq, cmd) in self
+            .replay_buffer
+            .iter()
+            .rev()
+            .take_while(|(seq, _)| *seq > self.offered_through_seq)
+        {
+            let KWinCommand::ShowAndMove { ops } = cmd else {
+                continue;
+            };
+            for op in ops {
+                let Some(handle) = self.handles.handle_for(&op.internal_id) else {
+                    continue;
+                };
+                if !op.is_native_fullscreen
+                    && self
+                        .window_commands
+                        .get(&handle)
+                        .is_some_and(|latest| latest.seq == *seq && latest.tx_gen == op.tx_gen)
+                {
+                    self.configure_tracker
+                        .arm(handle, op.tx_gen, op.target_rect, None, now);
+                    self.configure_notify.notify_one();
+                }
+            }
+        }
+    }
+
+    fn snapshot_unacked(&mut self, last_ack_seq: u64, now: SimInstant) -> KWinPollResponse {
         self.prune_acked(last_ack_seq);
         let resync_required = last_ack_seq < self.dropped_through_seq;
         if resync_required {
@@ -206,6 +290,7 @@ impl KWinBridgeState {
         // A parked poll has no new offer until it wakes. Overflow replies
         // offer the retained suffix and its resync marker together.
         if resync_required || !commands.is_empty() {
+            self.offer_configures(now);
             self.offered_through_seq = self.next_seq;
         }
         KWinPollResponse {
@@ -222,7 +307,7 @@ struct KWinBridgeIface {
     #[cfg(test)]
     gates: delivery_tests::Gates,
     /// Order snapshot and event publication without holding bridge state in the sink.
-    publication: AsyncMutex<()>,
+    publication: Arc<AsyncMutex<()>>,
     dbus_conn: Connection,
     kwin_bus_name: String,
     kglobalaccel_bus_name: String,
@@ -317,6 +402,9 @@ impl KWinBridgeIface {
                     .map_or(BatchCursor::Legacy, BatchCursor::Snapshot);
                 g.gestures.reconcile();
                 g.configure_tracker.clear();
+                g.window_commands.clear();
+                // The old stream cannot deliver its restore replies anymore.
+                g.pending_restore.clear();
                 g.replay_buffer.clear();
                 g.dropped_through_seq = 0;
                 g.offered_through_seq = 0;
@@ -403,7 +491,7 @@ impl KWinBridgeIface {
             // Only accepted polls supersede an earlier call, including an
             // already-signalled waiter whose oneshot sender has been taken.
             g.poll_generation = g.poll_generation.wrapping_add(1);
-            let snap = g.snapshot_unacked(ack_seq);
+            let snap = g.snapshot_unacked(ack_seq, (self.clock_now)());
             if snap.resync_required || !snap.commands.is_empty() {
                 if let Some(old) = g.waiter.take() {
                     let _ = old.send(WaitWake::Superseded);
@@ -513,7 +601,7 @@ impl KWinBridgeIface {
             if g.poll_generation != generation {
                 return g.superseded_poll();
             }
-            g.snapshot_unacked(effective_ack)
+            g.snapshot_unacked(effective_ack, (self.clock_now)())
         };
         serde_json::to_string(&env)
             .map_err(|err| fdo::Error::Failed(format!("serialize poll response: {err}")))
@@ -571,7 +659,6 @@ pub struct KdeBackend {
     kwin_bus_name: String,
     kglobalaccel_bus_name: String,
     state: Arc<Mutex<KWinBridgeState>>,
-    configure_notify: Arc<Notify>,
     kga_action_map: Arc<Mutex<BTreeMap<String, u32>>>,
     kga_lock: Arc<AsyncMutex<()>>,
     kga_gen: Arc<AtomicU64>,
@@ -648,6 +735,8 @@ impl KdeBackend {
             ));
         }
 
+        let configure_notify = Arc::new(Notify::new());
+        let publication = Arc::new(AsyncMutex::new(()));
         let state = Arc::new(Mutex::new(KWinBridgeState {
             batch_cursor: BatchCursor::Legacy,
             gestures: crate::gesture::Gestures::default(),
@@ -665,10 +754,11 @@ impl KdeBackend {
             pending_rpcs: BTreeMap::new(),
             pending_restore: BTreeMap::new(),
             configure_tracker: AsyncConfigureTracker::new(),
+            window_commands: BTreeMap::new(),
+            configure_notify: Arc::clone(&configure_notify),
             xwayland_handles: BTreeSet::new(),
             max_scale_ceil: 1,
         }));
-        let configure_notify = Arc::new(Notify::new());
         let kga_action_map = Arc::new(Mutex::new(BTreeMap::new()));
         let kga_lock = Arc::new(AsyncMutex::new(()));
         let kga_gen = Arc::new(AtomicU64::new(0));
@@ -676,7 +766,7 @@ impl KdeBackend {
         let iface = KWinBridgeIface {
             #[cfg(test)]
             gates: delivery_tests::Gates::default(),
-            publication: AsyncMutex::new(()),
+            publication: Arc::clone(&publication),
             dbus_conn: dbus_conn.clone(),
             kwin_bus_name: cfg.kwin_bus_name.clone(),
             kglobalaccel_bus_name: cfg.kglobalaccel_bus_name.clone(),
@@ -738,13 +828,14 @@ impl KdeBackend {
                 loop {
                     reaper_notify.notified().await;
                     loop {
+                        let guard = publication.lock().await;
                         let now = (reaper_clock)();
                         let (expired, has_pending) = {
                             let mut g = match reaper_state.lock() {
                                 Ok(guard) => guard,
                                 Err(p) => p.into_inner(),
                             };
-                            let exp = g.configure_tracker.expire(now);
+                            let exp = g.expire_configures(now);
                             let more = g.configure_tracker.next_deadline_us().is_some();
                             (exp, more)
                         };
@@ -758,6 +849,7 @@ impl KdeBackend {
                                 at: (reaper_clock)(),
                             });
                         }
+                        drop(guard);
                         if !has_pending {
                             break;
                         }
@@ -804,7 +896,6 @@ impl KdeBackend {
             kwin_bus_name: cfg.kwin_bus_name,
             kglobalaccel_bus_name: cfg.kglobalaccel_bus_name,
             state,
-            configure_notify,
             kga_action_map,
             kga_lock,
             kga_gen,
@@ -892,8 +983,6 @@ impl PlatformBackend for KdeBackend {
     }
 
     fn dispatch_show_and_move(&self, _plan_id: u64, ops: Vec<WindowShowMoveOp>) {
-        let now = (self.clock_now)();
-        let mut armed_any = false;
         let gone = {
             let mut g = match self.state.lock() {
                 Ok(guard) => guard,
@@ -903,16 +992,7 @@ impl PlatformBackend for KdeBackend {
             let mut missing = Vec::new();
             for op in ops {
                 if let Some(uuid) = g.handles.uuid_for(op.handle).map(str::to_owned) {
-                    if !op.is_native_fullscreen {
-                        g.configure_tracker.arm(
-                            op.handle,
-                            op.tx_gen,
-                            op.target_rect,
-                            op.target_rect,
-                            now,
-                        );
-                        armed_any = true;
-                    }
+                    g.supersede(op.handle, op.tx_gen, op.is_native_fullscreen);
                     wire_ops.push(KWinShowMoveWire {
                         internal_id: uuid,
                         tx_gen: op.tx_gen,
@@ -930,9 +1010,6 @@ impl PlatformBackend for KdeBackend {
             }
             missing
         };
-        if armed_any {
-            self.configure_notify.notify_one();
-        }
         for (handle, tx_gen) in gone {
             (self.event_sink)(PlatformEvent::ApplyOutcome {
                 outcome: ApplyOutcome::WindowGone { handle, tx_gen },
@@ -955,21 +1032,25 @@ impl PlatformBackend for KdeBackend {
             let mut wire_hides = Vec::with_capacity(hides.len());
             let mut missing = Vec::new();
             for h in hides {
-                g.configure_tracker.remove(h.handle);
-                if let Some(uuid) = g.handles.uuid_for(h.handle) {
+                if let Some(uuid) = g.handles.uuid_for(h.handle).map(str::to_owned) {
+                    g.supersede(h.handle, h.tx_gen, false);
                     wire_hides.push(KWinHideWire {
-                        internal_id: uuid.to_owned(),
+                        internal_id: uuid,
                         tx_gen: h.tx_gen,
                     });
                 } else {
                     missing.push((h.handle, h.tx_gen));
                 }
             }
-            let wire_focus = focus.map(|f| KWinFocusWire {
-                internal_id: f
-                    .target
-                    .and_then(|h| g.handles.uuid_for(h).map(str::to_owned)),
-                focus_gen: f.focus_gen,
+            let wire_focus = focus.and_then(|f| {
+                let internal_id = match f.target {
+                    Some(handle) => Some(g.handles.uuid_for(handle)?.to_owned()),
+                    None => None,
+                };
+                Some(KWinFocusWire {
+                    internal_id,
+                    focus_gen: f.focus_gen,
+                })
             });
             if !wire_hides.is_empty() || wire_focus.is_some() {
                 g.push_command(KWinCommand::HideAndFocus {
@@ -1236,6 +1317,8 @@ impl PlatformBackend for KdeBackend {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
+            g.configure_tracker.clear();
+            g.window_commands.clear();
             g.pending_restore.insert(tok, reply_tx);
             g.push_command(KWinCommand::RestoreAll { token: tok });
         }
@@ -1259,7 +1342,9 @@ impl PlatformBackend for KdeBackend {
             }
             RestoreSummary {
                 restored: 0,
-                failed: entries.len(),
+                // Even with no in-memory entries, shutdown needs a bridge
+                // confirmation before it can discard an earlier journal.
+                failed: entries.len().max(1),
             }
         };
         let kga_rem = deadline
@@ -1412,7 +1497,6 @@ fn reduce_kwin_event(
     match ev {
         KWinBridgeEvent::FullSnapshot { monitors, windows } => {
             g.gestures.reconcile();
-            g.configure_tracker.clear();
             let mon_infos: Vec<_> = monitors
                 .iter()
                 .map(crate::protocol::WaylandMonitorWire::to_monitor_info)
@@ -1432,6 +1516,14 @@ fn reduce_kwin_event(
                 .map(|w| w.internal_id.as_str())
                 .collect();
             g.handles.retain_uuids(&live_uuids);
+            // Overflow snapshots precede execution of the retained suffix.
+            // Keep its original deadlines, never pre-snapshot observations.
+            // The next poll may already have acknowledged the suffix before
+            // the snapshot batch arrives. ACKs are not execution receipts.
+            g.window_commands
+                .retain(|handle, _| g.handles.uuid_for(*handle).is_some());
+            g.configure_tracker
+                .reconcile_snapshot(|h| g.window_commands.contains_key(&h));
             g.xwayland_handles.clear();
             let live_windows = windows
                 .iter()
@@ -1486,6 +1578,7 @@ fn reduce_kwin_event(
         }
         KWinBridgeEvent::WindowDestroyed { internal_id } => {
             if let Some(handle) = g.handles.remove_uuid(&internal_id) {
+                g.window_commands.remove(&handle);
                 g.configure_tracker.remove(handle);
                 g.xwayland_handles.remove(&handle);
                 out.push(PlatformEvent::WindowDestroyed { handle, at: now });
@@ -1501,10 +1594,18 @@ fn reduce_kwin_event(
         }
         KWinBridgeEvent::WindowGeometryObserved {
             internal_id,
+            tx_gen,
             rect,
             left_mouse_down,
         } => {
             if let Some(handle) = g.handles.handle_for(&internal_id) {
+                // Forwarding an earlier sample would also contaminate Brain's
+                // coalesced geometry lane before KWin has seen this request.
+                let command = g.window_commands.get(&handle);
+                let captured = tx_gen.unwrap_or_else(|| command.map_or(0, |c| c.tx_gen));
+                if command.is_some_and(|c| c.seq > g.offered_through_seq || captured != c.tx_gen) {
+                    return;
+                }
                 let tol = g.tolerance_for(handle);
                 if let Some((tx_gen, observed_rect)) =
                     g.configure_tracker.observe(handle, rect, tol)
@@ -1518,8 +1619,9 @@ fn reduce_kwin_event(
                         at: now,
                     });
                 }
-                out.push(PlatformEvent::WindowGeometryObserved {
+                out.push(PlatformEvent::ConfigureGeometryObserved {
                     handle,
+                    tx_gen: captured,
                     rect,
                     left_mouse_down,
                     at: now,
@@ -1625,11 +1727,32 @@ fn reduce_kwin_event(
             if let Some(handle) = g.handles.handle_for(&internal_id) {
                 // Route through `AsyncConfigureTracker` so stale pre-configure rects do NOT trip
                 // Brain's `Clamped` circuit breaker (`R1-C3`).
-                let immediate = if g.configure_tracker.is_armed_for(handle, tx_gen) {
+                let Some(cmd) = g.offered(handle, tx_gen) else {
+                    return;
+                };
+                let immediate = if let Some(kind) = cmd.readback {
+                    // Consume the direct reply once, but retain the generation
+                    // for subsequent geometry from older, untagged scripts.
+                    if let Some(latest) = g.window_commands.get_mut(&handle) {
+                        latest.readback = None;
+                    }
+                    if matches!(kind, DirectReadback::SilentExpiry) {
+                        // Only Brain knows whether this move is still applying.
+                        // A readback isn't a pointer signal or a new apply outcome.
+                        out.push(PlatformEvent::LateConfigureReadback {
+                            handle,
+                            tx_gen,
+                            rect: observed_rect,
+                            at: now,
+                        });
+                        return;
+                    }
+                    Some((tx_gen, observed_rect))
+                } else if g.configure_tracker.is_armed_for(handle, tx_gen) {
                     let tol = g.tolerance_for(handle);
                     g.configure_tracker.observe(handle, observed_rect, tol)
                 } else {
-                    Some((tx_gen, observed_rect))
+                    None
                 };
                 if let Some((settled_gen, rect)) = immediate {
                     out.push(PlatformEvent::ApplyOutcome {
@@ -1661,6 +1784,10 @@ fn reduce_kwin_event(
             tx_gen,
         } => {
             if let Some(handle) = g.handles.handle_for(&internal_id) {
+                if g.offered(handle, tx_gen).is_none() {
+                    return;
+                }
+                g.window_commands.remove(&handle);
                 g.configure_tracker.remove(handle);
                 out.push(PlatformEvent::ApplyOutcome {
                     outcome: ApplyOutcome::WindowGone { handle, tx_gen },
@@ -1672,7 +1799,16 @@ fn reduce_kwin_event(
             focus_gen,
             internal_id,
         } => {
-            let target = internal_id.and_then(|id| g.handles.handle_for(&id));
+            // A retired UUID is not evidence of desktop focus.
+            let target = match internal_id {
+                Some(id) => {
+                    let Some(handle) = g.handles.handle_for(&id) else {
+                        return;
+                    };
+                    Some(handle)
+                }
+                None => None,
+            };
             out.push(PlatformEvent::ApplyOutcome {
                 outcome: ApplyOutcome::FocusApplied { focus_gen, target },
                 at: now,

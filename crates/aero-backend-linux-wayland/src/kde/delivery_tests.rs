@@ -106,6 +106,78 @@ async fn replace_awake(id: &str, future_ack: bool) {
 const LIMIT: Duration = Duration::from_secs(5);
 
 #[tokio::test]
+async fn focus_receipt_distinguishes_missing_window_from_desktop() {
+    let bus = PrivateDbus::start().await;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let log = events.clone();
+    let (backend, proxy) = start(&bus, Arc::new(move |ev| log.lock().unwrap().push(ev))).await;
+    let mut req = snapshot("script");
+    let first = poll(proxy.clone(), req.clone()).await;
+    let malformed = json!({"bridge_id":"script","daemon_epoch":first.daemon_epoch,"batch_seq":1,"events":[
+        {"type":"FocusApplied","focus_gen":2,"internal_id":null},
+        {"type":"FocusApplied","focus_gen":3}
+    ]});
+    assert!(parse_kwin_event_batch(&malformed.to_string()).is_err());
+    assert!(matches!(
+        proxy.call::<_, _, bool>("PushEventBatch", &(malformed.to_string(),)).await,
+        Err(zbus::Error::MethodError(name, ..)) if name.as_str() == "org.freedesktop.DBus.Error.InvalidArgs"
+    ));
+    assert_eq!(events.lock().unwrap().len(), 1);
+    // The rejected batch neither partially publishes nor consumes its number.
+    let raw = json!({"bridge_id":"script","daemon_epoch":first.daemon_epoch,"batch_seq":1,"events":[
+        {"type":"FocusApplied","focus_gen":1,"internal_id":"gone"},
+        {"type":"FocusApplied","focus_gen":2,"internal_id":null}
+    ]});
+    for _ in 0..2 {
+        assert!(
+            proxy
+                .call::<_, _, bool>("PushEventBatch", &(raw.to_string(),))
+                .await
+                .unwrap()
+        );
+    }
+    assert!(matches!(
+        events.lock().unwrap().as_slice(),
+        [
+            PlatformEvent::BridgeReconnected { .. },
+            PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::FocusApplied {
+                    focus_gen: 2,
+                    target: None
+                },
+                ..
+            }
+        ]
+    ));
+    for (focus_gen, target) in [(1, Some(PlatformWindowHandle(99))), (2, None)] {
+        backend.dispatch_hide_and_focus(
+            focus_gen,
+            vec![],
+            Some(FocusOp {
+                target,
+                focus_gen,
+                raise: true,
+            }),
+        );
+    }
+    req.windows = None;
+    req.monitors = None;
+    req.daemon_epoch = first.daemon_epoch;
+    req.last_ack_seq = first.seq;
+    let response = poll(proxy, req).await;
+    assert!(matches!(
+        response.commands.as_slice(),
+        [KWinCommand::HideAndFocus {
+            focus: Some(KWinFocusWire {
+                internal_id: None,
+                focus_gen: 2
+            }),
+            ..
+        }]
+    ));
+}
+
+#[tokio::test]
 async fn delayed_hide_ack_preserves_newer_configure() {
     tokio::time::timeout(LIMIT, delayed_hide()).await.unwrap();
 }

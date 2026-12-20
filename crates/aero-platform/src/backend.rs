@@ -489,6 +489,21 @@ pub enum PlatformEvent {
         left_mouse_down: bool,
         at: SimInstant,
     },
+    /// Geometry with a capture generation, coalesced like ordinary geometry.
+    ConfigureGeometryObserved {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        rect: Rect,
+        left_mouse_down: bool,
+        at: SimInstant,
+    },
+    /// One direct frame readback after silent bridge expiry, for confirmation only.
+    LateConfigureReadback {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        rect: Rect,
+        at: SimInstant,
+    },
     WindowTitleChanged {
         handle: PlatformWindowHandle,
         title: String,

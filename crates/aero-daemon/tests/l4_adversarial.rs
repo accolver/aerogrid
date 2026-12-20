@@ -66,6 +66,14 @@ struct L4Harness {
 }
 
 impl L4Harness {
+    fn pending_moves(&mut self) -> Vec<aero_platform::WindowShowMoveOp> {
+        self.brain
+            .take_pending_async_plans()
+            .into_iter()
+            .flat_map(|p| p.plan.show_and_move)
+            .collect()
+    }
+
     fn last_unhide(&self) -> aero_platform::WindowShowMoveOp {
         self.backend
             .dispatches()
@@ -5651,6 +5659,102 @@ shell = ['/bin/sh', '-c']
 }
 
 #[test]
+fn focus_receipt_requires_current_target_and_generation() {
+    for profile in TargetProfile::ALL {
+        let mut h = L4Harness::with_execution("config-version = 2", profile, false, false);
+        h.spawn_window(100, 300, "live");
+        let first = h.pending_moves().remove(0);
+        h.report_frame(&first, first.target_rect);
+        let Some(current) = h.brain.focus_fsm().expectation().cloned() else {
+            panic!("missing initial focus for {profile:?}");
+        };
+        assert_eq!(current.target, Some(first.handle));
+        for (focus_gen, target) in [
+            (current.focus_gen, None),
+            (current.focus_gen - 1, current.target),
+        ] {
+            let at = h.clock.advance_ms(1);
+            h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::FocusApplied { focus_gen, target },
+                at,
+            });
+            h.brain.drain_all(at);
+            assert_eq!(h.brain.focus_fsm().expectation(), Some(&current));
+        }
+        h.brain.expire_deadlines(h.clock.advance_ms(1201));
+        let Some(retry) = h.brain.focus_fsm().expectation().cloned() else {
+            panic!("missing focus retry for {profile:?}");
+        };
+        assert!(retry.focus_gen > current.focus_gen);
+        assert_eq!(retry.target, current.target);
+        assert_eq!(h.pending_moves(), []);
+        let at = h.clock.advance_ms(1);
+        h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::FocusApplied {
+                focus_gen: retry.focus_gen,
+                target: retry.target,
+            },
+            at,
+        });
+        h.brain.drain_all(at);
+        let settled = h
+            .brain
+            .focus_fsm()
+            .expectation()
+            .and_then(|e| e.settled_until);
+        assert_eq!(settled, Some(at.saturating_add_us(100_000)));
+        let at = h.clock.advance_ms(50);
+        h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::FocusApplied {
+                focus_gen: retry.focus_gen,
+                target: retry.target,
+            },
+            at,
+        });
+        h.brain.drain_all(at);
+        h.brain.expire_deadlines(h.clock.advance_ms(51));
+        assert!(h.brain.focus_fsm().expectation().is_none());
+        assert!(h.brain.take_pending_async_plans().is_empty());
+    }
+}
+
+#[test]
+fn kde_focus_receipt_from_before_hide_cannot_confirm_silent_return() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    let first = h.pending_moves().remove(0);
+    h.report_frame(&first, first.target_rect);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::WindowFocused {
+        handle: Some(first.handle),
+        explicit_user_click: false,
+        at,
+    });
+    h.brain.drain_all(at);
+    h.run_ipc_sync(&["workspace", "2"]);
+    let hidden: Vec<_> = h
+        .brain
+        .take_pending_async_plans()
+        .into_iter()
+        .flat_map(|p| p.plan.hides)
+        .map(|op| op.handle)
+        .collect();
+    assert_eq!(hidden, [first.handle]);
+    h.run_ipc_sync(&["workspace", "1"]);
+    let show = h.pending_moves().remove(0);
+    h.report_frame(&show, show.target_rect);
+    h.brain.expire_deadlines(h.clock.advance_ms(1201));
+    let plans = h.brain.take_pending_async_plans();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].plan.show_and_move, []);
+    assert_eq!(
+        plans[0].plan.focus.and_then(|f| f.target),
+        Some(first.handle)
+    );
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn macos_native_fullscreen_and_minimize_dispatch_ax_preserve_restore_to_and_never_corner_park() {
     use aero_backend_macos::{
@@ -10497,4 +10601,215 @@ fn macos_short_readback_waits_for_screen_change_and_retries_once() {
         h.brain.expire_deadlines(h.clock.advance_ms(700));
         assert_eq!(last(&h).tx_gen, retry.tx_gen);
     }
+}
+
+#[test]
+fn silent_expiry_is_opt_in_for_async_kde_only() {
+    for (profile, sync) in [
+        (TargetProfile::LinuxGnome, false),
+        (TargetProfile::LinuxKde, true),
+    ] {
+        let mut h = L4Harness::with_execution("config-version = 2", profile, false, sync);
+        h.spawn_window(100, 300, "live");
+        for _ in 0..2 {
+            h.brain.expire_deadlines(h.clock.advance_ms(501));
+        }
+        assert!(
+            matches!(
+                h.brain.geometry_fsm().state(PlatformWindowHandle(100)),
+                Some(GeometryState::Clamped { .. })
+            ),
+            "{profile:?}"
+        );
+    }
+}
+
+#[test]
+fn kde_unobserved_deadlines() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    let handle = PlatformWindowHandle(100);
+    let first = h.pending_moves().remove(0);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let retry = h.pending_moves();
+    assert_eq!(retry.len(), 1);
+    assert!(retry[0].tx_gen > first.tx_gen);
+    h.report_frame(&first, first.target_rect);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let state = h.brain.geometry_fsm().state(handle);
+    assert!(
+        matches!(
+            state,
+            Some(GeometryState::Idle {
+                last_expected_rect: None
+            })
+        ),
+        "{state:?}"
+    );
+    for _ in 0..4 {
+        h.brain.expire_deadlines(h.clock.advance_ms(1201));
+        assert_eq!(h.pending_moves(), []);
+        let answer = h.run_ipc_sync(&["list-windows", "--all"]);
+        assert_eq!(answer.exit_code, 0);
+        assert_eq!(h.pending_moves(), []);
+    }
+    h.brain
+        .push_platform_event(PlatformEvent::FullRefreshRequested { epoch: 1 });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let fresh = h.pending_moves();
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].target_rect, first.target_rect);
+    h.report_frame(&retry[0], first.target_rect);
+    assert!(
+        matches!(h.brain.geometry_fsm().state(handle), Some(GeometryState::Applying { expected_gen, last_observed_rect: None, .. }) if *expected_gen == fresh[0].tx_gen)
+    );
+    h.report_frame(&fresh[0], fresh[0].target_rect);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    assert!(
+        matches!(h.brain.geometry_fsm().state(handle), Some(GeometryState::Idle { last_expected_rect: Some(r) }) if *r == first.target_rect)
+    );
+}
+
+#[test]
+fn kde_retry_rejects_queued_geometry() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    let first = h.pending_moves().remove(0);
+    let actual = Rect::new(0, 0, 800, 600);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowGeometryObserved {
+            handle: first.handle,
+            rect: actual,
+            left_mouse_down: false,
+            at: h.clock.advance_ms(1),
+        });
+    h.report_frame(&first, actual);
+    assert_eq!(h.pending_moves().len(), 1);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let state = h.brain.geometry_fsm().state(first.handle);
+    assert!(
+        matches!(
+            state,
+            Some(GeometryState::Idle {
+                last_expected_rect: None
+            })
+        ),
+        "{state:?}"
+    );
+}
+
+#[test]
+fn kde_inspection_is_not_layout_intent() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    for _ in 0..2 {
+        h.brain.expire_deadlines(h.clock.advance_ms(501));
+    }
+    assert_eq!(h.pending_moves().len(), 2);
+    assert_eq!(h.run_ipc_sync(&["list-exec-env-vars"]).exit_code, 0);
+    assert_eq!(h.pending_moves(), []);
+    let id = h.send_ipc(&["debug-windows"]);
+    assert!(h.brain.has_active_transaction());
+    assert_eq!(h.pending_moves(), []);
+    let token = h
+        .backend
+        .dispatches()
+        .into_iter()
+        .find_map(|d| match d {
+            MockDispatch::DumpDebugInfo {
+                token,
+                handle: PlatformWindowHandle(100),
+            } => Some(token),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no debug RPC"));
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token,
+        result: Ok(RpcPayload::WindowDebugInfo("live".into())),
+        at,
+    });
+    h.brain.drain_all(at);
+    assert!(
+        h.brain
+            .take_completed_ipc()
+            .iter()
+            .any(|r| r.request_id == id
+                && r.answer.exit_code == 0
+                && r.answer.stdout.contains("live"))
+    );
+    assert_eq!(h.pending_moves(), []);
+}
+
+#[test]
+fn kde_sibling_retry_cannot_renew_exhausted_move() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "first");
+    h.spawn_window(200, 301, "second");
+    let first = h
+        .pending_moves()
+        .into_iter()
+        .rev()
+        .find(|op| op.handle == PlatformWindowHandle(100))
+        .unwrap_or_else(|| panic!("no first move"));
+    h.report_frame(&first, Rect::new(0, 0, 800, 600));
+    assert_eq!(h.pending_moves().len(), 1);
+    // First retry exhausted in the same sweep that retries its sibling.
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let moves = h.pending_moves();
+    assert_eq!(moves.len(), 1);
+    assert_eq!(moves[0].handle, PlatformWindowHandle(200));
+    for _ in 0..4 {
+        h.brain.expire_deadlines(h.clock.advance_ms(501));
+        assert_eq!(h.pending_moves(), []);
+    }
+}
+
+#[test]
+fn kde_retry_with_a_real_mismatch_still_clamps() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    let retry = h.pending_moves().remove(1);
+    let actual = Rect::new(0, 0, 800, 600);
+    h.report_frame(&retry, actual);
+    assert_eq!(
+        h.brain.geometry_fsm().clamped_observed_rect(retry.handle),
+        Some(actual)
+    );
+}
+
+#[test]
+fn kde_stale_gone_and_focus_reconciliation_do_not_restart_moves() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    let first = h.pending_moves().remove(0);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    assert_eq!(h.pending_moves().len(), 1);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::WindowGone {
+            handle: first.handle,
+            tx_gen: first.tx_gen,
+        },
+        at,
+    });
+    h.brain.drain_all(at);
+    assert!(h.brain.world().window_by_handle(first.handle).is_some());
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    assert_eq!(h.pending_moves(), []);
+    h.brain.expire_deadlines(h.clock.advance_ms(201));
+    let plans = h.brain.take_pending_async_plans();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].plan.show_and_move, []);
+    assert_eq!(
+        plans[0].plan.focus.as_ref().and_then(|f| f.target),
+        Some(first.handle)
+    );
 }

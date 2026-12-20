@@ -494,6 +494,10 @@ pub struct DaemonBrain {
 
     pub(super) hidden_handles: BTreeSet<PlatformWindowHandle>,
     pub(super) last_dispatched_rects: BTreeMap<PlatformWindowHandle, Rect>,
+    /// Invalidate only on independent intent, never on a sibling's retry.
+    unobserved_moves: BTreeSet<PlatformWindowHandle>,
+    /// Latest `KWin` show/hide, retained through silent expiry and monitor refresh.
+    kwin_generation: BTreeMap<PlatformWindowHandle, u64>,
     pub(super) last_dispatched_floating: BTreeMap<PlatformWindowHandle, bool>,
     pub(super) last_dispatched_focus: Option<PlatformWindowHandle>,
     pub(super) last_observed_native_focus: Option<PlatformWindowHandle>,
@@ -568,7 +572,7 @@ pub struct DaemonBrain {
     pub(super) lane1_os_queue: VecDeque<PlatformEvent>,
     pub(super) lane2_tx_queue: VecDeque<QueuedTransaction>,
     pub(super) active_tx: Option<ActiveTransaction>,
-    pub(super) bg_geometry: BTreeMap<PlatformWindowHandle, (Rect, bool, SimInstant)>,
+    pub(super) bg_geometry: BTreeMap<PlatformWindowHandle, (Rect, bool, SimInstant, u64)>,
     pub(super) bg_pointer_moved: Option<(Point, PointerHit, SimInstant)>,
     pub(super) bg_titles: BTreeMap<PlatformWindowHandle, (String, SimInstant)>,
     pub(super) bg_full_refresh_epoch: Option<u64>,
@@ -609,11 +613,7 @@ impl DaemonBrain {
         let focused = &world.workspaces()[world.global_focus().workspace];
         let initial_ws = focused.name.clone();
         let initial_mon = world.monitors()[focused.monitor()].info.id.clone();
-        let initial_mode = if cfg.config.modes.contains_key("main") {
-            Some("main".to_owned())
-        } else {
-            cfg.config.modes.keys().next().cloned()
-        };
+        let initial_mode = Self::initial_mode(&cfg.config);
 
         let mut brain = Self {
             world,
@@ -644,6 +644,8 @@ impl DaemonBrain {
             next_cmd_token: 1,
             hidden_handles: BTreeSet::new(),
             last_dispatched_rects: BTreeMap::new(),
+            unobserved_moves: BTreeSet::new(),
+            kwin_generation: BTreeMap::new(),
             last_dispatched_floating: BTreeMap::new(),
             last_dispatched_focus: None,
             last_observed_native_focus: None,
@@ -705,6 +707,14 @@ impl DaemonBrain {
         brain.sync_tray_state();
         brain.sync_ewmh_desktops();
         brain
+    }
+
+    fn initial_mode(config: &SynthesizedConfig) -> Option<String> {
+        if config.modes.contains_key("main") {
+            Some("main".to_owned())
+        } else {
+            config.modes.keys().next().cloned()
+        }
     }
 
     // --- Read-only inspection getters (used by tests & runtime) ---
@@ -1146,13 +1156,26 @@ impl DaemonBrain {
     /// Pushes an incoming [`PlatformEvent`] into its proper scheduling lane (`TDD.md §6.2.1`).
     pub fn push_platform_event(&mut self, event: PlatformEvent) {
         match event {
+            PlatformEvent::ConfigureGeometryObserved {
+                handle,
+                tx_gen,
+                rect,
+                left_mouse_down,
+                at,
+            } => {
+                if !self.superseded_geometry(handle, tx_gen) {
+                    self.bg_geometry
+                        .insert(handle, (rect, left_mouse_down, at, tx_gen));
+                }
+            }
             PlatformEvent::WindowGeometryObserved {
                 handle,
                 rect,
                 left_mouse_down,
                 at,
             } => {
-                self.bg_geometry.insert(handle, (rect, left_mouse_down, at));
+                self.bg_geometry
+                    .insert(handle, (rect, left_mouse_down, at, self.tx_gen));
             }
             PlatformEvent::PointerMoved { point, hit, at } => {
                 self.bg_pointer_moved = Some((point, hit, at));
@@ -1351,7 +1374,7 @@ impl DaemonBrain {
                 if let Some(handle) = self.world.windows()[wk].platform_handle() {
                     if self.last_observed_native_focus != Some(handle) {
                         self.last_dispatched_focus = None;
-                        self.emit_layout_plan();
+                        self.emit_layout_plan_inner(false);
                     }
                 }
             }
@@ -1387,7 +1410,11 @@ impl DaemonBrain {
                 .retain(|_, r| r.deadline().is_none_or(|at| at > self.now));
         }
         // 4. Geometry Echo FSM deadline sweep (`Applying` retries & `Clamped` breaker).
-        let geo_effects = self.geometry_fsm.expire_deadlines(self.now);
+        let geo_effects = self
+            .geometry_fsm
+            .expire_configures(self.now, self.async_kde());
+        self.unobserved_moves
+            .extend(geo_effects.exhausted_unobserved);
         for (handle, min_size) in geo_effects.newly_clamped {
             if let Some(wk) = self.world.window_by_handle(handle) {
                 self.world
@@ -1409,7 +1436,7 @@ impl DaemonBrain {
             for handle in geo_effects.retry_handles {
                 let _ = self.last_dispatched_rects.remove(&handle);
             }
-            self.emit_layout_plan();
+            self.emit_layout_plan_inner(false);
         }
     }
 
@@ -1777,6 +1804,16 @@ impl DaemonBrain {
                     );
                 }
             }
+            PlatformEvent::LateConfigureReadback {
+                handle,
+                tx_gen,
+                rect,
+                at,
+            } => {
+                self.advance_now(at);
+                let tol = self.tolerance_for_handle(Some(handle));
+                self.confirm_kwin_geometry(handle, tx_gen, rect, tol);
+            }
             PlatformEvent::ApplyOutcome { outcome, at } => {
                 self.advance_now(at);
                 self.reduce_apply_outcome(outcome, at);
@@ -1809,6 +1846,7 @@ impl DaemonBrain {
                 }
             }
             PlatformEvent::WindowGeometryObserved { .. }
+            | PlatformEvent::ConfigureGeometryObserved { .. }
             | PlatformEvent::WindowTitleChanged { .. }
             | PlatformEvent::FullRefreshRequested { .. }
             | PlatformEvent::HotkeyTriggered { .. } => {}
@@ -1891,6 +1929,8 @@ impl DaemonBrain {
         self.last_dispatched_focus = None;
         self.last_observed_native_focus = None;
         self.bg_geometry.clear();
+        self.kwin_generation.clear();
+        self.unobserved_moves.clear();
         self.bg_titles.clear();
         let clamped_windows: Vec<WindowKey> = self
             .world
@@ -2194,6 +2234,8 @@ impl DaemonBrain {
             self.active_user_drag = None;
         }
         self.bg_geometry.remove(&handle);
+        self.kwin_generation.remove(&handle);
+        self.unobserved_moves.remove(&handle);
         self.bg_titles.remove(&handle);
         self.hidden_handles.remove(&handle);
         self.xwayland_handles.remove(&handle);
@@ -2401,6 +2443,12 @@ impl DaemonBrain {
         }
         if self.xwayland_handles.remove(&old_handle) {
             self.xwayland_handles.insert(new_handle);
+        }
+        self.unobserved_moves.remove(&new_handle);
+        self.kwin_generation.remove(&new_handle);
+        self.kwin_generation.remove(&old_handle);
+        if self.unobserved_moves.remove(&old_handle) {
+            self.unobserved_moves.insert(new_handle);
         }
         if let Some(rect) = self.last_dispatched_rects.remove(&old_handle) {
             self.last_dispatched_rects.insert(new_handle, rect);
@@ -2850,7 +2898,7 @@ impl DaemonBrain {
                 {
                     self.bg_geometry
                         .entry(m.handle)
-                        .or_insert((frame, false, at));
+                        .or_insert((frame, false, at, m.generation));
                 }
             }
         }
@@ -2962,14 +3010,14 @@ impl DaemonBrain {
                 if self
                     .bg_geometry
                     .get(&fh)
-                    .is_some_and(|&(_, down, observed)| {
+                    .is_some_and(|&(_, down, observed, _)| {
                         down && observed <= at
                             && self
                                 .last_left_mouse_down_at
                                 .is_none_or(|press| observed >= press)
                     })
                 {
-                    if let Some((rect, _down, obs_at)) = self.bg_geometry.remove(&fh) {
+                    if let Some((rect, _down, obs_at, _)) = self.bg_geometry.remove(&fh) {
                         self.advance_now(obs_at);
                         let tol = self.tolerance_for_handle(Some(fh));
                         let baseline = self.geometry_fsm.clamped_observed_rect(fh);
@@ -2987,11 +3035,11 @@ impl DaemonBrain {
 
         // Flush any queued `bg_geometry` for the actively dragged window first (`C1`).
         if let Some(drag_handle) = self.active_user_drag.as_ref().map(|d| d.handle) {
-            if let Some((rect, _down, obs_at)) = self
+            if let Some((rect, _down, obs_at, _)) = self
                 .bg_geometry
                 .get(&drag_handle)
                 .copied()
-                .filter(|(_, _, obs)| *obs <= at)
+                .filter(|(_, _, obs, _)| *obs <= at)
             {
                 self.bg_geometry.remove(&drag_handle);
                 self.advance_now(obs_at);
@@ -3296,6 +3344,20 @@ impl DaemonBrain {
         }
     }
 
+    fn confirm_focus(&mut self, focus_gen: u64, target: Option<PlatformWindowHandle>) {
+        // Gate the observation too: a late receipt must not mask a
+        // failed transfer or erase a newer native focus change.
+        if self.focus_fsm.expectation().is_some_and(|exp| {
+            exp.focus_gen == focus_gen
+                && exp.target == target
+                && exp.settled_until.is_none()
+                && self.now < exp.hard_deadline
+        }) {
+            self.last_observed_native_focus = target;
+            self.focus_fsm.on_focus_applied(focus_gen, self.now);
+        }
+    }
+
     fn record_x11_hide_failure(&mut self, handle: PlatformWindowHandle, kind: WalFailure) {
         if self.pending_x11_hides.contains_key(&handle) && self.enabled {
             let retry = match self.x11_wal_retries.get(&handle) {
@@ -3313,13 +3375,14 @@ impl DaemonBrain {
         self.confirm_corner_show(&outcome);
         match outcome {
             ApplyOutcome::WindowGone { handle, tx_gen }
+                if self.async_kde() && self.kwin_generation.get(&handle) != Some(&tx_gen) => {}
+            ApplyOutcome::WindowGone { handle, tx_gen }
             | ApplyOutcome::AccessDenied { handle, tx_gen }
                 if self.profile == TargetProfile::MacOs
                     && self.mac_geometry_generation.get(&handle)
                         != Some(&(tx_gen, self.topology_epoch)) => {}
             ApplyOutcome::FocusApplied { focus_gen, target } => {
-                self.last_observed_native_focus = target;
-                self.focus_fsm.on_focus_applied(focus_gen, self.now);
+                self.confirm_focus(focus_gen, target);
             }
             ApplyOutcome::WindowGone { handle, .. } => {
                 // Ignore stale `WindowGone` if the window was already remapped to a new handle (`TDD.md §6.4`).
@@ -3501,19 +3564,49 @@ impl DaemonBrain {
             GeometryOutcomeAction::NeedsRetry => {
                 if let Some(h) = outcome_handle(other) {
                     let _ = self.last_dispatched_rects.remove(&h);
-                    self.emit_layout_plan();
+                    self.emit_layout_plan_inner(false);
                 }
             }
             GeometryOutcomeAction::None => {}
         }
     }
 
-    fn drain_background(&mut self) -> bool {
+    fn async_kde(&self) -> bool {
+        self.profile == TargetProfile::LinuxKde && !self.sync_plan_execution
+    }
+
+    // A Lane 1 mismatch may dispatch a retry before this sample drains.
+    // Fence only the superseded handle, not unrelated plan generations.
+    fn superseded_geometry(&self, handle: PlatformWindowHandle, queued_gen: u64) -> bool {
+        self.async_kde()
+            && self
+                .kwin_generation
+                .get(&handle)
+                .is_some_and(|latest| *latest > queued_gen)
+    }
+
+    fn confirm_kwin_geometry(
+        &mut self,
+        handle: PlatformWindowHandle,
+        generation: u64,
+        rect: Rect,
+        tolerance: i32,
+    ) {
+        if self.async_kde() && self.kwin_generation.get(&handle) == Some(&generation) {
+            self.geometry_fsm
+                .confirm_matching_configure(handle, generation, rect, tolerance, self.now);
+        }
+    }
+
+    fn drain_background_geometry(&mut self) -> bool {
         let mut did_work = false;
         let geom_items: Vec<_> = std::mem::take(&mut self.bg_geometry).into_iter().collect();
-        for (handle, (rect, left_mouse_down, at)) in geom_items {
+        for (handle, (rect, left_mouse_down, at, queued_gen)) in geom_items {
             did_work = true;
             self.advance_now(at);
+            if self.superseded_geometry(handle, queued_gen) {
+                continue;
+            }
             // A compositor can report button-up geometry before its authoritative
             // grab-end (including cancellation). Only that end can commit the move.
             if self
@@ -3552,6 +3645,7 @@ impl DaemonBrain {
                 == Some(handle);
             let tol = self.tolerance_for_handle(Some(handle));
             let baseline = self.geometry_fsm.clamped_observed_rect(handle);
+            self.confirm_kwin_geometry(handle, queued_gen, rect, tol);
             match self.geometry_fsm.on_geometry_observed(
                 handle,
                 rect,
@@ -3592,6 +3686,11 @@ impl DaemonBrain {
             }
         }
 
+        did_work
+    }
+
+    fn drain_background(&mut self) -> bool {
+        let mut did_work = self.drain_background_geometry();
         if let Some((point, hit, at)) = self.bg_pointer_moved.take() {
             did_work = true;
             self.advance_now(at);
@@ -4010,7 +4109,7 @@ impl DaemonBrain {
         }
 
         // Transaction finished: flush final layout plan, publish diff events, and reply!
-        self.emit_layout_plan();
+        self.emit_layout_plan_inner(false);
         self.publish_state_diff_events();
         if let TransactionOrigin::Ipc { request_id, .. } = tx.origin {
             let answer = ServerAnswer {
@@ -4381,7 +4480,7 @@ impl DaemonBrain {
                 pid_hint,
             } => {
                 // Flush accumulated layout diff BEFORE suspending (`TDD.md §6.2.2`).
-                self.emit_layout_plan();
+                self.emit_layout_plan_inner(false);
                 self.publish_state_diff_events();
                 tx.suspended = Some(SuspendedRpc {
                     token,
@@ -4896,7 +4995,44 @@ impl DaemonBrain {
     // --- Layout Plan Builder & Staging (`TDD.md §6.2.3, §6.3`) ---
 
     pub(super) fn emit_layout_plan(&mut self) {
+        self.invalidate_unobserved_moves();
         self.emit_layout_plan_inner(false);
+    }
+
+    fn invalidate_unobserved_moves(&mut self) {
+        // An automatic retry solves the whole desktop. Consuming exhausted
+        // siblings there could keep two silent clients retrying forever.
+        for handle in std::mem::take(&mut self.unobserved_moves) {
+            if matches!(
+                self.geometry_fsm.state(handle),
+                Some(crate::echo::GeometryState::Idle {
+                    last_expected_rect: None
+                })
+            ) {
+                self.last_dispatched_rects.remove(&handle);
+            }
+        }
+    }
+
+    fn arm_focus(
+        &mut self,
+        target: Option<PlatformWindowHandle>,
+        suppress: SmallVec<[PlatformWindowHandle; 8]>,
+    ) -> FocusOp {
+        self.focus_gen = self.focus_gen.saturating_add(1);
+        self.last_dispatched_focus = target;
+        if self.profile == TargetProfile::LinuxKde {
+            // Do not use an observation from before a hide/restore to
+            // suppress reconciliation of an unconfirmed KWin activation.
+            self.last_observed_native_focus = None;
+        }
+        self.focus_fsm
+            .arm_focus_plan(target, self.focus_gen, suppress, self.now);
+        FocusOp {
+            target,
+            focus_gen: self.focus_gen,
+            raise: true,
+        }
     }
 
     fn emit_layout_plan_inner(&mut self, retry_hide: bool) {
@@ -4950,19 +5086,7 @@ impl DaemonBrain {
                 .iter()
                 .any(|op| self.pending_x11_shows.contains_key(&op.handle))
         {
-            self.focus_gen = self.focus_gen.saturating_add(1);
-            self.last_dispatched_focus = desired_focus;
-            self.focus_fsm.arm_focus_plan(
-                desired_focus,
-                self.focus_gen,
-                diff.suppress_focus_from_hiding.clone(),
-                self.now,
-            );
-            Some(FocusOp {
-                target: desired_focus,
-                focus_gen: self.focus_gen,
-                raise: true,
-            })
+            Some(self.arm_focus(desired_focus, diff.suppress_focus_from_hiding.clone()))
         } else {
             None
         };
@@ -5560,8 +5684,28 @@ impl DaemonBrain {
         }
     }
 
+    fn record_kwin_generations(&mut self, plan: &DesiredLayoutPlan) {
+        if !self.async_kde() {
+            return;
+        }
+        let shows = plan.show_and_move.iter().map(|op| (op.handle, op.tx_gen));
+        let hides = plan.hides.iter().map(|op| (op.handle, op.tx_gen));
+        for (handle, generation) in shows.chain(hides) {
+            self.kwin_generation.insert(handle, generation);
+            // Mouse-up can consume a sample directly, before background drain.
+            if self
+                .bg_geometry
+                .get(&handle)
+                .is_some_and(|g| g.3 < generation)
+            {
+                self.bg_geometry.remove(&handle);
+            }
+        }
+    }
+
     fn dispatch_built_plan(&mut self, mut plan: DesiredLayoutPlan) {
         self.stamp_x11_lifetimes(&mut plan);
+        self.record_kwin_generations(&plan);
         self.plan_id = plan.plan_id;
         self.coordinator.mark_latest_plan_id(plan.plan_id);
         if self.profile == TargetProfile::MacOs {
