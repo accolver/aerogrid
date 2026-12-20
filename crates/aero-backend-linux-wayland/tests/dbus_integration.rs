@@ -341,6 +341,7 @@ async fn dbus_session_auto_detection_distinguishes_gnome_and_kde() {
 
 struct MockGnomeRecovery {
     calls: Arc<Mutex<u32>>,
+    restored: u32,
 }
 
 #[interface(name = "org.aerospace_rs.GnomeBridge")]
@@ -348,8 +349,161 @@ impl MockGnomeRecovery {
     fn recover_windows(&self) -> u32 {
         let mut g = self.calls.lock().unwrap();
         *g += 1;
-        3
+        self.restored
     }
+}
+
+async fn restore_gnome(
+    backend: &Arc<GnomeBackend>,
+    peer: &mut BufReader<UnixStream>,
+    count: usize,
+    budget: Duration,
+    reply: Option<aero_platform::RestoreSummary>,
+) -> aero_platform::RestoreSummary {
+    use aero_platform::RecoveryEntry;
+    let backend = Arc::clone(backend);
+    let entries: Vec<_> = (0..count)
+        .map(|id| RecoveryEntry {
+            handle: PlatformWindowHandle(u64::try_from(id).unwrap() + 1),
+            pid: 42,
+            process_start_time: 1,
+            restore_rect: Rect::new(0, 0, 800, 600),
+            parked_corner_pos: None,
+            hide_method: HideMethod::WaylandMinimize,
+            taskbar_removed: false,
+            parked_size: None,
+        })
+        .collect();
+    let restore =
+        tokio::task::spawn_blocking(move || backend.restore_all_windows_blocking(&entries, budget));
+    let DaemonToGnomeBridge::RestoreAll { token } = read_command(peer).await else {
+        panic!("expected RestoreAll");
+    };
+    if let Some(summary) = reply {
+        let mut bytes = serde_json::to_vec(&GnomeBridgeToDaemon::RestoreSummary {
+            token,
+            restored: summary.restored,
+            failed: summary.failed,
+        })
+        .unwrap();
+        bytes.push(b'\n');
+        peer.write_all(&bytes).await.unwrap();
+    }
+    tokio::time::timeout(budget + Duration::from_secs(1), restore)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn gnome_restore_case(budget: Duration) {
+    use aero_platform::RestoreSummary;
+    let bus = PrivateDbus::start().await;
+    let shell = bus.connect().await;
+    let name = "io.aerogrid.test.Restore";
+    // Dispatch unknown-object errors now, not after the recovery service
+    // is registered for the success cases below.
+    let server = shell.object_server();
+    shell.request_name(name).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = GnomeBackendConfig::new(
+        tmp.path().join("state"),
+        CompiledKeymap {
+            mode: "main".into(),
+            bindings: vec![],
+        },
+    );
+    cfg.expected_shell_bus_name = name.into();
+    cfg.include_system_lock_bus = false;
+    let backend = GnomeBackend::start(cfg, bus.connect().await, Arc::new(|_| {})).unwrap();
+    let mut peer = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    peer.write_all(b"{\"type\":\"Hello\",\"protocol_version\":1}\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_command(&mut peer).await,
+        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+    ));
+    assert!(matches!(
+        read_command(&mut peer).await,
+        DaemonToGnomeBridge::SetBindings { .. }
+    ));
+
+    // Authenticated but silent UDS. The shell owns the name without
+    // exporting RecoverWindows, so any fallback must fail too.
+    for count in [2, 0] {
+        let summary = restore_gnome(&backend, &mut peer, count, budget, None).await;
+        assert_eq!(
+            summary,
+            RestoreSummary {
+                restored: 0,
+                failed: count.max(1)
+            }
+        );
+        assert!(!summary.all_restored());
+    }
+    let calls = Arc::new(Mutex::new(0));
+    server
+        .at(
+            GNOME_RECOVERY_DBUS_PATH,
+            MockGnomeRecovery {
+                calls: Arc::clone(&calls),
+                restored: 0,
+            },
+        )
+        .await
+        .unwrap();
+    if budget.is_zero() {
+        // Even an available fallback must not run beyond the shared deadline.
+        assert_eq!(
+            restore_gnome(&backend, &mut peer, 0, budget, None).await,
+            RestoreSummary {
+                restored: 0,
+                failed: 1
+            }
+        );
+        assert_eq!(*calls.lock().unwrap(), 0);
+    } else {
+        for summary in [
+            RestoreSummary::default(),
+            RestoreSummary {
+                restored: 2,
+                failed: 0,
+            },
+            RestoreSummary {
+                restored: 1,
+                failed: 1,
+            },
+        ] {
+            assert_eq!(
+                restore_gnome(
+                    &backend,
+                    &mut peer,
+                    summary.restored + summary.failed,
+                    budget,
+                    Some(summary)
+                )
+                .await,
+                summary
+            );
+        }
+        assert_eq!(*calls.lock().unwrap(), 0);
+        assert_eq!(
+            restore_gnome(&backend, &mut peer, 0, budget, None).await,
+            RestoreSummary::default()
+        );
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+    backend.shutdown();
+}
+
+#[tokio::test]
+async fn gnome_restore_exhausted_deadline() {
+    gnome_restore_case(Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn gnome_restore_dbus_fallback() {
+    gnome_restore_case(Duration::from_secs(1)).await;
 }
 
 #[tokio::test]
@@ -365,6 +519,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
             GNOME_RECOVERY_DBUS_PATH,
             MockGnomeRecovery {
                 calls: Arc::clone(&recover_calls),
+                restored: 3,
             },
         )
         .await
