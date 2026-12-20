@@ -292,6 +292,9 @@ outer.bottom = 8
     gesture = {}
     last_rehide_probe = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
+    instrument = not mac and os.getenv("AEROGRID_MEASURE_LOADED") == "1"
+    if instrument and (budget != "loaded" or os.getenv("AEROGRID_GNOME_TRACE") != "0"):
+        raise RuntimeError("loaded timings require the untraced loaded compositor runner")
     probe = manager = None
     timings = (not mac and not kde and budget in (None, "0")
                and os.getenv("AEROGRID_GNOME_TRACE") != "0")
@@ -307,7 +310,7 @@ outer.bottom = 8
             env = os.environ.copy()
             env.pop("AEROGRID_LOADED_TIMINGS", None)
             env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
-            if budget == "loaded" and os.getenv("AEROGRID_MEASURE_LOADED") == "1":
+            if instrument:
                 from loaded_timings import Probe
                 probe = Probe(work, "kde" if kde else "gnome")
                 env.update(probe.env)
@@ -703,10 +706,12 @@ outer.bottom = 8
                 print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
         raise
     finally:
-        for child in reversed(children):
-            close(child)
-        if probe and manager:
-            probe.finish(manager.pid)
+        try:
+            for child in reversed(children):
+                close(child)
+        finally:
+            if probe and manager:
+                probe.finish(manager.pid)
 
 
 def set_bridge(enabled, children):

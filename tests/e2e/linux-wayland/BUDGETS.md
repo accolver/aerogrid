@@ -33,8 +33,10 @@ applies to restores. `loaded-live` is a different workload.
 On both Linux probes, `misses` counts samples at or above the limit. The
 nearest-rank p99 must be below 500000 ns (Brain) and 200000 ns (Stage B).
 Require a clean harness exit, including native and journal checks. On failure
-the runner prints a private diagnostics filename with successful physical
-write durations, including late or rejected writes. Keep these with the run
+the runner sends summaries to stderr and, for a readable current-run export,
+prints a private diagnostics filename with write outcomes and durations,
+including late or rejected writes. Set `AEROGRID_DIAGNOSTICS` to an existing
+directory (default `/diagnostics` if present, else system temp). Keep these with the run
 log; never treat this list as a passing sample. See TDD §12.2 for intervals.
 
 ### Fixture modes

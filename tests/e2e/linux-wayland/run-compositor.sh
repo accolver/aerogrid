@@ -5,8 +5,8 @@ cd "$(dirname "$0")/../../.."
 umask 077
 unset AEROGRID_LOADED_TIMINGS
 if [[ ${AEROGRID_MEASURE_LOADED:-0} == 1 ]]; then
-    [[ ${AEROGRID_BUDGETS:-0} == loaded ]] || {
-        echo 'AEROGRID_MEASURE_LOADED=1 requires AEROGRID_BUDGETS=loaded' >&2
+    [[ ${AEROGRID_BUDGETS:-0} == loaded && ${AEROGRID_MODAL:-0} == 0 ]] || {
+        echo 'AEROGRID_MEASURE_LOADED=1 requires AEROGRID_BUDGETS=loaded alone' >&2
         exit 2
     }
     export AEROGRID_GNOME_TRACE=0 AEROGRID_GNOME_WAL_TIMINGS=0 AEROGRID_X11_WAL_TIMINGS=0

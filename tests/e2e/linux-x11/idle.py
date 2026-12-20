@@ -123,6 +123,7 @@ def run(home, benchmark=measure, *, probe=None):
                             status = daemon.wait(timeout=6)
                         except subprocess.TimeoutExpired:
                             daemon.kill()
+                            daemon.wait(timeout=5)
                             raise
                         if status:
                             raise RuntimeError(f"daemon exit {status}")

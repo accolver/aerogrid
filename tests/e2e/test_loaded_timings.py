@@ -3,11 +3,12 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 
-from loaded_timings import Probe, read_export, summary, validate
+from loaded_timings import MAX_BYTES, Probe, read_export, summary, validate
 
 
 def evidence(backend="gnome"):
@@ -36,6 +37,12 @@ class LoadedTimingTests(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.work = Path(work.name)
+        previous = os.environ.get("AEROGRID_DIAGNOSTICS")
+        if previous is None:
+            self.addCleanup(os.environ.pop, "AEROGRID_DIAGNOSTICS")
+        else:
+            self.addCleanup(os.environ.__setitem__, "AEROGRID_DIAGNOSTICS", previous)
+        os.environ["AEROGRID_DIAGNOSTICS"] = work.name
         self.probe = Probe(self.work, "gnome")
 
     def test_exact_coverage(self):
@@ -105,6 +112,27 @@ class LoadedTimingTests(unittest.TestCase):
         link.symlink_to(path)
         with self.assertRaises(OSError):
             read_export(link)
+        path.chmod(0o600)
+        os.link(path, self.work / "hardlink")
+        with self.assertRaises(ValueError):
+            read_export(path)
+        path.unlink()
+        path.write_bytes(b" " * MAX_BYTES + b"{}")
+        path.chmod(0o600)
+        with self.assertRaises(ValueError):
+            read_export(path)
+
+    def test_setup_show_and_dispatch(self):
+        for index, fields in ((0, dict(plan=1)), (2, dict(seq=2)), (2, dict(hides=1))):
+            data = evidence()
+            data["transactions"][index].update(fields)
+            with self.assertRaises(ValueError):
+                validate(data, "gnome", 42)
+        for backend in ("kde", "x11"):
+            data = evidence(backend)
+            data["attempts"][0]["admission"] = "accepted"
+            with self.assertRaises(ValueError):
+                validate(data, backend, 42)
 
     def test_rank_and_strict_gate(self):
         self.assertEqual(summary([999, 500] + [499]*198, 500),
@@ -117,7 +145,7 @@ class LoadedTimingTests(unittest.TestCase):
                 rows[-2]["ns"] = duration
                 self.probe.path.write_text(json.dumps(data))
                 self.probe.path.chmod(0o600)
-                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
                     if duration < limit:
                         self.probe.finish(42)
                     else:
@@ -125,7 +153,9 @@ class LoadedTimingTests(unittest.TestCase):
                             self.probe.finish(42)
                         path = Path(errors.getvalue().split()[-1])
                         self.addCleanup(path.unlink)
-                        self.assertEqual(len(json.loads(path.read_text())["physical_ns"]), 102)
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertEqual(path.parent, self.work)
+                        self.assertEqual(len(json.loads(path.read_text())["attempts"]), 102)
 
     def test_late_success_preserved_without_masking_fixture_error(self):
         data = evidence()
@@ -143,4 +173,34 @@ class LoadedTimingTests(unittest.TestCase):
         self.addCleanup(path.unlink)
         self.assertNotIn("private-content", errors.getvalue() + path.read_text())
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(json.loads(path.read_text())["physical_ns"], [1234567, *range(5, 205, 2)])
+        attempts = json.loads(path.read_text())["attempts"]
+        self.assertEqual(attempts[0]["verdict"], "deadline")
+        self.assertEqual([a["ns"] for a in attempts if a["worker"] == "ok"],
+                         [1234567, *range(5, 205, 2)])
+
+    def test_failed_fixture_never_publishes_scores(self):
+        self.probe.path.write_text(json.dumps(evidence()))
+        self.probe.path.chmod(0o600)
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            with self.assertRaisesRegex(RuntimeError, "restoration"):
+                try:
+                    raise RuntimeError("restoration")
+                finally:
+                    self.probe.finish(42)
+        path = Path(errors.getvalue().split()[-1])
+        self.addCleanup(path.unlink)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("invalid loaded run", errors.getvalue())
+        self.assertIn("p99_ns", errors.getvalue())
+
+    def test_foreign_or_unreadable_export_never_attributed(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(RuntimeError):
+            self.probe.finish(42)
+        for raw in ("", "{", "[]", "null", json.dumps(dict(evidence(), pid=99))):
+            self.probe.path.write_text(raw)
+            self.probe.path.chmod(0o600)
+            with redirect_stderr(io.StringIO()) as errors, self.assertRaises(RuntimeError):
+                self.probe.finish(42)
+            if "diagnostics:" in errors.getvalue():
+                self.addCleanup(Path(errors.getvalue().split()[-1]).unlink)
+            self.assertNotIn("diagnostics:", errors.getvalue())

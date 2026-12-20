@@ -11,6 +11,12 @@ import tempfile
 CAPACITY = {"transactions": 1024, "intents": 2048, "attempts": 2048}
 LIMIT = {"brain": 500_000, "wal": 200_000}
 MAX_BYTES = 2 << 20
+OUTCOMES = {
+    "worker": ("ok", "write_error", "prepare_error", "cancelled", "unfinished"),
+    "verdict": ("ack", "write_error", "join_error", "deadline", "superseded",
+                "stage_a_rejected", "unfinished"),
+    "admission": ("accepted", "dispatched", "rejected", "superseded", "blocked", "unfinished"),
+}
 
 
 class Invalid(ValueError):
@@ -118,8 +124,38 @@ def summary(values, limit):
                 misses=sum(v >= limit for v in values))
 
 
+def save_failure(data, reason, scores):
+    # Even a rejected or superseded write can have a successful physical duration.
+    attempts = []
+    if isinstance(data.get("attempts"), list):
+        for row in data["attempts"][:CAPACITY["attempts"]]:
+            if isinstance(row, dict):
+                safe = {k: row[k] for k in ("ordinal", "plan", "seq", "ns")
+                        if type(row.get(k)) is int and 0 <= row[k] < 2**64}
+                safe.update({k: row[k] for k, choices in OUTCOMES.items() if row.get(k) in choices})
+                attempts.append(safe)
+    report = dict(backend=data["backend"], pid=data["pid"], reason=reason,
+                  scores=scores, attempts=attempts)
+    for key in ("restored", "handoff", "suspended", "resumed"):
+        if type(data.get(key)) in (int, bool) and 0 <= data[key] < 2**64:
+            report[key] = data[key]
+    report["counts"] = {k: len(data[k]) for k in CAPACITY if isinstance(data.get(k), list)}
+    overflow = data.get("overflow")
+    if isinstance(overflow, dict):
+        report["overflow"] = {k: overflow[k] for k in CAPACITY
+                              if type(overflow.get(k)) is int and 0 <= overflow[k] < 2**64}
+    directory = os.environ.get("AEROGRID_DIAGNOSTICS") or "/diagnostics"
+    if not os.path.isdir(directory):
+        directory = None
+    with tempfile.NamedTemporaryFile("w", prefix="ag-wal-", suffix=".json",
+                                     dir=directory, delete=False) as out:
+        json.dump(report, out)
+        print("Unscored WAL diagnostics:", out.name, file=sys.stderr)
+
+
 class Probe:
     def __init__(self, work, backend):
+        require(backend in ("x11", "gnome", "kde"), "unknown backend")
         self.backend = backend
         self.path = work.resolve() / "loaded-timings.json"
         info = self.path.parent.stat()
@@ -131,32 +167,32 @@ class Probe:
     def finish(self, pid):
         """Called in finally after shutdown. Never mask an existing fixture failure."""
         failed = sys.exc_info()[0] is not None
-        physical = []
-        reason = None
+        scores = {}
+        current = None
+        reason = "fixture failed" if failed else None
         try:
             data = read_export(self.path)
-            if isinstance(data, dict) and isinstance(data.get("attempts"), list):
-                physical = [a["ns"] for a in data["attempts"][:CAPACITY["attempts"]]
-                            if isinstance(a, dict) and a.get("worker") == "ok"
-                            and type(a.get("ns")) is int and 0 <= a["ns"] < 2**64]
+            require(isinstance(data, dict) and data.get("backend") == self.backend
+                    and number(data.get("version")) == 1 and number(data.get("pid")) == pid,
+                    "foreign timing export")
+            current = data
             samples = validate(data, self.backend, pid)
             misses = []
             for (origin, target, metric), values in samples.items():
                 stats = summary(values, LIMIT[metric])
-                print(self.backend, origin, f"to={target}", metric, stats, flush=True)
+                scores[f"{origin} to={target} {metric}"] = stats
                 if stats["p99_ns"] >= LIMIT[metric]:
                     misses.append((origin, target, metric))
             require(not misses, f"p99 budget failures: {misses}")
-        except (ValueError, KeyError, TypeError, AttributeError, OSError) as error:
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError) as error:
             reason = str(error) if isinstance(error, Invalid) else type(error).__name__
+        if reason:
             print(f"{self.backend} invalid loaded run: {reason}", file=sys.stderr)
-        if failed or reason:
-            # Keep late/rejected physical successes too, outside the disposable HOME.
+        for label, stats in scores.items():
+            print(self.backend, label, stats, file=sys.stderr if reason else sys.stdout, flush=True)
+        if reason and current is not None:
             try:
-                with tempfile.NamedTemporaryFile("w", prefix="ag-wal-", suffix=".json",
-                                                 delete=False) as out:
-                    json.dump(dict(backend=self.backend, pid=pid, physical_ns=physical), out)
-                    print("Unscored WAL diagnostics:", out.name, file=sys.stderr)
+                save_failure(current, reason, scores)
             except OSError:
                 print("WAL diagnostics unavailable", file=sys.stderr)
         if reason and not failed:
