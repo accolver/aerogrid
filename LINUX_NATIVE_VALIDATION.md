@@ -34,7 +34,19 @@ release gate.
   fullscreen collision both left the intended hidden client visible.
   Sequences 17 and 11 each contained the matching lifetime-marked entry,
   unlike the earlier empty-journal reports. The [unchanged retry](https://github.com/accolver/aerogrid/actions/runs/50589350783/job/156106874719)
-  passed without identifying the cause.
+  passed without identifying the cause. On merged `66e5a0b`, [100 release
+  Xvfb runs](https://github.com/accolver/aerogrid/issues/48#issuecomment-7883040215)
+  each ran churn with watchdog recovery, fullscreen lifecycle and first-write
+  collision concurrently. All 300 cases passed without retries.
+
+### X11 application fixtures
+
+All eight `browser_properties.py` checks passed on `66e5a0b` with
+`-Walways::ResourceWarning` and no resource warnings. They cover shrinking
+titles, startup timeouts, cleanup, renderer identification and failure snapshots.
+The [sandboxed VSCodium run](https://github.com/accolver/aerogrid/actions/runs/50598893423/job/156129098910)
+on `78c0696` passed both remaps and the journal identity check. The watchdog
+restored both 1920×1080 frames. The original #185 timeout did not recur.
 
 ### Restore confirmation and ownership
 
@@ -62,13 +74,20 @@ needs #177's per-window native release evidence. [Tray and runtime `c5a1872`](ht
 was tested on the earlier barrier `c1a632a`. With a reload FIFO held open,
 GNOME 48.7 and KWin 6.3.6 restored both clients and exited. A successor
 authenticated on the same socket, hid both clients and restored them.
+On [the combined runtime test](https://github.com/accolver/aerogrid/pull/195#issuecomment-7882923336)
+at `ef7e516`, a second open of `s.lock` confirmed contention on both desktops
+during cancellation and after runtime shutdown. Releasing the lock early
+failed the test on both desktops at `12aa1a0`.
 
 ### Input and tray observations
 
 - [GNOME 46 gesture failure](https://github.com/accolver/aerogrid/issues/139#issuecomment-7882547451):
   eight pre-cleanup samples showed the pointer at (322, 60), mode 0, no
   window owner and no button press. Hiding Overview before allocation on
-  Shell 48.7 reproduced that signature. The hosted ordering is unproven.
+  Shell 48.7 reproduced that signature. On the [same forced schedule](https://github.com/accolver/aerogrid/pull/113#issuecomment-7882938348),
+  `4a41c16` passed all six gestures, as did an unmodified run. The separate
+  [Mutter grab timeout](https://github.com/accolver/aerogrid/issues/42#issuecomment-7882936600)
+  occurred **after** a valid target and button press.
 - [Plasma 6.3.6](https://github.com/accolver/aerogrid/issues/168#issuecomment-7882509103):
   the sender of a real panel click on an inert test item matched the
   `org.kde.plasmashell` owner, distinct from the watcher. This establishes
