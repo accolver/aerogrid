@@ -2865,7 +2865,7 @@ impl DaemonBrain {
                 {
                     self.bg_geometry
                         .entry(m.handle)
-                        .or_insert((frame, false, at));
+                        .or_insert((frame, false, at, m.generation));
                 }
             }
         }
