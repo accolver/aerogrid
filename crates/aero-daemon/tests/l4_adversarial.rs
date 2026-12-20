@@ -1161,35 +1161,40 @@ async fn check_x11_replacement(command: &[&str], focused: u64) {
     );
 }
 
+struct PublishedWal {
+    doc: aero_daemon::WalDocument,
+    release: std::sync::mpsc::SyncSender<()>,
+}
+
 fn delayed_ack_harness(
     path: &std::path::Path,
     panic_on_retry: bool,
-) -> (
-    L4Harness,
-    std::sync::mpsc::Receiver<()>,
-    std::sync::mpsc::SyncSender<()>,
-) {
+) -> (L4Harness, tokio::sync::mpsc::Receiver<PublishedWal>) {
     use aero_daemon::{DiskWalWriter, WalDocument, WalWriter};
-    use std::sync::{Mutex, mpsc};
     // Real atomic rename, then withhold only the writer's acknowledgement.
     // This produces a correct journal even though Stage B must be aborted.
     struct DelayedAck {
         disk: DiskWalWriter,
         panic_on_retry: bool,
-        published: mpsc::SyncSender<()>,
-        resume: Mutex<mpsc::Receiver<()>>,
+        published: tokio::sync::mpsc::Sender<PublishedWal>,
     }
     impl WalWriter for DelayedAck {
         fn write_wal(&self, doc: &WalDocument) -> std::io::Result<()> {
             self.disk.write_wal(doc)?;
-            if doc.payload.wal_seq == 2 {
+            if matches!(doc.payload.wal_seq, 2 | 3) {
                 assert!(!self.panic_on_retry, "injected writer panic after rename");
-                self.published.send(()).unwrap_or_else(|e| panic!("{e}"));
-                self.resume
-                    .lock()
-                    .unwrap_or_else(|e| panic!("{e}"))
+                // Rendezvous: even the detached late writer must receive its
+                // own release before the test can proceed to the next plan.
+                let (release, resume) = std::sync::mpsc::sync_channel(0);
+                self.published
+                    .try_send(PublishedWal {
+                        doc: doc.clone(),
+                        release,
+                    })
+                    .map_err(std::io::Error::other)?;
+                resume
                     .recv_timeout(Duration::from_secs(5))
-                    .unwrap_or_else(|e| panic!("{e}"));
+                    .map_err(std::io::Error::other)?;
             }
             Ok(())
         }
@@ -1210,13 +1215,11 @@ fn delayed_ack_harness(
     let collision = path.with_file_name(format!(".recovery.json.tmp.{}.1", std::process::id()));
     assert!(std::fs::write(collision, b"reserved").is_ok());
     let disk = DiskWalWriter::new(path.to_owned());
-    let (published, ready) = mpsc::sync_channel(1);
-    let (resume, release) = mpsc::sync_channel(1);
+    let (published, ready) = tokio::sync::mpsc::channel(1);
     let writer = Arc::new(DelayedAck {
         disk,
         panic_on_retry,
         published,
-        resume: Mutex::new(release),
     });
     let h = L4Harness::with_writer(
         "config-version = 2",
@@ -1225,10 +1228,11 @@ fn delayed_ack_harness(
         false,
         Some(writer),
     );
-    (h, ready, resume)
+    (h, ready)
 }
 
-async fn collide_first_hide(h: &mut L4Harness) {
+async fn collide_first_hide(h: &mut L4Harness, path: &std::path::Path) {
+    let start = tokio::time::Instant::now();
     h.spawn_window(10, 100, "Editor");
     assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
     let first = h
@@ -1241,6 +1245,13 @@ async fn collide_first_hide(h: &mut L4Harness) {
         .clone()
         .execute_plan_async(first.plan, first.monitors, first.now_ms)
         .await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(!path.try_exists().unwrap_or_else(|e| panic!("{e}")));
+    let collision = path.with_file_name(format!(".recovery.json.tmp.{}.1", std::process::id()));
+    assert_eq!(
+        std::fs::read(collision).unwrap_or_else(|e| panic!("{e}")),
+        b"reserved"
+    );
     assert!(matches!(
         failures.as_slice(),
         [ApplyOutcome::WalFailed {
@@ -1258,38 +1269,51 @@ async fn collide_first_hide(h: &mut L4Harness) {
     h.brain.drain_all(h.clock.advance_ms(100));
 }
 
-#[tokio::test]
+fn verified_journal(path: &std::path::Path) -> aero_daemon::WalDocument {
+    aero_daemon::read_and_verify_wal(path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("missing journal"))
+}
+
+#[tokio::test(start_paused = true)]
 async fn x11_late_wal_ack_after_collision_requires_fresh_authorization() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let path = tmp.path().join("state/recovery.json");
-    let (mut h, ready, resume) = delayed_ack_harness(&path, false);
+    let (mut h, mut ready) = delayed_ack_harness(&path, false);
+    let doc = || verified_journal(&path);
     let tile = PlatformWindowHandle(10);
-    collide_first_hide(&mut h).await;
+    collide_first_hide(&mut h, &path).await;
     let retry = h
         .brain
         .take_pending_async_plans()
         .pop()
         .unwrap_or_else(|| panic!("missing retry"));
-    tokio::time::pause();
+    let entries = retry.plan.recovery_entries.clone();
+    let monitors = retry.monitors.clone();
     let mut staged = std::pin::pin!(h.coordinator.clone().execute_plan_async(
         retry.plan,
         retry.monitors,
         retry.now_ms
     ));
-    // Start the writer without advancing the paused coordinator deadline.
-    tokio::select! {
-        biased;
-        _ = &mut staged => panic!("ack was not held"),
-        () = std::future::ready(()) => {}
-    }
-    assert!(matches!(
-        tokio::task::spawn_blocking(move || ready.recv_timeout(Duration::from_secs(5))).await,
-        Ok(Ok(()))
-    ));
+    // Blocking disk workers inhibit Tokio's automatic time advance. Only
+    // expire the second ACK, after its real rename has been verified.
+    let late = tokio::select! {
+        result = &mut staged => panic!("retry finished before release: {result:?}"),
+        msg = ready.recv() => msg.unwrap_or_else(|| panic!("missing retry publication")),
+    };
+    assert_eq!(late.doc.payload.wal_seq, 2);
+    assert_eq!(late.doc.payload.updated_at_ms, retry.now_ms);
+    assert_eq!(late.doc.payload.monitors, monitors);
+    assert_eq!(late.doc.payload.entries, entries);
+    assert_eq!(late.doc.payload.entries.len(), 1);
+    assert_eq!(late.doc.payload.entries[0].handle, tile);
+    assert_eq!(doc(), late.doc);
+    assert!(!h.backend.is_hidden(tile));
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
     tokio::time::advance(Duration::from_millis(251)).await;
     let outcomes = staged.await;
-    tokio::time::resume();
-    assert!(resume.send(()).is_ok());
+    assert!(late.release.send(()).is_ok());
     assert!(matches!(
         outcomes.as_slice(),
         [ApplyOutcome::WalFailed {
@@ -1304,15 +1328,7 @@ async fn x11_late_wal_ack_after_collision_requires_fresh_authorization() {
             .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
     }
     h.brain.drain_all(at);
-    let doc = || {
-        aero_daemon::read_and_verify_wal(&path)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| panic!("missing journal"))
-            .payload
-    };
-    assert_eq!(doc().wal_seq, 2);
-    assert_eq!(doc().entries[0].handle, tile);
+    assert_eq!(doc(), late.doc);
     assert!(!h.backend.is_hidden(tile));
     assert_eq!(h.coordinator.current_recovery_entries(), []);
     h.brain.drain_all(h.clock.advance_ms(499));
@@ -1326,25 +1342,49 @@ async fn x11_late_wal_ack_after_collision_requires_fresh_authorization() {
     );
     let fresh = plans.remove(0);
     assert_eq!(fresh.plan.wal_seq, 3);
-    assert_eq!(
-        h.coordinator
-            .clone()
-            .execute_plan_async(fresh.plan, fresh.monitors, fresh.now_ms)
-            .await,
-        []
-    );
+    assert_eq!(fresh.plan.recovery_entries, entries);
+    assert_eq!(fresh.monitors, monitors);
+    let start = tokio::time::Instant::now();
+    let mut staged = std::pin::pin!(h.coordinator.clone().execute_plan_async(
+        fresh.plan,
+        fresh.monitors,
+        fresh.now_ms
+    ));
+    let authorized = tokio::select! {
+        result = &mut staged => panic!("fresh plan finished before release: {result:?}"),
+        msg = ready.recv() => msg.unwrap_or_else(|| panic!("missing fresh publication")),
+    };
+    assert_eq!(authorized.doc.payload.wal_seq, 3);
+    assert_eq!(authorized.doc.payload.updated_at_ms, fresh.now_ms);
+    assert_eq!(authorized.doc.payload.monitors, monitors);
+    assert_eq!(authorized.doc.payload.entries, late.doc.payload.entries);
+    assert_eq!(doc(), authorized.doc);
+    // Poll again after publication: the rename alone must not admit Stage B.
+    tokio::select! {
+        biased;
+        result = &mut staged => panic!("fresh plan accepted without ACK: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(!h.backend.is_hidden(tile));
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    assert!(authorized.release.send(()).is_ok());
+    assert_eq!(staged.await, []);
+    assert_eq!(start.elapsed(), Duration::ZERO);
     assert!(h.backend.is_hidden(tile));
-    assert_eq!(doc().wal_seq, 3);
-    assert_eq!(doc().entries, h.coordinator.current_recovery_entries());
+    assert_eq!(doc(), authorized.doc);
+    assert_eq!(
+        authorized.doc.payload.entries,
+        h.coordinator.current_recovery_entries()
+    );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn x11_worker_panic_after_rename_does_not_grant_timeout_allowance() {
     use aero_platform::backend::WalFailure;
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let path = tmp.path().join("state/recovery.json");
-    let (mut h, _, _) = delayed_ack_harness(&path, true);
-    collide_first_hide(&mut h).await;
+    let (mut h, _) = delayed_ack_harness(&path, true);
+    collide_first_hide(&mut h, &path).await;
     let packet = h
         .brain
         .take_pending_async_plans()
