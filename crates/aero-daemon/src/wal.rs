@@ -348,11 +348,14 @@ impl DiskWalWriter {
             return Ok(());
         }
         if let Some(entries) = kde_entries {
+            if seq == 0 {
+                // This writer has no claim on a previous daemon's file.
+                return Ok(());
+            }
             let Some(doc) = read_and_verify_wal(self.path()).map_err(io::Error::other)? else {
                 return Ok(());
             };
-            if seq == 0
-                || doc.payload.daemon_pid != std::process::id()
+            if doc.payload.daemon_pid != std::process::id()
                 || doc.payload.wal_seq != seq
                 || doc.payload.entries != entries
             {

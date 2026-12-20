@@ -47,7 +47,6 @@ use crate::lock_watcher::{LockStateEmitter, spawn_lock_watchers};
 use crate::protocol::{
     KWinBridgeEvent, KWinCommand, KWinFocusWire, KWinHideWire, KWinModalBindingWire,
     KWinPollResponse, KWinShowMoveWire, parse_kwin_event_batch, parse_kwin_poll_request,
-    parse_wire_tray_action,
 };
 use crate::reconciler::{
     ASYNC_CONFIGURE_SETTLE_US, AsyncConfigureTracker, BridgeReconnectCache, KWinHandleBijection,
@@ -371,7 +370,7 @@ impl KWinBridgeIface {
 
             let mut recon_ev = None;
             let mut stale = Vec::new();
-            let mut kga_to_replay: Option<(String, Arc<CompiledKeymap>, bool)> = None;
+            let mut kga_to_replay = None;
             // Freeze the ACK at admission. A guessed queue head must not
             // consume unseen commands, even if a poll later wakes for more.
             let mut ack_seq = req.last_ack_seq.min(g.offered_through_seq);
@@ -483,7 +482,11 @@ impl KWinBridgeIface {
                                 bindings: modal_bindings,
                             });
                         } else {
-                            kga_to_replay = Some((mode, keymap, rc.use_physical_preset));
+                            // Reserve before unlocking so terminal restore fences
+                            // even a replay not yet handed to the executor.
+                            let generation = self.kga_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                            kga_to_replay =
+                                Some((mode, keymap, rc.use_physical_preset, generation));
                         }
                     }
                 }
@@ -534,13 +537,12 @@ impl KWinBridgeIface {
         if let Some(ev) = reconnect_event {
             (self.event_sink)(ev);
         }
-        if let Some((mode, keymap, use_physical)) = kga_replay {
+        if let Some((mode, keymap, use_physical, my_gen)) = kga_replay {
             let conn = self.dbus_conn.clone();
             let service = self.kglobalaccel_bus_name.clone();
             let action_map = Arc::clone(&self.kga_action_map);
             let kga_lock = Arc::clone(&self.kga_lock);
             let kga_gen = Arc::clone(&self.kga_gen);
-            let my_gen = kga_gen.fetch_add(1, Ordering::AcqRel) + 1;
             tokio::spawn(async move {
                 let _guard = kga_lock.lock().await;
                 if kga_gen.load(Ordering::Acquire) != my_gen {
@@ -729,7 +731,7 @@ impl KdeBackend {
             },
             ..BridgeReconnectCache::default()
         };
-        if !cfg.initial_keymap.mode.is_empty() {
+        if !cfg.read_only && !cfg.initial_keymap.mode.is_empty() {
             initial_cache.active_bindings = Some((
                 cfg.initial_keymap.mode.clone(),
                 Arc::new(cfg.initial_keymap),
@@ -799,6 +801,7 @@ impl KdeBackend {
         let tray_tx = match SniTrayHandle::start(
             dbus_conn.clone(),
             cfg.sni_watcher_bus_name.clone(),
+            cfg.read_only,
             Arc::clone(&event_sink),
             Arc::clone(&clock_now),
         )
@@ -1320,6 +1323,10 @@ impl PlatformBackend for KdeBackend {
             };
             g.configure_tracker.clear();
             g.window_commands.clear();
+            // Brain has stopped, but KWin can still send a fresh snapshot.
+            g.cache.active_bindings = None;
+            g.cache.runtime_config.wm_active = false;
+            self.kga_gen.fetch_add(1, Ordering::AcqRel);
             g.pending_restore.insert(tok, reply_tx);
             g.push_command(KWinCommand::RestoreAll { token: tok });
         }
@@ -1328,8 +1335,13 @@ impl PlatformBackend for KdeBackend {
         let conn = self.dbus_conn.clone();
         let kga_service = self.kglobalaccel_bus_name.clone();
         let (kga_tx, kga_rx) = std_mpsc::sync_channel(1);
-        self.runtime.spawn(async move {
-            let _ = cleanup_aerospace_shortcuts(&conn, &kga_service).await;
+        let kga_lock = Arc::clone(&self.kga_lock);
+        let cleanup = self.runtime.spawn(async move {
+            let _ = tokio::time::timeout_at(deadline.into(), async {
+                let _guard = kga_lock.lock().await;
+                let _ = cleanup_aerospace_shortcuts(&conn, &kga_service).await;
+            })
+            .await;
             let _ = kga_tx.send(());
         });
 
@@ -1351,7 +1363,9 @@ impl PlatformBackend for KdeBackend {
         let kga_rem = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(500));
-        let _ = kga_rx.recv_timeout(kga_rem);
+        if kga_rx.recv_timeout(kga_rem).is_err() {
+            cleanup.abort();
+        }
         summary
     }
 }
@@ -1694,10 +1708,11 @@ fn reduce_kwin_event(
                 at: now,
             });
         }
-        KWinBridgeEvent::TrayAction { action, workspace } => {
-            if let Some(parsed) = parse_wire_tray_action(&action, workspace) {
+        KWinBridgeEvent::TrayAction { action, .. } => {
+            // Only the modal overlay's escape hatch belongs to KWin.
+            if action == "ExitModeToMain" {
                 out.push(PlatformEvent::TrayAction {
-                    action: parsed,
+                    action: aero_platform::TrayAction::ExitModeToMain,
                     at: now,
                 });
             }

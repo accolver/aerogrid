@@ -13,6 +13,7 @@ node --test tests/e2e/linux-wayland/kwin-retry.test.mjs
 node --test tests/e2e/linux-wayland/test-rehide-trace.mjs
 python3 -B tests/e2e/linux-wayland/test_rehide.py
 node --test tests/e2e/linux-wayland/gestures.test.mjs
+node --test tests/e2e/linux-wayland/kwin-restore.test.mjs
 
 if command -v eslint >/dev/null 2>&1; then
     echo "==> Running eslint on bridges/gnome-shell"
