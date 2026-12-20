@@ -95,6 +95,9 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_MID_SHOW=before bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_MID_SHOW=live bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_MID_SHOW=partial bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_MID_SHOW=partial-before bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_MID_SHOW=no-receipt bash tests/e2e/linux-wayland/run-compositor.sh kde
    ```
    Use `Containerfile.desktop` (`--target kde` or `--target gnome48`) and the
    read-only mounts in [desktop.yml](../../../.github/workflows/desktop.yml)
@@ -106,7 +109,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    scenario maps both windows before enabling the bridge via KWin reconfigure,
    exercising startup enumeration separately from `windowAdded`.
 
-   The two optional GTK mid-show runs (#35) instead move one tile to workspace 2
+   The `before` and `live` GTK mid-show runs (#35) move one tile to workspace 2
    and issue `enable off`. Only the private installed QML withholds the owned
    `ShowAndMove` before native restore while acknowledging poll delivery.
    `before` requires `cc` and preloads a test rename barrier in the child daemon:
@@ -120,6 +123,22 @@ This directory provides reproducible headless verification for `aero-backend-lin
    the actual disconnect timer to restore one target, exact original skip flags,
    unchanged hidden frame and no native changes to the expanded visible control.
    The rename barrier is a fault injection, not proof of normal WAL retention.
+
+   `partial` focuses fixture 0, switches to empty workspace 2 to hide both
+   tiles, then returns to 1. The installed bridge withholds fixture 1's owned shows.
+   Fixture 0 must restore normally and send its matching `FrameApplied` in an
+   accepted numbered batch. The test kills the daemon **after publication** of
+   a newer WAL inode containing only fixture 1's original entry. `no-receipt`
+   strips only `restored_hide`, requires the geometry-only batch to be accepted, and requires
+   both entries to survive a two-second observation window despite the native
+   show. Neither mode interposes on rename. Both verify the disconnect timer
+   restores only fixture 1 and preserves the published bytes and visible tile.
+
+   `partial-before` repeats the accepted-receipt case with the private `cc`
+   rename barrier. It requires a closed one-entry temporary file at the next
+   WAL sequence and kills the daemon **before replacement**. Both that candidate
+   and the still-published two-entry original must retain their inodes and bytes
+   through disconnect recovery. A missing rename or unrelated write fails the run.
 
    The standard runs replace the installed script while workspace 1 is hidden.
    The private compositor must report the script unloaded, restore both

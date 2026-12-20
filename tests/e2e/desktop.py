@@ -153,7 +153,8 @@ def run(work, daemon, cli, fixture_cmd):
         raise RuntimeError("requires a dedicated disposable Aqua login")
     kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
     existing = kde and os.environ.get("AEROGRID_KWIN_EXISTING") == "1"
-    mid_show = kde and os.environ.get("AEROGRID_KWIN_MID_SHOW") in ("before", "live")
+    mid_show = kde and os.environ.get("AEROGRID_KWIN_MID_SHOW") in (
+        "before", "live", "partial", "partial-before", "no-receipt")
     if not mac and (not work.match("/tmp/aerogrid-test.*/run")
                     or Path(os.environ["XDG_CONFIG_HOME"]) != work.parent / "config"
                     or os.environ.get("GSETTINGS_BACKEND") != "keyfile"
@@ -202,7 +203,7 @@ outer.bottom = 8
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
-        elif mid_show and os.environ["AEROGRID_KWIN_MID_SHOW"] == "before":
+        elif mid_show and os.environ["AEROGRID_KWIN_MID_SHOW"] in ("before", "partial-before"):
             manager = subprocess.Popen(args, env=dict(os.environ, LD_PRELOAD=str(work / "kwin-prune.so"),
                                                       AG_TEST_WAL=str(wal)))
         else:
@@ -518,7 +519,9 @@ outer.bottom = 8
             # KWin already retains every report in shell.log.
             if report.exists():
                 (work / "budget-native.json").write_bytes(report.read_bytes())
-        if kde and fixture is not None:
+        # Mid-show cuts retain shell.log and the WAL; don't issue diagnostic
+        # CLI commands after the workspace return or daemon death.
+        if kde and fixture is not None and not mid_show:
             try:
                 from kwin_failure import save_kwin_failure
                 save_kwin_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_rehide_probe)
