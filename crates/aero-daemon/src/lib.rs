@@ -8,6 +8,10 @@ pub mod config_discovery;
 pub mod coordinator;
 pub mod echo;
 pub mod exec;
+mod loaded;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use loaded::configure_loaded_probe;
 pub mod wal;
 pub mod watcher;
 

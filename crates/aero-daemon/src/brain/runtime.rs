@@ -497,6 +497,9 @@ async fn run_actor_loop(
             }
         }
     }
+    // Both autonomous shutdown and StopWithoutRestore reach this point.
+    // Publish before receiver destruction releases stop_actor_without_restore.
+    brain.handoff_loaded();
     drop(coord_dispatcher);
     drop(watcher.active_handle);
 }

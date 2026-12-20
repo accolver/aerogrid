@@ -20,6 +20,7 @@ mod timing;
 struct WalJob {
     handle: tokio::task::JoinHandle<Result<WalDocument, String>>,
     trace: Option<Arc<timing::Attempt>>,
+    sample: Option<Arc<crate::loaded::Attempt>>,
 }
 
 use aero_platform::{
@@ -114,6 +115,7 @@ pub struct RetirementReceipt {
 /// rapid workspace switches can NEVER overtake each other, hide a newly visible window, or
 /// overwrite `recovery.json` with a stale `wal_seq`.
 pub struct PlanCoordinator {
+    pub(crate) loaded: Option<Arc<crate::loaded::Store>>,
     timings: Option<timing::History>,
     backend: Arc<dyn PlatformBackend>,
     wal: Arc<dyn WalWriter>,
@@ -149,6 +151,7 @@ impl PlanCoordinator {
         config: PlanCoordinatorConfig,
     ) -> Self {
         Self {
+            loaded: None,
             timings: None,
             backend,
             wal,
@@ -947,16 +950,33 @@ impl PlanCoordinator {
             || self.latest_plan_id.load(Ordering::Acquire) > plan_id
     }
 
+    fn skipped_wal(&self, plan: &DesiredLayoutPlan, reason: &'static str) {
+        if let Some(intent) = self.loaded.as_ref().and_then(|s| s.intent(plan)) {
+            intent.finish(reason);
+        }
+    }
+
+    fn rejected_stage_a(&self, plan: &DesiredLayoutPlan, job: Option<&WalJob>) {
+        if let Some(sample) = job.and_then(|job| job.sample.as_ref()) {
+            sample.verdict("stage_a_rejected");
+            let _ = sample.admission.set("rejected");
+        } else {
+            self.skipped_wal(plan, "stage_a_rejected");
+        }
+    }
+
     pub async fn execute_packet_async(
         self: Arc<Self>,
         mut packet: crate::DispatchedPlanPacket,
     ) -> Vec<ApplyOutcome> {
         if packet.requires_gnome_hello && packet.gnome_epoch.is_none() {
+            self.skipped_wal(&packet.plan, "no_hello");
             return Vec::new();
         }
         self.mark_latest_plan_id(packet.plan.plan_id);
         let stage_guard = self.stage_lock.clone().lock_owned().await;
         if self.superseded(packet.plan.plan_id) {
+            self.skipped_wal(&packet.plan, "superseded");
             return Vec::new();
         }
         self.recheck_gnome_shows(&mut packet);
@@ -967,6 +987,7 @@ impl PlanCoordinator {
         let has_shows = !plan.show_and_move.is_empty();
         let has_hides = !plan.hides.is_empty();
         if !self.consume_minimized(&plan, &monitors, now_ms) {
+            self.skipped_wal(&plan, "minimize_failed");
             return vec![Self::minimize_wal_failure(&plan)];
         }
         let unhidden_handles = if packet.gnome_epoch.is_some() {
@@ -982,6 +1003,7 @@ impl PlanCoordinator {
 
         if has_shows && !self.dispatch_stage_a(&mut plan, packet.gnome_epoch, packet.restore_only) {
             wal_cancelled.store(true, Ordering::Release);
+            self.rejected_stage_a(&plan, wal_future.as_ref());
             if let Some(epoch) = packet
                 .gnome_epoch
                 .filter(|_| has_hides && self.current_plan(plan.plan_id))
@@ -1011,6 +1033,7 @@ impl PlanCoordinator {
         let gnome = packet.gnome_epoch.is_some();
         let superseded = !gnome && self.superseded(plan.plan_id);
         let trace = wal_future.as_ref().and_then(|job| job.trace.clone());
+        let sample = wal_future.as_ref().and_then(|job| job.sample.clone());
         let hides_allowed = self
             .await_wal_stage_async(
                 wal_future,
@@ -1028,7 +1051,7 @@ impl PlanCoordinator {
             packet.gnome_epoch,
             focus_lifetime,
             hides_allowed,
-            trace.as_deref(),
+            (trace.as_deref(), sample.as_deref()),
             &mut outcomes,
         );
         if !admitted && hides_allowed && has_hides && packet.gnome_epoch.is_some() {
@@ -1057,10 +1080,11 @@ impl PlanCoordinator {
         gnome_epoch: Option<u64>,
         focus_lifetime: Option<[u32; 4]>,
         hides_allowed: bool,
-        trace: Option<&timing::Attempt>,
+        (trace, sample): (Option<&timing::Attempt>, Option<&crate::loaded::Attempt>),
         outcomes: &mut Vec<ApplyOutcome>,
     ) -> bool {
-        let admitted = if !self.current_plan(plan.plan_id) {
+        let current = self.current_plan(plan.plan_id);
+        let admitted = if !current {
             false
         } else if let Some(epoch) = gnome_epoch {
             // A focus-only packet can succeed even after a WAL deadline.
@@ -1090,6 +1114,9 @@ impl PlanCoordinator {
             );
             true
         };
+        if let Some(sample) = sample {
+            sample.admit(current, hides_allowed, admitted, gnome_epoch);
+        }
         if admitted {
             if gnome_epoch.is_some() {
                 self.last_gnome_flush.store(plan.plan_id, Ordering::Release);
@@ -1127,6 +1154,8 @@ impl PlanCoordinator {
         let wal = Arc::clone(&self.wal);
         let trace = self.timings.as_ref().and_then(|h| h.begin(plan));
         let worker = trace.clone();
+        let sample = self.loaded.as_ref().and_then(|store| store.reserve(plan));
+        let physical = sample.clone();
         let handle = tokio::task::spawn_blocking(move || {
             if let Some(t) = &worker {
                 let _ = t.worker.set(Instant::now());
@@ -1136,12 +1165,26 @@ impl PlanCoordinator {
                     let _ = t.returned.set((Instant::now(), status));
                 }
             };
-            let doc = doc.inspect_err(|_| finish("prepare_error"))?;
+            let doc = doc.inspect_err(|_| {
+                if let Some(s) = &physical {
+                    s.complete("prepare_error", None);
+                }
+                finish("prepare_error");
+            })?;
             if cancelled.load(Ordering::Acquire) {
+                if let Some(s) = &physical {
+                    s.complete("cancelled", None);
+                }
                 finish("cancelled");
                 return Err("WAL commit cancelled after timeout".to_owned());
             }
-            let written = if let Some(t) = &worker {
+            let written = if let Some(s) = &physical {
+                let start = Instant::now();
+                let result = wal.write_wal(&doc);
+                let ns = start.elapsed().as_nanos();
+                s.complete(if result.is_ok() { "ok" } else { "write_error" }, Some(ns));
+                result
+            } else if let Some(t) = &worker {
                 wal.write_observed(&doc, &t.disk)
             } else {
                 wal.write_wal(&doc)
@@ -1150,7 +1193,11 @@ impl PlanCoordinator {
             written.map_err(|e| e.to_string())?;
             Ok(doc)
         });
-        WalJob { handle, trace }
+        WalJob {
+            handle,
+            trace,
+            sample,
+        }
     }
 
     fn rollback_unadmitted(&self, seq: u64, monitors: Vec<WalMonitorEntry>, now_ms: u64) {
@@ -1230,7 +1277,11 @@ impl PlanCoordinator {
         outcomes: &mut Vec<ApplyOutcome>,
     ) -> bool {
         let trace = wal_future.as_ref().and_then(|job| job.trace.clone());
+        let sample = wal_future.as_ref().and_then(|job| job.sample.clone());
         let record = |kind| {
+            if let Some(s) = &sample {
+                s.verdict(kind);
+            }
             if let Some(t) = &trace {
                 let _ = t.verdict.set((Instant::now(), kind));
             }

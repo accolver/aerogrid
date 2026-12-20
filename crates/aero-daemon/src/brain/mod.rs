@@ -523,6 +523,7 @@ struct GnomeHideRetries {
 /// Core 2-Lane Brain Actor (`TDD.md §6.2–§6.4`).
 #[allow(clippy::struct_excessive_bools)]
 pub struct DaemonBrain {
+    loaded: Option<Box<crate::loaded::Actor>>,
     pub(super) world: WorldState,
     pub(super) profile: TargetProfile,
     pub(super) config: SynthesizedConfig,
@@ -679,6 +680,7 @@ impl DaemonBrain {
         let initial_mode = Self::initial_mode(&cfg.config);
 
         let mut brain = Self {
+            loaded: coordinator.loaded.as_ref().and_then(|store| store.actor()),
             world,
             profile: cfg.profile,
             config: cfg.config,
@@ -771,6 +773,12 @@ impl DaemonBrain {
         brain.sync_tray_state();
         brain.sync_ewmh_desktops();
         brain
+    }
+
+    pub(crate) fn handoff_loaded(&mut self) {
+        if let Some(probe) = self.loaded.take() {
+            probe.handoff();
+        }
     }
 
     fn initial_mode(config: &SynthesizedConfig) -> Option<String> {
@@ -4591,6 +4599,9 @@ impl DaemonBrain {
                     }
                     self.x11_handoffs.activations.remove(&id);
                 }
+                if let Some(probe) = &mut self.loaded {
+                    probe.activate(&next);
+                }
                 self.active_tx = Some(ActiveTransaction::new(next));
             }
 
@@ -4612,12 +4623,18 @@ impl DaemonBrain {
         let Some(mut tx) = self.active_tx.take() else {
             return false;
         };
+        if let Some(probe) = &mut self.loaded {
+            probe.enter();
+        }
 
         while let Some(frame) = tx.frames.pop() {
             match self.step_shell_frame(&mut tx, frame) {
                 FrameStepControl::Continue => {}
                 FrameStepControl::Abort => break,
                 FrameStepControl::Suspended => {
+                    if let Some(probe) = &mut self.loaded {
+                        probe.finish(None);
+                    }
                     self.active_tx = Some(tx);
                     return false;
                 }
@@ -4627,6 +4644,9 @@ impl DaemonBrain {
         // Transaction finished: flush final layout plan, publish diff events, and reply!
         self.emit_layout_plan_inner(false);
         self.publish_state_diff_events();
+        if let Some(probe) = &mut self.loaded {
+            probe.finish(Some(tx.last_exit_code));
+        }
         if let TransactionOrigin::Ipc { request_id, .. } = tx.origin {
             let answer = ServerAnswer {
                 exit_code: tx.last_exit_code,
@@ -6477,6 +6497,12 @@ impl DaemonBrain {
         mut plan: DesiredLayoutPlan,
         gnome_shows: BTreeMap<PlatformWindowHandle, GnomeShowGuard>,
     ) {
+        if let Some(probe) = &mut self.loaded {
+            probe.packet(&plan);
+            if let Some(store) = &self.coordinator.loaded {
+                store.record(&plan);
+            }
+        }
         self.stamp_x11_lifetimes(&mut plan);
         self.record_kwin_generations(&plan);
         self.plan_id = plan.plan_id;

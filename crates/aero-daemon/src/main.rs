@@ -1576,7 +1576,9 @@ async fn run_wayland_daemon_async(
     let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
     let mut coordinator =
         PlanCoordinator::new(Arc::clone(&backend), wal, PlanCoordinatorConfig::default());
-    if matches!(kind, WaylandBackendKind::Gnome)
+    let export = aero_daemon::configure_loaded_probe(&mut coordinator, profile);
+    if export.is_none()
+        && matches!(kind, WaylandBackendKind::Gnome)
         && std::env::var_os("AEROGRID_GNOME_WAL_TIMINGS").is_some_and(|v| v == "1")
     {
         coordinator = coordinator.with_wal_timings();
@@ -1647,6 +1649,9 @@ async fn run_wayland_daemon_async(
     drop(deferred_sink);
     let _ = tokio::task::spawn_blocking(move || drop(backend)).await;
     drop(socket_guard);
+    if let Some(export) = export {
+        export(summary.all_restored());
+    }
     0
 }
 
@@ -1833,7 +1838,8 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
         wal.clone(),
         PlanCoordinatorConfig::default(),
     );
-    if std::env::var_os("AEROGRID_X11_WAL_TIMINGS").is_some_and(|v| v == "1") {
+    let export = aero_daemon::configure_loaded_probe(&mut coordinator, profile);
+    if export.is_none() && std::env::var_os("AEROGRID_X11_WAL_TIMINGS").is_some_and(|v| v == "1") {
         coordinator = coordinator.with_wal_timings();
     }
     let coordinator = Arc::new(coordinator);
@@ -1878,7 +1884,11 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
     }
     deferred_sink.attach(handle.clone()).await;
 
-    serve_x11_until_shutdown(server, handle, coordinator, backend, watchdog, wal).await;
+    let restored =
+        serve_x11_until_shutdown(server, handle, coordinator, backend, watchdog, wal).await;
+    if let Some(export) = export {
+        export(restored);
+    }
     0
 }
 
@@ -1890,7 +1900,7 @@ async fn serve_x11_until_shutdown(
     backend: std::sync::Arc<aero_backend_linux_x11::X11Backend>,
     watchdog: Option<WatchdogChild>,
     wal: std::sync::Arc<aero_daemon::DiskWalWriter>,
-) {
+) -> bool {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1957,6 +1967,7 @@ async fn serve_x11_until_shutdown(
         drop(socket_guard);
         drop(watchdog);
     }
+    summary.all_restored()
 }
 
 #[cfg(unix)]
