@@ -1105,6 +1105,8 @@ Item {
                         continue;
                     }
                     const registration = root.windowSignals[h.internal_id];
+                    // Even a native minimize supersedes the previous move.
+                    registration.txGen = h.tx_gen;
                     if (root.hiddenSavedFlags[h.internal_id] && !win.minimized) {
                         // An external restore raced a repeated hide.
                         registration.observeMinimized();
@@ -1132,7 +1134,6 @@ Item {
                     }
                     const lifetime = root.lifetime;
                     const saved = root.hiddenSavedFlags[h.internal_id];
-                    registration.txGen = h.tx_gen;
                     // Native setters may synchronously release or replace the hide.
                     // The final minimized bit alone cannot prove ownership.
                     const ownsHide = () => lifetime.live && registration.live

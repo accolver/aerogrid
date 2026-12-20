@@ -3598,7 +3598,7 @@ impl DaemonBrain {
         }
     }
 
-    fn drain_background(&mut self) -> bool {
+    fn drain_background_geometry(&mut self) -> bool {
         let mut did_work = false;
         let geom_items: Vec<_> = std::mem::take(&mut self.bg_geometry).into_iter().collect();
         for (handle, (rect, left_mouse_down, at, queued_gen)) in geom_items {
@@ -3686,6 +3686,11 @@ impl DaemonBrain {
             }
         }
 
+        did_work
+    }
+
+    fn drain_background(&mut self) -> bool {
+        let mut did_work = self.drain_background_geometry();
         if let Some((point, hit, at)) = self.bg_pointer_moved.take() {
             did_work = true;
             self.advance_now(at);

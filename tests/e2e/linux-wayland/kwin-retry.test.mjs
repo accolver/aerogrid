@@ -526,6 +526,12 @@ test('buffered geometry retains its capture generation across two moves and rese
     runInNewContext(`(${snapshot})`, context)();
     win.frameGeometryChanged.emit();
     assert.equal(tags().at(-1), 8);
+    // A native minimize wins ownership, but the hide superseded the move.
+    win.minimized = true;
+    root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 9}]});
+    assert.equal(root.hiddenSavedFlags.a, undefined);
+    win.frameGeometryChanged.emit();
+    assert.deepEqual(tags().slice(-2), [8, 9]);
     root.connected = false;
     root.startPoll();
     win.frameGeometryChanged.emit();
