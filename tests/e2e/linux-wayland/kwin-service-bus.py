@@ -23,6 +23,8 @@ def monitor():
     return service
 
 
+if not __debug__:
+    raise RuntimeError("bus assertions require Python without optimization")
 if Path(f"/proc/{os.getppid()}/exe").resolve().name != "dbus-run-session":
     raise RuntimeError("private dbus-run-session required")
 owner = Gio.DBusConnection.new_for_address_sync(
