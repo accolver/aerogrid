@@ -658,7 +658,7 @@ class RemapDiagnostics(unittest.TestCase):
                 self.assertNotIn("PRIVATE", line)
                 self.assertNotIn(directory, line)
                 for _, _, marker in targets.values():
-                    self.assertNotIn(str(marker), line)
+                    self.assertNotIn(json.dumps(marker, separators=(",", ":")), line.replace(" ", ""))
                 prefix = f"{stage} snapshot daemon alive True "
                 self.assertTrue(line.startswith(prefix), line)
                 return line.removeprefix(prefix).strip()
@@ -698,8 +698,19 @@ class RemapDiagnostics(unittest.TestCase):
 
             key("Alt_L", "2")
             a = x.create_resource_object("window", targets["A"][0])
-            browser.wait("A parked", lambda: a.get_attributes().map_state == X.IsUnmapped
-                         and property_snapshot(root, active) == [w.id])
+
+            def a_parked():
+                if (a.get_attributes().map_state != X.IsUnmapped
+                        or property_snapshot(root, active) != [w.id]):
+                    return False
+                # B's show confirmation can prune its entry after A is unmapped.
+                try:
+                    entries = json.loads(wal.read_text())["entries"]
+                except FileNotFoundError:
+                    return False
+                return [entry["handle"] for entry in entries] == [a.id]
+
+            browser.wait("A parked", a_parked)
 
             # Withhold Alt+1: A remains parked while B owns input.
             report = json.loads(failure(wal, lambda: a.get_attributes().map_state == X.IsViewable,
