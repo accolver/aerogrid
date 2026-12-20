@@ -113,6 +113,21 @@ pub enum PendingCoordinatorOp {
     },
 }
 
+/// One possible release-only AX move. Never infer a move from pointer travel alone.
+#[derive(Clone, Copy)]
+struct MacMove {
+    window: WindowKey,
+    handle: PlatformWindowHandle,
+    generation: u64,
+    start: Rect,
+    press: Point,
+    alt: bool,
+    release: Option<(Point, SimInstant)>,
+    // Keep the original wait bound even when a newer frame replaces the drop geometry.
+    first_frame_at: Option<SimInstant>,
+    frame: Option<(Rect, SimInstant)>,
+}
+
 /// Pre-drag state captured on `EnterUserDrag` / `UserDragStarted` (`C1`, `C2`, `H1`).
 #[derive(Debug, Clone)]
 pub(super) struct ActiveUserDrag {
@@ -514,6 +529,7 @@ pub struct DaemonBrain {
     /// Monotonic timestamp of most recent `LeftMouseDown` for fast-click grace (`H4`).
     pub(super) last_left_mouse_down_at: Option<SimInstant>,
     option_press: Option<Point>,
+    mac_move: Option<MacMove>,
     last_native_drag_end: Option<SimInstant>,
     /// Monotonic timestamp of most recent `LeftMouseUp` to mask late `bg_geometry` samples (`H1`).
     pub(super) last_left_mouse_up_at: Option<SimInstant>,
@@ -648,6 +664,7 @@ impl DaemonBrain {
             left_mouse_down: false,
             last_left_mouse_down_at: None,
             option_press: None,
+            mac_move: None,
             last_native_drag_end: None,
             last_left_mouse_up_at: None,
             last_tray_state: None,
@@ -767,7 +784,8 @@ impl DaemonBrain {
     /// or post-unlock tombstone settle grace) so `run_actor_loop` sweeps them reliably (`TDD.md §6.3`).
     #[must_use]
     pub fn has_pending_deadlines(&self) -> bool {
-        self.active_tx.is_some()
+        self.mac_move.is_some_and(|m| m.frame.is_some())
+            || self.active_tx.is_some()
             || !self.x11_handoffs.retirements.is_empty()
             || self.focus_fsm.expectation().is_some()
             || (self.experimental_minimize && self.mac_parks.values().any(|p| p.held))
@@ -1017,7 +1035,18 @@ impl DaemonBrain {
             .map(|w| w.name.as_str().to_owned())
             .collect();
         workspaces.sort();
+        let mut visible_workspaces = Vec::new();
+        if self.profile == TargetProfile::MacOs {
+            for &key in self.world.monitor_order() {
+                let monitor = &self.world.monitors()[key];
+                if !monitor.is_virtual_fallback {
+                    let name = &self.world.workspaces()[monitor.visible_workspace()].name;
+                    visible_workspaces.push((monitor.info.id.clone(), name.as_str().to_owned()));
+                }
+            }
+        }
         let next = TrayMenuState {
+            visible_workspaces,
             active_workspace,
             active_mode: self.active_mode.clone(),
             enabled: self.enabled,
@@ -1262,9 +1291,23 @@ impl DaemonBrain {
         self.expire_deadlines(self.now);
     }
 
+    fn expire_mac_move(&mut self) {
+        if self
+            .mac_move
+            .and_then(|m| m.first_frame_at)
+            .is_some_and(|at| self.now.0.saturating_sub(at.0) > CLICK_INTENT_GRACE_US)
+        {
+            self.flush_mac_frame();
+            self.mac_move = None;
+            self.left_mouse_down = false;
+            self.option_press = None;
+        }
+    }
+
     /// Sweeps RPC deadlines (`1.5 s`), `PendingTransition` expirations, and Echo FSM deadlines.
     pub fn expire_deadlines(&mut self, now: SimInstant) {
         self.advance_now(now);
+        self.expire_mac_move();
 
         // 1. Suspended Lane-2 RPC deadline (`1.5 s`).
         let timed_out_rpc = self
@@ -2453,6 +2496,10 @@ impl DaemonBrain {
         {
             return;
         }
+        if self.mac_move.is_some_and(|m| Some(m.handle) != handle) {
+            self.flush_mac_frame();
+            self.mac_move = None;
+        }
         let released = self.geometry_fsm.release_user_manipulating_except(handle);
         if !released.is_empty() {
             // Clear stale `left_mouse_down` if a prior `LeftMouseUp` was dropped (`H1`).
@@ -2734,12 +2781,125 @@ impl DaemonBrain {
         }
     }
 
+    fn mac_press(&self, press: Point, alt: bool) -> Option<MacMove> {
+        if self.profile != TargetProfile::MacOs || self.active_tx.is_some() {
+            return None;
+        }
+        let window = self.world.global_focus().window?;
+        let win = &self.world.windows()[window];
+        let handle = win.platform_handle()?;
+        let start = self
+            .geometry_fsm
+            .clamped_observed_rect(handle)
+            .or(win.last_physical_rect)?;
+        (self.can_drag(window)
+            && matches!(win.placement(), WindowPlacement::Tiling { .. })
+            && start.contains_point(press)
+            && !self.hidden_handles.contains(&handle))
+        .then_some(MacMove {
+            window,
+            handle,
+            start,
+            press,
+            alt,
+            generation: self.tx_gen,
+            release: None,
+            first_frame_at: None,
+            frame: None,
+        })
+    }
+
+    fn flush_mac_frame(&mut self) {
+        if let Some(m) = &mut self.mac_move {
+            if let Some((frame, at)) = m.frame.take() {
+                if self.world.window_by_handle(m.handle) == Some(m.window)
+                    && m.generation == self.tx_gen
+                {
+                    self.bg_geometry
+                        .entry(m.handle)
+                        .or_insert((frame, false, at));
+                }
+            }
+        }
+    }
+
+    fn observe_mac_move(
+        &mut self,
+        handle: PlatformWindowHandle,
+        rect: Rect,
+        at: SimInstant,
+    ) -> bool {
+        let Some(mut m) = self.mac_move else {
+            return false;
+        };
+        if m.handle != handle || self.last_left_mouse_down_at.is_none_or(|down| at < down) {
+            return false;
+        }
+        if self.active_user_drag.is_some()
+            || self.world.global_focus().window != Some(m.window)
+            || self.world.window_by_handle(handle) != Some(m.window)
+            || m.generation != self.tx_gen
+            || !self.can_drag(m.window)
+            || self.hidden_handles.contains(&handle)
+            || rect.width != m.start.width
+            || rect.height != m.start.height
+        {
+            self.mac_move = None;
+            return false;
+        }
+        let dx = rect.x.saturating_sub(m.start.x);
+        let dy = rect.y.saturating_sub(m.start.y);
+        if m.frame.is_some_and(|(_, previous)| at < previous) {
+            return true;
+        }
+        if dx.unsigned_abs().max(dy.unsigned_abs()) < 5 {
+            if m.frame.is_some() {
+                self.mac_move = None;
+            }
+            return false;
+        }
+        // Lane 1 may deliver a late release before the next deadline sweep.
+        let first = *m.first_frame_at.get_or_insert(at);
+        if self.now.0.saturating_sub(first.0) > CLICK_INTENT_GRACE_US {
+            self.mac_move = None;
+            self.option_press = None;
+            return false;
+        }
+        let Some((point, up)) = m.release else {
+            m.frame = Some((rect, at));
+            self.mac_move = Some(m);
+            return true;
+        };
+        self.mac_move = None;
+        if up.0.abs_diff(at.0) > CLICK_INTENT_GRACE_US
+            || self.now.0.saturating_sub(up.0) > CLICK_INTENT_GRACE_US
+            || point.x.saturating_sub(m.press.x).abs_diff(dx) > 4
+            || point.y.saturating_sub(m.press.y).abs_diff(dy) > 4
+        {
+            return false;
+        }
+        let tol = self.tolerance_for_handle(Some(handle));
+        if !matches!(
+            self.geometry_fsm
+                .on_geometry_observed(handle, rect, true, true, tol, at),
+            GeometryObservationAction::EnterUserDrag
+        ) {
+            return false;
+        }
+        self.option_press = m.alt.then_some(m.press);
+        self.begin_user_drag_tracking(handle, Some(rect), Some(m.start));
+        let _ = self.geometry_fsm.finish_user_manipulating(handle, rect);
+        self.commit_user_drag(handle, rect, Some(point));
+        true
+    }
+
     fn handle_left_mouse_down(&mut self, point: Point, alt: bool, at: SimInstant) {
         if self.last_left_mouse_down_at.is_some_and(|last| last > at)
             || self.last_left_mouse_up_at.is_some_and(|last| last > at)
         {
             return;
         }
+        self.flush_mac_frame();
         // A fresh press supersedes a gesture whose release was lost.
         self.abort_active_user_drag();
         self.option_press =
@@ -2748,6 +2908,7 @@ impl DaemonBrain {
         self.last_pointer_pos = Some(point);
         self.left_mouse_down = true;
         self.last_left_mouse_down_at = Some(at);
+        self.mac_move = self.mac_press(point, alt);
     }
 
     fn handle_left_mouse_up(&mut self, point: Point, at: SimInstant) {
@@ -2821,6 +2982,18 @@ impl DaemonBrain {
             return;
         }
 
+        if let Some(m) = &mut self.mac_move {
+            if m.release.is_none()
+                && m.generation == self.tx_gen
+                && m.press.x.abs_diff(point.x).max(m.press.y.abs_diff(point.y)) >= 5
+            {
+                m.release = Some((point, at));
+                self.flush_mac_frame();
+                return;
+            }
+            self.flush_mac_frame();
+            self.mac_move = None;
+        }
         // Empty-monitor desktop click (`GlobalObserver.swift:65-70`, Review #2 `H4`): clicking
         // inside an inactive monitor's `work_area` where no managed window lies activates that
         // monitor's `visible_workspace`.
@@ -3321,6 +3494,9 @@ impl DaemonBrain {
             {
                 continue;
             }
+            if !left_mouse_down && self.observe_mac_move(handle, rect, at) {
+                continue;
+            }
             if !left_mouse_down {
                 // Recover from a dropped OS `LeftMouseUp` (`H1`).
                 self.left_mouse_down = false;
@@ -3476,6 +3652,7 @@ impl DaemonBrain {
     }
 
     pub(super) fn abort_active_user_drag(&mut self) {
+        self.mac_move = None;
         self.option_press = None;
         self.left_mouse_down = false;
         if let Some(drag) = self.active_user_drag.take() {
@@ -3568,6 +3745,7 @@ impl DaemonBrain {
                 .finish_user_manipulating(handle, observed_rect.unwrap_or_default());
             return;
         }
+        self.mac_move = None;
         self.world.set_window_user_manipulating(wk, true);
         self.pending_x11_shows.remove(&handle);
         if self
