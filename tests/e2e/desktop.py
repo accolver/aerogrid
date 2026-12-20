@@ -294,6 +294,10 @@ def run(work, daemon, cli, fixture_cmd):
     report = work / "frames.json"
     socket = os.environ["AEROSPACE_SOCKET"]
     cfg = work / "aerospace.toml"
+    shortcut = kde and os.environ.get("AEROGRID_KWIN_SHORTCUT") == "1"
+    if shortcut:
+        from kwin_shortcut import private_owner
+        wait("private virtual KWin owns KGlobalAccel", lambda: private_owner(work), [])
     cfg.write_text("""config-version = 2
 persistent-workspaces = ['1', '2']
 default-root-container-orientation = 'horizontal'
@@ -304,7 +308,7 @@ outer.left = 8
 outer.right = 8
 outer.top = 8
 outer.bottom = 8
-""")
+""" + ("[mode.main.binding]\nctrl-alt-shift-9 = 'workspace 2'\n" if shortcut else ""))
 
     def query(*args):
         return subprocess.check_output(
@@ -320,6 +324,7 @@ outer.bottom = 8
     last_rehide_probe = None
     last_mid_show = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
+    soak = None if mac else os.environ.get("AEROGRID_WAYLAND_SOAK_SECONDS")
     timings = (not mac and not kde and budget in (None, "0")
                and os.getenv("AEROGRID_GNOME_TRACE") != "0")
     try:
@@ -447,6 +452,10 @@ outer.bottom = 8
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
             raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
+        if soak:
+            from wayland_soak import endure
+            endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkpoints, int(soak))
+            return
         if not mac and not kde and os.getenv("AEROGRID_MID_SHOW") == "1":
             from gnome_mid_show import interrupt
             return interrupt(before, manager, fixture, wal, snapshot, query, wait, children, set_bridge)
@@ -460,7 +469,10 @@ outer.bottom = 8
             return
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
-            subscriber = subprocess.Popen([cli, "subscribe", "focused-workspace-changed"], stdout=out)
+            topics = ["focused-workspace-changed"]
+            if shortcut:
+                topics.append("binding-triggered")
+            subscriber = subprocess.Popen([cli, "subscribe", *topics], stdout=out)
         children.append(subscriber)
 
         def observed(name, offset=0):
@@ -529,8 +541,9 @@ outer.bottom = 8
             from kwin_reload import active, replace_script
             last_focus = wait("KWin native and CLI focus agree",
                               lambda: active(snapshot(), query, handles), children)
-        query("workspace", "2")
-        wait("workspace change event", lambda: observed("2"), children)
+        if not shortcut:
+            query("workspace", "2")
+            wait("workspace change event", lambda: observed("2"), children)
 
         def hidden(after_seq=None):
             nonlocal last_rehide_probe
@@ -564,7 +577,9 @@ outer.bottom = 8
 
         if kde:
             replace_script(work, wait, children, snapshot, hidden, query, events,
-                           before, last_focus, manager.pid, checkpoints)
+                           before, last_focus, manager.pid, checkpoints, shortcut)
+            if shortcut:
+                return
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
         if refresh:
@@ -722,7 +737,7 @@ outer.bottom = 8
                 data if (data := snapshot()) and len(data["outputs"]) == 2 else None), children)
             wait("same recovered frames after re-enabling 2x output", restored, children)
     except Exception:
-        if budget in ("1", "loaded", "loaded-live"):
+        if soak or budget in ("1", "loaded", "loaded-live"):
             # Preserve evidence before fixture teardown prunes the journal.
             (work / "budget-checkpoints.json").write_text(json.dumps(checkpoints))
             if wal.exists():
