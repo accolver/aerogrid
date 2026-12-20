@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        desktop: [gnome, kde]
+        desktop: [gnome, gnome48, kde]
     permissions:
       contents: read
     steps:
@@ -56,7 +56,7 @@ jobs:
         if: matrix.desktop == 'gnome'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gnome-shell dbus-daemon libgl1-mesa-dri python3-gi gir1.2-gtk-3.0
+          sudo apt-get install -y --no-install-recommends gnome-shell dbus-daemon libgl1-mesa-dri python3-gi gir1.2-gtk-3.0 python3-pyqt6 qt6-wayland
       - run: cargo build --locked --bin aerospaced --bin aerospace
       - name: Lint GNOME sources and the installed extension
         if: matrix.desktop == 'gnome'
@@ -69,21 +69,27 @@ jobs:
           bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh
       - name: Run native Wayland clients and verify Shell crash restoration
         if: matrix.desktop == 'gnome'
-        run: bash tests/e2e/linux-wayland/run-compositor.sh gnome
-      - name: Verify KWin Plasma 6 in a private virtual display
-        if: matrix.desktop == 'kde'
         run: |
-          docker build --build-arg FIXTURE_UID="$(id -u)" -t aerogrid-kwin -f tests/e2e/linux-wayland/Containerfile.kwin tests/e2e/linux-wayland
-          mkdir "$RUNNER_TEMP/kwin-diagnostics"
+          export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics"
+          mkdir "$AEROGRID_DIAGNOSTICS"
+          bash tests/e2e/linux-wayland/run-compositor.sh gnome
+          AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
+      - name: Verify Debian compositor in a private virtual display
+        if: matrix.desktop != 'gnome'
+        env:
+          DESKTOP: ${{ matrix.desktop }}
+        run: |
+          docker build --target "$DESKTOP" --build-arg FIXTURE_UID="$(id -u)" -t aerogrid-desktop -f tests/e2e/linux-wayland/Containerfile.desktop tests/e2e/linux-wayland
+          mkdir "$RUNNER_TEMP/desktop-diagnostics"
           docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
-            -v "$RUNNER_TEMP/kwin-diagnostics:/diagnostics" \
+            -v "$RUNNER_TEMP/desktop-diagnostics:/diagnostics" \
             -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
             -v "$PWD/target/debug/aerospaced:/workspace/target/debug/aerospaced:ro" \
-            -v "$PWD/target/debug/aerospace:/workspace/target/debug/aerospace:ro" aerogrid-kwin
-      - name: Retain failed KWin observations and recovery evidence
-        if: failure() && matrix.desktop == 'kde'
+            -v "$PWD/target/debug/aerospace:/workspace/target/debug/aerospace:ro" aerogrid-desktop
+      - name: Retain failed compositor observations and recovery evidence
+        if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kwin-diagnostics
-          path: ${{ runner.temp }}/kwin-diagnostics
+          name: ${{ matrix.desktop }}-diagnostics
+          path: ${{ runner.temp }}/desktop-diagnostics
           retention-days: 3
