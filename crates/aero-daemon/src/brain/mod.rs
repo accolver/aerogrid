@@ -1775,32 +1775,7 @@ impl DaemonBrain {
                 tx_gen,
                 hide_gen,
             } => {
-                if self.coordinator.kwin_receipts()
-                    && self.kwin_generation.get(&handle) == Some(&tx_gen)
-                    && !self.hidden_handles.contains(&handle)
-                    && let Some(expected) =
-                        self.coordinator
-                            .pending_kwin_hide(handle, tx_gen, self.topology_epoch)
-                    && let Some(wk) = self.world.window_by_handle(handle)
-                {
-                    let win = &self.world.windows()[wk];
-                    // A refused repeat hide can leave the live registration
-                    // with an older token. Replaying the show cannot fix it.
-                    if hide_gen != 0 && hide_gen <= expected {
-                        self.pending_native_shows.remove(&handle);
-                    }
-                    if hide_gen == expected {
-                        self.confirm_native_show(
-                            handle,
-                            tx_gen,
-                            crate::coordinator::ShowEvidence::KWinRestored {
-                                hide_gen,
-                                pid: win.pid,
-                                start: win.process_start_time,
-                            },
-                        );
-                    }
-                }
+                self.confirm_kwin_restore(handle, tx_gen, hide_gen);
             }
             PlatformEvent::X11Viewable {
                 lifetime,
@@ -5371,6 +5346,41 @@ impl DaemonBrain {
         self.experimental_minimize = true;
     }
 
+    fn confirm_kwin_restore(&mut self, handle: PlatformWindowHandle, tx_gen: u64, hide_gen: u64) {
+        if !self.coordinator.kwin_receipts()
+            || self.kwin_generation.get(&handle) != Some(&tx_gen)
+            || self.hidden_handles.contains(&handle)
+        {
+            return;
+        }
+        let Some(expected) =
+            self.coordinator
+                .pending_kwin_hide(handle, tx_gen, self.topology_epoch)
+        else {
+            return;
+        };
+        let Some(wk) = self.world.window_by_handle(handle) else {
+            return;
+        };
+        // A refused repeat hide can leave the live registration
+        // with an older token. Replaying the show cannot fix it.
+        if hide_gen != 0 && hide_gen <= expected {
+            self.pending_native_shows.remove(&handle);
+        }
+        if hide_gen == expected {
+            let win = &self.world.windows()[wk];
+            self.confirm_native_show(
+                handle,
+                tx_gen,
+                crate::coordinator::ShowEvidence::KWinRestored {
+                    hide_gen,
+                    pid: win.pid,
+                    start: win.process_start_time,
+                },
+            );
+        }
+    }
+
     fn confirm_native_show(
         &mut self,
         handle: PlatformWindowHandle,
@@ -5555,11 +5565,10 @@ impl DaemonBrain {
                 if self.x11_wal_retries.contains_key(&handle) {
                     continue;
                 }
-                if let Some(deadline) = self.kwin_wal_retries.get(&handle)
-                    && (self.world.is_lock_frozen()
-                        || (!carry_kwin
-                            && (!retry_hide || deadline.is_none_or(|at| self.now < at))))
-                {
+                if self.kwin_wal_retries.get(&handle).is_some_and(|deadline| {
+                    self.world.is_lock_frozen()
+                        || (!carry_kwin && (!retry_hide || deadline.is_none_or(|at| self.now < at)))
+                }) {
                     continue;
                 }
                 if self.profile == TargetProfile::MacOs
