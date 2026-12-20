@@ -62,7 +62,7 @@ class EditorEvidence(unittest.TestCase):
                 output = io.StringIO()
                 message = f"^timeout: {stage}$" if expected is RuntimeError else "Expecting value"
                 with redirect_stdout(output), self.assertRaisesRegex(expected, message):
-                    code_oss.wait_for_b(stage, probe, path, wm, targets, timeout=0.15)
+                    code_oss.wait_for_workspace(stage, probe, path, wm, targets, timeout=0.15)
                 line = output.getvalue()
                 self.assertEqual(len(line.splitlines()), 1)
                 self.assertLess(len(line), 2048)
