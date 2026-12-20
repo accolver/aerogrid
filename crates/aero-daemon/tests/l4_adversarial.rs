@@ -2615,6 +2615,34 @@ fn gnome_unobserved_retry_rejects_queued_geometry() {
 }
 
 #[test]
+fn gnome_unobserved_focus_is_not_layout_intent() {
+    let mut h = L4Harness::with_execution(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+    );
+    h.spawn_window(100, 300, "first");
+    h.spawn_window(200, 301, "second");
+    for _ in 0..2 {
+        h.brain.expire_deadlines(h.clock.advance_ms(501));
+    }
+    h.pending_moves();
+    for (args, success) in [
+        (&["focus-monitor", "2"][..], false),
+        (&["focus", "--window-id", "999999"], false),
+        (&["focus", "left"], true),
+        (&["focus-back-and-forth"], true),
+    ] {
+        let answer = h.run_ipc_sync(args);
+        assert_eq!(answer.exit_code == 0, success, "{args:?}: {answer:?}");
+        assert_eq!(h.pending_moves(), [], "{args:?}");
+    }
+    assert_eq!(h.run_ipc_sync(&["balance-sizes"]).exit_code, 0);
+    assert_eq!(h.pending_moves().len(), 2);
+}
+
+#[test]
 fn gnome_unobserved_inspection_is_not_layout_intent() {
     let mut h = L4Harness::with_execution(
         "config-version = 2",

@@ -63,9 +63,11 @@ impl DaemonBrain {
         }
 
         match cmd {
-            CmdArgs::Focus { .. }
-            | CmdArgs::FocusBackAndForth
-            | CmdArgs::Move { .. }
+            // Focus can change the layout diff without renewing silent GNOME moves.
+            CmdArgs::Focus { .. } | CmdArgs::FocusBackAndForth => self.exec_tree_cmd(cmd, tx),
+            CmdArgs::FocusMonitor { .. } => self.exec_workspace_monitor_cmd(cmd, tx),
+
+            CmdArgs::Move { .. }
             | CmdArgs::JoinWith { .. }
             | CmdArgs::Split { .. }
             | CmdArgs::Swap { .. }
@@ -81,7 +83,6 @@ impl DaemonBrain {
             | CmdArgs::WorkspaceBackAndForth
             | CmdArgs::SummonWorkspace { .. }
             | CmdArgs::MoveNodeToWorkspace { .. }
-            | CmdArgs::FocusMonitor { .. }
             | CmdArgs::MoveNodeToMonitor { .. }
             | CmdArgs::MoveWorkspaceToMonitor { .. } => {
                 self.invalidate_unobserved_moves();
