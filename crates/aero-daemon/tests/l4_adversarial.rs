@@ -15401,6 +15401,178 @@ fn check_fullscreen_return(interleave_float: bool) {
     }
 }
 
+fn mac_press(mode: &str, registration: Option<CommandToken>, at: SimInstant) -> PlatformEvent {
+    PlatformEvent::MacHotkeyPressed {
+        binding_id: 1,
+        mode: mode.into(),
+        registration,
+        at,
+    }
+}
+
+fn mac_registration(h: &L4Harness, target: &str) -> CommandToken {
+    h.backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::SetActiveBindings { token, mode, .. } if mode == target => Some(token),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {target} registration"))
+}
+
+fn mac_workspace(h: &L4Harness) -> &str {
+    let world = h.brain.world();
+    world.workspaces()[world.global_focus().workspace]
+        .name
+        .as_str()
+}
+
+fn mac_ack(h: &mut L4Harness, token: CommandToken, mode: &str) {
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token,
+        result: Ok(RpcPayload::BindingsApplied {
+            mode: mode.into(),
+            warnings: vec![],
+        }),
+        at: h.clock.now(),
+    });
+}
+
+const MAC_PRESS_CONFIG: &str = "config-version = 2
+[mode.main.binding]
+alt-a = 'workspace 2'
+[mode.service.binding]
+alt-b = 'workspace 3'";
+
+#[tokio::test]
+async fn mac_press_follows_queued_ack_and_rejects_delayed_startup_ordinal() {
+    let mut h = L4Harness::new(MAC_PRESS_CONFIG, TargetProfile::MacOs, false);
+    let sub = h
+        .hub
+        .register(
+            &[aero_cli_args::ServerEventType::BindingTriggered],
+            2,
+            vec![],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    h.brain
+        .push_platform_event(mac_press("main", None, h.clock.advance_ms(1)));
+    h.brain.drain_all(h.clock.now());
+    assert_eq!(mac_workspace(&h), "2");
+    let delayed = mac_press("main", None, h.clock.advance_ms(1));
+    h.send_ipc(&["mode", "service"]);
+    let token = mac_registration(&h, "service");
+    let at = h.clock.advance_ms(1);
+    mac_ack(&mut h, token, "service");
+    // A fresh press immediately behind the ACK must resolve in service, even
+    // before the suspended mode transaction has finished driving Lane 2.
+    h.brain
+        .push_platform_event(mac_press("service", Some(token), at));
+    h.brain.drain_all(at);
+    assert_eq!(mac_workspace(&h), "3");
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionLocked { at });
+    h.brain.drain_all(at);
+    h.brain.push_platform_event(delayed);
+    h.brain
+        .push_platform_event(mac_press("main", Some(token), at));
+    h.brain.drain_all(at);
+    assert!(h.brain.world().is_lock_frozen());
+    assert_eq!(mac_workspace(&h), "1");
+    sub.queue().close();
+    assert!(matches!(sub.queue().next_batch().await.as_slice(), [
+        aero_ipc::ServerEvent::BindingTriggered { mode: first, .. },
+        aero_ipc::ServerEvent::BindingTriggered { mode: second, .. }
+    ] if first == "main" && second == "service"));
+}
+
+#[test]
+fn mac_press_same_mode_reload_never_reinterprets_old_ordinal() {
+    let mut h = L4Harness::with_execution(MAC_PRESS_CONFIG, TargetProfile::MacOs, false, false);
+    let delayed = mac_press("main", None, h.clock.advance_ms(1));
+    h.send_ipc(&["reload-config"]);
+    let pending = h.brain.take_pending_async_reloads();
+    let [reload] = pending.as_slice() else {
+        panic!("missing reload")
+    };
+    let raw_toml = MAC_PRESS_CONFIG.replace("workspace 2", "workspace 4");
+    h.brain.resume_config_reload(
+        reload.token,
+        Ok(aero_daemon::LoadedConfigSource {
+            content_hash: *blake3::hash(raw_toml.as_bytes()).as_bytes(),
+            raw_toml,
+            active_path: None,
+        }),
+        h.clock.advance_ms(1),
+    );
+    h.brain.drain_all(h.clock.now());
+    let token = mac_registration(&h, "main");
+    let at = h.clock.advance_ms(1);
+    mac_ack(&mut h, token, "main");
+    h.brain.drain_all(at);
+    h.brain.push_platform_event(delayed);
+    h.brain.drain_all(at);
+    assert_eq!(mac_workspace(&h), "1");
+    h.brain
+        .push_platform_event(mac_press("main", Some(token), at));
+    h.brain.drain_all(at);
+    assert_eq!(mac_workspace(&h), "4");
+}
+
+#[test]
+fn mac_press_recovers_committed_mode_after_late_carbon_install() {
+    let mut h = L4Harness::new(MAC_PRESS_CONFIG, TargetProfile::MacOs, false);
+    h.send_ipc(&["mode", "service"]);
+    let late = mac_registration(&h, "service");
+    let at = h.clock.advance_ms(1501);
+    h.brain.expire_deadlines(at);
+    assert_eq!(h.brain.take_completed_ipc()[0].answer.exit_code, 2);
+    assert_eq!(h.brain.active_mode(), Some("main"));
+    let restored = mac_registration(&h, "main");
+    assert_ne!(restored, late);
+    mac_ack(&mut h, late, "service");
+    h.brain
+        .push_platform_event(mac_press("service", Some(late), at));
+    h.brain.drain_all(at);
+    assert_eq!(mac_workspace(&h), "1");
+    mac_ack(&mut h, restored, "main");
+    h.brain
+        .push_platform_event(mac_press("main", Some(restored), at));
+    h.brain.drain_all(at);
+    assert_eq!(mac_workspace(&h), "2");
+}
+
+#[test]
+fn mac_press_tray_escape_supersedes_pending_registration() {
+    let mut h = L4Harness::new(MAC_PRESS_CONFIG, TargetProfile::MacOs, false);
+    h.send_ipc(&["mode", "service"]);
+    let first = mac_registration(&h, "service");
+    mac_ack(&mut h, first, "service");
+    h.brain.drain_all(h.clock.now());
+    assert_eq!(h.brain.active_mode(), Some("service"));
+    h.send_ipc(&["mode", "service"]);
+    let pending = mac_registration(&h, "service");
+    assert_ne!(first, pending);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::TrayAction {
+        action: aero_platform::TrayAction::ExitModeToMain,
+        at,
+    });
+    h.brain.drain_all(at);
+    let main = mac_registration(&h, "main");
+    mac_ack(&mut h, pending, "service");
+    mac_ack(&mut h, main, "main");
+    h.brain
+        .push_platform_event(mac_press("main", Some(main), at));
+    h.brain.drain_all(at);
+    assert_eq!(h.brain.active_mode(), Some("main"));
+    assert_eq!(mac_workspace(&h), "2");
+}
+
 #[test]
 fn mac_repeat_claims_only_live_resize_once_and_never_unlocks() {
     use aero_platform::backend::RepeatPermit;
