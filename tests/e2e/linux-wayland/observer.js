@@ -64,6 +64,7 @@ export default class Observer extends Extension {
             GLib.file_set_contents(path, JSON.stringify({
                 seq: ++seq, area, windows, outputs, primary, areas, input: this.input?.sample(),
             }));
+            // Optional diagnostic flush after independent frame publication.
             return GLib.SOURCE_CONTINUE;
         });
     }
