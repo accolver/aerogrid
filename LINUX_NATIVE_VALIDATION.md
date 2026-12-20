@@ -24,6 +24,18 @@ linked jobs. They do not establish physical session support.
 | KWin 6.3.6 | 3 | [Six unload restorations](https://github.com/accolver/aerogrid/actions/runs/50603847680/job/156147425827); separate timeout on `f08a857` tracked in #212 |
 | KWin 6.6.7 | 2 | [New windows](https://github.com/accolver/aerogrid/actions/runs/50603847651/job/156144612596) and [pre-existing clients](https://github.com/accolver/aerogrid/actions/runs/50603847651/job/156144612259), two unload restorations each |
 
+### GNOME modal replacement (#30)
+
+At `1f4946c`, [Shell 46](https://github.com/accolver/aerogrid/actions/runs/50613784596/job/156175848079)
+and [Shell 48](https://github.com/accolver/aerogrid/actions/runs/50613784596/job/156175847914)
+passed with the observer enabled before the bridge. Alt+S entered a modal
+mode. Disabling the bridge released the grab while the daemon retained
+the mode. The replacement acquired a fresh grab, bare H changed modes,
+and Escape restored a working Alt+S. A separate Shell 46 job missed the
+[sixth gesture](https://github.com/accolver/aerogrid/issues/42#issuecomment-7885178901)
+before modal testing; its [unchanged retry](https://github.com/accolver/aerogrid/actions/runs/50613781356/job/156178421843)
+passed both fixtures. These runs kept the compositor and daemon alive.
+
 ### Merged Wayland checks
 
 `35586c9` has the same tree as `d7a59ba` from [#103](https://github.com/accolver/aerogrid/pull/103).
