@@ -185,6 +185,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_PRIORITY=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_SHORTCUT=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_OCCUPIED=equal bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_OCCUPIED=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    ```
@@ -197,6 +198,13 @@ This directory provides reproducible headless verification for `aero-backend-lin
    UUIDs regain their original frames and flags after daemon death. The `existing`
    scenario maps both windows before enabling the bridge via KWin reconfigure,
    exercising startup enumeration separately from `windowAdded`.
+
+   The opt-in GTK shortcut check (#30) verifies Ctrl+Alt+Shift+9 through
+   KGlobalAccel `shortcutKeys` and calls `invokeShortcut` on the private
+   virtual KWin's verified bus connection before and after script replacement.
+   Each invocation must switch to workspace 2 with a fresh subscriber event,
+   exact native frames, focus and visibility checks, and both WAL entries.
+   This tests service dispatch, not physical key recognition or #32 latency.
 
    The KDE job also runs the priority regression (#237) with KWin 6.3.6, `kscreen-doctor`
    (`libkscreen-bin` on Debian), Qt 6 Wayland and the GTK fixture dependencies.
