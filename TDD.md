@@ -626,6 +626,19 @@ writers under the rename mutex before the final journal read and lock release.
 
      `PlatformBackend::dispatch_gnome_show` and `dispatch_gnome_hide` fail closed by default. Under the sender lock, validate Hello readiness and epoch, reserve capacity, then atomically compare the plan against the Brain fence. Success registers the generation and commits the reserved slot unconditionally; rejection leaves prior feedback valid. Admission is not delivery: keep GNOME recovery until a matching raw `FrameApplied` (not synthetic configure convergence), or definitive lifecycle/snapshot release. Recheck show generation, stream, lifetime and park sequence under serialized WAL staging. Fence before sampling ownership and publish the selective WAL snapshot even if memory was empty: a superseded disk write may finish late. One delayed full-refresh request per disable can obtain fresh evidence after a missing reply; spontaneous or requested same-stream visible samples alone are not delivery barriers.
 
+**X11 WAL diagnostics (#200, #211).** Start the X11 daemon with
+`AEROGRID_X11_WAL_TIMINGS=1` to include the last six async hide attempts in
+`debug-windows --window-id ID`. `in_first32` marks membership in the first
+32 hide targets. Each `x11_wal_us` line uses microsecond offsets from that
+attempt's blocking-pool submission: `queue` is worker entry, `locked` is writer
+lock acquisition, `rename` and `renamed` bracket atomic publication (including
+its success flag), and `returned` records the writer result. `wait` starts
+after any arrival barrier. Compare `verdict` with the later of `returned`
+and `wait` for acknowledgement delay. `None` means not observed; a late
+rename cannot change a deadline verdict. `hide_dispatch` marks Stage B hide
+submission, not native completion. The Brain only reads a nonblocking snapshot
+on request. These measurements do not participate in scheduling or recovery.
+
 ### 6.3 Dual Echo-Suppression FSMs (Geometry + Focus) & Circuit Breaker
 
 For X11, match native viewability by marker as well as topology, transaction

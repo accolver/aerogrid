@@ -126,6 +126,11 @@ def rehide_trace(work):
 def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None,
                        *, last_mid_show=None):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
+
+    from wayland_failure import checkpoint_summary, logical_summary
+
+    pids = fixture_pid if isinstance(fixture_pid, set) else {fixture_pid}
+
     def sample(name, read):
         try:
             with (work / name).open("rb") as stream:
@@ -147,7 +152,7 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
                  **({"flags": [v if isinstance(v, bool) else None for v in w["flags"][:5]]}
                     if "flags" in w else {}),
                  "minimized": w["minimized"] is True, "focused": w["focused"] is True}
-                for w in data["windows"] if w["pid"] == fixture_pid
+                for w in data["windows"] if w["pid"] in pids
             ],
         }
         if cut := data.get("midShow"):
@@ -169,11 +174,12 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
 
     def journal(data):
         return {
-            "wal_seq": int(data["wal_seq"]), "same_daemon": data["daemon_pid"] == daemon_pid,
+            "wal_seq": int(data["wal_seq"]),
+            "same_daemon": daemon_pid is not None and data["daemon_pid"] == daemon_pid,
             "total_entries": len(data["entries"]),
             "entries": [
                 {"handle": int(e["handle"]), "wayland_minimize": e["hide_method"] == "WaylandMinimize"}
-                for e in data["entries"] if e["pid"] == fixture_pid
+                for e in data["entries"] if e["pid"] in pids
             ],
         }
 
@@ -186,37 +192,27 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
             })
         return result
 
+    def publish():
+        tmp = work / "failure.json.tmp"
+        tmp.write_text(json.dumps(evidence, allow_nan=False))
+        tmp.replace(work / "failure.json")
+
     # Even a read-only CLI request can trigger a new layout transaction. Keep
     # the failing observation separate and never use the queries as a probe.
-    evidence = {key: int(value) for key, value in checkpoints.items()}
+    evidence = checkpoint_summary(checkpoints)
     if gesture:
         evidence["gesture"] = gesture
     evidence.update(capture())
     evidence["bridge"] = rehide_trace(work)
     if last_mid_show is not None:
         evidence["last_mid_show"] = native(last_mid_show)
-    (work / "failure.json").write_text(json.dumps(evidence))
+    publish()
+    if daemon_pid is None:
+        return
 
-    def inspect(*args):
-        return subprocess.check_output([cli, *args], timeout=1, text=True,
-                                       stderr=subprocess.DEVNULL).strip()
-
-    try:
-        rows = inspect("list-windows", "--monitor", "all", "--pid", str(fixture_pid), "--format",
-                       "%{window-id-native}|%{workspace}|%{window-layout}")
-        layouts = {"h_tiles", "v_tiles", "h_accordion", "v_accordion", "floating",
-                   "fullscreen", "minimized", "hidden", "popup"}
-        evidence["logical"] = [
-            {"id": int(handle), "workspace": ws if ws in ("1", "2") else "other",
-             "layout": layout if layout in layouts else "other"}
-            for handle, ws, layout in (row.split("|") for row in rows.splitlines())
-        ]
-        focused = inspect("list-workspaces", "--focused", "--format", "%{workspace}")
-        evidence["focused_workspace"] = focused if focused in ("1", "2") else "other"
-    except (ValueError, OSError, subprocess.SubprocessError) as error:
-        evidence["cli_error"] = type(error).__name__
+    logical_summary(evidence, cli, fixture_pid)
     evidence["after_queries"] = capture()
-    (work / "failure.json").write_text(json.dumps(evidence))
+    publish()
 
 
 def run(work, daemon, cli, fixture_cmd):
@@ -249,6 +245,10 @@ def run(work, daemon, cli, fixture_cmd):
     report = work / "frames.json"
     socket = os.environ["AEROSPACE_SOCKET"]
     cfg = work / "aerospace.toml"
+    shortcut = kde and os.environ.get("AEROGRID_KWIN_SHORTCUT") == "1"
+    if shortcut:
+        from kwin_shortcut import private_owner
+        wait("private virtual KWin owns KGlobalAccel", lambda: private_owner(work), [])
     cfg.write_text("""config-version = 2
 persistent-workspaces = ['1', '2']
 default-root-container-orientation = 'horizontal'
@@ -259,7 +259,7 @@ outer.left = 8
 outer.right = 8
 outer.top = 8
 outer.bottom = 8
-""")
+""" + ("[mode.main.binding]\nctrl-alt-shift-9 = 'workspace 2'\n" if shortcut else ""))
 
     def query(*args):
         return subprocess.check_output(
@@ -269,12 +269,14 @@ outer.bottom = 8
     args = [daemon, "--config-path", cfg, "--socket", socket, "--wal-path", wal]
     args += ["--backend", "macos", "--no-ax-prompt"] if mac else ["--backend", "kde" if kde else "gnome"]
     children = []
+    manager = None
     fixture = None
     checkpoints = {}
     gesture = {}
     last_rehide_probe = None
     last_mid_show = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
+    soak = None if mac else os.environ.get("AEROGRID_WAYLAND_SOAK_SECONDS")
     try:
         if budget in ("loaded", "loaded-live"):
             from wayland_budgets import adopt, launch, measure
@@ -398,6 +400,10 @@ outer.bottom = 8
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
             raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
+        if soak:
+            from wayland_soak import endure
+            endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkpoints, int(soak))
+            return
         if not mac and not kde and os.getenv("AEROGRID_MID_SHOW") == "1":
             from gnome_mid_show import interrupt
             return interrupt(before, manager, fixture, wal, snapshot, query, wait, children, set_bridge)
@@ -411,7 +417,10 @@ outer.bottom = 8
             return
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
-            subscriber = subprocess.Popen([cli, "subscribe", "focused-workspace-changed"], stdout=out)
+            topics = ["focused-workspace-changed"]
+            if shortcut:
+                topics.append("binding-triggered")
+            subscriber = subprocess.Popen([cli, "subscribe", *topics], stdout=out)
         children.append(subscriber)
 
         def observed(name, offset=0):
@@ -480,8 +489,9 @@ outer.bottom = 8
             from kwin_reload import active, replace_script
             last_focus = wait("KWin native and CLI focus agree",
                               lambda: active(snapshot(), query, handles), children)
-        query("workspace", "2")
-        wait("workspace change event", lambda: observed("2"), children)
+        if not shortcut:
+            query("workspace", "2")
+            wait("workspace change event", lambda: observed("2"), children)
 
         def hidden(after_seq=None):
             nonlocal last_rehide_probe
@@ -515,7 +525,9 @@ outer.bottom = 8
 
         if kde:
             replace_script(work, wait, children, snapshot, hidden, query, events,
-                           before, last_focus, manager.pid, checkpoints)
+                           before, last_focus, manager.pid, checkpoints, shortcut)
+            if shortcut:
+                return
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
         if not mac and not kde and os.getenv("AEROGRID_GNOME_RESTORE_FAILURE") == "1":
@@ -686,24 +698,31 @@ outer.bottom = 8
                 data if (data := snapshot()) and len(data["outputs"]) == 2 else None), children)
             wait("same recovered frames after re-enabling 2x output", restored, children)
     except Exception:
-        if budget in ("1", "loaded", "loaded-live"):
+        if soak or budget in ("1", "loaded", "loaded-live"):
             # Preserve evidence before fixture teardown prunes the journal.
-            (work / "budget-checkpoints.json").write_text(json.dumps(checkpoints))
-            if wal.exists():
-                (work / "budget-journal.json").write_bytes(wal.read_bytes())
-            # KWin already retains every report in shell.log.
-            if report.exists():
-                (work / "budget-native.json").write_bytes(report.read_bytes())
-        if kde and fixture is not None:
+            for name, source in (("checkpoints", None), ("journal", wal), ("native", report)):
+                try:
+                    dest = work / f"budget-{name}.json"
+                    if source is None:
+                        dest.write_text(json.dumps(checkpoints))
+                    elif source.exists():
+                        with source.open("rb") as stream:
+                            raw = stream.read(65537)
+                        dest.write_bytes(raw if len(raw) <= 65536 else b'"oversize"')
+                except Exception as error:
+                    print(f"Budget {name} capture unavailable:", type(error).__name__, file=sys.stderr)
+        if not mac and (fixture is not None or budget in ("loaded", "loaded-live")):
             try:
-                from kwin_failure import save_kwin_failure
-                save_kwin_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_rehide_probe)
-            except Exception as error:
-                print("KWin failure capture unavailable:", type(error).__name__, file=sys.stderr)
-        if not mac and not kde and fixture is not None:
-            try:
-                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints, gesture,
-                                   last_mid_show=last_mid_show)
+                # Loaded runs only launch GTK clients and the daemon. Even a
+                # partial pre-mapped launch can fail before the daemon starts.
+                owners = fixture.pid if fixture else {c.pid for c in children if c is not manager}
+                daemon_pid = manager.pid if manager else None
+                if kde:
+                    from kwin_failure import save_kwin_failure
+                    save_kwin_failure(work, cli, owners, daemon_pid, checkpoints, last_rehide_probe)
+                else:
+                    save_gnome_failure(work, cli, owners, daemon_pid, checkpoints, gesture,
+                                       last_mid_show=last_mid_show)
             except Exception as error:
                 print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
         raise
