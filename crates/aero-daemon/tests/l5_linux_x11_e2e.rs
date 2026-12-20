@@ -2664,13 +2664,15 @@ fn send_root_client_message(
         type_: msg_type,
         data: ClientMessageData::from(data),
     };
-    let _ = conn.send_event(
-        false,
-        root,
-        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-        ev,
+    assert!(
+        conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        )
+        .is_ok_and(|c| c.check().is_ok())
     );
-    let _ = conn.flush();
 }
 
 fn write_ewmh_test_config(dir: &Path) -> PathBuf {
@@ -3051,15 +3053,34 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
     explicit_button_move_resize().await;
 }
 
-// Round-trip to X first so the message is queued before the worker drains events for the RPC.
-fn sync_x11_worker(conn: &RustConnection, sock: &Path) {
+// Unlike IPC, a redirected ConfigureRequest follows the move message in the WM's X event
+// queue. The WM honors it on an unmapped, unmanaged root child without touching the tiles.
+async fn sync_x11_worker(conn: &RustConnection, root: Window) {
+    let Ok(probe) = conn.generate_id() else {
+        panic!("cannot allocate X11 barrier window");
+    };
     assert!(
-        conn.get_input_focus()
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_some()
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            probe,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .is_ok_and(|c| c.check().is_ok())
     );
-    assert_eq!(ipc_cmd(sock, &["debug-windows"]).exit_code, 0);
+    assert!(
+        conn.configure_window(probe, &ConfigureWindowAux::new().width(2))
+            .is_ok_and(|c| c.check().is_ok())
+    );
+    assert!(poll_until(Duration::from_secs(2), || read_geom(conn, probe).2 == 2).await);
+    assert!(conn.destroy_window(probe).is_ok_and(|c| c.check().is_ok()));
 }
 
 // #96: Chrome's single-tab title-bar move specifies neither button nor source indication.
@@ -3120,11 +3141,20 @@ async fn chrome_unspecified_button_swap() {
     assert!(
         original
             .iter()
-            .all(|m| m.as_ref().is_some_and(|v| v.len() == 4))
+            .all(|m| m.as_ref().is_some_and(|v| v.len() == 4 && v != &[0; 4]))
     );
-    while conn.poll_for_event().ok().flatten().is_some() {}
+    assert_ne!(original[0], original[1]);
+    assert_ne!(original[0], original[2]);
+    assert_ne!(original[1], original[2]);
+    let mask = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
+    let attrs = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(mask);
+    assert!(
+        conn.change_window_attributes(middle, &attrs)
+            .is_ok_and(|c| c.check().is_ok())
+    );
+    drain_switch_events(&conn);
 
-    let request = |held| {
+    let request = async |held| {
         let Some(ptr) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) else {
             panic!("query pointer failed");
         };
@@ -3137,12 +3167,12 @@ async fn chrome_unspecified_button_swap() {
             atoms._NET_WM_MOVERESIZE,
             [1422, 21, 8, 0, 0],
         );
-        sync_x11_worker(&conn, &sock);
+        sync_x11_worker(&conn, root).await;
     };
     inject_xtest_click(&conn, root, 960, 21);
     assert!(poll_until(timeout, || focused(middle, "Middle")).await);
     inject_xtest_motion(&conn, root, 1422, 21);
-    request(false);
+    request(false).await;
     assert!(focused(middle, "Middle"));
     assert_eq!(frames(), [left, center, right]);
 
@@ -3154,7 +3184,7 @@ async fn chrome_unspecified_button_swap() {
     };
     button(BUTTON_PRESS_EVENT);
     assert!(poll_until(timeout, || focused(source, "Detached")).await);
-    request(true);
+    request(true).await;
     inject_xtest_motion(&conn, root, 242, 21);
     assert!(
         poll_until(timeout, || {
@@ -3184,7 +3214,7 @@ async fn chrome_unspecified_button_swap() {
     );
     assert_controls_untouched(&conn, &atoms, &[(middle, center)]);
     daemon.send_sigterm();
-    assert!(poll_until(timeout, || daemon.try_wait().is_some()).await);
+    assert!(poll_until(timeout, || daemon.try_wait().is_some_and(|s| s.success())).await);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3251,7 +3281,7 @@ async fn explicit_button_move_resize() {
         atoms._NET_WM_MOVERESIZE,
         [200, 300, 8, 1, 1],
     );
-    sync_x11_worker(&conn, &sock);
+    sync_x11_worker(&conn, root).await;
     assert_eq!(
         read_input_focus(&conn),
         win_b,
@@ -3282,7 +3312,7 @@ async fn explicit_button_move_resize() {
         atoms._NET_WM_MOVERESIZE,
         [950, 500, 3, 1, 1],
     );
-    sync_x11_worker(&conn, &sock);
+    sync_x11_worker(&conn, root).await;
     inject_xtest_motion(&conn, root, 1150, 500);
     assert!(
         poll_until(Duration::from_secs(2), || {
@@ -3358,7 +3388,7 @@ async fn explicit_button_move_resize() {
         atoms._NET_WM_MOVERESIZE,
         [1400, 500, 8, 1, 1],
     );
-    sync_x11_worker(&conn, &sock);
+    sync_x11_worker(&conn, root).await;
     inject_xtest_motion(&conn, root, 300, 500);
     assert!(
         poll_until(Duration::from_secs(2), || { read_geom(&conn, win_b).0 < 0 }).await,
@@ -3417,7 +3447,7 @@ async fn explicit_button_move_resize() {
         atoms._NET_WM_MOVERESIZE,
         [300, 500, 8, 1, 1],
     );
-    sync_x11_worker(&conn, &sock);
+    sync_x11_worker(&conn, root).await;
     inject_xtest_motion(&conn, root, 1400, 500);
     assert!(
         poll_until(Duration::from_secs(2), || {
@@ -3463,7 +3493,7 @@ async fn explicit_button_move_resize() {
         atoms._NET_WM_MOVERESIZE,
         [300, 20, 8, 1, 1],
     );
-    sync_x11_worker(&conn, &sock);
+    sync_x11_worker(&conn, root).await;
     inject_xtest_motion(&conn, root, 1100, 20);
     assert!(poll_until(Duration::from_secs(2), || read_geom(&conn, win_b).0 == 790).await);
     input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, alt);
