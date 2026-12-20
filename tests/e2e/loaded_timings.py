@@ -12,9 +12,9 @@ CAPACITY = {"transactions": 1024, "intents": 2048, "attempts": 2048}
 CAPACITY_V2 = {**CAPACITY, "dispatches": 256}
 LIMIT = {"brain": 500_000, "wal": 200_000}
 MAX_BYTES = 2 << 20
-DISPATCH_STATUS = ("ok", "unfinished", "missing_hello", "restore_only", "superseded",
-                   "minimize_failed", "wal_blocked", "rejected", "admit_failed",
-                   "partial", "mixed", "filtered_empty")
+DISPATCH_STATUS = ("ok", "unfinished", "no_hello", "restore_only", "superseded",
+                   "minimize_failed", "blocked_wal", "rejected", "admit_failed",
+                   "partial", "mixed", "filtered", "admit_missing", "clock_error")
 OUTCOMES = {
     "worker": ("ok", "write_error", "prepare_error", "cancelled", "unfinished"),
     "verdict": ("ack", "write_error", "join_error", "deadline", "superseded",

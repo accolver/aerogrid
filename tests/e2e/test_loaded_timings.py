@@ -431,8 +431,8 @@ class LoadedTimingTests(unittest.TestCase):
             ("admit_ok", (False, 1, None)),
             ("accepted", (False, 1, None)),
             ("current", (False, 1, None)),
-            ("status", ("unfinished", "missing_hello", "restore_only", "superseded",
-                        "minimize_failed", "wal_blocked", "rejected", "admit_failed", None, 1)),
+            ("status", ("unfinished", "no_hello", "restore_only", "superseded",
+                         "minimize_failed", "blocked_wal", "rejected", "admit_failed", None, 1)),
             ("return_us", (None, -1, True, 2**64, 205 * 100_000 - 1)),
         ):
             for value in bad_values:
@@ -554,7 +554,7 @@ class LoadedTimingTests(unittest.TestCase):
         data.update(hellos=2, cancellations=1, unexpected_packets=3, invalid=True)
         data["overflow"]["dispatches"] = 4
         data["dispatches"][0].update(
-            status="wal_blocked", return_us=None, admit_called=True, admit_ok=False,
+            status="blocked_wal", return_us=None, admit_called=True, admit_ok=False,
             accepted=False, current=False, title="private-window",
         )
         data["dispatches"][1].update(
@@ -591,7 +591,7 @@ class LoadedTimingTests(unittest.TestCase):
         self.assertEqual(report["dispatches"][0], dict(
             ordinal=206, plan=205, seq=103, epoch=7, shows=0, unhides=0, hides=50,
             admit_called=True, admit_ok=False, accepted=False, current=False,
-            status="wal_blocked", return_us=None,
+            status="blocked_wal", return_us=None,
         ))
         self.assertNotIn("status", report["dispatches"][1])
         self.assertNotIn("return_us", report["dispatches"][1])
