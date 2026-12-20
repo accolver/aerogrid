@@ -2067,6 +2067,17 @@ fn check_js_token_rules(
     }
 
     if is_gnome && tok.kind == TokenKind::Ident {
+        if (tok.text == "get_bytes_section"
+            || (tok.text == "new_from_bytes" && idx >= 2 && tokens[idx - 2].text == "Bytes"))
+            && tokens.get(idx + 1).is_some_and(|t| t.text == "(")
+        {
+            findings.push(SastFinding {
+                rule_id: "sast.bridge.gnome-banned-api",
+                path: rel_path.to_path_buf(),
+                line: tok.line,
+                message: "GJS exposes new_from_bytes on the bytes instance; use remaining.new_from_bytes(offset, length)".to_owned(),
+            });
+        }
         if tok.text == "Main"
             && tokens.get(idx + 1).is_some_and(|t| t.text == ".")
             && tokens.get(idx + 2).is_some_and(|t| t.text == "wm")
@@ -3092,6 +3103,23 @@ pub fn takes_fn_ptr(_cb: extern "C" fn([u8; 4])) {
 "#;
         let findings = scan_rust_source(Path::new("crates/aero-backend-macos/src/lib.rs"), mac_src);
         assert_eq!(findings.len(), 6, "got findings: {findings:?}");
+    }
+
+    #[test]
+    fn gnome_short_writes_require_a_real_glib_bytes_slice() {
+        let path = Path::new("bridges/gnome-shell/extension.js");
+        assert_eq!(
+            scan_bridge_source(path, "remaining.get_bytes_section(n, size - n)").len(),
+            1
+        );
+        assert_eq!(
+            scan_bridge_source(path, "GLib.Bytes.new_from_bytes(remaining, n, size - n)").len(),
+            1
+        );
+        assert_eq!(
+            scan_bridge_source(path, "remaining.new_from_bytes(n, size - n)").len(),
+            0
+        );
     }
 
     #[test]

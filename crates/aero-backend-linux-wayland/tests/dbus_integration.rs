@@ -252,7 +252,8 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 allows_move: true,
                 allows_resize: true,
                 is_fullscreen: false,
-                is_minimized: false,
+                is_minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 wm_role: None,
                 is_above: false,
@@ -278,7 +279,8 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 allows_move: true,
                 allows_resize: true,
                 is_fullscreen: false,
-                is_minimized: false,
+                is_minimized: true,
+                hidden_by_aerospace: Some(false),
                 is_xwayland: true,
                 wm_role: None,
                 is_above: false,
@@ -314,6 +316,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 PlatformEvent::BridgeReconnected {
                     monitors,
                     live_windows,
+                    minimize_ownership_known: true,
                     ..
                 } => Some((monitors, live_windows)),
                 _ => None,
@@ -323,6 +326,8 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
         assert_eq!(recon.1.len(), 2);
         assert!(!recon.1[0].is_xwayland);
         assert!(recon.1[1].is_xwayland);
+        assert!(!recon.1[0].is_minimized);
+        assert!(recon.1[1].is_minimized);
     }
 
     // Drain replayed `UpdateRuntimeConfig` + `SetBindings` frames from daemon -> bridge.
@@ -503,6 +508,45 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
         })
     })
     .await;
+
+    // Overflow recovery (#86): the same authenticated stream publishes the
+    // surviving window and changed strut without replaying reconnect commands.
+    let mut refresh = hello;
+    let work_area = Rect::new(0, 48, 1920, 1032);
+    if let GnomeBridgeToDaemon::Hello {
+        monitors,
+        windows,
+        is_reconnect,
+        ..
+    } = &mut refresh
+    {
+        *is_reconnect = false;
+        windows.truncate(1);
+        windows[0].hidden_by_aerospace = Some(false);
+        monitors[0].work_area = work_area;
+    }
+    let mut line = serde_json::to_vec(&refresh).unwrap();
+    line.push(b'\n');
+    write_half.write_all(&line).await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap().iter().any(|event| {
+            matches!(event, PlatformEvent::BridgeReconnected { monitors, live_windows, .. }
+                if monitors.len() == 1 && monitors[0].work_area == work_area
+                && live_windows.len() == 1 && live_windows[0].is_minimized
+                && live_windows[0].handle == PlatformWindowHandle(101))
+        })
+    })
+    .await;
+    backend.request_full_refresh(86);
+    let mut next_command = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut next_command))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&next_command).unwrap(),
+        DaemonToGnomeBridge::RequestFullRefresh { epoch: 86 }
+    ));
 
     // Negative cross-PID auth test (`R1-H8`): spawn a real subprocess (distinct PID != shell PID)
     // trying to connect to `gnome-bridge.sock`; daemon MUST reject & close before accepting Hello!
@@ -766,7 +810,8 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
                 moveable: true,
                 resizeable: true,
                 full_screen: false,
-                minimized: false,
+                minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 activities: Vec::new(),
                 current_activity: None,
@@ -801,7 +846,8 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
                 moveable: true,
                 resizeable: true,
                 full_screen: false,
-                minimized: false,
+                minimized: true,
+                hidden_by_aerospace: Some(true),
                 is_xwayland: false,
                 activities: Vec::new(),
                 current_activity: None,
@@ -831,12 +877,17 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
         let recon = evs
             .iter()
             .find_map(|e| match e {
-                PlatformEvent::BridgeReconnected { live_windows, .. } => Some(live_windows),
+                PlatformEvent::BridgeReconnected {
+                    live_windows,
+                    minimize_ownership_known: true,
+                    ..
+                } => Some(live_windows),
                 _ => None,
             })
             .expect("BridgeReconnected");
         assert_eq!(recon.len(), 1, "internal_window MUST be filtered out");
         assert_eq!(recon[0].app_id, "org.kde.konsole");
+        assert!(!recon[0].is_minimized);
         recon[0].handle
     };
 
@@ -997,6 +1048,23 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             outcome: ApplyOutcome::Hidden { tx_gen: 5, .. },
             ..
         }
+    )));
+
+    let mut windows = init_req.windows.clone().unwrap();
+    windows[0].hidden_by_aerospace = Some(false);
+    let refresh = KWinEventBatchRequest {
+        events: vec![KWinBridgeEvent::FullSnapshot {
+            monitors: vec![sample_monitor()],
+            windows,
+        }],
+        ..batch.clone()
+    };
+    assert!(push(&refresh).await);
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        PlatformEvent::BridgeReconnected { live_windows, minimize_ownership_known: true, .. }
+            if live_windows.len() == 1 && live_windows[0].handle == live_handle
+            && live_windows[0].is_minimized
     )));
 
     assert!(events.lock().unwrap().iter().any(|e| matches!(

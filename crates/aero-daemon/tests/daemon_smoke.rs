@@ -730,6 +730,7 @@ fn aerospaced_wayland_cli_install_bridge_autodetect_and_fifo_sink_on_tokio() {
             sink_task.push(PlatformEvent::BridgeReconnected {
                 monitors: vec![mon],
                 live_windows: Vec::new(),
+                minimize_ownership_known: true,
                 at: SimInstant(10),
             });
         })

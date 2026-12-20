@@ -2,6 +2,7 @@
 import GLib from 'gi://GLib';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {VirtualInput} from './virtual-input.js';
 
 function rect(r) {
     return [r.x, r.y, r.width, r.height];
@@ -10,11 +11,26 @@ function rect(r) {
 export default class Observer extends Extension {
     enable() {
         let seq = 0;
+        if (GLib.getenv('AEROGRID_GESTURES') === '1')
+            this.input = new VirtualInput();
         const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'frames.json']);
         this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             if (Main.overview.visible)
                 Main.overview.hide();
             const ws = global.workspace_manager.get_workspace_by_index(0);
+            if (GLib.getenv('AEROGRID_MINIMIZE_REFRESH') === '1') {
+                for (const action of ['minimize', 'unminimize']) {
+                    const request = GLib.build_filenamev([GLib.get_user_runtime_dir(), action]);
+                    if (GLib.file_test(request, GLib.FileTest.EXISTS)) {
+                        const [, bytes] = GLib.file_get_contents(request);
+                        const id = Number(new TextDecoder().decode(bytes));
+                        GLib.unlink(request);
+                        const win = global.get_window_actors().map(a => a.meta_window)
+                            .find(w => w?.get_id() === id && w.get_title()?.startsWith('AeroGridFixture-'));
+                        win[action]();
+                    }
+                }
+            }
             const windows = global.get_window_actors().map(actor => actor.meta_window)
                 .filter(w => w?.get_title()?.startsWith('AeroGridFixture-'))
                 .map(w => ({
@@ -30,7 +46,7 @@ export default class Observer extends Extension {
             const primary = Main.layoutManager.primaryIndex + 1;
             const areas = outputs.map((_, i) => rect(ws.get_work_area_for_monitor(i)));
             GLib.file_set_contents(path, JSON.stringify({
-                seq: ++seq, area, windows, outputs, primary, areas,
+                seq: ++seq, area, windows, outputs, primary, areas, input: this.input?.sample(),
             }));
             return GLib.SOURCE_CONTINUE;
         });
@@ -38,5 +54,7 @@ export default class Observer extends Extension {
 
     disable() {
         GLib.Source.remove(this.timer);
+        this.input?.close();
+        this.input = null;
     }
 }
