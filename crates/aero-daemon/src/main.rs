@@ -1436,6 +1436,18 @@ async fn reconcile_leftover_wal_on_live_x11(
     }
 }
 
+/// Never unwind the socket guard while a detached worker could still publish.
+/// Returning normally would also wait indefinitely in Tokio runtime teardown.
+#[cfg(target_os = "linux")]
+async fn wayland_shutdown_step<T>(step: impl Future<Output = T>) -> T {
+    if let Ok(value) = tokio::time::timeout(std::time::Duration::from_secs(2), step).await {
+        value
+    } else {
+        eprintln!("ERROR: Wayland shutdown stalled; terminating under the session lock");
+        std::process::exit(2);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines)]
 async fn run_wayland_daemon_async(
@@ -1525,7 +1537,7 @@ async fn run_wayland_daemon_async(
     let event_sink: Arc<dyn Fn(aero_platform::PlatformEvent) + Send + Sync> =
         Arc::new(move |ev| sink_for_worker.push(ev));
 
-    let backend: Arc<dyn PlatformBackend> = match kind {
+    let mut backend: Arc<dyn PlatformBackend> = match kind {
         WaylandBackendKind::Gnome => {
             let Some(state_dir) = socket_path.parent().map(Path::to_path_buf) else {
                 eprintln!("ERROR: IPC socket path has no parent directory");
@@ -1535,7 +1547,7 @@ async fn run_wayland_daemon_async(
             g_cfg.use_physical_preset = synthesized.linux.use_physical_preset;
             g_cfg.read_only = flags.read_only;
             g_cfg.clock_origin = Some(clock_origin);
-            match GnomeBackend::start(g_cfg, dbus_conn, event_sink) {
+            match GnomeBackend::start(g_cfg, dbus_conn.clone(), event_sink) {
                 Ok(b) => b,
                 Err(err) => {
                     eprintln!("ERROR: failed starting GNOME Wayland backend: {err}");
@@ -1549,7 +1561,7 @@ async fn run_wayland_daemon_async(
             k_cfg.kde_modal_overlay = synthesized.linux.kde.modal_overlay;
             k_cfg.read_only = flags.read_only;
             k_cfg.clock_origin = Some(clock_origin);
-            match KdeBackend::start(k_cfg, dbus_conn, event_sink).await {
+            match KdeBackend::start(k_cfg, dbus_conn.clone(), event_sink).await {
                 Ok(b) => b,
                 Err(err) => {
                     eprintln!("ERROR: failed starting KDE Plasma 6 Wayland backend: {err}");
@@ -1573,10 +1585,10 @@ async fn run_wayland_daemon_async(
         tiling_height_inset: 0,
     }];
 
-    let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
+    let wal = Arc::new(DiskWalWriter::new(wal_path));
     let coordinator = Arc::new(PlanCoordinator::new(
         Arc::clone(&backend),
-        wal,
+        wal.clone(),
         PlanCoordinatorConfig::default(),
     ));
     let handle = DaemonHandle::spawn_with_clock_origin_and_options(
@@ -1618,33 +1630,64 @@ async fn run_wayland_daemon_async(
 
     wait_for_termination_signal(daemon_shutdown_rx).await;
     let _ = server_shutdown_tx.send(true);
-    let socket_guard = ipc_task.await.ok().and_then(Result::ok);
+    let Ok(Ok(socket_guard)) = wayland_shutdown_step(ipc_task).await else {
+        std::process::exit(2);
+    };
 
-    handle.stop_actor_without_restore().await;
-    coordinator.wait_in_flight_idle().await;
-    let recovery_entries = coordinator.current_recovery_entries();
-    let backend_for_restore = Arc::clone(&backend);
-    let summary = tokio::task::spawn_blocking(move || {
-        backend_for_restore
-            .restore_all_windows_blocking(&recovery_entries, Duration::from_millis(1500))
+    wayland_shutdown_step(async {
+        handle.stop_actor_without_restore().await;
+        wal.begin_close();
+        coordinator.wait_in_flight_idle().await;
     })
-    .await
-    .unwrap_or(aero_platform::RestoreSummary {
-        restored: 0,
-        failed: 1,
-    });
-    if summary.all_restored() {
-        let _ = remove_wal_if_present(&wal_path);
-    }
-    // Strictly shut down and drop `handle`, `coordinator`, and `backend` (off the Tokio worker via
-    // `spawn_blocking`!) BEFORE releasing `s.lock` (`socket_guard`) so a restarting `aerospaced`
-    // can never race `gnome-bridge.sock` unlink or KDE `NameAlreadyInUse` (`R2-H1`)!
+    .await;
+    let (summary, kde_entries) = if flags.read_only {
+        (None, None)
+    } else {
+        let recovery_entries = coordinator.current_recovery_entries();
+        let restoring = Arc::clone(&backend);
+        wayland_shutdown_step(tokio::task::spawn_blocking(move || {
+            let summary = restoring
+                .restore_all_windows_blocking(&recovery_entries, Duration::from_millis(1500));
+            (
+                Some(summary),
+                (kind == WaylandBackendKind::Kde).then_some(recovery_entries),
+            )
+        }))
+        .await
+        .unwrap_or_default()
+    };
+    // Stage drain does not join a timed-out or superseded blocking WAL write.
+    let finalized = wayland_shutdown_step(tokio::task::spawn_blocking(move || {
+        wal.finish_wayland(summary, kde_entries.as_deref())
+    }))
+    .await;
+
     drop(handle);
     drop(coordinator);
     drop(deferred_sink);
-    let _ = tokio::task::spawn_blocking(move || drop(backend)).await;
+    wayland_shutdown_step(async move {
+        // The dispatcher can still own the backend while discarding queued
+        // work. Its final drop must not unlink a successor's bridge socket.
+        while Arc::get_mut(&mut backend).is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let _ = tokio::task::spawn_blocking(move || drop(backend)).await;
+        if kind == WaylandBackendKind::Kde {
+            // The exported KWin interface retains its own connection clone.
+            let _ = dbus_conn
+                .release_name(aero_backend_linux_wayland::kde::KWIN_BRIDGE_BUS_NAME)
+                .await;
+        }
+        let _ = dbus_conn.close().await;
+    })
+    .await;
     drop(socket_guard);
-    0
+    if matches!(finalized, Ok(Ok(()))) {
+        0
+    } else {
+        eprintln!("ERROR: Wayland WAL finalization failed: {finalized:?}");
+        2
+    }
 }
 
 #[cfg(target_os = "linux")]
