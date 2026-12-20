@@ -767,19 +767,29 @@ export default class AeroGridGnomeBridge extends Extension {
             this._hiddenByAerospace.delete(winId);
             this._pendingMinimizeOps.delete(winId);
         };
-        // A nested change can already be a user re-minimize. It must not
-        // inherit the outer notification's ownership or consume its echo.
-        if (entry.readingMinimize) revoke();
-        const read = {};
+        // A property read can dispatch more notifications. Classify the newest
+        // sample only after all reads unwind, preserving known duplicates.
+        const read = entry.readingMinimize ?? { count: 0, mixed: false };
         entry.readingMinimize = read;
-        const minimized = this._readMinimized(win);
-        if (entry.readingMinimize !== read) return;
+        const sequence = ++read.count;
+        const sample = this._readMinimized(win);
+        if (read.previous !== undefined && read.previous !== sample) read.mixed = true;
+        read.previous = sample;
+        if (sequence === read.count) read.latest = sample;
+        if (sequence !== 1) return;
         delete entry.readingMinimize;
         if (this._trackedWindows.get(winId) !== entry) return;
+        const minimized = read.latest;
+        if (read.mixed || (read.count > 1 && minimized === null) || attempt?.unreadableEcho) revoke();
         if (minimized === null) {
-            // The first in-flight echo can still be verified by the setter's
-            // final read. After confirmation, an unknown change breaks proof.
-            if (!attempt || attempt.observed) revoke();
+            // A single unreadable echo consumes the setter's notification but
+            // needs a final read for proof. Any later change supersedes it.
+            if (attempt && !attempt.observed && !attempt.interrupted) {
+                attempt.unreadableEcho = true;
+                this._pendingMinimizeOps.delete(winId);
+            } else {
+                revoke();
+            }
             return;
         }
         if (attempt && !attempt.interrupted) {

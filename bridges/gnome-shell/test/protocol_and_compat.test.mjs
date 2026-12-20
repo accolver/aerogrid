@@ -313,6 +313,7 @@ function unreadableHide(bridge, id, failures = 1, accepted = true) {
     let minimized = false;
     let remaining = 0;
     Object.defineProperty(win, 'minimized', {
+        configurable: true,
         get() {
             if (remaining > 0) {
                 remaining--;
@@ -410,6 +411,69 @@ test('unreadable user restore after reconnect revokes ownership before a new min
         { type: 'RestoreSummary', token: 11, restored: 1, failed: 0 },
         { type: 'RestoreSummary', token: 12, restored: 0, failed: 0 },
     ]);
+});
+
+for (const phase of ['hide', 'restore']) {
+    for (const interrupted of [false, true]) {
+        test(`unreadable first ${phase} echo with user override=${interrupted}`, async () => {
+            const { bridge, drain } = heldBridge();
+            const { win } = notifyingWindow(bridge, 1);
+            let minimized = false;
+            let unreadable = false;
+            Object.defineProperty(win, 'minimized', {
+                get() {
+                    if (unreadable) {
+                        unreadable = false;
+                        throw new Error('unreadable first echo');
+                    }
+                    return minimized;
+                },
+                set(value) { minimized = value; },
+            });
+            const { minimize, unminimize } = win;
+            const method = phase === 'hide' ? 'minimize' : 'unminimize';
+            win[method] = () => {
+                win[method] = phase === 'hide' ? minimize : unminimize;
+                unreadable = true;
+                win[method]();
+                if (interrupted) {
+                    if (phase === 'hide') unminimize();
+                    minimize();
+                }
+            };
+            bridge._handleDaemonMessage({ type: 'HideAndFocus', hides: [{ window_id: 1, tx_gen: 7 }] });
+            for (const token of [8, 9]) bridge._handleDaemonMessage({ type: 'RestoreAll', token });
+            assert.equal(win.minimized, interrupted);
+            assert.equal(bridge._pendingMinimizeOps.size, 0);
+            const frames = await drain();
+            assert.deepEqual(frames.filter(f => f.type === 'WindowHidden'), phase === 'hide' && interrupted ?
+                [] : [{ type: 'WindowHidden', window_id: 1, tx_gen: 7 }]);
+            assert.deepEqual(frames.filter(f => f.type === 'RestoreSummary'), [
+                { type: 'RestoreSummary', token: 8, restored: interrupted ? 0 : 1, failed: 0 },
+                { type: 'RestoreSummary', token: 9, restored: 0, failed: 0 },
+            ]);
+            if (interrupted) {
+                assert.deepEqual(frames.filter(f => f.type === 'WindowStateChanged').at(-1),
+                    { type: 'WindowStateChanged', window_id: 1, is_minimized: true });
+            }
+        });
+    }
+}
+
+test('nested readable duplicates preserve a reconnect-confirmed hide', async () => {
+    const { bridge, drain } = heldBridge();
+    const { win, callbacks } = unreadableHide(bridge, 1);
+    assert.equal(bridge._snapshot(true).windows[0].hidden_by_aerospace, true);
+    const property = Object.getOwnPropertyDescriptor(win, 'minimized');
+    Object.defineProperty(win, 'minimized', { get() {
+        Object.defineProperty(win, 'minimized', property);
+        callbacks['notify::minimized']();
+        return true;
+    } });
+    callbacks['notify::minimized']();
+    bridge._handleDaemonMessage({ type: 'RestoreAll', token: 12 });
+    assert.equal(win.minimized, false);
+    assert.deepEqual(await drain(), [{ type: 'RestoreSummary', token: 12, restored: 1, failed: 0 }]);
 });
 
 test('a nested user minimize supersedes an unreadable restore even with a pending echo', async () => {
