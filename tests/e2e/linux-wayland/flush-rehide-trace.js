@@ -18,3 +18,19 @@ try {
 } catch {
     // A failed flush may leave a stale trace; its last sequence/time is explicit.
 }
+
+// Qt only: publish a heartbeat even if no further signals arrived. Compare
+// observerSeq with frames.json, not with the change-only re-hide flush.
+try {
+    const history = global.aeroGridAdoption;
+    if (history) {
+        const body = JSON.stringify({...history, observerSeq: seq,
+            flushedUs: GLib.get_monotonic_time(), bridgeOrder: global.aeroGridRehide.order});
+        const file = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'adoption-live.json']);
+        if (body.length > 32768 || !GLib.file_set_contents(file, body))
+            history.flushErrors++;
+    }
+} catch {
+    if (global.aeroGridAdoption)
+        global.aeroGridAdoption.flushErrors++;
+}

@@ -187,6 +187,21 @@ This directory provides reproducible headless verification for `aero-backend-lin
    advance during cleanup. The ring retains separate reconnect, close, disable
    and WAL warning summaries. Only the warning class and sequence are included.
 
+   For Qt initial adoption (#274), `failure.json` also freezes `native.area`
+   and `adoption` before diagnostic queries. The separate 64-event history
+   records `created` (initial frame), `destroyed`, `target` (batch receipt),
+   `readback` (immediate `FrameApplied`
+   attempt), `geometry` (actual `WindowGeometryObserved` attempt), and focus
+   events. Rectangles are `[x,y,width,height]`. Match by stream, native ID and
+   `tx` (targets and readbacks only). `focus` and `focus-attempt` use a
+   separate focus generation. Desktop focus omits `id`. Compare monotonic `us` across histories;
+   `order` is local to each ring. This does not establish daemon receipt.
+   Check `sameSample` (observer sequence), `bridgeAligned` (re-hide order),
+   `dropped`, `errors` and `flushErrors` before interpreting a missing event.
+   The Qt heartbeat updates every sample even when the bridge is quiet.
+   `AEROGRID_GNOME_TRACE=keep` also retains `adoption-live.json` on success
+   in the specified diagnostics directory; cleanup can advance this file.
+
    Compare `hide` and `show` receipts by `id`, `tx` and `unhide`; compare their
    immediate `-result` states with Mutter `notify`, `pending`, `owned` and
    independent native frames. `focus` uses its own generation. An `-attempt`

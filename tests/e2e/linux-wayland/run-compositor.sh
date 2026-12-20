@@ -183,6 +183,9 @@ if [[ $# == 1 ]]; then
     if timeout -k 10 "$limit" dbus-run-session -- bash tests/e2e/linux-wayland/run-compositor.sh "$1" --private-session; then
         if [[ $1 == gnome && ${AEROGRID_GNOME_TRACE:-1} == keep && -d ${AEROGRID_DIAGNOSTICS:-} ]]; then
             cp "$work/run/rehide-live.json" "$AEROGRID_DIAGNOSTICS/" || true
+            if [[ $fixture == qt_fixture.py ]]; then
+                cp "$work/run/adoption-live.json" "$AEROGRID_DIAGNOSTICS/" || true
+            fi
         fi
         rm -rf "$work"
     else

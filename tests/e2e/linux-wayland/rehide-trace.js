@@ -7,27 +7,70 @@
     };
     const sockets = new WeakMap();
     const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+    // A geometry burst must never displace the re-hide or WAL evidence.
+    const adoption = GLib.getenv?.('AEROGRID_TOOLKIT') === 'qt'
+        ? (global.aeroGridAdoption ??= {events: [], order: 0, dropped: 0, errors: 0, flushErrors: 0})
+        : null;
+
+    const frames = {show: 'target_rect', 'frame-attempt': 'observed_rect', geometry: 'rect', created: 'frame'};
+    function recordAdoption(event, op) {
+        try {
+            const {kind, us, stream, id, tx, focus} = event;
+            const row = {kind, us, stream, id, tx, focus};
+            if (frames[kind]) {
+                const r = op[frames[kind]];
+                row.kind = kind === 'show' ? 'target' : kind === 'frame-attempt' ? 'readback' : kind;
+                row.rect = [r.x, r.y, r.width, r.height];
+                if (!row.rect.every(Number.isSafeInteger) || id === undefined ||
+                    (['show', 'frame-attempt'].includes(kind) && !Number.isSafeInteger(tx)))
+                    throw new Error('invalid frame');
+            } else if (kind === 'focus' || kind === 'focus-attempt') {
+                if (!Number.isSafeInteger(focus))
+                    throw new Error('invalid focus generation');
+            } else if (kind !== 'focus-notify' && kind !== 'destroyed') {
+                return;
+            }
+            if (number(us) === null || number(stream) === null ||
+                (id === undefined && (kind === 'destroyed' || op.window_id !== null)))
+                throw new Error('invalid event');
+            row.order = ++adoption.order;
+            if (adoption.events.length === 64) {
+                adoption.events.shift();
+                adoption.dropped++;
+            }
+            adoption.events.push(row);
+        } catch {
+            adoption.errors++;
+        }
+    }
 
     function record(bridge, kind, op = {}, extra = {}) {
         const conn = bridge._connection;
         if (conn && !sockets.has(conn))
             sockets.set(conn, ++trace.streams);
         const id = number(op.window_id);
-        const win = bridge._trackedWindows?.get(id)?.win;
         const event = {
             kind, us: GLib.get_monotonic_time(), stream: sockets.get(conn) ?? 0,
-            locked: Main.sessionMode.isLocked === true,
-            depth: number(bridge._writeQueue?.length), refresh: bridge._refreshPending === true,
             ...extra,
         };
-        if (id !== null) {
+        if (id !== null)
             event.id = id;
+        if (op.tx_gen !== undefined)
+            event.tx = number(op.tx_gen);
+        // Freeze payload evidence before any potentially reentrant Mutter read.
+        if (adoption)
+            recordAdoption(event, op);
+        if (['geometry', 'created', 'destroyed'].includes(kind))
+            return;
+        event.locked = Main.sessionMode.isLocked === true;
+        event.depth = number(bridge._writeQueue?.length);
+        event.refresh = bridge._refreshPending === true;
+        if (id !== null) {
+            const win = bridge._trackedWindows?.get(id)?.win;
             event.minimized = win ? Boolean(win.minimized) : null;
             event.owned = bridge._hiddenByAerospace?.has(id) === true;
             event.pending = number(bridge._pendingMinimizeOps?.get(id) ?? 0);
         }
-        if (op.tx_gen !== undefined)
-            event.tx = number(op.tx_gen);
         if (op.unhide !== undefined)
             event.unhide = op.unhide === true;
         event.order = ++trace.order;
@@ -69,6 +112,12 @@
                     record(bridge, 'restore');
                 }
             } else if (method === '_send') {
+                if (adoption && msg.type === 'WindowCreated')
+                    record(bridge, 'created', msg.window);
+                if (adoption && msg.type === 'WindowDestroyed')
+                    record(bridge, 'destroyed', msg);
+                if (adoption && msg.type === 'WindowGeometryObserved')
+                    record(bridge, 'geometry', msg);
                 if (msg.type === 'Hello')
                     record(bridge, 'hello', {}, {reconnect: msg.is_reconnect === true});
                 if (msg.type === 'WindowHidden' || msg.type === 'FrameApplied')
