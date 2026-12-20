@@ -26,6 +26,13 @@ if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
     bin="$PWD/target/release"
     export AEROGRID_GNOME_TRACE=0
 fi
+outputs_kde=()
+if [[ ${AEROGRID_KWIN_PRIORITY:-0} == 1 ]]; then
+    [[ $1 == kde && $fixture == fixture.py && ${AEROGRID_KWIN_EXISTING:-0} == 0 &&
+       ${AEROGRID_BUDGETS:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 ]]
+    outputs_kde=(--output-count 2)
+    unset KSCREEN_BACKEND
+fi
 if [[ ${AEROGRID_BUDGETS:-0} != 0 ]]; then
     [[ ( $AEROGRID_BUDGETS == 1 || $AEROGRID_BUDGETS == loaded || $AEROGRID_BUDGETS == loaded-live ) &&
         $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
@@ -187,7 +194,7 @@ EOF
     fi
     export KWIN_COMPOSE=Q QT_QUICK_BACKEND=software
     kwin_wayland --version
-    kwin_wayland --virtual --width "$width" --height 800 --no-lockscreen --socket aerogrid-test \
+    kwin_wayland --virtual "${outputs_kde[@]}" --width "$width" --height 800 --no-lockscreen --socket aerogrid-test \
         >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
 fi
 shell_pid=$!
