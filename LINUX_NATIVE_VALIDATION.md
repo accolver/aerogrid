@@ -652,6 +652,20 @@ These checks used separate PR heads, not a single release artifact.
   manifests from `dh_clean`. Debian's generated service enablement guard
   was checked. No login session or published release archive was tested.
 
+## X11 delayed replacement regression (#50, #200)
+
+Run `cargo test --locked -p aero-daemon --test l5_linux_x11_e2e -- fullscreen_recovers workspace_churn`.
+The fullscreen test runs a second private Xvfb daemon with a test-only
+`rename` interposer (requires `cc` and an executable temporary directory).
+It holds the fullscreen replacement before rename and the two-tile replacement
+after rename until the original plan reports a deadline without dispatch.
+Both switches target an empty workspace so incoming shows cannot change the
+coverage. A newer plan must report `reused=true`, ACK and dispatch while
+the physical journal retains the delayed sequence and exact marked entries.
+Check fullscreen restoration on switch-back and selective two-tile recovery
+after SIGKILL. The ordinary populated-workspace churn test runs separately.
+These controlled delays do not distinguish filesystem stalls from scheduling.
+
 ## X11 delayed acknowledgement `2c2512c` → `b949395` (#48, #50)
 
 `cargo test -p aero-daemon --test l4_adversarial x11_late_wal_ack`
