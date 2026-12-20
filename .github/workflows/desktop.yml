@@ -71,6 +71,7 @@ jobs:
           export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics"
           mkdir "$AEROGRID_DIAGNOSTICS"
           bash tests/e2e/linux-wayland/run-compositor.sh gnome
+          AEROGRID_GESTURES=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
           AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
       - name: Verify GNOME re-hide after a one-shot WAL collision
         if: matrix.desktop == 'gnome'

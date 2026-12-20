@@ -2,6 +2,7 @@
 import GLib from 'gi://GLib';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {VirtualInput} from './virtual-input.js';
 
 function rect(r) {
     return [r.x, r.y, r.width, r.height];
@@ -10,6 +11,8 @@ function rect(r) {
 export default class Observer extends Extension {
     enable() {
         let seq = 0;
+        if (GLib.getenv('AEROGRID_GESTURES') === '1')
+            this.input = new VirtualInput();
         const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'frames.json']);
         this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             if (Main.overview.visible)
@@ -59,7 +62,7 @@ export default class Observer extends Extension {
                 }));
             }
             GLib.file_set_contents(path, JSON.stringify({
-                seq: ++seq, area, windows, outputs, primary, areas,
+                seq: ++seq, area, windows, outputs, primary, areas, input: this.input?.sample(),
             }));
             return GLib.SOURCE_CONTINUE;
         });
@@ -67,5 +70,7 @@ export default class Observer extends Extension {
 
     disable() {
         GLib.Source.remove(this.timer);
+        this.input?.close();
+        this.input = null;
     }
 }
