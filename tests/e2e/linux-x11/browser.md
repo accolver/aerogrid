@@ -191,6 +191,34 @@ timeout. The new guard rejected it before pressing. Adoption and both
 merge modes passed locally; withholding the ready title or leaving a
 visible popup after exit failed adoption.
 
+### Single-click evidence before detachment (#238)
+
+In [the cold `direct` run at `4bc000a`](https://github.com/accolver/aerogrid/actions/runs/50624686661/job/156209899334),
+the pre-press child at (395,21) was A. After the selection timeout A still
+showed the first title, with native and EWMH focus and the exact split.
+This matches the earlier `e6da3ba` symptom during #102, not its removed
+pixel-fill check. Neither snapshot says what happened between polls.
+`chrome-immediate` keeps `direct` first, without adoption or a retry.
+Compare with [ordinary managed selection after adoption](https://github.com/accolver/aerogrid/actions/runs/50624681679);
+different runner loads and caches prevent attributing the miss to startup.
+No drag-back occurred in the failed `direct` step.
+
+Each selection click logs one `selection click` JSON line. Offsets are
+monotonic milliseconds from just before XTEST press, not browser event
+times. A deferred pointer query checks Button1 alone, coordinates and root
+child while held. The harness queues release with the same 40 ms XTEST
+delay before waiting for the reply; offsets measure reply observation.
+These checks cannot
+prove delivery to Chrome or a tab hit. The existing 50 ms polling loop
+records the first seven distinct consecutive states and the latest, with
+an omitted count. This covers the post-release selection wait in both
+cycles across managed, independent and Firefox runs. Samples are not
+atomic and can miss brief changes. `pair` covers membership, lifetimes, frames and visibility;
+`input` and `active` distinguish native focus from EWMH activation.
+`first` and `new` compare entire titles; nonce presence and equality are
+separate flags. No title or token is printed. A transient match cannot
+replace four consecutive valid samples or the subsequent neighbor checks.
+
 ## Separate merge-back cycle (#29)
 
 For each cycle, an XTEST `m` on A opens a sibling local file in a new tab.

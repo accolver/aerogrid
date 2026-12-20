@@ -187,6 +187,97 @@ class IndependentDesktop(unittest.TestCase):
                 desktop.outcome(b, 1430, 21)
 
 
+class SelectionClick(unittest.TestCase):
+    def test_one_click_cleanup_and_bounded_transitions(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.callback(os.chdir, Path.cwd())
+            stack.callback(os.environ.update, os.environ.copy())
+            stack.callback(os.environ.clear)
+            x = isolate(stack, Path(directory))
+            client = display.Display()
+            stack.callback(client.close)
+            root = client.screen().root
+            a, b = [root.create_window(i * 960, 0, 960, 1080, 0, X.CopyFromParent,
+                                       event_mask=X.ButtonPressMask | X.ButtonReleaseMask)
+                    for i in range(2)]
+            for w in (a, b):
+                w.map()
+            client.sync()
+            first, new = b"PRIVATE-A", b"merge-123456-2-3-4 PRIVATE"
+            target, other = [x.create_resource_object("window", w.id) for w in (a, b)]
+            active = client.intern_atom("_NET_ACTIVE_WINDOW")
+            root.change_property(active, Xatom.WINDOW, 32, [a.id])
+            name = client.intern_atom("_NET_WM_NAME")
+            utf8 = client.intern_atom("UTF8_STRING")
+            xtest.fake_input(x, X.MotionNotify, x=395, y=21)
+            x.sync()
+
+            def check_click():
+                client.sync()
+                events = [client.next_event() for _ in range(client.pending_events())]
+                self.assertEqual([(e.type, e.window, e.detail) for e in events],
+                                 [(X.ButtonPress, a, 1), (X.ButtonRelease, a, 1)])
+                self.assertGreaterEqual((events[1].time - events[0].time) % 2**32, 40)
+                self.assertEqual(root.query_pointer().mask, 0)
+                self.assertNotIn("PRIVATE", output.getvalue())
+                self.assertNotIn("123456", output.getvalue())
+                return json.loads(output.getvalue().split("selection click ")[1])
+
+            # The child at press differs from the candidate. Release must still arrive.
+            output = io.StringIO()
+            with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "held"):
+                browser.selection_click(x, other, 395, 21, first, new, self.fail)
+            self.assertFalse(check_click()["child_match"])
+
+            samples = 0
+
+            def snapshot():
+                return (b.get_geometry().x == 960, client.get_input_focus().focus == a,
+                        property_snapshot(root, active) == [a.id], bytes(property_snapshot(a, name)))
+
+            def sample():
+                nonlocal samples
+                samples += 1
+                # A transient exact title, then the same nonce with a changed suffix.
+                value = new if samples < 5 else (first if samples % 2 else new + b"-suffix")
+                a.change_property(name, utf8, 8, value)
+                (b if samples == 3 else a).set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+                return snapshot()
+
+            output = io.StringIO()
+            with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "timeout: click"):
+                browser.selection_click(x, target, 395, 21, first, new, sample, timeout=1)
+            trace = check_click()
+            self.assertTrue(trace["held"] and trace["child_match"])
+            states = trace["states"]
+            self.assertEqual(len(states), 8)
+            self.assertGreater(trace["omitted"], 0)
+            self.assertTrue(states[0]["new"] and states[0]["pair"])
+            self.assertFalse(states[1]["input"])
+            self.assertTrue(states[1]["active"])
+            self.assertTrue(states[3]["first"] and not states[3]["nonce_present"])
+            self.assertTrue(states[4]["nonce_match"] and not states[4]["new"])
+            offsets = [trace["held_ms"], trace["released_ms"], *(s["ms"] for s in states),
+                       trace["end_ms"]]
+            self.assertEqual(offsets, sorted(offsets))
+
+            # A single geometry disturbance restarts the four-sample streak.
+            samples = 0
+            a.change_property(name, utf8, 8, new)
+
+            def converging():
+                nonlocal samples
+                samples += 1
+                b.configure(x=961 if samples == 2 else 960)
+                return snapshot()
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                browser.selection_click(x, target, 395, 21, first, new, converging)
+            self.assertEqual(samples, 6)
+            self.assertEqual([s["pair"] for s in check_click()["states"]], [True, False, True])
+
+
 class ManagedCaption(unittest.TestCase):
     def test_caption_cannot_replace_a_merge(self):
         for mode in ("single", "multi", "direct", "early-held", "late-press", "direct-short"):

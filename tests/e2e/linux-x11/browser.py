@@ -19,6 +19,7 @@ import time
 
 from Xlib import X, XK, display, error
 from Xlib.ext import xtest
+from Xlib.protocol import request
 
 
 def wait(label, probe, *, samples=1, timeout=12):
@@ -426,6 +427,61 @@ def wait_for_b(stage, probe, wal, daemon, targets, **options):
         raise
 
 
+def document_token(name):
+    match = re.search(rb"\bmerge-(?:[0-9]{1,10}-){3}[0-9]{1,10}\b", name)
+    return match[0] if match else None
+
+
+def selection_click(x, target, px, py, first_title, new_title, sample, *, timeout=12):
+    root = x.screen().root
+    expected = document_token(new_title)
+    states = []
+    trace = {"states": states, "omitted": 0}
+    start = time.monotonic()
+
+    def ms():
+        return round(1000 * (time.monotonic() - start))
+
+    def selected():
+        pair, native, active, name = sample()
+        nonce = document_token(name)
+        flags = dict(pair=pair, input=native, active=active, first=name == first_title,
+                     new=name == new_title, nonce_present=bool(nonce),
+                     nonce_match=bool(nonce) and nonce == expected)
+        if not states or any(states[-1][k] != v for k, v in flags.items()):
+            if len(states) == 8:  # Keep the first seven transitions and the latest.
+                states.pop()
+                trace["omitted"] += 1
+            states.append(dict(ms=ms(), **flags))
+        return pair and native and active and flags["new"]
+
+    try:
+        try:
+            xtest.fake_input(x, X.ButtonPress, 1)
+            # Queue the query between the two inputs without waiting on its reply.
+            p = request.QueryPointer(display=root.display, window=root.id, defer=True)
+        finally:
+            xtest.fake_input(x, X.ButtonRelease, 1, time=40)
+            x.flush()
+        p.reply()
+        trace.update(held_ms=ms(), held=p.mask == X.Button1Mask, child_match=p.child == target,
+                     point_match=(p.root_x, p.root_y) == (px, py))
+        released = root.query_pointer()
+        trace.update(released_ms=ms(), released=released.mask == 0,
+                     release_point_match=(released.root_x, released.root_y) == (px, py))
+        if not (trace["held"] and trace["child_match"] and trace["point_match"]):
+            raise RuntimeError("unexpected held pointer during second-tab click")
+        if not (trace["released"] and trace["release_point_match"]):
+            raise RuntimeError("unexpected pointer after second-tab release")
+        wait("click selected second tab", selected, samples=4, timeout=timeout)
+    finally:
+        trace["end_ms"] = ms()
+        try:
+            print("selection click", json.dumps(trace, separators=(",", ":")))
+        except OSError:
+            pass  # A closed log stream must not replace the selection failure.
+
+
 def merge_motion(sx, sy, ex, ey, steps, first_delay=16):
     for i in range(1, steps + 1):
         yield dict(event_type=X.MotionNotify, x=sx + (ex - sx) * i // steps,
@@ -646,9 +702,12 @@ alt-shift-2 = 'move-node-to-workspace 2'
     def title(w):
         return bytes(prop(w, "_NET_WM_NAME"))
 
-    def original_pair():
+    def pair_layout():
         return (sorted(w.id for w in clients()) == sorted((a.id, b.id))
-                and same_clients() and split() and visible(b) and focused(a))
+                and same_clients() and split() and visible(b))
+
+    def original_pair():
+        return pair_layout() and focused(a)
 
     def pointer_at(px, py, held=False, *, target=None):
         pointer = root.query_pointer()
@@ -666,10 +725,6 @@ alt-shift-2 = 'move-node-to-workspace 2'
                     print("vanished pointer child", child.id)
             if child != target:
                 raise RuntimeError("unexpected pointer child before press")
-
-    def document_token(name):
-        match = re.search(rb"\bmerge-(?:[0-9]{1,10}-){3}[0-9]{1,10}\b", name)
-        return match[0] if match else None
 
     def selection_report(first_title, new_title, previous):
         # One bounded snapshot, even if a window vanished during the wait.
@@ -705,11 +760,12 @@ alt-shift-2 = 'move-node-to-workspace 2'
         if not original_pair() or title(a) != first_title:
             raise RuntimeError("original pair changed before click")
         pointer_at(px, py, target=a)
-        xtest.fake_input(x, X.ButtonPress, 1)
-        xtest.fake_input(x, X.ButtonRelease, 1, time=40)
-        pointer_at(px, py)
-        wait("click selected second tab", lambda: original_pair() and title(a) == new_title,
-             samples=4)
+
+        def sample():
+            return (pair_layout() and visible(a), has_input(a),
+                    prop(root, "_NET_ACTIVE_WINDOW") == [a.id], title(a))
+
+        selection_click(x, a, px, py, first_title, new_title, sample)
         # Check adjacency independently of the exact clicked title.
         key("Control_L", "Page_Up")
         wait("previous tab is blank-A", lambda: original_pair() and title(a) == first_title,
