@@ -14,6 +14,7 @@ python3 tests/e2e/linux-x11/browser.py firefox /usr/lib/firefox-esr/firefox-esr 
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --adoption-only
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source multi
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source direct
 ```
 
 ## Hosted smoke (#85)
@@ -170,9 +171,9 @@ title, focus and exact 1920×1080 frame. Ctrl+W must yield exit status zero,
 an empty managed list and no visible InputOutput root children, including
 override-redirect popups. The WM's InputOnly focus window is allowed.
 
-Both merge modes then run once each, even after an earlier failure. All
-three steps are required and use separate displays, buses, homes, profiles
-and WM processes. Host caches may now be warm; these merges do not verify
+Chrome then runs `multi`, `single` and `direct` once each, even after an
+earlier failure. All four browser steps are required and use separate displays,
+buses, homes, profiles and WM processes. Host caches may be warm; these merges do not verify
 cold tab selection. To reproduce the original ordering, run multi first
 on a fresh runner without the adoption step.
 
@@ -219,22 +220,34 @@ Google Chrome 158.0.8127.88, Ubuntu 24.04, `6687fe6`:
   remained 640×1080. This is a tile swap, not a merge. The run did not
   capture the initiating X11 request.
 
-Both hosted steps use separate profiles and displays and fail independently.
-Each clicks the document tab on the narrow source while a spare is selected.
+The hosted Chrome steps use separate profiles and displays and fail independently.
+`--merge-source direct` repeats the post-detachment gesture ordering of attempt 2:
+after verifying the second detachment, drag back without opening a spare or waiting for
+additional settling. The log measures time from verified detachment to
+confirmed held press (including the 80 ms XTEST delay), not browser readiness.
+This checks the pointer's XID but cannot independently prove a tab hit.
+Compare with `single` on the same revision. A difference may reflect timing
+or source interaction, but does not identify who initiated a native move.
+Hosted `direct` runs last, with potentially warm host caches. To investigate
+cold-start effects, run `direct` first on a fresh runner.
+
+The other two modes click the document tab while a spare is selected.
 Default `--merge-source single` closes the spare before the drag and still
 requires A to gain focus and the document with no intervening focus command.
 `--merge-source multi` leaves the spare open. Before cleanup it requires the
 same three windows at their original frames, the document on A and the
 spare title on the original source. It records whether A or the source has
 focus, explicitly visits A and the source, then closes only the verified
-spare. Both must pass the original split, title round trip and recovery checks.
+spare. All three must pass the original split, title round trip and recovery checks.
 
 The observer logs root `_NET_WM_MOVERESIZE` messages (x, y, direction,
 button, source; direction 8 = move, 11 = cancel) alongside native frame
 changes. A request alone does not prove acceptance; absence does not rule
 out a client-driven move or a message sent only to the WM. The trace also
 includes spare-window cleanup in multi mode and is printed after convergence
-or timeout, not if pointer injection itself fails.
+or timeout. A failed pointer check before or during injection skips this
+trace. If the pointer is over the root with no child, there is no child
+geometry to print. Treat these failures as inconclusive for native moves.
 
 Local Firefox ESR passed both modes and retained source focus after
 multi-tab transfer. A separate negative control moving the press to the

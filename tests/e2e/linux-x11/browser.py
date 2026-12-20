@@ -769,6 +769,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
     def merge_back(previous, previous_document):
         control_title = title(b)
         nonce, _, (tab, token) = open_drag_document(previous_document)
+        detached_at = time.monotonic()
         if tab == previous[0] or token == previous[1]:
             raise RuntimeError("detached identity reused across cycles")
         source, target = frame(tab), frame(a)
@@ -780,23 +781,24 @@ alt-shift-2 = 'move-node-to-workspace 2'
             return (prop(tab, "_AEROGRID_WINDOW_LIFETIME") == token
                     and prop(tab, "_NET_WM_PID") == [first.pid] and visible(tab))
 
-        # Prove the first tab hit on the narrow source, independently of
-        # A's earlier two-tab preflight. Keep the spare only in multi mode.
-        key("Control_L", "t")
-        spare = wait("source spare tab", lambda: focused(tab) and (name := title(tab))
-                     and name != nonce and name, samples=6)
-        xtest.fake_input(x, X.MotionNotify, x=sx, y=sy)
-        pointer_at(sx, sy, target=tab)
-        xtest.fake_input(x, X.ButtonPress, 1)
-        xtest.fake_input(x, X.ButtonRelease, 1, time=40)
-        wait("source click selected merge document", lambda: focused(tab) and title(tab) == nonce,
-             samples=4)
-        if not multi:
-            key("Control_L", "Page_Down")
-            wait("source spare selected", lambda: focused(tab) and title(tab) == spare)
-            key("Control_L", "w")
-        wait("source settled", lambda: focused(tab) and source_alive() and title(tab) == nonce,
-             samples=20)
+        # Reproduce #96 before any spare-tab interaction or extra settling.
+        # The other modes independently prove the narrow source tab hit.
+        if args.merge_source != "direct":
+            key("Control_L", "t")
+            spare = wait("source spare tab", lambda: focused(tab) and (name := title(tab))
+                         and name != nonce and name, samples=6)
+            xtest.fake_input(x, X.MotionNotify, x=sx, y=sy)
+            pointer_at(sx, sy, target=tab)
+            xtest.fake_input(x, X.ButtonPress, 1)
+            xtest.fake_input(x, X.ButtonRelease, 1, time=40)
+            wait("source click selected merge document", lambda: focused(tab) and title(tab) == nonce,
+                 samples=4)
+            if not multi:
+                key("Control_L", "Page_Down")
+                wait("source spare selected", lambda: focused(tab) and title(tab) == spare)
+                key("Control_L", "w")
+            wait("source settled", lambda: focused(tab) and source_alive() and title(tab) == nonce,
+                 samples=20)
         if not (same_clients() and focused(tab) and title(tab) == nonce
                 and visible(a) and visible(b) and b"blank-A" in title(a)
                 and prop(tab, "_AEROGRID_WINDOW_LIFETIME") == token
@@ -814,6 +816,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
         xtest.fake_input(x, X.ButtonPress, 1, time=80)
         try:
             pointer_at(sx, sy, held=True)
+            print("detached verification to held press ms", round(1000 * (time.monotonic() - detached_at)))
             # The control may be between these tiles. Cross below the tab
             # strips and only approach the original browser's strip from below.
             def move(ex, ey, steps):
@@ -944,7 +947,7 @@ if __name__ == "__main__":
                         help="require Chromium renderer isolation in a private PID namespace")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--adoption-only", action="store_true")
-    scenario.add_argument("--merge-source", choices=("single", "multi"), default="single")
+    scenario.add_argument("--merge-source", choices=("single", "multi", "direct"), default="single")
     options = parser.parse_args()
     if options.require_renderer_sandbox and options.browser != "chromium":
         parser.error("renderer sandbox check requires Chromium")

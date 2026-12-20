@@ -16,7 +16,7 @@ permissions: {}
 jobs:
   chrome:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 19
     permissions:
       contents: read
     steps:
@@ -55,6 +55,12 @@ jobs:
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
             /opt/google/chrome/chrome target/debug/aerospaced
+      - name: Drag the newly detached single tab back without a spare-tab preflight
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source direct
       - name: Verify X11 property snapshots during title changes
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 1
