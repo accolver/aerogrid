@@ -39,11 +39,15 @@ export class VirtualInput {
         // During startup the overview or a Shell grab can cover already
         // mapped tiles. Don't click until the fixture itself receives hits.
         const hit = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
-        const target = hit && Main.actionMode === Shell.ActionMode.NORMAL && !Main.overview.visible
-            ? global.get_window_actors().find(actor => actor.contains(hit))?.meta_window?.get_id()
+        const owner = hit
+            ? global.get_window_actors().find(actor => actor.contains(hit))?.meta_window?.get_id() ?? null
             : null;
+        const mode = Main.actionMode;
+        const normal = mode === Shell.ActionMode.NORMAL;
+        const overview = Main.overview.visible;
         const state = {serial: this.serial, events: this.events, x, y,
-            target,
+            hit: Boolean(hit), owner, mode, normal, overview,
+            target: normal && !overview ? owner : null,
             alt: Boolean(mask & Clutter.ModifierType.MOD1_MASK),
             down: Boolean(mask & Clutter.ModifierType.BUTTON1_MASK)};
         if (GLib.file_test(this.path, GLib.FileTest.EXISTS)) {

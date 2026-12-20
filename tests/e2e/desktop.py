@@ -65,18 +65,34 @@ def tiled(windows, area):
     )
 
 
-def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
+def fixture_snapshot(data, fixture_pid, gesture):
+    windows = [w for w in data["windows"] if w["pid"] == fixture_pid]
+    valid = len(windows) == 2 and len({w["id"] for w in windows}) == 2
+    if gesture:
+        from gnome_gestures import record_probe
+        record_probe(gesture, data, valid)
+    if not valid:
+        return None
+    data["windows"] = sorted(windows, key=lambda w: w["id"])
+    return data
+
+
+def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
     def sample(name, read):
         try:
-            return read(json.loads((work / name).read_text()))
+            with (work / name).open("rb") as stream:
+                raw = stream.read(65537)
+            if len(raw) > 65536:
+                return "oversize"
+            return read(json.loads(raw))
         except FileNotFoundError:
             return "missing"
-        except (KeyError, TypeError, ValueError, OSError):
+        except (KeyError, TypeError, ValueError, OSError, RecursionError, OverflowError):
             return "unreadable"
 
     def native(data):
-        return {
+        result = {
             "seq": int(data["seq"]),
             "windows": [
                 {"id": int(w["id"]), "frame": list(map(int, w["frame"])),
@@ -84,6 +100,10 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
                 for w in data["windows"] if w["pid"] == fixture_pid
             ],
         }
+        if "input" in data:
+            from gnome_gestures import input_summary
+            result["input"] = input_summary(data["input"])
+        return result
 
     def journal(data):
         return {
@@ -101,6 +121,8 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
     # Even a read-only CLI request can trigger a new layout transaction. Keep
     # the failing observation separate and never use the queries as a probe.
     evidence = {key: int(value) for key, value in checkpoints.items()}
+    if gesture:
+        evidence["gesture"] = gesture
     evidence.update(capture())
 
     def inspect(*args):
@@ -168,7 +190,14 @@ outer.bottom = 8
     children = []
     fixture = None
     checkpoints = {}
+    gesture = {}
+    last_rehide_probe = None
+    budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
     try:
+        if budget in ("loaded", "loaded-live"):
+            from wayland_budgets import adopt, launch, measure
+            if budget == "loaded":
+                clients, identities = launch(work, fixture_cmd, children, kde, wait)
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
@@ -190,11 +219,7 @@ outer.bottom = 8
                                        if "AG-FRAMES:" in line))
             else:
                 data = json.loads(report.read_text())
-            windows = [w for w in data["windows"] if w["pid"] == fixture.pid]
-            if len(windows) != 2 or len({w["id"] for w in windows}) != 2:
-                return None
-            data["windows"] = sorted(windows, key=lambda w: w["id"])
-            return data
+            return fixture_snapshot(data, fixture.pid, gesture)
 
         if existing:
             fixture = subprocess.Popen(fixture_cmd)
@@ -215,6 +240,12 @@ outer.bottom = 8
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
             raise RuntimeError("unexpected active mode or config path")
         query("workspace", "1")
+        if budget in ("loaded", "loaded-live"):
+            if budget == "loaded-live":
+                clients, identities = launch(work, fixture_cmd, children, kde, wait)
+            before = adopt(work, identities, children, query, kde, wait)
+            measure(work, manager, clients, cli, query, before, kde, checkpoints)
+            return
         if not existing:
             fixture = subprocess.Popen(fixture_cmd)
             children.append(fixture)
@@ -239,7 +270,7 @@ outer.bottom = 8
         checkpoints["before_seq"] = before["seq"]
         if not mac and not kde and os.environ.get("AEROGRID_GESTURES") == "1":
             from gnome_gestures import gestures
-            gestures(work, before, snapshot, query, children, wait, set_bridge)
+            gestures(work, before, snapshot, query, children, wait, set_bridge, gesture)
             return
         refresh = not mac and not kde and os.environ.get("AEROGRID_MINIMIZE_REFRESH") == "1"
         if refresh:
@@ -273,6 +304,10 @@ outer.bottom = 8
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
             raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
+        if budget == "1":
+            from wayland_budgets import measure
+            measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
+            return
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
             subscriber = subprocess.Popen([cli, "subscribe", "focused-workspace-changed"], stdout=out)
@@ -348,8 +383,12 @@ outer.bottom = 8
         wait("workspace change event", lambda: observed("2"), children)
 
         def hidden(after_seq=None):
+            nonlocal last_rehide_probe
             data = snapshot()
             journal = json.loads(wal.read_text())
+            if kde and after_seq is not None:
+                # Retain the actual probe without another CLI, log or WAL read.
+                last_rehide_probe = data, journal
             if not data or data["seq"] <= before["seq"] or journal["daemon_pid"] != manager.pid:
                 return None
             if after_seq is not None and journal["wal_seq"] <= after_seq:
@@ -460,9 +499,23 @@ outer.bottom = 8
                 data if (data := snapshot()) and len(data["outputs"]) == 2 else None), children)
             wait("same recovered frames after re-enabling 2x output", restored, children)
     except Exception:
+        if budget in ("1", "loaded", "loaded-live"):
+            # Preserve evidence before fixture teardown prunes the journal.
+            (work / "budget-checkpoints.json").write_text(json.dumps(checkpoints))
+            if wal.exists():
+                (work / "budget-journal.json").write_bytes(wal.read_bytes())
+            # KWin already retains every report in shell.log.
+            if report.exists():
+                (work / "budget-native.json").write_bytes(report.read_bytes())
+        if kde and fixture is not None:
+            try:
+                from kwin_failure import save_kwin_failure
+                save_kwin_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_rehide_probe)
+            except Exception as error:
+                print("KWin failure capture unavailable:", type(error).__name__, file=sys.stderr)
         if not mac and not kde and fixture is not None:
             try:
-                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints)
+                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints, gesture)
             except Exception as error:
                 print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
         raise
