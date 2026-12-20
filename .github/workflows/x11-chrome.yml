@@ -15,7 +15,7 @@ on:
         description: Chrome smoke, five Xvfb suites or three CI workspace runs (stop on failure)
         type: choice
         default: chrome
-        options: [chrome, x11-default, x11-all-features, x11-workspace]
+        options: [chrome, x11-default, x11-all-features, x11-workspace, x11-workspace-sched]
 
 permissions: {}
 
@@ -68,14 +68,14 @@ jobs:
         run: /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_properties.py
 
   x11-wal:
-    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'x11-default' || inputs.suite == 'x11-all-features' || inputs.suite == 'x11-workspace')
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'x11-default' || inputs.suite == 'x11-all-features' || inputs.suite == 'x11-workspace' || inputs.suite == 'x11-workspace-sched')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
     env:
       RUSTFLAGS: "-D warnings"
-      CARGO_TERM_COLOR: ${{ inputs.suite == 'x11-workspace' && 'always' || 'auto' }}
+      CARGO_TERM_COLOR: ${{ startsWith(inputs.suite, 'x11-workspace') && 'always' || 'auto' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -83,13 +83,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
-          components: ${{ inputs.suite == 'x11-workspace' && 'rustfmt, clippy' || '' }}
+          components: ${{ startsWith(inputs.suite, 'x11-workspace') && 'rustfmt, clippy' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: inputs.suite == 'x11-workspace'
+        if: startsWith(inputs.suite, 'x11-workspace')
       - run: bash .github/scripts/install-ubuntu-packages.sh xvfb x11-xserver-utils dbus
       - run: python3 -B -m unittest discover -s .github/scripts -p test_x11_wal.py
       - name: Match CI Verify (ubuntu-latest) through the offline oracle
-        if: inputs.suite == 'x11-workspace'
+        if: startsWith(inputs.suite, 'x11-workspace')
         shell: bash
         run: |
           cargo fmt --all -- --check
@@ -104,7 +104,7 @@ jobs:
         run: |
           git rev-parse HEAD
           # Workspace mode relies on the X11 harness's per-daemon opt-in.
-          if [[ "$SUITE" != x11-workspace ]]; then
+          if [[ "$SUITE" != x11-workspace* ]]; then
             export AEROGRID_X11_WAL_TIMINGS=1
           fi
           python3 -Bu .github/scripts/x11_wal.py "$SUITE"

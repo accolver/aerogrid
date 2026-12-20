@@ -1,5 +1,7 @@
 """Manual #200 reproduction. Only allowlisted evidence goes to the Actions log."""
 
+import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -18,10 +20,16 @@ WRITER = result('"ok"|"cancelled"|"prepare_error"|"write_error"')
 VERDICT = result('"ack"|"superseded"|"write_error"|"join_error"|"deadline"')
 RETRY = (rf"(?:None|Some\((?:Exhausted|(?:Final)?Dispatched|"
          rf"(?:Timeout)?Scheduled\(SimInstant\({NUMBER}\)\))\))")
+SCHED = (
+    rf" sched=(?:incomplete|complete pre_ns={NUMBER} post_ns={NUMBER} bracket_ns={NUMBER} "
+    rf"(?:schedstat=unavailable|cpu_ns={NUMBER} rq_ns={NUMBER} slices={NUMBER}) "
+    rf"(?:switches=unavailable|voluntary={NUMBER} involuntary={NUMBER}))"
+)
 TIMING = (
     rf"x11_wal_us: plan={NUMBER} seq={NUMBER} in_first32={BOOL} queue={STAMP} "
     rf"locked={STAMP} rename={STAMP} renamed={result(BOOL)} returned={WRITER} "
-    rf"wait={STAMP} verdict={VERDICT} hide_dispatch={STAMP}"
+    rf"wait={STAMP} verdict={VERDICT} hide_dispatch={STAMP}(?:{SCHED})?"
+    r'(?=$|"(?=, |\]|$))'
 )
 EVIDENCE = re.compile(
     rf"{TIMING}|x11_wal_us: busy"
@@ -74,8 +82,54 @@ def x11_summary(output, workspace):
     return found[0] if len(found) == 1 else None
 
 
+def mount_summary(line):
+    # Never retain mount sources, paths or arbitrary option values.
+    fields = line.split()
+    if len(fields) != 2 or fields[0] not in {
+            'ext4', 'ext3', 'xfs', 'btrfs', 'tmpfs', 'overlay', 'zfs', 'fuseblk'}:
+        return 'unavailable'
+    allowed = {'ro', 'rw', 'sync', 'async', 'dirsync', 'lazytime', 'relatime',
+               'noatime', 'nodiratime', 'strictatime', 'discard', 'nobarrier',
+               'data=journal', 'data=ordered', 'data=writeback', 'journal_async_commit'}
+    return fields[0] + ' flags=' + ','.join(sorted(allowed.intersection(fields[1].split(','))))
+
+
+def cpu_quota(membership, root):
+    # Only report the process's own unified cgroup, not an unrelated root quota.
+    with membership.open('rb') as stream:
+        data = stream.read(4097)
+    groups = [line[4:] for line in data.splitlines() if line.startswith(b'0::/')]
+    if (len(data) > 4096 or not data.endswith(b'\n') or len(groups) != 1
+            or groups[0].startswith(b'/') or b'..' in groups[0].split(b'/')):
+        return 'unavailable'
+    with (root / os.fsdecode(groups[0]) / 'cpu.max').open('rb') as stream:
+        value = stream.read(64).decode('ascii')
+    if not re.fullmatch(rf'(?:max|{NUMBER}) [1-9][0-9]{{0,19}}\n', value):
+        return 'unavailable'
+    return value.strip()
+
+
+def host_context():
+    mount = quota = 'unavailable'
+    try:
+        # Rust temp_dir() uses TMPDIR or /tmp on Linux, not RUNNER_TEMP.
+        info = subprocess.run(['findmnt', '-rn', '-o', 'FSTYPE,OPTIONS', '-T',
+                               os.environ.get('TMPDIR', '/tmp')],
+                              capture_output=True, text=True, timeout=5, check=True)
+        mount = mount_summary(info.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        quota = cpu_quota(Path('/proc/self/cgroup'), Path('/sys/fs/cgroup'))
+    except (OSError, ValueError):
+        pass
+    print(f'fixture_temp_fs={mount} process_cpu.max={quota}')
+
+
 def main(suite):
-    workspace = suite == "x11-workspace"
+    workspace = suite in ('x11-workspace', 'x11-workspace-sched')
+    if suite == 'x11-workspace-sched':
+        host_context()
     cmd = ["cargo", "test", "--locked", "--workspace"]
     if workspace:
         cmd.append("--all-targets")
@@ -86,6 +140,8 @@ def main(suite):
     for attempt in range(1, limit + 1):
         print(f"Suite {attempt}/{limit}: {' '.join(cmd)}", flush=True)
         run = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             env={**os.environ, 'AEROGRID_L5_X11_SCHED':
+                                  '1' if suite == 'x11-workspace-sched' else '0'},
                              text=True, errors="replace")
         output = re.sub(r"\x1b\[[0-9;]*m", "", run.stdout)
         summary = x11_summary(output, workspace)
