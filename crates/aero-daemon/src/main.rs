@@ -1690,17 +1690,26 @@ async fn run_wayland_daemon_async(
         tiling_height_inset: 0,
     }];
 
-    let wal = Arc::new(DiskWalWriter::new(wal_path));
+    let gnome_timings = loaded.is_none()
+        && matches!(kind, WaylandBackendKind::Gnome)
+        && std::env::var_os("AEROGRID_GNOME_WAL_TIMINGS").is_some_and(|v| v == "1");
+    let writer = DiskWalWriter::new(wal_path);
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    let writer = if gnome_timings
+        && std::env::var_os("AEROGRID_GNOME_OPEN_SCHED").is_some_and(|v| v == "1")
+    {
+        writer.with_gnome_open_scheduler()
+    } else {
+        writer
+    };
+    let wal = Arc::new(writer);
     let mut coordinator = PlanCoordinator::new(
         Arc::clone(&backend),
         wal.clone(),
         PlanCoordinatorConfig::default(),
     );
     let export = loaded.map(|probe| probe.attach(&mut coordinator));
-    if export.is_none()
-        && matches!(kind, WaylandBackendKind::Gnome)
-        && std::env::var_os("AEROGRID_GNOME_WAL_TIMINGS").is_some_and(|v| v == "1")
-    {
+    if gnome_timings {
         coordinator = coordinator.with_gnome_wal_timings();
     }
     let coordinator = Arc::new(coordinator);
