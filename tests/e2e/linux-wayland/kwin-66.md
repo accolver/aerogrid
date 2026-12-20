@@ -6,6 +6,14 @@ The image pins the Ubuntu base; apt takes release updates. Each job prints
 the KWin, Qt Core and GTK introspection package versions and requires the
 running compositor to report `6.6.x`.
 
+For [#173](https://github.com/accolver/aerogrid/issues/173), the unchanged
+[`ef65b04` rerun](https://github.com/accolver/aerogrid/actions/runs/49893763103/job/156097200866)
+passed the image build and `windowAdded` recovery checks. During Ubuntu
+mirror synchronization, the build retries a Packages index 404 or reported
+size skew twice, ten seconds apart, fetching fresh signed metadata each time.
+Package installation runs once. Run `sh tests/e2e/linux-wayland/test-kwin-mirror.sh`
+to check the retry bounds and failure paths offline.
+
 | Mode | Adoption check |
 | --- | --- |
 | `0` | Start the bridge first, then map two windows (`windowAdded`). |

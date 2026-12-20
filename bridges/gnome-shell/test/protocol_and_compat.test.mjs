@@ -36,6 +36,9 @@ function heldBridge() {
         source.slice(source.indexOf('const BRIDGE_DBUS_PATH')).replace('export default ', '') +
         '\nAeroGridGnomeBridge', {
             ...compat, BoundedNdjsonReader, encodeNdjsonLine, console, READ_CHUNK_BYTES: 65536,
+            Gio: { DBus: {}, DBusExportedObject: {
+                wrapJSObject: (_, impl) => ({ ...impl, export() {} }),
+            } },
             Extension: class {}, GLib: {
                 Bytes, Source: { remove: id => timers.delete(id) },
                 timeout_add(_, delay, callback) {
@@ -45,9 +48,6 @@ function heldBridge() {
                     return id;
                 },
             },
-            Gio: { DBus: {}, DBusExportedObject: {
-                wrapJSObject: (_, impl) => ({ ...impl, export() {} }),
-            } },
             Config: { PACKAGE_VERSION: '46' },
             global: { get_pointer: () => [1, 2, 8], get_current_time: () => 1,
                 get_window_actors: () => actors }, Main: { layoutManager },
