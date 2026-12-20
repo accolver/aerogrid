@@ -1,7 +1,7 @@
 """#29: real browser lifecycle on a disposable authenticated X server."""
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -378,10 +378,9 @@ def remap_snapshot():
     return report
 
 
-@contextmanager
-def diagnose_remap(wal, daemon, targets):
+def wait_for_b(stage, probe, wal, daemon, targets, **options):
     try:
-        yield
+        return wait(stage, probe, **options)
     except Exception:
         # A server grab can block even GetInputFocus. Bound the entire sample,
         # including connection setup, without interrupting the harness display.
@@ -399,7 +398,7 @@ def diagnose_remap(wal, daemon, targets):
         except Exception:
             summary = "unavailable"
         try:
-            print("remap B snapshot", "daemon alive", daemon.poll() is None, summary, flush=True)
+            print(stage, "snapshot daemon alive", daemon.poll() is None, summary, flush=True)
         except Exception:
             pass  # Diagnostic failures must not replace the original failure.
         raise
@@ -884,11 +883,13 @@ alt-shift-2 = 'move-node-to-workspace 2'
         wait("focus B during stall", lambda: focused(b))
     finally:
         first.send_signal(signal.SIGCONT)
+    targets = {"A": (a.id, first.pid, marker), "B": (b.id, second.pid, control)}
     key("Alt_L", "Shift_L", "2")
-    wait("move B", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False))
+    wait_for_b("move B", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False),
+               wal, daemon, targets)
     key("Alt_L", "2")
-    with diagnose_remap(wal, daemon, {"A": (a.id, first.pid, marker), "B": (b.id, second.pid, control)}):
-        wait("remap B", lambda: same_clients() and focused(b) and frame(b) == full and visible(a, False))
+    wait_for_b("remap B", lambda: same_clients() and focused(b) and frame(b) == full and visible(a, False),
+               wal, daemon, targets)
     key("Alt_L", "1")
     wait("remap A", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False))
     tabs()

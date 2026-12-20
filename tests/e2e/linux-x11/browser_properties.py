@@ -163,7 +163,7 @@ class BrowserIsolation(unittest.TestCase):
 
 
 class RemapDiagnostics(unittest.TestCase):
-    def test_missing_switch_before_cleanup(self):
+    def test_missing_move_and_switch_before_cleanup(self):
         binary = Path(__file__).resolve().parents[3] / "target/debug/aerospaced"
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             stack.callback(os.chdir, Path.cwd())
@@ -193,6 +193,34 @@ class RemapDiagnostics(unittest.TestCase):
                 browser.wait(label, lambda: property_snapshot(root, active) == [w.id])
                 targets[label] = (w.id, os.getpid(), property_snapshot(w, lifetime))
 
+            def failure(path, probe=None, stage="remap B"):
+                def broken():
+                    raise RuntimeError("original")
+
+                output = io.StringIO()
+                expected = f"^timeout: {stage}$" if probe else "^original$"
+                with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, expected):
+                    browser.wait_for_b(stage, probe or broken, path, daemon, targets, timeout=0.1)
+                line = output.getvalue()
+                self.assertEqual(len(line.splitlines()), 1)
+                self.assertNotIn("PRIVATE", line)
+                self.assertNotIn(directory, line)
+                self.assertNotIn(str(targets["B"][2]), line)
+                prefix = f"{stage} snapshot daemon alive True "
+                self.assertTrue(line.startswith(prefix), line)
+                return line.removeprefix(prefix).strip()
+
+            # Withhold Alt+Shift+2: B stays focused in the original split.
+            report = json.loads(failure(wal, lambda: w.get_attributes().map_state == X.IsUnmapped,
+                                        "move B"))
+            self.assertEqual(report["input"], "B")
+            self.assertTrue(report["B"]["active"])
+            for label in targets:
+                self.assertEqual(report[label]["mapped"], X.IsViewable)
+                self.assertTrue(report[label]["lifetime"])
+                self.assertEqual(report[label]["frame"][2:], [960, 1080])
+            self.assertEqual(report["wal"], "absent")
+
             keys = [x.keysym_to_keycode(XK.string_to_keysym(k)) for k in ("Alt_L", "Shift_L", "2")]
             for code in keys:
                 xtest.fake_input(x, X.KeyPress, code)
@@ -201,21 +229,6 @@ class RemapDiagnostics(unittest.TestCase):
             x.sync()
             browser.wait("B parked", lambda: w.get_attributes().map_state == X.IsUnmapped
                          and property_snapshot(root, active) == [targets["A"][0]])
-
-            def failure(path, probe=None):
-                output = io.StringIO()
-                expected = "^timeout: remap B$" if probe else "^original$"
-                with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, expected):
-                    with browser.diagnose_remap(path, daemon, targets):
-                        if probe:
-                            browser.wait("remap B", probe, timeout=0.1)
-                        raise RuntimeError("original")
-                line = output.getvalue()
-                self.assertEqual(len(line.splitlines()), 1)
-                self.assertNotIn("PRIVATE", line)
-                self.assertNotIn(directory, line)
-                self.assertNotIn(str(targets["B"][2]), line)
-                return line.removeprefix("remap B snapshot daemon alive True ").strip()
 
             # Withhold Alt+2: B cannot become viewable.
             report = json.loads(failure(wal, lambda: w.get_attributes().map_state == X.IsViewable))

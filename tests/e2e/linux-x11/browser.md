@@ -45,19 +45,20 @@ Missing evidence fails the run. Record the revision, Debian package versions,
 renderer evidence and job link in #85 only after cold adoption and **both**
 merge scenarios pass through their final assertions.
 
-### Remap B timeout (#171)
+### Move and remap B timeouts (#171)
 
 On `b64a1d0` (PR head `e9bc69c`), [Chrome 158 multi-tab](https://github.com/accolver/aerogrid/actions/runs/49893893933/job/153761873024)
 passed `move B` and timed out on `remap B`. Single-tab passed through recovery.
-The log does not distinguish lifetime, focus, frame or visibility failure.
+On `cef3b3e`, [the next Chrome run](https://github.com/accolver/aerogrid/actions/runs/49896136975/job/153769834038)
+timed out at `move B`, before the remap probe could run.
 
-On failure, `remap B snapshot` reports one sequential observation before
+On failure, `move B snapshot` or `remap B snapshot` reports one sequential observation before
 cleanup. `input` includes descendants; `active` checks EWMH independently.
 `mapped` is the X map state (0 unmapped, 1 unviewable, 2 viewable).
 WAL `identity` compares handle, PID, process start and marked hide method
 in one entry, not checksum or dispatch success. The probe has a separate
-two-second limit. `browser_properties.py` withholds Alt+2 to test reporting;
-that negative control does not reproduce the hosted cause.
+two-second limit. `browser_properties.py` withholds Alt+Shift+2 and then
+Alt+2 to test each report. These controls do not establish the hosted cause.
 
 ### Property snapshot regression (#111)
 
