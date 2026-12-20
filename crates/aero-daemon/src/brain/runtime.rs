@@ -740,6 +740,25 @@ async fn run_coordinator_worker(
                     .retire_async(receipt, Some(ack))
                     .await;
             }
+            PendingCoordinatorOp::QueryGnomePointer {
+                epoch,
+                plan_id,
+                flushed,
+                token,
+            } => {
+                if !coordinator
+                    .query_gnome_pointer(epoch, plan_id, flushed, token)
+                    .await
+                {
+                    let _ = feedback_tx
+                        .send(ActorMsg::PlatformEvent(PlatformEvent::RpcResult {
+                            token,
+                            result: Err(aero_platform::PlatformError::BridgeDisconnected),
+                            at: sim_now(started),
+                        }))
+                        .await;
+                }
+            }
             PendingCoordinatorOp::ConfirmDestroy(receipt) => {
                 Arc::clone(&coordinator)
                     .confirm_destroy_async(receipt)
