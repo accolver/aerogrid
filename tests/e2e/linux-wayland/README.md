@@ -104,6 +104,13 @@ This directory provides reproducible headless verification for `aero-backend-lin
    scenario maps both windows before enabling the bridge via KWin reconfigure,
    exercising startup enumeration separately from `windowAdded`.
 
+   Both runs replace the installed script while workspace 1 is hidden.
+   The private compositor must report the script unloaded, restore both
+   original frames and skip flags, then load the script and automatically
+   hide the same UUIDs under a newer journal sequence on the same daemon.
+   A round trip to workspace 1 checks native focus, journal pruning and
+   a fresh hide before the separate SIGKILL recovery check.
+
    For [#134](https://github.com/accolver/aerogrid/issues/134), repeat the Qt
    command in fresh sessions without adding delays or extra CLI queries.
    If a lifecycle assertion fails after fixture launch, `failure.json` is

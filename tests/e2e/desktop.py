@@ -212,6 +212,9 @@ outer.bottom = 8
         def snapshot():
             if kde:
                 lines = (work / "shell.log").read_text(errors="replace").splitlines()
+                for line in lines:
+                    if "aerospace-rs/contents/ui/main.qml:" in line and "Error:" in line:
+                        raise RuntimeError(f"KWin bridge exception: {line}")
                 data = json.loads(next(line.split("AG-FRAMES:", 1)[1] for line in reversed(lines)
                                        if "AG-FRAMES:" in line))
             else:
@@ -372,6 +375,10 @@ outer.bottom = 8
                      lambda: connected() and stable_on_primary(1), children)
         if mac and query("list-windows", "--all", "--count") != "2":
             raise RuntimeError("unexpected windows in disposable Aqua login")
+        if kde:
+            from kwin_reload import active, replace_script
+            last_focus = wait("KWin native and CLI focus agree",
+                              lambda: active(snapshot(), query, handles), children)
         query("workspace", "2")
         wait("workspace change event", lambda: observed("2"), children)
 
@@ -401,8 +408,13 @@ outer.bottom = 8
                         return None
                 elif not window["minimized"] or (kde and window["flags"] != [True, True, True]):
                     return None
+            if kde:
+                data["wal_seq"] = journal["wal_seq"]
             return data
 
+        if kde:
+            replace_script(work, wait, children, snapshot, hidden, query, events,
+                           before, last_focus, manager.pid)
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
         if refresh:

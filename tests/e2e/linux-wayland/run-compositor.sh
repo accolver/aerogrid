@@ -132,6 +132,7 @@ EOF
         >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
 fi
 shell_pid=$!
+export AEROGRID_SHELL_PID=$shell_pid
 stop_compositor() {
     kill "$shell_pid" 2>/dev/null || true
     for ((i=0; i<50; i++)); do

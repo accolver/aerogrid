@@ -368,6 +368,18 @@ impl AsyncConfigureTracker {
         let _ = self.in_flight.remove(&handle);
     }
 
+    /// Retire only expectations superseded by this acknowledgement.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn remove_through(&mut self, handle: PlatformWindowHandle, tx_gen: u64) {
+        if self
+            .in_flight
+            .get(&handle)
+            .is_some_and(|p| p.tx_gen <= tx_gen)
+        {
+            self.remove(handle);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.in_flight.clear();
     }
@@ -503,6 +515,22 @@ mod tests {
             frame: Rect::new(10, 10, 120, 30),
         };
         assert!(classify_gnome_wire_window(&overlay).is_none());
+    }
+
+    #[test]
+    fn hide_ack_retires_matching_and_older_configures_only() {
+        let mut tracker = AsyncConfigureTracker::new();
+        let target = Rect::new(0, 0, 960, 1080);
+        let observed = Rect::new(0, 0, 400, 400);
+        for generation in [10, 11, 12] {
+            let handle = PlatformWindowHandle(generation);
+            tracker.arm(handle, generation, target, observed, SimInstant(0));
+            tracker.remove_through(handle, 11);
+        }
+        assert_eq!(
+            tracker.expire(SimInstant(250_000)),
+            vec![(PlatformWindowHandle(12), 12, observed)]
+        );
     }
 
     #[test]
