@@ -128,6 +128,13 @@ This directory provides reproducible headless verification for `aero-backend-lin
    deadline per CLI request. Run the offline checks with
    `python3 -B tests/e2e/test_kwin_failure.py`.
 
+   KWin soak and loaded failures use the same title-free `failure.json`.
+   Compare `previous_seq` and `previous_wal` with the failure-time samples
+   for the pending `workspace`. Soak includes the latest daemon and compositor
+   resource counters. Both loaded variants scope the report to the GTK client
+   group (50 windows across 15 processes). If pre-mapping fails before daemon
+   launch, only native and journal samples are attempted.
+
 5. **Protocol suite in a container (`Containerfile`)**:
    ```bash
    podman build -t aerogrid-wayland-e2e -f tests/e2e/linux-wayland/Containerfile .

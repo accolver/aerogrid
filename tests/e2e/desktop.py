@@ -77,34 +77,12 @@ def fixture_snapshot(data, fixture_pid, gesture):
     return data
 
 
-def checkpoint_summary(checkpoints):
-    def counters(source, keys):
-        return {key: source[key] for key in keys
-                if type(source.get(key)) is int
-                and (-1 if key == "previous_wal" else 0) <= source[key] < 2**64}
-
-    evidence = counters(checkpoints, (
-        "before_seq", "first_hide_seq", "shown_seq", "after_wal_seq", "pair",
-        "switches", "seq", "wal_seq", "previous_seq", "previous_wal"))
-    seconds = checkpoints.get("seconds")
-    if type(seconds) in (float, int) and 0 <= seconds < 2**64:
-        evidence["seconds"] = seconds
-    workspace = checkpoints.get("workspace")
-    if type(workspace) in (str, int) and workspace in ("1", "2", 1, 2):
-        evidence["workspace"] = int(workspace)
-    for name in ("daemon", "compositor"):
-        metrics = checkpoints.get(name)
-        if isinstance(metrics, dict):
-            evidence[name] = counters(metrics, ("private_KiB", "pss_KiB", "rss_KiB", "fds", "tasks"))
-    return evidence
-
-
 def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
-    from kwin_failure import inspect  # Same byte and time limits for both Wayland CLIs.
 
-    loaded = isinstance(fixture_pid, set)
-    pids = fixture_pid if loaded else {fixture_pid}
+    from wayland_failure import checkpoint_summary, logical_summary
+
+    pids = fixture_pid if isinstance(fixture_pid, set) else {fixture_pid}
 
     def sample(name, read):
         try:
@@ -161,30 +139,7 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
     if daemon_pid is None:
         return
 
-    try:
-        fields = "%{window-id-native}|%{workspace}|%{window-layout}"
-        scope = [] if loaded else ["--pid", str(fixture_pid)]
-        if loaded:
-            fields = "%{app-pid}|" + fields
-        rows = inspect(cli, "list-windows", "--monitor", "all", *scope, "--format", fields)
-        layouts = {"h_tiles", "v_tiles", "h_accordion", "v_accordion", "floating",
-                   "fullscreen", "minimized", "hidden", "popup"}
-        logical = []
-        for row in rows.splitlines():
-            if loaded:
-                pid, _, row = row.partition("|")
-                if int(pid) not in pids:
-                    continue
-            handle, ws, layout = row.split("|")
-            logical.append({"id": int(handle), "workspace": ws if ws in ("1", "2") else "other",
-                            "layout": layout if layout in layouts else "other"})
-            if len(logical) > 100:
-                raise ValueError("oversize window list")
-        evidence["logical"] = logical
-        focused = inspect(cli, "list-workspaces", "--focused", "--format", "%{workspace}")
-        evidence["focused_workspace"] = focused if focused in ("1", "2") else "other"
-    except (ValueError, OSError, subprocess.SubprocessError) as error:
-        evidence["cli_error"] = type(error).__name__
+    logical_summary(evidence, cli, fixture_pid)
     evidence["after_queries"] = capture()
     publish()
 
@@ -563,19 +518,17 @@ outer.bottom = 8
                         dest.write_bytes(raw if len(raw) <= 65536 else b'"oversize"')
                 except Exception as error:
                     print(f"Budget {name} capture unavailable:", type(error).__name__, file=sys.stderr)
-        if kde and fixture is not None:
-            try:
-                from kwin_failure import save_kwin_failure
-                save_kwin_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_rehide_probe)
-            except Exception as error:
-                print("KWin failure capture unavailable:", type(error).__name__, file=sys.stderr)
-        if not mac and not kde and (fixture is not None or budget in ("loaded", "loaded-live")):
+        if not mac and (fixture is not None or budget in ("loaded", "loaded-live")):
             try:
                 # Loaded runs only launch GTK clients and the daemon. Even a
                 # partial pre-mapped launch can fail before the daemon starts.
                 owners = fixture.pid if fixture else {c.pid for c in children if c is not manager}
-                save_gnome_failure(work, cli, owners, manager.pid if manager else None,
-                                   checkpoints, gesture)
+                daemon_pid = manager.pid if manager else None
+                if kde:
+                    from kwin_failure import save_kwin_failure
+                    save_kwin_failure(work, cli, owners, daemon_pid, checkpoints, last_rehide_probe)
+                else:
+                    save_gnome_failure(work, cli, owners, daemon_pid, checkpoints, gesture)
             except Exception as error:
                 print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
         raise
