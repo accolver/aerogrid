@@ -28,6 +28,9 @@ reject_experimental_overrides() {
 service=${AEROGRID_KWIN_LOADED_SERVICE:-0}
 if [[ $service == 1 ]]; then
     [[ ${1:-} == kde && ${AEROGRID_GNOME_LOADED_CHORDS:-0} == 0 &&
+        ! -v AEROGRID_KWIN_DELTA && ${AEROGRID_KWIN_REVERSE:-0} == 0 &&
+        ${AEROGRID_KWIN_DRAW:-0} == 0 && ${AEROGRID_KWIN_OCCUPIED:-0} == 0 &&
+        ${AEROGRID_KWIN_REPLACEMENT:-0} == 0 && ${AEROGRID_KWIN_MID_SHOW:-0} == 0 &&
         ${AEROGRID_KWIN_SHORTCUT:-0} == 0 && ${AEROGRID_KWIN_PRIORITY:-0} == 0 &&
         ${AEROGRID_KWIN_RELOAD:-0} == 0 ]] || {
         echo 'AEROGRID_KWIN_LOADED_SERVICE=1 requires the private kde loaded runner alone' >&2

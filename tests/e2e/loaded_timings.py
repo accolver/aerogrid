@@ -127,8 +127,8 @@ def validate(data, backend, pid, gnome_chords=False, kwin_service=False):
             require(plan > last_plan and (seq > last_seq if hides else seq == last_seq),
                     f"invalid packet identity at transaction {ordinal}")
             if kwin_service and hides:
-                # Pre-#206: initial snapshot consumes 1, bulk restore reuses H.
-                require(seq == index + 2, f"invalid hide generation at transaction {ordinal}")
+                # Initial snapshot, then one hide and 50 confirmed releases per pair.
+                require(seq == 2 + index * 51, f"invalid hide generation at transaction {ordinal}")
         last_plan, last_seq = plan, seq
         ingress = number(tx.get("ingress_us")) if origin == "hotkey" else None
         check_row(tx, "transaction", ordinal=ordinal, origin=origin, target=target,
@@ -144,6 +144,8 @@ def validate(data, backend, pid, gnome_chords=False, kwin_service=False):
             duration = number(attempt.get("ns"))
             index += 1
             returns = {}
+            if kwin_service:
+                returns["release_prunes"] = 50
             if backend == "x11":
                 show = number(attempt.get("show_us")) if shows else None
                 hide = number(attempt.get("hide_us"))
@@ -209,7 +211,8 @@ def save_failure(data, reason, scores):
     if isinstance(data.get("attempts"), list):
         for row in data["attempts"][:CAPACITY["attempts"]]:
             if isinstance(row, dict):
-                safe = {k: row[k] for k in ("ordinal", "plan", "seq", "ns", "show_us", "hide_us")
+                safe = {k: row[k] for k in ("ordinal", "plan", "seq", "ns", "show_us", "hide_us",
+                                            "release_prunes")
                         if type(row.get(k)) is int and 0 <= row[k] < 2**64}
                 safe.update({k: row[k] for k, choices in OUTCOMES.items() if row.get(k) in choices})
                 if type(row.get("invalid")) is bool:

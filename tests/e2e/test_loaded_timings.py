@@ -55,7 +55,9 @@ def evidence(backend="gnome", gnome_chords=False, kwin_service=False):
         if kwin_service:
             payload.update(snapshots=1, continuity_faults=0)
             for row in txs[1:] + intents + attempts + dispatches:
-                row["seq"] += 1
+                row["seq"] = 2 + (row["seq"] - 1) * 51
+            for attempt in attempts:
+                attempt["release_prunes"] = 50
         else:
             payload.update(hellos=1, cancellations=0)
     return payload
@@ -498,21 +500,30 @@ class LoadedTimingTests(unittest.TestCase):
 
     def test_kwin_exact_generation_across_all_joins(self):
         # Even mutually consistent joins cannot establish the initial H or the stride.
-        for first, stride in ((1, 1), (3, 1), (2, 51)):
+        for first, stride in ((1, 51), (3, 51), (2, 1), (2, 50), (2, 52)):
             data = evidence("kde", kwin_service=True)
             for section in ("transactions", "intents", "attempts", "dispatches"):
                 for row in data[section]:
                     if row["seq"]:
-                        row["seq"] = first + (row["seq"] - 2) * stride
+                        row["seq"] = first + (row["seq"] - 2) // 51 * stride
             with self.subTest(first=first, stride=stride), self.assertRaises(ValueError):
                 validate(data, "kde", 42, kwin_service=True)
 
     def test_kwin_invalid_evidence(self):
+        for count in (None, True, 50.0, -1, 49, 51):
+            data = evidence("kde", kwin_service=True)
+            attempt = data["attempts"][-1]
+            if count is None:
+                del attempt["release_prunes"]
+            else:
+                attempt["release_prunes"] = count
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                validate(data, "kde", 42, kwin_service=True)
         for section, index, fields in (
             (None, None, dict(snapshots=True, continuity_faults=False, unexpected_packets=1,
                               invalid=True, hellos=1, cancellations=0)),
             ("transactions", 205, dict(ingress_us=True, origin="ipc", plan=204)),
-            ("attempts", 0, dict(release_prunes=50, admission="accepted", seq=1)),
+            ("attempts", 0, dict(release_prunes=49, admission="accepted", seq=1)),
             ("attempts", -1, dict(verdict="deadline", worker="unfinished")),
             ("dispatches", 0, dict(bridge_gen=True, dispatched=1, current=False, epoch=1,
                                    hides=49, shows=1, plan=206, ordinal=207, seq=103,
@@ -554,6 +565,7 @@ class LoadedTimingTests(unittest.TestCase):
         report = json.loads(raw)
         self.assertEqual(report["scores"], {})
         self.assertEqual(report["continuity_faults"], 4)
+        self.assertEqual(report["attempts"][-1]["release_prunes"], 50)
         self.assertEqual(report["snapshots"], 2)
         self.assertEqual(report["overflow"]["dispatches"], 4)
         self.assertEqual(len(report["dispatches"]), 256)

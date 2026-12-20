@@ -70,7 +70,7 @@ excludes physical input and Shell-to-daemon delivery. Keep Brain and WAL
 populations separate by input source. Require both runs to exit cleanly and
 verify native restoration, journal removal and accelerator release.
 
-### KWin registered service dispatch (pre-#206)
+### KWin registered service dispatch
 
 Use a disposable virtual Plasma 6 session with Python Gio and the same locked
 release binaries for both runs. From a clean checkout, record the revision
@@ -92,13 +92,15 @@ The runner verifies the private KWin and KGlobalAccel owners and both Alt
 registrations. After the loaded IPC schedule it invokes the registered
 workspace 2 and 1 actions by name for 100 pairs. Each switch needs two fresh
 matching native reports and the correct journal. The first hide writes
-generation 2; every restore empties that generation and the next hide advances
-once. This check must change with the receipt-based #206 integration.
+generation 2. For a hide at H the show packet reuses H, but the empty journal
+must settle at H+50 and the next hide at H+51. The final empty journal is
+generation 10,303. The pre-receipt control at `3200705` is historical only.
 Both actions must be released immediately on daemon exit; an empty component
 may remain. Use the control for resource claims.
 
 The measured run requires 405 transactions, 202 Phase 1 hide writes and
-200 service dispatch returns. The interval starts at resolved daemon hotkey
+200 service dispatch returns. Each hide, including warmups, requires 50 distinct
+receipt-authorized journal publications (10,100 total). The interval starts at resolved daemon hotkey
 ingress, includes the WAL wait for hides, and stops at backend call return.
 Each direction requires 100 samples and nearest-rank p95 **below 16,000 µs**.
 `invokeShortcut` bypasses key matching. This interval does not measure

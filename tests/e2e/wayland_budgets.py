@@ -503,9 +503,9 @@ def adopt(work, identities, children, query, kde, wait, *, chords=None, service=
 
 def journal_matches(journal, pid, previous, name, handles, *, exact, service):
     expected = handles if name == "2" else set()
-    # KDE pre-#206 bulk Phase 2 reuses H; GNOME confirms one handle at a time.
+    # Both exact modes publish one prune per confirmed release.
     generation = previous + int(name == "2")
-    if exact and name == "1" and not service:
+    if exact and name == "1":
         generation += len(handles)
     current = journal["wal_seq"]
     entries = journal["entries"]
@@ -515,6 +515,13 @@ def journal_matches(journal, pid, previous, name, handles, *, exact, service):
                     or any(not isinstance(e, dict) or type(e.get("handle")) is not int
                            or type(e.get("pid")) is not int for e in entries)):
         raise RuntimeError("KWin journal identity or generation changed")
+    if service:
+        members = {(e["handle"], e["pid"]) for e in entries}
+        remaining = (len(handles) - (current - previous) if name == "1"
+                     else len(handles) if current > previous else 0)
+        if (len(entries) != remaining or len(members) != remaining or not members <= handles
+                or any(e.get("hide_method") != "WaylandMinimize" for e in entries)):
+            raise RuntimeError("inconsistent KWin release journal")
     if exact and journal["daemon_pid"] == pid and current > generation:
         raise RuntimeError(f"unexpected wal_seq {current}, expected {generation}")
     return (journal["daemon_pid"] == pid and (current == generation if exact else current >= generation)
@@ -585,8 +592,8 @@ def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
 
     def verify(name, focused, *, exact_wal_seq=False):
         nonlocal wal_seq
-        # GNOME's show packet reuses the hide sequence, but each confirmed
-        # frame advances the on-disk prune generation (confirm_gnome_frame).
+        # The show packet reuses the hide sequence. Advance the baseline only
+        # once the final receipt has settled, never on an intermediate prune.
         # Read before any CLI probes can cause another layout.
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:

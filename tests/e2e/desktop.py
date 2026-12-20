@@ -338,6 +338,9 @@ def run(work, daemon, cli, fixture_cmd):
         raise RuntimeError("requires a dedicated disposable Aqua login")
     kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
     if kwin_service and (not kde or os.getenv("AEROGRID_BUDGETS") != "loaded"
+                         or "AEROGRID_KWIN_DELTA" in os.environ
+                         or any(os.getenv("AEROGRID_KWIN_" + key, "0") != "0"
+                                for key in ("REVERSE", "DRAW", "OCCUPIED", "REPLACEMENT", "MID_SHOW"))
                          or fixture_cmd != ["/usr/bin/python3", "tests/e2e/linux-wayland/fixture.py"]):
         raise RuntimeError("KWin service requires the private KDE loaded GTK runner")
     existing = kde and os.environ.get("AEROGRID_KWIN_EXISTING") == "1"

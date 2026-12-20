@@ -20,7 +20,9 @@ class Selection(unittest.TestCase):
         env = dict(PATH=os.environ["PATH"], AEROGRID_KWIN_LOADED_SERVICE="1", AEROGRID_BUDGETS="loaded")
         cases = [("gnome", {}), ("kde", {"AEROGRID_KWIN_LOADED_SERVICE": "yes"}),
                  ("kde", {"AEROGRID_BUDGETS": "loaded-live"}), ("kde", {"AEROGRID_TOOLKIT": "qt"})]
-        for key in ("KWIN_SHORTCUT", "KWIN_PRIORITY", "KWIN_RELOAD", "KWIN_EXISTING", "GNOME_LOADED_CHORDS",
+        cases.extend([("kde", {"AEROGRID_KWIN_DELTA": "0"}), ("kde", {"AEROGRID_KWIN_MID_SHOW": "live"})])
+        for key in ("KWIN_REPLACEMENT", "KWIN_DRAW", "KWIN_REVERSE", "KWIN_OCCUPIED",
+                    "KWIN_SHORTCUT", "KWIN_PRIORITY", "KWIN_RELOAD", "KWIN_EXISTING", "GNOME_LOADED_CHORDS",
                     "MODAL", "GESTURES", "MIXED", "GNOME_WAL_COLLISION", "MINIMIZE_REFRESH", "EXPERIMENTAL_TEST"):
             cases.append(("kde", {"AEROGRID_" + key: "1"}))
         for backend, overrides in cases:
@@ -166,7 +168,7 @@ class Journal(unittest.TestCase):
                 journal_matches(dict(daemon_pid=pid, wal_seq=2, entries=entries),
                                 42, 2 if target == "1" else 1, target, {(1, 53)}, exact=True, service=True)
 
-    def test_pre_receipt_recurrence(self):
+    def test_receipt_recurrence(self):
         handles = {(i, 500 + i % 15) for i in range(1, 51)}
         entries = [dict(handle=h, pid=p, hide_method="WaylandMinimize") for h, p in handles]
 
@@ -174,13 +176,18 @@ class Journal(unittest.TestCase):
             journal = dict(daemon_pid=42, wal_seq=seq, entries=rows)
             return journal_matches(journal, 42, previous, target, handles, exact=True, service=True)
 
-        for generation in range(2, 204):
+        for generation in range(2, 10254, 51):
             self.assertTrue(matches(generation - 1, "2", generation, entries))
-            self.assertTrue(matches(generation, "1", generation, []))
-        self.assertFalse(matches(1, "2", 1, entries))
-        self.assertFalse(matches(1, "2", 2, entries[:-1] + entries[:1]))
+            self.assertTrue(matches(generation, "1", generation + 50, []))
+        self.assertFalse(matches(1, "2", 1, []))
+        self.assertFalse(matches(2, "1", 51, entries[:1]))
+        with self.assertRaises(RuntimeError):
+            matches(1, "2", 2, entries[:-1] + entries[:1])
         self.assertFalse(matches(2, "1", 2, entries))
         with self.assertRaises(RuntimeError):
             matches(1, "2", 3, entries)
         with self.assertRaises(RuntimeError):
-            matches(2, "1", 52, [])
+            matches(2, "1", 53, [])
+        for stale in (2, 3, 51):
+            with self.assertRaises(RuntimeError):
+                matches(2, "1", stale, [])
