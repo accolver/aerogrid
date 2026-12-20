@@ -31,6 +31,14 @@ if [[ ${AEROGRID_BUDGETS:-0} != 0 ]]; then
         limit=360
     fi
 fi
+case ${AEROGRID_KWIN_MID_SHOW:-0} in
+    0) ;;
+    before|live)
+        [[ $1 == kde && $fixture == fixture.py && ${AEROGRID_KWIN_EXISTING:-0} == 0 &&
+           ${AEROGRID_BUDGETS:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
+           ${AEROGRID_MIXED:-0} == 0 && ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 ]] || exit 2 ;;
+    *) echo 'AEROGRID_KWIN_MID_SHOW must be before or live' >&2; exit 2 ;;
+esac
 if [[ $# == 1 ]]; then
     work=$(mktemp -d /tmp/aerogrid-test.XXXXXXXX)
     export HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_DATA_HOME="$work/data"
@@ -57,9 +65,10 @@ if [[ $# == 1 ]]; then
     exit
 fi
 [[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
-if [[ ${AEROGRID_GESTURES:-0} == 1 ]]; then
+if [[ ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_KWIN_MID_SHOW:-0} != 0 ]]; then
     root=${XDG_RUNTIME_DIR%/run}
-    [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+    [[ ( $1 == gnome || ${AEROGRID_KWIN_MID_SHOW:-0} != 0 ) &&
+        $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && $GSETTINGS_BACKEND == keyfile &&
         $HOME == "$root/home" && $XDG_DATA_HOME == "$root/data" && $XDG_CONFIG_HOME == "$root/config" &&
         -O $root && $(realpath "$root") == "$root" && $(stat -c %a "$root") == 700 &&
@@ -115,6 +124,13 @@ else
     observer="$XDG_DATA_HOME/kwin/scripts/ag-observer"
     mkdir -p "$observer/contents/ui"
     cp tests/e2e/linux-wayland/observer.qml "$observer/contents/ui/main.qml"
+    if [[ ${AEROGRID_KWIN_MID_SHOW:-0} != 0 ]]; then
+        /usr/bin/python3 -B tests/e2e/kwin_mid_show.py
+        if [[ $AEROGRID_KWIN_MID_SHOW == before ]]; then
+            cc -shared -fPIC -Wall -Wextra -Werror tests/e2e/linux-wayland/kwin-prune.c \
+                -o "$XDG_RUNTIME_DIR/kwin-prune.so"
+        fi
+    fi
     cat > "$observer/metadata.json" <<'EOF'
 {"KPackageStructure":"KWin/Script","KPlugin":{"Id":"ag-observer","Name":"Fixture observer","Version":"1.0"},"X-Plasma-API":"declarativescript","X-Plasma-MainScript":"ui/main.qml"}
 EOF

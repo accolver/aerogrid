@@ -93,6 +93,8 @@ This directory provides reproducible headless verification for `aero-backend-lin
    bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_MID_SHOW=before bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_MID_SHOW=live bash tests/e2e/linux-wayland/run-compositor.sh kde
    ```
    Use `Containerfile.desktop` (`--target kde` or `--target gnome48`) and the
    read-only mounts in [desktop.yml](../../../.github/workflows/desktop.yml)
@@ -104,7 +106,22 @@ This directory provides reproducible headless verification for `aero-backend-lin
    scenario maps both windows before enabling the bridge via KWin reconfigure,
    exercising startup enumeration separately from `windowAdded`.
 
-   Both runs replace the installed script while workspace 1 is hidden.
+   The two optional GTK mid-show runs (#35) instead move one tile to workspace 2
+   and issue `enable off`. Only the private installed QML withholds the owned
+   `ShowAndMove` before native restore while acknowledging poll delivery.
+   `before` requires `cc` and preloads a test rename barrier in the child daemon:
+   if reached, the closed candidate and original single-entry WAL must both
+   survive SIGKILL (`pre-rename`). `live` uses the unmodified writer and checks
+   for a replacement inode with a newer sequence (`post-rename`). An empty
+   published WAL before native restore fails even if disconnect recovery succeeds
+   (#177). If no write occurs within two seconds of observing the withheld show,
+   both modes require the original inode and bytes through recovery. This
+   `no-rename` result verifies retention, not a rename boundary. Both require
+   the actual disconnect timer to restore one target, exact original skip flags,
+   unchanged hidden frame and no native changes to the expanded visible control.
+   The rename barrier is a fault injection, not proof of normal WAL retention.
+
+   The standard runs replace the installed script while workspace 1 is hidden.
    The private compositor must report the script unloaded, restore both
    original frames and skip flags, then load the script and automatically
    hide the same UUIDs under a newer journal sequence on the same daemon.
