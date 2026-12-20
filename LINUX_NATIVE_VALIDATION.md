@@ -109,6 +109,21 @@ run excluded two verified warmup pairs. The write interval includes lock
 wait and publication, not worker scheduling, durable storage or subsequent
 pruning. These results do not measure hotkey-to-dispatch latency.
 
+After the reporting and supersession fixes, all six matched release runs
+at `6f715cf` passed under the same storage and workload conditions. The
+instrumented runs verified 1,200 scored switches and 1,000 Stage B writes.
+Worst directional p99 (workspace / write) was 91.423 / 79.331 µs on
+[X11](https://github.com/accolver/aerogrid/pull/243#issuecomment-7887264029),
+75.335 / 81.784 µs on [GNOME](https://github.com/accolver/aerogrid/pull/243#issuecomment-7887374371)
+and 61.908 / 91.615 µs on [KWin](https://github.com/accolver/aerogrid/pull/243#issuecomment-7887318571).
+All six idle intervals recorded zero ticks over 60 seconds.
+
+[Hosted Ubuntu Xvfb at the same revision](https://github.com/accolver/aerogrid/issues/200#issuecomment-7887349740)
+failed the pager and focus-left cases. Six writes reached `rename` within
+199 µs of submission but spent 80.682–111.508 ms between the timestamps
+around that call. Each exceeded its authorization deadline. No hide was
+dispatched. The timestamps include time the writer may have been off CPU.
+
 ### Wayland endurance
 
 The [release fixture at `f07b161`](https://github.com/accolver/aerogrid/pull/204)
