@@ -10,6 +10,27 @@ use aero_platform::{DesiredLayoutPlan, PlatformWindowHandle};
 
 const HISTORY: usize = 6;
 
+#[cfg(all(test, target_os = "linux", debug_assertions))]
+#[test]
+fn in_flight_scheduler_sample_is_not_a_zero_delta() {
+    let history = History::default();
+    let attempt = Arc::new(Attempt::default());
+    let _ = attempt.submitted.set(Instant::now());
+    let _ = attempt.disk.scheduler.set(OnceLock::new());
+    let _ = attempt.disk.rename.set(Instant::now());
+    let _ = attempt.disk.result.set((Instant::now(), true));
+    history
+        .0
+        .lock()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .push_back(attempt);
+    let mut out = String::new();
+    history.append(Some(PlatformWindowHandle(1)), &mut out);
+    assert!(out.contains("renamed=Some(("));
+    assert!(out.ends_with(" sched=incomplete"));
+    assert!(!out.contains("cpu_ns="));
+}
+
 #[derive(Default)]
 pub(super) struct History(Mutex<VecDeque<Arc<Attempt>>>);
 
@@ -70,6 +91,8 @@ impl History {
             let verdict = t.verdict.get().map(|(at, kind)| (us(at), kind));
             let wait = t.wait.get().map(us);
             let returned = t.returned.get().map(|(at, kind)| (us(at), kind));
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            let sample = t.disk.scheduler.get().and_then(OnceLock::get);
             let renamed = t.disk.result.get().map(|(at, ok)| (us(at), ok));
             let rename = t.disk.rename.get().map(us);
             let locked = t.disk.locked.get().map(us);
@@ -87,6 +110,13 @@ impl History {
                 out,
                 " queue={queue:?} locked={locked:?} rename={rename:?} renamed={renamed:?} returned={returned:?} wait={wait:?} verdict={verdict:?} hide_dispatch={dispatch:?}"
             );
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            if let Some(report) = sample {
+                report.append(out);
+            } else if t.disk.scheduler.get().is_some() {
+                // Never re-read the completion after sampling rename/result.
+                out.push_str(" sched=incomplete");
+            }
         }
     }
 }

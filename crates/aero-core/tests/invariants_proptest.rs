@@ -711,6 +711,93 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
+    fn per_output_gaps_partition_mixed_dpi_tiles_after_priority_reversal(
+        outer in 1i32..120,
+        inner in 1i32..40,
+        vertical in any::<bool>(),
+    ) {
+        let mut monitors = make_monitors(2);
+        let mut world = WorldState::new(monitors.clone(), CoreSettings {
+            default_root_orientation: if vertical {
+                aero_core::DefaultRootOrientation::Vertical
+            } else {
+                aero_core::DefaultRootOrientation::Horizontal
+            },
+            ..CoreSettings::default()
+        });
+        let clock = SimClock::new(0);
+        for (i, mk) in world.monitor_order().to_vec().into_iter().enumerate() {
+            let ws = world.monitors()[mk].visible_workspace();
+            let parent = world.workspaces()[ws].root_tiling();
+            for j in 1..=2 {
+                let handle = PlatformWindowHandle((i * 2 + j) as u64);
+                let inserted = world.insert_window(
+                    test_spec(handle, "tile", Rect::new(0, 0, 400, 300), clock.advance_ms(1)),
+                    WindowPlacement::Tiling { parent }, false,
+                );
+                prop_assert!(inserted.is_some());
+            }
+        }
+        for primary in [1, 0] {
+            for (i, mon) in monitors.iter_mut().enumerate() {
+                mon.is_primary = i == primary;
+            }
+            let custom = GapConfig {
+                outer_left: 2 * outer,
+                outer_top: 2 * outer,
+                inner_horizontal: 2 * inner,
+                inner_vertical: 4 * inner,
+                ..GapConfig::default()
+            };
+            world.settings.monitor_gaps = vec![GapConfig::default(); 2];
+            world.settings.monitor_gaps[primary] = custom;
+            world.sync_monitors(monitors.clone());
+            world.refresh_model();
+            world.assert_invariants(true, true);
+            assert_exact_zero_overlap_tiles_partition(&world);
+            for (i, &mk) in world.monitor_order().iter().enumerate() {
+                let mon = &world.monitors()[mk];
+                let area = mon.info.work_area;
+                // 2 logical units are 2px on the left, 3px on the right.
+                let factor = if i != primary { 0 } else if i == 0 { 2 } else { 3 };
+                let inset = outer * factor;
+                let mut tiles: Vec<_> = world.windows().iter()
+                    .filter(|(wk, _)| world.window_workspace(*wk) == Some(mon.visible_workspace()))
+                    .filter_map(|(_, w)| w.last_physical_rect)
+                    .collect();
+                tiles.sort_by_key(|r| (r.x, r.y));
+                prop_assert_eq!(tiles.len(), 2);
+                let (a, b) = (tiles[0], tiles[1]);
+                prop_assert_eq!((a.x, a.y), (area.x + inset, area.y + inset));
+                prop_assert_eq!((b.x + b.width, b.y + b.height), (area.x + area.width, area.y + area.height));
+                if vertical {
+                    prop_assert_eq!(b.y - a.y - a.height, inner * 2 * factor);
+                    prop_assert_eq!((a.x, a.width), (b.x, b.width));
+                } else {
+                    prop_assert_eq!(b.x - a.x - a.width, inner * factor);
+                    prop_assert_eq!((a.y, a.height), (b.y, b.height));
+                }
+            }
+        }
+        let ws = world.monitors()[world.monitor_order()[1]].visible_workspace();
+        let moved = world.cmd_move_workspace_to_monitor_on(ws, MonitorTarget::Index(0));
+        prop_assert_eq!(moved.ok(), Some(world.monitor_order()[0]));
+        world.refresh_model();
+        world.assert_invariants(true, true);
+        assert_exact_zero_overlap_tiles_partition(&world);
+        let area = monitors[0].work_area;
+        let inset = outer * 2;
+        prop_assert_eq!(world.workspace_root_rects(ws).map(|r| r.0),
+            Some(Rect::new(area.x + inset, area.y + inset, area.width - inset, area.height - inset)));
+
+        world.settings.monitor_gaps[0].outer_right = i32::MAX;
+        world.refresh_model();
+        world.assert_invariants(true, true);
+        assert_exact_zero_overlap_tiles_partition(&world);
+        prop_assert_eq!(world.workspace_root_rects(ws).map(|r| r.0.width), Some(0));
+    }
+
+    #[test]
     fn state_machine_preserves_i1_through_i10_exact_tiles_partition_and_determinism(
         ops in prop::collection::vec(op_strategy(), 30..100),
         inner_h in 0i32..25,

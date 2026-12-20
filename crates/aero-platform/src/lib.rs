@@ -296,6 +296,8 @@ bitflags! {
         const VOLUME_CONTROL          = 1 << 10;
         const LOGIN_ITEM              = 1 << 11;
         const TRAY_ICON               = 1 << 12;
+        /// Require generation-bound restoration evidence for Wayland hides.
+        const KWIN_SHOW_RECEIPTS      = 1 << 13;
     }
 }
 

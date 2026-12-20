@@ -92,7 +92,7 @@ if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
 fi
 outputs_kde=()
 if [[ ${AEROGRID_KWIN_SHORTCUT:-0} != 0 ]]; then
-    [[ $AEROGRID_KWIN_SHORTCUT == 1 && $1 == kde && $fixture == fixture.py &&
+    [[ $soak == 0 && $AEROGRID_KWIN_SHORTCUT == 1 && $1 == kde && $fixture == fixture.py &&
        ${AEROGRID_KWIN_OCCUPIED:-0} == 0 &&
        ${AEROGRID_KWIN_PRIORITY:-0} == 0 && ${AEROGRID_KWIN_EXISTING:-0} == 0 &&
        ${AEROGRID_BUDGETS:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 &&
@@ -142,6 +142,23 @@ if [[ $collision == 1 ]]; then
         ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_BLOCKED_RELOAD:-0} == 0 &&
         ${AEROGRID_GNOME_RESTORE_FAILURE:-0} == 0 && ${AEROGRID_GNOME_TRAY_QUIT:-0} == 0 ]] || exit 2
 fi
+replacement=${AEROGRID_KWIN_REPLACEMENT:-0}
+if [[ $replacement != 0 || ${AEROGRID_KWIN_MID_SHOW:-0} != 0 ]]; then
+    [[ $soak == 0 && ${AEROGRID_KWIN_SHORTCUT:-0} == 0 ]] || exit 2
+    [[ ${AEROGRID_KWIN_OCCUPIED:-0} == 0 && ${AEROGRID_KWIN_PRIORITY:-0} == 0 &&
+       ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 ]] || exit 2
+fi
+[[ $replacement == 0 || ( $replacement == 1 && ${AEROGRID_KWIN_MID_SHOW:-0} == 0 &&
+    $1 == kde && ${AEROGRID_KWIN_EXISTING:-0} == 0 && ${AEROGRID_BUDGETS:-0} == 0 &&
+    ${AEROGRID_GESTURES:-0} == 0 ) ]] || exit 2
+case ${AEROGRID_KWIN_MID_SHOW:-0} in
+    0) ;;
+    before|live|partial|partial-before|no-receipt)
+        [[ $1 == kde && $fixture == fixture.py && ${AEROGRID_KWIN_EXISTING:-0} == 0 &&
+           ${AEROGRID_BUDGETS:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
+           ${AEROGRID_MIXED:-0} == 0 && ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 ]] || exit 2 ;;
+    *) echo 'AEROGRID_KWIN_MID_SHOW must be before, live, partial, partial-before or no-receipt' >&2; exit 2 ;;
+esac
 if [[ $# == 1 ]]; then
     work=$(mktemp -d /tmp/aerogrid-test.XXXXXXXX)
     export HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_DATA_HOME="$work/data"
@@ -214,9 +231,11 @@ if [[ ${AEROGRID_MODAL:-0} == 1 || ${AEROGRID_KWIN_SHORTCUT:-0} == 1 ]]; then
         $(readlink "/proc/$PPID/exe") == */dbus-run-session && -n $DBUS_SESSION_BUS_ADDRESS &&
         -z ${DISPLAY:-}${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-} ]]
 fi
-if [[ $collision == 1 || $soak != 0 || ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
+if [[ $collision == 1 || $soak != 0 || ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MID_SHOW:-0} == 1 ||
+      ${AEROGRID_KWIN_MID_SHOW:-0} != 0 || $replacement == 1 ]]; then
     root=${XDG_RUNTIME_DIR%/run}
-    [[ ( $soak != 0 || $1 == gnome ) && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+    [[ ( $soak != 0 || $1 == gnome || ${AEROGRID_KWIN_MID_SHOW:-0} != 0 || $replacement == 1 ) &&
+        $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && $GSETTINGS_BACKEND == keyfile &&
         $HOME == "$root/home" && $XDG_DATA_HOME == "$root/data" && $XDG_CONFIG_HOME == "$root/config" &&
         -O $root && $(realpath "$root") == "$root" && $(stat -c %a "$root") == 700 &&
@@ -326,6 +345,15 @@ else
     observer="$XDG_DATA_HOME/kwin/scripts/ag-observer"
     mkdir -p "$observer/contents/ui"
     cp tests/e2e/linux-wayland/observer.qml "$observer/contents/ui/main.qml"
+    if [[ $replacement == 1 ]]; then
+        /usr/bin/python3 -B tests/e2e/kwin_replacement.py
+    elif [[ ${AEROGRID_KWIN_MID_SHOW:-0} != 0 ]]; then
+        /usr/bin/python3 -B tests/e2e/kwin_mid_show.py
+        if [[ $AEROGRID_KWIN_MID_SHOW == before || $AEROGRID_KWIN_MID_SHOW == partial-before ]]; then
+            cc -shared -fPIC -Wall -Wextra -Werror tests/e2e/linux-wayland/kwin-prune.c \
+                -o "$XDG_RUNTIME_DIR/kwin-prune.so"
+        fi
+    fi
     cat > "$observer/metadata.json" <<'EOF'
 {"KPackageStructure":"KWin/Script","KPlugin":{"Id":"ag-observer","Name":"Fixture observer","Version":"1.0"},"X-Plasma-API":"declarativescript","X-Plasma-MainScript":"ui/main.qml"}
 EOF

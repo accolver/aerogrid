@@ -13,10 +13,10 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: Chrome smoke, strict immediate merges, or independent X11 diagnostic
+        description: Chrome smoke, strict transfers, independent browser diagnostics or Xvfb WAL checks
         type: choice
         default: chrome
-        options: [chrome, chrome-immediate, chrome-independent, chrome-cold-independent]
+        options: [chrome, chrome-immediate, chrome-independent, chrome-cold-independent, x11-default, x11-all-features, x11-workspace, x11-workspace-sched]
 
 permissions: {}
 
@@ -174,3 +174,45 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 1
         run: /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_properties.py
+
+  x11-wal:
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'x11-default' || inputs.suite == 'x11-all-features' || inputs.suite == 'x11-workspace' || inputs.suite == 'x11-workspace-sched')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      RUSTFLAGS: "-D warnings"
+      CARGO_TERM_COLOR: ${{ startsWith(inputs.suite, 'x11-workspace') && 'always' || 'auto' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: ${{ startsWith(inputs.suite, 'x11-workspace') && 'rustfmt, clippy' || '' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: startsWith(inputs.suite, 'x11-workspace')
+      - run: bash .github/scripts/install-ubuntu-packages.sh xvfb x11-xserver-utils dbus
+      - run: python3 -B -m unittest discover -s .github/scripts -p test_x11_wal.py
+      - name: Match CI Verify (ubuntu-latest) through the offline oracle
+        if: startsWith(inputs.suite, 'x11-workspace')
+        shell: bash
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo xtask verify-deps
+          cargo xtask security
+          cargo xtask diff-oracle --rust-only
+      - name: Repeat the debug X11 suite with normal libtest concurrency
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          git rev-parse HEAD
+          # Workspace mode relies on the X11 harness's per-daemon opt-in.
+          if [[ "$SUITE" != x11-workspace* ]]; then
+            export AEROGRID_X11_WAL_TIMINGS=1
+          fi
+          python3 -Bu .github/scripts/x11_wal.py "$SUITE"
