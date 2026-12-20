@@ -165,7 +165,8 @@ def gnome_wal_snapshot(cli):
         return []
 
 
-def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None, *, timings=False):
+def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None,
+                       *, timings=False, last_mid_show=None):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
     def sample(name, read):
         try:
@@ -184,10 +185,25 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
             "seq": int(data["seq"]),
             "windows": [
                 {"id": int(w["id"]), "frame": list(map(int, w["frame"])),
+                 **({"changes": int(w["changes"])} if "changes" in w else {}),
+                 **({"flags": [v if isinstance(v, bool) else None for v in w["flags"][:5]]}
+                    if "flags" in w else {}),
                  "minimized": w["minimized"] is True, "focused": w["focused"] is True}
                 for w in data["windows"] if w["pid"] == fixture_pid
             ],
         }
+        if cut := data.get("midShow"):
+            result["midShow"] = {
+                key: value for key, value in cut.items()
+                if key in ("id", "hide", "show", "connected", "disconnected", "armed",
+                           "armedUs", "firedUs", "timerRestored", "timerFailed",
+                           "shownUs", "nowUs", "offlineUs", "restores", "cleanDisconnect",
+                           "streams", "stream", "firstStream", "firstHide", "hides", "disabled",
+                           "visibleHello", "withheld", "arms", "fires", "enables", "fresh",
+                           "hellos", "stateChanges")
+                and (value is None or isinstance(value, int))
+            }
+            result["midShow"]["owned"] = [int(i) for i in cut["owned"][:2]]
         if "input" in data:
             from gnome_gestures import input_summary
             result["input"] = input_summary(data["input"])
@@ -219,6 +235,8 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
         evidence["gesture"] = gesture
     evidence.update(capture())
     evidence["bridge"] = rehide_trace(work)
+    if last_mid_show is not None:
+        evidence["last_mid_show"] = native(last_mid_show)
     (work / "failure.json").write_text(json.dumps(evidence))
     if timings:
         evidence["wal_timings"] = gnome_wal_snapshot(cli)
@@ -258,6 +276,15 @@ def run(work, daemon, cli, fixture_cmd):
                     or os.environ.get("WAYLAND_DISPLAY") != "aerogrid-test"):
         raise RuntimeError("bridge lifecycle requires the private compositor runner")
     outputs = None
+    priority = kde and os.environ.get("AEROGRID_KWIN_PRIORITY") == "1"
+    occupied_kde = kde and os.environ.get("AEROGRID_KWIN_OCCUPIED") in ("1", "equal")
+    if occupied_kde:
+        from kwin_occupied import configure, run_occupied
+        configure(work, True)
+    if priority:
+        from kwin_priority import doctor, verify
+        doctor(work, "output.Virtual-1.scale.2", "output.Virtual-1.priority.1",
+               "output.Virtual-0.priority.2")
     mixed = os.environ.get("AEROGRID_MIXED")
     if not mac and not kde and mixed in ("1", "occupied", "pending"):
         from mutter import VirtualOutputs
@@ -291,6 +318,7 @@ outer.bottom = 8
     checkpoints = {}
     gesture = {}
     last_rehide_probe = None
+    last_mid_show = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
     timings = (not mac and not kde and budget in (None, "0")
                and os.getenv("AEROGRID_GNOME_TRACE") != "0")
@@ -302,6 +330,10 @@ outer.bottom = 8
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
+        elif not kde and os.getenv("AEROGRID_GNOME_PRUNE") == "1":
+            manager = subprocess.Popen(args, env=dict(
+                os.environ, LD_PRELOAD=str(work.parent / "prune.so"), AG_TEST_WAL=str(wal),
+                AG_TEST_ARM=str(work / "prune.arm"), AG_TEST_CUT=str(work / "prune.cut")))
         else:
             env = os.environ.copy()
             env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
@@ -310,9 +342,12 @@ outer.bottom = 8
 
         def connected():
             names = query("list-monitors", "--format", "%{monitor-name}").splitlines()
+            if priority or occupied_kde:
+                return names == ["Virtual-0", "Virtual-1"]
             return len(names) == 1 and names[0] != "Wayland Display"
 
         def snapshot():
+            nonlocal last_mid_show
             if kde:
                 lines = (work / "shell.log").read_text(errors="replace").splitlines()
                 for line in lines:
@@ -322,7 +357,12 @@ outer.bottom = 8
                                        if "AG-FRAMES:" in line))
             else:
                 data = json.loads(report.read_text())
-            return fixture_snapshot(data, fixture.pid, gesture)
+                if not mac and os.getenv("AEROGRID_MID_SHOW") == "1":
+                    last_mid_show = data
+            result = fixture_snapshot(data, fixture.pid, gesture)
+            if kde and result:
+                checkpoints["last_pair_seq"] = result["seq"]
+            return result
 
         if existing:
             fixture = subprocess.Popen(fixture_cmd)
@@ -337,7 +377,7 @@ outer.bottom = 8
                             "--object-path", "/KWin", "--method", "org.kde.KWin.reconfigure"],
                            check=True, timeout=5)
 
-        wait("real single display", connected, children, 30)
+        wait("two KWin displays" if priority or occupied_kde else "real single display", connected, children, 30)
         if mac and query("list-windows", "--all", "--count") != "0":
             raise RuntimeError("expected an empty disposable Aqua login")
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
@@ -407,6 +447,13 @@ outer.bottom = 8
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
             raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
+        if not mac and not kde and os.getenv("AEROGRID_MID_SHOW") == "1":
+            from gnome_mid_show import interrupt
+            return interrupt(before, manager, fixture, wal, snapshot, query, wait, children, set_bridge)
+        if priority:
+            return verify(work, adopted, query, wait, children, handles)
+        if occupied_kde:
+            return run_occupied(work, before, snapshot, query, wait, children, manager, wal, fixture.pid)
         if budget == "1":
             from wayland_budgets import measure
             measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
@@ -517,7 +564,7 @@ outer.bottom = 8
 
         if kde:
             replace_script(work, wait, children, snapshot, hidden, query, events,
-                           before, last_focus, manager.pid)
+                           before, last_focus, manager.pid, checkpoints)
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
         if refresh:
@@ -692,7 +739,7 @@ outer.bottom = 8
         if not mac and not kde and fixture is not None:
             try:
                 save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints, gesture,
-                                   timings=timings)
+                                   last_mid_show=last_mid_show, timings=timings)
             except Exception as error:
                 print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
         raise
