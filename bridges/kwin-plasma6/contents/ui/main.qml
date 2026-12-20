@@ -996,9 +996,12 @@ Item {
         if (env.resync_required) {
             root.sendFullSnapshot();
         }
+        const script = root.lifetime;
+        const floor = root.snapshotFloor;
         const cmds = Array.isArray(env.commands) ? env.commands : [];
         for (let i = 0; i < cmds.length; i++) {
             root.executeCommand(cmds[i]);
+            if (!script.live || floor !== root.snapshotFloor) return;
         }
         if (root.pendingEvents.length > 0) {
             root.flushEvents();
@@ -1008,8 +1011,20 @@ Item {
     function executeCommand(cmd) {
         switch (cmd.type) {
             case "ShowAndMove": {
+                const script = root.lifetime;
+                const floor = root.snapshotFloor;
                 const ops = Array.isArray(cmd.ops) ? cmd.ops : [];
+                // A setter on an earlier client can supersede a later sibling.
+                const targets = ops.map(op => {
+                    const registration = root.windowSignals[op.internal_id];
+                    return {
+                        registration,
+                        previous: registration && registration.txGen,
+                        saved: root.hiddenSavedFlags[op.internal_id]
+                    };
+                });
                 for (let i = 0; i < ops.length; i++) {
+                    if (!script.live || floor !== root.snapshotFloor) break;
                     const op = ops[i];
                     const win = root.trackedWindows[op.internal_id];
                     if (!win || win.deleted) {
@@ -1020,54 +1035,49 @@ Item {
                         });
                         continue;
                     }
-                    const registration = root.windowSignals[op.internal_id];
-                    if (root.hiddenSavedFlags[op.internal_id]) {
-                        const generation = registration.txGen;
+                    const registration = targets[i].registration;
+                    const previous = targets[i].previous;
+                    // External activation may release the original hide; only
+                    // a successor's ownership must prevent this show.
+                    const saved = root.hiddenSavedFlags[op.internal_id];
+                    if (!registration || !registration.live || registration.txGen !== previous
+                            || root.windowSignals[op.internal_id] !== registration
+                            || (saved && saved !== targets[i].saved)) continue;
+                    // Every native setter can synchronously retire this window
+                    // or install a newer move or hide before returning.
+                    const current = generation => script.live && registration.live
+                        && floor === root.snapshotFloor && registration.txGen === generation
+                        && root.windowSignals[op.internal_id] === registration
+                        && root.trackedWindows[op.internal_id] === win
+                        && !root.hiddenSavedFlags[op.internal_id] && !win.deleted && !win.minimized;
+                    if (saved) {
                         root.restoreOwned(win, op.internal_id);
-                        if (!registration.live || registration.txGen !== generation
-                                || root.hiddenSavedFlags[op.internal_id]
-                                || win.deleted || win.minimized) {
-                            continue;
-                        }
                     }
+                    if (!current(previous)) continue;
                     root.pinWindowToDesktop0(win);
-                    if (op.is_native_fullscreen) {
-                        registration.txGen = op.tx_gen;
-                        // Never touch `frameGeometry` or `setMaximize` on fullscreen unhide (`R2-H2`).
-                        root.queueEvent({
-                            type: "FrameApplied",
-                            internal_id: op.internal_id,
-                            tx_gen: op.tx_gen,
-                            observed_rect: root.roundRect(win.frameGeometry)
-                        });
-                        continue;
-                    }
-                    const r = op.target_rect;
-                    if (win.moveable && win.resizeable) {
+                    if (!current(previous)) continue;
+                    // Fullscreen unhide never writes geometry or maximize (`R2-H2`).
+                    const move = !op.is_native_fullscreen && win.moveable;
+                    const resize = move && win.resizeable;
+                    if (resize) {
                         // Clear KWin quick-tile AND maximize BEFORE writing `frameGeometry` (`R1-C7`).
                         win.tile = null;
+                        if (!current(previous)) continue;
                         win.setMaximize(false, false);
-                        // A synchronous frame signal belongs to this write,
-                        // not to the preceding unmaximize or a later poll.
-                        registration.txGen = op.tx_gen;
+                        if (!current(previous)) continue;
+                    }
+                    // Only the frame write, not unmaximize, carries the new generation.
+                    registration.txGen = op.tx_gen;
+                    if (move) {
+                        const r = op.target_rect;
+                        const size = resize ? r : win.frameGeometry;
                         win.frameGeometry = Qt.rect(
                             Math.round(r.x),
                             Math.round(r.y),
-                            Math.round(r.width),
-                            Math.round(r.height)
+                            Math.round(size.width),
+                            Math.round(size.height)
                         );
-                    } else if (win.moveable) {
-                        // Reposition fixed-size floating windows while preserving current dimensions (`R1-M4`).
-                        const cur = win.frameGeometry;
-                        registration.txGen = op.tx_gen;
-                        win.frameGeometry = Qt.rect(
-                            Math.round(r.x),
-                            Math.round(r.y),
-                            Math.round(cur.width),
-                            Math.round(cur.height)
-                        );
-                    } else {
-                        registration.txGen = op.tx_gen;
+                        if (!current(op.tx_gen)) continue;
                     }
                     root.queueEvent({
                         type: "FrameApplied",
