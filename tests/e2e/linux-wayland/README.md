@@ -95,6 +95,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_MID_SHOW=before bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_MID_SHOW=live bash tests/e2e/linux-wayland/run-compositor.sh kde
+   AEROGRID_KWIN_REPLACEMENT=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_MID_SHOW=partial bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_MID_SHOW=partial-before bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_MID_SHOW=no-receipt bash tests/e2e/linux-wayland/run-compositor.sh kde
@@ -123,6 +124,14 @@ This directory provides reproducible headless verification for `aero-backend-lin
    the actual disconnect timer to restore one target, exact original skip flags,
    unchanged hidden frame and no native changes to the expanded visible control.
    The rename barrier is a fault injection, not proof of normal WAL retention.
+
+   The replacement crash run (#35) unloads the script with one hidden tile.
+   After native release, the new script re-hides it. The disposable QML holds
+   the queued `WindowHidden` and the next poll ACK until daemon death. Only
+   then does it resume polling to exercise normal disconnect recovery. The
+   observer checks both releases and uninterrupted expanded sibling visibility.
+   The fresh single-entry WAL is verified at the held cut and through recovery;
+   this run does not measure publication order relative to the native hide.
 
    `partial` focuses fixture 0, switches to empty workspace 2 to hide both
    tiles, then returns to 1. The installed bridge withholds fixture 1's owned shows.

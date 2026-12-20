@@ -313,6 +313,10 @@ outer.bottom = 8
             from wayland_budgets import measure
             measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
             return
+        if kde and os.environ.get("AEROGRID_KWIN_REPLACEMENT") == "1":
+            from kwin_replacement import interrupt
+            interrupt(before, manager, fixture, wal, snapshot, query, wait, children)
+            return
         if mid_show:
             from kwin_mid_show import interrupt
             interrupt(before, manager, fixture, wal, snapshot, query, wait, children)
