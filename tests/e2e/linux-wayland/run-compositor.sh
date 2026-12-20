@@ -44,6 +44,13 @@ bin="$PWD/target/debug"
 export AEROSPACE_SOCKET="$XDG_RUNTIME_DIR/aerospace-rs/s.sock"
 "$bin/aerospaced" --install-bridge "$1"
 if [[ $1 == gnome ]]; then
+if [[ ${AEROGRID_MINIMIZE_REFRESH:-0} == 1 ]]; then
+    # Fault injection only in the disposable installed copy. Replace native
+    # minimize deltas with a same-stream Hello, never a bridge restart.
+    bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
+    grep -Fxq '    _send(msg) {' "$bridge"
+    sed -i '/^    _send(msg) {$/r tests/e2e/linux-wayland/minimize-refresh.js' "$bridge"
+fi
 observer="$XDG_DATA_HOME/gnome-shell/extensions/observer@aerogrid.test"
 mkdir "$observer"
 cp tests/e2e/linux-wayland/observer.js "$observer/extension.js"

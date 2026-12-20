@@ -5425,6 +5425,102 @@ shell = ['/bin/sh', '-c']
 }
 
 #[test]
+fn focus_receipt_requires_current_target_and_generation() {
+    for profile in TargetProfile::ALL {
+        let mut h = L4Harness::with_execution("config-version = 2", profile, false, false);
+        h.spawn_window(100, 300, "live");
+        let first = h.pending_moves().remove(0);
+        h.report_frame(&first, first.target_rect);
+        let Some(current) = h.brain.focus_fsm().expectation().cloned() else {
+            panic!("missing initial focus for {profile:?}");
+        };
+        assert_eq!(current.target, Some(first.handle));
+        for (focus_gen, target) in [
+            (current.focus_gen, None),
+            (current.focus_gen - 1, current.target),
+        ] {
+            let at = h.clock.advance_ms(1);
+            h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::FocusApplied { focus_gen, target },
+                at,
+            });
+            h.brain.drain_all(at);
+            assert_eq!(h.brain.focus_fsm().expectation(), Some(&current));
+        }
+        h.brain.expire_deadlines(h.clock.advance_ms(1201));
+        let Some(retry) = h.brain.focus_fsm().expectation().cloned() else {
+            panic!("missing focus retry for {profile:?}");
+        };
+        assert!(retry.focus_gen > current.focus_gen);
+        assert_eq!(retry.target, current.target);
+        assert_eq!(h.pending_moves(), []);
+        let at = h.clock.advance_ms(1);
+        h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::FocusApplied {
+                focus_gen: retry.focus_gen,
+                target: retry.target,
+            },
+            at,
+        });
+        h.brain.drain_all(at);
+        let settled = h
+            .brain
+            .focus_fsm()
+            .expectation()
+            .and_then(|e| e.settled_until);
+        assert_eq!(settled, Some(at.saturating_add_us(100_000)));
+        let at = h.clock.advance_ms(50);
+        h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::FocusApplied {
+                focus_gen: retry.focus_gen,
+                target: retry.target,
+            },
+            at,
+        });
+        h.brain.drain_all(at);
+        h.brain.expire_deadlines(h.clock.advance_ms(51));
+        assert!(h.brain.focus_fsm().expectation().is_none());
+        assert!(h.brain.take_pending_async_plans().is_empty());
+    }
+}
+
+#[test]
+fn kde_focus_receipt_from_before_hide_cannot_confirm_silent_return() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.spawn_window(100, 300, "live");
+    let first = h.pending_moves().remove(0);
+    h.report_frame(&first, first.target_rect);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::WindowFocused {
+        handle: Some(first.handle),
+        explicit_user_click: false,
+        at,
+    });
+    h.brain.drain_all(at);
+    h.run_ipc_sync(&["workspace", "2"]);
+    let hidden: Vec<_> = h
+        .brain
+        .take_pending_async_plans()
+        .into_iter()
+        .flat_map(|p| p.plan.hides)
+        .map(|op| op.handle)
+        .collect();
+    assert_eq!(hidden, [first.handle]);
+    h.run_ipc_sync(&["workspace", "1"]);
+    let show = h.pending_moves().remove(0);
+    h.report_frame(&show, show.target_rect);
+    h.brain.expire_deadlines(h.clock.advance_ms(1201));
+    let plans = h.brain.take_pending_async_plans();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].plan.show_and_move, []);
+    assert_eq!(
+        plans[0].plan.focus.and_then(|f| f.target),
+        Some(first.handle)
+    );
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn macos_native_fullscreen_and_minimize_dispatch_ax_preserve_restore_to_and_never_corner_park() {
     use aero_backend_macos::{
@@ -9280,6 +9376,129 @@ fn wayland_submit_and_drain(
 }
 
 #[test]
+fn l4_wayland_minimized_fullscreen_float_restores_base_placement() {
+    use aero_core::{RestorePlacement, WindowPlacement};
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
+    let mut info = test_window(1, 101, "Dialog");
+    info.is_floating_default = true;
+    for (minimized, fullscreen) in [(true, true), (false, true), (true, true), (false, false)] {
+        info.is_minimized = minimized;
+        info.is_native_fullscreen = fullscreen;
+        let at = h.clock.advance_ms(5);
+        h.brain
+            .push_platform_event(PlatformEvent::BridgeReconnected {
+                monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+                minimize_ownership_known: true,
+                live_windows: vec![info.clone()],
+                at,
+            });
+        h.brain.drain_all(at);
+        let world = h.brain.world();
+        world.assert_invariants(true, true);
+        let wk = world
+            .window_by_handle(info.handle)
+            .unwrap_or_else(|| panic!("dialog"));
+        let placement = world.windows()[wk].placement();
+        if minimized {
+            assert_eq!(
+                placement,
+                WindowPlacement::NativeMinimized {
+                    restore_to: RestorePlacement::Floating
+                }
+            );
+        } else if fullscreen {
+            assert!(matches!(
+                placement,
+                WindowPlacement::NativeFullscreen {
+                    restore_to: RestorePlacement::Floating,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(placement, WindowPlacement::Floating { .. }));
+        }
+    }
+}
+
+#[test]
+fn l4_wayland_refresh_recovers_lost_minimize_and_preserves_workspace_hide() {
+    for profile in [TargetProfile::LinuxGnome, TargetProfile::LinuxKde] {
+        let mut h = L4Harness::new(
+            "config-version = 2\npersistent-workspaces = ['1', '2']\n",
+            profile,
+            false,
+        );
+        h.run_ipc_sync(&["workspace", "2"]);
+        h.spawn_window(3, 103, "Hidden");
+        h.run_ipc_sync(&["workspace", "1"]);
+        h.spawn_window(1, 101, "First");
+        h.spawn_window(2, 102, "Second");
+        let refresh = |h: &mut L4Harness, minimized, minimize_ownership_known| {
+            let at = h.clock.advance_ms(5);
+            let mut first = test_window(1, 101, "First");
+            first.is_minimized = minimized;
+            h.brain
+                .push_platform_event(PlatformEvent::BridgeReconnected {
+                    monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+                    minimize_ownership_known,
+                    live_windows: vec![
+                        first,
+                        test_window(2, 102, "Second"),
+                        // Bridge-owned minimize is filtered at the Wayland boundary.
+                        test_window(3, 103, "Hidden"),
+                    ],
+                    at,
+                });
+            h.brain.drain_all(at);
+            h.brain.world().assert_invariants(true, true);
+        };
+        refresh(&mut h, true, false);
+        let first = h
+            .brain
+            .world()
+            .window_by_handle(PlatformWindowHandle(1))
+            .unwrap_or_else(|| panic!("first tile"));
+        assert!(h.brain.world().window_workspace(first).is_some());
+        for known in [true, true, false] {
+            let start = h.backend.dispatches().len();
+            refresh(&mut h, true, known);
+            let world = h.brain.world();
+            assert!(matches!(
+                world.windows()[first].placement(),
+                aero_core::WindowPlacement::NativeMinimized { .. }
+            ));
+            let mut frames = Vec::new();
+            for dispatch in &h.backend.dispatches()[start..] {
+                if let MockDispatch::ShowAndMove { ops, .. } = dispatch {
+                    frames.extend(ops.iter().map(|op| (op.handle, op.target_rect)));
+                }
+            }
+            assert_eq!(
+                frames,
+                [(PlatformWindowHandle(2), Rect::new(0, 0, 1920, 1080))]
+            );
+        }
+        refresh(&mut h, false, true);
+        let world = h.brain.world();
+        let mut frames = [1, 2].map(|id| {
+            let wk = world
+                .window_by_handle(PlatformWindowHandle(id))
+                .unwrap_or_else(|| panic!("tile {id}"));
+            world.windows()[wk]
+                .last_physical_rect
+                .unwrap_or_else(|| panic!("frame {id}"))
+        });
+        frames.sort_by_key(|r| r.x);
+        assert_eq!(
+            frames,
+            [Rect::new(0, 0, 960, 1080), Rect::new(960, 0, 960, 1080)]
+        );
+        h.run_ipc_sync(&["workspace", "2"]);
+        assert_eq!(h.last_unhide().handle, PlatformWindowHandle(3));
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn l4_wayland_bridge_reconnected_lock_unlock_prunes_closed_and_rehides_inactive_workspaces() {
     let clock = SimClock::new(10_000);
@@ -9370,6 +9589,7 @@ fn l4_wayland_bridge_reconnected_lock_unlock_prunes_closed_and_rehides_inactive_
     brain.push_platform_event(PlatformEvent::BridgeReconnected {
         monitors: vec![mon],
         live_windows: vec![w1.clone(), w2.clone(), w4.clone()],
+        minimize_ownership_known: true,
         at: t_recon,
     });
     brain.drain_all(t_recon);
@@ -9857,6 +10077,7 @@ fn l4_wayland_fullscreen_floating_restores_float_bridge_reconnect_batches_and_st
     let before_recon = backend.dispatches().len();
     let t = clock.advance_ms(20);
     brain.push_platform_event(PlatformEvent::BridgeReconnected {
+        minimize_ownership_known: true,
         monitors: vec![mon],
         live_windows: vec![
             WindowCreationInfo {

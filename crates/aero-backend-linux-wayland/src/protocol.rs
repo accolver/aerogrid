@@ -79,6 +79,8 @@ pub struct GnomeWindowWire {
     #[serde(default)]
     pub is_minimized: bool,
     #[serde(default)]
+    pub hidden_by_aerospace: Option<bool>,
+    #[serde(default)]
     pub is_xwayland: bool,
     #[serde(default)]
     pub wm_role: Option<String>,
@@ -400,6 +402,8 @@ pub struct KWinWindowWire {
     #[serde(default)]
     pub minimized: bool,
     #[serde(default)]
+    pub hidden_by_aerospace: Option<bool>,
+    #[serde(default)]
     pub is_xwayland: bool,
     #[serde(default)]
     pub activities: Vec<String>,
@@ -568,6 +572,8 @@ pub enum KWinBridgeEvent {
     },
     FocusApplied {
         focus_gen: u64,
+        // Only explicit null confirms desktop focus; omission is malformed.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
         internal_id: Option<String>,
     },
     CloseResult {

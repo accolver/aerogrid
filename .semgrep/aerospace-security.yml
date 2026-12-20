@@ -251,6 +251,7 @@ rules:
     message: >-
       Banned GNOME Shell / JS bridge pattern: never use `eval`/`Function`, never monkey-patch
       `Main.wm._minimizeWindow`, never call `global.context.get_backend()` (breaks GNOME 51),
+      use the GJS instance method `remaining.new_from_bytes(offset, length)` for short writes,
       and never make `disable()` async (AGENTS.md §4).
     metadata:
       category: security
@@ -266,6 +267,8 @@ rules:
       - pattern: Function(...)
       - pattern: Main.wm._minimizeWindow = ...
       - pattern: global.context.get_backend(...)
+      - pattern: $BYTES.get_bytes_section(...)
+      - pattern: GLib.Bytes.new_from_bytes(...)
       - pattern: |
           class $CLS {
             ...

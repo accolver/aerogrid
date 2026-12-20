@@ -1577,8 +1577,16 @@ impl DaemonBrain {
             PlatformEvent::BridgeReconnected {
                 monitors,
                 live_windows,
+                minimize_ownership_known,
                 at,
-            } => self.handle_bridge_reconnected(monitors, live_windows, at),
+            } => {
+                self.handle_bridge_reconnected(
+                    monitors,
+                    live_windows,
+                    minimize_ownership_known,
+                    at,
+                );
+            }
             PlatformEvent::MonitorTopologyChanged { epoch, monitors } => {
                 self.handle_monitor_topology_changed(epoch, monitors);
             }
@@ -1829,6 +1837,7 @@ impl DaemonBrain {
         &mut self,
         monitors: Vec<MonitorInfo>,
         live_windows: Vec<WindowCreationInfo>,
+        minimize_ownership_known: bool,
         at: SimInstant,
     ) {
         self.advance_now(at);
@@ -1924,7 +1933,29 @@ impl DaemonBrain {
                         .set_window_title_hydration(wk, TitleHydrationState::Hydrated);
                 }
                 let cur_placement = self.world.windows()[wk].placement();
-                if info.is_native_fullscreen
+                // A snapshot can predate an in-flight request; only a confirmed
+                // native minimize is positive evidence of completion.
+                if info.is_minimized
+                    && minimize_ownership_known
+                    && self.world.windows()[wk].is_pending_native_minimize()
+                {
+                    self.world.clear_pending_transition(wk);
+                }
+                if info.is_minimized
+                    && matches!(cur_placement, WindowPlacement::NativeMinimized { .. })
+                {
+                    continue;
+                }
+                if info.is_minimized && minimize_ownership_known {
+                    let _ = self.world.set_window_placement(
+                        wk,
+                        WindowPlacement::NativeMinimized {
+                            restore_to: restore_kind_for(cur_placement),
+                        },
+                        None,
+                        MruPolicy::PreservePosition,
+                    );
+                } else if info.is_native_fullscreen
                     && !matches!(cur_placement, WindowPlacement::NativeFullscreen { .. })
                 {
                     let cur_ws = self
@@ -2087,7 +2118,9 @@ impl DaemonBrain {
         } else {
             RestorePlacement::Tiling
         };
-        let placement = if info.is_native_fullscreen {
+        let wayland_minimized = info.is_minimized
+            && hide_method_for_profile(self.profile) == HideMethod::WaylandMinimize;
+        let placement = if info.is_native_fullscreen && !wayland_minimized {
             WindowPlacement::NativeFullscreen {
                 workspace: target_ws,
                 restore_to,
@@ -3138,6 +3171,20 @@ impl DaemonBrain {
         }
     }
 
+    fn confirm_focus(&mut self, focus_gen: u64, target: Option<PlatformWindowHandle>) {
+        // Gate the observation too: a late receipt must not mask a
+        // failed transfer or erase a newer native focus change.
+        if self.focus_fsm.expectation().is_some_and(|exp| {
+            exp.focus_gen == focus_gen
+                && exp.target == target
+                && exp.settled_until.is_none()
+                && self.now < exp.hard_deadline
+        }) {
+            self.last_observed_native_focus = target;
+            self.focus_fsm.on_focus_applied(focus_gen, self.now);
+        }
+    }
+
     fn record_x11_hide_failure(&mut self, handle: PlatformWindowHandle, kind: WalFailure) {
         if self.pending_x11_hides.contains_key(&handle) && self.enabled {
             let retry = match self.x11_wal_retries.get(&handle) {
@@ -3162,8 +3209,7 @@ impl DaemonBrain {
                     && self.mac_geometry_generation.get(&handle)
                         != Some(&(tx_gen, self.topology_epoch)) => {}
             ApplyOutcome::FocusApplied { focus_gen, target } => {
-                self.last_observed_native_focus = target;
-                self.focus_fsm.on_focus_applied(focus_gen, self.now);
+                self.confirm_focus(focus_gen, target);
             }
             ApplyOutcome::WindowGone { handle, .. } => {
                 // Ignore stale `WindowGone` if the window was already remapped to a new handle (`TDD.md §6.4`).
@@ -4785,6 +4831,27 @@ impl DaemonBrain {
         }
     }
 
+    fn arm_focus(
+        &mut self,
+        target: Option<PlatformWindowHandle>,
+        suppress: SmallVec<[PlatformWindowHandle; 8]>,
+    ) -> FocusOp {
+        self.focus_gen = self.focus_gen.saturating_add(1);
+        self.last_dispatched_focus = target;
+        if self.profile == TargetProfile::LinuxKde {
+            // Do not use an observation from before a hide/restore to
+            // suppress reconciliation of an unconfirmed KWin activation.
+            self.last_observed_native_focus = None;
+        }
+        self.focus_fsm
+            .arm_focus_plan(target, self.focus_gen, suppress, self.now);
+        FocusOp {
+            target,
+            focus_gen: self.focus_gen,
+            raise: true,
+        }
+    }
+
     fn emit_layout_plan_inner(&mut self, retry_hide: bool) {
         if !self.enabled {
             return;
@@ -4836,19 +4903,7 @@ impl DaemonBrain {
                 .iter()
                 .any(|op| self.pending_x11_shows.contains_key(&op.handle))
         {
-            self.focus_gen = self.focus_gen.saturating_add(1);
-            self.last_dispatched_focus = desired_focus;
-            self.focus_fsm.arm_focus_plan(
-                desired_focus,
-                self.focus_gen,
-                diff.suppress_focus_from_hiding.clone(),
-                self.now,
-            );
-            Some(FocusOp {
-                target: desired_focus,
-                focus_gen: self.focus_gen,
-                raise: true,
-            })
+            Some(self.arm_focus(desired_focus, diff.suppress_focus_from_hiding.clone()))
         } else {
             None
         };
