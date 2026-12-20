@@ -1176,6 +1176,20 @@ pub(crate) fn establish_lifetime(
     if let Some(existing) = read_lifetime(conn, atoms, win).ok()? {
         return Some(existing);
     }
+    replace_lifetime(conn, atoms, win, fresh)
+}
+
+/// Caller holds a server grab. The server-side replacement commits the
+/// handoff, even if the checked reply is lost. Require exact readback.
+pub(crate) fn replace_lifetime(
+    conn: &RustConnection,
+    atoms: &X11Atoms,
+    win: Window,
+    fresh: [u32; 4],
+) -> Option<[u32; 4]> {
+    if fresh == [0; 4] {
+        return None;
+    }
     conn.change_property32(
         PropMode::REPLACE,
         win,
@@ -1185,7 +1199,7 @@ pub(crate) fn establish_lifetime(
     )
     .ok()?
     .check()
-    .ok()?;
+    .ok();
     (read_lifetime(conn, atoms, win) == Ok(Some(fresh))).then_some(fresh)
 }
 

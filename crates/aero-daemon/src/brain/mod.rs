@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aero_classify::WindowDecision;
@@ -33,6 +34,7 @@ use aero_core::{
 };
 use aero_ipc::subscribe::SubscriberHub;
 use aero_ipc::{ClientRequest, ServerAnswer, ServerEvent};
+use aero_platform::backend::WalFailure;
 use aero_platform::{
     ApplyOutcome, BackendCapabilities, CommandToken, DesiredLayoutPlan, FocusOp, HideMethod,
     MonitorInfo, NativeWindowStateOp, PlatformBackend, PlatformError, PlatformEvent,
@@ -77,6 +79,7 @@ pub const CLICK_INTENT_GRACE_US: u64 = 250_000;
 /// Upper bound on queued Lane-2 transactions accepted from external EWMH pager/client messages
 /// (`AGENTS.md §5.2`, `v0.4.0 M1`).
 const MAX_EXTERNAL_LANE2_QUEUE: usize = 256;
+const MAX_X11_RETIREMENT_RETRIES: usize = 1024;
 
 /// Off-Brain async WAL handle-remap request serialized under `PlanCoordinator::stage_lock` (`C5`).
 #[derive(Debug, Clone)]
@@ -92,7 +95,8 @@ pub struct PendingWalRemap {
 /// Strictly FIFO coordinator operation emitted by the Brain in async mode (`H2`, `M1`).
 #[derive(Debug, Clone)]
 pub enum PendingCoordinatorOp {
-    ConfirmDestroy(crate::coordinator::DestroyReceipt),
+    ConfirmDestroy(crate::coordinator::RetirementReceipt),
+    RetireX11(crate::coordinator::RetirementReceipt, Arc<AtomicBool>),
     ConfirmShow(crate::coordinator::ShowReceipt),
     ExecutePlan(Box<DispatchedPlanPacket>),
     RemapHandle(PendingWalRemap),
@@ -108,6 +112,21 @@ pub enum PendingCoordinatorOp {
         monitors: Vec<WalMonitorEntry>,
         now_ms: u64,
     },
+}
+
+/// One possible release-only AX move. Never infer a move from pointer travel alone.
+#[derive(Clone, Copy)]
+struct MacMove {
+    window: WindowKey,
+    handle: PlatformWindowHandle,
+    generation: u64,
+    start: Rect,
+    press: Point,
+    alt: bool,
+    release: Option<(Point, SimInstant)>,
+    // Keep the original wait bound even when a newer frame replaces the drop geometry.
+    first_frame_at: Option<SimInstant>,
+    frame: Option<(Rect, SimInstant)>,
 }
 
 /// Pre-drag state captured on `EnterUserDrag` / `UserDragStarted` (`C1`, `C2`, `H1`).
@@ -195,7 +214,7 @@ pub enum TransactionOrigin {
         window_id: WindowId,
     },
     Internal,
-    InternalActivate(WindowId),
+    InternalActivate(WindowId, Option<[u32; 4]>),
 }
 
 /// Pending async RPC kind awaited by a suspended `ShellTransaction`.
@@ -348,7 +367,7 @@ impl ActiveTransaction {
             _ => String::new(),
         };
         let initial_frame = match queued.origin {
-            TransactionOrigin::InternalActivate(window_id) => {
+            TransactionOrigin::InternalActivate(window_id, _) => {
                 ShellFrame::ActivateWindow { window_id }
             }
             _ => ShellFrame::ExecShell {
@@ -397,6 +416,51 @@ pub(super) enum BgRpcKind {
     },
 }
 
+#[derive(Default)]
+struct X11Handoffs {
+    activations: BTreeMap<WindowId, [u32; 4]>,
+    deferred: BTreeSet<WindowId>,
+    retirements: VecDeque<X11Retirement>,
+    outstanding: BTreeMap<PlatformWindowHandle, usize>,
+    blocked_hides: BTreeMap<PlatformWindowHandle, [u32; 4]>,
+}
+
+struct X11Retirement {
+    handle: PlatformWindowHandle,
+    previous: [u32; 4],
+    pid: u32,
+    start: u64,
+    done: Arc<AtomicBool>,
+    deadline: SimInstant,
+    retries: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum X11Retry {
+    Scheduled(SimInstant),
+    Dispatched,
+    TimeoutScheduled(SimInstant),
+    FinalDispatched,
+    Exhausted,
+}
+
+impl X11Retry {
+    fn deadline(self) -> Option<SimInstant> {
+        match self {
+            Self::Scheduled(at) | Self::TimeoutScheduled(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    fn dispatched(&mut self) {
+        *self = match *self {
+            Self::Scheduled(_) => Self::Dispatched,
+            Self::TimeoutScheduled(_) => Self::FinalDispatched,
+            other => other,
+        };
+    }
+}
+
 struct MacPark {
     transfer_deadline: SimInstant,
     held: bool,
@@ -430,7 +494,7 @@ struct GnomeHideRetries {
     pending: BTreeMap<PlatformWindowHandle, PendingGnomeHide>,
     /// One automatic retry per uninterrupted intent. None means spent.
     deadlines: BTreeMap<PlatformWindowHandle, Option<SimInstant>>,
-    /// Geometry expiry can synthesize Applied even if an unhide was superseded.
+    /// Geometry settlement alone cannot prove an unhide ran.
     restore: BTreeMap<PlatformWindowHandle, u64>,
     /// A lifecycle fence also cancels Stage A of an unstarted mixed packet.
     resume_shows: bool,
@@ -474,6 +538,8 @@ pub struct DaemonBrain {
 
     pub(super) hidden_handles: BTreeSet<PlatformWindowHandle>,
     pub(super) last_dispatched_rects: BTreeMap<PlatformWindowHandle, Rect>,
+    /// Invalidate only on independent intent, never on a sibling's retry.
+    gnome_unobserved: BTreeSet<PlatformWindowHandle>,
     pub(super) last_dispatched_floating: BTreeMap<PlatformWindowHandle, bool>,
     pub(super) last_dispatched_focus: Option<PlatformWindowHandle>,
     pub(super) last_observed_native_focus: Option<PlatformWindowHandle>,
@@ -509,6 +575,7 @@ pub struct DaemonBrain {
     /// Monotonic timestamp of most recent `LeftMouseDown` for fast-click grace (`H4`).
     pub(super) last_left_mouse_down_at: Option<SimInstant>,
     option_press: Option<Point>,
+    mac_move: Option<MacMove>,
     last_native_drag_end: Option<SimInstant>,
     /// Monotonic timestamp of most recent `LeftMouseUp` to mask late `bg_geometry` samples (`H1`).
     pub(super) last_left_mouse_up_at: Option<SimInstant>,
@@ -522,8 +589,9 @@ pub struct DaemonBrain {
     /// Latest X11 hide generation and whether an earlier attempt might have run.
     pending_x11_hides: BTreeMap<PlatformWindowHandle, (u64, bool)>,
     x11_lifetimes: BTreeMap<PlatformWindowHandle, [u32; 4]>,
-    /// One automatic retry per uninterrupted hide intent. None means spent.
-    x11_wal_retries: BTreeMap<PlatformWindowHandle, Option<SimInstant>>,
+    x11_handoffs: X11Handoffs,
+    x11_wal_retries: BTreeMap<PlatformWindowHandle, X11Retry>,
+    last_x11_wal_failure: Option<(u64, u64, WalFailure)>,
     pending_x11_shows: BTreeMap<PlatformWindowHandle, (u64, u64)>,
     gnome_retries: GnomeHideRetries,
     /// Latest `plan_id` that touched each handle (gates `WalFailed` rollback against supersession).
@@ -547,7 +615,7 @@ pub struct DaemonBrain {
     pub(super) lane1_os_queue: VecDeque<PlatformEvent>,
     pub(super) lane2_tx_queue: VecDeque<QueuedTransaction>,
     pub(super) active_tx: Option<ActiveTransaction>,
-    pub(super) bg_geometry: BTreeMap<PlatformWindowHandle, (Rect, bool, SimInstant)>,
+    pub(super) bg_geometry: BTreeMap<PlatformWindowHandle, (Rect, bool, SimInstant, u64)>,
     pub(super) bg_pointer_moved: Option<(Point, PointerHit, SimInstant)>,
     pub(super) bg_titles: BTreeMap<PlatformWindowHandle, (String, SimInstant)>,
     pub(super) bg_full_refresh_epoch: Option<u64>,
@@ -588,11 +656,7 @@ impl DaemonBrain {
         let focused = &world.workspaces()[world.global_focus().workspace];
         let initial_ws = focused.name.clone();
         let initial_mon = world.monitors()[focused.monitor()].info.id.clone();
-        let initial_mode = if cfg.config.modes.contains_key("main") {
-            Some("main".to_owned())
-        } else {
-            cfg.config.modes.keys().next().cloned()
-        };
+        let initial_mode = Self::initial_mode(&cfg.config);
 
         let mut brain = Self {
             world,
@@ -623,6 +687,7 @@ impl DaemonBrain {
             next_cmd_token: 1,
             hidden_handles: BTreeSet::new(),
             last_dispatched_rects: BTreeMap::new(),
+            gnome_unobserved: BTreeSet::new(),
             last_dispatched_floating: BTreeMap::new(),
             last_dispatched_focus: None,
             last_observed_native_focus: None,
@@ -643,6 +708,7 @@ impl DaemonBrain {
             left_mouse_down: false,
             last_left_mouse_down_at: None,
             option_press: None,
+            mac_move: None,
             last_native_drag_end: None,
             last_left_mouse_up_at: None,
             last_tray_state: None,
@@ -650,7 +716,9 @@ impl DaemonBrain {
             plan_hidden_handles: BTreeMap::new(),
             pending_x11_hides: BTreeMap::new(),
             x11_lifetimes: BTreeMap::new(),
+            x11_handoffs: X11Handoffs::default(),
             x11_wal_retries: BTreeMap::new(),
+            last_x11_wal_failure: None,
             pending_x11_shows: BTreeMap::new(),
             gnome_retries: GnomeHideRetries::default(),
             handle_last_plan_id: BTreeMap::new(),
@@ -682,6 +750,14 @@ impl DaemonBrain {
         brain.sync_tray_state();
         brain.sync_ewmh_desktops();
         brain
+    }
+
+    fn initial_mode(config: &SynthesizedConfig) -> Option<String> {
+        if config.modes.contains_key("main") {
+            Some("main".to_owned())
+        } else {
+            config.modes.keys().next().cloned()
+        }
     }
 
     // --- Read-only inspection getters (used by tests & runtime) ---
@@ -761,7 +837,9 @@ impl DaemonBrain {
     /// or post-unlock tombstone settle grace) so `run_actor_loop` sweeps them reliably (`TDD.md §6.3`).
     #[must_use]
     pub fn has_pending_deadlines(&self) -> bool {
-        self.active_tx.is_some()
+        self.mac_move.is_some_and(|m| m.frame.is_some())
+            || self.active_tx.is_some()
+            || !self.x11_handoffs.retirements.is_empty()
             || self.focus_fsm.expectation().is_some()
             || (self.experimental_minimize && self.mac_parks.values().any(|p| p.held))
             || self.geometry_fsm.has_active_deadlines()
@@ -770,7 +848,11 @@ impl DaemonBrain {
                 && (self.gnome_retries.refresh_deadline.is_some()
                     || self.gnome_retries.deadlines.values().any(Option::is_some)))
             || self.unlock_prune_deadline.is_some()
-            || (!self.world.is_lock_frozen() && self.x11_wal_retries.values().any(Option::is_some))
+            || (!self.world.is_lock_frozen()
+                && self
+                    .x11_wal_retries
+                    .values()
+                    .any(|r| r.deadline().is_some()))
     }
 
     fn async_gnome(&self) -> bool {
@@ -1035,7 +1117,18 @@ impl DaemonBrain {
             .map(|w| w.name.as_str().to_owned())
             .collect();
         workspaces.sort();
+        let mut visible_workspaces = Vec::new();
+        if self.profile == TargetProfile::MacOs {
+            for &key in self.world.monitor_order() {
+                let monitor = &self.world.monitors()[key];
+                if !monitor.is_virtual_fallback {
+                    let name = &self.world.workspaces()[monitor.visible_workspace()].name;
+                    visible_workspaces.push((monitor.info.id.clone(), name.as_str().to_owned()));
+                }
+            }
+        }
         let next = TrayMenuState {
+            visible_workspaces,
             active_workspace,
             active_mode: self.active_mode.clone(),
             enabled: self.enabled,
@@ -1141,7 +1234,8 @@ impl DaemonBrain {
                 left_mouse_down,
                 at,
             } => {
-                self.bg_geometry.insert(handle, (rect, left_mouse_down, at));
+                self.bg_geometry
+                    .insert(handle, (rect, left_mouse_down, at, self.tx_gen));
             }
             PlatformEvent::PointerMoved { point, hit, at } => {
                 self.bg_pointer_moved = Some((point, hit, at));
@@ -1302,7 +1396,7 @@ impl DaemonBrain {
         {
             // Eligible GNOME retries already contribute a hide to the diff.
             // A blocked retry alone must not renew unrelated pending hides.
-            self.emit_layout_plan();
+            self.emit_layout_plan_inner(false);
             // Spend even if a pending native transition prevented dispatch.
             for deadline in self.gnome_retries.deadlines.values_mut() {
                 if deadline.is_some_and(|at| self.now >= at) {
@@ -1312,9 +1406,23 @@ impl DaemonBrain {
         }
     }
 
+    fn expire_mac_move(&mut self) {
+        if self
+            .mac_move
+            .and_then(|m| m.first_frame_at)
+            .is_some_and(|at| self.now.0.saturating_sub(at.0) > CLICK_INTENT_GRACE_US)
+        {
+            self.flush_mac_frame();
+            self.mac_move = None;
+            self.left_mouse_down = false;
+            self.option_press = None;
+        }
+    }
+
     /// Sweeps RPC deadlines (`1.5 s`), `PendingTransition` expirations, and Echo FSM deadlines.
     pub fn expire_deadlines(&mut self, now: SimInstant) {
         self.advance_now(now);
+        self.expire_mac_move();
 
         // 1. Suspended Lane-2 RPC deadline (`1.5 s`).
         let timed_out_rpc = self
@@ -1358,7 +1466,7 @@ impl DaemonBrain {
                 if let Some(handle) = self.world.windows()[wk].platform_handle() {
                     if self.last_observed_native_focus != Some(handle) {
                         self.last_dispatched_focus = None;
-                        self.emit_layout_plan();
+                        self.emit_layout_plan_inner(false);
                     }
                 }
             }
@@ -1378,24 +1486,28 @@ impl DaemonBrain {
         }
 
         self.expire_gnome_wal_retries();
+        let released = self.retry_x11_retirements();
 
         // A storage fault must not need a second user command to converge.
         if !self.world.is_lock_frozen()
-            && self
-                .x11_wal_retries
-                .values()
-                .flatten()
-                .any(|&at| self.now >= at)
+            && (released
+                || self
+                    .x11_wal_retries
+                    .values()
+                    .filter_map(|r| r.deadline())
+                    .any(|at| self.now >= at))
         {
-            for deadline in self.x11_wal_retries.values_mut() {
-                if deadline.is_some_and(|at| self.now >= at) {
-                    *deadline = None;
-                }
-            }
             self.emit_layout_plan_inner(true);
+            // A no-longer-eligible window must not keep the idle sweep armed.
+            self.x11_wal_retries
+                .retain(|_, r| r.deadline().is_none_or(|at| at > self.now));
         }
         // 4. Geometry Echo FSM deadline sweep (`Applying` retries & `Clamped` breaker).
-        let geo_effects = self.geometry_fsm.expire_deadlines(self.now);
+        let geo_effects = self
+            .geometry_fsm
+            .expire_configures(self.now, self.async_gnome());
+        self.gnome_unobserved
+            .extend(geo_effects.exhausted_unobserved);
         for (handle, min_size) in geo_effects.newly_clamped {
             if let Some(wk) = self.world.window_by_handle(handle) {
                 self.world
@@ -1417,7 +1529,7 @@ impl DaemonBrain {
             for handle in geo_effects.retry_handles {
                 let _ = self.last_dispatched_rects.remove(&handle);
             }
-            self.emit_layout_plan();
+            self.emit_layout_plan_inner(false);
         }
     }
 
@@ -1629,6 +1741,14 @@ impl DaemonBrain {
             PlatformEvent::WindowCreated { info, at } => {
                 self.advance_now(at);
                 self.handle_window_created(info, at);
+            }
+            PlatformEvent::X11Minimized {
+                handle,
+                previous,
+                lifetime,
+                at,
+            } => {
+                self.handle_x11_minimized(handle, previous, lifetime, at);
             }
             PlatformEvent::X11WindowDestroyed {
                 handle,
@@ -2075,6 +2195,7 @@ impl DaemonBrain {
         self.gnome_retries.pending.clear();
         self.gnome_retries.deadlines.clear();
         self.gnome_retries.restore.clear();
+        self.gnome_unobserved.clear();
         if self.enabled {
             // Hello invalidated the old show generation. Carry only fresh
             // positive ownership into the first visible solve after thaw.
@@ -2426,6 +2547,7 @@ impl DaemonBrain {
             && self.gnome_retry_frozen()
             && self.tracks_gnome_hide(handle);
         self.forget_gnome_intent(handle);
+        self.x11_handoffs.blocked_hides.remove(&handle);
         self.x11_wal_retries.remove(&handle);
         self.mac_parks.remove(&handle);
         self.pending_x11_hides.remove(&handle);
@@ -2464,6 +2586,116 @@ impl DaemonBrain {
         }
     }
 
+    fn handle_x11_minimized(
+        &mut self,
+        handle: PlatformWindowHandle,
+        previous: [u32; 4],
+        lifetime: [u32; 4],
+        at: SimInstant,
+    ) {
+        if lifetime == previous
+            || lifetime == [0; 4]
+            || previous == [0; 4]
+            || self.x11_lifetimes.get(&handle) != Some(&previous)
+        {
+            return;
+        }
+        self.advance_now(at);
+        self.x11_lifetimes.insert(handle, lifetime);
+        let Some(wk) = self.world.window_by_handle(handle) else {
+            return;
+        };
+        let win = &self.world.windows()[wk];
+        let retirement = X11Retirement {
+            handle,
+            previous,
+            pid: win.pid,
+            start: win.process_start_time,
+            done: Arc::default(),
+            deadline: self.now.plus_millis(100),
+            retries: 0,
+        };
+        self.cancel_x11_activation(win.id);
+        self.dispatch_x11_retirement(&retirement);
+        if self.x11_handoffs.retirements.len() < MAX_X11_RETIREMENT_RETRIES
+            && !retirement.done.load(Ordering::Acquire)
+        {
+            *self.x11_handoffs.outstanding.entry(handle).or_default() += 1;
+            self.x11_handoffs.retirements.push_back(retirement);
+        }
+        self.hidden_handles.remove(&handle);
+        self.handle_last_plan_id.remove(&handle);
+        self.forget_non_corner(handle);
+        self.handle_window_state_changed(handle, None, Some(true), None);
+    }
+
+    fn dispatch_x11_retirement(&mut self, r: &X11Retirement) {
+        self.wal_seq = self.wal_seq.saturating_add(1);
+        let receipt = crate::coordinator::RetirementReceipt {
+            lifetime: Some(r.previous),
+            handle: r.handle,
+            pid: r.pid,
+            start: r.start,
+            wal_seq: self.wal_seq,
+            monitors: self.wal_monitor_entries(),
+            now_ms: self.now.0 / 1000,
+        };
+        if self.sync_plan_execution {
+            self.coordinator.retire(receipt, Some(&r.done));
+        } else {
+            self.pending_coordinator_ops
+                .push_back(PendingCoordinatorOp::RetireX11(
+                    receipt,
+                    Arc::clone(&r.done),
+                ));
+        }
+    }
+
+    fn retry_x11_retirements(&mut self) -> bool {
+        // Bound per-turn work even when a stalled coordinator drops a whole burst.
+        for _ in 0..self.x11_handoffs.retirements.len().min(16) {
+            let Some(mut retry) = self.x11_handoffs.retirements.pop_front() else {
+                break;
+            };
+            if retry.retries < 2
+                && retry.deadline <= self.now
+                && !retry.done.load(Ordering::Acquire)
+            {
+                self.dispatch_x11_retirement(&retry);
+                retry.retries += 1;
+                retry.deadline = self.now.plus_millis(500);
+            }
+            // No new worker can acquire this receipt after the final dispatch.
+            // Losing the last worker releases only the scheduling hold, never
+            // the journal entry: the ordinary WAL gate still checks identity.
+            let finished = retry.retries == 2 && Arc::strong_count(&retry.done) == 1;
+            if !retry.done.load(Ordering::Acquire) && !finished {
+                self.x11_handoffs.retirements.push_back(retry);
+                continue;
+            }
+            let counts = &mut self.x11_handoffs.outstanding;
+            if let Some(count) = counts.get_mut(&retry.handle) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&retry.handle);
+                }
+            }
+        }
+        if self.world.is_lock_frozen() {
+            return false;
+        }
+        let mut released = false;
+        self.x11_handoffs.blocked_hides.retain(|handle, token| {
+            if self.x11_lifetimes.get(handle) != Some(token) {
+                return false;
+            }
+            let waiting = self.x11_handoffs.outstanding.contains_key(handle);
+            released |= !waiting;
+            waiting
+        });
+        released
+    }
+
     fn confirm_managed_destroy(&mut self, handle: PlatformWindowHandle) {
         if !matches!(self.profile, TargetProfile::MacOs | TargetProfile::LinuxX11) {
             return;
@@ -2473,7 +2705,7 @@ impl DaemonBrain {
         };
         let win = &self.world.windows()[wk];
         self.wal_seq = self.wal_seq.saturating_add(1);
-        let receipt = crate::coordinator::DestroyReceipt {
+        let receipt = crate::coordinator::RetirementReceipt {
             lifetime: self.x11_lifetimes.get(&handle).copied(),
             handle,
             pid: win.pid,
@@ -2491,6 +2723,12 @@ impl DaemonBrain {
     }
 
     fn handle_window_destroyed(&mut self, handle: PlatformWindowHandle) {
+        if self.profile == TargetProfile::LinuxX11 {
+            if let Some(wk) = self.world.window_by_handle(handle) {
+                let id = self.world.windows()[wk].id;
+                self.cancel_x11_activation(id);
+            }
+        }
         self.remove_handle_bookkeeping(handle, false);
         if self.world.on_window_disappeared(handle) {
             self.emit_layout_plan();
@@ -2553,6 +2791,10 @@ impl DaemonBrain {
         }
         if self.xwayland_handles.remove(&old_handle) {
             self.xwayland_handles.insert(new_handle);
+        }
+        self.gnome_unobserved.remove(&new_handle);
+        if self.gnome_unobserved.remove(&old_handle) {
+            self.gnome_unobserved.insert(new_handle);
         }
         if let Some(rect) = self.last_dispatched_rects.remove(&old_handle) {
             self.last_dispatched_rects.insert(new_handle, rect);
@@ -2683,6 +2925,10 @@ impl DaemonBrain {
             .should_absorb_os_focus(handle, effective_click, at)
         {
             return;
+        }
+        if self.mac_move.is_some_and(|m| Some(m.handle) != handle) {
+            self.flush_mac_frame();
+            self.mac_move = None;
         }
         let released = self.geometry_fsm.release_user_manipulating_except(handle);
         if !released.is_empty() {
@@ -2968,12 +3214,125 @@ impl DaemonBrain {
         }
     }
 
+    fn mac_press(&self, press: Point, alt: bool) -> Option<MacMove> {
+        if self.profile != TargetProfile::MacOs || self.active_tx.is_some() {
+            return None;
+        }
+        let window = self.world.global_focus().window?;
+        let win = &self.world.windows()[window];
+        let handle = win.platform_handle()?;
+        let start = self
+            .geometry_fsm
+            .clamped_observed_rect(handle)
+            .or(win.last_physical_rect)?;
+        (self.can_drag(window)
+            && matches!(win.placement(), WindowPlacement::Tiling { .. })
+            && start.contains_point(press)
+            && !self.hidden_handles.contains(&handle))
+        .then_some(MacMove {
+            window,
+            handle,
+            start,
+            press,
+            alt,
+            generation: self.tx_gen,
+            release: None,
+            first_frame_at: None,
+            frame: None,
+        })
+    }
+
+    fn flush_mac_frame(&mut self) {
+        if let Some(m) = &mut self.mac_move {
+            if let Some((frame, at)) = m.frame.take() {
+                if self.world.window_by_handle(m.handle) == Some(m.window)
+                    && m.generation == self.tx_gen
+                {
+                    self.bg_geometry
+                        .entry(m.handle)
+                        .or_insert((frame, false, at, m.generation));
+                }
+            }
+        }
+    }
+
+    fn observe_mac_move(
+        &mut self,
+        handle: PlatformWindowHandle,
+        rect: Rect,
+        at: SimInstant,
+    ) -> bool {
+        let Some(mut m) = self.mac_move else {
+            return false;
+        };
+        if m.handle != handle || self.last_left_mouse_down_at.is_none_or(|down| at < down) {
+            return false;
+        }
+        if self.active_user_drag.is_some()
+            || self.world.global_focus().window != Some(m.window)
+            || self.world.window_by_handle(handle) != Some(m.window)
+            || m.generation != self.tx_gen
+            || !self.can_drag(m.window)
+            || self.hidden_handles.contains(&handle)
+            || rect.width != m.start.width
+            || rect.height != m.start.height
+        {
+            self.mac_move = None;
+            return false;
+        }
+        let dx = rect.x.saturating_sub(m.start.x);
+        let dy = rect.y.saturating_sub(m.start.y);
+        if m.frame.is_some_and(|(_, previous)| at < previous) {
+            return true;
+        }
+        if dx.unsigned_abs().max(dy.unsigned_abs()) < 5 {
+            if m.frame.is_some() {
+                self.mac_move = None;
+            }
+            return false;
+        }
+        // Lane 1 may deliver a late release before the next deadline sweep.
+        let first = *m.first_frame_at.get_or_insert(at);
+        if self.now.0.saturating_sub(first.0) > CLICK_INTENT_GRACE_US {
+            self.mac_move = None;
+            self.option_press = None;
+            return false;
+        }
+        let Some((point, up)) = m.release else {
+            m.frame = Some((rect, at));
+            self.mac_move = Some(m);
+            return true;
+        };
+        self.mac_move = None;
+        if up.0.abs_diff(at.0) > CLICK_INTENT_GRACE_US
+            || self.now.0.saturating_sub(up.0) > CLICK_INTENT_GRACE_US
+            || point.x.saturating_sub(m.press.x).abs_diff(dx) > 4
+            || point.y.saturating_sub(m.press.y).abs_diff(dy) > 4
+        {
+            return false;
+        }
+        let tol = self.tolerance_for_handle(Some(handle));
+        if !matches!(
+            self.geometry_fsm
+                .on_geometry_observed(handle, rect, true, true, tol, at),
+            GeometryObservationAction::EnterUserDrag
+        ) {
+            return false;
+        }
+        self.option_press = m.alt.then_some(m.press);
+        self.begin_user_drag_tracking(handle, Some(rect), Some(m.start));
+        let _ = self.geometry_fsm.finish_user_manipulating(handle, rect);
+        self.commit_user_drag(handle, rect, Some(point));
+        true
+    }
+
     fn handle_left_mouse_down(&mut self, point: Point, alt: bool, at: SimInstant) {
         if self.last_left_mouse_down_at.is_some_and(|last| last > at)
             || self.last_left_mouse_up_at.is_some_and(|last| last > at)
         {
             return;
         }
+        self.flush_mac_frame();
         // A fresh press supersedes a gesture whose release was lost.
         self.abort_active_user_drag();
         self.option_press =
@@ -2982,6 +3341,7 @@ impl DaemonBrain {
         self.last_pointer_pos = Some(point);
         self.left_mouse_down = true;
         self.last_left_mouse_down_at = Some(at);
+        self.mac_move = self.mac_press(point, alt);
     }
 
     fn handle_left_mouse_up(&mut self, point: Point, at: SimInstant) {
@@ -3002,14 +3362,14 @@ impl DaemonBrain {
                 if self
                     .bg_geometry
                     .get(&fh)
-                    .is_some_and(|&(_, down, observed)| {
+                    .is_some_and(|&(_, down, observed, _)| {
                         down && observed <= at
                             && self
                                 .last_left_mouse_down_at
                                 .is_none_or(|press| observed >= press)
                     })
                 {
-                    if let Some((rect, _down, obs_at)) = self.bg_geometry.remove(&fh) {
+                    if let Some((rect, _down, obs_at, _)) = self.bg_geometry.remove(&fh) {
                         self.advance_now(obs_at);
                         let tol = self.tolerance_for_handle(Some(fh));
                         let baseline = self.geometry_fsm.clamped_observed_rect(fh);
@@ -3027,11 +3387,11 @@ impl DaemonBrain {
 
         // Flush any queued `bg_geometry` for the actively dragged window first (`C1`).
         if let Some(drag_handle) = self.active_user_drag.as_ref().map(|d| d.handle) {
-            if let Some((rect, _down, obs_at)) = self
+            if let Some((rect, _down, obs_at, _)) = self
                 .bg_geometry
                 .get(&drag_handle)
                 .copied()
-                .filter(|(_, _, obs)| *obs <= at)
+                .filter(|(_, _, obs, _)| *obs <= at)
             {
                 self.bg_geometry.remove(&drag_handle);
                 self.advance_now(obs_at);
@@ -3055,6 +3415,18 @@ impl DaemonBrain {
             return;
         }
 
+        if let Some(m) = &mut self.mac_move {
+            if m.release.is_none()
+                && m.generation == self.tx_gen
+                && m.press.x.abs_diff(point.x).max(m.press.y.abs_diff(point.y)) >= 5
+            {
+                m.release = Some((point, at));
+                self.flush_mac_frame();
+                return;
+            }
+            self.flush_mac_frame();
+            self.mac_move = None;
+        }
         // Empty-monitor desktop click (`GlobalObserver.swift:65-70`, Review #2 `H4`): clicking
         // inside an inactive monitor's `work_area` where no managed window lies activates that
         // monitor's `visible_workspace`.
@@ -3202,11 +3574,18 @@ impl DaemonBrain {
         });
     }
 
+    fn cancel_x11_activation(&mut self, id: WindowId) {
+        self.x11_handoffs.activations.remove(&id);
+        self.x11_handoffs.deferred.remove(&id);
+    }
+
     fn handle_external_activate_window(&mut self, handle: PlatformWindowHandle) {
         if !self.enabled
             || self.read_only_daemon
             || self.world.is_lock_frozen()
-            || self.lane2_tx_queue.len() >= MAX_EXTERNAL_LANE2_QUEUE
+            || self.shutdown_requested
+            || (self.lane2_tx_queue.len() >= MAX_EXTERNAL_LANE2_QUEUE
+                && !self.x11_lifetimes.contains_key(&handle))
         {
             return;
         }
@@ -3214,8 +3593,22 @@ impl DaemonBrain {
             return;
         };
         let wid = self.world.windows()[wk].id;
+        let lifetime = self.x11_lifetimes.get(&handle).copied();
+        if let Some(epoch) = lifetime {
+            if self.x11_handoffs.activations.insert(wid, epoch) == Some(epoch) {
+                return;
+            }
+            if self.lane2_tx_queue.len() >= MAX_EXTERNAL_LANE2_QUEUE {
+                self.x11_handoffs.deferred.insert(wid);
+                return;
+            }
+        }
+        self.queue_activation(wid, lifetime);
+    }
+
+    fn queue_activation(&mut self, wid: WindowId, lifetime: Option<[u32; 4]>) {
         self.lane2_tx_queue.push_back(QueuedTransaction {
-            origin: TransactionOrigin::InternalActivate(wid),
+            origin: TransactionOrigin::InternalActivate(wid, lifetime),
             shell: Shell::Empty,
             anchor_window: Some(wid),
             anchor_workspace: None,
@@ -3303,6 +3696,19 @@ impl DaemonBrain {
         }
     }
 
+    fn record_x11_hide_failure(&mut self, handle: PlatformWindowHandle, kind: WalFailure) {
+        if self.pending_x11_hides.contains_key(&handle) && self.enabled {
+            let retry = match self.x11_wal_retries.get(&handle) {
+                None => X11Retry::Scheduled(self.now.plus_millis(100)),
+                Some(X11Retry::Dispatched) if kind == WalFailure::Deadline => {
+                    X11Retry::TimeoutScheduled(self.now.plus_millis(500))
+                }
+                _ => X11Retry::Exhausted,
+            };
+            self.x11_wal_retries.insert(handle, retry);
+        }
+    }
+
     fn reduce_apply_outcome(&mut self, outcome: ApplyOutcome, at: SimInstant) {
         self.confirm_corner_show(&outcome);
         match outcome {
@@ -3342,6 +3748,7 @@ impl DaemonBrain {
                 }
             }
             ApplyOutcome::WalFailed {
+                kind,
                 plan_id,
                 wal_seq,
                 reason,
@@ -3351,15 +3758,14 @@ impl DaemonBrain {
                     "WAL commit failed (plan={plan_id}, wal_seq={wal_seq}): {reason}"
                 ));
                 let mut release = false;
+                if self.profile == TargetProfile::LinuxX11 {
+                    self.last_x11_wal_failure = Some((plan_id, wal_seq, kind));
+                }
                 if let Some(aborted_hides) = self.plan_hidden_handles.remove(&plan_id) {
                     for h in aborted_hides {
                         // Only roll back handles not already superseded by a newer plan!
                         if self.handle_last_plan_id.get(&h).copied() == Some(plan_id) {
-                            if self.pending_x11_hides.contains_key(&h) && self.enabled {
-                                self.x11_wal_retries
-                                    .entry(h)
-                                    .or_insert_with(|| Some(self.now.saturating_add_us(100_000)));
-                            }
+                            self.record_x11_hide_failure(h, kind);
                             if self
                                 .pending_x11_hides
                                 .get(&h)
@@ -3407,6 +3813,7 @@ impl DaemonBrain {
 
     fn forget_gnome_intent(&mut self, handle: PlatformWindowHandle) {
         if self.async_gnome() {
+            self.gnome_unobserved.remove(&handle);
             self.gnome_retries.obligations.remove(&handle);
             self.interrupt_gnome_hides(Some(handle));
             self.handle_last_plan_id.remove(&handle);
@@ -3529,19 +3936,33 @@ impl DaemonBrain {
             GeometryOutcomeAction::NeedsRetry => {
                 if let Some(h) = outcome_handle(other) {
                     let _ = self.last_dispatched_rects.remove(&h);
-                    self.emit_layout_plan();
+                    self.emit_layout_plan_inner(false);
                 }
             }
             GeometryOutcomeAction::None => {}
         }
     }
 
+    // A Lane 1 mismatch may dispatch a retry before this sample drains.
+    // Fence only the superseded handle, not unrelated plan generations.
+    fn superseded_geometry(&self, handle: PlatformWindowHandle, queued_gen: u64) -> bool {
+        self.async_gnome()
+            && matches!(
+                self.geometry_fsm.state(handle),
+                Some(crate::echo::GeometryState::Applying { expected_gen, .. })
+                    if *expected_gen > queued_gen
+            )
+    }
+
     fn drain_background(&mut self) -> bool {
         let mut did_work = false;
         let geom_items: Vec<_> = std::mem::take(&mut self.bg_geometry).into_iter().collect();
-        for (handle, (rect, left_mouse_down, at)) in geom_items {
+        for (handle, (rect, left_mouse_down, at, queued_gen)) in geom_items {
             did_work = true;
             self.advance_now(at);
+            if self.superseded_geometry(handle, queued_gen) {
+                continue;
+            }
             // A compositor can report button-up geometry before its authoritative
             // grab-end (including cancellation). Only that end can commit the move.
             if self
@@ -3553,6 +3974,9 @@ impl DaemonBrain {
                     .last_left_mouse_down_at
                     .is_some_and(|press| at < press && left_mouse_down)
             {
+                continue;
+            }
+            if !left_mouse_down && self.observe_mac_move(handle, rect, at) {
                 continue;
             }
             if !left_mouse_down {
@@ -3710,6 +4134,7 @@ impl DaemonBrain {
     }
 
     pub(super) fn abort_active_user_drag(&mut self) {
+        self.mac_move = None;
         self.option_press = None;
         self.left_mouse_down = false;
         if let Some(drag) = self.active_user_drag.take() {
@@ -3802,6 +4227,7 @@ impl DaemonBrain {
                 .finish_user_manipulating(handle, observed_rect.unwrap_or_default());
             return;
         }
+        self.mac_move = None;
         self.world.set_window_user_manipulating(wk, true);
         self.pending_x11_shows.remove(&handle);
         if self
@@ -3983,9 +4409,22 @@ impl DaemonBrain {
     fn drive_lane2(&mut self) {
         loop {
             if self.active_tx.is_none() {
+                if self.lane2_tx_queue.len() < MAX_EXTERNAL_LANE2_QUEUE {
+                    if let Some(id) = self.x11_handoffs.deferred.pop_first() {
+                        if let Some(&epoch) = self.x11_handoffs.activations.get(&id) {
+                            self.queue_activation(id, Some(epoch));
+                        }
+                    }
+                }
                 let Some(next) = self.lane2_tx_queue.pop_front() else {
                     break;
                 };
+                if let TransactionOrigin::InternalActivate(id, Some(epoch)) = next.origin {
+                    if self.x11_handoffs.activations.get(&id) != Some(&epoch) {
+                        continue;
+                    }
+                    self.x11_handoffs.activations.remove(&id);
+                }
                 self.active_tx = Some(ActiveTransaction::new(next));
             }
 
@@ -4020,7 +4459,7 @@ impl DaemonBrain {
         }
 
         // Transaction finished: flush final layout plan, publish diff events, and reply!
-        self.emit_layout_plan();
+        self.emit_layout_plan_inner(false);
         self.publish_state_diff_events();
         if let TransactionOrigin::Ipc { request_id, .. } = tx.origin {
             let answer = ServerAnswer {
@@ -4140,7 +4579,11 @@ impl DaemonBrain {
         tx: &mut ActiveTransaction,
         window_id: WindowId,
     ) -> FrameStepControl {
-        if !self.enabled || self.read_only_daemon {
+        if !self.enabled
+            || self.read_only_daemon
+            || self.world.is_lock_frozen()
+            || self.shutdown_requested
+        {
             return FrameStepControl::Continue;
         }
         let Some(wk) = self.world.window_by_id(window_id) else {
@@ -4158,6 +4601,11 @@ impl DaemonBrain {
                 let target_ws = self.world.global_focus().workspace;
                 let placement = restored_placement_for(&self.world, wk, target_ws);
                 if let Some(h) = live_handle {
+                    // The client is still unmapped. Arm the ordinary pending
+                    // show path so even a focus-only successor carries Stage A.
+                    if self.x11_lifetimes.contains_key(&h) {
+                        self.hidden_handles.insert(h);
+                    }
                     self.last_dispatched_rects.remove(&h);
                     self.last_dispatched_floating.remove(&h);
                     self.geometry_fsm.remove_handle(h);
@@ -4382,7 +4830,7 @@ impl DaemonBrain {
                 pid_hint,
             } => {
                 // Flush accumulated layout diff BEFORE suspending (`TDD.md §6.2.2`).
-                self.emit_layout_plan();
+                self.emit_layout_plan_inner(false);
                 self.publish_state_diff_events();
                 tx.suspended = Some(SuspendedRpc {
                     token,
@@ -4567,6 +5015,9 @@ impl DaemonBrain {
                 }
                 if let Some(st) = self.geometry_fsm.state(handle) {
                     let _ = write!(out, "\ngeometry_fsm: {st:?}");
+                }
+                if self.profile == TargetProfile::LinuxX11 {
+                    self.append_x11_debug(handle, &mut out);
                 }
                 record_cmd_output(tx, 0, &out, "");
             }
@@ -4840,7 +5291,16 @@ impl DaemonBrain {
         self.world.clear_pending_transition(window_key);
         match result {
             Ok(RpcPayload::NativeWindowStateApplied { changed, active }) => {
-                self.reconcile_native_window_placement(window_key, handle, op, active);
+                // Marked X11 minimizes are reduced by their causal handoff, even
+                // when the RPC timed out. No late RPC may undo that handoff.
+                if !self.x11_lifetimes.contains_key(&handle)
+                    || (!matches!(op, NativeWindowStateOp::Minimize)
+                        && self.world.windows().get(window_key).is_some_and(|win| {
+                            !matches!(win.placement(), WindowPlacement::NativeMinimized { .. })
+                        }))
+                {
+                    self.reconcile_native_window_placement(window_key, handle, op, active);
+                }
                 if !changed && fail_if_noop {
                     record_cmd_output(
                         tx,
@@ -4885,7 +5345,23 @@ impl DaemonBrain {
     // --- Layout Plan Builder & Staging (`TDD.md §6.2.3, §6.3`) ---
 
     pub(super) fn emit_layout_plan(&mut self) {
+        self.invalidate_unobserved_moves();
         self.emit_layout_plan_inner(false);
+    }
+
+    fn invalidate_unobserved_moves(&mut self) {
+        // An automatic retry solves the whole desktop. Consuming exhausted
+        // siblings there could keep two silent clients retrying forever.
+        for handle in std::mem::take(&mut self.gnome_unobserved) {
+            if matches!(
+                self.geometry_fsm.state(handle),
+                Some(crate::echo::GeometryState::Idle {
+                    last_expected_rect: None
+                })
+            ) {
+                self.last_dispatched_rects.remove(&handle);
+            }
+        }
     }
 
     fn emit_layout_plan_inner(&mut self, retry_hide: bool) {
@@ -4923,7 +5399,7 @@ impl DaemonBrain {
                 diff.hides.push(op);
                 diff.recovery_entries.push(entry);
             }
-            self.carry_x11_hides(&mut diff, tx_gen);
+            self.carry_x11_hides(&mut diff, tx_gen, retry_hide);
             for (request, op) in diff.retry_shows {
                 if request.is_none_or(|req| self.geometry_fsm.prepare_set_frame(req)) {
                     diff.show_and_move.push(op);
@@ -4995,16 +5471,53 @@ impl DaemonBrain {
         self.dispatch_built_plan(plan, diff.gnome_shows);
     }
 
-    fn carry_x11_hides(&mut self, diff: &mut LayoutDiffBatch, tx_gen: u64) {
-        for &handle in self.pending_x11_hides.keys() {
-            if self.world.is_lock_frozen() && self.x11_wal_retries.contains_key(&handle) {
+    fn append_x11_debug(&self, handle: PlatformWindowHandle, out: &mut String) {
+        let _ = write!(
+            out,
+            "\nx11_plan: {:?} pending_hide={:?} retry={:?}",
+            self.handle_last_plan_id.get(&handle),
+            self.pending_x11_hides.get(&handle),
+            self.x11_wal_retries.get(&handle)
+        );
+        if let Some((plan, seq, kind)) = self.last_x11_wal_failure {
+            let _ = write!(
+                out,
+                "\nx11_last_wal_error: plan={plan} seq={seq} failure={kind:?}"
+            );
+        }
+    }
+
+    fn defer_x11_hide(&self, handle: PlatformWindowHandle, timer: bool) -> bool {
+        let Some(retry) = self.x11_wal_retries.get(&handle) else {
+            return false;
+        };
+        // Exhaustion stops automatic retries, not independently required plans.
+        self.world.is_lock_frozen()
+            || (timer
+                && (matches!(retry, X11Retry::Exhausted)
+                    || retry.deadline().is_some_and(|at| self.now < at)))
+    }
+
+    fn carry_x11_hides(&mut self, diff: &mut LayoutDiffBatch, tx_gen: u64, timer: bool) {
+        // Failed first attempts roll back optimistic membership. Rebuild
+        // those from the same live model as superseded, uncertain hides.
+        let rolled_back = self
+            .x11_wal_retries
+            .keys()
+            .filter(|h| !self.pending_x11_hides.contains_key(h));
+        for &handle in self.pending_x11_hides.keys().chain(rolled_back) {
+            if self.x11_handoffs.outstanding.contains_key(&handle)
+                || self.x11_handoffs.blocked_hides.contains_key(&handle)
+                || self.defer_x11_hide(handle, timer)
+            {
                 continue;
             }
             let Some(wk) = self.world.window_by_handle(handle) else {
                 continue;
             };
             let win = &self.world.windows()[wk];
-            if !self.hidden_handles.contains(&handle)
+            if (!self.hidden_handles.contains(&handle)
+                && !self.x11_wal_retries.contains_key(&handle))
                 || !win.is_focusable_inhabited()
                 || win.is_pending_native_transition()
                 || self
@@ -5018,6 +5531,7 @@ impl DaemonBrain {
                 .last_physical_rect
                 .or(win.floating_rect)
                 .unwrap_or(win.last_restore_rect);
+            self.hidden_handles.insert(handle);
             self.geometry_fsm.on_hide(handle, tx_gen);
             if diff.suppress_focus_from_hiding.len() < 8 {
                 diff.suppress_focus_from_hiding.push(handle);
@@ -5147,6 +5661,7 @@ impl DaemonBrain {
             let tol = self.tolerance_for_handle(Some(handle));
 
             if visible {
+                self.x11_handoffs.blocked_hides.remove(&handle);
                 self.x11_wal_retries.remove(&handle);
                 if self.async_gnome() {
                     self.gnome_retries.pending.remove(&handle);
@@ -5294,8 +5809,19 @@ impl DaemonBrain {
                 {
                     continue;
                 }
+                if self.x11_handoffs.outstanding.contains_key(&handle) {
+                    if let Some(&token) = self.x11_lifetimes.get(&handle) {
+                        self.x11_handoffs.blocked_hides.insert(handle, token);
+                        continue;
+                    }
+                }
+                if self.x11_handoffs.blocked_hides.contains_key(&handle) {
+                    continue;
+                }
                 let prior = self.mac_parks.get(&handle);
-                if self.world.is_lock_frozen() && self.x11_wal_retries.contains_key(&handle) {
+                // Retried intents cannot by themselves turn a no-op refresh
+                // into another plan. carry_x11_hides handles them if due.
+                if self.x11_wal_retries.contains_key(&handle) {
                     continue;
                 }
                 if self.profile == TargetProfile::MacOs
@@ -5493,6 +6019,9 @@ impl DaemonBrain {
         if self.enabled && self.async_gnome() && self.gnome_retry_frozen() {
             return;
         }
+        self.x11_handoffs.activations.clear();
+        self.x11_handoffs.deferred.clear();
+        self.x11_handoffs.blocked_hides.clear();
         self.x11_wal_retries.clear();
         let handles = self.take_disable_restore_handles();
         if self.async_gnome() && !self.enabled {
@@ -5707,8 +6236,8 @@ impl DaemonBrain {
                 }
             }
             for op in &plan.hides {
-                if let Some(deadline) = self.x11_wal_retries.get_mut(&op.handle) {
-                    *deadline = None;
+                if let Some(retry) = self.x11_wal_retries.get_mut(&op.handle) {
+                    retry.dispatched();
                 }
                 // A superseded show may never have mapped the previously hidden client.
                 let retry = self.pending_x11_shows.remove(&op.handle).is_some()

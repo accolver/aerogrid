@@ -85,6 +85,25 @@ This directory provides reproducible headless verification for `aero-backend-lin
    `after_queries` is for comparison only. Missing or unreadable sources are
    reported separately. No diagnostic observation can satisfy a test assertion.
 
+   For GNOME re-hide failures (#92), `failure.json` freezes `bridge` before the
+   queries. The private runner appends a test-only shim to the installed copy.
+   Its last 96 events use increasing `order`, monotonic microseconds `us`, and
+   a `stream` number per socket (zero means disconnected). A same-stream Hello
+   is not a reconnect. Check `dropped` (overwritten events), `errors`, and
+   `observerSeq`/`flushedUs` for gaps or staleness. `rehide-live.json` can
+   advance during cleanup. The ring retains separate reconnect, close, disable
+   and WAL warning summaries. Only the warning class and sequence are included.
+
+   Compare `hide` and `show` receipts by `id`, `tx` and `unhide`; compare their
+   immediate `-result` states with Mutter `notify`, `pending`, `owned` and
+   independent native frames. `focus` uses its own generation. An `-attempt`
+   records a call to send, not delivery; `depth` and `refresh` are pre-send
+   samples. `locked` is Shell session state, not the daemon's lock fence.
+   Missing receipts cannot distinguish a daemon omission from lost delivery
+   or trace gaps. Use `AEROGRID_GNOME_TRACE=0` for an uninstrumented control,
+   or `AEROGRID_GNOME_TRACE=keep` with an existing `AEROGRID_DIAGNOSTICS`
+   directory to retain the live trace on success.
+
    The separate Ubuntu GTK collision step reserves `.recovery.json.tmp.<daemon_pid>.3`
    before re-enabling the bridge. The observer pairs `wal-warning.json` with
    `frames.json` by sample sequence. A fresh sample must show the file-exists
@@ -108,6 +127,13 @@ This directory provides reproducible headless verification for `aero-backend-lin
    UUIDs regain their original frames and flags after daemon death. The `existing`
    scenario maps both windows before enabling the bridge via KWin reconfigure,
    exercising startup enumeration separately from `windowAdded`.
+
+   Both runs replace the installed script while workspace 1 is hidden.
+   The private compositor must report the script unloaded, restore both
+   original frames and skip flags, then load the script and automatically
+   hide the same UUIDs under a newer journal sequence on the same daemon.
+   A round trip to workspace 1 checks native focus, journal pruning and
+   a fresh hide before the separate SIGKILL recovery check.
 
 5. **Protocol suite in a container (`Containerfile`)**:
    ```bash
