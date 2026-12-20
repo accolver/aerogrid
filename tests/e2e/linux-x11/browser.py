@@ -1,7 +1,7 @@
 """#29: real browser lifecycle on a disposable authenticated X server."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import json
 import os
 from pathlib import Path
@@ -432,6 +432,24 @@ def document_token(name):
     return match[0] if match else None
 
 
+def selection_press(x, root):
+    xtest.fake_input(x, X.ButtonPress, 1)
+    try:
+        try:
+            # Queue release before waiting for the held snapshot.
+            pointer = request.QueryPointer(display=root.display, window=root.id, defer=True)
+        finally:
+            xtest.fake_input(x, X.ButtonRelease, 1, time=40)
+            x.flush()
+        pointer.reply()
+        return pointer
+    except BaseException:
+        # Finish the delayed release before teardown, preserving the query error.
+        with suppress(Exception):
+            x.sync()
+        raise
+
+
 def selection_click(x, target, px, py, first_title, new_title, sample, *, timeout=12):
     root = x.screen().root
     expected = document_token(new_title)
@@ -456,14 +474,7 @@ def selection_click(x, target, px, py, first_title, new_title, sample, *, timeou
         return pair and native and active and flags["new"]
 
     try:
-        try:
-            xtest.fake_input(x, X.ButtonPress, 1)
-            # Queue the query between the two inputs without waiting on its reply.
-            p = request.QueryPointer(display=root.display, window=root.id, defer=True)
-        finally:
-            xtest.fake_input(x, X.ButtonRelease, 1, time=40)
-            x.flush()
-        p.reply()
+        p = selection_press(x, root)
         trace.update(held_ms=ms(), held=p.mask == X.Button1Mask, child_match=p.child == target,
                      point_match=(p.root_x, p.root_y) == (px, py))
         released = root.query_pointer()
@@ -478,7 +489,7 @@ def selection_click(x, target, px, py, first_title, new_title, sample, *, timeou
         trace["end_ms"] = ms()
         try:
             print("selection click", json.dumps(trace, separators=(",", ":")))
-        except OSError:
+        except (OSError, ValueError):
             pass  # A closed log stream must not replace the selection failure.
 
 

@@ -212,22 +212,40 @@ class SelectionClick(unittest.TestCase):
             xtest.fake_input(x, X.MotionNotify, x=395, y=21)
             x.sync()
 
-            def check_click():
+            def check_click(output=None):
                 client.sync()
                 events = [client.next_event() for _ in range(client.pending_events())]
                 self.assertEqual([(e.type, e.window, e.detail) for e in events],
                                  [(X.ButtonPress, a, 1), (X.ButtonRelease, a, 1)])
                 self.assertGreaterEqual((events[1].time - events[0].time) % 2**32, 40)
                 self.assertEqual(root.query_pointer().mask, 0)
+                if output is None:
+                    return None
                 self.assertNotIn("PRIVATE", output.getvalue())
                 self.assertNotIn("123456", output.getvalue())
+                self.assertNotIn("9-9-9-9", output.getvalue())
                 return json.loads(output.getvalue().split("selection click ")[1])
 
             # The child at press differs from the candidate. Release must still arrive.
             output = io.StringIO()
             with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "held"):
                 browser.selection_click(x, other, 395, 21, first, new, self.fail)
-            self.assertFalse(check_click()["child_match"])
+            self.assertFalse(check_click(output)["child_match"])
+
+            closed = io.StringIO()
+            closed.close()
+            with redirect_stdout(closed), self.assertRaisesRegex(RuntimeError, "held"):
+                browser.selection_click(x, other, 395, 21, first, new, self.fail)
+            check_click()
+
+            # Force a real deferred QueryPointer error. The independent client
+            # must already see release without another round trip on x.
+            gone = root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
+            gone.destroy()
+            client.sync()
+            with self.assertRaises(error.BadWindow):
+                browser.selection_press(x, x.create_resource_object("window", gone.id))
+            check_click()
 
             samples = 0
 
@@ -240,6 +258,8 @@ class SelectionClick(unittest.TestCase):
                 samples += 1
                 # A transient exact title, then the same nonce with a changed suffix.
                 value = new if samples < 5 else (first if samples % 2 else new + b"-suffix")
+                if samples == 7:
+                    value = b"merge-9-9-9-9 PRIVATE"
                 a.change_property(name, utf8, 8, value)
                 (b if samples == 3 else a).set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
                 return snapshot()
@@ -247,16 +267,20 @@ class SelectionClick(unittest.TestCase):
             output = io.StringIO()
             with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "timeout: click"):
                 browser.selection_click(x, target, 395, 21, first, new, sample, timeout=1)
-            trace = check_click()
+            trace = check_click(output)
             self.assertTrue(trace["held"] and trace["child_match"])
             states = trace["states"]
             self.assertEqual(len(states), 8)
             self.assertGreater(trace["omitted"], 0)
+            self.assertEqual(len(states) + trace["omitted"], samples - 1)
+            self.assertEqual(states[-1]["first"], samples % 2 == 1)
+            self.assertEqual(states[-1]["nonce_match"], samples % 2 == 0)
             self.assertTrue(states[0]["new"] and states[0]["pair"])
             self.assertFalse(states[1]["input"])
             self.assertTrue(states[1]["active"])
             self.assertTrue(states[3]["first"] and not states[3]["nonce_present"])
             self.assertTrue(states[4]["nonce_match"] and not states[4]["new"])
+            self.assertTrue(states[5]["nonce_present"] and not states[5]["nonce_match"])
             offsets = [trace["held_ms"], trace["released_ms"], *(s["ms"] for s in states),
                        trace["end_ms"]]
             self.assertEqual(offsets, sorted(offsets))
@@ -275,7 +299,7 @@ class SelectionClick(unittest.TestCase):
             with redirect_stdout(output):
                 browser.selection_click(x, target, 395, 21, first, new, converging)
             self.assertEqual(samples, 6)
-            self.assertEqual([s["pair"] for s in check_click()["states"]], [True, False, True])
+            self.assertEqual([s["pair"] for s in check_click(output)["states"]], [True, False, True])
 
 
 class ManagedCaption(unittest.TestCase):
