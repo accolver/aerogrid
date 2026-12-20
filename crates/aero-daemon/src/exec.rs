@@ -57,6 +57,8 @@ pub enum PendingExecJob {
 #[derive(Debug, Clone)]
 pub struct ExecDispatcher {
     tx: mpsc::Sender<PendingExecJob>,
+    #[cfg(all(test, unix))]
+    spawn_state: tokio::sync::watch::Receiver<String>,
 }
 
 impl ExecDispatcher {
@@ -64,8 +66,18 @@ impl ExecDispatcher {
     #[must_use]
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel(MAX_PENDING_EXEC_JOBS);
-        let _task = tokio::spawn(run_exec_worker(rx));
-        Self { tx }
+        #[cfg(all(test, unix))]
+        let (state_tx, spawn_state) = tokio::sync::watch::channel("queued".to_owned());
+        let _task = tokio::spawn(run_exec_worker(
+            rx,
+            #[cfg(all(test, unix))]
+            state_tx,
+        ));
+        Self {
+            tx,
+            #[cfg(all(test, unix))]
+            spawn_state,
+        }
     }
 
     /// Enqueues `job` strictly non-blocking; drops with a warning if the bounded channel is full.
@@ -81,7 +93,10 @@ impl ExecDispatcher {
     }
 }
 
-async fn run_exec_worker(mut rx: mpsc::Receiver<PendingExecJob>) {
+async fn run_exec_worker(
+    mut rx: mpsc::Receiver<PendingExecJob>,
+    #[cfg(all(test, unix))] state_tx: tokio::sync::watch::Sender<String>,
+) {
     let rt_handle = tokio::runtime::Handle::current();
     let mut reapers: JoinSet<()> = JoinSet::new();
 
@@ -93,11 +108,19 @@ async fn run_exec_worker(mut rx: mpsc::Receiver<PendingExecJob>) {
                 };
                 while reapers.try_join_next().is_some() {}
                 let rt_for_spawn = rt_handle.clone();
+                #[cfg(all(test, unix))]
+                state_tx.send_replace("spawn pending".to_owned());
                 let spawn_res = tokio::task::spawn_blocking(move || {
                     let _enter = rt_for_spawn.enter();
                     spawn_exec_job(&job)
                 })
                 .await;
+                #[cfg(all(test, unix))]
+                state_tx.send_replace(match &spawn_res {
+                    Ok(Ok(child)) => format!("spawned pid={:?}", child.id()),
+                    Ok(Err(e)) => format!("spawn failed: {:?} errno={:?}", e.kind(), e.raw_os_error()),
+                    Err(e) => format!("spawn task failed: panic={}", e.is_panic()),
+                });
                 match spawn_res {
                     Ok(Ok(mut child)) => {
                         if reapers.len() < MAX_TRACKED_CHILDREN {
@@ -333,7 +356,7 @@ mod tests {
             Ok(d) => d,
             Err(err) => panic!("tempdir failed: {err}"),
         };
-        let out_file = dir.path().join("dispatcher_out.txt");
+        let out_file = dir.path().join("dispatcher_out");
         let mut env = BTreeMap::new();
         env.insert("ONLY_THIS".to_owned(), "clean".to_owned());
         env.insert("HOME".to_owned(), dir.path().to_string_lossy().into_owned());
@@ -343,9 +366,15 @@ mod tests {
         );
 
         let dispatcher = ExecDispatcher::spawn();
+        // Observe without holding the job sender or keeping the reaper alive after drop.
+        let spawn_state = dispatcher.spawn_state.clone();
+        // Closing the queue aborts the JoinSet, so child.wait() may never run. Record
+        // shell entry and normal exit separately; a signal can bypass the EXIT trap.
         dispatcher.try_dispatch(PendingExecJob::ShellScript {
             shell: vec!["/bin/sh".to_owned(), "-c".to_owned()],
-            script: "printf '%s|%s' \"$ONLY_THIS\" \"${CARGO_MANIFEST_DIR:-absent}\" > \"$AERO_OUT_FILE\""
+            script: r#"trap 'printf "%s" "$?" > "$AERO_OUT_FILE.exit"' 0
+                printf '' > "$AERO_OUT_FILE.started"
+                printf '%s|%s' "$ONLY_THIS" "${CARGO_MANIFEST_DIR:-absent}" > "$AERO_OUT_FILE""#
                 .to_owned(),
             env,
         });
@@ -363,6 +392,21 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(written, "clean|absent");
+        if written != "clean|absent" {
+            let exit = std::fs::read_to_string(out_file.with_extension("exit"))
+                .map(|s| s.parse::<u8>().ok())
+                .map_err(|e| e.kind());
+            panic!(
+                "dispatcher output mismatch: {}; shell started={:?}; shell exit={exit:?}; \
+                 observed bytes={}; output bytes={:?}",
+                spawn_state.borrow().as_str(),
+                out_file
+                    .with_extension("started")
+                    .try_exists()
+                    .map_err(|e| e.kind()),
+                written.len(),
+                out_file.metadata().map(|m| m.len()).map_err(|e| e.kind())
+            );
+        }
     }
 }
