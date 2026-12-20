@@ -96,7 +96,9 @@ def validate(data, backend, pid):
             require(plan > last_plan and (seq > last_seq if hides else seq == last_seq),
                     f"invalid packet identity at transaction {ordinal}")
         last_plan, last_seq = plan, seq
+        ingress = number(tx.get("ingress_us")) if origin == "hotkey" else None
         check_row(tx, "transaction", ordinal=ordinal, origin=origin, target=target,
+                  **({"ingress_us": ingress} if ingress is not None else {}),
                   outcome="ok", kind=kind, plan=plan, seq=seq, hides=hides, shows=shows, ns=ns)
         if scored:
             samples[origin, target, "brain"].append(ns)
@@ -106,8 +108,18 @@ def validate(data, backend, pid):
             check_row(intent, "intent", plan=plan, seq=seq, hides=hides, disposition="submitted")
             duration = number(attempt["ns"])
             index += 1
+            returns = {}
+            if backend == "x11":
+                show = number(attempt.get("show_us")) if shows else None
+                hide = number(attempt.get("hide_us"))
+                returns = dict(show_us=show, hide_us=hide, invalid=False)
+                require(not shows or show <= hide, f"reversed dispatch at plan {plan}")
+                if ingress is not None:
+                    require(ingress <= show, f"reversed ingress at plan {plan}")
+                    samples[origin, target, "first_show"].append(show - ingress)
+                    samples[origin, target, "final_hide"].append(hide - ingress)
             check_row(attempt, "attempt", ordinal=index, plan=plan, seq=seq, worker="ok",
-                      ns=duration, verdict="ack", admission=admission)
+                      ns=duration, verdict="ack", admission=admission, **returns)
             if scored:
                 samples[origin, target, "wal"].append(duration)
     return samples
@@ -124,18 +136,34 @@ def summary(values, limit):
                 misses=sum(v >= limit for v in values))
 
 
+def dispatch_summary(values):
+    rank = (95 * len(values) + 99) // 100
+    return dict(n=len(values), p95_us=sorted(values)[rank - 1], max_us=max(values),
+                misses=sum(v >= 16_000 for v in values))
+
+
 def save_failure(data, reason, scores):
     # Even a rejected or superseded write can have a successful physical duration.
     attempts = []
     if isinstance(data.get("attempts"), list):
         for row in data["attempts"][:CAPACITY["attempts"]]:
             if isinstance(row, dict):
-                safe = {k: row[k] for k in ("ordinal", "plan", "seq", "ns")
+                safe = {k: row[k] for k in ("ordinal", "plan", "seq", "ns", "show_us", "hide_us")
                         if type(row.get(k)) is int and 0 <= row[k] < 2**64}
                 safe.update({k: row[k] for k, choices in OUTCOMES.items() if row.get(k) in choices})
+                if type(row.get("invalid")) is bool:
+                    safe["invalid"] = row["invalid"]
                 attempts.append(safe)
     report = dict(backend=data["backend"], pid=data["pid"], reason=reason,
                   scores=scores, attempts=attempts)
+    if data["backend"] == "x11" and isinstance(data.get("transactions"), list):
+        fields = ("ordinal", "plan", "seq", "ingress_us")
+        report["ingress"] = [
+            {k: tx[k] for k in fields}
+            for tx in data["transactions"][:CAPACITY["transactions"]]
+            if isinstance(tx, dict) and all(type(tx.get(k)) is int and 0 <= tx[k] < 2**64
+                                            for k in fields)
+        ]
     for key in ("restored", "handoff", "suspended", "resumed"):
         if type(data.get(key)) in (int, bool) and 0 <= data[key] < 2**64:
             report[key] = data[key]
@@ -179,11 +207,18 @@ class Probe:
             samples = validate(data, self.backend, pid)
             misses = []
             for (origin, target, metric), values in samples.items():
-                stats = summary(values, LIMIT[metric])
+                if metric in ("first_show", "final_hide"):
+                    if failed:
+                        continue
+                    stats = dispatch_summary(values)
+                    missed = metric == "first_show" and stats["p95_us"] >= 16_000
+                else:
+                    stats = summary(values, LIMIT[metric])
+                    missed = stats["p99_ns"] >= LIMIT[metric]
                 scores[f"{origin} to={target} {metric}"] = stats
-                if stats["p99_ns"] >= LIMIT[metric]:
+                if missed:
                     misses.append((origin, target, metric))
-            require(not misses, f"p99 budget failures: {misses}")
+            require(not misses, f"loaded budget failures: {misses}")
         except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError) as error:
             reason = str(error) if isinstance(error, Invalid) else type(error).__name__
         if reason:

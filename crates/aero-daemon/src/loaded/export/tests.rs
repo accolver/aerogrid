@@ -67,7 +67,9 @@ fn linux_fixture(
         }],
     };
     let backend = Arc::new(MockPlatformBackend::new(profile.default_capabilities()));
-    backend.set_gnome_epoch(1);
+    if profile == TargetProfile::LinuxGnome {
+        backend.set_gnome_epoch(1);
+    }
     let (store, receiver) = Store::new();
     let mut coord = PlanCoordinator::new(
         backend.clone(),
@@ -79,10 +81,10 @@ fn linux_fixture(
         Owner {
             store,
             receiver,
-            backend: if profile == TargetProfile::LinuxX11 {
-                "x11"
-            } else {
-                "gnome"
+            backend: match profile {
+                TargetProfile::LinuxX11 => "x11",
+                TargetProfile::LinuxKde => "kde",
+                _ => "gnome",
             },
         },
         cfg,
@@ -98,6 +100,33 @@ fn request(target: &str) -> ClientRequest {
         None,
         None,
     )
+}
+
+#[tokio::test]
+async fn only_x11_uses_the_backend_clock_origin() {
+    for profile in [
+        TargetProfile::LinuxX11,
+        TargetProfile::LinuxGnome,
+        TargetProfile::LinuxKde,
+    ] {
+        let (owner, cfg, backend, coord) =
+            linux_fixture(profile, "", Arc::new(FaultWalWriter::new()));
+        let origin = Instant::now();
+        let handle = DaemonHandle::spawn_with_clock_origin_and_options(
+            cfg,
+            backend,
+            coord,
+            SubscriberHub::new(),
+            origin,
+            true,
+        );
+        assert_eq!(
+            owner.store.x11_origin.get().copied(),
+            (profile == TargetProfile::LinuxX11).then_some(origin)
+        );
+        handle.stop_actor_without_restore().await;
+        assert_eq!(owner.snapshot(true)["handoff"], true);
+    }
 }
 
 #[tokio::test]
@@ -296,6 +325,9 @@ async fn rejected_show_has_no_worker_and_rejected_hide_keeps_physical_success() 
         );
         assert!(data["attempts"][1].is_null());
         let attempt = &data["attempts"][0];
+        assert!(attempt.get("show_us").is_none());
+        assert!(attempt.get("hide_us").is_none());
+        assert!(attempt.get("invalid").is_none());
         assert_eq!(attempt["worker"], "ok");
         assert!(attempt["ns"].is_number());
         assert_eq!(attempt["verdict"], "ack");
@@ -307,6 +339,122 @@ async fn rejected_show_has_no_worker_and_rejected_hide_keeps_physical_success() 
     }
 }
 
+#[tokio::test]
+async fn x11_hotkey_returns_follow_the_actual_packet_and_supersession() {
+    for supersede in [false, true] {
+        let (owner, cfg, backend, coord) = linux_fixture(
+            TargetProfile::LinuxX11,
+            "[mode.main.binding]\nalt-2 = 'workspace 2'",
+            Arc::new(FaultWalWriter::new()),
+        );
+        let origin = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(|| panic!("test origin"));
+        assert!(owner.store.x11_origin.set(origin).is_ok());
+        let clock = SimClock::new(0);
+        let mut brain = DaemonBrain::new(
+            cfg,
+            backend,
+            coord.clone(),
+            SubscriberHub::new(),
+            clock.now(),
+        );
+        for (id, target) in [(10, "2"), (20, "1")] {
+            brain.push_platform_event(PlatformEvent::WindowCreated {
+                info: window(id),
+                at: clock.advance_ms(1),
+            });
+            brain.drain_all(clock.now());
+            for packet in brain.take_pending_async_plans() {
+                assert_eq!(coord.clone().execute_packet_async(packet).await, []);
+            }
+            brain.submit_ipc_request(id.into(), request(target), false, clock.advance_ms(1));
+            brain.drain_all(clock.now());
+            for packet in brain.take_pending_async_plans() {
+                assert_eq!(coord.clone().execute_packet_async(packet).await, []);
+            }
+        }
+        let at = clock.advance_ms(1);
+        brain.push_platform_event(PlatformEvent::HotkeyTriggered { binding_id: 1, at });
+        brain.drain_all(clock.advance_ms(30));
+        let mut packets = brain.take_pending_async_plans();
+        assert_eq!(packets.len(), 1);
+        let packet = packets.remove(0);
+        let plan = packet.plan.plan_id;
+        assert_eq!(
+            packet.plan.show_and_move[0].handle,
+            PlatformWindowHandle(20)
+        );
+        assert_eq!(packet.plan.hides[0].handle, PlatformWindowHandle(10));
+        let execute = coord.clone().execute_packet_async(packet);
+        tokio::pin!(execute);
+        if supersede {
+            // Poll through Stage A up to the mixed plan's arrival barrier.
+            tokio::select! {
+                biased;
+                _ = &mut execute => panic!("missing arrival barrier"),
+                () = std::future::ready(()) => coord.mark_latest_plan_id(plan + 1),
+            }
+        }
+        let _ = execute.await;
+        brain.handoff_loaded();
+        let data = owner.snapshot(true);
+        assert!(data["attempts"][0]["show_us"].is_null());
+        assert!(data["attempts"][0]["hide_us"].is_number());
+        let tx = &data["transactions"][2];
+        assert_eq!(tx["ingress_us"], at.0);
+        assert_eq!(tx["plan"], plan);
+        let attempt = data["attempts"]
+            .as_array()
+            .and_then(|a| a.last())
+            .unwrap_or_else(|| panic!("attempt"));
+        assert_eq!(attempt["plan"], plan);
+        assert_eq!(attempt["seq"], tx["seq"]);
+        assert_eq!(attempt["invalid"], false);
+        let show = attempt["show_us"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("show"));
+        assert!(show >= 1_000_000);
+        if supersede {
+            assert_eq!(attempt["admission"], "superseded");
+            assert!(attempt["hide_us"].is_null());
+        } else {
+            assert_eq!(attempt["admission"], "dispatched");
+            assert!(attempt["hide_us"].as_u64().is_some_and(|hide| hide >= show));
+        }
+    }
+}
+
+#[test]
+fn delayed_hotkey_keeps_ingress_before_advanced_brain_clock() {
+    let (owner, cfg, backend, coord) = linux_fixture(
+        TargetProfile::LinuxX11,
+        "[mode.main.binding]\nalt-2 = 'workspace 2'",
+        Arc::new(FaultWalWriter::new()),
+    );
+    let clock = SimClock::new(0);
+    let ingress = clock.advance_ms(2);
+    let mut brain = DaemonBrain::new(
+        cfg,
+        backend,
+        coord,
+        SubscriberHub::new(),
+        clock.advance_ms(30),
+    );
+    brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+        binding_id: 1,
+        at: ingress,
+    });
+    brain.drain_all(clock.advance_ms(15));
+    brain.handoff_loaded();
+    let data = owner.snapshot(true);
+    let tx = &data["transactions"][0];
+    assert_eq!(tx["origin"], "hotkey");
+    assert_eq!(tx["target"], 2);
+    assert_eq!(tx["ingress_us"], 2_000);
+    assert_eq!(tx["kind"], "none");
+}
+
 #[test]
 fn continuation_and_overflow_do_not_replace_first_entry() {
     let (owner, _, _, _) = fixture();
@@ -315,6 +463,7 @@ fn continuation_and_overflow_do_not_replace_first_entry() {
         panic!("command")
     };
     let tx = QueuedTransaction {
+        hotkey_at: Some(aero_platform::SimInstant(17)),
         origin: TransactionOrigin::Hotkey {
             binding_id: 1,
             mode: "main".into(),

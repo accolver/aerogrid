@@ -20,6 +20,8 @@ const ATTEMPTS: usize = 2048;
 
 #[derive(Serialize)]
 struct Transaction {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ingress_us: Option<u64>,
     ordinal: usize,
     origin: &'static str,
     target: u8,
@@ -33,7 +35,7 @@ struct Transaction {
 }
 
 #[derive(Default)]
-struct Records {
+pub(crate) struct Records {
     transactions: Vec<Transaction>,
     overflow: usize,
     suspended: usize,
@@ -76,6 +78,7 @@ impl Actor {
             _ => return,
         };
         self.active = Some(Transaction {
+            ingress_us: queued.hotkey_at.map(|at| at.0),
             ordinal: self.records.transactions.len() + 1,
             origin,
             target,

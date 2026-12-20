@@ -351,6 +351,7 @@ pub(super) enum CmdStepOutcome {
 
 #[derive(Debug, Clone)]
 pub(super) struct QueuedTransaction {
+    pub hotkey_at: Option<SimInstant>,
     pub origin: TransactionOrigin,
     pub shell: Shell<CmdArgs>,
     pub anchor_window: Option<WindowId>,
@@ -1193,6 +1194,7 @@ impl DaemonBrain {
         }
         self.after_startup_dispatched = true;
         self.lane2_tx_queue.push_back(QueuedTransaction {
+            hotkey_at: None,
             origin: TransactionOrigin::Internal,
             shell: self.config.after_startup_command.clone(),
             anchor_window: None,
@@ -1296,7 +1298,7 @@ impl DaemonBrain {
             PlatformEvent::HotkeyTriggered { binding_id, at } => {
                 self.advance_now(at);
                 self.auto_unlock_on_live_activity();
-                self.enqueue_hotkey_binding(binding_id, false);
+                self.enqueue_hotkey_binding(binding_id, false, at);
             }
             other => self.lane1_os_queue.push_back(other),
         }
@@ -1383,6 +1385,7 @@ impl DaemonBrain {
         }
 
         self.lane2_tx_queue.push_back(QueuedTransaction {
+            hotkey_at: None,
             origin: TransactionOrigin::Ipc {
                 request_id,
                 read_only: effective_ro,
@@ -1715,7 +1718,7 @@ impl DaemonBrain {
         }
     }
 
-    fn enqueue_hotkey_binding(&mut self, binding_id: u32, repeating: bool) {
+    fn enqueue_hotkey_binding(&mut self, binding_id: u32, repeating: bool, at: SimInstant) {
         if !self.enabled || self.read_only_daemon {
             return;
         }
@@ -1748,6 +1751,7 @@ impl DaemonBrain {
             binding: binding_label.clone(),
         });
         self.lane2_tx_queue.push_back(QueuedTransaction {
+            hotkey_at: Some(at),
             origin: TransactionOrigin::Hotkey {
                 binding_id,
                 mode: mode_name,
@@ -2007,7 +2011,7 @@ impl DaemonBrain {
                     && self.lane2_tx_queue.is_empty()
                     && self.now.saturating_duration_since_us(at) <= 100_000
                 {
-                    self.enqueue_hotkey_binding(binding_id, true);
+                    self.enqueue_hotkey_binding(binding_id, true, at);
                 }
             }
             PlatformEvent::WindowGeometryObserved { .. }
@@ -3054,6 +3058,7 @@ impl DaemonBrain {
                     && !matches!(self.config.on_focused_monitor_changed, Shell::Empty)
                 {
                     self.lane2_tx_queue.push_back(QueuedTransaction {
+                        hotkey_at: None,
                         origin: TransactionOrigin::Internal,
                         shell: self.config.on_focused_monitor_changed.clone(),
                         anchor_window: None,
@@ -3063,6 +3068,7 @@ impl DaemonBrain {
                 if prev_focus != new_focus && !matches!(self.config.on_focus_changed, Shell::Empty)
                 {
                     self.lane2_tx_queue.push_back(QueuedTransaction {
+                        hotkey_at: None,
                         origin: TransactionOrigin::Internal,
                         shell: self.config.on_focus_changed.clone(),
                         anchor_window: None,
@@ -3283,6 +3289,7 @@ impl DaemonBrain {
                 && !matches!(self.config.on_focused_monitor_changed, Shell::Empty)
             {
                 self.lane2_tx_queue.push_back(QueuedTransaction {
+                    hotkey_at: None,
                     origin: TransactionOrigin::Internal,
                     shell: self.config.on_focused_monitor_changed.clone(),
                     anchor_window: None,
@@ -3291,6 +3298,7 @@ impl DaemonBrain {
             }
             if prev_focus != new_focus && !matches!(self.config.on_focus_changed, Shell::Empty) {
                 self.lane2_tx_queue.push_back(QueuedTransaction {
+                    hotkey_at: None,
                     origin: TransactionOrigin::Internal,
                     shell: self.config.on_focus_changed.clone(),
                     anchor_window: None,
@@ -3590,6 +3598,7 @@ impl DaemonBrain {
 
     fn enqueue_internal_cmd(&mut self, cmd: CmdArgs) {
         self.lane2_tx_queue.push_back(QueuedTransaction {
+            hotkey_at: None,
             origin: TransactionOrigin::Internal,
             shell: Shell::Cmd(cmd),
             anchor_window: None,
@@ -3696,6 +3705,7 @@ impl DaemonBrain {
 
     fn queue_activation(&mut self, wid: WindowId, lifetime: Option<[u32; 4]>) {
         self.lane2_tx_queue.push_back(QueuedTransaction {
+            hotkey_at: None,
             origin: TransactionOrigin::InternalActivate(wid, lifetime),
             shell: Shell::Empty,
             anchor_window: Some(wid),
@@ -3749,6 +3759,7 @@ impl DaemonBrain {
         });
         if !matches!(self.config.on_mode_changed, Shell::Empty) {
             self.lane2_tx_queue.push_back(QueuedTransaction {
+                hotkey_at: None,
                 origin: TransactionOrigin::Internal,
                 shell: self.config.on_mode_changed.clone(),
                 anchor_window: None,
@@ -4298,6 +4309,7 @@ impl DaemonBrain {
         }
         for shell in to_run {
             self.lane2_tx_queue.push_back(QueuedTransaction {
+                hotkey_at: None,
                 origin: TransactionOrigin::WindowDetected { window_id: wid },
                 shell,
                 anchor_window: Some(wid),

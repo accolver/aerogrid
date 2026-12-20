@@ -26,6 +26,11 @@ def evidence(backend="gnome"):
         txs.append(dict(ordinal=i+1, origin="hotkey" if i >= 403 else "ipc", target=target,
                         ns=i+1, outcome="ok", plan=i, seq=len(intents), hides=hides,
                         shows=shows, kind="hide" if hides else "show" if i else "none"))
+        if x11 and i:
+            base = i * 100_000
+            attempts[-1].update(show_us=base+i if shows else None, hide_us=base+20_000, invalid=False)
+            if i >= 403:
+                txs[-1]["ingress_us"] = base
     return dict(version=1, pid=42, backend=backend, restored=True, handoff=True,
                 resumed=0, suspended=0, capacities=dict(transactions=1024, attempts=2048, intents=2048),
                 overflow=dict(transactions=0, attempts=0, intents=0),
@@ -47,6 +52,10 @@ class LoadedTimingTests(unittest.TestCase):
 
     def test_exact_coverage(self):
         for backend in ("gnome", "kde"):
+            data = evidence(backend)
+            data["attempts"][0]["show_us"] = None
+            with self.assertRaises(ValueError):
+                validate(data, backend, 42)
             self.assertEqual(validate(evidence(backend), backend, 42), {
                 ("ipc", 2, "brain"): list(range(6, 206, 2)),
                 ("ipc", 1, "brain"): list(range(7, 207, 2)),
@@ -54,7 +63,10 @@ class LoadedTimingTests(unittest.TestCase):
             })
         data = evidence("x11")
         samples = validate(data, "x11", 42)
-        self.assertEqual(len(samples), 8)
+        self.assertEqual(len(samples), 12)
+        for target, start in ((2, 403), (1, 404)):
+            self.assertEqual(samples["hotkey", target, "first_show"], list(range(start, start+400, 2)))
+            self.assertEqual(samples["hotkey", target, "final_hide"], [20_000]*200)
         for origin, start in (("ipc", 3), ("hotkey", 403)):
             for target, first in ((2, start), (1, start+1)):
                 for metric, offset in (("brain", 1), ("wal", 0)):
@@ -63,6 +75,71 @@ class LoadedTimingTests(unittest.TestCase):
         data["transactions"][403]["origin"] = "ipc"
         with self.assertRaises(ValueError):
             validate(data, "x11", 42)
+
+    def test_x11_invalid_dispatch(self):
+        for section, fields in (
+            ("transactions", dict(ingress_us=None, shows=0, kind="none", outcome="suspended")),
+            ("attempts", dict(show_us=0, hide_us=0, invalid=True, admission="superseded",
+                              verdict="deadline", seq=1, plan=1)),
+        ):
+            for key, value in fields.items():
+                data = evidence("x11")
+                data[section][-1][key] = value
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    validate(data, "x11", 42)
+        for key in ("show_us", "hide_us", "ingress_us"):
+            for value in (None, 2**64, True, -1):
+                data = evidence("x11")
+                data["transactions" if key == "ingress_us" else "attempts"][-1][key] = value
+                with self.assertRaises(ValueError):
+                    validate(data, "x11", 42)
+        for section, index, fields in (("attempts", 0, dict(show_us=1)),
+                                       ("attempts", -1, dict(invalid=0)),
+                                       ("attempts", -1, dict(show_us=802*100_000+20_001)),
+                                       ("transactions", 1, dict(ingress_us=1))):
+            data = evidence("x11")
+            data[section][index].update(fields)
+            with self.assertRaises(ValueError):
+                validate(data, "x11", 42)
+
+    def test_x11_failure_preserves_bounded_ingress_and_invalid_flag(self):
+        probe = Probe(self.work, "x11")
+        data = evidence("x11")
+        data["attempts"][-1].update(invalid=True)
+        data["transactions"][-2].update(ingress_us="private")
+        probe.path.write_text(json.dumps(data))
+        probe.path.chmod(0o600)
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(RuntimeError):
+            probe.finish(42)
+        report = json.loads(Path(err.getvalue().split()[-1]).read_text())
+        self.assertIs(report["attempts"][-1]["invalid"], True)
+        self.assertEqual(report["ingress"][-1], dict(ordinal=803, plan=802, seq=802, ingress_us=80200000))
+        self.assertEqual(len(report["ingress"]), 399)
+
+    def test_x11_directional_rank_and_native_failure(self):
+        probe = Probe(self.work, "x11")
+        data = evidence("x11")
+        for i in range(403, 425, 2):
+            data["attempts"][i-1]["show_us"] = i*100_000+16_000
+        for boundary in (15_999, 16_000):
+            data["attempts"][402]["show_us"] = 403*100_000+boundary
+            probe.path.write_text(json.dumps(data))
+            probe.path.chmod(0o600)
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                if boundary == 15_999:
+                    probe.finish(42)
+                    self.assertIn("p95_us': 15999", out.getvalue())
+                    self.assertIn("p95_us': 20000", out.getvalue())
+                    with redirect_stderr(io.StringIO()) as err, self.assertRaisesRegex(RuntimeError, "native"):
+                        try:
+                            raise RuntimeError("native")
+                        finally:
+                            probe.finish(42)
+                    self.assertNotIn("p95_us", err.getvalue())
+                else:
+                    with self.assertRaises(RuntimeError):
+                        probe.finish(42)
+                    self.assertEqual(out.getvalue(), "")
 
     def test_reject_incomplete_or_inconsistent(self):
         for section in ("transactions", "attempts", "intents"):
