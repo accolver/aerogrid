@@ -7,8 +7,9 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use aero_platform::{RecoveryEntry, Rect};
 use serde::{Deserialize, Serialize};
@@ -246,11 +247,23 @@ pub fn is_linux_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Passive phase-one disk milestones. A skipped write has no rename timestamps.
+#[derive(Debug, Default)]
+pub struct WalPublication {
+    pub(crate) locked: OnceLock<Instant>,
+    pub(crate) rename: OnceLock<Instant>,
+    pub(crate) result: OnceLock<(Instant, bool)>,
+}
+
 /// Abstraction over the 2-phase WAL writer so L4 tests can inject deterministic write/timeout faults
 /// without mocking internal daemon logic (`TDD.md §10.2`, `AGENTS.md §2.4`).
 pub trait WalWriter: Send + Sync {
     /// Phase-1 WAL commit BEFORE Stage B window hides.
     fn write_wal(&self, doc: &WalDocument) -> io::Result<()>;
+
+    fn write_observed(&self, doc: &WalDocument, _trace: &WalPublication) -> io::Result<()> {
+        self.write_wal(doc)
+    }
 
     /// Phase-2 non-blocking follow-up prune AFTER Stage A shows succeed.
     fn prune_wal(&self, doc: &WalDocument) -> io::Result<()>;
@@ -294,11 +307,38 @@ impl DiskWalWriter {
         Ok(())
     }
 
+    /// Fence late renames before deciding whether this daemon's native
+    /// restoration receipts can authorize removal of the on-disk journal.
+    #[must_use]
+    pub fn finish_matching(&self, entries: &[RecoveryEntry]) -> bool {
+        let Ok(mut guard) = self.last_written_seq.lock() else {
+            return false;
+        };
+        let Some(seq) = guard.take() else {
+            return false;
+        };
+        seq != 0
+            && read_and_verify_wal(&self.path).is_ok_and(|doc| {
+                doc.is_some_and(|doc| {
+                    doc.payload.daemon_pid == std::process::id()
+                        && doc.payload.wal_seq == seq
+                        && doc.payload.entries == entries
+                })
+            })
+    }
+
     fn write_atomic(&self, doc: &WalDocument) -> io::Result<()> {
+        self.publish(doc, None)
+    }
+
+    fn publish(&self, doc: &WalDocument, trace: Option<&WalPublication>) -> io::Result<()> {
         let mut seq_guard = self
             .last_written_seq
             .lock()
             .map_err(|_| io::Error::other("WAL write lock poisoned"))?;
+        if let Some(t) = trace {
+            let _ = t.locked.set(Instant::now());
+        }
         let last = seq_guard
             .as_mut()
             .ok_or_else(|| io::Error::other("WAL writer closed"))?;
@@ -343,7 +383,14 @@ impl DiskWalWriter {
             return Err(err);
         }
 
-        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+        if let Some(t) = trace {
+            let _ = t.rename.set(Instant::now());
+        }
+        let renamed = fs::rename(&tmp_path, &self.path);
+        if let Some(t) = trace {
+            let _ = t.result.set((Instant::now(), renamed.is_ok()));
+        }
+        if let Err(err) = renamed {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -355,6 +402,10 @@ impl DiskWalWriter {
 impl WalWriter for DiskWalWriter {
     fn write_wal(&self, doc: &WalDocument) -> io::Result<()> {
         self.write_atomic(doc)
+    }
+
+    fn write_observed(&self, doc: &WalDocument, trace: &WalPublication) -> io::Result<()> {
+        self.publish(doc, Some(trace))
     }
 
     fn prune_wal(&self, doc: &WalDocument) -> io::Result<()> {
@@ -578,6 +629,23 @@ mod tests {
         assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(next));
         println!("verified ENOSPC, journal preservation and retry");
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_never_uses_current_receipts_for_prior_or_unmatched_disk_entries() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = tmp.path().join("state/recovery.json");
+        let mut payload = sample_payload(2);
+        payload.daemon_pid = std::process::id();
+        let doc = WalDocument::seal(payload).unwrap_or_else(|e| panic!("{e}"));
+        let writer = DiskWalWriter::new(path.clone());
+        assert!(writer.write_wal(&doc).is_ok());
+        assert!(!DiskWalWriter::new(path.clone()).finish_matching(&doc.payload.entries));
+        assert!(!writer.finish_matching(&[]));
+        assert!(writer.write_wal(&doc).is_err());
+        let current = DiskWalWriter::new(path);
+        assert!(current.write_wal(&doc).is_ok());
+        assert!(current.finish_matching(&doc.payload.entries));
     }
 
     #[test]

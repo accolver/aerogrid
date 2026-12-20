@@ -1,0 +1,77 @@
+//! Opt-in X11 debug-windows evidence. Offsets are microseconds from submission
+//! to `spawn_blocking`, not durations to sum: the arrival barrier overlaps I/O.
+use std::collections::VecDeque;
+use std::fmt::Write;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use crate::wal::WalPublication;
+use aero_platform::{DesiredLayoutPlan, PlatformWindowHandle};
+
+const HISTORY: usize = 6;
+
+#[derive(Default)]
+pub(super) struct History(Mutex<VecDeque<Arc<Attempt>>>);
+
+#[derive(Default)]
+pub(super) struct Attempt {
+    plan: u64,
+    seq: u64,
+    targets: Vec<PlatformWindowHandle>,
+    pub submitted: OnceLock<Instant>,
+    pub worker: OnceLock<Instant>,
+    pub disk: WalPublication,
+    pub returned: OnceLock<(Instant, &'static str)>,
+    pub wait: OnceLock<Instant>,
+    pub verdict: OnceLock<(Instant, &'static str)>,
+    pub dispatch: OnceLock<Instant>,
+}
+
+impl History {
+    pub fn begin(&self, plan: &DesiredLayoutPlan) -> Option<Arc<Attempt>> {
+        let attempt = Arc::new(Attempt {
+            plan: plan.plan_id,
+            seq: plan.wal_seq,
+            targets: plan.hides.iter().take(32).map(|e| e.handle).collect(),
+            ..Attempt::default()
+        });
+        let mut recent = self.0.lock().ok()?;
+        if recent.len() == HISTORY {
+            recent.pop_front();
+        }
+        recent.push_back(attempt.clone());
+        Some(attempt)
+    }
+
+    pub fn append(&self, handle: PlatformWindowHandle, out: &mut String) {
+        let Ok(recent) = self.0.try_lock() else {
+            out.push_str("\nx11_wal_us: busy");
+            return;
+        };
+        let snapshot = recent.clone();
+        drop(recent);
+        for t in snapshot {
+            let Some(start) = t.submitted.get() else {
+                continue;
+            };
+            let us = |at: &Instant| at.duration_since(*start).as_micros();
+            // Sample dependents first: a concurrent completion must not show an
+            // ACK without its writer return, or a dispatch without its ACK.
+            let dispatch = t.dispatch.get().map(us);
+            let verdict = t.verdict.get().map(|(at, kind)| (us(at), kind));
+            let wait = t.wait.get().map(us);
+            let returned = t.returned.get().map(|(at, kind)| (us(at), kind));
+            let renamed = t.disk.result.get().map(|(at, ok)| (us(at), ok));
+            let rename = t.disk.rename.get().map(us);
+            let locked = t.disk.locked.get().map(us);
+            let queue = t.worker.get().map(us);
+            let _ = write!(
+                out,
+                "\nx11_wal_us: plan={} seq={} in_first32={} queue={queue:?} locked={locked:?} rename={rename:?} renamed={renamed:?} returned={returned:?} wait={wait:?} verdict={verdict:?} hide_dispatch={dispatch:?}",
+                t.plan,
+                t.seq,
+                t.targets.contains(&handle),
+            );
+        }
+    }
+}

@@ -225,6 +225,8 @@ def run(work, daemon, cli, fixture_cmd):
         raise RuntimeError("requires a dedicated disposable Aqua login")
     kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
     existing = kde and os.environ.get("AEROGRID_KWIN_EXISTING") == "1"
+    mid_show = kde and os.environ.get("AEROGRID_KWIN_MID_SHOW") in (
+        "before", "live", "partial", "partial-before", "no-receipt")
     if not mac and (not work.match("/tmp/aerogrid-test.*/run")
                     or Path(os.environ["XDG_CONFIG_HOME"]) != work.parent / "config"
                     or os.environ.get("GSETTINGS_BACKEND") != "keyfile"
@@ -249,6 +251,10 @@ def run(work, daemon, cli, fixture_cmd):
     report = work / "frames.json"
     socket = os.environ["AEROSPACE_SOCKET"]
     cfg = work / "aerospace.toml"
+    shortcut = kde and os.environ.get("AEROGRID_KWIN_SHORTCUT") == "1"
+    if shortcut:
+        from kwin_shortcut import private_owner
+        wait("private virtual KWin owns KGlobalAccel", lambda: private_owner(work), [])
     cfg.write_text("""config-version = 2
 persistent-workspaces = ['1', '2']
 default-root-container-orientation = 'horizontal'
@@ -259,7 +265,7 @@ outer.left = 8
 outer.right = 8
 outer.top = 8
 outer.bottom = 8
-""")
+""" + ("[mode.main.binding]\nctrl-alt-shift-9 = 'workspace 2'\n" if shortcut else ""))
 
     def query(*args):
         return subprocess.check_output(
@@ -284,6 +290,9 @@ outer.bottom = 8
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
+        elif mid_show and os.environ["AEROGRID_KWIN_MID_SHOW"] in ("before", "partial-before"):
+            manager = subprocess.Popen(args, env=dict(os.environ, LD_PRELOAD=str(work / "kwin-prune.so"),
+                                                      AG_TEST_WAL=str(wal)))
         elif not kde and os.getenv("AEROGRID_GNOME_PRUNE") == "1":
             manager = subprocess.Popen(args, env=dict(
                 os.environ, LD_PRELOAD=str(work.parent / "prune.so"), AG_TEST_WAL=str(wal),
@@ -414,9 +423,20 @@ outer.bottom = 8
             from wayland_budgets import measure
             measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
             return
+        if kde and os.environ.get("AEROGRID_KWIN_REPLACEMENT") == "1":
+            from kwin_replacement import interrupt
+            interrupt(before, manager, fixture, wal, snapshot, query, wait, children)
+            return
+        if mid_show:
+            from kwin_mid_show import interrupt
+            interrupt(before, manager, fixture, wal, snapshot, query, wait, children)
+            return
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
-            subscriber = subprocess.Popen([cli, "subscribe", "focused-workspace-changed"], stdout=out)
+            topics = ["focused-workspace-changed"]
+            if shortcut:
+                topics.append("binding-triggered")
+            subscriber = subprocess.Popen([cli, "subscribe", *topics], stdout=out)
         children.append(subscriber)
 
         def observed(name, offset=0):
@@ -485,8 +505,9 @@ outer.bottom = 8
             from kwin_reload import active, replace_script
             last_focus = wait("KWin native and CLI focus agree",
                               lambda: active(snapshot(), query, handles), children)
-        query("workspace", "2")
-        wait("workspace change event", lambda: observed("2"), children)
+        if not shortcut:
+            query("workspace", "2")
+            wait("workspace change event", lambda: observed("2"), children)
 
         def hidden(after_seq=None):
             nonlocal last_rehide_probe
@@ -520,7 +541,9 @@ outer.bottom = 8
 
         if kde:
             replace_script(work, wait, children, snapshot, hidden, query, events,
-                           before, last_focus, manager.pid, checkpoints)
+                           before, last_focus, manager.pid, checkpoints, shortcut)
+            if shortcut:
+                return
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
         if refresh:
@@ -665,7 +688,9 @@ outer.bottom = 8
             # KWin already retains every report in shell.log.
             if report.exists():
                 (work / "budget-native.json").write_bytes(report.read_bytes())
-        if kde and fixture is not None:
+        # Mid-show cuts retain shell.log and the WAL; don't issue diagnostic
+        # CLI commands after the workspace return or daemon death.
+        if kde and fixture is not None and not mid_show and os.environ.get("AEROGRID_KWIN_REPLACEMENT") != "1":
             try:
                 from kwin_failure import save_kwin_failure
                 save_kwin_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_rehide_probe)
