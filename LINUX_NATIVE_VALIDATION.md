@@ -175,6 +175,14 @@ re-hide and restoration of both original frames after SIGKILL. These
 extracted packages ran in fresh compositor sessions, not during a live
 desktop upgrade.
 
+In [12 further stages with the compositor kept alive](https://github.com/accolver/aerogrid/issues/34#issuecomment-7885722848),
+the same clients retained their native IDs and passed focus, hide and
+graceful restoration checks. Those checks did **not** prove a code change.
+GNOME retained the original extension object and KWin still mapped the
+original compiled QML after disable, refresh and re-enable in both directions.
+Fresh compositor controls with the same user data and caches loaded the
+requested versions. Save work and start a new Wayland session after refresh.
+
 ### Debian service opt-in
 
 The [Debian package at `66e5a0b`](https://github.com/accolver/aerogrid/issues/82)
