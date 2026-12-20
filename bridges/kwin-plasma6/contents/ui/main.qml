@@ -6,7 +6,7 @@
 //   before assigning rounded `Qt.rect(...)` to `window.frameGeometry` (`R1-C7`).
 // - Filters `window.internalWindow === true` from managed windows (`R1-H8`).
 // - Saves & restores `{ skipTaskbar, skipSwitcher, skipPager }` per `internalId` (`R1-H8`).
-// - Serialized 3-step `org.kde.kglobalaccel` cleanup + window unminimize after >3s daemon loss (`R1-C2`, `R1-M6`).
+// - Serialized orphan-only `org.kde.kglobalaccel` cleanup + window unminimize after >3s daemon loss (`R1-C2`, `R1-M6`).
 // - Guards `workspace.desktops.length > 0` and `!win.deleted && !win.minimized` inside `Qt.callLater()` (`R1-M4`).
 
 import QtQuick
@@ -46,11 +46,10 @@ Item {
     property var preModalWindow: null
     property double pendingModalToken: 0
 
-    // Serialized 3-step KGlobalAccel cleanup state (`R1-C2`, `R1-M6`)
-    property string cleanupComponentPath: ""
-    property var cleanupNamesQueue: []
-    property bool cleanupInFlight: false
-    property var cleanupFence: null
+    // Serialized orphan-only KGlobalAccel cleanup state (`R1-C2`, `R1-M6`)
+    property var cleanupRun: null
+    property bool cleanupWanted: false
+    property bool cleanupSuperseded: false
 
     // --- D-Bus Long-Poll (`PollCommands(s) -> s`) & Batched Events (`PushEventBatch(s) -> b`) ---
 
@@ -80,7 +79,11 @@ Item {
                 return;
             }
             disconnectRestoreTimer.stop();
+            root.cleanupSuperseded = envelope.superseded;
+            root.cleanupWanted = false;
+            cleanupRetryTimer.stop();
             if (envelope.superseded) {
+                if (root.cleanupRun) root.pumpCleanup();
                 root.connected = false;
                 reconnectTimer.start();
                 return;
@@ -88,6 +91,7 @@ Item {
             root.recoveryAttempts = 0;
             if (!root.connected) root.connectionToken = {};
             root.connected = true;
+            if (root.cleanupRun) root.pumpCleanup();
             try {
                 root.handlePollEnvelope(envelope);
             } catch (err) {
@@ -140,7 +144,7 @@ Item {
         }
     }
 
-    // --- Serialized 3-Step KGlobalAccel Disconnect Cleanup (`R1-C2`, `R1-M6`) ---
+    // --- Serialized KGlobalAccel orphan cleanup (`R1-C2`, `R1-M6`) ---
 
     KWin.DBusCall {
         id: cleanupGetCompCall
@@ -149,42 +153,27 @@ Item {
         dbusInterface: "org.kde.KGlobalAccel"
         method: "getComponent"
 
-        onFinished: (replyArgs) => {
-            if (!root.cleanupCurrent()) return;
-            if (replyArgs && replyArgs.length > 0 && replyArgs[0]) {
-                root.cleanupComponentPath = String(replyArgs[0]);
-                cleanupNamesCall.path = root.cleanupComponentPath;
-                cleanupNamesCall.arguments = [];
-                cleanupNamesCall.call();
-            } else {
-                root.endCleanup();
-            }
-        }
-
-        onFailed: () => {
-            root.endCleanup();
-        }
+        onFinished: (replyArgs) => root.cleanupReply(replyArgs)
+        onFailed: () => root.cleanupReply(null)
     }
 
     KWin.DBusCall {
         id: cleanupNamesCall
         service: "org.kde.kglobalaccel"
-        path: "/component/aerospace_rs"
         dbusInterface: "org.kde.kglobalaccel.Component"
         method: "shortcutNames"
+        onFinished: (replyArgs) => root.cleanupReply(replyArgs)
+        onFailed: () => root.cleanupReply(null)
+    }
 
-        onFinished: (replyArgs) => {
-            if (!root.cleanupCurrent()) return;
-            const names = (replyArgs && replyArgs.length > 0 && Array.isArray(replyArgs[0]))
-                ? replyArgs[0].slice()
-                : [];
-            root.cleanupNamesQueue = names;
-            root.pumpNextUnregister();
-        }
-
-        onFailed: () => {
-            root.endCleanup();
-        }
+    KWin.DBusCall {
+        id: cleanupOwnerCall
+        service: "org.freedesktop.DBus"
+        path: "/org/freedesktop/DBus"
+        dbusInterface: "org.freedesktop.DBus"
+        method: "NameHasOwner"
+        onFinished: (replyArgs) => root.cleanupReply(replyArgs)
+        onFailed: () => root.cleanupReply(null)
     }
 
     KWin.DBusCall {
@@ -193,24 +182,15 @@ Item {
         path: "/kglobalaccel"
         dbusInterface: "org.kde.KGlobalAccel"
         method: "unregister"
-
-        onFinished: () => root.pumpNextUnregister()
-        onFailed: () => root.pumpNextUnregister()
+        onFinished: (replyArgs) => root.cleanupReply(replyArgs)
+        onFailed: () => root.cleanupReply(null)
     }
 
-    KWin.DBusCall {
-        id: cleanupFinishCall
-        service: "org.kde.kglobalaccel"
-        path: "/component/aerospace_rs"
-        dbusInterface: "org.kde.kglobalaccel.Component"
-        method: "cleanUp"
-
-        onFinished: () => {
-            root.endCleanup();
-        }
-        onFailed: () => {
-            root.endCleanup();
-        }
+    Timer {
+        id: cleanupRetryTimer
+        interval: 5000
+        repeat: false
+        onTriggered: root.startKGlobalAccelCleanup()
     }
 
     Timer {
@@ -941,44 +921,101 @@ Item {
     }
 
     function startKGlobalAccelCleanup() {
-        if (!root.lifetime.live || root.connected || root.cleanupInFlight) {
+        if (!root.lifetime.live || root.connected || root.cleanupSuperseded) return;
+        if (root.cleanupRun) {
+            // A watchdog for a later disconnect may arrive before the old reply.
+            if (!root.cleanupRun.current()) root.cleanupWanted = true;
             return;
         }
-        root.cleanupFence = root.recoveryFence();
-        root.cleanupInFlight = true;
-        cleanupGetCompCall.arguments = ["aerospace-rs"];
-        cleanupGetCompCall.call();
+        const script = root.lifetime;
+        const connection = root.connectionToken;
+        const epoch = root.daemonEpoch;
+        // Unlike recoveryFence(), a failed snapshot does not retire orphan cleanup.
+        const current = () => script.live && root.lifetime === script && !root.connected
+            && !root.cleanupSuperseded && root.connectionToken === connection && root.daemonEpoch === epoch;
+        root.cleanupRun = {current, pending: false, step: "component", groups: {}, owners: [],
+            names: []};
+        root.pumpCleanup();
     }
 
-    // Keep the slot until the outstanding callback returns. A late reply
-    // must never be interpreted using a newer cleanup's fence.
-    function endCleanup() {
+    function cleanupReply(args) {
         if (!root.lifetime.live) return;
-        root.cleanupNamesQueue = [];
-        root.cleanupComponentPath = "";
-        root.cleanupFence = null;
-        root.cleanupInFlight = false;
+        const run = root.cleanupRun;
+        if (!run || !run.pending) return;
+        run.pending = false;
+        if (!run.current()) {
+            root.pumpCleanup();
+            return;
+        }
+        const value = args && args.length === 1 ? args[0] : undefined;
+        if (run.step === "component") {
+            if (typeof value === "string" && value.startsWith("/component/")) {
+                run.path = value;
+                run.step = "names";
+            } else {
+                run.step = "done";
+            }
+        } else if (run.step === "names") {
+            if (value && typeof value !== "string" && Number.isInteger(value.length)) {
+                for (let i = 0; i < value.length; i++) {
+                    const name = value[i];
+                    if (typeof name !== "string") continue;
+                    const match = /^_k_session:[0-9a-fA-F]{32}(:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+):mode-.+-id-\d+$/.exec(name);
+                    if (!match || match[1].length > 255) continue;
+                    const owner = match[1];
+                    if (!run.groups[owner]) {
+                        run.groups[owner] = [];
+                        run.owners.push(owner);
+                    }
+                    run.groups[owner].push(name);
+                }
+            }
+            run.step = "next";
+        } else if (run.step === "owner") {
+            // Only a dead unique bus name stays dead across a delayed unregister.
+            if (value === false) run.names = run.groups[run.owner];
+            run.step = "next";
+        } else if (run.step === "unregister") {
+            run.step = "next";
+        }
+        root.pumpCleanup();
     }
 
-    function cleanupCurrent() {
-        if (!root.lifetime.live) return false;
-        if (root.cleanupFence && root.cleanupFence()) return true;
-        root.endCleanup();
-        return false;
-    }
-
-    function pumpNextUnregister() {
-        if (!root.cleanupCurrent()) return;
-        if (root.cleanupNamesQueue.length > 0) {
-            const nextName = root.cleanupNamesQueue.shift();
-            cleanupUnregCall.arguments = ["aerospace-rs", nextName];
+    function pumpCleanup() {
+        const run = root.cleanupRun;
+        // Never recycle a DBusCall until its own success/failure callback drains.
+        if (!run || run.pending || !root.lifetime.live) return;
+        const current = run.current();
+        if (!current || run.step === "done" ||
+                (run.step === "next" && !run.names.length && !run.owners.length)) {
+            root.cleanupRun = null;
+            if (root.cleanupWanted) {
+                root.cleanupWanted = false;
+                root.startKGlobalAccelCleanup();
+            } else if (current) {
+                // Even an empty pass may precede a lost reply and a later crash.
+                cleanupRetryTimer.restart();
+            }
+            return;
+        }
+        if (root.pollInFlight) return;
+        run.pending = true;
+        if (run.step === "component") {
+            cleanupGetCompCall.arguments = ["aerospace-rs"];
+            cleanupGetCompCall.call();
+        } else if (run.step === "names") {
+            cleanupNamesCall.path = run.path;
+            cleanupNamesCall.arguments = ["default"];
+            cleanupNamesCall.call();
+        } else if (run.names.length) {
+            run.step = "unregister";
+            cleanupUnregCall.arguments = ["aerospace-rs", run.names.shift()];
             cleanupUnregCall.call();
-        } else if (root.cleanupComponentPath) {
-            cleanupFinishCall.path = root.cleanupComponentPath;
-            cleanupFinishCall.arguments = [];
-            cleanupFinishCall.call();
         } else {
-            root.endCleanup();
+            run.step = "owner";
+            run.owner = run.owners.shift();
+            cleanupOwnerCall.arguments = [run.owner];
+            cleanupOwnerCall.call();
         }
     }
 
@@ -1026,6 +1063,7 @@ Item {
             disconnectRestoreTimer.start();
         }
         reconnectTimer.start();
+        if (root.cleanupRun) root.pumpCleanup();
     }
 
     function startPoll() {

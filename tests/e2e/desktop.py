@@ -729,6 +729,11 @@ def run(work, daemon, cli, fixture_cmd):
             replace_script(work, wait, children, snapshot, hidden, query, events,
                            before, last_focus, manager.pid, checkpoints, shortcut)
             if shortcut:
+                from kwin_shortcut import crash_recovery
+                close(subscriber)
+                children.remove(subscriber)
+                crash_recovery(work, manager, args, wait, children, connected, query, snapshot,
+                               cli, before, adopted, fixture.pid)
                 return
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
