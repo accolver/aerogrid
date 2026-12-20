@@ -1683,6 +1683,16 @@ impl DaemonBrain {
                     );
                 }
             }
+            PlatformEvent::LateConfigureReadback {
+                handle,
+                tx_gen,
+                rect,
+                at,
+            } => {
+                self.advance_now(at);
+                let tol = self.tolerance_for_handle(Some(handle));
+                self.confirm_kwin_geometry(handle, tx_gen, rect, tol);
+            }
             PlatformEvent::ApplyOutcome { outcome, at } => {
                 self.advance_now(at);
                 self.reduce_apply_outcome(outcome, at);

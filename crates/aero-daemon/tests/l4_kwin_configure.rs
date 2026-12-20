@@ -371,6 +371,15 @@ async fn restore_retires_old_move_without_consuming_new_fullscreen_readback() {
 
 #[tokio::test]
 async fn tagged_commit_after_silent_retry_sweep_is_not_a_clamp() {
+    late_retry_confirmation(false).await;
+}
+
+#[tokio::test]
+async fn matching_frame_readback_after_silent_retry_sweep_settles_without_signal() {
+    late_retry_confirmation(true).await;
+}
+
+async fn late_retry_confirmation(readback: bool) {
     tokio::time::timeout(LIMIT, async {
         let bus = PrivateDbus::start().await;
         let mut s = Session::new(&bus, true).await;
@@ -403,12 +412,14 @@ async fn tagged_commit_after_silent_retry_sweep_is_not_a_clamp() {
                 break;
             }
         }
-        s.push(
-            2,
-            json!([{"type":"WindowGeometryObserved","internal_id":"silent",
-            "tx_gen":silent.tx_gen,"rect":silent.target_rect}]),
-        )
-        .await;
+        let sample = if readback {
+            json!({"type":"FrameApplied","internal_id":"silent",
+                "tx_gen":silent.tx_gen,"observed_rect":silent.target_rect})
+        } else {
+            json!({"type":"WindowGeometryObserved","internal_id":"silent",
+                "tx_gen":silent.tx_gen,"rect":silent.target_rect})
+        };
+        s.push(2, json!([sample])).await;
         while let Ok(ev) = s.events.try_recv() {
             s.brain.push_platform_event(ev);
         }
@@ -485,15 +496,28 @@ async fn silent_kwin_expiry_does_not_confirm_the_target() {
         )
         .await;
         assert_eq!(replay, s.last);
-        s.push(
-            2,
-            json!([{"type":"FrameApplied","internal_id":"silent",
-            "tx_gen":silent.tx_gen,"observed_rect":silent.target_rect}]),
-        )
-        .await;
+        let frame = json!({"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":silent.tx_gen,"observed_rect":silent.target_rect});
+        s.push(2, json!([frame, frame])).await;
+        let mut readbacks = 0;
         while let Ok(ev) = s.events.try_recv() {
             assert!(!matches!(ev, PlatformEvent::ApplyOutcome { .. }), "{ev:?}");
+            if matches!(ev, PlatformEvent::LateConfigureReadback { .. }) {
+                readbacks += 1;
+            }
+            s.brain.push_platform_event(ev);
         }
+        assert_eq!(readbacks, 1);
+        // Even a matching readback cannot bypass the deadline if the Brain
+        // drains it at expiry, before running its deadline sweep.
+        s.brain.drain_all(s.clock.advance_ms(500));
+        assert!(s.brain.take_pending_async_plans().iter().any(|packet| {
+            packet
+                .plan
+                .show_and_move
+                .iter()
+                .any(|op| op.handle == s.handles[0] && op.tx_gen > silent.tx_gen)
+        }));
     })
     .await
     .unwrap();

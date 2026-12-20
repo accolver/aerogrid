@@ -122,10 +122,16 @@ impl BatchCursor {
 }
 
 #[derive(Clone, Copy)]
+enum DirectReadback {
+    Fullscreen,
+    SilentExpiry,
+}
+
+#[derive(Clone, Copy)]
 struct WindowCommand {
     seq: u64,
     tx_gen: u64,
-    pending_fullscreen: bool,
+    readback: Option<DirectReadback>,
 }
 
 #[derive(Default)]
@@ -211,7 +217,7 @@ impl KWinBridgeState {
             WindowCommand {
                 seq: self.next_seq.saturating_add(1),
                 tx_gen,
-                pending_fullscreen: fullscreen,
+                readback: fullscreen.then_some(DirectReadback::Fullscreen),
             },
         );
     }
@@ -221,6 +227,22 @@ impl KWinBridgeState {
             .get(&handle)
             .copied()
             .filter(|cmd| cmd.seq <= self.offered_through_seq && cmd.tx_gen == tx_gen)
+    }
+
+    fn expire_configures(
+        &mut self,
+        now: SimInstant,
+    ) -> Vec<(PlatformWindowHandle, u64, aero_platform::Rect)> {
+        self.configure_tracker
+            .expire_with_silence(now, |handle, tx_gen| {
+                if let Some(cmd) = self
+                    .window_commands
+                    .get_mut(&handle)
+                    .filter(|c| c.tx_gen == tx_gen)
+                {
+                    cmd.readback = Some(DirectReadback::SilentExpiry);
+                }
+            })
     }
 
     fn offer_configures(&mut self, now: SimInstant) {
@@ -810,7 +832,7 @@ impl KdeBackend {
                                 Ok(guard) => guard,
                                 Err(p) => p.into_inner(),
                             };
-                            let exp = g.configure_tracker.expire(now);
+                            let exp = g.expire_configures(now);
                             let more = g.configure_tracker.next_deadline_us().is_some();
                             (exp, more)
                         };
@@ -1700,11 +1722,22 @@ fn reduce_kwin_event(
                 let Some(cmd) = g.offered(handle, tx_gen) else {
                     return;
                 };
-                let immediate = if cmd.pending_fullscreen {
+                let immediate = if let Some(kind) = cmd.readback {
                     // Consume the direct reply once, but retain the generation
                     // for subsequent geometry from older, untagged scripts.
                     if let Some(latest) = g.window_commands.get_mut(&handle) {
-                        latest.pending_fullscreen = false;
+                        latest.readback = None;
+                    }
+                    if matches!(kind, DirectReadback::SilentExpiry) {
+                        // Only Brain knows whether this move is still applying.
+                        // A readback isn't a pointer signal or a new apply outcome.
+                        out.push(PlatformEvent::LateConfigureReadback {
+                            handle,
+                            tx_gen,
+                            rect: observed_rect,
+                            at: now,
+                        });
+                        return;
                     }
                     Some((tx_gen, observed_rect))
                 } else if g.configure_tracker.is_armed_for(handle, tx_gen) {
