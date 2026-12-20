@@ -194,7 +194,19 @@ for ((i=0; i<200; i++)); do
     fi
     sleep 0.1
 done
-[[ ${exec_ready:-0} == 1 ]] || { echo 'Shell extensions did not become ready' >&2; exit 1; }
+if [[ ${exec_ready:-0} != 1 ]]; then
+    echo 'Shell extensions did not become ready' >&2
+    if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
+        if [[ -s $XDG_RUNTIME_DIR/modal-startup.json ]]; then
+            cat "$XDG_RUNTIME_DIR/modal-startup.json" >&2
+        fi
+        timeout 2 gdbus call --session --dest org.gnome.Shell \
+            --object-path /org/gnome/Shell/Extensions \
+            --method org.gnome.Shell.Extensions.GetExtensionInfo observer@aerogrid.test \
+            | head -c 2048 >&2 || true
+    fi
+    exit 1
+fi
 if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
     /usr/bin/python3 -B tests/e2e/linux-wayland/modal.py "$shell_pid" "$bin"
     exit

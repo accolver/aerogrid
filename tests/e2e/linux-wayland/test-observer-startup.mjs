@@ -52,6 +52,7 @@ frames.length = 0;
 Main.layoutManager._startingUp = true;
 Main.overview.visible = true;
 const modal = readFileSync(new URL('./modal.js', import.meta.url), 'utf8');
+const phases = [];
 const backend = {get_default_seat: () => ({create_virtual_device: () => ({})})};
 runInNewContext(modal.replace(/^import .*;$/gm, '').replace('export default ', '') +
     '\nnew ModalObserver().enable();', {
@@ -64,6 +65,12 @@ runInNewContext(modal.replace(/^import .*;$/gm, '').replace('export default ', '
     },
     GLib: {
         ...GLib, getenv: key => ({AEROGRID_MODAL: '1', AEROGRID_HEADLESS_PID: '123'})[key],
+        file_set_contents(path, text) {
+            if (path.endsWith('/modal-startup.json'))
+                phases.push(JSON.parse(text).phase);
+            else
+                GLib.file_set_contents(path, text);
+        },
         get_user_runtime_dir: () => '/tmp/aerogrid-test.abcdefgh/run',
         file_read_link: () => '123', FileTest: {EXISTS: 1}, file_test: () => false,
         file_get_contents: () => [true, Buffer.from('--headless\0--virtual-monitor\0--no-x11\0aerogrid-test\0')],
@@ -71,6 +78,7 @@ runInNewContext(modal.replace(/^import .*;$/gm, '').replace('export default ', '
 });
 assert.equal(tick(), true);
 assert.equal(Main.overview.visible, true, 'modal observer interrupted Shell startup');
+assert.deepEqual(phases, ['keyboard', 'startup']);
 assert.equal(frames.length, 0);
 Main.layoutManager._startingUp = false;
 Main.actionMode = 2;
@@ -84,3 +92,4 @@ assert.equal(frames[0].ready, true);
 Main.actionMode = 0;
 tick();
 assert.equal(frames[1].ready, false);
+assert.deepEqual(phases, ['keyboard', 'startup', 'overview', 'grab', 'bindings']);

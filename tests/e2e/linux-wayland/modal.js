@@ -24,20 +24,41 @@ export default class ModalObserver extends Extension {
             !argv.includes('--no-x11') || !argv.includes('aerogrid-test'))
             throw new Error('Modal input requires the private headless compositor');
 
+        // Preserve startup progress separately: only frames.json can signal
+        // readiness, and a failing first sample may never produce that file.
+        let lastPhase;
+        const progress = phase => {
+            if (phase !== lastPhase) {
+                GLib.file_set_contents(`${dir}/modal-startup.json`, JSON.stringify({
+                    phase, starting: Boolean(Main.layoutManager._startingUp),
+                    overview: Main.overview.visible, mode: Main.actionMode,
+                }));
+                lastPhase = phase;
+            }
+        };
+        progress('keyboard');
         const backend = global.stage.context?.get_backend?.() ?? Clutter.get_default_backend();
         const keyboard = backend.get_default_seat().create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
         this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             // Dismissing Overview during startup can leave the Shell cover
             // intercepting input. Keep reporting later mode changes on rebase.
-            if (seq === 0 && Main.layoutManager._startingUp)
+            if (seq === 0 && Main.layoutManager._startingUp) {
+                progress('startup');
                 return GLib.SOURCE_CONTINUE;
+            }
             if (Main.overview.visible)
                 Main.overview.hide();
-            if (seq === 0 && (Main.overview.visible || Main.actionMode !== Shell.ActionMode.NORMAL))
+            if (seq === 0 && (Main.overview.visible || Main.actionMode !== Shell.ActionMode.NORMAL)) {
+                progress('overview');
                 return GLib.SOURCE_CONTINUE;
+            }
+            if (seq === 0)
+                progress('grab');
             const grab = global.stage.get_grab_actor();
             if (grab && !actors.has(grab))
                 actors.set(grab, seq + 1);
+            if (seq === 0)
+                progress('bindings');
             const state = {
                 seq: ++seq, serial, depth: Main.modalCount, grab: actors.get(grab) ?? 0,
                 grabbed: global.stage.is_grabbed,
