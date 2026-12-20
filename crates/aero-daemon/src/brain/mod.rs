@@ -33,6 +33,7 @@ use aero_core::{
 };
 use aero_ipc::subscribe::SubscriberHub;
 use aero_ipc::{ClientRequest, ServerAnswer, ServerEvent};
+use aero_platform::backend::WalFailure;
 use aero_platform::{
     ApplyOutcome, BackendCapabilities, CommandToken, DesiredLayoutPlan, FocusOp, HideMethod,
     MonitorInfo, NativeWindowStateOp, PlatformBackend, PlatformError, PlatformEvent,
@@ -386,6 +387,32 @@ pub(super) enum BgRpcKind {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+enum X11Retry {
+    Scheduled(SimInstant),
+    Dispatched,
+    TimeoutScheduled(SimInstant),
+    FinalDispatched,
+    Exhausted,
+}
+
+impl X11Retry {
+    fn deadline(self) -> Option<SimInstant> {
+        match self {
+            Self::Scheduled(at) | Self::TimeoutScheduled(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    fn dispatched(&mut self) {
+        *self = match *self {
+            Self::Scheduled(_) => Self::Dispatched,
+            Self::TimeoutScheduled(_) => Self::FinalDispatched,
+            other => other,
+        };
+    }
+}
+
 struct MacPark {
     transfer_deadline: SimInstant,
     held: bool,
@@ -478,8 +505,8 @@ pub struct DaemonBrain {
     /// Latest X11 hide generation and whether an earlier attempt might have run.
     pending_x11_hides: BTreeMap<PlatformWindowHandle, (u64, bool)>,
     x11_lifetimes: BTreeMap<PlatformWindowHandle, [u32; 4]>,
-    /// One automatic retry per uninterrupted hide intent. None means spent.
-    x11_wal_retries: BTreeMap<PlatformWindowHandle, Option<SimInstant>>,
+    x11_wal_retries: BTreeMap<PlatformWindowHandle, X11Retry>,
+    last_x11_wal_failure: Option<(u64, u64, WalFailure)>,
     pending_x11_shows: BTreeMap<PlatformWindowHandle, (u64, u64)>,
     /// Latest `plan_id` that touched each handle (gates `WalFailed` rollback against supersession).
     pub(super) handle_last_plan_id: BTreeMap<PlatformWindowHandle, u64>,
@@ -606,6 +633,7 @@ impl DaemonBrain {
             pending_x11_hides: BTreeMap::new(),
             x11_lifetimes: BTreeMap::new(),
             x11_wal_retries: BTreeMap::new(),
+            last_x11_wal_failure: None,
             pending_x11_shows: BTreeMap::new(),
             handle_last_plan_id: BTreeMap::new(),
             experimental_minimize: false,
@@ -721,7 +749,11 @@ impl DaemonBrain {
             || self.geometry_fsm.has_active_deadlines()
             || self.world.has_pending_transitions()
             || self.unlock_prune_deadline.is_some()
-            || (!self.world.is_lock_frozen() && self.x11_wal_retries.values().any(Option::is_some))
+            || (!self.world.is_lock_frozen()
+                && self
+                    .x11_wal_retries
+                    .values()
+                    .any(|r| r.deadline().is_some()))
     }
 
     #[must_use]
@@ -1275,15 +1307,13 @@ impl DaemonBrain {
             && self
                 .x11_wal_retries
                 .values()
-                .flatten()
-                .any(|&at| self.now >= at)
+                .filter_map(|r| r.deadline())
+                .any(|at| self.now >= at)
         {
-            for deadline in self.x11_wal_retries.values_mut() {
-                if deadline.is_some_and(|at| self.now >= at) {
-                    *deadline = None;
-                }
-            }
             self.emit_layout_plan_inner(true);
+            // A no-longer-eligible window must not keep the idle sweep armed.
+            self.x11_wal_retries
+                .retain(|_, r| r.deadline().is_none_or(|at| at > self.now));
         }
         // 4. Geometry Echo FSM deadline sweep (`Applying` retries & `Clamped` breaker).
         let geo_effects = self.geometry_fsm.expire_deadlines(self.now);
@@ -2886,6 +2916,19 @@ impl DaemonBrain {
         }
     }
 
+    fn record_x11_hide_failure(&mut self, handle: PlatformWindowHandle, kind: WalFailure) {
+        if self.pending_x11_hides.contains_key(&handle) && self.enabled {
+            let retry = match self.x11_wal_retries.get(&handle) {
+                None => X11Retry::Scheduled(self.now.plus_millis(100)),
+                Some(X11Retry::Dispatched) if kind == WalFailure::Deadline => {
+                    X11Retry::TimeoutScheduled(self.now.plus_millis(500))
+                }
+                _ => X11Retry::Exhausted,
+            };
+            self.x11_wal_retries.insert(handle, retry);
+        }
+    }
+
     fn reduce_apply_outcome(&mut self, outcome: ApplyOutcome, at: SimInstant) {
         self.confirm_corner_show(&outcome);
         match outcome {
@@ -2925,6 +2968,7 @@ impl DaemonBrain {
                 }
             }
             ApplyOutcome::WalFailed {
+                kind,
                 plan_id,
                 wal_seq,
                 reason,
@@ -2935,15 +2979,14 @@ impl DaemonBrain {
                     "WAL commit failed (plan={plan_id}, wal_seq={wal_seq}): {reason}"
                 ));
                 let mut release = false;
+                if self.profile == TargetProfile::LinuxX11 {
+                    self.last_x11_wal_failure = Some((plan_id, wal_seq, kind));
+                }
                 if let Some(aborted_hides) = self.plan_hidden_handles.remove(&plan_id) {
                     for h in aborted_hides {
                         // Only roll back handles not already superseded by a newer plan!
                         if self.handle_last_plan_id.get(&h).copied() == Some(plan_id) {
-                            if self.pending_x11_hides.contains_key(&h) && self.enabled {
-                                self.x11_wal_retries
-                                    .entry(h)
-                                    .or_insert_with(|| Some(self.now.saturating_add_us(100_000)));
-                            }
+                            self.record_x11_hide_failure(h, kind);
                             if self
                                 .pending_x11_hides
                                 .get(&h)
@@ -4117,6 +4160,9 @@ impl DaemonBrain {
                 if let Some(st) = self.geometry_fsm.state(handle) {
                     let _ = write!(out, "\ngeometry_fsm: {st:?}");
                 }
+                if self.profile == TargetProfile::LinuxX11 {
+                    self.append_x11_debug(handle, &mut out);
+                }
                 record_cmd_output(tx, 0, &out, "");
             }
             (PendingRpcKind::Volume, Ok(RpcPayload::VolumeAdjusted { .. })) => {
@@ -4472,7 +4518,7 @@ impl DaemonBrain {
                 diff.hides.push(op);
                 diff.recovery_entries.push(entry);
             }
-            self.carry_x11_hides(&mut diff, tx_gen);
+            self.carry_x11_hides(&mut diff, tx_gen, retry_hide);
             for (request, op) in diff.retry_shows {
                 if self.geometry_fsm.prepare_set_frame(request) {
                     diff.show_and_move.push(op);
@@ -4544,16 +4590,50 @@ impl DaemonBrain {
         self.dispatch_built_plan(plan);
     }
 
-    fn carry_x11_hides(&mut self, diff: &mut LayoutDiffBatch, tx_gen: u64) {
-        for &handle in self.pending_x11_hides.keys() {
-            if self.world.is_lock_frozen() && self.x11_wal_retries.contains_key(&handle) {
+    fn append_x11_debug(&self, handle: PlatformWindowHandle, out: &mut String) {
+        let _ = write!(
+            out,
+            "\nx11_plan: {:?} pending_hide={:?} retry={:?}",
+            self.handle_last_plan_id.get(&handle),
+            self.pending_x11_hides.get(&handle),
+            self.x11_wal_retries.get(&handle)
+        );
+        if let Some((plan, seq, kind)) = self.last_x11_wal_failure {
+            let _ = write!(
+                out,
+                "\nx11_last_wal_error: plan={plan} seq={seq} failure={kind:?}"
+            );
+        }
+    }
+
+    fn defer_x11_hide(&self, handle: PlatformWindowHandle, timer: bool) -> bool {
+        let Some(retry) = self.x11_wal_retries.get(&handle) else {
+            return false;
+        };
+        // Exhaustion stops automatic retries, not independently required plans.
+        self.world.is_lock_frozen()
+            || (timer
+                && (matches!(retry, X11Retry::Exhausted)
+                    || retry.deadline().is_some_and(|at| self.now < at)))
+    }
+
+    fn carry_x11_hides(&mut self, diff: &mut LayoutDiffBatch, tx_gen: u64, timer: bool) {
+        // Failed first attempts roll back optimistic membership. Rebuild
+        // those from the same live model as superseded, uncertain hides.
+        let rolled_back = self
+            .x11_wal_retries
+            .keys()
+            .filter(|h| !self.pending_x11_hides.contains_key(h));
+        for &handle in self.pending_x11_hides.keys().chain(rolled_back) {
+            if self.defer_x11_hide(handle, timer) {
                 continue;
             }
             let Some(wk) = self.world.window_by_handle(handle) else {
                 continue;
             };
             let win = &self.world.windows()[wk];
-            if !self.hidden_handles.contains(&handle)
+            if (!self.hidden_handles.contains(&handle)
+                && !self.x11_wal_retries.contains_key(&handle))
                 || !win.is_focusable_inhabited()
                 || win.is_pending_native_transition()
                 || self
@@ -4567,6 +4647,7 @@ impl DaemonBrain {
                 .last_physical_rect
                 .or(win.floating_rect)
                 .unwrap_or(win.last_restore_rect);
+            self.hidden_handles.insert(handle);
             self.geometry_fsm.on_hide(handle, tx_gen);
             if diff.suppress_focus_from_hiding.len() < 8 {
                 diff.suppress_focus_from_hiding.push(handle);
@@ -4779,7 +4860,9 @@ impl DaemonBrain {
                 && !win.is_pending_native_transition()
             {
                 let prior = self.mac_parks.get(&handle);
-                if self.world.is_lock_frozen() && self.x11_wal_retries.contains_key(&handle) {
+                // Retried intents cannot by themselves turn a no-op refresh
+                // into another plan. carry_x11_hides handles them if due.
+                if self.x11_wal_retries.contains_key(&handle) {
                     continue;
                 }
                 if self.profile == TargetProfile::MacOs
@@ -5090,8 +5173,8 @@ impl DaemonBrain {
                 }
             }
             for op in &plan.hides {
-                if let Some(deadline) = self.x11_wal_retries.get_mut(&op.handle) {
-                    *deadline = None;
+                if let Some(retry) = self.x11_wal_retries.get_mut(&op.handle) {
+                    retry.dispatched();
                 }
                 // A superseded show may never have mapped the previously hidden client.
                 let retry = self.pending_x11_shows.remove(&op.handle).is_some()
