@@ -543,6 +543,21 @@ test('KWin unmaximize cannot let a stale sibling move undo a newer hide', () => 
     assert.deepEqual(events.filter(e => e.type === 'FrameApplied').map(e => e.internal_id), ['a']);
 });
 
+test('KWin later poll command cannot undo a newer hide from an earlier setter', () => {
+    const {root, track, events} = minimizeFixture();
+    const a = track('a'), b = track('b');
+    a.moveable = a.resizeable = true;
+    a.setMaximize = () => root.executeCommand({type: 'HideAndFocus',
+        hides: [{internal_id: 'b', tx_gen: 3}]});
+    root.handlePollEnvelope({commands: [
+        {type: 'ShowAndMove', ops: [{internal_id: 'a', tx_gen: 2, target_rect: {}}]},
+        {type: 'ShowAndMove', ops: [{internal_id: 'b', tx_gen: 2, is_native_fullscreen: true}]},
+    ]});
+    assert.equal(b.minimized, true);
+    assert.equal(root.windowSignals.b.txGen, 3);
+    assert.deepEqual(events.filter(e => e.type === 'FrameApplied').map(e => e.internal_id), ['a']);
+});
+
 test('KWin handshake during a move fences later commands in the same poll', () => {
     const {root, track, events} = minimizeFixture();
     const a = track('a');

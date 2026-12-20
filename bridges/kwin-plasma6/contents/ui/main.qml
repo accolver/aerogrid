@@ -1037,6 +1037,9 @@ Item {
                     }
                     const registration = targets[i].registration;
                     const previous = targets[i].previous;
+                    // An earlier command in this reply may already have
+                    // triggered a newer transaction. Handshake resets txGen.
+                    if (previous > op.tx_gen) continue;
                     // External activation may release the original hide; only
                     // a successor's ownership must prevent this show.
                     const saved = root.hiddenSavedFlags[op.internal_id];
