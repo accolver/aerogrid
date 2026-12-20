@@ -1320,7 +1320,9 @@ impl PlatformBackend for KdeBackend {
             }
             RestoreSummary {
                 restored: 0,
-                failed: entries.len(),
+                // Even with no in-memory entries, shutdown needs a bridge
+                // confirmation before it can discard an earlier journal.
+                failed: entries.len().max(1),
             }
         };
         let kga_rem = deadline
