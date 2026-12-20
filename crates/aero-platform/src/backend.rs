@@ -188,6 +188,9 @@ pub struct TrayMenuState {
     pub enabled: bool,
     pub read_only: bool,
     pub workspaces: Vec<String>,
+    /// (monitor ID, visible workspace name) in the same spatial order as list-monitors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_workspaces: Vec<(String, String)>,
     pub focused_monitor_id: Option<String>,
     pub wal_warning: Option<String>,
     pub login_item_warning: Option<String>,
@@ -331,6 +334,12 @@ pub enum ApplyOutcome {
         handle: PlatformWindowHandle,
         tx_gen: u64,
     },
+    /// No hide was admitted. The WAL may already have been published.
+    GnomeHideRejected {
+        plan_id: u64,
+        epoch: u64,
+        cancelled_at_show: bool,
+    },
     WalFailed {
         #[serde(default)]
         kind: WalFailure,
@@ -386,17 +395,19 @@ pub struct WindowCreationInfo {
     pub is_xwayland: bool,
 }
 
-/// A tick can be consumed once. Release or supersession invalidates queued copies.
+/// An in-process event can be consumed once. Supersession invalidates queued copies.
 #[derive(Clone, Debug, Default)]
-pub struct RepeatPermit(Arc<std::sync::atomic::AtomicBool>);
+pub struct OneShotPermit(Arc<std::sync::atomic::AtomicBool>);
 
-impl PartialEq for RepeatPermit {
+pub type RepeatPermit = OneShotPermit;
+
+impl PartialEq for OneShotPermit {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-impl RepeatPermit {
+impl OneShotPermit {
     pub fn cancel(&self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -407,9 +418,25 @@ impl RepeatPermit {
     }
 }
 
+/// Authenticated GNOME stream identity and positive workspace-hide evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GnomeSnapshot {
+    pub epoch: u64,
+    pub owned: std::collections::BTreeSet<PlatformWindowHandle>,
+    pub ambiguous: std::collections::BTreeSet<PlatformWindowHandle>,
+}
+
 /// Normalized platform events fed into the Brain actor's Causal & Coalesced queues (TDD.md §6.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlatformEvent {
+    /// Verified X11 ownership transfer. The XID stays managed, but no work
+    /// stamped before this minimize may mutate it or restore it on replay.
+    X11Minimized {
+        handle: PlatformWindowHandle,
+        previous: [u32; 4],
+        lifetime: [u32; 4],
+        at: SimInstant,
+    },
     X11WindowDestroyed {
         handle: PlatformWindowHandle,
         lifetime: [u32; 4],
@@ -444,8 +471,13 @@ pub enum PlatformEvent {
     /// newly opened windows, and clears `hidden_handles`/`GeometryEchoFsm` to re-hide inactive
     /// workspaces cleanly without losing workspace assignments.
     BridgeReconnected {
+        #[serde(default)]
+        gnome: Option<Box<GnomeSnapshot>>,
         monitors: Vec<MonitorInfo>,
         live_windows: Vec<WindowCreationInfo>,
+        /// All windows report ownership; `is_minimized` excludes bridge-owned hides.
+        /// A legacy snapshot cannot establish a new native minimize for a known window.
+        minimize_ownership_known: bool,
         at: SimInstant,
     },
     MonitorTopologyChanged {
@@ -473,6 +505,21 @@ pub enum PlatformEvent {
         handle: PlatformWindowHandle,
         rect: Rect,
         left_mouse_down: bool,
+        at: SimInstant,
+    },
+    /// Geometry with a capture generation, coalesced like ordinary geometry.
+    ConfigureGeometryObserved {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        rect: Rect,
+        left_mouse_down: bool,
+        at: SimInstant,
+    },
+    /// One direct frame readback after silent bridge expiry, for confirmation only.
+    LateConfigureReadback {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        rect: Rect,
         at: SimInstant,
     },
     WindowTitleChanged {
@@ -503,6 +550,12 @@ pub enum PlatformEvent {
         point: Point,
         at: SimInstant,
     },
+    /// Automatic rollback, unlike an explicit user exit, can be superseded.
+    #[serde(skip)]
+    GnomeBindingReplayFailed {
+        permit: OneShotPermit,
+        at: SimInstant,
+    },
     TrayAction {
         action: TrayAction,
         at: SimInstant,
@@ -514,7 +567,7 @@ pub enum PlatformEvent {
         alt_move_start: Option<Rect>,
         at: SimInstant,
     },
-    /// A compositor lost its input stream. Do not commit an unobserved drop.
+    /// A native grab was cancelled or its input stream lost. Do not commit a drop.
     BridgeDragCancelled {
         at: SimInstant,
     },
@@ -564,6 +617,13 @@ pub enum PlatformEvent {
         outcome: ApplyOutcome,
         at: SimInstant,
     },
+    /// Raw bridge acknowledgement, never inferred from configure convergence.
+    GnomeFrameApplied {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        epoch: u64,
+        at: SimInstant,
+    },
     RpcResult {
         token: CommandToken,
         result: Result<RpcPayload, PlatformError>,
@@ -609,6 +669,38 @@ pub trait PlatformBackend: Send + Sync {
     }
 
     fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>);
+    /// Enqueue layout only on the authenticated stream that supplied the snapshot.
+    /// Call `admit` after reserving capacity; success commits the slot.
+    fn dispatch_gnome_show(
+        &self,
+        _epoch: u64,
+        _plan_id: u64,
+        _ops: Vec<WindowShowMoveOp>,
+        _restore_only: bool,
+        _admit: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
+    fn dispatch_gnome_hide(
+        &self,
+        _epoch: u64,
+        _plan_id: u64,
+        _hides: Vec<WindowHideOp>,
+        _focus: Option<FocusOp>,
+        _admit: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
+    /// Reserve on the originating ready sender before invoking `admit`.
+    fn dispatch_gnome_warp(
+        &self,
+        _epoch: u64,
+        _plan_id: u64,
+        _point: Point,
+        _admit: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
     /// Preserve the originating X11 lifetime across asynchronous dispatch.
     fn dispatch_show_with_lifetimes(
         &self,
@@ -641,6 +733,21 @@ pub trait PlatformBackend: Send + Sync {
         mode: &str,
         keymap: Arc<CompiledKeymap>,
     );
+    /// A command awaits this registration before committing the mode. Background
+    /// registrations instead describe an already desired state.
+    fn set_foreground_bindings_async(
+        &self,
+        token: CommandToken,
+        mode: &str,
+        keymap: Arc<CompiledKeymap>,
+    ) {
+        self.set_active_bindings_async(token, mode, keymap);
+    }
+    /// Finalize a foreground registration at Brain completion. A superseded
+    /// candidate can veto success. Backends without staging have nothing to do.
+    fn finish_foreground_bindings(&self, _token: CommandToken, _commit: bool) -> bool {
+        true
+    }
     fn request_full_refresh(&self, epoch: u64);
     fn close_window_async(
         &self,
@@ -660,6 +767,10 @@ pub trait PlatformBackend: Send + Sync {
     fn fetch_window_titles_async(&self, token: CommandToken, handles: Vec<PlatformWindowHandle>);
     fn dump_window_debug_info_async(&self, token: CommandToken, handle: PlatformWindowHandle);
     fn query_pointer_position_async(&self, token: CommandToken);
+    /// Register the RPC only on the ready stream that originated the command.
+    fn query_gnome_pointer(&self, _epoch: u64, _token: CommandToken) -> bool {
+        false
+    }
     fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp);
     fn set_login_item_async(&self, token: CommandToken, enabled: bool);
     fn set_native_window_state_async(
@@ -773,6 +884,8 @@ pub mod mock {
 
     #[derive(Debug, Default)]
     struct MockState {
+        gnome_epoch: Option<u64>,
+        gnome_queue_full: bool,
         dispatches: Vec<MockDispatch>,
         observed_rects: BTreeMap<PlatformWindowHandle, Rect>,
         hidden: BTreeMap<PlatformWindowHandle, bool>,
@@ -788,17 +901,48 @@ pub mod mock {
     ///
     /// Tracks real window geometry, hidden flags, focus, and pointer coordinates so tests assert
     /// concrete OS-boundary outcomes rather than vacuous call-count expectations (`AGENTS.md §2.4`).
-    #[derive(Debug)]
     pub struct MockPlatformBackend {
         capabilities: BackendCapabilities,
         state: Mutex<MockState>,
+        before_show: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        before_warp: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl std::fmt::Debug for MockPlatformBackend {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MockPlatformBackend")
+                .field("state", &self.state)
+                .finish_non_exhaustive()
+        }
     }
 
     impl MockPlatformBackend {
+        pub fn before_next_gnome_warp(&self, hook: impl FnOnce() + Send + 'static) {
+            if let Ok(mut slot) = self.before_warp.lock() {
+                *slot = Some(Box::new(hook));
+            }
+        }
+        pub fn before_next_gnome_show(&self, hook: impl FnOnce() + Send + 'static) {
+            if let Ok(mut slot) = self.before_show.lock() {
+                *slot = Some(Box::new(hook));
+            }
+        }
+        pub fn set_gnome_epoch(&self, epoch: u64) {
+            if let Ok(mut state) = self.state.lock() {
+                state.gnome_epoch = Some(epoch);
+            }
+        }
+        pub fn set_gnome_queue_full(&self, full: bool) {
+            if let Ok(mut state) = self.state.lock() {
+                state.gnome_queue_full = full;
+            }
+        }
         pub fn new(capabilities: BackendCapabilities) -> Self {
             Self {
                 capabilities,
                 state: Mutex::new(MockState::default()),
+                before_show: Mutex::new(None),
+                before_warp: Mutex::new(None),
             }
         }
 
@@ -862,6 +1006,54 @@ pub mod mock {
             self.capabilities
         }
 
+        fn dispatch_gnome_show(
+            &self,
+            epoch: u64,
+            plan_id: u64,
+            ops: Vec<WindowShowMoveOp>,
+            _restore_only: bool,
+            admit: &dyn Fn() -> bool,
+        ) -> bool {
+            if let Some(hook) = self
+                .before_show
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                hook();
+            }
+            if !self.state.lock().is_ok_and(|state| {
+                !state.gnome_queue_full && state.gnome_epoch.is_none_or(|e| e == epoch)
+            }) {
+                return false;
+            }
+            if !admit() {
+                return false;
+            }
+            self.dispatch_show_and_move(plan_id, ops);
+            true
+        }
+
+        fn dispatch_gnome_hide(
+            &self,
+            epoch: u64,
+            plan_id: u64,
+            hides: Vec<WindowHideOp>,
+            focus: Option<FocusOp>,
+            admit: &dyn Fn() -> bool,
+        ) -> bool {
+            if !self.state.lock().is_ok_and(|state| {
+                !state.gnome_queue_full && state.gnome_epoch.is_none_or(|e| e == epoch)
+            }) {
+                return false;
+            }
+            if !admit() {
+                return false;
+            }
+            self.dispatch_hide_and_focus(plan_id, hides, focus);
+            true
+        }
+
         fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>) {
             if let Ok(mut guard) = self.state.lock() {
                 for op in &ops {
@@ -895,6 +1087,34 @@ pub mod mock {
                     focus,
                 });
             }
+        }
+
+        fn dispatch_gnome_warp(
+            &self,
+            epoch: u64,
+            plan_id: u64,
+            point: Point,
+            admit: &dyn Fn() -> bool,
+        ) -> bool {
+            if let Some(hook) = self
+                .before_warp
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                hook();
+            }
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            if state.gnome_queue_full || state.gnome_epoch.is_some_and(|e| e != epoch) || !admit() {
+                return false;
+            }
+            state.pointer = point;
+            state
+                .dispatches
+                .push(MockDispatch::WarpPointer { plan_id, point });
+            true
         }
 
         fn dispatch_warp_pointer(&self, plan_id: u64, point: Point) {
@@ -962,6 +1182,17 @@ pub mod mock {
                     .dispatches
                     .push(MockDispatch::DumpDebugInfo { token, handle });
             }
+        }
+
+        fn query_gnome_pointer(&self, epoch: u64, token: CommandToken) -> bool {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            if state.gnome_queue_full || state.gnome_epoch != Some(epoch) {
+                return false;
+            }
+            state.dispatches.push(MockDispatch::QueryPointer { token });
+            true
         }
 
         fn query_pointer_position_async(&self, token: CommandToken) {

@@ -65,6 +65,142 @@ def tiled(windows, area):
     )
 
 
+def fixture_snapshot(data, fixture_pid, gesture):
+    windows = [w for w in data["windows"] if w["pid"] == fixture_pid]
+    valid = len(windows) == 2 and len({w["id"] for w in windows}) == 2
+    if gesture:
+        from gnome_gestures import record_probe
+        record_probe(gesture, data, valid)
+    if not valid:
+        return None
+    data["windows"] = sorted(windows, key=lambda w: w["id"])
+    return data
+
+
+def rehide_trace(work):
+    """Freeze the last observer flush without trusting arbitrary JSON fields."""
+    numbers = {"us", "stream", "depth", "id", "pending", "tx", "focus", "wal", "order", "count"}
+    flags = {"locked", "refresh", "minimized", "owned", "unhide", "reconnect", "active"}
+    kinds = {"hello", "close", "notify", "warning", "runtime", "restore",
+             "hidden-attempt", "frame-attempt", "focus-notify", "focus-attempt", "activation-attempt"}
+    kinds.update(op + suffix for op in ("hide", "show", "focus", "disable")
+                 for suffix in ("", "-result", "-error"))
+
+    def event(row):
+        if not isinstance(row, dict) or row.get("kind") not in kinds:
+            raise ValueError
+        result = {"kind": row["kind"]}
+        for key, value in row.items():
+            if key in numbers and type(value) is int and 0 <= value < 2**53:
+                result[key] = value
+            if key in flags and type(value) is bool:
+                result[key] = value
+        if row.get("warning") in ("collision", "timeout", "other"):
+            result["warning"] = row["warning"]
+        return result
+
+    try:
+        with (work / "rehide-live.json").open("rb") as source:
+            raw = source.read(65537)
+        if len(raw) > 65536:
+            return "oversized"
+        trace = json.loads(raw)
+        if not isinstance(trace, dict) or not isinstance(trace["events"], list) or len(trace["events"]) > 96:
+            raise ValueError
+        frozen = {"events": [event(row) for row in trace["events"]]}
+        for key in ("observerSeq", "flushedUs", "order", "streams", "dropped", "errors"):
+            if type(trace[key]) is not int or not 0 <= trace[key] < 2**53:
+                raise ValueError
+            frozen[key] = trace[key]
+        frozen["locked"] = trace.get("locked") is True
+        for key in ("reconnect", "disable", "close", "warning"):
+            if key in trace:
+                frozen[key] = event(trace[key])
+        return frozen
+    except FileNotFoundError:
+        return "missing"
+    except (KeyError, TypeError, ValueError, OSError, RecursionError):
+        return "unreadable"
+
+
+def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None):
+    """Capture independent evidence before closing the fixture and pruning the WAL."""
+    def sample(name, read):
+        try:
+            with (work / name).open("rb") as stream:
+                raw = stream.read(65537)
+            if len(raw) > 65536:
+                return "oversize"
+            return read(json.loads(raw))
+        except FileNotFoundError:
+            return "missing"
+        except (KeyError, TypeError, ValueError, OSError, RecursionError, OverflowError):
+            return "unreadable"
+
+    def native(data):
+        result = {
+            "seq": int(data["seq"]),
+            "windows": [
+                {"id": int(w["id"]), "frame": list(map(int, w["frame"])),
+                 "minimized": w["minimized"] is True, "focused": w["focused"] is True}
+                for w in data["windows"] if w["pid"] == fixture_pid
+            ],
+        }
+        if "input" in data:
+            from gnome_gestures import input_summary
+            result["input"] = input_summary(data["input"])
+        return result
+
+    def journal(data):
+        return {
+            "wal_seq": int(data["wal_seq"]), "same_daemon": data["daemon_pid"] == daemon_pid,
+            "total_entries": len(data["entries"]),
+            "entries": [
+                {"handle": int(e["handle"]), "wayland_minimize": e["hide_method"] == "WaylandMinimize"}
+                for e in data["entries"] if e["pid"] == fixture_pid
+            ],
+        }
+
+    def capture():
+        result = {"native": sample("frames.json", native), "journal": sample("recovery.json", journal)}
+        if os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1":
+            result["warning"] = sample("wal-warning.json", lambda data: {
+                "seq": int(data["seq"]),
+                "collision": None if data["collision"] is None else int(data["collision"]),
+            })
+        return result
+
+    # Even a read-only CLI request can trigger a new layout transaction. Keep
+    # the failing observation separate and never use the queries as a probe.
+    evidence = {key: int(value) for key, value in checkpoints.items()}
+    if gesture:
+        evidence["gesture"] = gesture
+    evidence.update(capture())
+    evidence["bridge"] = rehide_trace(work)
+    (work / "failure.json").write_text(json.dumps(evidence))
+
+    def inspect(*args):
+        return subprocess.check_output([cli, *args], timeout=1, text=True,
+                                       stderr=subprocess.DEVNULL).strip()
+
+    try:
+        rows = inspect("list-windows", "--monitor", "all", "--pid", str(fixture_pid), "--format",
+                       "%{window-id-native}|%{workspace}|%{window-layout}")
+        layouts = {"h_tiles", "v_tiles", "h_accordion", "v_accordion", "floating",
+                   "fullscreen", "minimized", "hidden", "popup"}
+        evidence["logical"] = [
+            {"id": int(handle), "workspace": ws if ws in ("1", "2") else "other",
+             "layout": layout if layout in layouts else "other"}
+            for handle, ws, layout in (row.split("|") for row in rows.splitlines())
+        ]
+        focused = inspect("list-workspaces", "--focused", "--format", "%{workspace}")
+        evidence["focused_workspace"] = focused if focused in ("1", "2") else "other"
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        evidence["cli_error"] = type(error).__name__
+    evidence["after_queries"] = capture()
+    (work / "failure.json").write_text(json.dumps(evidence))
+
+
 def run(work, daemon, cli, fixture_cmd):
     mac = sys.platform == "darwin"
     if mac and os.environ.get("AEROGRID_DISPOSABLE_AQUA") != "1":
@@ -106,7 +242,16 @@ outer.bottom = 8
     args = [daemon, "--config-path", cfg, "--socket", socket, "--wal-path", wal]
     args += ["--backend", "macos", "--no-ax-prompt"] if mac else ["--backend", "kde" if kde else "gnome"]
     children = []
+    fixture = None
+    checkpoints = {}
+    gesture = {}
+    last_rehide_probe = None
+    budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
     try:
+        if budget in ("loaded", "loaded-live"):
+            from wayland_budgets import adopt, launch, measure
+            if budget == "loaded":
+                clients, identities = launch(work, fixture_cmd, children, kde, wait)
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
@@ -121,15 +266,14 @@ outer.bottom = 8
         def snapshot():
             if kde:
                 lines = (work / "shell.log").read_text(errors="replace").splitlines()
+                for line in lines:
+                    if "aerospace-rs/contents/ui/main.qml:" in line and "Error:" in line:
+                        raise RuntimeError(f"KWin bridge exception: {line}")
                 data = json.loads(next(line.split("AG-FRAMES:", 1)[1] for line in reversed(lines)
                                        if "AG-FRAMES:" in line))
             else:
                 data = json.loads(report.read_text())
-            windows = [w for w in data["windows"] if w["pid"] == fixture.pid]
-            if len(windows) != 2 or len({w["id"] for w in windows}) != 2:
-                return None
-            data["windows"] = sorted(windows, key=lambda w: w["id"])
-            return data
+            return fixture_snapshot(data, fixture.pid, gesture)
 
         if existing:
             fixture = subprocess.Popen(fixture_cmd)
@@ -150,6 +294,12 @@ outer.bottom = 8
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
             raise RuntimeError("unexpected active mode or config path")
         query("workspace", "1")
+        if budget in ("loaded", "loaded-live"):
+            if budget == "loaded-live":
+                clients, identities = launch(work, fixture_cmd, children, kde, wait)
+            before = adopt(work, identities, children, query, kde, wait)
+            measure(work, manager, clients, cli, query, before, kde, checkpoints)
+            return
         if not existing:
             fixture = subprocess.Popen(fixture_cmd)
             children.append(fixture)
@@ -171,6 +321,35 @@ outer.bottom = 8
             return data if {w["handle"] for w in data["windows"]} == set(ids.values()) else None
 
         before = wait("two native IDs adopted and tiled with 8px gaps", adopted, children)
+        checkpoints["before_seq"] = before["seq"]
+        if not mac and not kde and os.environ.get("AEROGRID_GESTURES") == "1":
+            from gnome_gestures import gestures
+            gestures(work, before, snapshot, query, children, wait, set_bridge, gesture)
+            return
+        refresh = not mac and not kde and os.environ.get("AEROGRID_MINIMIZE_REFRESH") == "1"
+        if refresh:
+            first, second = before["windows"]
+
+            def request(action, value):
+                path = work / "request"
+                path.write_text(str(first["id"]))
+                path.rename(work / action)
+                marker = f'AG-DROP-MINIMIZE:{first["id"]}:{value}'
+                wait(marker, lambda: marker in (work / "shell.log").read_text(errors="replace"), children)
+
+            def expanded():
+                data = snapshot()
+                if not data or not data["windows"][0]["minimized"]:
+                    return False
+                peer = data["windows"][1]
+                x, y, w, h = data["area"]
+                return (peer["id"] == second["id"] and not peer["minimized"]
+                        and near(peer["frame"], [x + 8, y + 8, w - 16, h - 16]))
+
+            request("minimize", "true")
+            wait("peer fills released tile after lost minimize", expanded, children)
+            request("unminimize", "false")
+            before = wait("two tiles after lost unminimize", adopted, children)
         original = {w["id"]: w["frame"] for w in before["windows"]}
         if existing and set(original) != {w["id"] for w in initial["windows"]}:
             raise RuntimeError("the bridge did not adopt the original KWin UUIDs")
@@ -179,6 +358,10 @@ outer.bottom = 8
         if kde and sorted(flags.values()) != [[False, False, False], [False, False, True]]:
             raise RuntimeError(f"unexpected initial KWin flags: {flags}")
         (work / "before.json").write_text(json.dumps(before))
+        if budget == "1":
+            from wayland_budgets import measure
+            measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
+            return
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
             subscriber = subprocess.Popen([cli, "subscribe", "focused-workspace-changed"], stdout=out)
@@ -246,12 +429,20 @@ outer.bottom = 8
                      lambda: connected() and stable_on_primary(1), children)
         if mac and query("list-windows", "--all", "--count") != "2":
             raise RuntimeError("unexpected windows in disposable Aqua login")
+        if kde:
+            from kwin_reload import active, replace_script
+            last_focus = wait("KWin native and CLI focus agree",
+                              lambda: active(snapshot(), query, handles), children)
         query("workspace", "2")
         wait("workspace change event", lambda: observed("2"), children)
 
         def hidden(after_seq=None):
+            nonlocal last_rehide_probe
             data = snapshot()
             journal = json.loads(wal.read_text())
+            if kde and after_seq is not None:
+                # Retain the actual probe without another CLI, log or WAL read.
+                last_rehide_probe = data, journal
             if not data or data["seq"] <= before["seq"] or journal["daemon_pid"] != manager.pid:
                 return None
             if after_seq is not None and journal["wal_seq"] <= after_seq:
@@ -271,9 +462,54 @@ outer.bottom = 8
                         return None
                 elif not window["minimized"] or (kde and window["flags"] != [True, True, True]):
                     return None
+            if kde:
+                data["wal_seq"] = journal["wal_seq"]
             return data
 
+        if kde:
+            replace_script(work, wait, children, snapshot, hidden, query, events,
+                           before, last_focus, manager.pid)
         parked = wait("journal and native hide evidence for both windows", hidden, children)
+        checkpoints["first_hide_seq"] = parked["seq"]
+        if refresh:
+            wait("same-stream refresh of owned hides",
+                 lambda: "AG-REFRESH-HIDDEN" in (work / "shell.log").read_text(errors="replace"), children)
+            query("workspace", "1")
+            wait("both owned hides return after refresh", adopted, children)
+            query("workspace", "2")
+            parked = wait("both tiles hidden again", hidden, children)
+            query("enable", "off")
+            wait("same-stream Hello during disable",
+                 lambda: "AG-DISABLE-REFRESH" in (work / "shell.log").read_text(errors="replace"), children)
+
+            def disabled_restored():
+                data = snapshot()
+                return (data and data["seq"] > parked["seq"] and len(data["windows"]) == 2
+                        and all(not w["minimized"] and w["frame"] == original.get(w["id"])
+                                for w in data["windows"])
+                        and not json.loads(wal.read_text())["entries"])
+
+            wait("disable refresh restores both frames and prunes WAL", disabled_restored, children)
+            query("enable", "on")
+            parked = wait("re-enable hides both tiles under fresh WAL", hidden, children)
+            query("enable", "off")
+
+            def inactive_replayed():
+                for line in (work / "shell.log").read_text(errors="replace").splitlines():
+                    if "AG-INACTIVE-REPLAY:" in line:
+                        return int(line.split("AG-INACTIVE-REPLAY:")[1].split()[0]) < 3_000_000
+                return False
+
+            wait("inactive config replayed before disconnect timer", inactive_replayed, children)
+            wait("fast reconnect restores owned tiles and prunes WAL", disabled_restored, children)
+            query("enable", "on")
+            parked = wait("re-hide after disabled reconnect", hidden, children)
+            query("enable", "off")
+            wait("visible Hello followed by both delayed Hidden replies",
+                 lambda: "AG-VISIBLE-BEFORE-HIDDEN" in (work / "shell.log").read_text(errors="replace"), children)
+            wait("delayed Hidden restores both tiles and prunes WAL", disabled_restored, children)
+            query("enable", "on")
+            parked = wait("re-hide after delayed acknowledgements", hidden, children)
         if not mac:
             def switch(name):
                 offset = events.stat().st_size
@@ -294,27 +530,29 @@ outer.bottom = 8
                 return data if data and data["seq"] > shown["seq"] else None
 
             if not kde:
-                def set_bridge(enabled):
-                    extensions = ["observer@aerogrid.test"]
-                    if enabled:
-                        extensions.append("aerospace-rs@aerospace-rs.io")
-                    subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions",
-                                    str(extensions)], timeout=5, check=True)
-
-                    def exported():
-                        xml = subprocess.check_output([
-                            "gdbus", "introspect", "--session", "--dest", "org.gnome.Shell",
-                            "--object-path", "/org/aerospace_rs/GnomeBridge",
-                        ], text=True, timeout=5)
-                        return ("org.aerospace_rs.GnomeBridge" in xml) == enabled
-
-                    wait(f"GNOME bridge exported={enabled}", exported, children)
-
-                set_bridge(False)
+                set_bridge(False, children)
                 shown = wait("disable restores hidden frames", lambda: visible(False), children)
                 visible_seq = json.loads(wal.read_text())["wal_seq"]
-                set_bridge(True)
+                inject = os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1"
+                if inject:
+                    wal.with_name(f".recovery.json.tmp.{manager.pid}.3").touch(exist_ok=False)
+                checkpoints.update(shown_seq=shown["seq"], after_wal_seq=visible_seq)
+                set_bridge(True, children)
                 parked = wait("same daemon re-hides after bridge reload", rehidden, children)
+                if inject:
+                    # The panel update can lag native minimization. Require a newer
+                    # observation of the failed write between the prune and retry.
+                    def collision_confirmed():
+                        data = rehidden()
+                        if not data or data["seq"] <= parked["seq"]:
+                            return None
+                        warning = json.loads((work / "wal-warning.json").read_text())
+                        if warning.get("seq") != data["seq"] or warning.get("collision") != visible_seq + 2:
+                            return None
+                        return data if json.loads(wal.read_text())["wal_seq"] == visible_seq + 3 else None
+
+                    parked = wait("GNOME WAL collision and fresh native re-hide without CLI probes",
+                                  collision_confirmed, children)
 
             switch("1")
             shown = wait("same frames, flags and native focus after unhide", visible, children)
@@ -326,6 +564,7 @@ outer.bottom = 8
                 return None
 
             visible_seq = wait("visible tiles pruned from journal", pruned, children)
+            checkpoints.update(shown_seq=shown["seq"], after_wal_seq=visible_seq)
             switch("2")
             parked = wait("fresh journal and native re-hide", rehidden, children)
         (work / "hidden.json").write_text(json.dumps(parked))
@@ -357,14 +596,55 @@ outer.bottom = 8
                             for w in data["windows"]))
 
         wait("both original frames restored after SIGKILL", restored, children, 15 if mac else 7)
+        if kde:
+            from kwin_reload import check_unconfirmed_shutdown
+            check_unconfirmed_shutdown(work, args, wal, query, wait, children)
         if outputs:
             outputs.configure(True)
             after_exit = wait("Mutter reports two logical displays", lambda: (
                 data if (data := snapshot()) and len(data["outputs"]) == 2 else None), children)
             wait("same recovered frames after re-enabling 2x output", restored, children)
+    except Exception:
+        if budget in ("1", "loaded", "loaded-live"):
+            # Preserve evidence before fixture teardown prunes the journal.
+            (work / "budget-checkpoints.json").write_text(json.dumps(checkpoints))
+            if wal.exists():
+                (work / "budget-journal.json").write_bytes(wal.read_bytes())
+            # KWin already retains every report in shell.log.
+            if report.exists():
+                (work / "budget-native.json").write_bytes(report.read_bytes())
+        if kde and fixture is not None:
+            try:
+                from kwin_failure import save_kwin_failure
+                save_kwin_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_rehide_probe)
+            except Exception as error:
+                print("KWin failure capture unavailable:", type(error).__name__, file=sys.stderr)
+        if not mac and not kde and fixture is not None:
+            try:
+                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints, gesture)
+            except Exception as error:
+                print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
+        raise
     finally:
         for child in reversed(children):
             close(child)
+
+
+def set_bridge(enabled, children):
+    extensions = ["observer@aerogrid.test"]
+    if enabled:
+        extensions.append("aerospace-rs@aerospace-rs.io")
+    subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions",
+                    str(extensions)], timeout=5, check=True)
+
+    def exported():
+        xml = subprocess.check_output([
+            "gdbus", "introspect", "--session", "--dest", "org.gnome.Shell",
+            "--object-path", "/org/aerospace_rs/GnomeBridge",
+        ], text=True, timeout=5)
+        return ("org.aerospace_rs.GnomeBridge" in xml) == enabled
+
+    wait(f"GNOME bridge exported={enabled}", exported, children)
 
 
 if __name__ == "__main__":

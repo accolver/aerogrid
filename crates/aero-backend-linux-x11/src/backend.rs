@@ -40,7 +40,7 @@ use crate::icccm::{
     clamp_i16, clamp_u16_dim, close_x11_window, establish_lifetime, format_x11_debug_info,
     handle_to_x11_window, inspect_window, is_managed_decision, poll_event_with_seq_before_deadline,
     publish_client_lists, read_gtk_frame_extents, read_lifetime, read_net_wm_state,
-    read_proc_start_time, read_window_name, read_window_strut, restore_entry,
+    read_proc_start_time, read_window_name, read_window_strut, replace_lifetime, restore_entry,
     send_synthetic_configure_notify, set_net_active_window, set_net_wm_state_atom,
     set_net_wm_state_hidden, set_visibility, set_wm_state,
 };
@@ -202,6 +202,9 @@ struct TrackedWindow {
     lifetime: [u32; 4],
     last_hide: Option<(u64, &'static str)>,
     last_verified_show: Option<u64>,
+    /// Keep the Brain identity for teardown if a partial handoff forces
+    /// the native identity to the never-valid zero sentinel.
+    quarantined_from: Option<[u32; 4]>,
     window: Window,
     identity: (u32, u64),
     is_floating: bool,
@@ -898,6 +901,146 @@ fn lifetime_words(value: u128) -> [u32; 4] {
     std::array::from_fn(|i| u32::from_le_bytes(std::array::from_fn(|j| bytes[4 * i + j])))
 }
 
+/// Called under the verified server grab. Invalidate the worker's old
+/// authority before the first fallible unmap: an ambiguous reply must not
+/// let a queued plan guess which epoch now owns the window.
+fn commit_minimize(
+    conn: &RustConnection,
+    atoms: &X11Atoms,
+    tracked: &mut TrackedWindow,
+    fresh: [u32; 4],
+) -> Result<(), PlatformError> {
+    let win = tracked.window;
+    let map_state = || {
+        conn.get_window_attributes(win)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|a| a.map_state)
+            .ok_or(PlatformError::WindowGone)
+    };
+    let mapped = map_state()? != MapState::UNMAPPED;
+    set_visibility(conn, atoms, win, true).ok_or(PlatformError::WindowGone)?;
+    tracked.quarantined_from = Some(std::mem::take(&mut tracked.lifetime));
+    tracked.is_hidden = false;
+    tracked.is_minimized = true;
+    if mapped {
+        let cookie = conn
+            .unmap_window(win)
+            .map_err(|_| PlatformError::WindowGone)?;
+        tracked
+            .ignore_unmap_seqs
+            .push_back(cookie.sequence_number());
+        cookie.check().map_err(|_| PlatformError::WindowGone)?;
+    }
+    if map_state()? != MapState::UNMAPPED {
+        return Err(PlatformError::OsError("X11 minimize not confirmed".into()));
+    }
+    tracked.lifetime = replace_lifetime(conn, atoms, win, fresh)
+        .ok_or_else(|| PlatformError::OsError("X11 minimize marker not confirmed".into()))?;
+    tracked.quarantined_from = None;
+    Ok(())
+}
+
+#[test]
+fn x11_withdraw_before_adoption_cancels_only_the_deferred_map() {
+    use x11rb::protocol::xproto::{UNMAP_NOTIFY_EVENT, UnmapNotifyEvent};
+    let mut deferred = BTreeSet::from([42, 43]);
+    for synthetic in [false, true] {
+        let event = Event::UnmapNotify(UnmapNotifyEvent {
+            response_type: UNMAP_NOTIFY_EVENT | if synthetic { 0x80 } else { 0 },
+            sequence: 9,
+            event: 1,
+            window: 42,
+            from_configure: false,
+        });
+        assert!(X11Worker::before_adoption(&mut deferred, &event, 9, 10));
+        assert_eq!(deferred.contains(&42), !synthetic);
+        assert!(deferred.contains(&43));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn x11_failed_marker_replacement_quarantines_after_unmap() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = Server(
+        Command::new("Xvfb")
+            .args(["-displayfd", "1", "-nolisten", "tcp", "-noreset"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{e}")),
+    );
+    let pipe = server
+        .0
+        .stdout
+        .take()
+        .unwrap_or_else(|| panic!("missing display pipe"));
+    let (tx, rx) = mpsc::sync_channel(1);
+    let reader = thread::spawn(move || {
+        let mut display = String::from(":");
+        if BufReader::new(pipe)
+            .read_line(&mut display)
+            .is_ok_and(|n| n > 0)
+        {
+            let _ = tx.send(display);
+        }
+    });
+    let display = rx
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(reader.join().is_ok());
+    let (conn, screen) =
+        RustConnection::connect(Some(display.trim())).unwrap_or_else(|e| panic!("{e}"));
+    let screen = &conn.setup().roots[screen];
+    let mut atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
+    let win = conn.generate_id().unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            screen.root,
+            0,
+            0,
+            300,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new()
+        )
+        .is_ok()
+    );
+    assert!(conn.map_window(win).is_ok_and(|c| c.check().is_ok()));
+    let info = inspect_window(&conn, screen, &atoms, win).unwrap_or_else(|e| panic!("{e}"));
+    let old = [1; 4];
+    assert_eq!(establish_lifetime(&conn, &atoms, win, old), Some(old));
+    let (mut tracked, _) = register_inspected_window(&conn, &atoms, &info, false, true, old);
+    let _guard =
+        WindowGrab::verified(&conn, &atoms, win, old).unwrap_or_else(|| panic!("grab failed"));
+    // Force real BadAtom replies for both ChangeProperty and its readback.
+    let property = atoms._AEROGRID_WINDOW_LIFETIME;
+    atoms._AEROGRID_WINDOW_LIFETIME = x11rb::NONE;
+    assert!(commit_minimize(&conn, &atoms, &mut tracked, [2; 4]).is_err());
+    atoms._AEROGRID_WINDOW_LIFETIME = property;
+    assert_eq!(read_lifetime(&conn, &atoms, win), Ok(Some(old)));
+    assert_eq!(tracked.quarantined_from, Some(old));
+    assert_eq!(tracked.lifetime, [0; 4]);
+    assert!(
+        conn.get_window_attributes(win)
+            .is_ok_and(|c| c.reply().is_ok_and(|a| a.map_state == MapState::UNMAPPED))
+    );
+}
+
 fn register_inspected_window(
     conn: &RustConnection,
     atoms: &X11Atoms,
@@ -930,6 +1073,7 @@ fn register_inspected_window(
         lifetime,
         last_hide: None,
         last_verified_show: None,
+        quarantined_from: None,
         window: info.window,
         identity: (info.pid, process_start_time),
         is_floating,
@@ -1580,7 +1724,9 @@ impl X11Worker {
             f.target.is_none_or(|h| {
                 handle_to_x11_window(h)
                     .and_then(|w| self.tracked.get(&w))
-                    .is_some_and(|t| Some(t.lifetime) == lifetime)
+                    .is_some_and(|t| {
+                        Some(t.lifetime) == lifetime && !t.is_minimized && !t.is_hidden
+                    })
             })
         })
     }
@@ -1608,23 +1754,24 @@ impl X11Worker {
 
         // CRITICAL (`TDD.md §8.2`): ALWAYS transfer focus BEFORE unmapping any outgoing focused
         // window so X11 never runs a revert-to-pointer focus storm!
-        let mut defer_focus_applied = false;
+        let mut immediate_focus = None;
         if let Some(focus_op) = focus {
             self.clear_pending_globally_active(None);
             let target_win = focus_op.target.and_then(handle_to_x11_window);
             match self.transfer_focus_to_window(target_win, focus_op.raise, None, hiding_focused) {
-                IcccmFocusResult::PendingGloballyActive(win) => {
+                Some(IcccmFocusResult::PendingGloballyActive(win)) => {
                     self.pending_globally_active = Some(PendingGloballyActive {
                         win,
                         focus_gen: focus_op.focus_gen,
                         deadline: Instant::now() + GLOBALLY_ACTIVE_FOCUS_TIMEOUT,
                         emit_focus_applied: true,
                     });
-                    defer_focus_applied = true;
                 }
-                IcccmFocusResult::Immediate(_) => {
-                    self.pending_globally_active = None;
+                Some(IcccmFocusResult::Immediate(_)) => immediate_focus = Some(focus_op),
+                None if hiding_focused => {
+                    let _ = self.transfer_focus_to_window(None, false, None, true);
                 }
+                None => {}
             }
         } else if hiding_focused {
             self.clear_pending_globally_active(None);
@@ -1634,16 +1781,15 @@ impl X11Worker {
         for hide in hides {
             self.apply_hide(&hide, now);
         }
-        if let Some(focus_op) = focus {
-            if !defer_focus_applied {
-                self.emit(PlatformEvent::ApplyOutcome {
-                    outcome: ApplyOutcome::FocusApplied {
-                        focus_gen: focus_op.focus_gen,
-                        target: focus_op.target,
-                    },
-                    at: now,
-                });
-            }
+
+        if let Some(focus_op) = immediate_focus {
+            self.emit(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::FocusApplied {
+                    focus_gen: focus_op.focus_gen,
+                    target: focus_op.target,
+                },
+                at: now,
+            });
         }
         let _ = self.conn.flush();
     }
@@ -1737,24 +1883,25 @@ impl X11Worker {
         }
     }
 
+    /// `None` rejects an unverified lifetime. An accepted ICCCM `NoInput`
+    /// request, in contrast, can legitimately return `Some(Immediate(None))`.
     fn transfer_focus_to_window(
         &mut self,
         target_win: Option<Window>,
         raise: bool,
         explicit_ts: Option<Timestamp>,
         park_fallback_if_no_input: bool,
-    ) -> IcccmFocusResult {
+    ) -> Option<IcccmFocusResult> {
         let ts = explicit_ts.unwrap_or_else(|| self.fetch_live_timestamp());
         let conn = Arc::clone(&self.conn);
         let _guard = if let Some(win) = target_win {
-            let Some(guard) = self
-                .tracked
-                .get(&win)
-                .and_then(|t| WindowGrab::verified(&conn, &self.atoms, win, t.lifetime))
-            else {
-                return IcccmFocusResult::Immediate(None);
-            };
-            Some(guard)
+            let tracked = self.tracked.get(&win)?;
+            Some(WindowGrab::verified(
+                &conn,
+                &self.atoms,
+                win,
+                tracked.lifetime,
+            )?)
         } else {
             None
         };
@@ -1768,7 +1915,7 @@ impl X11Worker {
             }
             if !park_fallback_if_no_input {
                 // Clicking a `NoInput` window must NOT corrupt passive click-to-focus grabs (`H5`).
-                return IcccmFocusResult::Immediate(None);
+                return Some(IcccmFocusResult::Immediate(None));
             }
         }
         if let Some(prev) = self.focused_win {
@@ -1811,7 +1958,7 @@ impl X11Worker {
             {
                 self.focused_win = None;
             }
-            applied.result
+            Some(applied.result)
         } else {
             let applied = apply_icccm_focus(
                 self.conn.as_ref(),
@@ -1826,7 +1973,7 @@ impl X11Worker {
                 self.last_focus_set_seq = self.last_focus_set_seq.max(seq);
             }
             self.focused_win = None;
-            applied.result
+            Some(applied.result)
         }
     }
 
@@ -1967,6 +2114,9 @@ impl X11Worker {
             return;
         }
         let result = match op {
+            NativeWindowStateOp::SetFullscreen(_) if self.tracked[&win].is_minimized => Err(
+                PlatformError::OsError("cannot fullscreen an iconic window".into()),
+            ),
             NativeWindowStateOp::SetFullscreen(desired) => {
                 let conn = Arc::clone(&self.conn);
                 let Some(_guard) =
@@ -1990,12 +2140,13 @@ impl X11Worker {
                     active: next,
                 })
             }
-            NativeWindowStateOp::Minimize => self.minimize_x11_window(win, false).map(|changed| {
-                RpcPayload::NativeWindowStateApplied {
-                    changed,
-                    active: true,
-                }
-            }),
+            NativeWindowStateOp::Minimize => {
+                self.minimize_x11_window(win)
+                    .map(|changed| RpcPayload::NativeWindowStateApplied {
+                        changed,
+                        active: true,
+                    })
+            }
         };
         self.emit(PlatformEvent::RpcResult {
             token,
@@ -2006,33 +2157,46 @@ impl X11Worker {
 
     /// Shared X11 minimize transition used by BOTH `SetNativeWindowState(Minimize)` and client
     /// `WM_CHANGE_STATE(IconicState)` (`C2`).
-    fn minimize_x11_window(
-        &mut self,
-        win: Window,
-        emit_state_changed: bool,
-    ) -> Result<bool, PlatformError> {
-        let Some((already_minimized, was_hidden, was_fullscreen)) = self
+    fn minimize_x11_window(&mut self, win: Window) -> Result<bool, PlatformError> {
+        let previous = self
             .tracked
             .get(&win)
-            .map(|t| (t.is_minimized, t.is_hidden, t.is_fullscreen))
-        else {
-            return Err(PlatformError::WindowGone);
-        };
-        if self.active_drag.as_ref().is_some_and(|d| d.window == win) {
-            self.cancel_active_drag(false, false);
-        }
+            .ok_or(PlatformError::WindowGone)?
+            .lifetime;
+        let lifetime = random_lifetime()
+            .ok()
+            .map(lifetime_words)
+            .filter(|&token| token != [0; 4] && token != previous)
+            .ok_or_else(|| PlatformError::OsError("cannot allocate X11 minimize marker".into()))?;
+        // Cancelling globally active focus may send an event to a full inbox.
         if self.pending_globally_active.is_some_and(|p| p.win == win) {
             self.clear_pending_globally_active(None);
         }
+        let conn = Arc::clone(&self.conn);
+        self.deferred_maps.remove(&win);
+        if self.active_drag.as_ref().is_some_and(|d| d.window == win) {
+            self.cancel_active_drag(false, false);
+            // Release Brain's drag state even if the marker check fails.
+            // The causal sink may block, so notify before grabbing the server.
+            self.emit(PlatformEvent::BridgeDragCancelled { at: self.now_sim() });
+        }
+        let Some(guard) = WindowGrab::verified(&conn, &self.atoms, win, previous) else {
+            if let Some(tracked) = self.tracked.get_mut(&win) {
+                tracked.quarantined_from.get_or_insert(previous);
+                tracked.lifetime = [0; 4];
+            }
+            return Err(PlatformError::WindowGone);
+        };
         if self.focused_win == Some(win) {
             let _ = self.transfer_focus_to_window(None, false, None, true);
         }
-        let guard = WindowGrab::verified(&self.conn, &self.atoms, win, self.tracked[&win].lifetime)
+        let tracked = self
+            .tracked
+            .get_mut(&win)
             .ok_or(PlatformError::WindowGone)?;
-        if was_fullscreen {
-            if let Some(t) = self.tracked.get_mut(&win) {
-                t.is_fullscreen = false;
-            }
+        let changed = !tracked.is_minimized;
+        if tracked.is_fullscreen {
+            tracked.is_fullscreen = false;
             set_net_wm_state_atom(
                 self.conn.as_ref(),
                 &self.atoms,
@@ -2041,29 +2205,17 @@ impl X11Worker {
                 false,
             );
         }
-        set_visibility(&self.conn, &self.atoms, win, true).ok_or(PlatformError::WindowGone)?;
-        // Unmap + record `ignore_unmap_seqs` STRICTLY ONLY when currently mapped (`!was_hidden && !already_minimized`, `C2`).
-        if let Some(t) = self.tracked.get_mut(&win) {
-            if !was_hidden && !already_minimized {
-                if let Ok(cookie) = self.conn.unmap_window(win) {
-                    t.ignore_unmap_seqs.push_back(cookie.sequence_number());
-                }
-            }
-            t.is_hidden = false;
-            t.is_minimized = true;
-        }
-        let _ = self.conn.flush();
+        commit_minimize(&conn, &self.atoms, tracked, lifetime)?;
         drop(guard);
-        if emit_state_changed {
-            self.emit(PlatformEvent::WindowStateChanged {
-                handle: PlatformWindowHandle(u64::from(win)),
-                is_native_fullscreen: was_fullscreen.then_some(false),
-                is_minimized: Some(true),
-                is_app_hidden: None,
-                at: self.now_sim(),
-            });
-        }
-        Ok(!already_minimized)
+        // Also emit on RPC and repeat: timeouts and queued activations must
+        // not leave the Brain stamping plans with the retired token.
+        self.emit(PlatformEvent::X11Minimized {
+            handle: PlatformWindowHandle(u64::from(win)),
+            previous,
+            lifetime,
+            at: self.now_sim(),
+        });
+        Ok(changed)
     }
 
     /// Direct unminimize fallback used when the WM is inactive (`enable off` / `--read-only`)
@@ -2143,7 +2295,11 @@ impl X11Worker {
         // Cache per-window `_NET_WM_DESKTOP` so unchanged windows don't suffer PropertyNotify churn (`M4`).
         for &(handle, desktop_idx) in &snapshot.window_desktops {
             if let Some(win) = handle_to_x11_window(handle) {
-                if let Some(tracked) = self.tracked.get_mut(&win) {
+                if let Some(tracked) = self
+                    .tracked
+                    .get_mut(&win)
+                    .filter(|t| t.quarantined_from.is_none())
+                {
                     if tracked.last_published_desktop != Some(desktop_idx) {
                         tracked.last_published_desktop = Some(desktop_idx);
                         let _ = self.conn.change_property32(
@@ -2196,21 +2352,57 @@ impl X11Worker {
         let _ = self.conn.flush();
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn handle_event(&mut self, event: Event, seq: u64) -> bool {
-        // Even a pre-adoption destruction cancels a deferred pre-adoption map.
-        if let Event::DestroyNotify(e) = &event {
-            self.deferred_maps.remove(&e.window);
+    fn quarantined(&self, win: Window) -> bool {
+        self.tracked
+            .get(&win)
+            .is_some_and(|t| t.quarantined_from.is_some())
+    }
+
+    fn before_adoption(
+        deferred: &mut BTreeSet<Window>,
+        event: &Event,
+        seq: u64,
+        boundary: u64,
+    ) -> bool {
+        // Cancel the old request even when its event predates the adoption.
+        match event {
+            Event::DestroyNotify(e) => {
+                deferred.remove(&e.window);
+            }
+            Event::UnmapNotify(e) if !event.server_generated() => {
+                deferred.remove(&e.window);
+            }
+            _ => {}
         }
-        if seq < self.boundary
+        seq < boundary
             && matches!(
                 event,
                 Event::DestroyNotify(_) | Event::UnmapNotify(_) | Event::MapNotify(_)
             )
-        {
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_event(&mut self, event: Event, seq: u64) -> bool {
+        if Self::before_adoption(&mut self.deferred_maps, &event, seq, self.boundary) {
             return false;
         }
         let server_generated = event.server_generated();
+        // Configuration and EWMH requests do not carry plan stamps. Keep
+        // lifecycle events flowing, but deny all native client mutations
+        // until this adoption ends. ButtonPress must still replay the grab.
+        let target = match &event {
+            Event::ClientMessage(e) => Some(e.window),
+            Event::ConfigureRequest(e) => Some(e.window),
+            Event::PropertyNotify(e) => Some(e.window),
+            Event::MapRequest(e) => Some(e.window),
+            Event::MapNotify(e) => Some(e.window),
+            Event::FocusIn(e) => Some(e.event),
+            Event::EnterNotify(e) => Some(e.event),
+            _ => None,
+        };
+        if target.is_some_and(|win| self.quarantined(win)) {
+            return false;
+        }
         match event {
             Event::ClientMessage(ev) => self.handle_client_message(&ev),
             Event::MapRequest(ev) if server_generated => self.handle_map_request(ev.window),
@@ -2250,7 +2442,7 @@ impl X11Worker {
                     conn: Arc::clone(&self.conn),
                     time: ev.time,
                 };
-                if self.active_drag.is_none() {
+                if self.active_drag.is_none() && !self.quarantined(ev.event) {
                     if let Some((is_floating, focus_model)) = self
                         .tracked
                         .get(&ev.event)
@@ -2277,7 +2469,8 @@ impl X11Worker {
                                 Some(ev.time),
                                 false,
                             ) {
-                                IcccmFocusResult::PendingGloballyActive(win) => {
+                                None => return false,
+                                Some(IcccmFocusResult::PendingGloballyActive(win)) => {
                                     self.pending_globally_active = Some(PendingGloballyActive {
                                         win,
                                         focus_gen: 0,
@@ -2285,7 +2478,7 @@ impl X11Worker {
                                         emit_focus_applied: false,
                                     });
                                 }
-                                IcccmFocusResult::Immediate(_) => {
+                                Some(IcccmFocusResult::Immediate(_)) => {
                                     self.pending_globally_active = None;
                                 }
                             }
@@ -2567,7 +2760,7 @@ impl X11Worker {
         }
         if ev.type_ == self.atoms.WM_CHANGE_STATE && self.tracked.contains_key(&ev.window) {
             if data[0] == WM_STATE_ICONIC {
-                let _ = self.minimize_x11_window(ev.window, true);
+                let _ = self.minimize_x11_window(ev.window);
             }
             return;
         }
@@ -2732,7 +2925,12 @@ impl X11Worker {
                 if self.focused_win != Some(win) && focus_model != X11FocusModel::NoInput {
                     self.clear_pending_globally_active(None);
                     match self.transfer_focus_to_window(Some(win), true, None, false) {
-                        IcccmFocusResult::PendingGloballyActive(w) => {
+                        None => {
+                            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+                            let _ = self.conn.flush();
+                            return;
+                        }
+                        Some(IcccmFocusResult::PendingGloballyActive(w)) => {
                             self.pending_globally_active = Some(PendingGloballyActive {
                                 win: w,
                                 focus_gen: 0,
@@ -2740,7 +2938,7 @@ impl X11Worker {
                                 emit_focus_applied: false,
                             });
                         }
-                        IcccmFocusResult::Immediate(_) => {
+                        Some(IcccmFocusResult::Immediate(_)) => {
                             self.pending_globally_active = None;
                         }
                     }
@@ -2944,6 +3142,18 @@ impl X11Worker {
     }
 
     fn apply_fullscreen_transition(&mut self, win: Window, enable: bool, emit_event: bool) {
+        if self.tracked.get(&win).is_some_and(|t| t.is_minimized) {
+            if enable {
+                set_net_wm_state_atom(
+                    &self.conn,
+                    &self.atoms,
+                    win,
+                    self.atoms._NET_WM_STATE_FULLSCREEN,
+                    false,
+                );
+            }
+            return;
+        }
         if self.active_drag.as_ref().is_some_and(|d| d.window == win) {
             self.cancel_active_drag(false, false);
         }
@@ -3051,30 +3261,7 @@ impl X11Worker {
         {
             return;
         }
-        let Ok(info) = inspect_window(self.conn.as_ref(), &self.screen, &self.atoms, win) else {
-            return;
-        };
-        let is_dock = info.snapshot.window_types.contains(&X11WindowType::Dock);
-        if is_dock || info.strut.is_some() {
-            self.dock_windows.insert(win);
-            let _ = self.conn.change_window_attributes(
-                win,
-                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-            );
-            if let Some(strut) = info.strut {
-                self.dock_struts.insert(win, strut);
-                self.topology_epoch = self.topology_epoch.saturating_add(1);
-            }
-        }
-        // Always map unmanaged overlays/docks so panels/notifications appear cleanly.
-        if !is_managed_decision(info.classification.base_decision) {
-            let _ = self.conn.map_window(win);
-            drop(guard);
-            if info.strut.is_some() {
-                self.refresh_monitors_and_emit(self.topology_epoch);
-            }
-            return;
-        }
+        // A mutable type or strut cannot supersede an existing visibility owner.
         if let Some(existing) = self.tracked.get(&win) {
             if existing.is_minimized {
                 drop(guard);
@@ -3107,9 +3294,39 @@ impl X11Worker {
             let _ = self.conn.flush();
             return;
         }
+        let Ok(info) = inspect_window(self.conn.as_ref(), &self.screen, &self.atoms, win) else {
+            return;
+        };
+        let is_dock = info.snapshot.window_types.contains(&X11WindowType::Dock);
+        if is_dock || info.strut.is_some() {
+            self.dock_windows.insert(win);
+            let _ = self.conn.change_window_attributes(
+                win,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            );
+            if let Some(strut) = info.strut {
+                self.dock_struts.insert(win, strut);
+                self.topology_epoch = self.topology_epoch.saturating_add(1);
+            }
+        }
+        if !is_managed_decision(info.classification.base_decision) {
+            let _ = self.conn.map_window(win);
+            drop(guard);
+            if info.strut.is_some() {
+                self.refresh_monitors_and_emit(self.topology_epoch);
+            }
+            return;
+        }
         // Newly mapped window: ALWAYS force `is_hidden = false` regardless of stale `IconicState` (`H4`).
-        let lifetime =
-            fresh.and_then(|n| establish_lifetime(&self.conn, &self.atoms, win, lifetime_words(n)));
+        // Unlike startup/takeover, a client can withdraw and re-map this
+        // same XID with the old property still installed.
+        let lifetime = fresh.and_then(|n| {
+            let token = lifetime_words(n);
+            if read_lifetime(&self.conn, &self.atoms, win).ok()? == Some(token) {
+                return None;
+            }
+            replace_lifetime(&self.conn, &self.atoms, win, token)
+        });
         let Some(lifetime) = lifetime else {
             let _ = self.conn.map_window(win);
             let _ = self.conn.flush();
@@ -3272,6 +3489,7 @@ impl X11Worker {
     }
 
     fn unmanage_window(&mut self, win: Window, set_withdrawn: bool) {
+        self.deferred_maps.remove(&win);
         if self.active_drag.as_ref().is_some_and(|d| d.window == win) {
             self.cancel_active_drag(false, false);
         }
@@ -3295,7 +3513,7 @@ impl X11Worker {
         self.publish_tracked_client_lists();
         let _ = self.conn.flush();
         self.emit(PlatformEvent::X11WindowDestroyed {
-            lifetime: departing.lifetime,
+            lifetime: departing.quarantined_from.unwrap_or(departing.lifetime),
             handle: PlatformWindowHandle(u64::from(win)),
             at: self.now_sim(),
         });
@@ -3440,6 +3658,42 @@ impl X11Worker {
         publish_client_lists(self.conn.as_ref(), self.screen.root, &self.atoms, &list);
     }
 
+    fn restore_extra_entries(
+        &self,
+        entries: &[RecoveryEntry],
+        to_remap: &[Window],
+        summary: &mut RestoreSummary,
+    ) {
+        for entry in entries {
+            if !matches!(
+                entry.hide_method,
+                HideMethod::X11Unmap | HideMethod::X11UnmapMarked(_)
+            ) {
+                continue;
+            }
+            let Some(win) = handle_to_x11_window(entry.handle).filter(|&w| !self.quarantined(w))
+            else {
+                summary.failed += 1;
+                continue;
+            };
+            if !to_remap.contains(&win)
+                || self
+                    .tracked
+                    .get(&win)
+                    .is_none_or(|t| entry.hide_method != HideMethod::X11UnmapMarked(t.lifetime))
+            {
+                restore_entry(
+                    &self.conn,
+                    &self.atoms,
+                    win,
+                    entry,
+                    summary,
+                    ReplayAuthority::Standalone,
+                );
+            }
+        }
+    }
+
     fn restore_hidden_and_teardown(
         &mut self,
         extra_entries: &[RecoveryEntry],
@@ -3458,35 +3712,14 @@ impl X11Worker {
         let to_remap: Vec<Window> = self
             .tracked
             .values()
-            .filter(|t| t.is_hidden || (!from_selection_clear && t.is_minimized))
+            .filter(|t| {
+                t.quarantined_from.is_none()
+                    && (t.is_hidden || (!from_selection_clear && t.is_minimized))
+            })
             .map(|t| t.window)
             .collect();
         let mut summary = RestoreSummary::default();
-        for entry in extra_entries {
-            if matches!(
-                entry.hide_method,
-                HideMethod::X11Unmap | HideMethod::X11UnmapMarked(_)
-            ) {
-                if let Some(win) = handle_to_x11_window(entry.handle) {
-                    if !to_remap.contains(&win)
-                        || self.tracked.get(&win).is_none_or(|t| {
-                            entry.hide_method != HideMethod::X11UnmapMarked(t.lifetime)
-                        })
-                    {
-                        restore_entry(
-                            &self.conn,
-                            &self.atoms,
-                            win,
-                            entry,
-                            &mut summary,
-                            ReplayAuthority::Standalone,
-                        );
-                    }
-                } else {
-                    summary.failed += 1;
-                }
-            }
-        }
+        self.restore_extra_entries(extra_entries, &to_remap, &mut summary);
         for &win in self.tracked.keys() {
             ungrab_click_to_focus(self.conn.as_ref(), win);
         }
