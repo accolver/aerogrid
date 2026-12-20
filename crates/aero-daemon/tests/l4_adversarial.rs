@@ -304,6 +304,178 @@ impl L4Harness {
 }
 
 #[test]
+fn per_monitor_gaps_reload_hidden_workspace_with_dynamic_inner_spacing() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    let mut left = test_monitor("m1", 0, 1280, 800, 1.0);
+    let mut right = test_monitor("m2", 1280, 1280, 800, 1.0);
+    left.is_primary = false;
+    right.is_primary = true;
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 1,
+            monitors: vec![left, right],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    h.spawn_window(1, 111, "A");
+    h.spawn_window(2, 222, "B");
+    let ws = h.brain.world().global_focus().workspace;
+    assert_eq!(h.run_ipc_sync(&["workspace", "3"]).exit_code, 0);
+    assert!(!h.brain.world().is_workspace_visible(ws));
+    let id = h.send_ipc(&["reload-config"]);
+    let pending = h.brain.take_pending_async_reloads();
+    let [reload] = pending.as_slice() else {
+        panic!("missing reload")
+    };
+    let raw_toml = String::from(
+        "config-version = 2\n[gaps]\nouter.left = [{ monitor.secondary = 16 }, 0]\ninner.horizontal = [{ monitor.secondary = 20 }, 0]",
+    );
+    h.brain.resume_config_reload(
+        reload.token,
+        Ok(aero_daemon::LoadedConfigSource {
+            content_hash: *blake3::hash(raw_toml.as_bytes()).as_bytes(),
+            raw_toml,
+            active_path: None,
+        }),
+        h.clock.advance_ms(1),
+    );
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert!(
+        h.brain
+            .take_completed_ipc()
+            .iter()
+            .any(|r| r.request_id == id && r.answer.exit_code == 0)
+    );
+    assert!(!h.brain.world().is_workspace_visible(ws));
+    assert_eq!(
+        h.brain.world().workspace_root_rects(ws).map(|r| r.0),
+        Some(Rect::new(16, 0, 1264, 800))
+    );
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    let world = h.brain.world();
+    world.assert_invariants(true, true);
+    let mut frames: Vec<_> = world
+        .windows()
+        .values()
+        .filter_map(|w| w.last_physical_rect)
+        .collect();
+    frames.sort_by_key(|r| r.x);
+    assert_eq!(
+        frames,
+        [Rect::new(16, 0, 622, 800), Rect::new(658, 0, 622, 800)]
+    );
+}
+
+#[test]
+fn per_monitor_gaps_distinguish_colliding_ids_and_empty_topologies() {
+    let mut h = L4Harness::new(
+        "config-version = 2\n[gaps.outer]\nright = [{ monitor.main = 11 }, 4]",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    for (epoch, ids) in [(1, ["", ""]), (2, ["dup", "dup"]), (3, ["", "named"])] {
+        let mut first = test_monitor(ids[0], 0, 1280, 800, 1.0);
+        first.is_primary = false;
+        let main = test_monitor(ids[1], 0, 1280, 800, 1.0);
+        h.brain
+            .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+                epoch,
+                monitors: vec![first, main],
+            });
+        h.brain.drain_all(h.clock.advance_ms(1));
+        let world = h.brain.world();
+        world.assert_invariants(true, true);
+        for (i, &mk) in world.monitor_order().iter().enumerate() {
+            let mon = &world.monitors()[mk];
+            assert_eq!(mon.info.id, ids[i]);
+            let frame = world
+                .workspace_root_rects(mon.visible_workspace())
+                .map(|r| r.0);
+            assert_eq!(frame, Some(Rect::new(0, 0, [1276, 1269][i], 800)));
+        }
+    }
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 4,
+            monitors: Vec::new(),
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let world = h.brain.world();
+    world.assert_invariants(true, true);
+    let mon = &world.monitors()[world.monitor_order()[0]];
+    assert!(mon.is_virtual_fallback);
+    assert_eq!(
+        world
+            .workspace_root_rects(mon.visible_workspace())
+            .map(|r| r.0),
+        Some(mon.info.work_area)
+    );
+}
+
+#[test]
+fn per_monitor_gaps_clear_clamps_for_one_pixel_primary_change() {
+    let mut h = L4Harness::new(
+        "config-version = 2\n[gaps.outer]\nright = [{ monitor.main = 8 }, 7]",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    let mut left = test_monitor("m1", 0, 1280, 800, 1.0);
+    let mut right = test_monitor("m2", 1280, 1280, 800, 1.0);
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 1,
+            monitors: vec![left.clone(), right.clone()],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    h.spawn_window(1, 111, "Clamped");
+    let latest = |h: &L4Harness| {
+        h.backend
+            .dispatches()
+            .into_iter()
+            .rev()
+            .find_map(|d| match d {
+                MockDispatch::ShowAndMove { ops, .. } => ops
+                    .into_iter()
+                    .find(|op| op.handle == PlatformWindowHandle(1)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing frame"))
+    };
+    let op = latest(&h);
+    assert_eq!(op.target_rect, Rect::new(0, 0, 1272, 800));
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::Clamped {
+            handle: op.handle,
+            tx_gen: op.tx_gen,
+            observed_rect: Rect::new(0, 0, 1280, 800),
+            min_size: Size::new(1280, 600),
+        },
+        at,
+    });
+    h.brain.drain_all(at);
+    assert!(matches!(
+        h.brain.geometry_fsm().state(op.handle),
+        Some(GeometryState::Clamped { .. })
+    ));
+    left.is_primary = false;
+    right.is_primary = true;
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 2,
+            monitors: vec![left, right],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    h.brain.world().assert_invariants(true, true);
+    assert_eq!(latest(&h).target_rect, Rect::new(0, 0, 1273, 800));
+    assert!(matches!(
+        h.brain.geometry_fsm().state(op.handle),
+        Some(GeometryState::Applying { .. })
+    ));
+}
+
+#[test]
 fn per_monitor_gaps_resolve_spatially_across_reorder_and_replacement() {
     let mut h = L4Harness::new(
         r"
