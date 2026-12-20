@@ -34,8 +34,10 @@ intact.
 The additional cases use a private Xvfb display with either a daemon or a
 direct backend event sink. A sibling configure proves that the worker ran a
 stale show batch after a client minimized. Client and RPC crash tests block
-journal pruning, kill the daemon, and check that the watchdog respects the
-new lifetime. The focus test observes native event order, not just the final
+journal pruning, kill the daemon with the watchdog disabled, and restart it
+against the saved journal. Replay must restore the sibling while respecting
+the new lifetime. The separate `minimize_incoming` reversal case exercises
+automatic watchdog recovery. The focus test observes native event order, not just the final
 focus: parking must precede the outgoing unmap. The drag test interrupts a
 real move while the button remains held.
 
