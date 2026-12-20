@@ -427,9 +427,24 @@ pub struct KWinWindowWire {
     pub frame: Rect,
 }
 
+// Only absence is legacy. Reject explicit null and values QML cannot represent exactly.
+fn batch_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let n = u64::deserialize(d)?;
+    if n > (1 << 53) - 1 {
+        return Err(serde::de::Error::custom("unsafe KWin batch number"));
+    }
+    Ok(Some(n))
+}
+
 /// Request JSON passed to `org.aerospace_rs.KWinBridge.PollCommands(s request_json) -> s`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KWinPollRequest {
+    #[serde(
+        default,
+        deserialize_with = "batch_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub batch_floor: Option<u64>,
     pub bridge_id: String,
     #[serde(default)]
     pub daemon_epoch: u64,
@@ -456,6 +471,12 @@ pub struct KWinPollResponse {
 /// Request JSON passed to `org.aerospace_rs.KWinBridge.PushEventBatch(s batch_json) -> b`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KWinEventBatchRequest {
+    #[serde(
+        default,
+        deserialize_with = "batch_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub batch_seq: Option<u64>,
     pub bridge_id: String,
     #[serde(default)]
     pub daemon_epoch: u64,
@@ -681,6 +702,9 @@ pub fn parse_kwin_event_batch(raw: &str) -> Result<KWinEventBatchRequest, String
     }
     let batch: KWinEventBatchRequest = serde_json::from_str(raw)
         .map_err(|err| format!("invalid KWin PushEventBatch JSON: {err}"))?;
+    if batch.batch_seq == Some(0) {
+        return Err("KWin batch_seq must be positive".into());
+    }
     if batch.events.len() > MAX_KWIN_BATCH_EVENTS {
         return Err(format!(
             "KWin PushEventBatch contains {} events (max {MAX_KWIN_BATCH_EVENTS})",
@@ -710,6 +734,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kwin_batch_numbers_are_optional_safe_integers() {
+        for value in ["null", "-1", "1.5", "9007199254740992"] {
+            assert!(
+                parse_kwin_event_batch(&format!(r#"{{"bridge_id":"b","batch_seq":{value}}}"#))
+                    .is_err()
+            );
+            assert!(
+                parse_kwin_poll_request(&format!(r#"{{"bridge_id":"b","batch_floor":{value}}}"#))
+                    .is_err()
+            );
+        }
+        assert!(parse_kwin_event_batch(r#"{"bridge_id":"b","batch_seq":0}"#).is_err());
+        assert!(
+            parse_kwin_event_batch(r#"{"bridge_id":"b","batch_seq":9007199254740991}"#).is_ok()
+        );
+        assert!(parse_kwin_poll_request(r#"{"bridge_id":"b","batch_floor":0}"#).is_ok());
+    }
+
+    #[test]
     fn omitted_gnome_title_is_not_proof_of_absence() {
         assert!(
             parse_gnome_line(br#"{"type":"TitlesResult","token":1,"entries":[{"window_id":42}]}"#)
@@ -727,6 +770,7 @@ mod tests {
         assert!(parse_kwin_event_batch(&huge_str).is_err());
 
         let many = KWinEventBatchRequest {
+            batch_seq: None,
             bridge_id: "b1".to_owned(),
             daemon_epoch: 1,
             events: (0..=MAX_KWIN_BATCH_EVENTS)

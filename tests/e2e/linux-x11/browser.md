@@ -25,6 +25,43 @@ Record the logged revision, Chrome version and successful job URL in #85;
 the final control-window assertions run after the watchdog message.
 This exercises the Chromium engine, not Debian Chromium packaging.
 
+### Debian Chromium (#85)
+
+`x11-debian-chromium.yml` runs on changes to itself or `browser.py`, and on
+manual dispatch. The disposable Ubuntu VM supplies the kernel. Before checkout,
+`mmdebstrap` installs the Debian 13 userspace from the Debian archive and
+security repositories using their signed metadata. Only the runner stages the
+harness and daemon. Each invocation of `unshare` mounts a private `/proc` and
+drops groups and privileges before starting `tini` and the harness as `browser`.
+The VM is the isolation boundary; the chroot supplies Debian libraries and
+the distribution's unmodified setuid helper. Chromium selects its sandbox.
+
+`--require-renderer-sandbox` is for a private PID namespace. After each ready
+title, two samples must agree on a nonempty set of renderer descendants of
+that browser. An unrecognized command line containing a standalone
+`--type=renderer` marker fails the check even if other renderers pass.
+Every renderer needs a deeper PID namespace, `NoNewPrivs`,
+zero effective capabilities and seccomp filter mode with more filters than
+the UI process. This samples active isolation at launch, not continuously.
+Missing evidence fails the run. Record the revision, Debian package versions,
+renderer evidence and job link in #85 only after cold adoption and **both**
+merge scenarios pass through their final assertions.
+
+### Move and remap B timeouts (#171)
+
+On `b64a1d0` (PR head `e9bc69c`), [Chrome 158 multi-tab](https://github.com/accolver/aerogrid/actions/runs/49893893933/job/153761873024)
+passed `move B` and timed out on `remap B`. Single-tab passed through recovery.
+On `cef3b3e`, [the next Chrome run](https://github.com/accolver/aerogrid/actions/runs/49896136975/job/153769834038)
+timed out at `move B`, before the remap probe could run.
+
+On failure, `move B snapshot` or `remap B snapshot` reports one sequential observation before
+cleanup. `input` includes descendants; `active` checks EWMH independently.
+`mapped` is the X map state (0 unmapped, 1 unviewable, 2 viewable).
+WAL `identity` compares handle, PID, process start and marked hide method
+in one entry, not checksum or dispatch success. The probe has a separate
+two-second limit. `browser_properties.py` withholds Alt+Shift+2 and then
+Alt+2 to test each report. These controls do not establish the hosted cause.
+
 ### Property snapshot regression (#111)
 
 On `0ba57be` [Chrome restored the multi-tab split](https://github.com/accolver/aerogrid/actions/runs/49854054531/job/153620884198)

@@ -188,6 +188,9 @@ pub struct TrayMenuState {
     pub enabled: bool,
     pub read_only: bool,
     pub workspaces: Vec<String>,
+    /// (monitor ID, visible workspace name) in the same spatial order as list-monitors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_workspaces: Vec<(String, String)>,
     pub focused_monitor_id: Option<String>,
     pub wal_warning: Option<String>,
     pub login_item_warning: Option<String>,
@@ -278,6 +281,15 @@ impl DesiredLayoutPlan {
     }
 }
 
+/// Only a missed acknowledgement deadline can grant the X11 timeout allowance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WalFailure {
+    #[default]
+    Write,
+    Worker,
+    Deadline,
+}
+
 /// Per-window or per-stage completion outcome emitted by OS workers back to the Brain (TDD.md §6.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApplyOutcome {
@@ -329,6 +341,8 @@ pub enum ApplyOutcome {
         cancelled_at_show: bool,
     },
     WalFailed {
+        #[serde(default)]
+        kind: WalFailure,
         plan_id: u64,
         wal_seq: u64,
         reason: String,
@@ -415,6 +429,14 @@ pub struct GnomeSnapshot {
 /// Normalized platform events fed into the Brain actor's Causal & Coalesced queues (TDD.md §6.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlatformEvent {
+    /// Verified X11 ownership transfer. The XID stays managed, but no work
+    /// stamped before this minimize may mutate it or restore it on replay.
+    X11Minimized {
+        handle: PlatformWindowHandle,
+        previous: [u32; 4],
+        lifetime: [u32; 4],
+        at: SimInstant,
+    },
     X11WindowDestroyed {
         handle: PlatformWindowHandle,
         lifetime: [u32; 4],
@@ -530,7 +552,7 @@ pub enum PlatformEvent {
         alt_move_start: Option<Rect>,
         at: SimInstant,
     },
-    /// A compositor lost its input stream. Do not commit an unobserved drop.
+    /// A native grab was cancelled or its input stream lost. Do not commit a drop.
     BridgeDragCancelled {
         at: SimInstant,
     },

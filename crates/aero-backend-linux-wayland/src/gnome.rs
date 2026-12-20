@@ -593,7 +593,7 @@ impl PlatformBackend for GnomeBackend {
         for op in ops {
             if !restore_only && !op.is_native_fullscreen {
                 g.configure_tracker
-                    .arm(op.handle, op.tx_gen, op.target_rect, op.target_rect, now);
+                    .arm(op.handle, op.tx_gen, op.target_rect, None, now);
                 armed_any = true;
             }
         }

@@ -21,6 +21,7 @@ use aero_platform::{
 };
 
 use crate::wal::{WAL_SCHEMA_VERSION, WalDocument, WalMonitorEntry, WalPayload, WalWriter};
+use aero_platform::backend::WalFailure;
 
 /// Default WAL gate timeout (`50 ms` on Unix, `250 ms` on Windows per `TDD.md §6.2.3`).
 #[cfg(target_os = "windows")]
@@ -90,7 +91,7 @@ pub struct ShowReceipt {
 }
 
 #[derive(Debug, Clone)]
-pub struct DestroyReceipt {
+pub struct RetirementReceipt {
     pub lifetime: Option<[u32; 4]>,
     pub handle: PlatformWindowHandle,
     pub pid: u32,
@@ -544,6 +545,15 @@ impl PlanCoordinator {
         }
     }
 
+    fn minimize_wal_failure(plan: &DesiredLayoutPlan) -> ApplyOutcome {
+        ApplyOutcome::WalFailed {
+            kind: WalFailure::Write,
+            plan_id: plan.plan_id,
+            wal_seq: plan.wal_seq,
+            reason: "cannot consume minimize ownership".into(),
+        }
+    }
+
     fn consume_minimized(
         &self,
         plan: &DesiredLayoutPlan,
@@ -651,14 +661,33 @@ impl PlanCoordinator {
         }
     }
 
-    pub(crate) fn confirm_destroy(&self, receipt: DestroyReceipt) {
+    pub(crate) fn confirm_destroy(&self, receipt: RetirementReceipt) {
+        self.retire(receipt, None);
+    }
+
+    /// A minimize retires only its exact marked epoch. The acknowledgement
+    /// describes WAL membership, never the result of a native marker query.
+    pub(crate) fn retire(&self, receipt: RetirementReceipt, ack: Option<&AtomicBool>) {
+        let complete = || {
+            if let Some(done) = ack {
+                done.store(true, Ordering::Release);
+            }
+        };
         let entries = {
             let Ok(g) = self.hidden_entries.lock() else {
                 return;
             };
             let Some(t) = g.get(&receipt.handle) else {
+                complete();
                 return;
             };
+            if ack.is_some()
+                && !matches!(t.entry.hide_method, HideMethod::X11UnmapMarked(token)
+                    if Some(token) == receipt.lifetime)
+            {
+                complete();
+                return;
+            }
             if !matches!(
                 t.entry.hide_method,
                 HideMethod::CornerPark
@@ -679,19 +708,30 @@ impl PlanCoordinator {
         };
         if self.write_pruned_snapshot(entries, receipt.wal_seq, receipt.monitors, receipt.now_ms) {
             self.forget_handle(receipt.handle);
+            complete();
         }
     }
 
-    pub async fn confirm_destroy_async(self: Arc<Self>, receipt: DestroyReceipt) {
+    pub async fn confirm_destroy_async(self: Arc<Self>, receipt: RetirementReceipt) {
+        self.retire_async(receipt, None).await;
+    }
+
+    pub(crate) async fn retire_async(
+        self: Arc<Self>,
+        receipt: RetirementReceipt,
+        ack: Option<Arc<AtomicBool>>,
+    ) {
         let _guard = self.stage_lock.lock().await;
         if !self.shutting_down.load(Ordering::SeqCst) {
             let this = Arc::clone(&self);
             let _ = tokio::task::spawn_blocking(move || {
                 #[cfg(target_os = "macos")]
-                if !aero_backend_macos::native::ax::window_definitely_absent(receipt.handle) {
+                if ack.is_none()
+                    && !aero_backend_macos::native::ax::window_definitely_absent(receipt.handle)
+                {
                     return;
                 }
-                this.confirm_destroy(receipt);
+                this.retire(receipt, ack.as_deref());
             })
             .await;
         }
@@ -744,11 +784,7 @@ impl PlanCoordinator {
         let mut outcomes = Vec::new();
         let has_hides = !plan.hides.is_empty();
         if !self.consume_minimized(&plan, &monitors, now_ms) {
-            return vec![ApplyOutcome::WalFailed {
-                plan_id: plan.plan_id,
-                wal_seq: plan.wal_seq,
-                reason: "cannot consume minimize ownership".into(),
-            }];
+            return vec![Self::minimize_wal_failure(&plan)];
         }
         let unhidden_handles = self.stage_shows(&mut plan);
         let focus_lifetime = plan.focus_lifetime();
@@ -773,6 +809,7 @@ impl PlanCoordinator {
                 Ok(()) => true,
                 Err(reason) => {
                     outcomes.push(ApplyOutcome::WalFailed {
+                        kind: WalFailure::Write,
                         plan_id: plan.plan_id,
                         wal_seq: plan.wal_seq,
                         reason,
@@ -903,11 +940,7 @@ impl PlanCoordinator {
         let has_shows = !plan.show_and_move.is_empty();
         let has_hides = !plan.hides.is_empty();
         if !self.consume_minimized(&plan, &monitors, now_ms) {
-            return vec![ApplyOutcome::WalFailed {
-                plan_id: plan.plan_id,
-                wal_seq: plan.wal_seq,
-                reason: "cannot consume minimize ownership".into(),
-            }];
+            return vec![Self::minimize_wal_failure(&plan)];
         }
         let unhidden_handles = if packet.gnome_epoch.is_some() {
             Vec::new()
@@ -1156,6 +1189,7 @@ impl PlanCoordinator {
                 }
                 Ok(Ok(Err(reason))) => {
                     outcomes.push(ApplyOutcome::WalFailed {
+                        kind: WalFailure::Write,
                         plan_id,
                         wal_seq,
                         reason,
@@ -1164,6 +1198,7 @@ impl PlanCoordinator {
                 }
                 Ok(Err(join_err)) => {
                     outcomes.push(ApplyOutcome::WalFailed {
+                        kind: WalFailure::Worker,
                         plan_id,
                         wal_seq,
                         reason: format!("WAL worker panicked/cancelled: {join_err}"),
@@ -1173,6 +1208,7 @@ impl PlanCoordinator {
                 Err(_elapsed) => {
                     wal_cancelled.store(true, Ordering::Release);
                     outcomes.push(ApplyOutcome::WalFailed {
+                        kind: WalFailure::Deadline,
                         plan_id,
                         wal_seq,
                         reason: format!(

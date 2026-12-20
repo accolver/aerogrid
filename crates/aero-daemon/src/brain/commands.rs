@@ -63,24 +63,31 @@ impl DaemonBrain {
         }
 
         match cmd {
-            CmdArgs::Focus { .. }
-            | CmdArgs::FocusBackAndForth
-            | CmdArgs::Move { .. }
+            // Focus can change the layout diff without renewing silent GNOME moves.
+            CmdArgs::Focus { .. } | CmdArgs::FocusBackAndForth => self.exec_tree_cmd(cmd, tx),
+            CmdArgs::FocusMonitor { .. } => self.exec_workspace_monitor_cmd(cmd, tx),
+
+            CmdArgs::Move { .. }
             | CmdArgs::JoinWith { .. }
             | CmdArgs::Split { .. }
             | CmdArgs::Swap { .. }
             | CmdArgs::Layout { .. }
             | CmdArgs::Resize { .. }
             | CmdArgs::BalanceSizes { .. }
-            | CmdArgs::FlattenWorkspaceTree { .. } => self.exec_tree_cmd(cmd, tx),
+            | CmdArgs::FlattenWorkspaceTree { .. } => {
+                self.invalidate_unobserved_moves();
+                self.exec_tree_cmd(cmd, tx)
+            }
 
             CmdArgs::Workspace { .. }
             | CmdArgs::WorkspaceBackAndForth
             | CmdArgs::SummonWorkspace { .. }
             | CmdArgs::MoveNodeToWorkspace { .. }
-            | CmdArgs::FocusMonitor { .. }
             | CmdArgs::MoveNodeToMonitor { .. }
-            | CmdArgs::MoveWorkspaceToMonitor { .. } => self.exec_workspace_monitor_cmd(cmd, tx),
+            | CmdArgs::MoveWorkspaceToMonitor { .. } => {
+                self.invalidate_unobserved_moves();
+                self.exec_workspace_monitor_cmd(cmd, tx)
+            }
 
             CmdArgs::Fullscreen { .. }
             | CmdArgs::Close { .. }
@@ -88,7 +95,12 @@ impl DaemonBrain {
             | CmdArgs::MoveMouse { .. }
             | CmdArgs::MacosNativeFullscreen { .. }
             | CmdArgs::MacosNativeMinimize { .. }
-            | CmdArgs::Volume { .. } => self.exec_window_input_cmd(cmd, tx),
+            | CmdArgs::Volume { .. } => {
+                if matches!(cmd, CmdArgs::Fullscreen { .. }) {
+                    self.invalidate_unobserved_moves();
+                }
+                self.exec_window_input_cmd(cmd, tx)
+            }
 
             CmdArgs::ListWindows { .. }
             | CmdArgs::ListWorkspaces { .. }

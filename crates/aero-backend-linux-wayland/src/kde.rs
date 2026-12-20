@@ -105,10 +105,30 @@ enum WaitWake {
 }
 
 #[derive(Default)]
+enum BatchCursor {
+    #[default]
+    Legacy,
+    Snapshot(u64),
+    Accepted(u64),
+}
+
+impl BatchCursor {
+    fn sequence(&self) -> Option<u64> {
+        match self {
+            Self::Legacy => None,
+            Self::Snapshot(n) | Self::Accepted(n) => Some(*n),
+        }
+    }
+}
+
+#[derive(Default)]
 struct KWinBridgeState {
+    batch_cursor: BatchCursor,
     gestures: crate::gesture::Gestures,
     daemon_epoch: u64,
     next_seq: u64,
+    /// Highest sequence included in a non-superseded reply for this script.
+    offered_through_seq: u64,
     /// Highest sequence evicted due to bounded replay-buffer overflow (`R1-C4`).
     dropped_through_seq: u64,
     active_bridge_id: Option<String>,
@@ -116,6 +136,7 @@ struct KWinBridgeState {
     /// Bounded 256-entry `(seq, command)` replay buffer retained until acknowledged via
     /// `KWinPollRequest.last_ack_seq` (`TDD.md §8.3`, `R1-C4`).
     replay_buffer: VecDeque<(u64, KWinCommand)>,
+    poll_generation: u64,
     waiter: Option<oneshot::Sender<WaitWake>>,
     handles: KWinHandleBijection,
     cache: BridgeReconnectCache,
@@ -182,6 +203,11 @@ impl KWinBridgeState {
             .filter(|(seq, _)| *seq > last_ack_seq)
             .map(|(_, cmd)| cmd.clone())
             .collect();
+        // A parked poll has no new offer until it wakes. Overflow replies
+        // offer the retained suffix and its resync marker together.
+        if resync_required || !commands.is_empty() {
+            self.offered_through_seq = self.next_seq;
+        }
         KWinPollResponse {
             daemon_epoch: self.daemon_epoch,
             seq: self.next_seq,
@@ -193,6 +219,8 @@ impl KWinBridgeState {
 }
 
 struct KWinBridgeIface {
+    #[cfg(test)]
+    gates: delivery_tests::Gates,
     /// Order snapshot and event publication without holding bridge state in the sink.
     publication: AsyncMutex<()>,
     dbus_conn: Connection,
@@ -220,9 +248,21 @@ impl KWinBridgeIface {
     ) -> fdo::Result<String> {
         verify_kwin_caller(&self.dbus_conn, &hdr, &self.kwin_bus_name).await?;
         let req = parse_kwin_poll_request(request_json).map_err(fdo::Error::InvalidArgs)?;
+        #[cfg(test)]
+        if self.publication.try_lock().is_err() {
+            self.gates.contended.notify_one();
+        }
         let publication = self.publication.lock().await;
 
-        let (immediate_env, reconnect_event, stale_rpcs, kga_replay, maybe_rx, effective_ack) = {
+        let (
+            immediate_env,
+            reconnect_event,
+            stale_rpcs,
+            kga_replay,
+            maybe_rx,
+            effective_ack,
+            generation,
+        ) = {
             let mut g = match self.state.lock() {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
@@ -247,7 +287,9 @@ impl KWinBridgeIface {
             let mut recon_ev = None;
             let mut stale = Vec::new();
             let mut kga_to_replay: Option<(String, Arc<CompiledKeymap>, bool)> = None;
-            let mut ack_seq = req.last_ack_seq;
+            // Freeze the ACK at admission. A guessed queue head must not
+            // consume unseen commands, even if a poll later wakes for more.
+            let mut ack_seq = req.last_ack_seq.min(g.offered_through_seq);
 
             if snapshot {
                 if g.active_bridge_id.as_ref() != Some(&req.bridge_id) {
@@ -261,11 +303,23 @@ impl KWinBridgeIface {
                         g.retired_bridge_ids.insert(old);
                     }
                     g.gestures = crate::gesture::Gestures::default();
+                } else if g
+                    .batch_cursor
+                    .sequence()
+                    .is_some_and(|n| req.batch_floor <= Some(n))
+                {
+                    return Err(fdo::Error::InvalidArgs(
+                        "missing or stale batch floor".into(),
+                    ));
                 }
+                g.batch_cursor = req
+                    .batch_floor
+                    .map_or(BatchCursor::Legacy, BatchCursor::Snapshot);
                 g.gestures.reconcile();
                 g.configure_tracker.clear();
                 g.replay_buffer.clear();
                 g.dropped_through_seq = 0;
+                g.offered_through_seq = 0;
                 ack_seq = g.next_seq;
                 stale = g.pending_rpcs.values().map(|(tok, _)| *tok).collect();
                 g.pending_rpcs.clear();
@@ -347,19 +401,38 @@ impl KWinBridgeIface {
                 }
             }
 
+            // Only accepted polls supersede an earlier call, including an
+            // already-signalled waiter whose oneshot sender has been taken.
+            g.poll_generation = g.poll_generation.wrapping_add(1);
             let snap = g.snapshot_unacked(ack_seq);
             if snap.resync_required || !snap.commands.is_empty() {
                 if let Some(old) = g.waiter.take() {
                     let _ = old.send(WaitWake::Superseded);
                 }
-                (Some(snap), recon_ev, stale, kga_to_replay, None, ack_seq)
+                (
+                    Some(snap),
+                    recon_ev,
+                    stale,
+                    kga_to_replay,
+                    None,
+                    ack_seq,
+                    g.poll_generation,
+                )
             } else {
                 let (tx, rx) = oneshot::channel();
                 // Instant non-stealing supersession of any earlier waiter (`R2-C3`, `R1-C4`).
                 if let Some(old) = g.waiter.replace(tx) {
                     let _ = old.send(WaitWake::Superseded);
                 }
-                (None, recon_ev, stale, kga_to_replay, Some(rx), ack_seq)
+                (
+                    None,
+                    recon_ev,
+                    stale,
+                    kga_to_replay,
+                    Some(rx),
+                    ack_seq,
+                    g.poll_generation,
+                )
             }
         };
 
@@ -411,6 +484,8 @@ impl KWinBridgeIface {
         }
 
         if let Some(rx) = maybe_rx {
+            #[cfg(test)]
+            self.gates.parked.notify_one();
             match tokio::time::timeout(self.poll_heartbeat, rx).await {
                 Ok(Ok(WaitWake::Superseded) | Err(_)) => {
                     // Superseded by a newer PollCommands: return empty WITHOUT draining (`R1-C4`)!
@@ -422,6 +497,11 @@ impl KWinBridgeIface {
                 }
                 Ok(Ok(WaitWake::NewCommands)) | Err(_) => {}
             }
+            #[cfg(test)]
+            if self.gates.pause.load(Ordering::Acquire) {
+                self.gates.awake.notify_one();
+                self.gates.resume.notified().await;
+            }
         }
 
         let env = {
@@ -429,9 +509,9 @@ impl KWinBridgeIface {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
-            // A waiter can wake for commands just before a replacement takes
-            // over. Never let its old acknowledgement prune the new buffer.
-            if g.active_bridge_id.as_deref() != Some(req.bridge_id.as_str()) {
+            // A reconnect can reuse its script ID. Check the poll itself
+            // before replaying commands on either wake or heartbeat.
+            if g.poll_generation != generation {
                 return g.superseded_poll();
             }
             g.snapshot_unacked(effective_ack)
@@ -459,6 +539,17 @@ impl KWinBridgeIface {
                 || g.active_bridge_id.as_deref() != Some(batch.bridge_id.as_str())
             {
                 return Ok(false);
+            }
+            // The publication guard also covers sink delivery: a retry cannot
+            // acknowledge the original while it is still publishing events.
+            if let Some(last) = g.batch_cursor.sequence() {
+                if batch.batch_seq <= Some(last) {
+                    return Ok(batch.batch_seq == Some(last)
+                        && matches!(g.batch_cursor, BatchCursor::Accepted(_)));
+                }
+            }
+            if let Some(seq) = batch.batch_seq {
+                g.batch_cursor = BatchCursor::Accepted(seq);
             }
             let now = (self.clock_now)();
             let mut out = Vec::with_capacity(batch.events.len());
@@ -559,13 +650,16 @@ impl KdeBackend {
         }
 
         let state = Arc::new(Mutex::new(KWinBridgeState {
+            batch_cursor: BatchCursor::Legacy,
             gestures: crate::gesture::Gestures::default(),
             daemon_epoch,
             next_seq: 0,
+            offered_through_seq: 0,
             dropped_through_seq: 0,
             active_bridge_id: None,
             retired_bridge_ids: BTreeSet::new(),
             replay_buffer: VecDeque::new(),
+            poll_generation: 0,
             waiter: None,
             handles: KWinHandleBijection::new(),
             cache: initial_cache,
@@ -581,6 +675,8 @@ impl KdeBackend {
         let kga_gen = Arc::new(AtomicU64::new(0));
 
         let iface = KWinBridgeIface {
+            #[cfg(test)]
+            gates: delivery_tests::Gates::default(),
             publication: AsyncMutex::new(()),
             dbus_conn: dbus_conn.clone(),
             kwin_bus_name: cfg.kwin_bus_name.clone(),
@@ -778,6 +874,12 @@ impl KdeBackend {
         self.aux_worker.stop();
     }
 }
+
+#[cfg(test)]
+mod delivery_tests;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 impl Drop for KdeBackend {
     fn drop(&mut self) {
@@ -1548,7 +1650,8 @@ fn reduce_kwin_event(
             tx_gen,
         } => {
             if let Some(handle) = g.handles.handle_for(&internal_id) {
-                g.configure_tracker.remove(handle);
+                // KWin may have polled a newer show before flushing this batch.
+                g.configure_tracker.remove_through(handle, tx_gen);
                 out.push(PlatformEvent::ApplyOutcome {
                     outcome: ApplyOutcome::Hidden { handle, tx_gen },
                     at: now,
