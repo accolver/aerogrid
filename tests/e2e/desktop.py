@@ -273,7 +273,10 @@ outer.bottom = 8
                                        if "AG-FRAMES:" in line))
             else:
                 data = json.loads(report.read_text())
-            return fixture_snapshot(data, fixture.pid, gesture)
+            result = fixture_snapshot(data, fixture.pid, gesture)
+            if kde and result:
+                checkpoints["last_pair_seq"] = result["seq"]
+            return result
 
         if existing:
             fixture = subprocess.Popen(fixture_cmd)
@@ -468,7 +471,7 @@ outer.bottom = 8
 
         if kde:
             replace_script(work, wait, children, snapshot, hidden, query, events,
-                           before, last_focus, manager.pid)
+                           before, last_focus, manager.pid, checkpoints)
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
         if refresh:

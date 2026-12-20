@@ -173,6 +173,25 @@ This directory provides reproducible headless verification for `aero-backend-lin
    deadline per CLI request. Run the offline checks with
    `python3 -B tests/e2e/test_kwin_failure.py`.
 
+   For [#212](https://github.com/accolver/aerogrid/issues/212), compare each
+   `reload_1_` / `reload_2_` parked, fence, shown and rehidden sequence with
+   `last_pair_seq` (last two-client probe) and `native.seq` (last complete
+   report, even without both clients). The fence can predate unload. If no
+   newer sample exists, restoration is unknown. During the two reload cycles
+   `scripts_after_failure` records KWin's script registrations after saving
+   the initial evidence, before CLI queries. A loaded observer does not prove
+   its timer fired. `unavailable` means the private owner or reply could not
+   be verified. Each diagnostic D-Bus request has the same limits as the CLI.
+
+   To exercise this failure path in a disposable runner copy, disable
+   `ag-observerEnabled` alongside `aerospace-rsEnabled` in the first
+   `toggle(False)` config write. Run the private Qt command above. Require
+   the unload timeout, both scripts reported `false` and no newer tick.
+   As a separate control, leave the observer enabled but stop its QML
+   timer on the first report with both clients minimized. Require the
+   same timeout with `ag-observer: true` and `aerospace-rs: false`.
+   Neither injected failure counts as a lifecycle pass.
+
 5. **Protocol suite in a container (`Containerfile`)**:
    ```bash
    podman build -t aerogrid-wayland-e2e -f tests/e2e/linux-wayland/Containerfile .
