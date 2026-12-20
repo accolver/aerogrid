@@ -19,6 +19,8 @@ if [[ $# == 1 ]]; then
     export XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/state"
     mkdir "$HOME" "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS AEROSPACE_SOCKET WAYLAND_SOCKET
+    unset XAUTHORITY SESSION_MANAGER XDG_SESSION_ID XDG_SEAT XDG_VTNR DBUS_SYSTEM_BUS_ADDRESS
+    unset DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE AT_SPI_BUS_ADDRESS GNOME_DESKTOP_SESSION_ID
     export GSETTINGS_BACKEND=keyfile XDG_SESSION_TYPE=wayland
     export LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland NO_AT_BRIDGE=1
     if timeout -k 10 120 dbus-run-session -- bash tests/e2e/linux-wayland/run-compositor.sh "$1" --private-session; then
@@ -40,6 +42,15 @@ if [[ $# == 1 ]]; then
     exit
 fi
 [[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
+if [[ ${AEROGRID_GESTURES:-0} == 1 ]]; then
+    root=${XDG_RUNTIME_DIR%/run}
+    [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+        ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && $GSETTINGS_BACKEND == keyfile &&
+        $HOME == "$root/home" && $XDG_DATA_HOME == "$root/data" && $XDG_CONFIG_HOME == "$root/config" &&
+        -O $root && $(realpath "$root") == "$root" && $(stat -c %a "$root") == 700 &&
+        $(readlink "/proc/$PPID/exe") == */dbus-run-session && -n $DBUS_SESSION_BUS_ADDRESS &&
+        -z ${DISPLAY:-}${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-} ]]
+fi
 # Shell opens a system-bus connection even in headless mode. Route it to the
 # disposable bus, never to the host's login manager or power services.
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
@@ -70,10 +81,17 @@ if [[ ${AEROGRID_GNOME_TRACE:-1} != 0 ]]; then
     grep -Fq 'Optional diagnostic flush' "$observer/extension.js"
     sed -i '/Optional diagnostic flush/r tests/e2e/linux-wayland/flush-rehide-trace.js' "$observer/extension.js"
 fi
+cp tests/e2e/linux-wayland/virtual-input.js "$observer/"
 cat > "$observer/metadata.json" <<'EOF'
 {"uuid":"observer@aerogrid.test","name":"AeroGrid test observer","description":"Observe fixture frames","shell-version":["46","47","48","49","50","51"]}
 EOF
-gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
+if [[ ${AEROGRID_GESTURES:-0} == 1 ]]; then
+    # Shell temporarily disables later extensions when removing an earlier
+    # one. Load the virtual seat owner first so it survives bridge disable.
+    gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test']"
+else
+    gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
+fi
 gsettings set org.gnome.desktop.interface enable-animations false
 outputs=(--virtual-monitor 1280x800)
 if [[ ${AEROGRID_MIXED:-0} != 0 ]]; then
@@ -89,7 +107,8 @@ debug=()
 if [[ ${AEROGRID_MIXED:-0} == pending ]]; then
     debug=(WAYLAND_DEBUG=server)
 fi
-env "${debug[@]}" gnome-shell --wayland --no-x11 --headless "${outputs[@]}" --wayland-display aerogrid-test \
+(export AEROGRID_HEADLESS_PID=$BASHPID
+exec env "${debug[@]}" gnome-shell --wayland --no-x11 --headless "${outputs[@]}" --wayland-display aerogrid-test) \
     >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
 else
     observer="$XDG_DATA_HOME/kwin/scripts/ag-observer"
@@ -125,6 +144,10 @@ trap stop_compositor EXIT
 export WAYLAND_DISPLAY=aerogrid-test
 for ((i=0; i<200; i++)); do
     kill -0 "$shell_pid"
+    if [[ ${AEROGRID_GESTURES:-0} == 1 && -s $XDG_RUNTIME_DIR/frames.json && -z ${enabled:-} ]]; then
+        gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
+        enabled=1
+    fi
     if [[ $1 == kde && -S $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ]] &&
         grep -q 'AG-FRAMES:' "$XDG_RUNTIME_DIR/shell.log"; then
         exec_ready=1
