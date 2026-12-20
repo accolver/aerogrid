@@ -1234,10 +1234,7 @@ impl DaemonBrain {
         self.expire_deadlines(self.now);
     }
 
-    /// Sweeps RPC deadlines (`1.5 s`), `PendingTransition` expirations, and Echo FSM deadlines.
-    pub fn expire_deadlines(&mut self, now: SimInstant) {
-        self.advance_now(now);
-
+    fn expire_mac_move(&mut self) {
         if self
             .mac_move
             .and_then(|m| m.first_frame_at)
@@ -1248,6 +1245,12 @@ impl DaemonBrain {
             self.left_mouse_down = false;
             self.option_press = None;
         }
+    }
+
+    /// Sweeps RPC deadlines (`1.5 s`), `PendingTransition` expirations, and Echo FSM deadlines.
+    pub fn expire_deadlines(&mut self, now: SimInstant) {
+        self.advance_now(now);
+        self.expire_mac_move();
 
         // 1. Suspended Lane-2 RPC deadline (`1.5 s`).
         let timed_out_rpc = self
