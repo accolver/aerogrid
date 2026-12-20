@@ -11,6 +11,21 @@ import x11_wal
 
 
 class Diagnostic(unittest.TestCase):
+    def test_only_the_named_daemon_fixture_can_be_ignored(self):
+        daemon = ('     Running unittests src/main.rs (target/debug/build/aero-daemon/abc123/out/aerospaced-abc123)\n'
+                  'running 6 tests\n'
+                  'test runtime_lock_test::blocked_reload_daemon ... ignored, v0.5.0 L5 #191: '
+                  'started by the disposable blocked-reload compositor fixture\n'
+                  'test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.03s\n')
+        ok = 'test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.91s'
+        x11 = '     Running tests/l5_linux_x11_e2e.rs (target/debug/deps/l5_linux_x11_e2e-abc)\nrunning 49 tests\n' + ok
+        self.assertEqual(x11_wal.x11_summary(daemon + x11, True), ok)
+        for invalid in (daemon.replace('aerospaced-', 'other-'), daemon.replace('6 tests', '5 tests'),
+                        daemon.replace('blocked_reload_daemon', 'other'), daemon.replace('1 ignored', '2 ignored'),
+                        daemon.replace('0 filtered', '1 filtered'), daemon + daemon):
+            self.assertIsNone(x11_wal.x11_summary(invalid + x11, True))
+        self.assertIsNone(x11_wal.x11_summary(daemon + x11.replace('0 ignored', '1 ignored'), True))
+
     def test_fixture_metadata_is_allowlisted_and_uses_process_cgroup(self):
         self.assertEqual(x11_wal.mount_summary('overlay rw,lowerdir=/private,dirsync\n'),
                          'overlay flags=dirsync,rw')
@@ -88,6 +103,10 @@ class Diagnostic(unittest.TestCase):
         traces = json.dumps([f'x11_window: private\n{row}\n{error}', '::warning::private'])
         panic = f'journal=WalPayload {{ os_boot_id: "private", wal_seq: 27 }}, traces={traces}'
         self.assertEqual(list(x11_wal.evidence(panic)), ['wal_seq: 27', row, error])
+        for flag in ('true', 'false'):
+            retry = row.replace(' queue=', f' reused={flag} queue=')
+            self.assertEqual(list(x11_wal.evidence(json.dumps([retry]))), [retry])
+        self.assertFalse(list(x11_wal.evidence(row.replace(' queue=', ' reused=private queue='))))
         self.assertFalse(list(x11_wal.evidence(row.replace('deadline', 'private'))))
         sampled = (row + ' sched=complete pre_ns=2300 post_ns=1800 bracket_ns=60000000 '
                    'cpu_ns=0 rq_ns=53000000 slices=2 voluntary=1 involuntary=0')
