@@ -78,6 +78,54 @@ def fixture_snapshot(data, fixture_pid, gesture):
     return data
 
 
+def diagnostic_rect(value):
+    if (isinstance(value, list) and len(value) == 4
+            and all(type(n) is int and abs(n) < 2**53 for n in value)):
+        return value
+    return None
+
+
+def adoption_trace(data, native, bridge):
+    """Validate the private Qt heartbeat independently of the re-hide ring."""
+    def counter(value):
+        if type(value) is not int or not 0 <= value < 2**53:
+            raise ValueError
+        return value
+
+    result = {k: counter(data[k]) for k in (
+        "observerSeq", "flushedUs", "order", "bridgeOrder", "dropped", "errors", "flushErrors")}
+    events = data["events"]
+    if (not isinstance(events, list) or len(events) > 64
+            or len(events) + result["dropped"] != result["order"]):
+        raise ValueError
+    result["events"] = []
+    previous = 0
+    for order, row in enumerate(events, result["dropped"] + 1):
+        kind = row["kind"]
+        if kind not in ("created", "destroyed", "target", "geometry", "readback",
+                        "focus", "focus-notify", "focus-attempt"):
+            raise ValueError
+        event = {k: counter(row[k]) for k in ("order", "us", "stream")}
+        if event["order"] != order or not previous <= event["us"] <= result["flushedUs"]:
+            raise ValueError
+        previous = event["us"]
+        event["kind"] = kind
+        if not kind.startswith("focus") or "id" in row:
+            event["id"] = counter(row["id"])
+        if kind in ("created", "target", "geometry", "readback"):
+            event["rect"] = diagnostic_rect(row["rect"])
+            if event["rect"] is None:
+                raise ValueError
+            if kind in ("target", "readback"):
+                event["tx"] = counter(row["tx"])
+        elif kind in ("focus", "focus-attempt"):
+            event["focus"] = counter(row["focus"])
+        result["events"].append(event)
+    result["sameSample"] = isinstance(native, dict) and native.get("seq") == result["observerSeq"]
+    result["bridgeAligned"] = isinstance(bridge, dict) and bridge["order"] == result["bridgeOrder"]
+    return result
+
+
 def rehide_trace(work):
     """Freeze the last observer flush without trusting arbitrary JSON fields."""
     numbers = {"us", "stream", "depth", "id", "pending", "tx", "focus", "wal", "order", "count"}
@@ -222,6 +270,8 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
                 for w in data["windows"] if w["pid"] in pids
             ],
         }
+        if area := diagnostic_rect(data.get("area")):
+            result["area"] = area
         if cut := data.get("midShow"):
             result["midShow"] = {
                 key: value for key, value in cut.items()
@@ -272,6 +322,9 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
         evidence["gesture"] = gesture
     evidence.update(capture())
     evidence["bridge"] = rehide_trace(work)
+    if os.getenv("AEROGRID_TOOLKIT") == "qt" and os.getenv("AEROGRID_GNOME_TRACE") != "0":
+        evidence["adoption"] = sample("adoption-live.json", lambda data:
+                                      adoption_trace(data, evidence["native"], evidence["bridge"]))
     if last_mid_show is not None:
         evidence["last_mid_show"] = native(last_mid_show)
     publish()
