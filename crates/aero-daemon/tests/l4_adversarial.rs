@@ -4010,7 +4010,7 @@ async fn connected_gnome() -> Result<PrivateGnome, Box<dyn std::error::Error>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let wait = Duration::from_secs(3);
-    let (_bus, _dir, backend, mut events) = private_gnome().await?;
+    let (bus, dir, backend, mut events) = private_gnome().await?;
     let mut socket = tokio::net::UnixStream::connect(backend.socket_path()).await?;
     gnome_hello(&mut socket, &mut events, 1, None).await?;
     let (read, mut write) = socket.into_split();
@@ -4023,8 +4023,8 @@ async fn connected_gnome() -> Result<PrivateGnome, Box<dyn std::error::Error>> {
         Some(PlatformEvent::WindowTitleChanged { .. })
     ));
     Ok(PrivateGnome {
-        _dir,
-        _bus,
+        _dir: dir,
+        _bus: bus,
         backend,
         events,
         lines,
