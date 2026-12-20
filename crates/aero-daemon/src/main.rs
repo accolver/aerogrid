@@ -761,10 +761,12 @@ fn execute_verified_wal_recovery(
 ) -> RecoveryStatusReport {
     #[cfg(target_os = "linux")]
     {
-        let summary = aero_backend_linux_x11::recover_x11_windows_from_wal(
-            flags.display.as_deref(),
-            &payload.entries,
-        );
+        let recover = if flags.watchdog {
+            aero_backend_linux_x11::icccm::recover_x11_windows_for_watchdog
+        } else {
+            aero_backend_linux_x11::recover_x11_windows_from_wal
+        };
+        let summary = recover(flags.display.as_deref(), &payload.entries);
         if summary.all_restored() {
             let _ = remove_wal_if_present(wal_path);
         }
@@ -1116,34 +1118,43 @@ fn resolve_socket_and_wal(flags: &DaemonCliFlags) -> Result<(PathBuf, PathBuf), 
 }
 
 #[cfg(unix)]
-async fn wait_for_termination_signal(mut daemon_shutdown: tokio::sync::watch::Receiver<bool>) {
+fn wait_for_termination_signal(
+    mut daemon_shutdown: tokio::sync::watch::Receiver<bool>,
+) -> impl Future<Output = ()> {
     use tokio::signal::unix::{SignalKind, signal};
 
-    let mut sigterm = signal(SignalKind::terminate()).ok();
-    let mut sigint = signal(SignalKind::interrupt()).ok();
+    let register = |kind| {
+        signal(kind)
+            .inspect_err(|err| eprintln!("WARN: cannot register {kind:?}: {err}"))
+            .ok()
+    };
+    let mut sigterm = register(SignalKind::terminate());
+    let mut sigint = register(SignalKind::interrupt());
 
-    tokio::select! {
-        () = async {
-            if let Some(ref mut s) = sigterm {
-                let _ = s.recv().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {}
-        () = async {
-            if let Some(ref mut s) = sigint {
-                let _ = s.recv().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {}
-        () = async {
-            while !*daemon_shutdown.borrow() {
-                if daemon_shutdown.changed().await.is_err() {
-                    break;
+    async move {
+        tokio::select! {
+            () = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
                 }
-            }
-        } => {}
+            } => {}
+            () = async {
+                if let Some(ref mut s) = sigint {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            () = async {
+                while !*daemon_shutdown.borrow() {
+                    if daemon_shutdown.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {}
+        }
     }
 }
 
@@ -1877,7 +1888,9 @@ async fn serve_x11_until_shutdown(
     use std::time::Duration;
 
     let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
-    let daemon_shutdown_rx = handle.subscribe_shutdown();
+    // IPC can answer on another worker as soon as it is spawned. Register
+    // synchronously so an immediate SIGTERM still follows the WAL drain path.
+    let termination = wait_for_termination_signal(handle.subscribe_shutdown());
     let handle_for_ipc = Arc::new(handle.clone());
     let ipc_task = tokio::spawn(async move {
         server
@@ -1887,7 +1900,7 @@ async fn serve_x11_until_shutdown(
     // Trigger `after-startup-command` strictly AFTER adoption + IPC accept loop start (`H1`, `M4`).
     handle.trigger_after_startup().await;
 
-    wait_for_termination_signal(daemon_shutdown_rx).await;
+    termination.await;
     // C4/H3 Step 1: stop IPC accept loop while retaining `socket_guard` (`s.lock`).
     let _ = server_shutdown_tx.send(true);
     let socket_guard = ipc_task.await.ok().and_then(Result::ok);
