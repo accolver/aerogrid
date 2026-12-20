@@ -1822,11 +1822,15 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
 
     let backend = x11_start.backend;
     let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
-    let coordinator = Arc::new(PlanCoordinator::new(
+    let mut coordinator = PlanCoordinator::new(
         backend.clone(),
         wal.clone(),
         PlanCoordinatorConfig::default(),
-    ));
+    );
+    if std::env::var_os("AEROGRID_X11_WAL_TIMINGS").is_some_and(|v| v == "1") {
+        coordinator = coordinator.with_x11_wal_timings();
+    }
+    let coordinator = Arc::new(coordinator);
     // `defer_shutdown_restore = true`: `serve_x11_until_shutdown` runs the single authoritative
     // clean-shutdown restore pass strictly AFTER stopping Brain and draining `PlanCoordinator` (`H3`).
     let handle = DaemonHandle::spawn_with_clock_origin_and_options(
