@@ -396,7 +396,9 @@ impl DiskWalWriter {
             .as_mut()
             .ok_or_else(|| io::Error::other("WAL writer closed"))?;
         if doc.payload.wal_seq < *last {
-            return Ok(());
+            // A successful phase 1 authorizes hiding; a successful phase 2
+            // releases recovery. Neither is true for a skipped publication.
+            return Err(io::Error::other("superseded WAL sequence"));
         }
 
         let Some(parent) = self.path.parent() else {
@@ -969,6 +971,20 @@ mod tests {
             panic!("seal failed");
         };
         assert!(writer.write_wal(&doc).is_ok());
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            // Check the published journal after the atomic rename, not just the temp file.
+            for (path, mode) in [(tmp.path().join("state"), 0o700), (wal_path.clone(), 0o600)] {
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    panic!("missing WAL path: {path:?}");
+                };
+                assert_eq!(meta.uid(), aero_ipc::unix_sec::current_euid(), "{path:?}");
+                assert_eq!(meta.mode() & 0o777, mode, "{path:?}");
+            }
+        }
 
         // Serialized WAL must contain zero window titles and verify cleanly.
         let Ok(raw) = fs::read_to_string(&wal_path) else {

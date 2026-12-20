@@ -160,12 +160,34 @@ pub fn validate_tcc_reset_bundle(bundle_id: &str, bundle_path: &str) -> Result<(
     Ok(())
 }
 
-/// Formats the concise menubar status item title displayed beside the 2× Retina template icon.
+/// Plain text equivalent of the attributed menu bar label.
 #[must_use]
 pub fn format_tray_button_title(state: &TrayMenuState, secure_input_active: bool) -> String {
+    tray_label(state, secure_input_active).0
+}
+
+/// `AppKit` measures attributed ranges in UTF-16 code units, including for emoji names.
+pub(crate) fn tray_label(
+    state: &TrayMenuState,
+    secure_input_active: bool,
+) -> (String, Option<(usize, usize)>) {
+    let mut text = String::new();
+    let mut bold = None;
+    for (id, name) in &state.visible_workspaces {
+        if !text.is_empty() {
+            text.push_str(" | ");
+        }
+        if state.focused_monitor_id.as_ref() == Some(id) {
+            bold = Some((text.encode_utf16().count(), name.encode_utf16().count()));
+        }
+        text.push_str(name);
+    }
+    if text.is_empty() {
+        text.clone_from(&state.active_workspace);
+    }
     let mut parts = Vec::new();
-    if !state.active_workspace.is_empty() {
-        parts.push(state.active_workspace.clone());
+    if !text.is_empty() {
+        parts.push(text);
     }
     if !state.enabled {
         parts.push("(off)".to_owned());
@@ -179,7 +201,7 @@ pub fn format_tray_button_title(state: &TrayMenuState, secure_input_active: bool
     if secure_input_active || state.wal_warning.is_some() {
         parts.push("!".to_owned());
     }
-    parts.join(" ")
+    (parts.join(" "), bold)
 }
 
 #[cfg(test)]
@@ -289,12 +311,40 @@ mod tests {
             active_mode: Some("service".to_owned()),
             active_workspace: "3".to_owned(),
             workspaces: vec!["1".to_owned(), "3".to_owned()],
+            visible_workspaces: Vec::new(),
             focused_monitor_id: Some("cg:1".to_owned()),
             wal_warning: None,
             login_item_warning: None,
         };
         assert_eq!(format_tray_button_title(&st, false), "3 [service]");
         assert_eq!(format_tray_button_title(&st, true), "3 [service] !");
+    }
+
+    #[test]
+    fn tray_focus_is_a_utf16_range_in_spatial_order() {
+        let mut state = TrayMenuState {
+            enabled: true,
+            visible_workspaces: vec![
+                ("L".into(), "🌙".into()),
+                ("M".into(), "10".into()),
+                ("R".into(), "A".into()),
+            ],
+            ..Default::default()
+        };
+        for (id, offset, len) in [("L", 0, 2), ("M", 5, 2), ("R", 10, 1)] {
+            state.focused_monitor_id = Some(id.into());
+            assert_eq!(
+                tray_label(&state, false),
+                ("🌙 | 10 | A".into(), Some((offset, len)))
+            );
+        }
+        state.visible_workspaces[1].1 = "B".into();
+        assert_eq!(
+            tray_label(&state, true),
+            ("🌙 | B | A !".into(), Some((9, 1)))
+        );
+        state.visible_workspaces.drain(0..2);
+        assert_eq!(tray_label(&state, false), ("A".into(), Some((0, 1))));
     }
 
     #[test]

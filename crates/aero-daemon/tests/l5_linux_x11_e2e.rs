@@ -8,6 +8,9 @@
 //! processes (with Layer-2 `--watchdog`), real `x11rb` client windows, and real `XTEST`
 //! keystrokes — zero mocks, zero `std::thread::sleep`.
 
+#[path = "linux_x11/recovery_boundaries.rs"]
+mod recovery_boundaries;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -28,6 +31,9 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
+
+#[path = "x11/plan_reversal.rs"]
+mod plan_reversal;
 
 struct ChildGuard {
     child: Child,
@@ -1678,17 +1684,27 @@ async fn x11_fullscreen_recovers_after_first_wal_write_collision() {
             .is_ok()
     );
     assert!(std::fs::write(&collision, b"reserved").is_ok());
-    for _ in 0..4 {
+    for turn in 0..4 {
         assert_eq!(ipc_cmd(&sock, &["workspace", "2"]).exit_code, 0);
         assert!(
             poll_until(timeout, || observed_visibility(&conn, &atoms, win)
                 == Some(false)
                 && journal_matches_hidden(&wal, daemon.pid(), &[win]))
             .await,
-            "map={:?} wal={:?}",
+            "turn={turn} map={:?} wal={:?} trace={:?}",
             read_map_state(&conn, win),
-            aero_daemon::wal::read_and_verify_wal(&wal)
+            aero_daemon::wal::read_and_verify_wal(&wal),
+            hide_trace(&sock, "Editor")
         );
+        if turn == 0 {
+            let trace = hide_trace(&sock, "Editor");
+            assert!(
+                (trace.contains("hide_result=unmapped")
+                    || trace.contains("hide_result=already-hidden"))
+                    && trace.contains("x11_last_wal_error:"),
+                "{trace}"
+            );
+        }
         assert_eq!(ipc_cmd(&sock, &["workspace", "1"]).exit_code, 0);
         assert_eq!(
             ipc_cmd(&sock, &["move-mouse", "monitor-force-center"]).exit_code,
@@ -1889,6 +1905,32 @@ async fn x11_crash_before_remap_preserves_control() {
     assert_control_untouched(&conn, &atoms, control);
 }
 
+fn hide_trace(sock: &Path, title: &str) -> String {
+    let result = ipc_cmd(
+        sock,
+        &[
+            "list-windows",
+            "--all",
+            "--format",
+            "%{window-id} %{window-title}",
+        ],
+    );
+    let Some((id, _)) = result
+        .stdout
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .find(|(_, t)| *t == title)
+    else {
+        return format!("missing {title}: {result:?}");
+    };
+    let result = ipc_cmd(sock, &["debug-windows", "--window-id", id]);
+    if result.exit_code == 0 {
+        result.stdout
+    } else {
+        result.stderr
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
     use std::os::unix::process::ExitStatusExt;
@@ -1955,12 +1997,13 @@ async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
                     && journal_matches_hidden(&wal, daemon.pid(), hidden)
             })
             .await,
-            "turn {turn}: expected hidden={hidden:?}, tiles={:?}, control={:?}, split={}, full={}, journal={:?}",
+            "turn {turn}: expected hidden={hidden:?}, tiles={:?}, control={:?}, split={}, full={}, journal={:?}, traces={:?}",
             tiles.map(|w| observed_visibility(&conn, &atoms, w)),
             observed_visibility(&conn, &atoms, control),
             split_evenly(),
             full(),
-            aero_daemon::wal::read_and_verify_wal(&wal)
+            aero_daemon::wal::read_and_verify_wal(&wal),
+            ["Left", "Right", "Control"].map(|title| hide_trace(&sock, title))
         );
         drain_switch_events(&conn);
         turn += 1;
@@ -2132,17 +2175,19 @@ async fn l5_x11_sigkill_watchdog_crash_recovery_and_icccm_replace_yield() {
     );
 }
 
-fn write_ffm_test_config(dir: &Path) -> PathBuf {
+fn write_ffm_test_config(dir: &Path, enabled: bool) -> PathBuf {
     let cfg = dir.join("aerospace-ffm.toml");
-    let toml = r"
+    let toml = format!(
+        r"
 config-version = 2
 [focus-follows-mouse]
-enabled = true
+enabled = {enabled}
 
 [mode.main.binding]
 alt-1 = 'workspace 1'
 alt-2 = 'workspace 2'
-";
+"
+    );
     assert!(std::fs::write(&cfg, toml).is_ok());
     cfg
 }
@@ -2156,7 +2201,8 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
     };
     let sock = tmp.path().join("run").join("s.sock");
     let wal = tmp.path().join("state").join("recovery.json");
-    let cfg = write_ffm_test_config(tmp.path());
+    // The XTEST motion preceding Button1 must not focus the target by itself.
+    let cfg = write_ffm_test_config(tmp.path(), false);
 
     let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
     wait_for_socket(&sock).await;
@@ -2187,43 +2233,41 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
         None,
         None,
     );
+    let focused = |win, title: &str| {
+        read_input_focus(&conn) == win
+            && read_net_active_window(&conn, root, &atoms) == Some(win)
+            && ipc_cmd(&sock, &["list-windows", "--focused"])
+                .stdout
+                .contains(title)
+    };
+    // ShowAndMove can expose the split before HideAndFocus transfers focus to WinB
+    // and installs WinA's passive Button1 grab. A click on still-focused WinA is a no-op.
     assert!(
         poll_until(Duration::from_secs(4), || {
             read_geom(&conn, win_a) == (0, 0, 960, 1080)
                 && read_geom(&conn, win_b) == (960, 0, 960, 1080)
+                && focused(win_b, "WinB")
         })
         .await,
-        "expected initial 50/50 tile split: WinA={:?}, WinB={:?}",
+        "expected initial 50/50 split with WinB focused: WinA={:?}, WinB={:?}, focus={:#x}, active={:?}",
         read_geom(&conn, win_a),
-        read_geom(&conn, win_b)
+        read_geom(&conn, win_b),
+        read_input_focus(&conn),
+        read_net_active_window(&conn, root, &atoms)
     );
 
     // 1. Click-to-focus (`C3`): clicking unfocused WinA & WinB MUST move X11 input focus AND
     //    `_NET_ACTIVE_WINDOW` AND Brain focus!
     inject_xtest_click(&conn, root, 200, 300);
     assert!(
-        poll_until(Duration::from_secs(3), || {
-            read_input_focus(&conn) == win_a
-                && read_net_active_window(&conn, root, &atoms) == Some(win_a)
-                && ipc_cmd(&sock, &["list-windows", "--focused"])
-                    .stdout
-                    .contains("WinA")
-        })
-        .await,
+        poll_until(Duration::from_secs(3), || focused(win_a, "WinA")).await,
         "clicking WinA must transfer X11 input focus (got focus=0x{:x}, active={:?})",
         read_input_focus(&conn),
         read_net_active_window(&conn, root, &atoms)
     );
     inject_xtest_click(&conn, root, 1200, 300);
     assert!(
-        poll_until(Duration::from_secs(3), || {
-            read_input_focus(&conn) == win_b
-                && read_net_active_window(&conn, root, &atoms) == Some(win_b)
-                && ipc_cmd(&sock, &["list-windows", "--focused"])
-                    .stdout
-                    .contains("WinB")
-        })
-        .await,
+        poll_until(Duration::from_secs(3), || focused(win_b, "WinB")).await,
         "clicking WinB must transfer X11 input focus (got focus=0x{:x}, active={:?})",
         read_input_focus(&conn),
         read_net_active_window(&conn, root, &atoms)
@@ -2306,7 +2350,7 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
 
     // 4. Runtime `layout floating` -> `ConfigureRequest` honored; `layout tiling` -> rejected (`H4`).
     inject_xtest_click(&conn, root, 200, 300);
-    assert!(poll_until(Duration::from_secs(2), || read_input_focus(&conn) == win_a).await);
+    assert!(poll_until(Duration::from_secs(2), || focused(win_a, "WinA")).await);
     assert_eq!(ipc_cmd(&sock, &["layout", "floating"]).exit_code, 0);
     // Allow Brain's updated `is_floating = true` ShowAndMove op to settle on X11Worker.
     assert!(
@@ -2439,6 +2483,8 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
     // 6. `move-mouse` + real `EnterNotify` FFM (`H6`): no_operation() bump lets subsequent user
     //    mouse movement into WinB (left tile, x=0..960) fire FFM cleanly once the 120ms layout
     //    FFM cooldown elapses!
+    write_ffm_test_config(tmp.path(), true);
+    assert_eq!(ipc_cmd(&sock, &["reload-config"]).exit_code, 0);
     assert_eq!(
         ipc_cmd(&sock, &["move-mouse", "window-force-center"]).exit_code,
         0
@@ -2459,10 +2505,7 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
             // 120ms layout FFM cooldown elapses (`H6`).
             inject_xtest_motion(&conn, root, 1200, 500);
             inject_xtest_motion(&conn, root, 300, 500);
-            read_input_focus(&conn) == win_b
-                && ipc_cmd(&sock, &["list-windows", "--focused"])
-                    .stdout
-                    .contains("WinB")
+            focused(win_b, "WinB")
         })
         .await,
         "FFM must transfer focus to WinB after move-mouse cooldown (focus=0x{:x})",
@@ -2621,13 +2664,15 @@ fn send_root_client_message(
         type_: msg_type,
         data: ClientMessageData::from(data),
     };
-    let _ = conn.send_event(
-        false,
-        root,
-        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-        ev,
+    assert!(
+        conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        )
+        .is_ok_and(|c| c.check().is_ok())
     );
-    let _ = conn.flush();
 }
 
 fn write_ewmh_test_config(dir: &Path) -> PathBuf {
@@ -3003,8 +3048,177 @@ async fn l5_x11_dual_monitor_deletes_net_workarea() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::too_many_lines)]
 async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
+    chrome_unspecified_button_swap().await;
+    explicit_button_move_resize().await;
+}
+
+// Unlike IPC, a redirected ConfigureRequest follows the move message in the WM's X event
+// queue. The WM honors it on an unmapped, unmanaged root child without touching the tiles.
+async fn sync_x11_worker(conn: &RustConnection, root: Window) {
+    let Ok(probe) = conn.generate_id() else {
+        panic!("cannot allocate X11 barrier window");
+    };
+    assert!(
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            probe,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .is_ok_and(|c| c.check().is_ok())
+    );
+    assert!(
+        conn.configure_window(probe, &ConfigureWindowAux::new().width(2))
+            .is_ok_and(|c| c.check().is_ok())
+    );
+    assert!(poll_until(Duration::from_secs(2), || read_geom(conn, probe).2 == 2).await);
+    assert!(conn.destroy_window(probe).is_ok_and(|c| c.check().is_ok()));
+}
+
+// #96: Chrome's single-tab title-bar move specifies neither button nor source indication.
+#[allow(clippy::too_many_lines)]
+async fn chrome_unspecified_button_swap() {
+    use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KeyButMask};
+
+    let xvfb = XvfbSession::start(1920, 1080).await;
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = write_ewmh_test_config(tmp.path());
+    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    wait_for_socket(&sock).await;
+    let Ok((conn, screen)) = RustConnection::connect(Some(&xvfb.display)) else {
+        panic!("connect failed");
+    };
+    let root = conn.setup().roots[screen].root;
+    let Ok(atoms) = intern_all_atoms(&conn) else {
+        panic!("atoms failed");
+    };
+    let windows = ["Original", "Middle", "Detached"].map(|title| {
+        create_test_window(
+            &conn,
+            root,
+            &atoms,
+            title,
+            atoms._NET_WM_WINDOW_TYPE_NORMAL,
+            None,
+            None,
+        )
+    });
+    let [_, middle, source] = windows;
+    let focused = |win, title| {
+        read_input_focus(&conn) == win
+            && read_net_active_window(&conn, root, &atoms) == Some(win)
+            && ipc_cmd(
+                &sock,
+                &["list-windows", "--focused", "--format", "%{window-title}"],
+            )
+            .stdout
+            .trim()
+                == title
+    };
+    let frames = || windows.map(|w| read_geom(&conn, w));
+    let [left, center, right] = [0, 640, 1280].map(|x| (x, 0, 640, 1080));
+    let timeout = Duration::from_secs(4);
+    assert!(
+        poll_until(timeout, || frames() == [left, center, right]
+            && focused(source, "Detached"))
+        .await
+    );
+    let lifetimes =
+        || windows.map(|w| read_cardinal_vec(&conn, w, atoms._AEROGRID_WINDOW_LIFETIME));
+    let original = lifetimes();
+    assert!(
+        original
+            .iter()
+            .all(|m| m.as_ref().is_some_and(|v| v.len() == 4 && v != &[0; 4]))
+    );
+    assert_ne!(original[0], original[1]);
+    assert_ne!(original[0], original[2]);
+    assert_ne!(original[1], original[2]);
+    let mask = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
+    let attrs = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(mask);
+    assert!(
+        conn.change_window_attributes(middle, &attrs)
+            .is_ok_and(|c| c.check().is_ok())
+    );
+    drain_switch_events(&conn);
+
+    let request = async |held| {
+        let Some(ptr) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) else {
+            panic!("query pointer failed");
+        };
+        assert_eq!((ptr.root_x, ptr.root_y, ptr.child), (1422, 21, source));
+        assert_eq!(ptr.mask.contains(KeyButMask::BUTTON1), held);
+        send_root_client_message(
+            &conn,
+            root,
+            source,
+            atoms._NET_WM_MOVERESIZE,
+            [1422, 21, 8, 0, 0],
+        );
+        sync_x11_worker(&conn, root).await;
+    };
+    inject_xtest_click(&conn, root, 960, 21);
+    assert!(poll_until(timeout, || focused(middle, "Middle")).await);
+    inject_xtest_motion(&conn, root, 1422, 21);
+    request(false).await;
+    assert!(focused(middle, "Middle"));
+    assert_eq!(frames(), [left, center, right]);
+
+    let button = |kind| {
+        assert!(
+            conn.xtest_fake_input(kind, 1, 0, x11rb::NONE, 0, 0, 0)
+                .is_ok_and(|c| c.check().is_ok())
+        );
+    };
+    button(BUTTON_PRESS_EVENT);
+    assert!(poll_until(timeout, || focused(source, "Detached")).await);
+    request(true).await;
+    inject_xtest_motion(&conn, root, 242, 21);
+    assert!(
+        poll_until(timeout, || {
+            frames() == [left, center, (100, 0, 640, 1080)] && focused(source, "Detached")
+        })
+        .await,
+        "only the source should track the pointer: {:?}",
+        frames()
+    );
+    button(BUTTON_RELEASE_EVENT);
+    assert!(
+        poll_until(timeout, || {
+            frames() == [right, center, left] && focused(source, "Detached")
+        })
+        .await,
+        "expected ordered swap on release: {:?}",
+        frames()
+    );
+    inject_xtest_click(&conn, root, 960, 21);
+    assert!(poll_until(timeout, || focused(middle, "Middle")).await);
+    assert_eq!(frames(), [right, center, left]);
+    assert_eq!(lifetimes(), original);
+    assert!(
+        windows
+            .iter()
+            .all(|&w| read_map_state(&conn, w) == MapState::VIEWABLE)
+    );
+    assert_controls_untouched(&conn, &atoms, &[(middle, center)]);
+    daemon.send_sigterm();
+    assert!(poll_until(timeout, || daemon.try_wait().is_some_and(|s| s.success())).await);
+}
+
+#[allow(clippy::too_many_lines)]
+async fn explicit_button_move_resize() {
     let xvfb = XvfbSession::start(1920, 1080).await;
     let Ok(tmp) = tempfile::tempdir() else {
         panic!("tempdir failed");
@@ -3053,14 +3267,6 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
         read_geom(&conn, win_b)
     );
 
-    // Sync X server so `_NET_WM_MOVERESIZE` is queued on `aerospaced`'s X11 socket, then run one
-    // `debug-windows` RPC (which `X11Worker` executes strictly AFTER draining all pending X11
-    // events) — a deterministic happens-before barrier with zero pointer-grab contention!
-    let sync_x11_worker = |c: &RustConnection, s: &Path| {
-        let _ = c.get_input_focus().ok().and_then(|ck| ck.reply().ok());
-        assert_eq!(ipc_cmd(s, &["debug-windows"]).exit_code, 0);
-    };
-
     // 1. Stale/released-button `_NET_WM_MOVERESIZE` on unfocused WinA MUST NOT steal focus from
     //    WinB (`H1`) and MUST NOT leak pointer grab (`C4`, `M4`).
     inject_xtest_click(&conn, root, 1400, 500);
@@ -3075,7 +3281,7 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
         atoms._NET_WM_MOVERESIZE,
         [200, 300, 8, 1, 1],
     );
-    sync_x11_worker(&conn, &sock);
+    sync_x11_worker(&conn, root).await;
     assert_eq!(
         read_input_focus(&conn),
         win_b,
@@ -3106,7 +3312,7 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
         atoms._NET_WM_MOVERESIZE,
         [950, 500, 3, 1, 1],
     );
-    sync_x11_worker(&conn, &sock);
+    sync_x11_worker(&conn, root).await;
     inject_xtest_motion(&conn, root, 1150, 500);
     assert!(
         poll_until(Duration::from_secs(2), || {
@@ -3182,7 +3388,7 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
         atoms._NET_WM_MOVERESIZE,
         [1400, 500, 8, 1, 1],
     );
-    sync_x11_worker(&conn, &sock);
+    sync_x11_worker(&conn, root).await;
     inject_xtest_motion(&conn, root, 300, 500);
     assert!(
         poll_until(Duration::from_secs(2), || { read_geom(&conn, win_b).0 < 0 }).await,
@@ -3241,7 +3447,7 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
         atoms._NET_WM_MOVERESIZE,
         [300, 500, 8, 1, 1],
     );
-    sync_x11_worker(&conn, &sock);
+    sync_x11_worker(&conn, root).await;
     inject_xtest_motion(&conn, root, 1400, 500);
     assert!(
         poll_until(Duration::from_secs(2), || {
@@ -3287,7 +3493,7 @@ async fn l5_x11_net_wm_moveresize_drag_swap_resize_cancel_and_released_abort() {
         atoms._NET_WM_MOVERESIZE,
         [300, 20, 8, 1, 1],
     );
-    sync_x11_worker(&conn, &sock);
+    sync_x11_worker(&conn, root).await;
     inject_xtest_motion(&conn, root, 1100, 20);
     assert!(poll_until(Duration::from_secs(2), || read_geom(&conn, win_b).0 == 790).await);
     input(x11rb::protocol::xproto::KEY_RELEASE_EVENT, alt);

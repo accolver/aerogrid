@@ -10,13 +10,13 @@ FROM common AS gnome48
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     gnome-shell && rm -rf /var/lib/apt/lists/*
 USER fixture
-CMD ["bash", "-ec", "gnome-shell --version | grep -F 'GNOME Shell 48.'; for mode in 1 occupied pending; do AEROGRID_MIXED=$mode bash tests/e2e/linux-wayland/run-compositor.sh gnome; done; AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome; AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome"]
+CMD ["bash", "-ec", "gnome-shell --version | grep -F 'GNOME Shell 48.'; for mode in 1 occupied pending; do AEROGRID_MIXED=$mode bash tests/e2e/linux-wayland/run-compositor.sh gnome; done; AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome; AEROGRID_GESTURES=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome; AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome; AEROGRID_MODAL=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome"]
 
 FROM common AS kde
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    kwin-wayland kwin-common kwin-data \
+    kwin-wayland kwin-common kwin-data libkscreen-bin \
     qml6-module-qtquick qml6-module-qtquick-window qml6-module-qtqml-workerscript \
     && setcap -r /usr/bin/kwin_wayland \
     && rm -rf /var/lib/apt/lists/*
 USER fixture
-CMD ["bash", "-ec", "bash tests/e2e/linux-wayland/run-compositor.sh kde; AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde; AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh kde"]
+CMD ["bash", "-ec", "bash tests/e2e/linux-wayland/run-compositor.sh kde; AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde; AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh kde; AEROGRID_KWIN_PRIORITY=1 bash tests/e2e/linux-wayland/run-compositor.sh kde; for mode in equal 1; do AEROGRID_KWIN_OCCUPIED=$mode bash tests/e2e/linux-wayland/run-compositor.sh kde; done"]

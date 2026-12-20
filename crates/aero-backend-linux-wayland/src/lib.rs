@@ -10,6 +10,8 @@ pub mod reconciler;
 #[cfg(target_os = "linux")]
 pub mod detect;
 #[cfg(target_os = "linux")]
+mod gesture;
+#[cfg(target_os = "linux")]
 pub mod gnome;
 #[cfg(target_os = "linux")]
 pub mod kde;
