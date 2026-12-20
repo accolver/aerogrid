@@ -1,0 +1,47 @@
+name: Linux package builds
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/linux-packages.yml'
+      - 'packaging/linux/**'
+      - 'tests/e2e/linux-package/**'
+permissions: {}
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian, fedora, arch]
+    env:
+      DISTRO: ${{ matrix.distro }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Prepare distro tools without a checkout build context
+        run: docker build --target "$DISTRO" -t package-tools - < tests/e2e/linux-package/Containerfile
+      - name: Vendor locked sources, then build and inspect offline
+        shell: bash
+        run: |
+          sandbox=(docker run --rm -i --user builder --workdir /home/builder
+                   --cap-drop ALL --security-opt no-new-privileges --pids-limit 512)
+          git archive --prefix=aerogrid-0.5.0/ HEAD |
+            "${sandbox[@]}" package-tools bash -eu -c '
+              tar -xf -
+              cd aerogrid-0.5.0
+              cargo vendor --locked vendor >> .cargo/config.toml
+              cd ..
+              tar -czf - aerogrid-0.5.0
+            ' > "$RUNNER_TEMP/source.tar.gz"
+          "${sandbox[@]}" --network none -e CARGO_NET_OFFLINE=true package-tools \
+            bash -eu -c '
+              cat > source.tar.gz
+              tar -xzf source.tar.gz
+              bash aerogrid-0.5.0/tests/e2e/linux-package/build.sh "$1"
+            ' bash "$DISTRO" < "$RUNNER_TEMP/source.tar.gz"
