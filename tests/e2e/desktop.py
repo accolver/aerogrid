@@ -471,6 +471,40 @@ outer.bottom = 8
                            before, last_focus, manager.pid)
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
+        if not mac and not kde and os.getenv("AEROGRID_GNOME_RESTORE_FAILURE") == "1":
+            close(subscriber)
+            children.remove(subscriber)
+            journal = wal.read_bytes()
+            (work / "refuse").touch()
+            manager.terminate()
+            if manager.wait(timeout=6) != 0:
+                raise RuntimeError("GNOME shutdown failed")
+            children.remove(manager)
+            if wal.read_bytes() != journal:
+                raise RuntimeError("partial UDS restore changed the journal")
+            wait("partial UDS reply and one outstanding native hide", lambda: (
+                "AG-RESTORE:1:1" in (work / "shell.log").read_text(errors="replace")
+                and (data := snapshot()) and sum(w["minimized"] for w in data["windows"]) == 1
+            ), children)
+            # Let the disconnect timer try and fail before allowing a D-Bus retry.
+            wait("disconnect recovery attempted", lambda: (
+                (work / "shell.log").read_text(errors="replace").count("AG-REFUSED") >= 2
+            ), children, 7)
+            recover = [*args, "--recover-only"]
+            result = subprocess.run(recover, text=True, capture_output=True, timeout=6)
+            if (not result.returncode or "1 owned hides unresolved" not in result.stderr
+                    or wal.read_bytes() != journal):
+                raise RuntimeError(f"D-Bus failure did not preserve WAL: {result}")
+            # Only the D-Bus handler may lift the refusal; reconnect timers can re-arm.
+            (work / "allow-retry").touch()
+            result = subprocess.check_output(recover, text=True, timeout=6)
+            if "restored 1 hidden windows" not in result or wal.exists():
+                raise RuntimeError(f"D-Bus retry did not consume WAL: {result}")
+            wait("D-Bus retry restores remaining native hide", lambda: (
+                (data := snapshot()) and all(not w["minimized"] and near(w["frame"], original[w["id"]])
+                                             for w in data["windows"])
+            ), children)
+            return
         if refresh:
             wait("same-stream refresh of owned hides",
                  lambda: "AG-REFRESH-HIDDEN" in (work / "shell.log").read_text(errors="replace"), children)

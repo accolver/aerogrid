@@ -45,6 +45,9 @@ function heldBridge() {
                     return id;
                 },
             },
+            Gio: { DBus: {}, DBusExportedObject: {
+                wrapJSObject: (_, impl) => ({ ...impl, export() {} }),
+            } },
             Config: { PACKAGE_VERSION: '46' },
             global: { get_pointer: () => [1, 2, 8], get_current_time: () => 1,
                 get_window_actors: () => actors }, Main: { layoutManager },
@@ -324,12 +327,103 @@ test('failed unminimize retains recovery ownership; missing entries report destr
     assert.equal(bridge._pendingMinimizeOps.size, 0);
     const { win } = bridge._trackedWindows.get(42);
     win.unminimize = () => { win.minimized = false; };
-    assert.equal(bridge._recoverAllHiddenSync(), 1);
+    assert.equal(bridge._recoverAllHiddenSync().restored, 1);
     assert.equal(win.minimized, false);
     assert.deepEqual(await drain(), [
         { type: 'WindowDestroyed', window_id: 43 },
         { type: 'WindowDestroyed', window_id: 44 },
     ]);
+});
+
+test('RestoreAll reports only confirmed transitions and retries unresolved live hides', async () => {
+    const { bridge, drain } = heldBridge();
+    bridge._pendingMinimizeOps = new Map();
+    bridge._firstFrameTimers = new Map();
+    bridge._firstFrameSignals = new Map();
+    function owned(id, unminimize) {
+        const win = { id, minimized: true, unminimize };
+        bridge._trackedWindows.set(id, { win, signals: [] });
+        bridge._hiddenByAerospace.add(id);
+        return win;
+    }
+    function show() {
+        this.minimized = false;
+        bridge._onWindowMinimizedChanged(this, this.id);
+    }
+    const failed = owned(1, () => { throw new Error('live failure'); });
+    const refused = owned(2, () => {});
+    owned(3, () => {
+        bridge._onWindowUnmanaged(3);
+        throw new Error('destroyed');
+    });
+    owned(4, function () {
+        show.call(this);
+        throw new Error('visible despite exception');
+    });
+    owned(5, show);
+    bridge._handleDaemonMessage({ type: 'RestoreAll', token: 70 });
+    assert.deepEqual([...bridge._hiddenByAerospace], [1, 2]);
+    assert.equal(bridge._pendingMinimizeOps.size, 0);
+    failed.unminimize = show;
+    refused.unminimize = show;
+    bridge._handleDaemonMessage({ type: 'RestoreAll', token: 71 });
+    bridge._handleDaemonMessage({ type: 'RestoreAll', token: 72 });
+    assert.equal(bridge._hiddenByAerospace.size, 0);
+    assert.deepEqual((await drain()).filter(m => m.type === 'RestoreSummary'), [
+        { type: 'RestoreSummary', token: 70, restored: 2, failed: 2 },
+        { type: 'RestoreSummary', token: 71, restored: 2, failed: 0 },
+        { type: 'RestoreSummary', token: 72, restored: 0, failed: 0 },
+    ]);
+});
+
+test('D-Bus retry releases already visible ownership without claiming a restore', () => {
+    const { bridge } = heldBridge();
+    bridge._setupDbusRecovery();
+    bridge._pendingMinimizeOps = new Map();
+    bridge._hiddenByAerospace = new Set([1, 2, 3, 4]);
+    bridge._trackedWindows.set(1, { win: {
+        minimized: true,
+        get_compositor_private() { this.minimized = false; },
+    } });
+    bridge._trackedWindows.set(2, { win: { minimized: false } });
+    const refused = { minimized: true, unminimize() {} };
+    bridge._trackedWindows.set(3, { win: refused });
+    assert.throws(() => bridge._dbusExport.RecoverWindows(), /1 owned hides unresolved/);
+    assert.deepEqual([...bridge._hiddenByAerospace], [3]);
+    refused.unminimize = () => { refused.minimized = false; };
+    assert.equal(bridge._dbusExport.RecoverWindows(), 1);
+    assert.equal(bridge._dbusExport.RecoverWindows(), 0);
+});
+
+test('recovery skips reentrantly released and replaced snapshot entries', async () => {
+    const { bridge, drain } = heldBridge();
+    bridge._pendingMinimizeOps = new Map();
+    const native = { minimized: true };
+    const replacement = { minimized: true, unminimize() { this.minimized = false; } };
+    bridge._hiddenByAerospace = new Set([1, 2, 3]);
+    bridge._trackedWindows.set(1, { win: {
+        minimized: true,
+        unminimize() {
+            this.minimized = false;
+            bridge._onWindowMinimizedChanged(this, 1);
+            native.minimized = false;
+            bridge._onWindowMinimizedChanged(native, 2);
+            native.minimized = true;
+            bridge._onWindowMinimizedChanged(native, 2);
+            bridge._trackedWindows.set(3, { win: replacement });
+        },
+    } });
+    bridge._trackedWindows.set(2, { win: native });
+    bridge._trackedWindows.set(3, { win: { minimized: true } });
+    bridge._handleDaemonMessage({ type: 'RestoreAll', token: 73 });
+    assert.equal(native.minimized, true);
+    assert.equal(replacement.minimized, true);
+    assert.deepEqual((await drain()).at(-1),
+        { type: 'RestoreSummary', token: 73, restored: 1, failed: 1 });
+    bridge._handleDaemonMessage({ type: 'RestoreAll', token: 74 });
+    assert.equal(replacement.minimized, false);
+    assert.deepEqual((await drain()).at(-1),
+        { type: 'RestoreSummary', token: 74, restored: 1, failed: 0 });
 });
 
 test('unminimize notifying before throwing cannot undo a later user minimize', async () => {
