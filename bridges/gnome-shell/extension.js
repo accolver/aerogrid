@@ -256,6 +256,7 @@ export default class AeroGridGnomeBridge extends Extension {
     }
 
     _restoreOwnedHide(winId, entry, recovery = null) {
+        if (entry.readingMinimize) return false;
         const evidence = entry.unresolvedHide;
         if (!evidence && !this._hiddenByAerospace.has(winId)) return true;
         const { win } = entry;
@@ -761,20 +762,38 @@ export default class AeroGridGnomeBridge extends Extension {
         // the user priority before any fallible or reentrant property read.
         delete entry.unresolvedHide;
         const attempt = entry.minimizeAttempt;
+        const revoke = () => {
+            if (attempt) attempt.interrupted = true;
+            this._hiddenByAerospace.delete(winId);
+            this._pendingMinimizeOps.delete(winId);
+        };
+        // A nested change can already be a user re-minimize. It must not
+        // inherit the outer notification's ownership or consume its echo.
+        if (entry.readingMinimize) revoke();
+        const read = {};
+        entry.readingMinimize = read;
+        const minimized = this._readMinimized(win);
+        if (entry.readingMinimize !== read) return;
+        delete entry.readingMinimize;
+        if (this._trackedWindows.get(winId) !== entry) return;
+        if (minimized === null) {
+            // The first in-flight echo can still be verified by the setter's
+            // final read. After confirmation, an unknown change breaks proof.
+            if (!attempt || attempt.observed) revoke();
+            return;
+        }
         if (attempt && !attempt.interrupted) {
-            if (win.minimized === attempt.target) {
+            if (minimized === attempt.target) {
                 attempt.observed = true;
                 this._pendingMinimizeOps.delete(winId);
                 return;
             }
             // A duplicate of the initial state is not a transition.
             if (!attempt.observed) return;
-            attempt.interrupted = true;
-            this._hiddenByAerospace.delete(winId);
-            this._pendingMinimizeOps.delete(winId);
+            revoke();
         }
         const pending = this._pendingMinimizeOps.get(winId) || 0;
-        if (pending > 0 && Boolean(win.minimized) !== this._hiddenByAerospace.has(winId)) {
+        if (pending > 0 && minimized !== this._hiddenByAerospace.has(winId)) {
             // A lost echo must not swallow a later transition in the opposite direction.
             this._pendingMinimizeOps.delete(winId);
         } else if (pending > 0) {
@@ -786,7 +805,7 @@ export default class AeroGridGnomeBridge extends Extension {
             return;
         }
         if (this._hiddenByAerospace.has(winId)) {
-            if (!win.minimized) {
+            if (!minimized) {
                 // External activation (e.g. clicking an icon in Dash/Overview) un-minimized a
                 // window on an inactive workspace (`R1-H2`).
                 this._hiddenByAerospace.delete(winId);
@@ -797,7 +816,7 @@ export default class AeroGridGnomeBridge extends Extension {
         this._send({
             type: 'WindowStateChanged',
             window_id: winId,
-            is_minimized: Boolean(win.minimized),
+            is_minimized: minimized,
         });
     }
 
