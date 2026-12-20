@@ -1666,9 +1666,42 @@ async fn resume_interrupted_x11_hide(h: &mut L4Harness) {
     assert!(h.backend.is_hidden(PlatformWindowHandle(10)));
 }
 
+fn interrupt_verified_hide(h: &mut L4Harness, action: &str) {
+    match action {
+        "reverse" => assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0),
+        "disable" => assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0),
+        "destroy" | "lock" | "unlock" => {
+            let at = h.clock.advance_ms(1);
+            h.brain.push_platform_event(if action == "destroy" {
+                PlatformEvent::X11WindowDestroyed {
+                    handle: PlatformWindowHandle(10),
+                    lifetime: [1, 2, 3, 4],
+                    at,
+                }
+            } else {
+                PlatformEvent::SessionLocked { at }
+            });
+            h.brain.drain_all(at);
+            if action == "unlock" {
+                // The original writer is still waiting for release. An
+                // unlock must not revalidate its pre-lock authorization.
+                let at = h.clock.advance_ms(1);
+                h.brain
+                    .push_platform_event(PlatformEvent::SessionUnlocked { at });
+                h.brain.drain_all(at);
+                assert!(h.brain.world().is_lock_frozen());
+            }
+        }
+        "ack" | "timeout" => {}
+        _ => panic!("unknown interruption: {action}"),
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn x11_retry_verifies_disk_without_republishing_or_reviving_expired_hides() {
-    for action in ["ack", "reverse", "disable", "destroy", "lock", "timeout"] {
+    for action in [
+        "ack", "reverse", "disable", "destroy", "lock", "unlock", "timeout",
+    ] {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let path = tmp.path().join("state/recovery.json");
         let (mut h, mut ready) = delayed_ack_harness(&path, false);
@@ -1697,24 +1730,7 @@ async fn x11_retry_verifies_disk_without_republishing_or_reviving_expired_hides(
         assert_eq!(&verified_journal(&path), physical);
         assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
         assert_eq!(h.coordinator.current_recovery_entries(), []);
-        match action {
-            "reverse" => assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0),
-            "disable" => assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0),
-            "destroy" | "lock" => {
-                let at = h.clock.advance_ms(1);
-                h.brain.push_platform_event(if action == "lock" {
-                    PlatformEvent::SessionLocked { at }
-                } else {
-                    PlatformEvent::X11WindowDestroyed {
-                        handle: PlatformWindowHandle(10),
-                        lifetime: [1, 2, 3, 4],
-                        at,
-                    }
-                });
-                h.brain.drain_all(at);
-            }
-            _ => {}
-        }
+        interrupt_verified_hide(&mut h, action);
         if action == "timeout" {
             tokio::time::advance(Duration::from_millis(251)).await;
             let failures = staged.await;
@@ -1740,6 +1756,15 @@ async fn x11_retry_verifies_disk_without_republishing_or_reviving_expired_hides(
         }
         if action == "lock" {
             resume_interrupted_x11_hide(&mut h).await;
+        }
+        if action == "unlock" {
+            h.brain.drain_all(h.clock.advance_ms(1499));
+            assert!(h.brain.take_pending_async_plans().is_empty());
+            h.brain.drain_all(h.clock.advance_ms(1));
+            let resumed = h.next_hide();
+            assert!(resumed.plan.wal_seq > 3);
+            assert_eq!(h.execute(resumed).await, []);
+            assert!(h.backend.is_hidden(PlatformWindowHandle(10)));
         }
         if action == "ack" {
             assert_eq!(

@@ -2070,8 +2070,16 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
     }
     deferred_sink.attach(handle.clone()).await;
 
-    let restored =
-        serve_x11_until_shutdown(server, handle, coordinator, backend, watchdog, wal).await;
+    let restored = serve_x11_until_shutdown(
+        server,
+        handle,
+        coordinator,
+        backend,
+        watchdog,
+        wal,
+        clock_origin,
+    )
+    .await;
     if let Some(export) = export {
         export(restored);
     }
@@ -2086,7 +2094,9 @@ async fn serve_x11_until_shutdown(
     backend: std::sync::Arc<aero_backend_linux_x11::X11Backend>,
     watchdog: Option<WatchdogChild>,
     wal: std::sync::Arc<aero_daemon::DiskWalWriter>,
+    clock_origin: std::time::Instant,
 ) -> bool {
+    use aero_backend_linux_wayland::lock_watcher::{LockStateEmitter, watch_x11_session};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -2094,6 +2104,24 @@ async fn serve_x11_until_shutdown(
     // IPC can answer on another worker as soon as it is spawned. Register
     // synchronously so an immediate SIGTERM still follows the WAL drain path.
     let termination = wait_for_termination_signal(handle.subscribe_shutdown());
+    // The X11 worker's blocking sink is unsafe on Tokio. Use an independent
+    // causal FIFO for bus transitions, with the same clock as X11 and Brain.
+    let sink = aero_daemon::FifoPlatformEventSink::new();
+    sink.attach(
+        handle.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(|| {}),
+    )
+    .await;
+    let watcher = tokio::spawn(watch_x11_session(LockStateEmitter::new(
+        Arc::new(move |event| sink.push(event)),
+        Arc::new(move || {
+            aero_platform::SimInstant(
+                u64::try_from(clock_origin.elapsed().as_micros()).unwrap_or(u64::MAX),
+            )
+        }),
+        None,
+    )));
     let handle_for_ipc = Arc::new(handle.clone());
     let ipc_task = tokio::spawn(async move {
         server
@@ -2104,6 +2132,8 @@ async fn serve_x11_until_shutdown(
     handle.trigger_after_startup().await;
 
     termination.await;
+    watcher.abort();
+    let _ = watcher.await;
     // C4/H3 Step 1: stop IPC accept loop while retaining `socket_guard` (`s.lock`).
     let _ = server_shutdown_tx.send(true);
     let socket_guard = ipc_task.await.ok().and_then(Result::ok);
