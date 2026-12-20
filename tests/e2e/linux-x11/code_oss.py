@@ -1,7 +1,7 @@
 """#29: VSCodium (Code OSS), not branded VS Code or a physical desktop."""
 
 import argparse
-from contextlib import ExitStack
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -13,6 +13,21 @@ import time
 
 from Xlib import X, XK, display, error
 from Xlib.ext import xtest
+
+from browser import wait_for_b
+
+
+def journal_matches(wal, daemon_pid, target, birth):
+    xid, pid, marker = target
+    try:
+        doc = json.loads(wal.read_text())
+    except FileNotFoundError:
+        return False
+    entries = doc["entries"]
+    return (doc["daemon_pid"] == daemon_pid and len(entries) == 1
+            and entries[0]["handle"] == xid and entries[0]["pid"] == pid
+            and entries[0]["process_start_time"] == birth
+            and entries[0]["hide_method"] == {"X11UnmapMarked": marker})
 
 
 def wait(label, probe):
@@ -156,6 +171,9 @@ alt-2 = 'workspace 2'
     wait("split", lambda: split() and focused(b))
     lifetime = "_AEROGRID_WINDOW_LIFETIME"
     marker, control = prop(a, lifetime), prop(b, lifetime)
+    targets = {"A": (a.id, first.pid, marker), "B": (b.id, second.pid, control)}
+    # On failure sample native state and WAL before cleanup or any daemon query.
+    transition = partial(wait_for_b, wal=wal, daemon=wm, targets=targets, timeout=30)
 
     def same_clients():
         return (first.poll() is None and second.poll() is None
@@ -166,11 +184,11 @@ alt-2 = 'workspace 2'
     key("Alt_L", "h")
     wait("focus A", lambda: focused(a) and same_clients())
 
-    def tabs():
+    def tabs(check=wait):
         key("Control_L", "n")
-        wait("new editor", lambda: focused(a) and b"Untitled" in title(a))
+        check("new editor", lambda: focused(a) and b"Untitled" in title(a))
         key("Control_L", "w")
-        wait("original editor", lambda: focused(a) and b"fixture-A.txt" in title(a))
+        check("original editor", lambda: focused(a) and b"fixture-A.txt" in title(a))
 
     tabs()
     key("Control_L", "o")
@@ -181,9 +199,9 @@ alt-2 = 'workspace 2'
          and split() and focused(a) and same_clients())
     try:
         first.send_signal(signal.SIGSTOP)
-        wait("A stopped", lambda: "\nState:\tT" in Path(f"/proc/{first.pid}/status").read_text())
+        transition("A stopped", lambda: "\nState:\tT" in Path(f"/proc/{first.pid}/status").read_text())
         key("Alt_L", "l")
-        wait("focus B during stall", lambda: focused(b))
+        transition("focus B during stall", lambda: focused(b))
     finally:
         first.send_signal(signal.SIGCONT)
 
@@ -192,29 +210,25 @@ alt-2 = 'workspace 2'
                 and frame(current) == full)
 
     key("Alt_L", "Shift_L", "2")
-    wait("move B", lambda: workspace(a, b))
+    transition("move B", lambda: workspace(a, b))
     key("Alt_L", "2")
-    wait("remap B", lambda: workspace(b, a))
+    transition("remap B", lambda: workspace(b, a))
     key("Alt_L", "1")
-    wait("remap A", lambda: workspace(a, b))
-    tabs()
+    transition("remap A", lambda: workspace(a, b))
+    tabs(transition)
     key("Alt_L", "2")
-    birth = int(Path(f"/proc/{first.pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+    birth = None
 
     def journaled():
+        nonlocal birth
+        # Pin the first sample, including procfs failures in the diagnostic scope.
+        if birth is None:
+            birth = int(Path(f"/proc/{first.pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
         if not workspace(b, a) or frame(a) != full:
             return False
-        try:
-            doc = json.loads(wal.read_text())
-        except FileNotFoundError:
-            return False
-        entries = doc["entries"]
-        return (doc["daemon_pid"] == wm.pid and len(entries) == 1
-                and entries[0]["handle"] == a.id and entries[0]["pid"] == first.pid
-                and entries[0]["process_start_time"] == birth
-                and entries[0]["hide_method"] == {"X11UnmapMarked": marker})
+        return journal_matches(wal, wm.pid, targets["A"], birth)
 
-    wait("A hidden and journaled", journaled)
+    transition("A hidden and journaled", journaled)
     b.change_attributes(event_mask=X.StructureNotifyMask | X.PropertyChangeMask)
     g = b.get_geometry()
     wm.kill()
@@ -247,8 +261,9 @@ if __name__ == "__main__":
                    LANG="C.UTF-8", GDK_BACKEND="x11", NO_AT_BRIDGE="1")
         sp.run(["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24 -nolisten tcp -noreset",
                 "dbus-run-session", "--", sys.executable, "-Bu", "-c",
-                "import runpy,sys; from contextlib import ExitStack\n"
+                "import sys; from contextlib import ExitStack\n"
+                "sys.path.insert(0, sys.argv[1]); from code_oss import exercise\n"
                 "with ExitStack() as stack:\n"
-                "    runpy.run_path(sys.argv[1])['exercise'](stack, *sys.argv[2:])",
-                Path(__file__).resolve(), args.codium.absolute(), args.daemon.absolute()],
+                "    exercise(stack, *sys.argv[2:])",
+                Path(__file__).resolve().parent, args.codium.absolute(), args.daemon.absolute()],
                env=env, cwd=home, check=True)

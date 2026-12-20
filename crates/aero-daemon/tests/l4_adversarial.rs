@@ -1167,23 +1167,22 @@ async fn check_x11_replacement(command: &[&str], focused: u64) {
     );
 }
 
+struct PublishedWal {
+    doc: aero_daemon::WalDocument,
+    release: std::sync::mpsc::SyncSender<()>,
+}
+
 fn delayed_ack_harness(
     path: &std::path::Path,
     panic_on_retry: bool,
-) -> (
-    L4Harness,
-    std::sync::mpsc::Receiver<()>,
-    std::sync::mpsc::SyncSender<()>,
-) {
+) -> (L4Harness, tokio::sync::mpsc::Receiver<PublishedWal>) {
     use aero_daemon::{DiskWalWriter, WalDocument, WalWriter};
-    use std::sync::{Mutex, mpsc};
     // Real atomic rename, then withhold only the writer's acknowledgement.
     // This produces a correct journal even though Stage B must be aborted.
     struct DelayedAck {
         disk: DiskWalWriter,
         panic_on_retry: bool,
-        published: mpsc::SyncSender<()>,
-        resume: Mutex<mpsc::Receiver<()>>,
+        published: tokio::sync::mpsc::Sender<PublishedWal>,
     }
     impl WalWriter for DelayedAck {
         fn write_wal(&self, doc: &WalDocument) -> std::io::Result<()> {
@@ -1195,14 +1194,20 @@ fn delayed_ack_harness(
             trace: &aero_daemon::wal::WalPublication,
         ) -> std::io::Result<()> {
             self.disk.write_observed(doc, trace)?;
-            if doc.payload.wal_seq == 2 {
+            if matches!(doc.payload.wal_seq, 2 | 3) {
                 assert!(!self.panic_on_retry, "injected writer panic after rename");
-                self.published.send(()).unwrap_or_else(|e| panic!("{e}"));
-                self.resume
-                    .lock()
-                    .unwrap_or_else(|e| panic!("{e}"))
+                // Rendezvous: even the detached late writer must receive its
+                // own release before the test can proceed to the next plan.
+                let (release, resume) = std::sync::mpsc::sync_channel(0);
+                self.published
+                    .try_send(PublishedWal {
+                        doc: doc.clone(),
+                        release,
+                    })
+                    .map_err(std::io::Error::other)?;
+                resume
                     .recv_timeout(Duration::from_secs(5))
-                    .unwrap_or_else(|e| panic!("{e}"));
+                    .map_err(std::io::Error::other)?;
             }
             Ok(())
         }
@@ -1223,13 +1228,11 @@ fn delayed_ack_harness(
     let collision = path.with_file_name(format!(".recovery.json.tmp.{}.1", std::process::id()));
     assert!(std::fs::write(collision, b"reserved").is_ok());
     let disk = DiskWalWriter::new(path.to_owned());
-    let (published, ready) = mpsc::sync_channel(1);
-    let (resume, release) = mpsc::sync_channel(1);
+    let (published, ready) = tokio::sync::mpsc::channel(1);
     let writer = Arc::new(DelayedAck {
         disk,
         panic_on_retry,
         published,
-        resume: Mutex::new(release),
     });
     let h = L4Harness::with_writer(
         "config-version = 2",
@@ -1238,10 +1241,11 @@ fn delayed_ack_harness(
         false,
         Some(writer),
     );
-    (h, ready, resume)
+    (h, ready)
 }
 
-async fn collide_first_hide(h: &mut L4Harness) {
+async fn collide_first_hide(h: &mut L4Harness, path: &std::path::Path) {
+    let start = tokio::time::Instant::now();
     h.spawn_window(10, 100, "Editor");
     assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
     let first = h
@@ -1254,6 +1258,13 @@ async fn collide_first_hide(h: &mut L4Harness) {
         .clone()
         .execute_plan_async(first.plan, first.monitors, first.now_ms)
         .await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(!path.try_exists().unwrap_or_else(|e| panic!("{e}")));
+    let collision = path.with_file_name(format!(".recovery.json.tmp.{}.1", std::process::id()));
+    assert_eq!(
+        std::fs::read(collision).unwrap_or_else(|e| panic!("{e}")),
+        b"reserved"
+    );
     assert!(matches!(
         failures.as_slice(),
         [ApplyOutcome::WalFailed {
@@ -1271,38 +1282,51 @@ async fn collide_first_hide(h: &mut L4Harness) {
     h.brain.drain_all(h.clock.advance_ms(100));
 }
 
-#[tokio::test]
+fn verified_journal(path: &std::path::Path) -> aero_daemon::WalDocument {
+    aero_daemon::read_and_verify_wal(path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("missing journal"))
+}
+
+#[tokio::test(start_paused = true)]
 async fn x11_late_wal_ack_after_collision_requires_fresh_authorization() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let path = tmp.path().join("state/recovery.json");
-    let (mut h, ready, resume) = delayed_ack_harness(&path, false);
+    let (mut h, mut ready) = delayed_ack_harness(&path, false);
+    let doc = || verified_journal(&path);
     let tile = PlatformWindowHandle(10);
-    collide_first_hide(&mut h).await;
+    collide_first_hide(&mut h, &path).await;
     let retry = h
         .brain
         .take_pending_async_plans()
         .pop()
         .unwrap_or_else(|| panic!("missing retry"));
-    tokio::time::pause();
+    let entries = retry.plan.recovery_entries.clone();
+    let monitors = retry.monitors.clone();
     let mut staged = std::pin::pin!(h.coordinator.clone().execute_plan_async(
         retry.plan,
         retry.monitors,
         retry.now_ms
     ));
-    // Start the writer without advancing the paused coordinator deadline.
-    tokio::select! {
-        biased;
-        _ = &mut staged => panic!("ack was not held"),
-        () = std::future::ready(()) => {}
-    }
-    assert!(matches!(
-        tokio::task::spawn_blocking(move || ready.recv_timeout(Duration::from_secs(5))).await,
-        Ok(Ok(()))
-    ));
+    // Blocking disk workers inhibit Tokio's automatic time advance. Only
+    // expire the second ACK, after its real rename has been verified.
+    let late = tokio::select! {
+        result = &mut staged => panic!("retry finished before release: {result:?}"),
+        msg = ready.recv() => msg.unwrap_or_else(|| panic!("missing retry publication")),
+    };
+    assert_eq!(late.doc.payload.wal_seq, 2);
+    assert_eq!(late.doc.payload.updated_at_ms, retry.now_ms);
+    assert_eq!(late.doc.payload.monitors, monitors);
+    assert_eq!(late.doc.payload.entries, entries);
+    assert_eq!(late.doc.payload.entries.len(), 1);
+    assert_eq!(late.doc.payload.entries[0].handle, tile);
+    assert_eq!(doc(), late.doc);
+    assert!(!h.backend.is_hidden(tile));
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
     tokio::time::advance(Duration::from_millis(251)).await;
     let outcomes = staged.await;
-    tokio::time::resume();
-    assert!(resume.send(()).is_ok());
+    assert!(late.release.send(()).is_ok());
     assert!(matches!(
         outcomes.as_slice(),
         [ApplyOutcome::WalFailed {
@@ -1317,15 +1341,7 @@ async fn x11_late_wal_ack_after_collision_requires_fresh_authorization() {
             .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
     }
     h.brain.drain_all(at);
-    let doc = || {
-        aero_daemon::read_and_verify_wal(&path)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| panic!("missing journal"))
-            .payload
-    };
-    assert_eq!(doc().wal_seq, 2);
-    assert_eq!(doc().entries[0].handle, tile);
+    assert_eq!(doc(), late.doc);
     assert!(!h.backend.is_hidden(tile));
     assert_eq!(h.coordinator.current_recovery_entries(), []);
     h.brain.drain_all(h.clock.advance_ms(499));
@@ -1339,16 +1355,41 @@ async fn x11_late_wal_ack_after_collision_requires_fresh_authorization() {
     );
     let fresh = plans.remove(0);
     assert_eq!(fresh.plan.wal_seq, 3);
-    assert_eq!(
-        h.coordinator
-            .clone()
-            .execute_plan_async(fresh.plan, fresh.monitors, fresh.now_ms)
-            .await,
-        []
-    );
+    assert_eq!(fresh.plan.recovery_entries, entries);
+    assert_eq!(fresh.monitors, monitors);
+    let start = tokio::time::Instant::now();
+    let mut staged = std::pin::pin!(h.coordinator.clone().execute_plan_async(
+        fresh.plan,
+        fresh.monitors,
+        fresh.now_ms
+    ));
+    let authorized = tokio::select! {
+        result = &mut staged => panic!("fresh plan finished before release: {result:?}"),
+        msg = ready.recv() => msg.unwrap_or_else(|| panic!("missing fresh publication")),
+    };
+    assert_eq!(authorized.doc.payload.wal_seq, 3);
+    assert_eq!(authorized.doc.payload.updated_at_ms, fresh.now_ms);
+    assert_eq!(authorized.doc.payload.monitors, monitors);
+    assert_eq!(authorized.doc.payload.entries, late.doc.payload.entries);
+    assert_eq!(doc(), authorized.doc);
+    // Poll again after publication: the rename alone must not admit Stage B.
+    tokio::select! {
+        biased;
+        result = &mut staged => panic!("fresh plan accepted without ACK: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(!h.backend.is_hidden(tile));
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    assert!(authorized.release.send(()).is_ok());
+    assert_eq!(staged.await, []);
+    assert_eq!(start.elapsed(), Duration::ZERO);
     assert!(h.backend.is_hidden(tile));
-    assert_eq!(doc().wal_seq, 3);
-    assert_eq!(doc().entries, h.coordinator.current_recovery_entries());
+    assert_eq!(doc(), authorized.doc);
+    assert_eq!(
+        authorized.doc.payload.entries,
+        h.coordinator.current_recovery_entries()
+    );
+    tokio::time::resume();
     assert_late_ack_trace(&mut h).await;
 }
 
@@ -1411,13 +1452,13 @@ async fn assert_late_ack_trace(h: &mut L4Harness) {
         && l.contains("hide_dispatch=Some(")));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn x11_worker_panic_after_rename_does_not_grant_timeout_allowance() {
     use aero_platform::backend::WalFailure;
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let path = tmp.path().join("state/recovery.json");
-    let (mut h, _, _) = delayed_ack_harness(&path, true);
-    collide_first_hide(&mut h).await;
+    let (mut h, _) = delayed_ack_harness(&path, true);
+    collide_first_hide(&mut h, &path).await;
     let packet = h
         .brain
         .take_pending_async_plans()
@@ -6525,6 +6566,190 @@ async fn gnome_unobserved_show_does_not_discharge_restore() {
         assert_eq!(h.execute(packet).await, []);
     }
     assert!(!h.backend.is_hidden(handle));
+}
+
+async fn settle_kde_fixture(h: &mut L4Harness) {
+    let before = h.backend.dispatches().len();
+    for packet in h.brain.take_pending_async_plans() {
+        assert_eq!(h.execute(packet).await, []);
+    }
+    for dispatch in h.backend.dispatches().into_iter().skip(before) {
+        match dispatch {
+            MockDispatch::ShowAndMove { ops, .. } => {
+                for op in ops {
+                    h.report_frame(&op, op.target_rect);
+                }
+            }
+            MockDispatch::HideAndFocus { hides, focus, .. } => {
+                assert_eq!(hides, []);
+                if let Some(op) = focus {
+                    let at = h.clock.advance_ms(1);
+                    h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+                        outcome: ApplyOutcome::FocusApplied {
+                            focus_gen: op.focus_gen,
+                            target: op.target,
+                        },
+                        at,
+                    });
+                    h.brain.drain_all(at);
+                }
+            }
+            other => panic!("unexpected fixture dispatch: {other:?}"),
+        }
+    }
+}
+
+async fn kde_mixed_scale_pair(
+    control: PlatformWindowHandle,
+    migrant: PlatformWindowHandle,
+) -> L4Harness {
+    // #242: match the two same-process GTK clients and desktop.py's logical gaps.
+    let mut h = L4Harness::with_execution(
+        "config-version = 2
+         persistent-workspaces = ['1', '2']
+         default-root-container-orientation = 'horizontal'
+         [gaps]
+         inner.horizontal = 8
+         inner.vertical = 8
+         outer.left = 8
+         outer.right = 8
+         outer.top = 8
+         outer.bottom = 8",
+        TargetProfile::LinuxKde,
+        false,
+        false,
+    );
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 1,
+            monitors: vec![
+                test_monitor("Virtual-0", 0, 1280, 800, 1.0),
+                test_monitor("Virtual-1", 1280, 640, 400, 2.0),
+            ],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    settle_kde_fixture(&mut h).await;
+    for (handle, title) in [
+        (control, "AeroGridFixture-0"),
+        (migrant, "AeroGridFixture-1"),
+    ] {
+        let mut info = test_window(handle.0, 300, title);
+        info.frame = Rect::new(0, 0, 360, 240);
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowCreated { info, at });
+        h.brain.drain_all(at);
+        settle_kde_fixture(&mut h).await;
+    }
+    assert_eq!(h.run_ipc_sync(&["focus", "--window-id", "1"]).exit_code, 0);
+    settle_kde_fixture(&mut h).await;
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    assert!(h.brain.focus_fsm().expectation().is_none());
+    for handle in [control, migrant] {
+        assert!(matches!(
+            h.brain.geometry_fsm().state(handle),
+            Some(GeometryState::Idle {
+                last_expected_rect: Some(_)
+            })
+        ));
+    }
+    if let Some(op) = h.brain.take_pending_coordinator_ops().into_iter().next() {
+        panic!("unexpected work after fixture settled: {op:?}");
+    }
+    h
+}
+
+#[tokio::test]
+async fn kde_unfocused_tile_move_dispatches_both_mixed_scale_frames() {
+    // Distinct logical and native IDs catch accidental use of one for the other.
+    let control = PlatformWindowHandle(101);
+    let migrant = PlatformWindowHandle(202);
+    let mut h = kde_mixed_scale_pair(control, migrant).await;
+    let world = h.brain.world();
+    let first = world
+        .window_by_handle(control)
+        .unwrap_or_else(|| panic!("control"));
+    let second = world
+        .window_by_handle(migrant)
+        .unwrap_or_else(|| panic!("migrant"));
+    assert_eq!(world.global_focus().window, Some(first));
+    assert_eq!(
+        world.windows()[first].last_physical_rect,
+        Some(Rect::new(8, 8, 628, 784))
+    );
+    assert_eq!(
+        world.windows()[second].last_physical_rect,
+        Some(Rect::new(644, 8, 628, 784))
+    );
+    world.assert_invariants(true, true);
+
+    let before = h.backend.dispatches().len();
+    let answer = h.run_ipc_sync(&[
+        "move-node-to-monitor",
+        "--window-id",
+        "2",
+        "--fail-if-noop",
+        "2",
+    ]);
+    assert_eq!(answer.exit_code, 0, "{answer:?}");
+    let [packet]: [_; 1] = h
+        .brain
+        .take_pending_async_plans()
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected one move plan"));
+    assert_eq!(packet.plan.hides, []);
+    assert_eq!(packet.plan.recovery_entries, []);
+    assert!(packet.plan.focus.is_none());
+    let epoch = packet.plan.topology_epoch;
+    assert_eq!(h.execute(packet).await, []);
+    let dispatches = h.backend.dispatches();
+    let [MockDispatch::ShowAndMove { ops, .. }] = &dispatches[before..] else {
+        panic!("unexpected dispatches: {:?}", &dispatches[before..]);
+    };
+    assert_eq!(ops.len(), 2);
+    let world = h.brain.world();
+    for (key, handle, expected) in [
+        (first, control, Rect::new(8, 8, 1264, 784)),
+        (second, migrant, Rect::new(1288, 8, 624, 384)),
+    ] {
+        let op = ops
+            .iter()
+            .find(|op| op.handle == handle)
+            .unwrap_or_else(|| panic!("missing tile {handle:?}"));
+        assert!(!op.unhide && !op.is_floating && !op.is_native_fullscreen);
+        assert_eq!(op.topology_epoch, epoch);
+        let prior = dispatches[..before].iter().rev().find_map(|d| match d {
+            MockDispatch::ShowAndMove { ops, .. } => ops.iter().find(|p| p.handle == handle),
+            _ => None,
+        });
+        assert!(prior.is_some_and(|p| p.tx_gen < op.tx_gen && p.topology_epoch == epoch));
+        assert!(matches!(
+            h.brain.geometry_fsm().state(handle),
+            Some(GeometryState::Applying { expected_gen, req_rect, .. })
+                if *expected_gen == op.tx_gen && *req_rect == expected
+        ));
+        assert_eq!(op.target_rect, expected);
+        assert_eq!(world.windows()[key].last_physical_rect, Some(expected));
+    }
+    assert_eq!(world.global_focus().window, Some(first));
+    world.assert_invariants(true, true);
+    let listing = h.run_ipc_sync(&[
+        "list-windows", "--monitor", "all", "--pid", "300", "--format",
+        "%{window-title}|%{window-id-native}|%{window-id}|%{workspace}|%{monitor-id}|%{window-layout}",
+    ]);
+    assert_eq!(listing.exit_code, 0, "{listing:?}");
+    let mut rows: Vec<_> = listing.stdout.lines().collect();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            "AeroGridFixture-0|101|1|1|1|h_tiles",
+            "AeroGridFixture-1|202|2|3|2|h_tiles"
+        ]
+    );
+    if let Some(op) = h.brain.take_pending_coordinator_ops().into_iter().next() {
+        panic!("unexpected work after move: {op:?}");
+    }
 }
 
 #[test]
