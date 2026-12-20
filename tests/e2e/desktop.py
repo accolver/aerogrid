@@ -995,8 +995,8 @@ def run(work, daemon, cli, fixture_cmd):
         (work / "hidden.json").write_text(json.dumps(parked))
         if open_sched:
             rows = gnome_wal_snapshot(cli)
-            if not rows:
-                raise RuntimeError("missing GNOME WAL open diagnostics")
+            if not rows or any(" open_sched=complete " not in row for row in rows):
+                raise RuntimeError("missing or incomplete GNOME WAL open diagnostics")
             print("GNOME WAL open diagnostics", *rows, sep="\n", flush=True)
         if mac:
             subprocess.run(["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"],
