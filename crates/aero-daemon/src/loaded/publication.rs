@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use aero_platform::DesiredLayoutPlan;
 use tokio::sync::oneshot;
@@ -8,9 +9,50 @@ use tokio::sync::oneshot;
 use super::{ATTEMPTS, INTENTS};
 use super::{Actor, Records, TRANSACTIONS};
 
+pub(crate) struct Returns {
+    origin: Instant,
+    pub(super) show: OnceLock<u64>,
+    pub(crate) hide: OnceLock<u64>,
+    pub(super) invalid: AtomicBool,
+}
+
+impl Returns {
+    fn record(&self, slot: &OnceLock<u64>, end: Instant, current: bool) {
+        let us = end
+            .checked_duration_since(self.origin)
+            .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok());
+        if !current || us.is_none_or(|value| slot.set(value).is_err()) {
+            self.invalid.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn returned(&self, show: bool, current: impl FnOnce() -> bool) {
+        let end = Instant::now();
+        self.record(if show { &self.show } else { &self.hide }, end, current());
+    }
+}
+
+#[test]
+fn invalid_return_cannot_be_repaired_by_a_later_observation() {
+    let (store, _) = Store::new();
+    let start = Instant::now();
+    let origin = start + std::time::Duration::from_micros(1);
+    assert!(store.x11_origin.set(origin).is_ok());
+    for (end, current) in [(start, true), (origin, false), (origin, true)] {
+        let attempt = store
+            .reserve(&DesiredLayoutPlan::default())
+            .unwrap_or_else(|| panic!("slot"));
+        let times = attempt.x11.as_ref().unwrap_or_else(|| panic!("x11"));
+        times.record(&times.show, end, current);
+        times.record(&times.show, origin, true);
+        assert!(times.invalid.load(Ordering::Acquire));
+    }
+}
+
 // Single-assignment, never recycled. A timeout may drop the JoinHandle
 // before the worker has even begun. Only the worker publishes completion.
 pub(crate) struct Attempt {
+    pub(crate) x11: Option<Returns>,
     #[cfg(any(target_os = "linux", test))]
     pub(super) plan: u64,
     #[cfg(any(target_os = "linux", test))]
@@ -23,6 +65,11 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
+    #[cfg(test)]
+    pub(crate) fn admission_status(&self) -> Option<&'static str> {
+        self.admission.get().copied()
+    }
+
     pub(crate) fn admit(
         &self,
         current: bool,
@@ -81,6 +128,7 @@ impl Intent {
 }
 
 pub(crate) struct Store {
+    pub(crate) x11_origin: OnceLock<Instant>,
     // Taken once, before spawning the actor. Never locked in the actor loop.
     sender: Mutex<Option<oneshot::Sender<Records>>>,
     pub(super) closed: Arc<AtomicBool>,
@@ -92,10 +140,11 @@ pub(crate) struct Store {
 
 impl Store {
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn new() -> (Arc<Self>, oneshot::Receiver<Records>) {
+    pub(crate) fn new() -> (Arc<Self>, oneshot::Receiver<Records>) {
         let (tx, rx) = oneshot::channel();
         (
             Arc::new(Self {
+                x11_origin: OnceLock::new(),
                 sender: Mutex::new(Some(tx)),
                 closed: Arc::new(AtomicBool::new(false)),
                 intents: (0..INTENTS).map(|_| OnceLock::new()).collect(),
@@ -162,6 +211,12 @@ impl Store {
         }
         let slot = slot?;
         let attempt = Arc::new(Attempt {
+            x11: self.x11_origin.get().map(|&origin| Returns {
+                origin,
+                show: OnceLock::new(),
+                hide: OnceLock::new(),
+                invalid: AtomicBool::new(false),
+            }),
             #[cfg(any(target_os = "linux", test))]
             plan: plan.plan_id,
             #[cfg(any(target_os = "linux", test))]

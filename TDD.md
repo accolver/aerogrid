@@ -1047,6 +1047,12 @@ same-process XID recycling, malformed markers, partial prune, interrupted
   - **macOS (`AeroSpaceRS.app`):** `< 40 MB` `phys_footprint` (256–512 KiB AX worker stacks & 30s idle helper reaping).
   - **Windows (`aerospaced.exe`):** `< 45 MB` Private Working Set.
 
+#### X11 loaded hotkey measurement (#32)
+
+For the loaded XTEST population below, start at daemon backend ingress: the resolved `KeyPress`'s `HotkeyTriggered.at`. Carry the original timestamp through queueing, including the repeat path; never substitute logical Brain time. Stop at **return** from the first nonempty Stage A show dispatch. Separately report ingress to **return** from the final authorized nonempty Stage B hide dispatch (including the WAL gate). Use checked integer microseconds since the exact shared X11 `started_at` monotonic origin for both returns. These are dispatch calls, not proof of backend queue acceptance, worker execution or physical keyboard latency. Require independent native map/focus convergence, journal and recovery checks.
+
+Extend the bounded loaded artifact below with single-assignment return observations for the actual `(plan_id, wal_seq)` attempt. Require still-current authority at both returns for measurement only. Reject overflow, reversed times, duplicates, missing or superseded evidence, focus-only fallback, suspended or no-op transitions and failed native checks. Require all 400 alternating XTEST switches (25 shows and 25 hides each); per direction report n=200, nearest-rank p95 (rank 190), maximum and counts at or above 16,000 µs. Gate first dispatch strictly `< 16000 µs`; final dispatch is diagnostic only. No added clock reads when disabled.
+
 #### Linux loaded Brain and WAL measurement contract (#32, proposed)
 
 Use the locked release binaries and existing 50-window / 15-process fixtures. Enable only by private daemon environment in the loaded probes; no public CLI, config, IPC, backend or journal changes. Keep the default path free of measurement storage and extra clock reads. Disable both `AEROGRID_{X11,GNOME}_WAL_TIMINGS` histories and set `AEROGRID_GNOME_TRACE=0` **before** compositor setup; retain native observers. Pass the opt-in explicitly to the daemon in `linux-x11/idle.py` (sanitized environment) and `desktop.py`. Use the existing clean SIGTERM paths in `linux-x11/loaded.py` and `wayland_budgets.py`; leave SIGKILL/recovery tests unchanged.

@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 
 mod timing;
 
+#[cfg(test)]
+mod loaded_x11;
+
 struct WalJob {
     handle: tokio::task::JoinHandle<Result<WalDocument, String>>,
     trace: Option<Arc<timing::Attempt>>,
@@ -1012,6 +1015,7 @@ impl PlanCoordinator {
             return outcomes;
         }
 
+        self.observe_show_return(wal_future.as_ref(), plan.plan_id, has_shows);
         if has_hides && packet.gnome_epoch.is_some() {
             wal_future = Some(self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled)));
         }
@@ -1069,6 +1073,16 @@ impl PlanCoordinator {
         outcomes
     }
 
+    fn observe_show_return(&self, job: Option<&WalJob>, plan_id: u64, has_shows: bool) {
+        if let Some(times) = job
+            .filter(|_| has_shows)
+            .and_then(|job| job.sample.as_ref())
+            .and_then(|sample| sample.x11.as_ref())
+        {
+            times.returned(true, || self.current_plan(plan_id));
+        }
+    }
+
     fn finish_plan(
         &self,
         plan: DesiredLayoutPlan,
@@ -1100,6 +1114,9 @@ impl PlanCoordinator {
             if let Some(t) = trace.filter(|_| hides_allowed) {
                 let _ = t.dispatch.set(Instant::now());
             }
+            let hide_return = sample
+                .and_then(|s| s.x11.as_ref())
+                .filter(|_| hides_allowed && !plan.hides.is_empty());
             self.dispatch_stage_b(
                 plan.plan_id,
                 plan.hides,
@@ -1107,6 +1124,9 @@ impl PlanCoordinator {
                 focus_lifetime,
                 hides_allowed,
             );
+            if let Some(times) = hide_return {
+                times.returned(false, || self.current_plan(plan.plan_id));
+            }
             true
         };
         if let Some(sample) = sample {

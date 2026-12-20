@@ -6,7 +6,7 @@ keymap), `dbus-run-session` and readable `/proc`:
 ```sh
 cargo build --locked --release --bin aerospaced --bin aerospace --example x11-load-client
 dbus-run-session -- python3 -B tests/e2e/linux-x11/loaded.py
-# Separate instrumented run for the Brain and Stage B p99 gates:
+# Separate instrumented run for Brain and Stage B p99 and XTEST dispatch p95:
 AEROGRID_MEASURE_LOADED=1 dbus-run-session -- python3 -B tests/e2e/linux-x11/loaded.py
 ```
 
@@ -15,6 +15,15 @@ Use the first for resource claims. The second validates setup `1,2,1` and
 all 802 hide writes after SIGTERM. Only the 800 measured switches enter the
 four origin/direction groups (200 each). See the [shared timing
 rules](../linux-wayland/BUDGETS.md#loaded-timing-gates).
+
+For XTEST only, `first_show` starts at the resolved X11 hotkey timestamp
+and ends when the coordinator's nonempty show dispatch returns. `final_hide`
+uses the same start and includes the WAL gate and authorized hide dispatch
+return. Both use integer microseconds from the shared daemon clock origin.
+Only `first_show` is gated (rank 190 of 200 per direction, strictly below
+16,000 µs). Both returns must still be current. Dispatch return does not
+confirm queue acceptance; the native and journal checks below are mandatory.
+XTEST exercises server grabs but does not measure physical keyboard input.
 
 Use the default `target/` directory. The launcher uses a fresh bus, temporary
 HOME, configuration, socket and recovery file, and Xvfb `-displayfd` at

@@ -40,11 +40,17 @@ impl Owner {
             .enumerate()
             .map(|(idx, a)| {
                 let (worker, ns) = a.completion();
-                json!({
+                let mut row = json!({
                     "ordinal":idx+1, "plan":a.plan, "seq":a.seq, "worker":worker, "ns":ns,
                     "verdict":a.verdict.get().copied().unwrap_or("unfinished"),
                     "admission":a.admission.get().copied().unwrap_or("unfinished")
-                })
+                });
+                if let Some(times) = &a.x11 {
+                    row["show_us"] = json!(times.show.get());
+                    row["hide_us"] = json!(times.hide.get());
+                    row["invalid"] = json!(times.invalid.load(Ordering::Acquire));
+                }
+                row
             })
             .collect::<Vec<_>>();
         json!({
