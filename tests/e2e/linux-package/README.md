@@ -100,10 +100,25 @@ repository revisions, not historical releases, apt resolution or live login.
 
 ## Operator notes
 
-- Stop the daemon before upgrading or rolling back. A user bridge under
-  `~/.local/share` can shadow the packaged copy in `/usr/share`. Repeat
-  `aerospace install-bridge gnome` or `aerospace install-bridge kde` with
-  the matching installed binary after **each** change, including rollback.
+For each Wayland upgrade or rollback:
+
+1. Save your work. Logging out closes your Wayland clients. Stop `aerospaced`
+   normally and confirm hidden windows have returned. If you configured
+   automatic startup, pause it until the bridge is ready.
+2. Disable the AeroGrid extension in GNOME or the KWin script in Plasma,
+   then change the package version.
+3. As the desktop user, run `aerospace install-bridge gnome` or
+   `aerospace install-bridge kde` with the **newly installed** CLI. A copy
+   in `$XDG_DATA_HOME` (normally `~/.local/share`) can shadow `/usr/share`.
+4. Log out and start a fresh Wayland session. Enable the bridge, start
+   `aerospaced` and restore your previous startup preference.
+
+An in-session toggle can leave old code running. In [private upgrade and
+rollback tests](https://github.com/accolver/aerogrid/issues/34#issuecomment-7885722848),
+GNOME 48.7 retained its extension object and KWin 6.3.6 retained the original
+compiled QML even though the installed files matched and focus worked.
+Fresh compositor sessions loaded the requested revisions.
+
 - `dpkg` does not own `~/.aerospace.toml` or the per-user bridge directories
   `gnome-shell/extensions/aerospace-rs@aerospace-rs.io` and
   `kwin/scripts/aerospace-rs`. Purging the package leaves them in place.
