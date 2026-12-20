@@ -47,7 +47,8 @@ def active(data, query, handles):
     return None
 
 
-def replace_script(work, wait, children, snapshot, hidden, query, events, before, last_focus, pid):
+def replace_script(work, wait, children, snapshot, hidden, query, events, before, last_focus, pid,
+                   checkpoints, shortcut=False):
     if (not work.match("/tmp/aerogrid-test.*/run")
             or Path(os.environ["XDG_CONFIG_HOME"]) != work.parent / "config"
             or os.environ.get("WAYLAND_DISPLAY") != "aerogrid-test"):
@@ -114,16 +115,54 @@ def replace_script(work, wait, children, snapshot, hidden, query, events, before
             json.loads(line).get("workspace") == name
             for line in events.read_bytes()[offset:].splitlines()), children)
 
-    parked = wait("both clients hidden before script unload", hidden, children)
-    for _ in range(2):
+    def dispatch(stage, seq, baseline):
+        from kwin_shortcut import invoke, registered
+        target = wait(f"{stage}: registered Ctrl+Alt+Shift+9", lambda: registered(work), children)
+        shown = wait(f"{stage}: exact visible tiles and focus", lambda: visible(seq, True), children)
+        if (sorted(w["frame"] for w in shown["windows"]) != [[8, 8, 628, 784], [644, 8, 628, 784]]
+                or query("list-workspaces", "--focused", "--format", "%{workspace}") != "1"):
+            raise RuntimeError("expected exact workspace 1 tiles before invocation")
+        if (work / "recovery.json").exists():
+            state = journal()
+            if state["entries"] or state["wal_seq"] != baseline:
+                raise RuntimeError("unexpected visible workspace journal")
+        offset = events.stat().st_size
+        invoke(*target)
+
+        def switched():
+            fresh_events = [json.loads(line) for line in events.read_bytes()[offset:].splitlines()]
+            return fresh_events == [
+                {"event": "binding-triggered", "mode": "main", "binding": "alt-ctrl-shift-9"},
+                {"event": "focused-workspace-changed", "prevWorkspace": "1", "workspace": "2"},
+            ] and query("list-workspaces", "--focused", "--format", "%{workspace}") == "2"
+
+        wait(f"{stage}: invokeShortcut switched to workspace 2", switched, children)
+
+        def inactive():
+            data = rehidden(shown["seq"], baseline)
+            if data and not any(w["focused"] for w in data["windows"]):
+                return data
+            return None
+
+        return wait(f"{stage}: exact hidden tiles, no fixture focus and fresh WAL", inactive, children)
+
+    parked = (dispatch("before replacement", before["seq"], 0) if shortcut else
+              wait("both clients hidden before script unload", hidden, children))
+    for cycle in (1, 2):
+        prefix = f"reload_{cycle}_"
+        checkpoints[prefix + "parked_seq"] = parked["seq"]
         toggle(False)
         fence = wait("observer after unload", snapshot, children)
+        # The latest line may predate reconfigure. Only a later tick can prove restoration.
+        checkpoints[prefix + "fence_seq"] = fence["seq"]
         shown = wait("unload restored both frames and original flags",
                      lambda: visible(max(fence["seq"], parked["seq"])), children)
+        checkpoints[prefix + "shown_seq"] = shown["seq"]
         baseline = journal()["wal_seq"]
         toggle(True)
         parked = wait("replacement automatically re-hid both clients with fresh WAL",
                       lambda: rehidden(shown["seq"], baseline), children)
+        checkpoints[prefix + "rehidden_seq"] = parked["seq"]
     switch("1")
     shown = wait("replacement restored both frames, flags and focus",
                  lambda: visible(parked["seq"], True), children)
@@ -136,6 +175,9 @@ def replace_script(work, wait, children, snapshot, hidden, query, events, before
         return None
 
     baseline = wait("same daemon pruned both entries", pruned, children)
+    if shortcut:
+        dispatch("after replacement", shown["seq"], baseline)
+        return
     switch("2")
     wait("fresh native and journal re-hide after remap",
          lambda: rehidden(shown["seq"], baseline), children)

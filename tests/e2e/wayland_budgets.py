@@ -523,6 +523,17 @@ def journal_matches(journal, pid, previous, name, handles, *, exact, service):
             and all(e["hide_method"] == "WaylandMinimize" for e in entries))
 
 
+def journal_generation(work, pid, expected, minimum):
+    journal = json.loads((work / "recovery.json").read_bytes())
+    entries = journal["entries"]
+    if (journal["daemon_pid"] == pid and journal["wal_seq"] >= minimum
+            and len(entries) == len(expected)
+            and {(e["handle"], e["pid"]) for e in entries} == expected
+            and all(e["hide_method"] == "WaylandMinimize" for e in entries)):
+        return journal["wal_seq"]
+    return None
+
+
 def measure(work, manager, clients, cli, query, before, kde, checkpoints, *,
             chords=None, shell_pid=None, dbus_owner=None, service=None):
     proc = Path("/proc") / str(manager.pid)
