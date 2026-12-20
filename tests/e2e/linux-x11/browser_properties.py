@@ -1,4 +1,4 @@
-"""Private Xvfb isolation, readiness and property regressions (#111, #114, #120)."""
+"""Private Xvfb merge timing, isolation, readiness and properties (#96, #111, #114, #120)."""
 
 from contextlib import ExitStack, redirect_stdout
 import io
@@ -45,6 +45,11 @@ class MergeTiming(unittest.TestCase):
                           for x_pos in range(1426, 1405, -4)),
                         (X.ButtonRelease, 1406, 21, X.Button1Mask),
                     ])
+                    if mode == "early-held":
+                        # X timestamps wrap at 32 bits. Allow timer granularity;
+                        # the exact requested delay is checked separately below.
+                        hold = (events[1].time - events[0].time) & 0xffffffff
+                        self.assertGreaterEqual(hold, 200)
 
     def test_matched_motion_after_different_presses(self):
         # Check the XTEST requests, not elapsed time on a loaded runner.
@@ -59,8 +64,8 @@ class MergeTiming(unittest.TestCase):
                 for i, motion in enumerate(motions):
                     elapsed += motion["time"]
                     self.assertEqual(elapsed, first_motion_ms + i * 16)
-                    self.assertEqual((motion["event_type"], motion["x"], motion["y"]),
-                                     (X.MotionNotify, 1426 - i * 4, 21))
+                    self.assertEqual(motion, dict(event_type=X.MotionNotify, x=1426 - i * 4,
+                                                  y=21, time=first_motion_ms - press_ms if i == 0 else 16))
 
 
 class StartupReadiness(unittest.TestCase):

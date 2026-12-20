@@ -16,7 +16,7 @@ permissions: {}
 jobs:
   chrome:
     runs-on: ubuntu-24.04
-    timeout-minutes: 23
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:

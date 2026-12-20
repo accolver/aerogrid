@@ -414,13 +414,21 @@ def merge_motion(sx, sy, ex, ey, steps, first_delay=16):
                    y=sy + (ey - sy) * i // steps, time=first_delay if i == 1 else 16)
 
 
+MERGE_DELAYS = {
+    "single": (80, 16),
+    "multi": (80, 16),
+    "direct": (80, 16),
+    "early-held": (80, 240),
+    "late-press": (320, 0),
+}
+
+
 def merge_start(mode, sx, sy):
     # XTEST delays are relative. Move the same 240 ms across the press,
     # not across the first motion or any later point of the trajectory.
-    press = 320 if mode == "late-press" else 80
-    first_motion = 320 if mode in ("early-held", "late-press") else 96
+    press, first_delay = MERGE_DELAYS[mode]
     yield dict(event_type=X.ButtonPress, detail=1, time=press)
-    yield from merge_motion(sx, sy, sx - 24, sy, 6, first_motion - press)
+    yield from merge_motion(sx, sy, sx - 24, sy, 6, first_delay)
 
 
 def exercise(stack, args, home, x):
@@ -844,9 +852,12 @@ alt-shift-2 = 'move-node-to-workspace 2'
                 print("merge held", sx, sy, "A frame", frame(a), "clients", [w.id for w in clients()])
                 return elapsed
 
-            leg_ms = move(initial)
-            print("detached verification to held press ms", held_ms,
-                  "first leg complete ms", leg_ms)
+            leg_ms = None
+            try:
+                leg_ms = move(initial)
+            finally:
+                print("detached verification to held press ms", held_ms,
+                      "first leg complete ms", leg_ms)
             move(merge_motion(sx, sy, sx, 160, 16))
             # Chrome can provision a fourth tile during multi-tab extraction.
             move(merge_motion(sx, sy, frame(a)[0] + 210, 160, 64))
@@ -965,8 +976,7 @@ if __name__ == "__main__":
                         help="require Chromium renderer isolation in a private PID namespace")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--adoption-only", action="store_true")
-    scenario.add_argument("--merge-source", default="single",
-                          choices=("single", "multi", "direct", "early-held", "late-press"))
+    scenario.add_argument("--merge-source", default="single", choices=tuple(MERGE_DELAYS))
     options = parser.parse_args()
     if options.require_renderer_sandbox and options.browser != "chromium":
         parser.error("renderer sandbox check requires Chromium")
