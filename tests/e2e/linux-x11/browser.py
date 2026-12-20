@@ -439,7 +439,7 @@ def merge_start(mode, sx, sy):
     yield from merge_motion(sx, sy, sx - 24, sy, 6, first_delay)
 
 
-def exercise(stack, args, home, x):
+def exercise(stack, args, home, x, *, fixture=None):
     cfg = home / ".aerospace.toml"
     cfg.write_text("""config-version = 2
 [mode.main.binding]
@@ -450,8 +450,10 @@ alt-l = 'focus right'
 alt-shift-2 = 'move-node-to-workspace 2'
 """)
     wal = home / "state/recovery.json"
-    daemon = start(stack, args.daemon, "--backend", "x11", "--display", os.environ["DISPLAY"],
-                   "--config-path", cfg, "--socket", home / "run/s.sock", "--wal-path", wal)
+    if fixture is None:
+        daemon = start(stack, args.daemon, "--backend", "x11", "--display", os.environ["DISPLAY"],
+                       "--config-path", cfg, "--socket", home / "run/s.sock", "--wal-path", wal)
+    lifetime_key = fixture.marker if fixture else "_AEROGRID_WINDOW_LIFETIME"
     root = x.screen().root
     atom = x.intern_atom
 
@@ -459,6 +461,8 @@ alt-shift-2 = 'move-node-to-workspace 2'
         return property_snapshot(w, atom(key))
 
     def clients():
+        if fixture:
+            return fixture.clients()
         return [x.create_resource_object("window", i) for i in prop(root, "_NET_CLIENT_LIST")]
 
     def discover(matches):
@@ -524,7 +528,10 @@ alt-shift-2 = 'move-node-to-workspace 2'
         def owned(w):
             return prop(w, "_NET_WM_PID") == [child.pid]
 
-        wait(f"{label} first managed client", lambda: running() and discover(owned), timeout=45)
+        candidate = wait(f"{label} first managed client", lambda: running() and discover(owned),
+                         timeout=45)
+        if fixture:
+            fixture.place([candidate] if label == "blank-A" else [a, candidate], candidate)
         print("launch to adoption seconds", round(time.monotonic() - started, 3))
         ready_title = b"fixture-rendered" if label == "cold" else label.encode()
         window = wait(label, lambda: running() and discover(
@@ -578,15 +585,18 @@ alt-shift-2 = 'move-node-to-workspace 2'
         return frame(a) == (0, 0, 960, 1080) and frame(b) == (960, 0, 960, 1080)
 
     wait("split", split)
-    marker = prop(a, "_AEROGRID_WINDOW_LIFETIME")
-    control = prop(b, "_AEROGRID_WINDOW_LIFETIME")
+    marker = prop(a, lifetime_key)
+    control = prop(b, lifetime_key)
 
     def same_clients():
         return (len(marker) == len(control) == 4 and marker != control
-                and prop(a, "_AEROGRID_WINDOW_LIFETIME") == marker
-                and prop(b, "_AEROGRID_WINDOW_LIFETIME") == control)
+                and prop(a, lifetime_key) == marker
+                and prop(b, lifetime_key) == control)
 
-    key("Alt_L", "h")
+    if fixture:
+        fixture.focus(a)
+    else:
+        key("Alt_L", "h")
     wait("focus A", lambda: focused(a))
 
     def title(w):
@@ -689,6 +699,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
 
     def drag_tab(px, py, new_title):
         # Cross the horizontal drag threshold, then pull down off the strip.
+        source = None
         pointer_at(px, py, target=a)
         xtest.fake_input(x, X.ButtonPress, 1, time=80)
         try:
@@ -703,9 +714,27 @@ alt-shift-2 = 'move-node-to-workspace 2'
                     pointer_at(px, py + dy, held=True)
                     print("drag held", px, py + dy, "A original", b"blank-A" in title(a),
                           "clients", [w.id for w in clients()])
+                    if fixture and source is None:
+                        source = discover(lambda w: w not in (a, b) and
+                                          prop(w, "_NET_WM_PID") == [first.pid] and title(w) == new_title)
+                        if source:
+                            print("independent held source before placement", source.id, frame(source))
+                            fixture.place([a, b, source], source)
+            if fixture:
+                if not source or frame(source)[2:] != (640, 1080):
+                    raise RuntimeError("no correctly sized detached source before release")
+                # Without redirection Chrome can move its window during extraction.
+                # Correct position while still held, never resize after release.
+                if frame(source)[:2] != (1280, 0):
+                    fixture.place([a, b, source], source)
+                if frame(source) != (1280, 0, 640, 1080):
+                    raise RuntimeError("independent source moved before release")
         finally:
             xtest.fake_input(x, X.ButtonRelease, 1)
             x.sync()
+
+        if fixture:
+            fixture.released = time.monotonic()
 
         def detached():
             windows = clients()
@@ -715,7 +744,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
             if not (same_clients() and visible(a) and visible(b) and b"blank-A" in title(a)):
                 return None
             try:
-                token = prop(tab, "_AEROGRID_WINDOW_LIFETIME")
+                token = prop(tab, lifetime_key)
                 if (len(token) == 4 and token not in (marker, control)
                         and prop(tab, "_NET_WM_PID") == [first.pid] and title(tab) == new_title
                         and sorted(map(frame, windows)) == [(i * 640, 0, 640, 1080) for i in range(3)]
@@ -733,13 +762,15 @@ alt-shift-2 = 'move-node-to-workspace 2'
                 try:
                     print("drag client", w.id, frame(w), "focused", focused(w),
                           "new title", title(w) == new_title, "A title", b"blank-A" in title(w),
-                          "lifetime", prop(w, "_AEROGRID_WINDOW_LIFETIME"))
+                          "lifetime", prop(w, lifetime_key))
                 except (error.BadWindow, error.BadDrawable):
                     print("vanished drag client", w.id)
             raise
         print("detached XID", tab.id, "frames", sorted(map(frame, (a, b, tab))))
         if detached() != (tab, token):
             raise RuntimeError("detached client changed before next gesture")
+        if fixture and source != tab:
+            raise RuntimeError("independent detached source replaced")
         return tab, token
 
     def merge_trace(tab):
@@ -804,12 +835,14 @@ alt-shift-2 = 'move-node-to-workspace 2'
         if tab == previous[0] or token == previous[1]:
             raise RuntimeError("detached identity reused across cycles")
         source, target = frame(tab), frame(a)
-        sx, sy = source[0] + 150, source[1] + 21
+        caption = fixture and args.mode == "caption"
+        sx, sy = source[0] + (430 if caption else 150), source[1] + 21
+        start_point = sx, sy
         multi = args.merge_source == "multi"
-        print("merge source mode", args.merge_source)
+        print("merge source mode", args.mode if fixture else args.merge_source)
 
         def source_alive():
-            return (prop(tab, "_AEROGRID_WINDOW_LIFETIME") == token
+            return (prop(tab, lifetime_key) == token
                     and prop(tab, "_NET_WM_PID") == [first.pid] and visible(tab))
 
         # Only the preflight modes interact with a spare before drag-back.
@@ -831,11 +864,13 @@ alt-shift-2 = 'move-node-to-workspace 2'
                  samples=20)
         if not (same_clients() and focused(tab) and title(tab) == nonce
                 and visible(a) and visible(b) and b"blank-A" in title(a)
-                and prop(tab, "_AEROGRID_WINDOW_LIFETIME") == token
+                and prop(tab, lifetime_key) == token
                 and frame(tab) == source and frame(a) == target and title(b) == control_title
                 and sorted((source, target, frame(b))) == [(i * 640, 0, 640, 1080) for i in range(3)]):
             raise RuntimeError("merge source changed")
         tiles = sorted((a, b, tab), key=frame)
+        if fixture and tiles != [a, b, tab]:
+            raise RuntimeError("unexpected independent tile order")
         print("merge XID", tab.id, "source", source, "target", a.id, target, "control", b.id)
         root.change_attributes(event_mask=X.SubstructureNotifyMask)
         x.sync()
@@ -866,6 +901,9 @@ alt-shift-2 = 'move-node-to-workspace 2'
             finally:
                 print("detached verification to held press ms", held_ms,
                       "first leg complete ms", leg_ms)
+                if fixture:
+                    verified_ms = round(1000 * (detached_at - fixture.released))
+                    print("release sync to verified ms", verified_ms, "to press ms", verified_ms + held_ms)
             move(merge_motion(sx, sy, sx, 160, 16))
             # Chrome can provision a fourth tile during multi-tab extraction.
             move(merge_motion(sx, sy, frame(a)[0] + 210, 160, 64))
@@ -881,6 +919,26 @@ alt-shift-2 = 'move-node-to-workspace 2'
         def original():
             return original_pair() and title(b) == control_title and b"blank-A" in title(a)
 
+        if fixture:
+            outcome = fixture.outcome(tab, *start_point)
+            root.change_attributes(event_mask=0)
+            if outcome == "move":
+                if not (same_clients() and source_alive() and focused(tab) and title(tab) == nonce
+                        and b"blank-A" in title(a) and title(b) == control_title
+                        and set(clients()) == set(tiles) and list(map(frame, tiles)) ==
+                        [(i * 640, 0, 640, 1080) for i in range(3)]):
+                    raise RuntimeError("move did not preserve source and static tiles")
+                if args.mode == "late-press":
+                    raise RuntimeError("late document-transfer control requested a move")
+                print("independent result", args.mode, "native move, document stayed on source")
+                return
+            if caption:
+                raise RuntimeError("caption control did not request a move")
+            # Prove transfer before the fixture changes focus or restores the split.
+            wait("unassisted document transfer", lambda: same_clients() and set(clients()) == {a, b}
+                 and title(a) == nonce and title(b) == control_title, samples=3)
+            fixture.place([a, b], a)
+
         try:
             if multi:
                 close_spare(tab, spare, source_alive, nonce, control_title, tiles)
@@ -894,13 +952,16 @@ alt-shift-2 = 'move-node-to-workspace 2'
                     print("vanished merge client", w.id)
             raise
         finally:
-            merge_trace(tab)
+            if not fixture:
+                merge_trace(tab)
         key("Control_L", "Page_Up")
         wait("original tab beside merged tab", original, samples=3)
         key("Control_L", "Page_Down")
         wait("merged document title round trip", merged, samples=3)
         key("Control_L", "w")
         wait("merged tab closed, original pair intact", original, samples=3)
+        if fixture:
+            print("independent result", args.mode, "document transferred and verified")
 
     def tabs():
         key("Control_L", "t")
@@ -911,8 +972,13 @@ alt-shift-2 = 'move-node-to-workspace 2'
     tabs()
     _, first_document, closed = open_drag_document()
     key("Control_L", "w")
+    if fixture:
+        wait("first source destroyed", lambda: closed[0] not in root.query_tree().children)
+        fixture.place([a, b], a)
     wait("detached window closed", lambda: original_pair() and b"blank-A" in title(a))
     merge_back(closed, first_document)
+    if fixture:
+        return
     key("Control_L", "o")
     dialog = wait("file chooser", lambda: split() and discover(
         lambda w: prop(w, "WM_TRANSIENT_FOR") == [a.id] and focused(w)))

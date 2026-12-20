@@ -5,16 +5,54 @@ on:
     paths:
       - '.github/workflows/x11-chrome.yml'
       - 'tests/e2e/linux-x11/browser.py'
+      - 'tests/e2e/linux-x11/browser_independent.py'
       - 'tests/e2e/linux-x11/browser_properties.py'
       - 'crates/aero-backend-linux-x11/src/**'
       - 'crates/aero-classify/src/x11.rs'
       - 'crates/aero-daemon/src/wal.rs'
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Chrome smoke or independent X11 gesture diagnostic
+        type: choice
+        default: chrome
+        options: [chrome, chrome-independent]
 
 permissions: {}
 
 jobs:
+  chrome-independent:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'chrome-independent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Prepare isolated X11 comparison without AeroGrid
+        run: |
+          git rev-parse HEAD
+          /opt/google/chrome/chrome --version
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth dbus-daemon python3-xlib
+      - name: Require caption and document controls before comparing early gestures
+        run: |
+          probe() {
+            timeout -k 10s 150s /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_independent.py \
+              /opt/google/chrome/chrome "$1"
+          }
+          probe caption
+          probe late-press
+          failed=0
+          for mode in direct early-held direct-short; do
+            probe "$mode" || failed=1
+          done
+          exit "$failed"
+
   chrome:
+    if: github.event_name != 'workflow_dispatch' || !inputs.suite || inputs.suite == 'chrome'
     runs-on: ubuntu-24.04
     timeout-minutes: 28
     permissions:

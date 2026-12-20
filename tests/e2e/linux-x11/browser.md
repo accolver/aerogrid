@@ -308,6 +308,56 @@ The merge assertion rejected it. This validates the observer, not the cause
 of Chrome's swap.
 Neither a multi-tab pass nor a Firefox pass resolves [#96](https://github.com/accolver/aerogrid/issues/96).
 
+### Independent Chrome comparison (manual `suite=chrome-independent`)
+
+The [Chrome 158 run at `69b7e2a`](https://github.com/accolver/aerogrid/actions/runs/50618299524/job/156189976247)
+swapped at default speed (`direct` 83/186 ms, `early-held` 83/408 ms) and
+merged with `late-press` (324/406 ms) and `direct-short` (84/182 ms).
+To ask whether the same **request** occurs without AeroGrid, select
+`chrome-independent` in the X11 Google Chrome workflow. This dispatch builds
+and runs no daemon. Normal PRs still require the complete managed suite.
+
+Run each command as an ordinary user with the installed sandboxed Google
+Chrome executable. Each process creates its own authenticated private Xvfb,
+bus, home and two profiles. It uses Chrome's normal sandbox settings, not
+the Debian workflow's separate private-procfs renderer attestation.
+
+```sh
+probe() {
+  /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_independent.py /opt/google/chrome/chrome "$1"
+}
+probe caption && probe late-press || exit 1
+probe direct
+probe early-held
+probe direct-short
+```
+
+The fixture publishes the same `AeroSpaceRS` check-window name for Chrome's
+frame policy, minimal EWMH hints (including `_NET_WM_MOVERESIZE`), normal
+`WM_STATE` and separate test lifetime markers. It never selects
+`SubstructureRedirect`, grabs input or implements a move. It explicitly sets
+geometry and focus during setup, including when the real detached document
+appears during extraction. Chrome can move the source while held; the
+fixture corrects position before release, then requires the stable A/B/source
+layout at x=0/640/1280, each 640×1080, and actual X input focus on the source.
+Both genuine detach cycles, document tokens and drag-back schedules use the
+same driver as the managed tests. Release times start at the X sync reply.
+
+The settled caption candidate (x=430, y=21 relative to the source) must emit
+a source direction-8 request during the initial horizontal path and leave all
+three tiles and titles intact. The late press at (150,21) must destroy the
+source and transfer its exact document to A **before** the fixture restores
+the split and focuses A for the title round trip and close. Failure of either
+control makes the comparison inconclusive. For the other three probes,
+either verified outcome is evidence; missing, conflicting or unexpected
+events fail the diagnostic. Read `independent result` lines, not just job status.
+
+Direction 8 here demonstrates a native request without AeroGrid, not a swap,
+Chrome's internal hit-test result or a guarantee of identical timing. There is
+no WM accepting the request, and placement, focus, stacking and configuration
+timing can differ. A negative result cannot rule out an interaction with a WM.
+These probes never count as managed merges, focus restoration or recovery.
+
 ## Observations, 2026-12-16
 
 Daemon revision `2c2512c44186cb22370fc915bf496c87fa534e90`, Debian 13 amd64,

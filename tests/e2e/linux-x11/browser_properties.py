@@ -14,11 +14,67 @@ import time
 import unittest
 from unittest.mock import patch
 
-from Xlib import X, XK, error
+from Xlib import X, XK, Xatom, display, error
 from Xlib.ext import xtest
+from Xlib.protocol import event
 
 import browser
+from browser_independent import StaticDesktop
 from browser import isolate, property_snapshot
+
+
+class IndependentDesktop(unittest.TestCase):
+    def test_native_request_is_observed_without_a_move(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.callback(os.chdir, Path.cwd())
+            stack.callback(os.environ.update, os.environ.copy())
+            stack.callback(os.environ.clear)
+            x = isolate(stack, Path(directory))
+            desktop = StaticDesktop(x)
+            client = display.Display()
+            stack.callback(client.close)
+            root = client.screen().root
+            atom = client.intern_atom
+            self.assertFalse(root.get_attributes().all_event_masks & X.SubstructureRedirectMask)
+            windows = []
+            for i in range(3):
+                w = root.create_window(0, 0, 100, 100, 0, X.CopyFromParent)
+                w.change_property(atom("_NET_WM_PID"), Xatom.CARDINAL, 32, [os.getpid()])
+                w.change_property(atom("_NET_WM_WINDOW_TYPE"), Xatom.ATOM, 32,
+                                  [atom("_NET_WM_WINDOW_TYPE_NORMAL")])
+                w.map()
+                windows.append(w)
+            client.sync()
+            a, b, tab = desktop.clients()
+            desktop.place([a, b, tab], tab)
+            self.assertEqual(client.get_input_focus().focus, windows[2])
+            self.assertEqual([(w.get_geometry().x, w.get_geometry().width,
+                               w.get_geometry().height) for w in windows],
+                             [(0, 640, 1080), (640, 640, 1080), (1280, 640, 1080)])
+            x.screen().root.change_attributes(event_mask=X.SubstructureNotifyMask)
+            x.sync()
+
+            def request(w, direction):
+                root.send_event(event.ClientMessage(window=w, client_type=atom("_NET_WM_MOVERESIZE"),
+                                                    data=(32, [1422, 21, direction, 0, 0])),
+                                event_mask=X.SubstructureNotifyMask | X.SubstructureRedirectMask)
+                client.sync()
+
+            request(windows[2], 8)
+            self.assertEqual(desktop.outcome(tab, 1430, 21), "move")
+            self.assertEqual(windows[2].get_geometry().x, 1280)
+            request(windows[1], 8)
+            with self.assertRaises(RuntimeError):
+                desktop.outcome(tab, 1430, 21)
+            request(windows[2], 11)
+            with self.assertRaises(RuntimeError):
+                desktop.outcome(tab, 1430, 21)
+            windows[2].destroy()
+            client.sync()
+            self.assertEqual(desktop.outcome(tab, 1430, 21), "destroy")
+            desktop.place([a, b], a)
+            self.assertEqual(windows[1].get_geometry().x, 960)
+            self.assertEqual(client.get_input_focus().focus, windows[0])
 
 
 class MergeTiming(unittest.TestCase):
