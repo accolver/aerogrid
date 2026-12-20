@@ -28,6 +28,7 @@ const REQUIRED_SEMGREP_RULE_IDS: &[&str] = &[
     "aerospace.rust.tokio-mpsc-subscriber",
     "aerospace.rust.libc-fchmod-socket",
     "aerospace.rust.wayland-proc-exe-auth",
+    "aerospace.rust.plasma-tray-role",
     "aerospace.rust.kde-unsafe-kglobalaccel-flags",
     "aerospace.js.bridge-eval-and-banned-gnome-apis",
     "aerospace.js.gnome-unbounded-readline",
@@ -478,6 +479,30 @@ pub fn scan_rust_source(rel_path: &Path, source: &str) -> Vec<SastFinding> {
     };
 
     for (idx, tok) in tokens.iter().enumerate() {
+        if rel_str == "crates/aero-backend-linux-wayland/src/sni_tray.rs"
+            && tok.text == "fn"
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|name| matches!(name.text.as_str(), "activate" | "event"))
+        {
+            if let Some(body) = find_fn_body_tokens(&tokens, idx) {
+                let before_dispatch = body
+                    .iter()
+                    .position(|t| t.text == "event_sink")
+                    .unwrap_or(body.len());
+                if !body[..before_dispatch]
+                    .iter()
+                    .any(|t| t.text == "authorize_plasma")
+                {
+                    findings.push(SastFinding {
+                        rule_id: "sast.rust.plasma-tray-role",
+                        path: rel_path.to_path_buf(),
+                        line: tok.line,
+                        message: "require Plasma role authorization before tray dispatch".into(),
+                    });
+                }
+            }
+        }
         if rel_str.starts_with("crates/aero-daemon/src/")
             && !ctx.is_in_test_code(idx)
             && matches!(tok.text.as_str(), "eprintln" | "println" | "format")
@@ -3120,6 +3145,19 @@ pub fn takes_fn_ptr(_cb: extern "C" fn([u8; 4])) {
             scan_bridge_source(path, "remaining.new_from_bytes(n, size - n)").len(),
             0
         );
+    }
+
+    #[test]
+    fn plasma_tray_actions_require_role_check_before_dispatch() {
+        let path = Path::new("crates/aero-backend-linux-wayland/src/sni_tray.rs");
+        for name in ["activate", "event"] {
+            let source = format!("fn {name}(&self) {{ (self.event_sink)(ev); }}");
+            assert!(
+                scan_rust_source(path, &source)
+                    .iter()
+                    .any(|f| f.rule_id == "sast.rust.plasma-tray-role")
+            );
+        }
     }
 
     #[test]

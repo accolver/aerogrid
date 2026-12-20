@@ -341,15 +341,408 @@ async fn dbus_session_auto_detection_distinguishes_gnome_and_kde() {
 
 struct MockGnomeRecovery {
     calls: Arc<Mutex<u32>>,
+    restored: u32,
 }
 
 #[interface(name = "org.aerospace_rs.GnomeBridge")]
 impl MockGnomeRecovery {
+    fn fence_and_recover_windows(&self, daemon_pid: u32) -> u32 {
+        assert_eq!(daemon_pid, std::process::id());
+        self.recover_windows()
+    }
+
     fn recover_windows(&self) -> u32 {
         let mut g = self.calls.lock().unwrap();
         *g += 1;
-        3
+        self.restored
     }
+}
+
+async fn restore_gnome(
+    backend: &Arc<GnomeBackend>,
+    peer: &mut BufReader<UnixStream>,
+    count: usize,
+    budget: Duration,
+    reply: Option<aero_platform::RestoreSummary>,
+) -> aero_platform::RestoreSummary {
+    use aero_platform::RecoveryEntry;
+    let backend = Arc::clone(backend);
+    let entries: Vec<_> = (0..count)
+        .map(|id| RecoveryEntry {
+            handle: PlatformWindowHandle(u64::try_from(id).unwrap() + 1),
+            pid: 42,
+            process_start_time: 1,
+            restore_rect: Rect::new(0, 0, 800, 600),
+            parked_corner_pos: None,
+            hide_method: HideMethod::WaylandMinimize,
+            taskbar_removed: false,
+            parked_size: None,
+        })
+        .collect();
+    let restore =
+        tokio::task::spawn_blocking(move || backend.restore_all_windows_blocking(&entries, budget));
+    let DaemonToGnomeBridge::RestoreAll { token } = read_command(peer).await else {
+        panic!("expected RestoreAll");
+    };
+    if let Some(summary) = reply {
+        let mut bytes = serde_json::to_vec(&GnomeBridgeToDaemon::RestoreSummary {
+            token,
+            restored: summary.restored,
+            failed: summary.failed,
+        })
+        .unwrap();
+        bytes.push(b'\n');
+        peer.write_all(&bytes).await.unwrap();
+    }
+    tokio::time::timeout(budget + Duration::from_secs(1), restore)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn restore_peer(backend: &GnomeBackend, active: bool) -> BufReader<UnixStream> {
+    let mut peer = BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    peer.write_all(b"{\"type\":\"Hello\",\"protocol_version\":1}\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_command(&mut peer).await,
+        DaemonToGnomeBridge::UpdateRuntimeConfig { wm_active, .. } if wm_active == active
+    ));
+    if active {
+        assert!(matches!(
+            read_command(&mut peer).await,
+            DaemonToGnomeBridge::SetBindings { .. }
+        ));
+    }
+    peer
+}
+
+fn restore_config(tmp: &tempfile::TempDir, bus: &PrivateDbus, name: &str) -> GnomeBackendConfig {
+    let mut cfg = GnomeBackendConfig::new(
+        tmp.path().join("state"),
+        CompiledKeymap {
+            mode: "main".into(),
+            bindings: vec![],
+        },
+    );
+    cfg.expected_shell_bus_name = name.into();
+    cfg.recovery_bus_address = Some(bus.address.parse().unwrap());
+    cfg.include_system_lock_bus = false;
+    cfg
+}
+
+async fn gnome_restore_case(budget: Duration) {
+    use aero_platform::RestoreSummary;
+    let bus = PrivateDbus::start().await;
+    let shell = bus.connect().await;
+    let name = "io.aerogrid.test.Restore";
+    // Dispatch unknown-object errors now, not after the recovery service
+    // is registered for the success cases below.
+    let server = shell.object_server();
+    shell.request_name(name).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = restore_config(&tmp, &bus, name);
+    let backend = GnomeBackend::start(cfg, bus.connect().await, Arc::new(|_| {})).unwrap();
+    let mut peer = restore_peer(&backend, true).await;
+
+    // Authenticated but silent UDS. The shell owns the name without
+    // exporting RecoverWindows, so any fallback must fail too.
+    for count in [2, 0] {
+        let summary = restore_gnome(&backend, &mut peer, count, budget, None).await;
+        assert_eq!(
+            summary,
+            RestoreSummary {
+                restored: 0,
+                failed: count.max(1)
+            }
+        );
+        assert!(!summary.all_restored());
+    }
+    let calls = Arc::new(Mutex::new(0));
+    server
+        .at(
+            GNOME_RECOVERY_DBUS_PATH,
+            MockGnomeRecovery {
+                calls: Arc::clone(&calls),
+                restored: 0,
+            },
+        )
+        .await
+        .unwrap();
+    if budget.is_zero() {
+        // Even an available fallback must not run beyond the shared deadline.
+        assert_eq!(
+            restore_gnome(&backend, &mut peer, 0, budget, None).await,
+            RestoreSummary {
+                restored: 0,
+                failed: 1
+            }
+        );
+        assert_eq!(*calls.lock().unwrap(), 0);
+    } else {
+        for summary in [
+            RestoreSummary::default(),
+            RestoreSummary {
+                restored: 2,
+                failed: 0,
+            },
+            RestoreSummary {
+                restored: 1,
+                failed: 1,
+            },
+        ] {
+            assert_eq!(
+                restore_gnome(
+                    &backend,
+                    &mut peer,
+                    summary.restored + summary.failed,
+                    budget,
+                    Some(summary)
+                )
+                .await,
+                summary
+            );
+        }
+        assert_eq!(*calls.lock().unwrap(), 0);
+        assert_eq!(
+            restore_gnome(&backend, &mut peer, 0, budget, None).await,
+            RestoreSummary::default()
+        );
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+    backend.shutdown();
+}
+
+#[tokio::test]
+async fn gnome_restore_exhausted_deadline() {
+    gnome_restore_case(Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn gnome_restore_dbus_fallback() {
+    gnome_restore_case(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn gnome_restore_unfenced_count_is_only_for_standalone_recovery() {
+    struct Legacy {
+        restored: u32,
+    }
+    #[interface(name = "org.aerospace_rs.GnomeBridge")]
+    impl Legacy {
+        fn recover_windows(&self) -> u32 {
+            self.restored
+        }
+    }
+    let bus = PrivateDbus::start().await;
+    let shell = bus.connect().await;
+    let name = "io.aerogrid.test.Legacy";
+    shell
+        .object_server()
+        .at(GNOME_RECOVERY_DBUS_PATH, Legacy { restored: 0 })
+        .await
+        .unwrap();
+    shell.request_name(name).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let conn = bus.connect().await;
+    assert_eq!(recover_gnome_via_dbus(&conn, name).await.unwrap(), 0);
+    let backend =
+        GnomeBackend::start(restore_config(&tmp, &bus, name), conn, Arc::new(|_| {})).unwrap();
+    let mut peer = restore_peer(&backend, true).await;
+    let summary = restore_gnome(&backend, &mut peer, 1, Duration::from_secs(1), None).await;
+    assert!(!summary.all_restored());
+    backend.shutdown();
+}
+
+#[tokio::test]
+async fn gnome_restore_no_late_connect_after_backlog_clears() {
+    let bus = PrivateDbus::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("saturated.sock");
+    let socket = tokio::net::UnixSocket::new_stream().unwrap();
+    socket.bind(&path).unwrap();
+    // Linux permits one queued client with listen(0). A blocking connect
+    // from a second client will remain stuck until we accept the first.
+    let listener = socket.listen(0).unwrap();
+    let _first = UnixStream::connect(&path).await.unwrap();
+    let mut cfg = restore_config(&tmp, &bus, "io.aerogrid.test.Saturated");
+    cfg.recovery_bus_address = Some(format!("unix:path={}", path.display()).parse().unwrap());
+    let backend = GnomeBackend::start(cfg, bus.connect().await, Arc::new(|_| {})).unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        backend.restore_all_windows_blocking(&[], Duration::from_millis(400))
+    })
+    .await
+    .unwrap();
+    assert!(!result.all_restored());
+    let _accepted = listener.accept().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), listener.accept())
+            .await
+            .is_err(),
+        "blocking recovery connect survived the deadline and backend shutdown"
+    );
+}
+
+#[tokio::test]
+async fn gnome_restore_rejects_a_different_session_bus() {
+    let original = PrivateDbus::start().await;
+    let replacement = PrivateDbus::start().await;
+    let shell = replacement.connect().await;
+    let calls = Arc::new(Mutex::new(0));
+    shell
+        .object_server()
+        .at(
+            GNOME_RECOVERY_DBUS_PATH,
+            MockGnomeRecovery {
+                calls: Arc::clone(&calls),
+                restored: 3,
+            },
+        )
+        .await
+        .unwrap();
+    shell.request_name("org.gnome.Shell").await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = restore_config(&tmp, &replacement, "org.gnome.Shell");
+    let backend = GnomeBackend::start(cfg, original.connect().await, Arc::new(|_| {})).unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        backend.restore_all_windows_blocking(&[], Duration::from_secs(2))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        result,
+        aero_platform::RestoreSummary {
+            restored: 0,
+            failed: 1
+        }
+    );
+    assert_eq!(*calls.lock().unwrap(), 0);
+}
+
+// Read the method call directly so we can hold replies without spawning
+// server-side tasks on the runtime whose client lifetime we measure.
+async fn held_recovery(stream: &mut zbus::MessageStream) -> zbus::Message {
+    use futures_lite::StreamExt;
+    loop {
+        let msg = stream.next().await.unwrap().unwrap();
+        let header = msg.header();
+        if header.message_type() == zbus::message::Type::MethodCall {
+            assert_eq!(header.path().unwrap().as_str(), GNOME_RECOVERY_DBUS_PATH);
+            assert_eq!(header.member().unwrap().as_str(), "FenceAndRecoverWindows");
+            return msg;
+        }
+    }
+}
+
+async fn wait_for_client_exit(shell: &zbus::Connection, call: &zbus::Message) {
+    let dbus = zbus::fdo::DBusProxy::new(shell).await.unwrap();
+    let sender = call.header().sender().unwrap().to_owned();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while dbus.name_has_owner(sender.clone().into()).await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("recovery client retained its D-Bus connection");
+}
+
+#[tokio::test]
+async fn gnome_restore_bounds_pending_clients() {
+    use aero_platform::RestoreSummary;
+    use tokio::time::timeout;
+
+    let bus = PrivateDbus::start().await;
+    let shell = bus.connect().await;
+    let name = "io.aerogrid.test.HeldRecovery";
+    shell.request_name(name).await.unwrap();
+    let mut stream = zbus::MessageStream::from(&shell);
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = restore_config(&tmp, &bus, name);
+    let client = bus.connect().await;
+    let backend = GnomeBackend::start(cfg, client.clone(), Arc::new(|_| {})).unwrap();
+    // Disconnected UDS: the full budget belongs to the D-Bus fallback.
+    let start = |budget| {
+        let backend = Arc::clone(&backend);
+        tokio::task::spawn_blocking(move || backend.restore_all_windows_blocking(&[], budget))
+    };
+    let bound = Duration::from_secs(2);
+    let failure = RestoreSummary {
+        restored: 0,
+        failed: 1,
+    };
+    let warmup = start(bound);
+    let call = timeout(bound, held_recovery(&mut stream)).await.unwrap();
+    shell.reply(&call.header(), &0u32).await.unwrap();
+    assert_eq!(warmup.await.unwrap(), RestoreSummary::default());
+    wait_for_client_exit(&shell, &call).await;
+
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let baseline = metrics.num_alive_tasks();
+    let mut pending = Vec::new();
+    for _ in 0..2 {
+        let restore = start(Duration::from_millis(400));
+        let call = timeout(bound, held_recovery(&mut stream)).await.unwrap();
+        assert_eq!(timeout(bound, restore).await.unwrap().unwrap(), failure);
+        wait_for_client_exit(&shell, &call).await;
+        pending.push(call);
+    }
+    timeout(bound, async {
+        while metrics.num_alive_tasks() > baseline {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed-out RecoverWindows tasks still alive with replies held");
+
+    let next = start(bound);
+    let current = timeout(bound, held_recovery(&mut stream)).await.unwrap();
+    for late in pending {
+        shell.reply(&late.header(), &99u32).await.unwrap();
+    }
+    shell.reply(&current.header(), &3u32).await.unwrap();
+    assert_eq!(
+        next.await.unwrap(),
+        RestoreSummary {
+            restored: 3,
+            failed: 0
+        }
+    );
+
+    // A silent UDS uses half of the same second, not an extra half-second.
+    // A reconnect after terminal restoration must not re-arm hotkeys.
+    // restore_gnome requires RestoreAll to be the next command.
+    let mut peer = restore_peer(&backend, false).await;
+    let (result, late) = timeout(Duration::from_millis(1300), async {
+        tokio::join!(
+            restore_gnome(&backend, &mut peer, 2, Duration::from_secs(1), None),
+            held_recovery(&mut stream)
+        )
+    })
+    .await
+    .expect("fallback exceeded shared restore budget");
+    assert_eq!(
+        result,
+        RestoreSummary {
+            restored: 0,
+            failed: 2
+        }
+    );
+    wait_for_client_exit(&shell, &late).await;
+    shell.reply(&late.header(), &99u32).await.unwrap();
+    drop(peer);
+
+    let interrupted = start(Duration::from_secs(5));
+    let held = timeout(Duration::from_secs(4), held_recovery(&mut stream))
+        .await
+        .unwrap();
+    backend.shutdown();
+    assert_eq!(timeout(bound, interrupted).await.unwrap().unwrap(), failure);
+    wait_for_client_exit(&shell, &held).await;
+    assert_eq!(start(bound).await.unwrap(), failure);
+    drop(backend);
+    timeout(bound, client.graceful_shutdown()).await.unwrap();
+    shell.reply(&held.header(), &99u32).await.unwrap();
 }
 
 #[tokio::test]
@@ -365,6 +758,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
             GNOME_RECOVERY_DBUS_PATH,
             MockGnomeRecovery {
                 calls: Arc::clone(&recover_calls),
+                restored: 3,
             },
         )
         .await
@@ -395,6 +789,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
         },
     );
     cfg.expected_shell_bus_name = shell_bus_name.to_owned();
+    cfg.recovery_bus_address = Some(bus.address.parse().unwrap());
     cfg.include_system_lock_bus = false;
 
     let backend = GnomeBackend::start(
@@ -972,25 +1367,18 @@ except (BrokenPipeError, ConnectionResetError):
             ..
         }
     ));
-    line.clear();
-    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
-        DaemonToGnomeBridge::SetBindings { .. }
-    ));
-    assert!(!backend.dispatch_gnome_show(1, 118, restore(), true, &|| true));
-    assert!(!backend.dispatch_gnome_hide(1, 118, vec![], None, &|| true));
-    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
-    assert!(!backend.dispatch_gnome_warp(1, 137, point, &|| panic!("old stream")));
-    assert!(!backend.query_gnome_pointer(1, aero_platform::CommandToken(137)));
+    // Terminal RestoreAll retired the active keymap. The next frame must be
+    // our explicit query, never a replay that grabs shortcuts after shutdown.
     backend.query_pointer_position_async(aero_platform::CommandToken(140));
     assert_eq!(
         read_command(&mut replacement).await,
         DaemonToGnomeBridge::QueryPointer { token: 140 }
     );
+    assert!(!backend.dispatch_gnome_show(1, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_hide(1, 118, vec![], None, &|| true));
+    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_warp(1, 137, point, &|| panic!("old stream")));
+    assert!(!backend.query_gnome_pointer(1, aero_platform::CommandToken(137)));
     assert!(backend.query_gnome_pointer(3, aero_platform::CommandToken(138)));
     line.clear();
     tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
@@ -2014,6 +2402,26 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     assert!(!push(&stale_epoch).await, "accepted uninitialized epoch");
     assert_eq!(events.lock().unwrap().len(), count);
     assert!(push(&batch).await);
+    let modal = KWinEventBatchRequest {
+        events: ["Quit", "ToggleEnable", "ExitModeToMain"]
+            .map(|action| KWinBridgeEvent::TrayAction {
+                action: action.into(),
+                workspace: None,
+            })
+            .into(),
+        ..batch.clone()
+    };
+    assert!(push(&modal).await);
+    let tray = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            PlatformEvent::TrayAction { action, .. } => Some(action.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tray, [TrayAction::ExitModeToMain]);
     assert!(events.lock().unwrap().iter().any(|e| matches!(
         e,
         PlatformEvent::ApplyOutcome {
@@ -2584,6 +2992,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     let handle = SniTrayHandle::start(
         tray_conn.clone(),
         watcher_name.to_owned(),
+        false,
         Arc::new(move |ev| {
             if let PlatformEvent::TrayAction { action, .. } = ev {
                 actions_clone.lock().unwrap().push(action);
@@ -2594,7 +3003,10 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     .await
     .expect("start SniTrayHandle");
 
-    assert_eq!(registered.lock().unwrap().len(), 1);
+    wait_until(Duration::from_secs(2), || {
+        registered.lock().unwrap().len() == 1
+    })
+    .await;
     handle
         .update_state(TrayMenuState {
             active_workspace: "2".to_owned(),
@@ -2665,7 +3077,54 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     })
     .await;
 
-    // Click workspace "1" (id 100) and ExitModeToMain (id 1)
+    // All peers (including the watcher) have the same PID and UID here.
+    let role = "org.kde.plasmashell";
+    let panel = bus.connect().await;
+    let panel_menu = Proxy::new(
+        &panel,
+        tray_unique.as_str(),
+        DBUSMENU_OBJECT_PATH,
+        "com.canonical.dbusmenu",
+    )
+    .await
+    .unwrap();
+    let panel_item = Proxy::new(
+        &panel,
+        tray_unique.as_str(),
+        SNI_OBJECT_PATH,
+        "org.kde.StatusNotifierItem",
+    )
+    .await
+    .unwrap();
+    let denied = |result: zbus::Result<()>| {
+        assert!(
+            matches!(result, Err(zbus::Error::MethodError(ref name, ..))
+            if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied"),
+            "{result:?}"
+        );
+    };
+    let click = (5i32, "clicked", Value::from(""), 0u32);
+    denied(menu_proxy.call("Event", &click).await);
+    panel.request_name(role).await.unwrap();
+    denied(sni_proxy.call("Activate", &(0i32, 0i32)).await);
+    for id in [1, 2, 3, 4, 5, 100] {
+        denied(
+            menu_proxy
+                .call("Event", &(id, "clicked", Value::from(""), 0u32))
+                .await,
+        );
+    }
+    assert!(actions.lock().unwrap().is_empty());
+    panel_item
+        .call::<_, _, ()>("Activate", &(0i32, 0i32))
+        .await
+        .unwrap();
+    panel_menu.call::<_, _, ()>("Event", &click).await.unwrap();
+    panel.release_name(role).await.unwrap();
+    watcher_conn.request_name(role).await.unwrap();
+    denied(panel_menu.call("Event", &click).await);
+    denied(panel_item.call("Activate", &(0i32, 0i32)).await);
+    // The replacement is now the current owner.
     let _: () = menu_proxy
         .call("Event", &(100i32, "clicked", Value::from(""), 0u32))
         .await
@@ -2678,11 +3137,55 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     assert_eq!(
         actions.lock().unwrap().as_slice(),
         &[
+            TrayAction::ToggleEnable,
+            TrayAction::Quit,
             TrayAction::SwitchWorkspace("1".to_owned()),
             TrayAction::ExitModeToMain
         ]
     );
     drop(handle);
+}
+
+#[tokio::test]
+async fn plasma_role_without_uid_lookup_cannot_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("session.conf");
+    std::fs::write(
+        &config,
+        r#"<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><auth>EXTERNAL</auth>
+        <policy context="default"><allow user="*"/><allow own="*"/>
+        <allow send_destination="*"/><allow receive_sender="*"/>
+        <deny send_destination="org.freedesktop.DBus" send_interface="org.freedesktop.DBus"
+            send_member="GetConnectionUnixUser"/></policy></busconfig>"#,
+    )
+    .unwrap();
+    let bus = PrivateDbus::with_policy(&format!("--config-file={}", config.display())).await;
+    let tray = bus.connect().await;
+    let panel = bus.connect().await;
+    panel.request_name("org.kde.plasmashell").await.unwrap();
+    let _handle = SniTrayHandle::start(
+        tray.clone(),
+        "org.kde.StatusNotifierWatcher".into(),
+        false,
+        Arc::new(|_| panic!("unverified dispatch")),
+        Arc::new(|| SimInstant(1)),
+    )
+    .await
+    .unwrap();
+    let proxy = Proxy::new(
+        &panel,
+        tray.unique_name().unwrap().as_str(),
+        DBUSMENU_OBJECT_PATH,
+        "com.canonical.dbusmenu",
+    )
+    .await
+    .unwrap();
+    let result = proxy
+        .call::<_, _, ()>("Event", &(5i32, "clicked", Value::from(""), 0u32))
+        .await;
+    assert!(
+        matches!(result, Err(zbus::Error::MethodError(name,..)) if name.as_str()=="org.freedesktop.DBus.Error.AccessDenied")
+    );
 }
 
 struct MockScreenSaver;

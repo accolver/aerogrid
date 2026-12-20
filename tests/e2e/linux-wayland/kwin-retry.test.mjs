@@ -63,6 +63,33 @@ function minimizeFixture() {
         modalOverlay, cleanup, calls};
 }
 
+test('RestoreAll retries only the refused window and reports both release generations', () => {
+    const {root, track, hide, events, workspace} = minimizeFixture();
+    workspace.desktops = ['first', 'second'];
+    const a = track('a');
+    const b = track('b');
+    hide('a', 'b');
+    b.refuse = true;
+    root.executeCommand({type: 'RestoreAll', token: 42});
+    assert.equal(root.wmActive, false);
+    const next = {desktops: ['second']};
+    root.pinWindowToDesktop0(next);
+    assert.deepEqual(next.desktops, ['second']);
+    assert.deepEqual(structuredClone(events.at(-1)), {
+        type: 'RestoreSummary', token: 42, restored: 1, failed: 1, releases: {a: 1},
+    });
+    assert.equal(a.minimized, false);
+    assert.equal(b.minimized, true);
+    assert.deepEqual(Object.keys(root.hiddenSavedFlags), ['b']);
+    b.refuse = false;
+    root.executeCommand({type: 'RestoreAll', token: 43});
+    assert.deepEqual(structuredClone(events.at(-1)), {
+        type: 'RestoreSummary', token: 43, restored: 1, failed: 0, releases: {a: 1, b: 1},
+    });
+    assert.equal(b.minimized, false);
+    assert.deepEqual(Object.keys(root.hiddenSavedFlags), []);
+});
+
 test('KWin reports native restoration only after visibility and saved flags read back', () => {
     for (const fault of ['none', 'refuse', 'flags', 'user']) {
         const {track, hide, show, events} = minimizeFixture();

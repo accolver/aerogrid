@@ -30,6 +30,18 @@ async fn poll(proxy: &Proxy<'_>, request: Value) -> KWinPollResponse {
     serde_json::from_str(&response).unwrap()
 }
 
+// Both callers bound the entire exchange. An empty heartbeat may arrive
+// before the blocking worker has queued RestoreAll; never ACK ahead of it.
+async fn await_restore(proxy: &Proxy<'_>, request: Value) -> KWinPollResponse {
+    loop {
+        let response = poll(proxy, request.clone()).await;
+        assert!(!response.resync_required, "unexpected resync: {response:?}");
+        if !response.commands.is_empty() {
+            return response;
+        }
+    }
+}
+
 fn token(response: &KWinPollResponse) -> u64 {
     let [KWinCommand::RestoreAll { token }] = response.commands.as_slice() else {
         panic!("expected RestoreAll: {response:?}");
@@ -37,16 +49,67 @@ fn token(response: &KWinPollResponse) -> u64 {
     *token
 }
 
-#[tokio::test]
-async fn kwin_restore_requires_current_confirmation_even_without_entries() {
-    let bus = PrivateDbus::start().await;
+async fn session(bus: &PrivateDbus) -> (Arc<KdeBackend>, zbus::Connection) {
     let client = bus.connect().await;
     client.request_name(KDE_KWIN_BUS_NAME).await.unwrap();
     let mut cfg = KdeBackendConfig::new(CompiledKeymap::default());
     cfg.include_system_lock_bus = false;
-    let backend = KdeBackend::start(cfg, bus.connect().await, Arc::new(|_| {}))
-        .await
-        .unwrap();
+    let backend = KdeBackend::start_with_heartbeat(
+        cfg,
+        bus.connect().await,
+        Arc::new(|_| {}),
+        Duration::from_millis(250),
+    )
+    .await
+    .unwrap();
+    (backend, client)
+}
+
+#[tokio::test]
+async fn kwin_resnapshot_releases_discarded_restore_before_deadline() {
+    let bus = PrivateDbus::start().await;
+    let (backend, client) = session(&bus).await;
+    let proxy = Proxy::new(
+        &client,
+        KWIN_BRIDGE_BUS_NAME,
+        KWIN_BRIDGE_OBJECT_PATH,
+        KWIN_BRIDGE_BUS_NAME,
+    )
+    .await
+    .unwrap();
+    let snapshot = json!({"bridge_id":"same","monitors":[],"windows":[]});
+    let initial = poll(&proxy, snapshot.clone()).await;
+    let worker = backend.clone();
+    let pending = tokio::task::spawn_blocking(move || {
+        worker.restore_all_windows_blocking(&[], Duration::from_secs(5))
+    });
+    let request = json!({"bridge_id":"same","daemon_epoch":initial.daemon_epoch,
+                         "last_ack_seq":initial.seq});
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let _token = token(&await_restore(&proxy, request).await);
+        let reconnect = poll(&proxy, snapshot).await;
+        assert!(
+            reconnect.commands.iter().any(|cmd| matches!(
+                cmd,
+                KWinCommand::UpdateRuntimeConfig {
+                    wm_active: false,
+                    ..
+                }
+            )),
+            "shutdown replay re-enabled the window manager"
+        );
+        let result = pending.await.unwrap();
+        assert_eq!((result.restored, result.failed), (0, 1));
+    })
+    .await
+    .unwrap();
+    backend.shutdown();
+}
+
+#[tokio::test]
+async fn kwin_restore_requires_current_confirmation_even_without_entries() {
+    let bus = PrivateDbus::start().await;
+    let (backend, client) = session(&bus).await;
     let proxy = Proxy::new(
         &client,
         KWIN_BRIDGE_BUS_NAME,
@@ -78,12 +141,12 @@ async fn kwin_restore_requires_current_confirmation_even_without_entries() {
     // snapshot must disconnect a live waiter well before its own deadline.
     tokio::time::timeout(Duration::from_secs(5), async {
         let expired = restore(vec![], Duration::ZERO).await.unwrap();
-        let old = poll(&proxy, next("first", initial.seq)).await;
+        let old = await_restore(&proxy, next("first", initial.seq)).await;
         assert_eq!((expired.restored, expired.failed), (0, 1));
 
         let deadline = Duration::from_secs(10);
         let pending = restore(vec![], deadline);
-        let current = poll(&proxy, next("first", old.seq)).await;
+        let current = await_restore(&proxy, next("first", old.seq)).await;
         assert_ne!(token(&old), token(&current));
         reply("first", token(&old)).await;
         let replacement = poll(&proxy, snapshot("second")).await;
@@ -101,7 +164,7 @@ async fn kwin_restore_requires_current_confirmation_even_without_entries() {
         assert_eq!((disconnected.restored, disconnected.failed), (0, 1));
 
         let pending = restore(vec![], deadline);
-        let fresh = poll(&proxy, next("second", replacement.seq)).await;
+        let fresh = await_restore(&proxy, next("second", replacement.seq)).await;
         reply("second", token(&fresh)).await;
         assert_eq!(pending.await.unwrap(), RestoreSummary::default());
 

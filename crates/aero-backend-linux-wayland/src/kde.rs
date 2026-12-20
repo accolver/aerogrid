@@ -46,7 +46,6 @@ use crate::lock_watcher::{LockStateEmitter, spawn_lock_watchers};
 use crate::protocol::{
     KWinBridgeEvent, KWinCommand, KWinFocusWire, KWinHideWire, KWinModalBindingWire,
     KWinPollResponse, KWinShowMoveWire, parse_kwin_event_batch, parse_kwin_poll_request,
-    parse_wire_tray_action,
 };
 use crate::reconciler::{
     ASYNC_CONFIGURE_SETTLE_US, AsyncConfigureTracker, BridgeReconnectCache, KWinHandleBijection,
@@ -858,7 +857,7 @@ impl KdeBackend {
             },
             ..BridgeReconnectCache::default()
         };
-        if !cfg.initial_keymap.mode.is_empty() {
+        if !cfg.read_only && !cfg.initial_keymap.mode.is_empty() {
             initial_cache.active_bindings = Some((
                 cfg.initial_keymap.mode.clone(),
                 Arc::new(cfg.initial_keymap),
@@ -932,6 +931,7 @@ impl KdeBackend {
         let tray_tx = match SniTrayHandle::start(
             dbus_conn.clone(),
             cfg.sni_watcher_bus_name.clone(),
+            cfg.read_only,
             Arc::clone(&event_sink),
             Arc::clone(&clock_now),
         )
@@ -1897,10 +1897,11 @@ fn reduce_kwin_event(
                 at: now,
             });
         }
-        KWinBridgeEvent::TrayAction { action, workspace } => {
-            if let Some(parsed) = parse_wire_tray_action(&action, workspace) {
+        KWinBridgeEvent::TrayAction { action, .. } => {
+            // Only the modal overlay's escape hatch belongs to KWin.
+            if action == "ExitModeToMain" {
                 out.push(PlatformEvent::TrayAction {
-                    action: parsed,
+                    action: aero_platform::TrayAction::ExitModeToMain,
                     at: now,
                 });
             }
