@@ -999,6 +999,7 @@ async fn run_gnome_client_reader(
 ) {
     let mut ready = false;
     let mut reader = BufReader::new(read_half);
+    let mut gestures = crate::gesture::Gestures::default();
     let mut line_buf = Vec::new();
     loop {
         line_buf.clear();
@@ -1027,7 +1028,14 @@ async fn run_gnome_client_reader(
                             break;
                         }
                         ready = true;
-                        handle_gnome_incoming_msg(msg, epoch, &r_shared, &r_sink, &r_clock);
+                        handle_gnome_incoming_msg(
+                            msg,
+                            epoch,
+                            &r_shared,
+                            &r_sink,
+                            &r_clock,
+                            &mut gestures,
+                        );
                     }
                     Err(err) => {
                         eprintln!("WARN: malformed GNOME bridge message: {err}");
@@ -1084,6 +1092,7 @@ fn handle_gnome_incoming_msg(
     shared: &Arc<Mutex<GnomeSharedState>>,
     sink: &WaylandEventSink,
     clock_now: &Arc<dyn Fn() -> SimInstant + Send + Sync>,
+    gestures: &mut crate::gesture::Gestures,
 ) {
     let now = (clock_now)();
     match msg {
@@ -1093,6 +1102,7 @@ fn handle_gnome_incoming_msg(
             is_reconnect,
             ..
         } => {
+            gestures.reconcile();
             let mon_infos: Vec<_> = monitors
                 .iter()
                 .map(crate::protocol::WaylandMonitorWire::to_monitor_info)
@@ -1310,19 +1320,26 @@ fn handle_gnome_incoming_msg(
         }
         GnomeBridgeToDaemon::UserDragStarted {
             window_id,
+            gesture_id,
             alt_move_start,
         } => {
-            (sink)(PlatformEvent::UserDragStarted {
+            gestures.start(
+                PlatformWindowHandle(window_id),
+                gesture_id,
                 alt_move_start,
-                handle: PlatformWindowHandle(window_id),
-                at: now,
-            });
+                now,
+                |event| sink(event),
+            );
         }
         GnomeBridgeToDaemon::UserDragEnded {
             window_id,
+            gesture_id,
             final_rect,
             pointer,
         } => {
+            if !gestures.finish(PlatformWindowHandle(window_id), gesture_id) {
+                return;
+            }
             (sink)(PlatformEvent::UserDragEnded {
                 handle: PlatformWindowHandle(window_id),
                 final_rect,

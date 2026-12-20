@@ -3,9 +3,27 @@
 import math
 import os
 from pathlib import Path
+import select
 import subprocess
 import tempfile
 import time
+
+
+def read_reply(pipe, timeout):
+    """Read one bounded line; each request has exactly one response."""
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while len(data) < 65536:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([pipe], [], [], remaining)[0]:
+            raise TimeoutError("fixture response timeout")
+        chunk = os.read(pipe.fileno(), 4096)
+        if not chunk:
+            raise EOFError("fixture closed before completing response")
+        data.extend(chunk)
+        if data.endswith(b"\n"):
+            return data.decode().strip()
+    raise RuntimeError("oversized fixture response")
 
 
 def sample(pid):
@@ -23,7 +41,7 @@ def sample(pid):
     return ticks, private, len(list((proc / "fd").iterdir())), schedules
 
 
-def measure(daemon, env, cli):
+def ready(daemon, env, cli):
     def query(*args):
         return subprocess.run([cli, *args], env=env, capture_output=True,
                               text=True, timeout=3, check=True).stdout.strip()
@@ -39,6 +57,11 @@ def measure(daemon, env, cli):
         raise RuntimeError("private X11 daemon did not become ready")
     if query("config", "--config-path") != str(Path(env["HOME"]) / ".aerospace.toml"):
         raise RuntimeError("unexpected configuration source")
+    return query
+
+
+def measure(daemon, env, cli):
+    query = ready(daemon, env, cli)
 
     for args in [("list-modes", "--current"), ("workspace", "2")]:
         samples = []
@@ -71,7 +94,7 @@ def measure(daemon, env, cli):
         raise RuntimeError("idle CPU or memory exceeds TDD §12 budget")
 
 
-def run(home):
+def run(home, benchmark=measure):
     binaries = Path(__file__).resolve().parents[3] / "target/release"
     env = dict(PATH="/usr/bin:/bin", HOME=str(home), XDG_RUNTIME_DIR=str(home),
                DBUS_SESSION_BUS_ADDRESS=os.environ["DBUS_SESSION_BUS_ADDRESS"],
@@ -83,7 +106,7 @@ def run(home):
                            "1920x1080x24", "-nolisten", "tcp", "-noreset"],
                           env=env, stdout=subprocess.PIPE, text=True) as display:
         try:
-            number = display.stdout.readline().strip()
+            number = read_reply(display.stdout, 5)
             if not number.isdigit():
                 raise RuntimeError("private Xvfb failed")
             env["DISPLAY"] = ":" + number
@@ -91,7 +114,7 @@ def run(home):
                                    "--socket", env["AEROSPACE_SOCKET"], "--wal-path",
                                    home / "state/recovery.json"], env=env) as daemon:
                 try:
-                    measure(daemon, env, binaries / "aerospace")
+                    benchmark(daemon, env, binaries / "aerospace")
                 finally:
                     daemon.terminate()
                     try:
@@ -103,6 +126,11 @@ def run(home):
                         raise RuntimeError(f"daemon exit {status}")
         finally:
             display.terminate()
+            try:
+                display.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                display.kill()
+                raise
 
 
 if __name__ == "__main__":

@@ -106,6 +106,7 @@ enum WaitWake {
 
 #[derive(Default)]
 struct KWinBridgeState {
+    gestures: crate::gesture::Gestures,
     daemon_epoch: u64,
     next_seq: u64,
     /// Highest sequence evicted due to bounded replay-buffer overflow (`R1-C4`).
@@ -259,7 +260,9 @@ impl KWinBridgeIface {
                     if let Some(old) = g.active_bridge_id.replace(req.bridge_id.clone()) {
                         g.retired_bridge_ids.insert(old);
                     }
+                    g.gestures = crate::gesture::Gestures::default();
                 }
+                g.gestures.reconcile();
                 g.configure_tracker.clear();
                 g.replay_buffer.clear();
                 g.dropped_through_seq = 0;
@@ -556,6 +559,7 @@ impl KdeBackend {
         }
 
         let state = Arc::new(Mutex::new(KWinBridgeState {
+            gestures: crate::gesture::Gestures::default(),
             daemon_epoch,
             next_seq: 0,
             dropped_through_seq: 0,
@@ -1306,6 +1310,7 @@ fn reduce_kwin_event(
 ) {
     match ev {
         KWinBridgeEvent::FullSnapshot { monitors, windows } => {
+            g.gestures.reconcile();
             g.configure_tracker.clear();
             let mon_infos: Vec<_> = monitors
                 .iter()
@@ -1450,20 +1455,27 @@ fn reduce_kwin_event(
                 out.push(PlatformEvent::ExternalActivateWindowRequested { handle, at: now });
             }
         }
-        KWinBridgeEvent::UserDragStarted { internal_id } => {
+        KWinBridgeEvent::UserDragStarted {
+            internal_id,
+            gesture_id,
+        } => {
             if let Some(handle) = g.handles.handle_for(&internal_id) {
-                out.push(PlatformEvent::UserDragStarted {
-                    handle,
-                    alt_move_start: None,
-                    at: now,
-                });
+                g.gestures
+                    .start(handle, gesture_id, None, now, |event| out.push(event));
+            } else {
+                g.gestures.fence(gesture_id);
             }
         }
         KWinBridgeEvent::UserDragEnded {
             internal_id,
+            gesture_id,
             final_rect,
         } => {
-            if let Some(handle) = g.handles.handle_for(&internal_id) {
+            let Some(handle) = g.handles.handle_for(&internal_id) else {
+                g.gestures.fence(gesture_id);
+                return;
+            };
+            if g.gestures.finish(handle, gesture_id) {
                 out.push(PlatformEvent::UserDragEnded {
                     handle,
                     final_rect,
