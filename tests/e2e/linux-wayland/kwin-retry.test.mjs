@@ -94,6 +94,30 @@ test('KWin remembers only the latest applied hide on the same registration', () 
         [[4, 3], [5, 3]]);
 });
 
+test('KWin stale recovery cannot release or certify a sibling re-hidden at the same generation', () => {
+    for (const reset of ['floor', 'epoch', 'both']) {
+        const {root, track, hide, events} = minimizeFixture();
+        const a = track('a'), b = track('b');
+        root.daemonEpoch = 1;
+        hide('a', 'b');
+        a.afterWrite = () => {
+            if (reset !== 'epoch') root.snapshotFloor++;
+            if (reset !== 'floor') root.daemonEpoch++;
+            for (const registration of Object.values(root.windowSignals)) registration.txGen = 0;
+            hide('b');
+        };
+        root.executeCommand({type: 'RestoreAll', token: 42});
+        assert.equal(b.minimized, true, reset);
+        assert.equal(root.hiddenSavedFlags.b.hideGen, 1);
+        assert.equal(root.hiddenSavedFlags.b.epoch, root.daemonEpoch);
+        assert.equal(events.some(e => e.type === 'RestoreSummary'), false, reset);
+        root.executeCommand({type: 'RestoreAll', token: 43});
+        assert.equal(b.minimized, false);
+        assert.equal(events.at(-1).token, 43);
+        assert.equal(events.at(-1).releases.b, 1);
+    }
+});
+
 test('KWin shutdown repair cannot release a newer sibling hide', () => {
     const {root, track, hide, show, events} = minimizeFixture();
     const a = track('a'), b = track('b');
@@ -130,7 +154,7 @@ test('KWin new epoch during minimize cannot certify the old hide', () => {
 });
 
 test('KWin epoch replacement during a setter fences sibling commands and deferred focus', () => {
-    const {root, track, workspace, events, later} = minimizeFixture();
+    const {root, track, workspace, later} = minimizeFixture();
     const a = track('a'), b = track('b');
     track('c');
     a.afterWrite = () => root.handlePollEnvelope({daemon_epoch: 2, commands: []});
@@ -143,7 +167,7 @@ test('KWin epoch replacement during a setter fences sibling commands and deferre
     assert.equal(root.daemonEpoch, 2);
     assert.equal(b.minimized, false);
     assert.equal(workspace.activeWindow, null);
-    assert.equal(events.some(e => e.type === 'WindowHidden' || e.type === 'FocusApplied'), false);
+    assert.equal(root.pendingEvents.some(e => e.type === 'WindowHidden' || e.type === 'FocusApplied'), false);
 });
 
 test('KWin repair retries skip flags without consuming user minimization', () => {
@@ -937,6 +961,17 @@ test('queued modal and layout focus are inert after script destruction', () => {
     queued.forEach(fn => fn());
     assert.equal(context.KWin.Workspace.activeWindow, 'current');
     assert.deepEqual(root.pendingEvents, []);
+});
+
+test('epoch replacement discards unsent native receipts but retains window events', () => {
+    const {root, sent} = fixture();
+    root.pendingEvents = [];
+    for (const type of ['FrameApplied', 'WindowHidden', 'RestoreSummary', 'FocusApplied']) {
+        root.queueEvent({type, token: 42, restored_hide: 1});
+    }
+    root.queueEvent({type: 'WindowDestroyed', internal_id: 'a'});
+    root.handlePollEnvelope({daemon_epoch: 8, seq: 1});
+    assert.deepEqual(JSON.parse(sent[0]).events, [{type: 'WindowDestroyed', internal_id: 'a'}]);
 });
 
 test('epoch replacement retires modal input before capture and preserves a new grab', () => {

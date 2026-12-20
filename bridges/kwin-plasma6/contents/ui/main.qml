@@ -727,7 +727,19 @@ Item {
             ? saved.hideGen : undefined;
     }
 
+    function recoveryFence() {
+        // Teardown starts with live=false. A pass already underway must
+        // stop if a setter causes teardown or a new handshake.
+        const script = root.lifetime;
+        const live = script.live;
+        const floor = root.snapshotFloor;
+        const epoch = root.daemonEpoch;
+        return () => root.lifetime === script && script.live === live
+            && floor === root.snapshotFloor && epoch === root.daemonEpoch;
+    }
+
     function releaseHide(win, id, retainOwnership) {
+        const sameSession = root.recoveryFence();
         const registration = root.windowSignals[id];
         const saved = root.hiddenSavedFlags[id] || (registration && registration.repair);
         const generation = registration && registration.txGen;
@@ -745,7 +757,8 @@ Item {
         }
         // Only retained ownership can be reused by a newer hide. A newer
         // show by itself must not interrupt release of the remaining flags.
-        const current = () => (!registration || (registration.live
+        const current = () => sameSession() && root.windowSignals[id] === registration
+            && (!registration || (registration.live
                 && (!retainOwnership || registration.txGen === generation)))
             && root.trackedWindows[id] === win && !win.deleted
             && root.hiddenSavedFlags[id] === (retainOwnership ? saved : undefined);
@@ -771,10 +784,12 @@ Item {
 
     function restoreOwned(win, id) {
         // An external unminimize may precede delivery of its notification.
+        const sameSession = root.recoveryFence();
         const registration = root.windowSignals[id];
         const generation = registration && registration.txGen;
         const saved = root.hiddenSavedFlags[id];
-        const owns = () => (!registration || (registration.live && registration.txGen === generation))
+        const owns = () => sameSession()
+            && (!registration || (registration.live && registration.txGen === generation))
             && root.windowSignals[id] === registration && root.trackedWindows[id] === win
             && saved && root.hiddenSavedFlags[id] === saved;
         if (registration && registration.observeMinimized) {
@@ -810,7 +825,9 @@ Item {
     }
 
     function retryFlagRepairs() {
+        const sameSession = root.recoveryFence();
         for (const id of root.pendingRepairs()) {
+            if (!sameSession()) break;
             const registration = root.windowSignals[id];
             if (registration && !registration.releasing && !root.hiddenSavedFlags[id]) {
                 root.releaseHide(root.trackedWindows[id], id);
@@ -820,6 +837,7 @@ Item {
 
     function restoreAllHiddenSync() {
         // Includes the disconnect watchdog and script teardown.
+        const sameSession = root.recoveryFence();
         root.focusFence++;
         // Snapshot actual ownership, not just IDs. An earlier setter can
         // replace another client or issue a newer hide with the same flags.
@@ -828,7 +846,7 @@ Item {
             const registration = root.windowSignals[id];
             const generation = registration && registration.txGen;
             const saved = root.hiddenSavedFlags[id];
-            const current = () => root.windowSignals[id] === registration
+            const current = () => sameSession() && root.windowSignals[id] === registration
                 && (!registration || (registration.live && registration.txGen === generation))
                 && root.hiddenSavedFlags[id] === saved && root.trackedWindows[id] === win
                 && win && !win.deleted;
@@ -1031,6 +1049,12 @@ Item {
             if (epochChanged) {
                 // Snapshot capture already fenced the old queue. Preserve
                 // events observed since then, including newly mapped windows.
+                // Unsent command receipts must not acquire the new epoch
+                // when flushEvents serializes them.
+                root.pendingEvents = root.pendingEvents.filter(ev =>
+                    ev.type !== "RestoreSummary" && ev.type !== "FrameApplied"
+                    && ev.type !== "WindowHidden" && ev.type !== "WindowGone"
+                    && ev.type !== "FocusApplied");
                 root.inFlightBatch = "";
                 root.inFlightGrabRisk = false;
                 root.pushFailCount = 0;
@@ -1404,13 +1428,17 @@ Item {
                 break;
             }
             case "RestoreAll": {
+                const sameSession = root.recoveryFence();
                 root.closeModalOverlay();
+                if (!sameSession()) break;
                 const restored = root.restoreAllHiddenSync();
+                if (!sameSession()) break;
                 const releases = {};
                 for (const id of Object.keys(root.windowSignals)) {
                     const generation = root.verifiedRelease(id, root.windowSignals[id], root.trackedWindows[id]);
                     if (generation !== undefined) releases[id] = generation;
                 }
+                if (!sameSession()) break;
                 root.queueEvent({
                     type: "RestoreSummary",
                     token: cmd.token,
