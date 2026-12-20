@@ -146,9 +146,12 @@ def registration(names, read_keys):
     if len(names) > 2 or len(set(names)) != len(names):
         raise RuntimeError("unexpected KWin actions")
     mapping = {}
+    scope = None
     for action in names:
-        if not re.fullmatch(r"mode-main-id-[0-9]+", action):
+        match = re.fullmatch(r"(_k_session:[0-9a-fA-F]{32}:[0-9]+\.[0-9]+):mode-main-id-[0-9]+", action)
+        if not match or (scope is not None and scope != match[1]):
             raise RuntimeError("unexpected KWin action name")
+        scope = match[1]
         sequences = read_keys(action)
         if not sequences:  # doRegister precedes setShortcutKeys
             continue
