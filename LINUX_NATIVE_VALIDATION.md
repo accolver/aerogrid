@@ -164,6 +164,19 @@ Direct (86 ms) and early-held (84 ms) presses both emitted direction 8 at
 the 85 ms press transferred it. Chrome can therefore request a window move
 without AeroGrid. This does not verify a managed merge or watchdog recovery.
 
+At `4bc000a`, the [managed Chrome caption test](https://github.com/accolver/aerogrid/actions/runs/50624681679/job/156209877432)
+observed the source tracking the pointer, then an exact A/B/source → source/B/A
+swap with the source focused. Closing it restored A/B. Single, multi, late
+and shortened-animation transfers passed. The [native Xvfb test at `bd650fb`](https://github.com/accolver/aerogrid/actions/runs/50624108040/job/156208091551)
+verified the same direction-8 request with Button1 held and rejected it after
+release in both feature configurations.
+
+The [strict immediate run](https://github.com/accolver/aerogrid/actions/runs/50624686661/job/156209899334)
+failed twice. Early-held requested a move instead of merging. Direct stopped
+before detachment: the first title persisted after the second-tab click
+([#238](https://github.com/accolver/aerogrid/issues/238)). Only the former
+provides drag-back evidence.
+
 All eight `browser_properties.py` checks passed on `66e5a0b` with
 `-Walways::ResourceWarning` and no resource warnings. They cover shrinking
 titles, startup timeouts, cleanup, renderer identification and failure snapshots.
