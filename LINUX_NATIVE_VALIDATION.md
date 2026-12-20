@@ -145,9 +145,15 @@ The [release fixture at `f07b161`](https://github.com/accolver/aerogrid/pull/204
 passed 326 switches each on GNOME 48.7 (65.290 s) and KWin 6.3.6
 (65.196 s). Each final hide reached journal sequence 165. After SIGKILL,
 both originals returned without disturbing the focused control. All 30
-hosted checks passed. The [24-hour GNOME run](https://github.com/accolver/aerogrid/issues/33#issuecomment-7883587732)
-started separately on the shared host. The short runs do not establish
-long-term resource stability.
+hosted checks passed. The short runs do not establish long-term stability.
+
+The [24-hour GNOME attempt](https://github.com/accolver/aerogrid/issues/249)
+failed after about five hours, before the crash phase. The last periodic
+checkpoint recorded 89,078 switches at 17,976.76 seconds. During the failed
+switch to workspace 2, the observer advanced 50 ticks but both tiles
+were still visible and journal 44,613 was still empty. The [failure
+recorder](https://github.com/accolver/aerogrid/issues/250) raised `TypeError`
+after saving the native, journal and checkpoint snapshots.
 
 ### Recovery during a pending show
 
@@ -186,6 +192,13 @@ long-term resource stability.
   while preserving geometry feedback left the two-entry journal byte-identical.
   In both cases, killing the daemon restored exactly one window and left the
   visible control unchanged.
+  [At `37ecd84`](https://github.com/accolver/aerogrid/issues/35#issuecomment-7887839358),
+  SIGKILL before rename preserved the published two-entry journal (sequence 2)
+  and the separate one-entry candidate (sequence 3).
+- **KWin script replacement:** [At `5525fe4`](https://github.com/accolver/aerogrid/pull/251),
+  the replacement script re-hid the target at generation 18 after generation
+  17. The journal advanced from 2 to 4. Killing the daemon before the hide
+  acknowledgment restored the target once with no visible-control changes.
 - **X11:** [Ubuntu on `f266fab`](https://github.com/accolver/aerogrid/actions/runs/50589350783/job/156099618466)
   failed two of 27 Xvfb cases on a branch without #79. Churn turn 4 and
   fullscreen collision both left the intended hidden client visible.
@@ -263,6 +276,9 @@ The [sandboxed VSCodium run](https://github.com/accolver/aerogrid/actions/runs/5
 on `78c0696` passed both remaps and the journal identity check. The watchdog
 restored both 1920×1080 frames. The [independent PR job](https://github.com/accolver/aerogrid/actions/runs/50598868849/job/156129021544)
 passed the same checks. Neither run reproduced the original #185 timeout.
+The [failure recurred at `660e719`](https://github.com/accolver/aerogrid/actions/runs/50632140484/job/156233134442)
+on remap B. [#253](https://github.com/accolver/aerogrid/pull/253) adds
+pre-cleanup diagnostics for subsequent failures.
 
 ### Debian package lifecycle
 
