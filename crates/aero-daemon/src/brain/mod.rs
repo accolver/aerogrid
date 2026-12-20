@@ -479,7 +479,7 @@ struct GnomeHideRetries {
     pending: BTreeMap<PlatformWindowHandle, PendingGnomeHide>,
     /// One automatic retry per uninterrupted intent. None means spent.
     deadlines: BTreeMap<PlatformWindowHandle, Option<SimInstant>>,
-    /// Geometry expiry can synthesize Applied even if an unhide was superseded.
+    /// Geometry settlement alone cannot prove an unhide ran.
     restore: BTreeMap<PlatformWindowHandle, u64>,
     /// A lifecycle fence also cancels Stage A of an unstarted mixed packet.
     resume_shows: bool,
@@ -523,6 +523,8 @@ pub struct DaemonBrain {
 
     pub(super) hidden_handles: BTreeSet<PlatformWindowHandle>,
     pub(super) last_dispatched_rects: BTreeMap<PlatformWindowHandle, Rect>,
+    /// Invalidate only on independent intent, never on a sibling's retry.
+    gnome_unobserved: BTreeSet<PlatformWindowHandle>,
     pub(super) last_dispatched_floating: BTreeMap<PlatformWindowHandle, bool>,
     pub(super) last_dispatched_focus: Option<PlatformWindowHandle>,
     pub(super) last_observed_native_focus: Option<PlatformWindowHandle>,
@@ -597,7 +599,7 @@ pub struct DaemonBrain {
     pub(super) lane1_os_queue: VecDeque<PlatformEvent>,
     pub(super) lane2_tx_queue: VecDeque<QueuedTransaction>,
     pub(super) active_tx: Option<ActiveTransaction>,
-    pub(super) bg_geometry: BTreeMap<PlatformWindowHandle, (Rect, bool, SimInstant)>,
+    pub(super) bg_geometry: BTreeMap<PlatformWindowHandle, (Rect, bool, SimInstant, u64)>,
     pub(super) bg_pointer_moved: Option<(Point, PointerHit, SimInstant)>,
     pub(super) bg_titles: BTreeMap<PlatformWindowHandle, (String, SimInstant)>,
     pub(super) bg_full_refresh_epoch: Option<u64>,
@@ -673,6 +675,7 @@ impl DaemonBrain {
             next_cmd_token: 1,
             hidden_handles: BTreeSet::new(),
             last_dispatched_rects: BTreeMap::new(),
+            gnome_unobserved: BTreeSet::new(),
             last_dispatched_floating: BTreeMap::new(),
             last_dispatched_focus: None,
             last_observed_native_focus: None,
@@ -1198,7 +1201,8 @@ impl DaemonBrain {
                 left_mouse_down,
                 at,
             } => {
-                self.bg_geometry.insert(handle, (rect, left_mouse_down, at));
+                self.bg_geometry
+                    .insert(handle, (rect, left_mouse_down, at, self.tx_gen));
             }
             PlatformEvent::PointerMoved { point, hit, at } => {
                 self.bg_pointer_moved = Some((point, hit, at));
@@ -1359,7 +1363,7 @@ impl DaemonBrain {
         {
             // Eligible GNOME retries already contribute a hide to the diff.
             // A blocked retry alone must not renew unrelated pending hides.
-            self.emit_layout_plan();
+            self.emit_layout_plan_inner(false);
             // Spend even if a pending native transition prevented dispatch.
             for deadline in self.gnome_retries.deadlines.values_mut() {
                 if deadline.is_some_and(|at| self.now >= at) {
@@ -1415,7 +1419,7 @@ impl DaemonBrain {
                 if let Some(handle) = self.world.windows()[wk].platform_handle() {
                     if self.last_observed_native_focus != Some(handle) {
                         self.last_dispatched_focus = None;
-                        self.emit_layout_plan();
+                        self.emit_layout_plan_inner(false);
                     }
                 }
             }
@@ -1452,7 +1456,11 @@ impl DaemonBrain {
                 .retain(|_, r| r.deadline().is_none_or(|at| at > self.now));
         }
         // 4. Geometry Echo FSM deadline sweep (`Applying` retries & `Clamped` breaker).
-        let geo_effects = self.geometry_fsm.expire_deadlines(self.now);
+        let geo_effects = self
+            .geometry_fsm
+            .expire_configures(self.now, self.async_gnome());
+        self.gnome_unobserved
+            .extend(geo_effects.exhausted_unobserved);
         for (handle, min_size) in geo_effects.newly_clamped {
             if let Some(wk) = self.world.window_by_handle(handle) {
                 self.world
@@ -1474,7 +1482,7 @@ impl DaemonBrain {
             for handle in geo_effects.retry_handles {
                 let _ = self.last_dispatched_rects.remove(&handle);
             }
-            self.emit_layout_plan();
+            self.emit_layout_plan_inner(false);
         }
     }
 
@@ -2140,6 +2148,7 @@ impl DaemonBrain {
         self.gnome_retries.pending.clear();
         self.gnome_retries.deadlines.clear();
         self.gnome_retries.restore.clear();
+        self.gnome_unobserved.clear();
         if self.enabled {
             // Hello invalidated the old show generation. Carry only fresh
             // positive ownership into the first visible solve after thaw.
@@ -2736,6 +2745,10 @@ impl DaemonBrain {
         if self.xwayland_handles.remove(&old_handle) {
             self.xwayland_handles.insert(new_handle);
         }
+        self.gnome_unobserved.remove(&new_handle);
+        if self.gnome_unobserved.remove(&old_handle) {
+            self.gnome_unobserved.insert(new_handle);
+        }
         if let Some(rect) = self.last_dispatched_rects.remove(&old_handle) {
             self.last_dispatched_rects.insert(new_handle, rect);
         }
@@ -3184,14 +3197,14 @@ impl DaemonBrain {
                 if self
                     .bg_geometry
                     .get(&fh)
-                    .is_some_and(|&(_, down, observed)| {
+                    .is_some_and(|&(_, down, observed, _)| {
                         down && observed <= at
                             && self
                                 .last_left_mouse_down_at
                                 .is_none_or(|press| observed >= press)
                     })
                 {
-                    if let Some((rect, _down, obs_at)) = self.bg_geometry.remove(&fh) {
+                    if let Some((rect, _down, obs_at, _)) = self.bg_geometry.remove(&fh) {
                         self.advance_now(obs_at);
                         let tol = self.tolerance_for_handle(Some(fh));
                         let baseline = self.geometry_fsm.clamped_observed_rect(fh);
@@ -3209,11 +3222,11 @@ impl DaemonBrain {
 
         // Flush any queued `bg_geometry` for the actively dragged window first (`C1`).
         if let Some(drag_handle) = self.active_user_drag.as_ref().map(|d| d.handle) {
-            if let Some((rect, _down, obs_at)) = self
+            if let Some((rect, _down, obs_at, _)) = self
                 .bg_geometry
                 .get(&drag_handle)
                 .copied()
-                .filter(|(_, _, obs)| *obs <= at)
+                .filter(|(_, _, obs, _)| *obs <= at)
             {
                 self.bg_geometry.remove(&drag_handle);
                 self.advance_now(obs_at);
@@ -3623,6 +3636,7 @@ impl DaemonBrain {
 
     fn forget_gnome_intent(&mut self, handle: PlatformWindowHandle) {
         if self.async_gnome() {
+            self.gnome_unobserved.remove(&handle);
             self.gnome_retries.obligations.remove(&handle);
             self.interrupt_gnome_hides(Some(handle));
             self.handle_last_plan_id.remove(&handle);
@@ -3745,19 +3759,33 @@ impl DaemonBrain {
             GeometryOutcomeAction::NeedsRetry => {
                 if let Some(h) = outcome_handle(other) {
                     let _ = self.last_dispatched_rects.remove(&h);
-                    self.emit_layout_plan();
+                    self.emit_layout_plan_inner(false);
                 }
             }
             GeometryOutcomeAction::None => {}
         }
     }
 
+    // A Lane 1 mismatch may dispatch a retry before this sample drains.
+    // Fence only the superseded handle, not unrelated plan generations.
+    fn superseded_geometry(&self, handle: PlatformWindowHandle, queued_gen: u64) -> bool {
+        self.async_gnome()
+            && matches!(
+                self.geometry_fsm.state(handle),
+                Some(crate::echo::GeometryState::Applying { expected_gen, .. })
+                    if *expected_gen > queued_gen
+            )
+    }
+
     fn drain_background(&mut self) -> bool {
         let mut did_work = false;
         let geom_items: Vec<_> = std::mem::take(&mut self.bg_geometry).into_iter().collect();
-        for (handle, (rect, left_mouse_down, at)) in geom_items {
+        for (handle, (rect, left_mouse_down, at, queued_gen)) in geom_items {
             did_work = true;
             self.advance_now(at);
+            if self.superseded_geometry(handle, queued_gen) {
+                continue;
+            }
             // A compositor can report button-up geometry before its authoritative
             // grab-end (including cancellation). Only that end can commit the move.
             if self
@@ -4249,7 +4277,7 @@ impl DaemonBrain {
         }
 
         // Transaction finished: flush final layout plan, publish diff events, and reply!
-        self.emit_layout_plan();
+        self.emit_layout_plan_inner(false);
         self.publish_state_diff_events();
         if let TransactionOrigin::Ipc { request_id, .. } = tx.origin {
             let answer = ServerAnswer {
@@ -4620,7 +4648,7 @@ impl DaemonBrain {
                 pid_hint,
             } => {
                 // Flush accumulated layout diff BEFORE suspending (`TDD.md §6.2.2`).
-                self.emit_layout_plan();
+                self.emit_layout_plan_inner(false);
                 self.publish_state_diff_events();
                 tx.suspended = Some(SuspendedRpc {
                     token,
@@ -5135,7 +5163,23 @@ impl DaemonBrain {
     // --- Layout Plan Builder & Staging (`TDD.md §6.2.3, §6.3`) ---
 
     pub(super) fn emit_layout_plan(&mut self) {
+        self.invalidate_unobserved_moves();
         self.emit_layout_plan_inner(false);
+    }
+
+    fn invalidate_unobserved_moves(&mut self) {
+        // An automatic retry solves the whole desktop. Consuming exhausted
+        // siblings there could keep two silent clients retrying forever.
+        for handle in std::mem::take(&mut self.gnome_unobserved) {
+            if matches!(
+                self.geometry_fsm.state(handle),
+                Some(crate::echo::GeometryState::Idle {
+                    last_expected_rect: None
+                })
+            ) {
+                self.last_dispatched_rects.remove(&handle);
+            }
+        }
     }
 
     fn emit_layout_plan_inner(&mut self, retry_hide: bool) {
