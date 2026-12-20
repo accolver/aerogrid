@@ -147,10 +147,12 @@ async fn observed(
     (backend, proxy, witness, first)
 }
 
-#[tokio::test]
-async fn service_checks_translated_sets_and_seals_before_teardown() {
-    let bus = PrivateDbus::start().await;
-    let (backend, proxy, witness, first) = observed(&bus).await;
+async fn complete_schedule(
+    backend: &KdeBackend,
+    proxy: &Proxy<'static>,
+    witness: &KdeServiceWitness,
+    first: &KWinPollResponse,
+) {
     let rect = Rect::new(0, 0, 800, 600);
     for index in 0..200 {
         let plan = u64::try_from(index).unwrap() + 10;
@@ -234,12 +236,101 @@ async fn service_checks_translated_sets_and_seals_before_teardown() {
             assert_eq!(ack.commands.len(), 1);
         }
     }
+}
+
+#[tokio::test]
+async fn service_checks_translated_sets_and_seals_before_teardown() {
+    let bus = PrivateDbus::start().await;
+    let (backend, proxy, witness, first) = observed(&bus).await;
+    complete_schedule(&backend, &proxy, &witness, &first).await;
     assert_ne!(witness.summary().1, 0); // missing actor handoff
     witness.freeze();
     assert_eq!(witness.summary(), (1, 0));
     poll(proxy, snapshot("script")).await;
     backend.shutdown();
     assert_eq!(witness.summary(), (1, 0));
+}
+
+#[tokio::test]
+async fn service_freeze_during_resolved_ingress_cannot_pass() {
+    let bus = PrivateDbus::start().await;
+    let (backend, proxy, witness, first) = observed(&bus).await;
+    complete_schedule(&backend, &proxy, &witness, &first).await;
+    // An extra press reaches the clock after action resolution. Freeze at
+    // that exact point, before the listener can publish ingress or call the sink.
+    let sealed = Arc::new(std::sync::OnceLock::new());
+    let capture = sealed.clone();
+    let clock_witness = witness.clone();
+    let delivered = Arc::new(Notify::new());
+    let sink = delivered.clone();
+    let listener = spawn_listener(
+        bus.connect().await,
+        KGLOBALACCEL_BUS_NAME.into(),
+        Arc::new(Mutex::new(BTreeMap::from([("mode-main-id-2".into(), 2)]))),
+        Arc::new(move |ev| {
+            assert!(matches!(
+                ev,
+                PlatformEvent::HotkeyTriggered {
+                    binding_id: 2,
+                    at: SimInstant(30000)
+                }
+            ));
+            sink.notify_one();
+        }),
+        Arc::new(move || {
+            clock_witness.freeze();
+            capture.get_or_init(|| clock_witness.summary());
+            SimInstant(30000)
+        }),
+        Some(service::StreamGuard(witness.clone())),
+    );
+    // The listener subscribes asynchronously; only the first delivered
+    // signal can set the captured verdict.
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            tokio::select! {
+                () = delivered.notified() => break,
+                result = proxy.connection().emit_signal(
+                    None::<&str>, "/component/aerospace_rs", "org.kde.kglobalaccel.Component",
+                    "globalShortcutPressed", &("aerospace-rs", "mode-main-id-2", 0_i64)
+                ) => result.unwrap(),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    listener.abort();
+    assert_ne!(*sealed.get().unwrap(), (1, 0));
+    assert_eq!(sealed.get(), Some(&witness.summary()));
+}
+
+#[tokio::test]
+async fn service_owner_reacquisition_only_invalidates_before_freeze() {
+    for (index, name) in [KDE_KWIN_BUS_NAME, KGLOBALACCEL_BUS_NAME]
+        .into_iter()
+        .enumerate()
+    {
+        for freeze_first in [false, true] {
+            let bus = PrivateDbus::start().await;
+            let (backend, proxy, witness, first) = observed(&bus).await;
+            complete_schedule(&backend, &proxy, &witness, &first).await;
+            // Startup installs these two tasks in name order. Join the actual
+            // watcher to fence delivery even when the interval is sealed.
+            let watcher = backend.tasks.lock().unwrap().remove(index);
+            if freeze_first {
+                witness.freeze();
+                assert_eq!(witness.summary(), (1, 0));
+            }
+            let before = witness.summary();
+            let owner = proxy.connection();
+            assert!(owner.release_name(name).await.unwrap());
+            owner.request_name(name).await.unwrap();
+            tokio::time::timeout(LIMIT, watcher).await.unwrap().unwrap();
+            assert_eq!(witness.summary() == before, freeze_first, "{name}");
+            witness.freeze();
+            assert_eq!(witness.summary() == (1, 0), freeze_first, "{name}");
+        }
+    }
 }
 
 #[tokio::test]

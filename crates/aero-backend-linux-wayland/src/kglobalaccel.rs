@@ -315,15 +315,18 @@ pub(crate) fn spawn_listener(
             if component != KGLOBALACCEL_COMPONENT {
                 continue;
             }
+            // Freeze must see an unfinished press throughout resolution,
+            // timestamp capture, ingress publication and sink delivery.
+            let guard = observation.as_ref().and_then(|stream| stream.0.begin());
             let binding_id = action_map
                 .lock()
                 .ok()
                 .and_then(|g| g.get(&action_unique).copied());
             if let Some(id) = binding_id {
                 let at = (clock_now)();
-                let _guard = observation
-                    .as_ref()
-                    .and_then(|stream| stream.0.begin().inspect(|_| stream.0.ingress(id, at)));
+                if let (Some(stream), Some(_)) = (&observation, &guard) {
+                    stream.0.ingress(id, at);
+                }
                 (event_sink)(PlatformEvent::HotkeyTriggered { binding_id: id, at });
             }
         }

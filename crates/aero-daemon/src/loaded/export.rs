@@ -197,7 +197,7 @@ fn private_destination(path: &std::path::Path) -> bool {
     path.is_absolute()
         && parent.symlink_metadata().is_ok_and(|m| {
             m.is_dir()
-                && m.mode() & 0o077 == 0
+                && m.mode().trailing_zeros() >= 6 // no group or other permissions
                 && std::fs::metadata("/proc/self").is_ok_and(|proc| proc.uid() == m.uid())
         })
         && path

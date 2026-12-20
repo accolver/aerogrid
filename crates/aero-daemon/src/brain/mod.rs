@@ -51,6 +51,7 @@ use crate::echo::{
     SetFrameRequest, geometry_tolerance_px,
 };
 use crate::exec::{MAX_PENDING_EXEC_JOBS, PendingExecJob};
+use crate::loaded::Store;
 use crate::wal::WalMonitorEntry;
 
 use self::format_eval::{
@@ -683,10 +684,7 @@ impl DaemonBrain {
         let initial_mode = Self::initial_mode(&cfg.config);
 
         let mut brain = Self {
-            loaded: coordinator
-                .loaded
-                .as_ref()
-                .and_then(crate::loaded::Store::actor),
+            loaded: coordinator.loaded.as_ref().and_then(Store::actor),
             world,
             profile: cfg.profile,
             config: cfg.config,

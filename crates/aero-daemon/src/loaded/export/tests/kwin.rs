@@ -201,7 +201,7 @@ async fn service_dispatch_join_supersession_and_blocked_focus_fallback() {
                 );
                 break;
             }
-            assert!(outcomes.is_empty());
+            assert_eq!(outcomes, [] as [ApplyOutcome; 0]);
         }
         if scenario == "normal" {
             brain.push_platform_event(PlatformEvent::WindowCreated {
