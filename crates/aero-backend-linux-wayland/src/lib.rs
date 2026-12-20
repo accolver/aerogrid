@@ -22,6 +22,23 @@ pub mod lock_watcher;
 #[cfg(target_os = "linux")]
 pub mod sni_tray;
 
+#[cfg(target_os = "linux")]
+fn unix_bus_path(address: &zbus::Address) -> Option<std::path::PathBuf> {
+    use zbus::address::{Transport, transport::UnixSocket};
+    let Transport::Unix(unix) = address.transport() else {
+        return None;
+    };
+    match unix.path() {
+        UnixSocket::File(path) => Some(path.clone()),
+        UnixSocket::Abstract(name) => {
+            let mut path = std::ffi::OsString::from("\0");
+            path.push(name);
+            Some(path.into())
+        }
+        _ => None,
+    }
+}
+
 use aero_platform::BackendCapabilities;
 use thiserror::Error;
 
