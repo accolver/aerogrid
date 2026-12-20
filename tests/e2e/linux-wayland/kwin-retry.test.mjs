@@ -572,14 +572,19 @@ test('KWin handshake during a move fences later commands in the same poll', () =
     assert.equal(events.some(e => e.type === 'FrameApplied'), false);
 });
 
-test('KWin stale show cannot pin a user-minimized window', () => {
-    const {track, workspace, show} = minimizeFixture();
+test('KWin stale show observes a delayed user minimize without pinning the window', () => {
+    const {track, workspace, show, events} = minimizeFixture();
     const a = track('a');
     workspace.desktops = ['first', 'second'];
     a.desktops = ['second'];
+    a.delay = true;
     a.minimized = true;
     show('a');
     assert.deepEqual(a.desktops, ['second']);
+    assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true]);
+    a.minimized = false;
+    a.minimizedChanged.emit();
+    assert.deepEqual(events.filter(e => e.type === 'WindowStateChanged').map(e => e.is_minimized), [true, false]);
 });
 
 test('KWin unmaximize cannot move a retired, superseded or user-minimized window', () => {

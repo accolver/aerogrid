@@ -1048,11 +1048,18 @@ Item {
                             || (saved && saved !== targets[i].saved)) continue;
                     // Every native setter can synchronously retire this window
                     // or install a newer move or hide before returning.
-                    const current = generation => script.live && registration.live
-                        && floor === root.snapshotFloor && registration.txGen === generation
-                        && root.windowSignals[op.internal_id] === registration
-                        && root.trackedWindows[op.internal_id] === win
-                        && !root.hiddenSavedFlags[op.internal_id] && !win.deleted && !win.minimized;
+                    const current = generation => {
+                        if (!script.live || !registration.live || floor !== root.snapshotFloor
+                                || registration.txGen !== generation
+                                || root.windowSignals[op.internal_id] !== registration
+                                || root.trackedWindows[op.internal_id] !== win
+                                || root.hiddenSavedFlags[op.internal_id] || win.deleted) return false;
+                        if (!win.minimized) return true;
+                        // Publish the edge before delayed notification can
+                        // coalesce it with a restore and lose the next layout.
+                        registration.observeMinimized();
+                        return false;
+                    };
                     if (saved) {
                         root.restoreOwned(win, op.internal_id);
                     }
