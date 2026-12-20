@@ -28,19 +28,21 @@ def install(bridge, inject, drop):
                         }
                         root.evidence("show", show)
                         root.restoreOwned(win, op.internal_id);""")
-    # Drop every proof for the released generation, including later layouts.
-    # Leave native writes, observer notifications and poll acknowledgments live.
+    # Keep geometry settlement live, removing only the ownership proof from
+    # every genuine receipt for this generation (including later layouts).
     if drop:
         inject(bridge, "const events = root.pendingEvents.splice(0, 256);", """
-            const events = root.pendingEvents.splice(0, 256).filter(ev => {
-                if (ev.type !== "FrameApplied" || !ev.restored_hide) return true
-                root.evidence("drop", ev)
-                return false
-            });""")
+            const events = root.pendingEvents.splice(0, 256);
+            for (const ev of events) {
+                if (ev.type === "FrameApplied" && ev.restored_hide) {
+                    root.evidence("drop", ev)
+                    delete ev.restored_hide
+                }
+            }""")
     inject(bridge, "pushCall.call();", """
         const batch = JSON.parse(root.inFlightBatch)
         for (const ev of batch.events) {
-            if (ev.type === "FrameApplied" && ev.restored_hide)
+            if (ev.type === "FrameApplied")
                 root.evidence("send", {batch: batch.batch_seq, bridge: batch.bridge_id,
                                        epoch: batch.daemon_epoch, ev})
         }
@@ -127,21 +129,22 @@ def partial(before, manager, fixture, wal, snapshot, query, wait, children, mode
                     or not 0 < hides[uuid] == op["hide"] < op["tx_gen"]
                     for op, uuid in [(show, ids[0])] + [(h, ids[1]) for h in holds])):
             raise RuntimeError(f"wrong bridge session or owned shows: {events}")
-        sent, dropped = details("send"), details("drop")
-        if (negative and sent) or (not negative and dropped):
+        batches, dropped = details("send"), details("drop")
+        if (negative and any("restored_hide" in b["ev"] for b in batches)) or (not negative and dropped):
             raise RuntimeError("incorrect receipt injection")
-        if not (sent or dropped):
+        sent = [b for b in batches if b["ev"]["internal_id"] == ids[0] and b["ev"]["tx_gen"] == show["tx_gen"]]
+        if not sent or (negative and not dropped):
             return None
         receipt = dropped[0] if negative else sent[0]["ev"]
-        batch = None if negative else sent[0]["batch"]
+        batch = sent[0]["batch"]
         if (receipt["internal_id"] != ids[0] or receipt["tx_gen"] != show["tx_gen"]
-                or receipt["restored_hide"] != show["hide"]):
+                or receipt["restored_hide"] != show["hide"]
+                or receipt["observed_rect"] != sent[0]["ev"]["observed_rect"]):
             raise RuntimeError(f"unmatched receipt: {receipt}, {show}")
-        if not negative:
-            if sent[0]["bridge"] != bridge or sent[0]["epoch"] != epoch or batch <= floor:
-                raise RuntimeError(f"stale receipt batch: {sent[0]}")
-            if batch not in details("ack"):
-                return None
+        if sent[0]["bridge"] != bridge or sent[0]["epoch"] != epoch or batch <= floor:
+            raise RuntimeError(f"stale receipt batch: {sent[0]}")
+        if batch not in details("ack"):
+            return None
         cuts = [json.loads(line.split("AG-CUT:", 1)[1]) for line in text.splitlines() if "AG-CUT:" in line]
         required = {"live": [], "armed": ["armed"], "fired": ["armed", "fired"]}[stage]
         if len(cuts) < len(required):
@@ -157,7 +160,8 @@ def partial(before, manager, fixture, wal, snapshot, query, wait, children, mode
                 raise RuntimeError(f"unexpected timer state: {cut}")
         if cuts and "AG-FRAMES:" not in text.rsplit("AG-CUT:", 1)[1]:
             return None
-        return dict(bridge=bridge, epoch=epoch, batch=batch, receipt=receipt, held=holds[-1], cuts=cuts)
+        return dict(bridge=bridge, epoch=epoch, batch=batch, receipt=receipt,
+                    transmitted=sent[0]["ev"], held=holds[-1], cuts=cuts)
 
     with wal.open("rb") as prior:
         raw = prior.read()

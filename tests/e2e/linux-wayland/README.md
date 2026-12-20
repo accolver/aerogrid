@@ -128,7 +128,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    Fixture 0 must restore normally and send its matching `FrameApplied` in an
    accepted numbered batch. The test kills the daemon **after publication** of
    a newer WAL inode containing only fixture 1's original entry. `no-receipt`
-   drops the genuine restoration feedback before transmission and requires
+   strips only `restored_hide`, requires the geometry-only batch to be accepted, and requires
    both entries to survive a two-second observation window despite the native
    show. Neither mode interposes on rename. Both verify the disconnect timer
    restores only fixture 1 and preserves the published bytes and visible tile.
