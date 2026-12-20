@@ -1502,6 +1502,22 @@ fn delayed_ack_harness(
             trace: &aero_daemon::wal::WalPublication,
         ) -> std::io::Result<()> {
             self.disk.write_observed(doc, trace)?;
+            self.await_release(doc)
+        }
+        fn write_x11_retry(
+            &self,
+            doc: &WalDocument,
+            trace: Option<&aero_daemon::wal::WalPublication>,
+        ) -> std::io::Result<()> {
+            self.disk.write_x11_retry(doc, trace)?;
+            self.await_release(doc)
+        }
+        fn prune_wal(&self, doc: &WalDocument) -> std::io::Result<()> {
+            self.disk.prune_wal(doc)
+        }
+    }
+    impl DelayedAck {
+        fn await_release(&self, doc: &WalDocument) -> std::io::Result<()> {
             if matches!(doc.payload.wal_seq, 2 | 3) {
                 assert!(!self.panic_on_retry, "injected writer panic after rename");
                 // Rendezvous: even the detached late writer must receive its
@@ -1518,9 +1534,6 @@ fn delayed_ack_harness(
                     .map_err(std::io::Error::other)?;
             }
             Ok(())
-        }
-        fn prune_wal(&self, doc: &WalDocument) -> std::io::Result<()> {
-            self.disk.prune_wal(doc)
         }
     }
     let state = path
@@ -1554,7 +1567,14 @@ fn delayed_ack_harness(
 
 async fn collide_first_hide(h: &mut L4Harness, path: &std::path::Path) {
     let start = tokio::time::Instant::now();
-    h.spawn_window(10, 100, "Editor");
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::X11WindowCreated {
+            info: Box::new(test_window(10, 100, "Editor")),
+            lifetime: [1, 2, 3, 4],
+            at,
+        });
+    h.brain.drain_all(at);
     assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
     let first = h
         .brain
@@ -1595,6 +1615,150 @@ fn verified_journal(path: &std::path::Path) -> aero_daemon::WalDocument {
         .ok()
         .flatten()
         .unwrap_or_else(|| panic!("missing journal"))
+}
+
+fn expire_x11_attempt(h: &mut L4Harness, failures: Vec<ApplyOutcome>, seq: u64) {
+    assert!(matches!(
+        failures.as_slice(),
+        [ApplyOutcome::WalFailed {
+            kind: aero_platform::backend::WalFailure::Deadline,
+            wal_seq,
+            ..
+        }] if *wal_seq == seq
+    ));
+    let at = h.clock.advance_ms(251);
+    for outcome in failures {
+        h.brain
+            .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+    }
+    h.brain.drain_all(at);
+}
+
+#[tokio::test(start_paused = true)]
+async fn x11_retry_verifies_disk_without_republishing_or_reviving_expired_hides() {
+    for action in ["ack", "reverse", "disable", "destroy", "lock", "timeout"] {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = tmp.path().join("state/recovery.json");
+        let (mut h, mut ready) = delayed_ack_harness(&path, false);
+        collide_first_hide(&mut h, &path).await;
+        let retry = h.next_hide();
+        let mut staged = std::pin::pin!(h.coordinator.clone().execute_packet_async(retry));
+        let late = tokio::select! {
+            result = &mut staged => panic!("missing late publication: {result:?}"),
+            msg = ready.recv() => msg.unwrap_or_else(|| panic!("writer stopped")),
+        };
+        assert_eq!(verified_journal(&path), late.doc);
+        tokio::time::advance(Duration::from_millis(251)).await;
+        let failed = staged.await;
+        assert!(late.release.send(()).is_ok());
+        expire_x11_attempt(&mut h, failed, 2);
+        h.brain.drain_all(h.clock.advance_ms(500));
+        let fresh = h.next_hide();
+        assert_eq!(fresh.plan.wal_seq, 3);
+        let mut staged = std::pin::pin!(h.coordinator.clone().execute_packet_async(fresh));
+        let verified = tokio::select! {
+            result = &mut staged => panic!("missing fresh verification: {result:?}"),
+            msg = ready.recv() => msg.unwrap_or_else(|| panic!("writer stopped")),
+        };
+        assert_eq!(verified.doc.payload.wal_seq, 3);
+        assert_eq!(verified_journal(&path), late.doc);
+        assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+        assert_eq!(h.coordinator.current_recovery_entries(), []);
+        match action {
+            "reverse" => assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0),
+            "disable" => assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0),
+            "destroy" | "lock" => {
+                let at = h.clock.advance_ms(1);
+                h.brain.push_platform_event(if action == "lock" {
+                    PlatformEvent::SessionLocked { at }
+                } else {
+                    PlatformEvent::X11WindowDestroyed {
+                        handle: PlatformWindowHandle(10),
+                        lifetime: [1, 2, 3, 4],
+                        at,
+                    }
+                });
+                h.brain.drain_all(at);
+            }
+            _ => {}
+        }
+        if action == "timeout" {
+            tokio::time::advance(Duration::from_millis(251)).await;
+            let failures = staged.await;
+            assert!(verified.release.send(()).is_ok());
+            expire_x11_attempt(&mut h, failures, 3);
+            h.brain.drain_all(h.clock.advance_ms(5000));
+            assert!(h.brain.take_pending_async_plans().is_empty());
+        } else {
+            assert!(verified.release.send(()).is_ok());
+            assert_eq!(staged.await, []);
+        }
+        assert_eq!(
+            h.backend.is_hidden(PlatformWindowHandle(10)),
+            action == "ack",
+            "{action}"
+        );
+        assert_eq!(verified_journal(&path), late.doc);
+        if action != "ack" {
+            assert!(
+                h.coordinator.current_recovery_entries().is_empty(),
+                "{action}"
+            );
+        }
+        if action == "ack" {
+            assert_eq!(
+                h.coordinator.current_recovery_entries(),
+                late.doc.payload.entries
+            );
+            let window = h.run_ipc_sync(&["list-windows", "--all", "--format", "%{window-id}"]);
+            let trace = read_ack_trace(&mut h, window.stdout.trim());
+            assert!(
+                trace
+                    .lines()
+                    .any(|line| line.contains("seq=3 in_first32=true")
+                        && line.contains("reused=true")
+                        && line.contains("hide_dispatch=Some("))
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn x11_destroy_fences_waiting_ack_and_reauthorizes_surviving_sibling() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = tmp.path().join("state/recovery.json");
+    let (mut h, mut ready) = delayed_ack_harness(&path, false);
+    h.spawn_window(20, 200, "Sibling");
+    collide_first_hide(&mut h, &path).await;
+    let retry = h.next_hide();
+    assert_eq!(retry.plan.hides.len(), 2);
+    let mut staged = std::pin::pin!(h.coordinator.clone().execute_packet_async(retry));
+    let waiting = tokio::select! {
+        result = &mut staged => panic!("missing publication: {result:?}"),
+        msg = ready.recv() => msg.unwrap_or_else(|| panic!("writer stopped")),
+    };
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::X11WindowDestroyed {
+            handle: PlatformWindowHandle(10),
+            lifetime: [1, 2, 3, 4],
+            at,
+        });
+    h.brain.drain_all(at);
+    assert!(waiting.release.send(()).is_ok());
+    assert!(staged.await.is_empty());
+    assert!(h.coordinator.current_recovery_entries().is_empty());
+    assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+    assert!(!h.backend.is_hidden(PlatformWindowHandle(20)));
+    let replacement = h.next_hide();
+    assert_eq!(replacement.plan.hides.len(), 1);
+    assert_eq!(replacement.plan.hides[0].handle, PlatformWindowHandle(20));
+    assert!(replacement.plan.wal_seq > waiting.doc.payload.wal_seq);
+    assert!(h.execute(replacement).await.is_empty());
+    assert!(h.backend.is_hidden(PlatformWindowHandle(20)));
+    let entries = verified_journal(&path).payload.entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].handle, PlatformWindowHandle(20));
 }
 
 #[tokio::test(start_paused = true)]
