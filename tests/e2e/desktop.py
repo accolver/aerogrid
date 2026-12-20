@@ -156,6 +156,31 @@ def gnome_wal_lines(text):
     return lines
 
 
+def verify_collision(rows, visible_seq, delayed):
+    def attempt(seq):
+        matches = [line for line in rows if f" seq={seq} " in line]
+        if len(matches) != 1:
+            raise RuntimeError(f"expected one GNOME WAL attempt for sequence {seq}")
+        return matches[0]
+
+    for seq in (visible_seq, visible_seq + 3):
+        row = attempt(seq)
+        if not (re.search(r"renamed=Some\(\([0-9]+, true\)\)", row)
+                and '"ok")) wait=' in row and '"ack")) hide_dispatch=Some(' in row):
+            raise RuntimeError(f"missing GNOME WAL authorization for hide {seq}")
+    failed = attempt(visible_seq + 2)
+    if not ('rename=None renamed=None returned=Some(' in failed
+            and '"write_error")) wait=' in failed
+            and failed.endswith('"write_error")) hide_dispatch=None')):
+        raise RuntimeError("missing GNOME WAL collision timing evidence")
+    if delayed:
+        late = attempt(visible_seq - 1)
+        rename = re.search(r"renamed=Some\(\(([0-9]+), true\)\)", late)
+        deadline = re.search(r'verdict=Some\(\(([0-9]+), "deadline"\)\) hide_dispatch=None$', late)
+        if not (rename and deadline and int(rename[1]) > int(deadline[1]) and '"ok")) wait=' in late):
+            raise RuntimeError("expected late publication without hide after initial WAL timeout")
+
+
 def gnome_wal_snapshot(cli):
     try:
         text = subprocess.check_output([cli, "debug-windows"], timeout=1, text=True,
@@ -225,6 +250,7 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
             result["warning"] = sample("wal-warning.json", lambda data: {
                 "seq": int(data["seq"]),
                 "collision": None if data["collision"] is None else int(data["collision"]),
+                "timeout": None if data.get("timeout") is None else int(data["timeout"]),
             })
         return result
 
@@ -327,6 +353,8 @@ outer.bottom = 8
     soak = None if mac else os.environ.get("AEROGRID_WAYLAND_SOAK_SECONDS")
     timings = (not mac and not kde and budget in (None, "0")
                and os.getenv("AEROGRID_GNOME_TRACE") != "0")
+    inject = not mac and not kde and os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1"
+    delayed = inject and os.getenv("AEROGRID_GNOME_WAL_DELAY") == "1"
     try:
         if budget in ("loaded", "loaded-live"):
             from wayland_budgets import adopt, launch, measure
@@ -342,6 +370,8 @@ outer.bottom = 8
         else:
             env = os.environ.copy()
             env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
+            if inject:
+                env["LD_PRELOAD"] = str(work.parent / "collision.so")
             manager = subprocess.Popen(args, env=env)
         children.append(manager)
 
@@ -652,12 +682,20 @@ outer.bottom = 8
                 return data if data and data["seq"] > shown["seq"] else None
 
             if not kde:
+                if delayed:
+                    def timeout_confirmed():
+                        data = hidden()
+                        warning = json.loads((work / "wal-warning.json").read_text())
+                        return (data and warning["seq"] == data["seq"] and warning["timeout"] == 2
+                                and warning["collision"] is None
+                                and json.loads(wal.read_text())["wal_seq"] == 3)
+
+                    wait("initial WAL 2 timeout and native hide under WAL 3", timeout_confirmed, children)
                 set_bridge(False, children)
                 shown = wait("disable restores hidden frames", lambda: visible(False), children)
                 visible_seq = json.loads(wal.read_text())["wal_seq"]
-                inject = os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1"
                 if inject:
-                    wal.with_name(f".recovery.json.tmp.{manager.pid}.3").touch(exist_ok=False)
+                    (work / "collision.arm").touch(exist_ok=False)
                 checkpoints.update(shown_seq=shown["seq"], after_wal_seq=visible_seq)
                 set_bridge(True, children)
                 parked = wait("same daemon re-hides after bridge reload", rehidden, children)
@@ -669,22 +707,19 @@ outer.bottom = 8
                         if not data or data["seq"] <= parked["seq"]:
                             return None
                         warning = json.loads((work / "wal-warning.json").read_text())
-                        if warning.get("seq") != data["seq"] or warning.get("collision") != visible_seq + 2:
+                        if (warning.get("seq") != data["seq"] or warning.get("collision") != visible_seq + 2
+                                or warning["timeout"] is not None):
                             return None
                         return data if json.loads(wal.read_text())["wal_seq"] == visible_seq + 3 else None
 
                     parked = wait("GNOME WAL collision and fresh native re-hide without CLI probes",
                                   collision_confirmed, children)
-                    if timings:
-                        rows = gnome_wal_snapshot(cli)
-                        if not (any(f" seq={visible_seq + 2} " in row
-                                    and row.endswith('"write_error")) hide_dispatch=None')
-                                    for row in rows)
-                                and any(f" seq={visible_seq + 3} " in row
-                                        and re.search(r"renamed=Some\(\([0-9]+, true\)\)", row)
-                                        and '"ack")) hide_dispatch=Some(' in row for row in rows)):
-                            raise RuntimeError("missing GNOME WAL collision/retry timing evidence")
-                        print("PASS: GNOME WAL collision and retry timings", *rows, sep="\n")
+                    reserved, = work.glob(f".recovery.json.tmp.{manager.pid}.*")
+                    if reserved.read_bytes() != b"reserved" or (delayed and reserved.suffix != ".4"):
+                        raise RuntimeError("missing or clobbered GNOME WAL collision reservation")
+                    rows = gnome_wal_snapshot(cli)
+                    print("GNOME WAL collision and retry timings", *rows, sep="\n", flush=True)
+                    verify_collision(rows, visible_seq, delayed)
 
             switch("1")
             shown = wait("same frames, flags and native focus after unhide", visible, children)

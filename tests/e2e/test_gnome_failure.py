@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import desktop
 import gnome_gestures
@@ -81,6 +82,36 @@ class GestureFailure(unittest.TestCase):
         report = self.capture()
         self.assertEqual(report["native"], "oversize")
         self.assertEqual(report["journal"]["wal_seq"], 5)
+
+    @patch.dict("os.environ", AEROGRID_GNOME_WAL_COLLISION="1")
+    def test_collision_warning_keeps_only_sequences(self):
+        for collision, timeout in ((None, 2), (5, None)):
+            expected = dict(seq=58, collision=collision, timeout=timeout)
+            (self.work / "wal-warning.json").write_text(json.dumps(dict(expected, text="private")))
+            self.assertEqual(self.capture()["warning"], expected)
+
+    def test_collision_requires_two_authorized_hides_and_no_failed_dispatch(self):
+        def row(seq, start, verdict, dispatch):
+            failed = verdict == "write_error"
+            rename = "rename=None renamed=None" if failed else "rename=Some(4) renamed=Some((80000, true))"
+            status = "write_error" if failed else "ok"
+            end = 51000 if verdict == "deadline" else 81000
+            return (f'gnome_wal_us: plan={seq} submitted_us={start} seq={seq} queue=Some(1) locked=Some(2) '
+                    f'{rename} returned=Some((80001, "{status}")) wait=Some(3) '
+                    f'verdict=Some(({end}, "{verdict}")) hide_dispatch={dispatch}')
+
+        rows = [row(2, 0, "deadline", "None"), row(3, 160000, "ack", "Some(82000)"),
+                row(5, 500000, "write_error", "None"), row(6, 700000, "ack", "Some(82000)")]
+        desktop.verify_collision(desktop.gnome_wal_lines("\n".join(rows)), 3, True)
+        desktop.verify_collision([row(2, 0, "ack", "Some(82000)"), row(4, 500000, "write_error", "None"),
+                                  row(5, 700000, "ack", "Some(82000)")], 2, False)
+        for index, old, new in ((0, "80000", "51000"), (0, "dispatch=None", "dispatch=Some(6)"),
+                                (1, "Some(82000)", "None"), (2, "rename=None", "rename=Some(4)"),
+                                (2, "dispatch=None", "dispatch=Some(6)"), (3, "seq=6", "seq=7")):
+            bad = rows.copy()
+            bad[index] = bad[index].replace(old, new)
+            with self.subTest(index=index, old=old), self.assertRaises(RuntimeError):
+                desktop.verify_collision(bad, 3, True)
 
     def test_deadlines_after_publication_are_separate_from_frozen_evidence(self):
         rows = [

@@ -30,6 +30,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_GNOME_WAL_COLLISION=1 AEROGRID_GNOME_WAL_DELAY=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=occupied bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=pending bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -204,8 +205,15 @@ This directory provides reproducible headless verification for `aero-backend-lin
    delayed acknowledgement; a later rename does not authorize a hide.
    `hide_dispatch` means admitted, not delivered. See TDD §6.2.
 
-   The separate Ubuntu GTK collision step reserves `.recovery.json.tmp.<daemon_pid>.3`
-   before re-enabling the bridge. The observer pairs `wal-warning.json` with
+   The separate Ubuntu GTK collision step arms a private daemon-only rename
+   shim before re-enabling the bridge. At the reconnect prune, while the
+   writer is serialized, it reserves the next temporary suffix exactly once.
+   This counter advances on exclusive create attempts, independently of WAL
+   sequence numbers. With `AEROGRID_GNOME_WAL_DELAY=1` the shim injects 80 ms
+   latency on the first rename. Require a rendered WAL 2 timeout, successful
+   late publication without hide dispatch, and WAL 3 native retry. The prune
+   uses temp 3, so temp 4 must block WAL 5 and WAL 6 must authorize re-hide.
+   The observer pairs `wal-warning.json` with
    `frames.json` by sample sequence. A fresh sample must show the file-exists
    warning for the failed write and both clients hidden under the retry WAL
    before any CLI probe. The trace then checks the failed and admitted sequences

@@ -101,6 +101,9 @@ jobs:
           export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics/wal-collision"
           mkdir -p "$AEROGRID_DIAGNOSTICS"
           AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+          export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics/wal-timeout-collision"
+          mkdir -p "$AEROGRID_DIAGNOSTICS"
+          AEROGRID_GNOME_WAL_COLLISION=1 AEROGRID_GNOME_WAL_DELAY=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
       - name: Verify GNOME SIGKILL before native show and before prune publication
         if: matrix.desktop == 'gnome'
         run: |
