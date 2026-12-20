@@ -12,6 +12,12 @@ function minimizeFixture() {
     const events = [];
     const later = [];
     const workspace = {desktops: [], activeWindow: null};
+    const modalOverlay = {visible: false};
+    const calls = [];
+    const cleanup = {};
+    for (const id of ['cleanupGetCompCall', 'cleanupNamesCall', 'cleanupUnregCall', 'cleanupFinishCall']) {
+        cleanup[id] = {call() { calls.push(id); }};
+    }
     const root = {
         trackedWindows: {}, windowSignals: {}, hiddenSavedFlags: {},
         lifetime: {live: true}, pendingEvents: events, snapshotFloor: 0, latestFocusGen: 0,
@@ -21,7 +27,7 @@ function minimizeFixture() {
         root[name] = runInNewContext(`(function ${body})`, {root, KWin: {Workspace: workspace},
             Qt: {callLater: fn => later.push(fn), rect: (x, y, width, height) => ({x, y, width, height})},
             roundRect: r => root.roundRect(r),
-            modalOverlay: {visible: false}, modalFocusTimer: {stop() {}}, eventBatchTimer: {start() {}}});
+            ...cleanup, modalOverlay, modalFocusTimer: {stop() {}}, eventBatchTimer: {start() {}}});
     }
     function track(internalId) {
         let minimized = false;
@@ -52,7 +58,8 @@ function minimizeFixture() {
     const focus = (internal_id, focus_gen, hides = []) =>
         root.executeCommand({type: 'HideAndFocus', hides, focus: {internal_id, focus_gen}});
     const receipts = () => events.filter(e => e.type === 'FocusApplied').map(e => [e.internal_id, e.focus_gen]);
-    return {root, track, hide, show, events, activations, workspace, focus, later, receipts};
+    return {root, track, hide, show, events, activations, workspace, focus, later, receipts,
+        modalOverlay, cleanup, calls};
 }
 
 test('KWin reports native restoration only after visibility and saved flags read back', () => {
@@ -94,17 +101,88 @@ test('KWin remembers only the latest applied hide on the same registration', () 
         [[4, 3], [5, 3]]);
 });
 
+test('Plasma Quit cannot finish a stale restore after deactivation starts a new epoch', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const win = track('a');
+    hide('a');
+    root.daemonEpoch = 1;
+    Object.defineProperty(root, 'wmActive', {set(active) {
+        assert.equal(active, false);
+        root.daemonEpoch++;
+    }});
+    root.executeCommand({type: 'RestoreAll', token: 42});
+    assert.equal(win.minimized, true);
+    assert.equal(events.some(e => e.type === 'RestoreSummary'), false);
+});
+
+test('closing an old overlay preserves the replacement modal and cannot steal focus', () => {
+    for (const deferred of [false, true]) {
+        const {root, modalOverlay, workspace, later} = minimizeFixture();
+        root.connected = false;
+        root.pendingModalToken = 0;
+        root.preModalWindow = {};
+        const replacement = {};
+        function reconnect() {
+            root.connected = true;
+            root.preModalWindow = replacement;
+            root.modalBindings = ['new'];
+        }
+        if (!deferred) Object.defineProperty(modalOverlay, 'visible', {set: reconnect});
+        root.closeModalOverlay();
+        if (deferred) reconnect();
+        for (const fn of later) fn();
+        assert.equal(root.preModalWindow, replacement);
+        assert.deepEqual(root.modalBindings, ['new']);
+        assert.equal(workspace.activeWindow, null);
+    }
+});
+
+test('KWin disconnect cleanup stops issuing calls on a stale reply at every stage', () => {
+    for (const reset of ['connected', 'epoch', 'floor', 'destroy', 'none']) {
+        for (const stage of [0, 1, 2, 3]) {
+            const {root, cleanup, calls} = minimizeFixture();
+            root.connected = false;
+            root.daemonEpoch = 1;
+            root.startKGlobalAccelCleanup();
+            const chain = ['cleanupGetCompCall', 'cleanupNamesCall', 'cleanupUnregCall',
+                'cleanupUnregCall', 'cleanupFinishCall'];
+            for (const [i, id] of chain.entries()) {
+                assert.equal(calls[i], id);
+                if (stage === i) {
+                    if (reset === 'connected') root.connected = true;
+                    if (reset === 'epoch') root.daemonEpoch++;
+                    if (reset === 'floor') root.snapshotFloor++;
+                    if (reset === 'destroy') root.lifetime.live = false;
+                }
+                const signal = i === 2 ? 'onFailed' : 'onFinished';
+                const body = qml.split(`id: ${id}`)[1].split('\n    }')[0]
+                    .split(`${signal}: `)[1].split(/\n        on/)[0];
+                runInNewContext(`(${body})`, {root, ...cleanup})(i === 0 ? ['/component'] : [['a', 'b']]);
+                if (stage === i && reset !== 'none') {
+                    assert.equal(calls.length, i + 1, `${reset} at ${id}`);
+                    break;
+                }
+            }
+            if (reset !== 'destroy') assert.equal(root.cleanupInFlight, false);
+        }
+    }
+});
+
 test('KWin disconnect watchdog cannot clean up shortcuts or spend retries after reconnect', () => {
     const source = qml.split('id: disconnectRestoreTimer')[1].match(/onTriggered: (\{[\s\S]*?\n        \})/)[1];
-    for (const reset of ['connected', 'floor', 'epoch', 'none']) {
-        const {root, track, hide} = minimizeFixture();
+    for (const reset of ['overlay', 'connected', 'floor', 'epoch', 'none']) {
+        const {root, track, hide, modalOverlay} = minimizeFixture();
         const a = track('a');
-        hide('a');
+        const b = track('b');
+        hide('a', 'b');
         root.connected = false;
         root.daemonEpoch = 1;
         root.recoveryAttempts = 1;
         let cleanups = 0;
         root.startKGlobalAccelCleanup = () => cleanups++;
+        if (reset === 'overlay') Object.defineProperty(modalOverlay, 'visible', {
+            set() { root.connected = true; },
+        });
         a.afterWrite = () => {
             if (reset === 'connected') {
                 root.connected = true;
@@ -113,7 +191,12 @@ test('KWin disconnect watchdog cannot clean up shortcuts or spend retries after 
             else if (reset === 'floor') root.snapshotFloor++;
         };
         runInNewContext(`(() => ${source})()`, {root});
-        assert.equal(a.minimized, false);
+        assert.equal(a.minimized, reset === 'overlay', reset);
+        assert.equal(b.minimized, reset !== 'none', reset);
+        if (reset === 'connected') {
+            assert.ok(root.hiddenSavedFlags.a);
+            assert.equal(a.skipTaskbar, true);
+        }
         assert.equal(cleanups, reset === 'none' ? 1 : 0, reset);
         assert.equal(root.recoveryAttempts, reset === 'connected' ? 0 : reset === 'none' ? 2 : 1, reset);
     }
@@ -373,13 +456,18 @@ test('KWin nested user minimize during show or recovery survives subsequent rest
 
 test('KWin failed recovery restores manual access and keeps unresolved evidence through retry', () => {
     for (const fault of ['refuse', 'fail']) {
-        const {root, track, hide, events, activations} = minimizeFixture();
+        const {root, track, hide, events, activations, workspace} = minimizeFixture();
+        workspace.desktops = ['first', 'second'];
         const a = track('a'), b = track('b');
         hide('a', 'b');
         a[fault] = true;
         const saved = root.hiddenSavedFlags.a;
         for (const token of [41, 42]) {
             root.executeCommand({type: 'RestoreAll', token});
+            assert.equal(root.wmActive, false, 'Quit must release desktop pinning');
+            const next = {desktops: ['second']};
+            root.pinWindowToDesktop0(next);
+            assert.deepEqual(next.desktops, ['second']);
             assert.deepEqual(structuredClone(events.at(-1)), {
                 type: 'RestoreSummary', token, restored: token === 41 ? 1 : 0, failed: 1,
                 releases: {b: 1},
@@ -646,7 +734,7 @@ function fixture() {
         reconnectTimer: {start() { this.running = true; }},
         disconnectRestoreTimer: {start() { this.running = true; }, stop() { this.running = false; }},
         modalFocusTimer: {stop() {}}, modalOverlay: {visible: true}};
-    for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'handlePollEnvelope', 'executeCommand', 'verifiedRelease', 'queueEvent', 'affectsGrab', 'pollFailed']) {
+    for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'recoveryFence', 'handlePollEnvelope', 'executeCommand', 'verifiedRelease', 'queueEvent', 'affectsGrab', 'pollFailed']) {
         const source = qml.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n    \\}`))[0];
         root[name] = runInNewContext(`(${source})`, context);
     }

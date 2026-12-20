@@ -23,7 +23,8 @@ Item {
     property int recoveryAttempts: 0
     property double lastAckSeq: 0
     property bool connected: false
-    property bool wmActive: true
+    property var connectionToken: ({})
+    property bool wmActive: false
     property bool modalOverlayEnabled: false
     property bool pollInFlight: false
     property bool pushInFlight: false
@@ -49,6 +50,7 @@ Item {
     property string cleanupComponentPath: ""
     property var cleanupNamesQueue: []
     property bool cleanupInFlight: false
+    property var cleanupFence: null
 
     // --- D-Bus Long-Poll (`PollCommands(s) -> s`) & Batched Events (`PushEventBatch(s) -> b`) ---
 
@@ -84,6 +86,7 @@ Item {
                 return;
             }
             root.recoveryAttempts = 0;
+            if (!root.connected) root.connectionToken = {};
             root.connected = true;
             try {
                 root.handlePollEnvelope(envelope);
@@ -147,18 +150,19 @@ Item {
         method: "getComponent"
 
         onFinished: (replyArgs) => {
+            if (!root.cleanupCurrent()) return;
             if (replyArgs && replyArgs.length > 0 && replyArgs[0]) {
                 root.cleanupComponentPath = String(replyArgs[0]);
                 cleanupNamesCall.path = root.cleanupComponentPath;
                 cleanupNamesCall.arguments = [];
                 cleanupNamesCall.call();
             } else {
-                root.cleanupInFlight = false;
+                root.endCleanup();
             }
         }
 
         onFailed: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -170,6 +174,7 @@ Item {
         method: "shortcutNames"
 
         onFinished: (replyArgs) => {
+            if (!root.cleanupCurrent()) return;
             const names = (replyArgs && replyArgs.length > 0 && Array.isArray(replyArgs[0]))
                 ? replyArgs[0].slice()
                 : [];
@@ -178,7 +183,7 @@ Item {
         }
 
         onFailed: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -201,10 +206,10 @@ Item {
         method: "cleanUp"
 
         onFinished: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
         onFailed: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -222,6 +227,10 @@ Item {
         onTriggered: {
             if (!root.connected) {
                 const sameSession = root.recoveryFence();
+                root.wmActive = false;
+                if (!sameSession() || root.connected) return;
+                root.closeModalOverlay();
+                if (!sameSession() || root.connected) return;
                 root.restoreAllHiddenSync();
                 if (!sameSession() || root.connected) return;
                 root.startKGlobalAccelCleanup();
@@ -737,7 +746,12 @@ Item {
         const live = script.live;
         const floor = root.snapshotFloor;
         const epoch = root.daemonEpoch;
-        return () => root.lifetime === script && script.live === live
+        // A pending snapshot can connect without changing floor or epoch.
+        // Remember that transition even if the connection fails again.
+        const connection = root.connectionToken;
+        const disconnected = live && !root.connected;
+        return () => script.live === live && root.lifetime === script
+            && connection === root.connectionToken && (!disconnected || !root.connected)
             && floor === root.snapshotFloor && epoch === root.daemonEpoch;
     }
 
@@ -870,15 +884,34 @@ Item {
     }
 
     function startKGlobalAccelCleanup() {
-        if (root.cleanupInFlight) {
+        if (!root.lifetime.live || root.connected || root.cleanupInFlight) {
             return;
         }
+        root.cleanupFence = root.recoveryFence();
         root.cleanupInFlight = true;
         cleanupGetCompCall.arguments = ["aerospace-rs"];
         cleanupGetCompCall.call();
     }
 
+    // Keep the slot until the outstanding callback returns. A late reply
+    // must never be interpreted using a newer cleanup's fence.
+    function endCleanup() {
+        if (!root.lifetime.live) return;
+        root.cleanupNamesQueue = [];
+        root.cleanupComponentPath = "";
+        root.cleanupFence = null;
+        root.cleanupInFlight = false;
+    }
+
+    function cleanupCurrent() {
+        if (!root.lifetime.live) return false;
+        if (root.cleanupFence && root.cleanupFence()) return true;
+        root.endCleanup();
+        return false;
+    }
+
     function pumpNextUnregister() {
+        if (!root.cleanupCurrent()) return;
         if (root.cleanupNamesQueue.length > 0) {
             const nextName = root.cleanupNamesQueue.shift();
             cleanupUnregCall.arguments = ["aerospace-rs", nextName];
@@ -888,7 +921,7 @@ Item {
             cleanupFinishCall.arguments = [];
             cleanupFinishCall.call();
         } else {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -902,6 +935,10 @@ Item {
     }
 
     function closeModalOverlay() {
+        const sameSession = root.recoveryFence();
+        const prev = root.preModalWindow;
+        root.preModalWindow = null;
+        root.modalBindings = [];
         modalFocusTimer.stop();
         // Never leak `pendingModalToken` if closed before focus arrives (`R1-M4`).
         if (root.pendingModalToken !== 0) {
@@ -914,15 +951,11 @@ Item {
                 error: "KDE modal overlay closed before acquiring focus"
             });
         }
+        if (!sameSession()) return;
         modalOverlay.visible = false;
-        root.modalBindings = [];
-        const prev = root.preModalWindow;
-        root.preModalWindow = null;
-        const lifetime = root.lifetime;
-        if (prev && lifetime.live) {
-            const focusFloor = root.snapshotFloor;
+        if (prev && sameSession() && root.lifetime.live && !modalOverlay.visible) {
             Qt.callLater(() => {
-                if (lifetime.live && focusFloor === root.snapshotFloor && prev && !prev.deleted && !prev.minimized) {
+                if (sameSession() && !modalOverlay.visible && !prev.deleted && !prev.minimized) {
                     KWin.Workspace.activeWindow = prev;
                 }
             });
@@ -1432,6 +1465,8 @@ Item {
             }
             case "RestoreAll": {
                 const sameSession = root.recoveryFence();
+                root.wmActive = false;
+                if (!sameSession()) break;
                 root.closeModalOverlay();
                 if (!sameSession()) break;
                 const restored = root.restoreAllHiddenSync();

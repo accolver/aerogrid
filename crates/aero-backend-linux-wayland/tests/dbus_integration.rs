@@ -1194,6 +1194,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
 
 #[derive(Default)]
 struct MockKgaState {
+    pause_registration: Option<Arc<tokio::sync::Notify>>,
     registered_actions: Vec<String>,
     set_calls: Vec<(String, KGlobalAccelKeySeqList, u32)>,
     unregistered: Vec<(String, String)>,
@@ -1214,7 +1215,11 @@ impl MockKGlobalAccelRoot {
     }
 
     #[zbus(name = "doRegister")]
-    fn do_register(&self, action_id: Vec<String>) {
+    async fn do_register(&self, action_id: Vec<String>) {
+        let gate = self.state.lock().unwrap().pause_registration.take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         if let Some(unique) = action_id.get(1) {
             self.state
                 .lock()
@@ -1447,6 +1452,126 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
     let st = kga_state.lock().unwrap();
     assert!(st.cleanup_calls >= 1);
     assert!(st.unregistered.len() >= 2);
+}
+
+async fn serve_kglobalaccel(
+    bus: &PrivateDbus,
+    state: Arc<Mutex<MockKgaState>>,
+) -> zbus::Connection {
+    let kga = bus.connect().await;
+    kga.object_server()
+        .at(
+            KGLOBALACCEL_PATH,
+            MockKGlobalAccelRoot {
+                state: state.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    kga.object_server()
+        .at(
+            "/component/aerospace_rs",
+            MockKGlobalAccelComponent { state },
+        )
+        .await
+        .unwrap();
+    kga.request_name("org.kde.kglobalaccel").await.unwrap();
+    kga
+}
+
+#[tokio::test]
+async fn kwin_shutdown_cleans_up_after_inflight_shortcut_replay() {
+    use aero_backend_linux_wayland::kde::KWIN_BRIDGE_BUS_NAME;
+    use aero_backend_linux_wayland::protocol::KWinCommand;
+    use serde_json::json;
+
+    let bus = PrivateDbus::start().await;
+    let kwin = bus.connect().await;
+    kwin.request_name("org.kde.KWin").await.unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let state = Arc::new(Mutex::new(MockKgaState {
+        pause_registration: Some(gate.clone()),
+        ..MockKgaState::default()
+    }));
+    let _kga = serve_kglobalaccel(&bus, state.clone()).await;
+    let mut cfg = KdeBackendConfig::new(CompiledKeymap {
+        mode: "main".into(),
+        bindings: vec![CompiledBinding {
+            id: 1,
+            raw_notation: "alt-h".into(),
+            modifiers: KeyModifiers::ALT,
+            logical_key: LogicalKey("h".into()),
+            ansi_physical_key: PhysicalKey::H,
+            repeatable: true,
+        }],
+    });
+    cfg.include_system_lock_bus = false;
+    let backend = KdeBackend::start(cfg, bus.connect().await, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let proxy = Proxy::new(
+        &kwin,
+        KWIN_BRIDGE_BUS_NAME,
+        KWIN_BRIDGE_OBJECT_PATH,
+        KWIN_BRIDGE_BUS_NAME,
+    )
+    .await
+    .unwrap();
+    let poll = async |request: serde_json::Value| {
+        let response: String = proxy
+            .call("PollCommands", &(request.to_string(),))
+            .await
+            .unwrap();
+        serde_json::from_str::<KWinPollResponse>(&response).unwrap()
+    };
+    let snapshot =
+        |floor: u64| json!({"bridge_id":"fixture","batch_floor":floor,"monitors":[],"windows":[]});
+    let _ = poll(snapshot(1)).await;
+    wait_until(Duration::from_secs(2), || {
+        state.lock().unwrap().pause_registration.is_none()
+    })
+    .await;
+    // A second snapshot queues a newer registration behind the first.
+    let replay = poll(snapshot(2)).await;
+    let worker = backend.clone();
+    let mut restore = tokio::task::spawn_blocking(move || {
+        worker.restore_all_windows_blocking(&[], Duration::from_secs(3))
+    });
+    let response = poll(
+        json!({"bridge_id":"fixture","daemon_epoch":replay.daemon_epoch,
+        "last_ack_seq":replay.seq}),
+    )
+    .await;
+    assert!(matches!(
+        response.commands.as_slice(),
+        [KWinCommand::RestoreAll { .. }]
+    ));
+    // A discarded restore still requires cleanup.
+    let final_replay = poll(snapshot(3)).await;
+    // While registration owns the lock, the old 500 ms cutoff must not
+    // cancel cleanup before the caller's overall shutdown deadline.
+    let early = tokio::time::timeout(Duration::from_millis(650), &mut restore).await;
+    gate.notify_one();
+    assert!(early.is_err(), "shutdown returned before shortcut cleanup");
+    assert!(
+        final_replay.commands.iter().any(|cmd| matches!(
+            cmd,
+            KWinCommand::UpdateRuntimeConfig {
+                wm_active: false,
+                ..
+            }
+        )),
+        "same-script resnapshot reactivated the window manager"
+    );
+    assert_eq!(restore.await.unwrap().failed, 1);
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.set_calls.len(),
+        1,
+        "queued registration survived shutdown"
+    );
+    assert_eq!(st.registered_actions, Vec::<String>::new());
+    assert_eq!(st.unregistered.len(), 1);
 }
 
 struct MockSniWatcher {
