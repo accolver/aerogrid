@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from Xlib import X, XK, Xatom, display, error
@@ -23,6 +24,62 @@ from Xlib.protocol import event
 import browser
 from browser_independent import StaticDesktop
 from browser import isolate, property_snapshot
+
+
+class DocumentLifecycle(unittest.TestCase):
+    def test_direct_pages_only(self):
+        for engine, mode, name, enabled in (
+            ("chromium", "direct", "blank-A", True),
+            ("chromium", "direct", "blank-B", False),
+            ("chromium", "direct-short", "blank-A", False),
+            ("chromium", "single", "blank-A", False),
+            ("firefox", "direct", "blank-A", False),
+        ):
+            with self.subTest(engine=engine, mode=mode, name=name), \
+                    tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                profile = Path(directory) / name
+                args = SimpleNamespace(browser=engine, merge_source=mode, binary="/bin/true")
+                child = browser.launch(stack, args, profile)
+                self.assertEqual(child.wait(timeout=3), 0)
+                self.assertEqual("--enable-logging=stderr" in child.args, enabled)
+                for page in profile.glob("*.html"):
+                    self.assertEqual("requestAnimationFrame" in page.read_text(), enabled)
+
+    def test_private_report(self):
+        output = io.StringIO()
+        with redirect_stdout(output), ExitStack() as stack:
+            writer, tag = browser.lifecycle_channel(stack)
+            for message in ("original frame1 32", "merge visible 56", "merge private 9",
+                            "merge frame2 -3", "merge focus 9999999", "merge blur 2 private"):
+                writer.write(f'[1:INFO:CONSOLE(3)] "{tag} {message}", source: private (3)\n'.encode())
+            writer.write(b'private\n[1:INFO:CONSOLE:3] "wrong merge hidden 8", source: private\n')
+            writer.write(f'[1:INFO:CONSOLE:3] "{tag} merge pagehide 4"'.encode())
+        self.assertEqual(json.loads(output.getvalue().removeprefix("document lifecycle ")),
+                         dict(status="sampled", events=[["original", "frame1", 32],
+                                                        ["merge", "visible", 56]]))
+
+    def test_bounded_teardown(self):
+        output = io.StringIO()
+        with self.assertRaisesRegex(RuntimeError, "selection failed"), \
+                redirect_stdout(output), ExitStack() as stack:
+            writer, tag = browser.lifecycle_channel(stack)
+            writer.write(f'[1:INFO:CONSOLE:3] "{tag} merge start 1", source: private\n'.encode())
+            writer.write(b"x" * 300000)
+            with self.assertRaises(OSError):
+                writer.write(b"x")
+            raise RuntimeError("selection failed")
+        self.assertTrue(writer.closed)
+        self.assertEqual(json.loads(output.getvalue().removeprefix("document lifecycle ")),
+                         dict(status="capped", events=[["merge", "start", 1]]))
+
+    def test_event_limit(self):
+        output = io.StringIO()
+        with redirect_stdout(output), ExitStack() as stack:
+            writer, tag = browser.lifecycle_channel(stack)
+            for ms in range(65):
+                writer.write(f'[1:INFO:CONSOLE:3] "{tag} original focus {ms}", source: private\n'.encode())
+        self.assertEqual(json.loads(output.getvalue().removeprefix("document lifecycle ")),
+                         dict(status="capped", events=[["original", "focus", ms] for ms in range(64)]))
 
 
 class IndependentDesktop(unittest.TestCase):

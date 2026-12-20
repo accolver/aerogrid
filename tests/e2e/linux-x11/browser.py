@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack, suppress
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -161,8 +162,73 @@ def chromium_flags(profile, mode):
     return flags
 
 
+def lifecycle_channel(stack):
+    # Anonymous, fixed-capacity stderr for A only. No pipe backpressure,
+    # persistent file, reader thread or dependence on EOF from helpers.
+    limit = 256 * 1024
+    fd = os.memfd_create("fixture", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    writer = stack.enter_context(os.fdopen(fd, "wb", buffering=0))
+    os.ftruncate(fd, limit)
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK)
+    tag = secrets.token_hex(16)
+    record = re.compile(
+        rb'\[[^]\n]{1,128}:CONSOLE(?:\([0-9]+\)|:[0-9]+)\] "' + tag.encode()
+        + rb' (original|merge) (start|frame1|frame2|visible|hidden|focus|blur|pagehide)'
+          rb' ([0-9]{1,6})", source: [^\n]{1,1024}')
+
+    def report():
+        # Registered before start(): stop Chrome first, then take one bounded
+        # snapshot. Never echo raw stderr, even on a malformed or partial line.
+        events = []
+        full = False
+        with suppress(OSError):
+            size = writer.tell()
+            full = size >= limit
+            data = os.pread(fd, min(size, limit), 0)
+            for line in data.split(b"\n")[:-1]:
+                if match := record.fullmatch(line):
+                    events.append([match[1].decode(), match[2].decode(), int(match[3])])
+                    if len(events) == 64:
+                        full = True
+                        break
+        with suppress(OSError, ValueError):
+            status = "capped" if full else "sampled" if events else "unavailable"
+            print("document lifecycle", json.dumps(dict(status=status, events=events),
+                                                   separators=(",", ":")))
+
+    stack.callback(report)
+    return writer, tag
+
+
+def lifecycle_script(tag, role):
+    # Times are relative to each document, including each separate merge load.
+    return f"""<script>
+(() => {{
+  let remaining = 24;
+  const record = event => {{
+    if (remaining > 0) {{
+      --remaining;
+      console.log('{tag} {role} ' + event + ' ' + Math.round(performance.now()));
+    }}
+  }};
+  const visibility = () => record(document.hidden ? 'hidden' : 'visible');
+  record('start');
+  visibility();
+  record(document.hasFocus() ? 'focus' : 'blur');
+  document.addEventListener('visibilitychange', visibility);
+  for (const event of ['focus', 'blur', 'pagehide'])
+    window.addEventListener(event, () => record(event));
+  requestAnimationFrame(() => {{
+    record('frame1');
+    requestAnimationFrame(() => record('frame2'));
+  }});
+}})();
+</script>"""
+
+
 def launch(stack, args, profile):
     profile.mkdir()
+    stderr = None
     page = profile / "blank.html"
     content = f"<!doctype html><title>{profile.name}</title>"
     if profile.name == "cold":
@@ -190,6 +256,10 @@ addEventListener('keydown', e => {
   if (e.isTrusted && e.key === 'r') document.title = original;
 });
 </script>"""
+        if args.browser == "chromium" and args.merge_source == "direct":
+            stderr, tag = lifecycle_channel(stack)
+            content += lifecycle_script(tag, "original")
+            document += lifecycle_script(tag, "merge")
         (profile / "merge.html").write_text(document)
     page.write_text(content)
     if args.browser == "firefox":
@@ -209,6 +279,9 @@ addEventListener('keydown', e => {
         flags = ["--no-remote", "--profile", profile]
     else:
         flags = chromium_flags(profile, args.merge_source)
+    if stderr is not None:
+        flags.append("--enable-logging=stderr")
+        return start(stack, args.binary, *flags, page.as_uri(), stderr=stderr, stdout=sp.DEVNULL)
     return start(stack, args.binary, *flags, page.as_uri())
 
 
