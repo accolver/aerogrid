@@ -645,11 +645,20 @@ Item {
             if (win.deleted) {
                 return;
             }
+            const frame = win.frameGeometry;
+            const stage = registration.stage;
+            // Only the synchronous echo of our exact intermediate write.
+            // Adjustments and callbacks from nested attempts are real evidence.
+            if (stage && registration.attempt === stage.attempt && stage.current()
+                    && frame.x === stage.rect.x && frame.y === stage.rect.y
+                    && frame.width === stage.rect.width && frame.height === stage.rect.height) {
+                return;
+            }
             root.queueEvent({
                 type: "WindowGeometryObserved",
                 internal_id: id,
                 tx_gen: registration.txGen,
-                rect: root.roundRect(win.frameGeometry),
+                rect: root.roundRect(frame),
                 left_mouse_down: Boolean(win.move || win.resize)
             });
         });
@@ -731,10 +740,11 @@ Item {
         }
     }
 
-    function releaseHide(win, id, retainOwnership) {
+    function releaseHide(win, id, retainOwnership, guard) {
         const saved = root.hiddenSavedFlags[id];
         const registration = root.windowSignals[id];
         const generation = registration && registration.txGen;
+        const attempt = registration && registration.attempt;
         if (!saved || !win || root.trackedWindows[id] !== win || win.deleted) {
             return false;
         }
@@ -747,29 +757,33 @@ Item {
         // Only retained ownership can be reused by a newer hide. A newer
         // show by itself must not interrupt release of the remaining flags.
         const current = () => (!registration || (registration.live
-                && (!retainOwnership || registration.txGen === generation)))
+                && (!retainOwnership || (registration.txGen === generation && registration.attempt === attempt))))
             && root.trackedWindows[id] === win && !win.deleted
-            && root.hiddenSavedFlags[id] === (retainOwnership ? saved : undefined);
+            && root.hiddenSavedFlags[id] === (retainOwnership ? saved : undefined)
+            && (!guard || (guard() && !win.minimized));
         try {
-            win.skipTaskbar = saved.skipTaskbar;
             if (!current()) return false;
-            win.skipSwitcher = saved.skipSwitcher;
+            if (win.skipTaskbar !== saved.skipTaskbar) win.skipTaskbar = saved.skipTaskbar;
             if (!current()) return false;
-            win.skipPager = saved.skipPager;
+            if (win.skipSwitcher !== saved.skipSwitcher) win.skipSwitcher = saved.skipSwitcher;
+            if (!current()) return false;
+            if (win.skipPager !== saved.skipPager) win.skipPager = saved.skipPager;
             return current();
         } finally {
             if (registration && registration.releasing === saved) registration.releasing = null;
         }
     }
 
-    function restoreOwned(win, id) {
+    function restoreOwned(win, id, guard) {
         // An external unminimize may precede delivery of its notification.
         const registration = root.windowSignals[id];
         const generation = registration && registration.txGen;
+        const attempt = registration && registration.attempt;
         const saved = root.hiddenSavedFlags[id];
-        const owns = () => (!registration || (registration.live && registration.txGen === generation))
+        const owns = () => (!registration || (registration.live && registration.txGen === generation
+                && registration.attempt === attempt))
             && root.windowSignals[id] === registration && root.trackedWindows[id] === win
-            && saved && root.hiddenSavedFlags[id] === saved;
+            && saved && root.hiddenSavedFlags[id] === saved && (!guard || guard());
         if (registration && registration.observeMinimized) {
             registration.observeMinimized();
         }
@@ -781,6 +795,7 @@ Item {
                 root.setOwnedMinimized(win, id, false);
             }
         } catch (err) {
+            if (guard) throw err;
             console.warn("AeroGrid unminimize failed", id, err);
         }
         if (!owns()) return false;
@@ -791,7 +806,17 @@ Item {
             }
             return false;
         }
-        return root.releaseHide(win, id);
+        if (!guard) return root.releaseHide(win, id);
+        // Keep the original flags recoverable across interruption. A nested
+        // show or RestoreAll can finish the release under its own authority.
+        if (!root.releaseHide(win, id, true, guard) || !owns()) {
+            // A delayed user minimize during a skip setter must relinquish
+            // ownership before a snapshot or recovery sees a bridge hide.
+            if (owns() && win.minimized && !registration.minimized) registration.observeMinimized();
+            return false;
+        }
+        delete root.hiddenSavedFlags[id];
+        return true;
     }
 
     function restoreAllHiddenSync() {
@@ -803,9 +828,11 @@ Item {
             const win = root.trackedWindows[id];
             const registration = root.windowSignals[id];
             const generation = registration && registration.txGen;
+            const attempt = registration && registration.attempt;
             const saved = root.hiddenSavedFlags[id];
             const current = () => root.windowSignals[id] === registration
-                && (!registration || (registration.live && registration.txGen === generation))
+                && (!registration || (registration.live && registration.txGen === generation
+                    && registration.attempt === attempt))
                 && root.hiddenSavedFlags[id] === saved && root.trackedWindows[id] === win
                 && win && !win.deleted;
             return { id: id, win: win, current: current };
@@ -1032,93 +1059,160 @@ Item {
         }
     }
 
+    function outputForFrame(rect) {
+        // screenAt can return the nearest output even in a gap. Require
+        // independent, unique half-open containment in live logical geometry.
+        const valid = r => r && Number.isFinite(r.x) && Number.isFinite(r.y)
+            && Number.isFinite(r.width) && Number.isFinite(r.height) && r.width > 0 && r.height > 0;
+        if (!valid(rect)) return null;
+        const x = rect.x + rect.width / 2;
+        const y = rect.y + rect.height / 2;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+        try {
+            const screens = KWin.Workspace.screens;
+            let hit = null;
+            for (const screen of screens) {
+                const g = screen && screen.geometry;
+                if (!valid(g)) return null;
+                if (g.x <= x && x < g.x + g.width && g.y <= y && y < g.y + g.height) {
+                    if (hit) return null;
+                    hit = screen;
+                }
+            }
+            return hit && KWin.Workspace.screenAt(Qt.point(x, y)) === hit ? hit : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function crossOutputStage(frame, target) {
+        // KWin can wait for a resize commit while GTK waits for a frame on
+        // the idle destination (#242). Move there at the exact old size first.
+        // Even a delayed provisional readback must exceed the tracker's
+        // largest tolerance (2 logical pixels + up to 16 for XWayland).
+        if ((frame.x === target.x && frame.y === target.y)
+                || Math.max(Math.abs(Math.round(frame.width) - Math.round(target.width)),
+                            Math.abs(Math.round(frame.height) - Math.round(target.height))) <= 18) {
+            return null;
+        }
+        const source = root.outputForFrame(frame);
+        const destination = root.outputForFrame(target);
+        if (!source || !destination || source === destination) return null;
+        const rect = Qt.rect(target.x + (target.width - frame.width) / 2,
+                             target.y + (target.height - frame.height) / 2,
+                             frame.width, frame.height);
+        if ((rect.x === frame.x && rect.y === frame.y)
+                || root.outputForFrame(rect) !== destination) return null;
+        return { source, destination, rect };
+    }
+
+    function applyShowMove(op, captured, batchLive) {
+        const id = op.internal_id;
+        const { win, registration, previous } = captured;
+        if (root.trackedWindows[id] !== win || root.windowSignals[id] !== registration) return;
+        if (!win || win.deleted) {
+            root.queueEvent({ type: "WindowGone", internal_id: id, tx_gen: op.tx_gen });
+            return;
+        }
+        const saved = root.hiddenSavedFlags[id];
+        if (!registration || !registration.live || previous > op.tx_gen
+                || registration.txGen !== previous || registration.attempt !== captured.attempt
+                || (saved && saved !== captured.saved)) return;
+
+        const move = !op.is_native_fullscreen && win.moveable;
+        const resize = move && win.resizeable;
+        if (!batchLive() || (move && (win.fullScreen || win.move || win.resize))) return;
+        // Only accepted operations supersede the caller, even on same-gen replay.
+        const attempt = {};
+        registration.attempt = attempt;
+        const live = generation => batchLive() && registration.live
+            && registration.attempt === attempt && registration.txGen === generation
+            && root.windowSignals[id] === registration && root.trackedWindows[id] === win
+            && !win.deleted
+            && (!move || (win.moveable && !win.fullScreen && !win.move && !win.resize))
+            && (!resize || win.resizeable);
+        const authorized = generation => live(generation) && !root.hiddenSavedFlags[id];
+        const current = generation => {
+            if (!authorized(generation)) return false;
+            if (!win.minimized) return true;
+            // Publish even a delayed user minimize before a restore can coalesce it.
+            registration.observeMinimized();
+            return false;
+        };
+        if (!live(previous)) return;
+        if (saved) root.restoreOwned(win, id, () => live(previous));
+        if (!current(previous)) return;
+        root.pinWindowToDesktop0(win);
+        if (!current(previous)) return;
+        if (resize) {
+            win.tile = null;
+            if (!current(previous)) return;
+            win.setMaximize(false, false);
+            if (!current(previous)) return;
+        }
+        if (move) {
+            const r = op.target_rect;
+            const old = win.frameGeometry;
+            const frame = Qt.rect(old.x, old.y, old.width, old.height);
+            const size = resize ? r : frame;
+            const target = Qt.rect(Math.round(r.x), Math.round(r.y),
+                                   Math.round(size.width), Math.round(size.height));
+            const stage = resize && root.crossOutputStage(frame, target);
+            if (!current(previous)) return;
+            registration.txGen = op.tx_gen;
+            if (stage) {
+                const marker = { attempt, rect: stage.rect,
+                    current: () => authorized(op.tx_gen) && !win.minimized };
+                registration.stage = marker;
+                try {
+                    win.frameGeometry = stage.rect;
+                } finally {
+                    if (registration.stage === marker) registration.stage = null;
+                }
+                if (!current(op.tx_gen) || root.outputForFrame(frame) !== stage.source
+                        || root.outputForFrame(stage.rect) !== stage.destination
+                        || root.outputForFrame(target) !== stage.destination
+                        || !current(op.tx_gen)) return;
+            }
+            win.frameGeometry = target;
+        } else {
+            registration.txGen = op.tx_gen;
+        }
+        if (!current(op.tx_gen)) return;
+        const observed = root.roundRect(win.frameGeometry);
+        if (current(op.tx_gen)) {
+            root.queueEvent({ type: "FrameApplied", internal_id: id,
+                              tx_gen: op.tx_gen, observed_rect: observed });
+        }
+    }
+
     function executeCommand(cmd) {
         switch (cmd.type) {
             case "ShowAndMove": {
                 const script = root.lifetime;
                 const floor = root.snapshotFloor;
+                const fence = root.focusFence;
+                const batchLive = () => script.live && root.lifetime === script
+                    && floor === root.snapshotFloor && fence === root.focusFence && root.wmActive;
                 const ops = Array.isArray(cmd.ops) ? cmd.ops : [];
                 // A setter on an earlier client can supersede a later sibling.
                 const targets = ops.map(op => {
                     const registration = root.windowSignals[op.internal_id];
                     return {
                         registration,
+                        win: root.trackedWindows[op.internal_id],
+                        attempt: registration && registration.attempt,
                         previous: registration && registration.txGen,
                         saved: root.hiddenSavedFlags[op.internal_id]
                     };
                 });
                 for (let i = 0; i < ops.length; i++) {
-                    if (!script.live || floor !== root.snapshotFloor) break;
-                    const op = ops[i];
-                    const win = root.trackedWindows[op.internal_id];
-                    if (!win || win.deleted) {
-                        root.queueEvent({
-                            type: "WindowGone",
-                            internal_id: op.internal_id,
-                            tx_gen: op.tx_gen
-                        });
-                        continue;
+                    if (!batchLive()) break;
+                    try {
+                        root.applyShowMove(ops[i], targets[i], batchLive);
+                    } catch (err) {
+                        console.warn("AeroGrid frame write failed", ops[i].internal_id, err);
                     }
-                    const registration = targets[i].registration;
-                    const previous = targets[i].previous;
-                    // An earlier command in this reply may already have
-                    // triggered a newer transaction. Handshake resets txGen.
-                    if (previous > op.tx_gen) continue;
-                    // External activation may release the original hide; only
-                    // a successor's ownership must prevent this show.
-                    const saved = root.hiddenSavedFlags[op.internal_id];
-                    if (!registration || !registration.live || registration.txGen !== previous
-                            || root.windowSignals[op.internal_id] !== registration
-                            || (saved && saved !== targets[i].saved)) continue;
-                    // Every native setter can synchronously retire this window
-                    // or install a newer move or hide before returning.
-                    const current = generation => {
-                        if (!script.live || !registration.live || floor !== root.snapshotFloor
-                                || registration.txGen !== generation
-                                || root.windowSignals[op.internal_id] !== registration
-                                || root.trackedWindows[op.internal_id] !== win
-                                || root.hiddenSavedFlags[op.internal_id] || win.deleted) return false;
-                        if (!win.minimized) return true;
-                        // Publish the edge before delayed notification can
-                        // coalesce it with a restore and lose the next layout.
-                        registration.observeMinimized();
-                        return false;
-                    };
-                    if (saved) {
-                        root.restoreOwned(win, op.internal_id);
-                    }
-                    if (!current(previous)) continue;
-                    root.pinWindowToDesktop0(win);
-                    if (!current(previous)) continue;
-                    // Fullscreen unhide never writes geometry or maximize (`R2-H2`).
-                    const move = !op.is_native_fullscreen && win.moveable;
-                    const resize = move && win.resizeable;
-                    if (resize) {
-                        // Clear KWin quick-tile AND maximize BEFORE writing `frameGeometry` (`R1-C7`).
-                        win.tile = null;
-                        if (!current(previous)) continue;
-                        win.setMaximize(false, false);
-                        if (!current(previous)) continue;
-                    }
-                    // Only the frame write, not unmaximize, carries the new generation.
-                    registration.txGen = op.tx_gen;
-                    if (move) {
-                        const r = op.target_rect;
-                        const size = resize ? r : win.frameGeometry;
-                        win.frameGeometry = Qt.rect(
-                            Math.round(r.x),
-                            Math.round(r.y),
-                            Math.round(size.width),
-                            Math.round(size.height)
-                        );
-                        if (!current(op.tx_gen)) continue;
-                    }
-                    root.queueEvent({
-                        type: "FrameApplied",
-                        internal_id: op.internal_id,
-                        tx_gen: op.tx_gen,
-                        observed_rect: root.roundRect(win.frameGeometry)
-                    });
                 }
                 break;
             }
@@ -1150,8 +1244,10 @@ Item {
                     }
                     const registration = root.windowSignals[h.internal_id];
                     // Even a native minimize supersedes the previous move.
+                    const attempt = {};
+                    registration.attempt = attempt;
                     registration.txGen = h.tx_gen;
-                    if (root.hiddenSavedFlags[h.internal_id] && !win.minimized) {
+                    if (root.hiddenSavedFlags[h.internal_id] && !win.minimized && registration.minimized) {
                         // An external restore raced a repeated hide.
                         registration.observeMinimized();
                         continue;
@@ -1181,6 +1277,7 @@ Item {
                     // Native setters may synchronously release or replace the hide.
                     // The final minimized bit alone cannot prove ownership.
                     const ownsHide = () => lifetime.live && registration.live
+                        && registration.attempt === attempt
                         && registration.txGen === h.tx_gen
                         && root.hiddenSavedFlags[h.internal_id] === saved
                         && !win.deleted;
