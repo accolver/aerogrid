@@ -1,6 +1,7 @@
 """Opt-in #96 Chrome comparison. No WM, redirect, passive grab or move handler."""
 
 import argparse
+from collections import Counter
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -77,19 +78,43 @@ class StaticDesktop:
                                   32, [w.id])
         self.x.sync()
 
+    def settle(self, windows, focus, frame, focused):
+        # XSync alone cannot drain another client's pending ConfigureWindow
+        # requests. Only correct drift during setup, never during drag-back.
+        width = 1920 // len(windows)
+        expected = [(i * width, 0, width, 1080) for i in range(len(windows))]
+        corrections = 0
+
+        def stable():
+            nonlocal corrections
+            observed = list(map(frame, windows))
+            if observed == expected and focused(focus):
+                return True
+            if corrections < 3:
+                print("independent setup correction", observed)
+            corrections += 1
+            self.place(windows, focus)
+            return False
+
+        browser.wait("stable independent setup", stable, samples=3, timeout=2)
+        print("setup corrections", corrections)
+
     def outcome(self, tab, sx, sy):
         move = self.x.intern_atom("_NET_WM_MOVERESIZE")
         results = []
+        counts = Counter()
 
         def probe():
             self.x.sync()
             for _ in range(self.x.pending_events()):
                 event = self.x.next_event()
+                if getattr(event, "window", None) == tab:
+                    counts[type(event).__name__] += 1
                 if event.type == X.ClientMessage and event.client_type == move:
                     data = list(event.data[1])
                     print("independent WM moveresize", event.window.id, data)
                     if (event.window != tab or event.data[0] != 32 or data[2] != 8 or data[3] not in (0, 1)
-                            or not sx - 24 <= data[0] < sx or data[1] != sy):
+                            or not sx - 24 <= data[0] <= sx or data[1] != sy):
                         raise RuntimeError("unexpected move request")
                     results.append("move")
                 elif event.type == X.DestroyNotify and event.window == tab:
@@ -98,8 +123,11 @@ class StaticDesktop:
                 raise RuntimeError("ambiguous drag outcome")
             return results[0] if results else None
 
-        return browser.wait("source move request or destruction (otherwise inconclusive)",
-                            probe, samples=3)
+        try:
+            return browser.wait("source move request or destruction (otherwise inconclusive)",
+                                probe, samples=3)
+        finally:
+            print("independent source events", tab.id, dict(counts))
 
 
 if __name__ == "__main__":

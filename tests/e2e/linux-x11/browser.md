@@ -338,7 +338,9 @@ frame policy, minimal EWMH hints (including `_NET_WM_MOVERESIZE`), normal
 `SubstructureRedirect`, grabs input or implements a move. It explicitly sets
 geometry and focus during setup, including when the real detached document
 appears during extraction. Chrome can move the source while held; the
-fixture corrects position before release, then requires the stable A/B/source
+fixture checks geometry and focus for three consecutive samples before
+release, correcting setup drift for up to two seconds. This extends the
+extraction hold. After release it requires the stable A/B/source
 layout at x=0/640/1280, each 640×1080, and actual X input focus on the source.
 Both genuine detach cycles, document tokens and drag-back schedules use the
 same driver as the managed tests. Release times start at the X sync reply.
@@ -354,7 +356,9 @@ events fail the diagnostic. Read `independent result` lines, not just job status
 
 Direction 8 here demonstrates a native request without AeroGrid, not a swap,
 Chrome's internal hit-test result or a guarantee of identical timing. There is
-no WM accepting the request, and placement, focus, stacking and configuration
+no WM grabbing the pointer after a move request, so later motion and release
+can reach Chrome. Duplicate requests and cancellations are inconclusive,
+even after a valid initial request. Placement, focus, stacking and configuration
 timing can differ. A negative result cannot rule out an interaction with a WM.
 These probes never count as managed merges, focus restoration or recovery.
 

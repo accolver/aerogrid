@@ -40,7 +40,7 @@ jobs:
       - name: Require caption and document controls before comparing early gestures
         run: |
           probe() {
-            timeout -k 10s 150s /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_independent.py \
+            timeout -s INT -k 20s 150s /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_independent.py \
               /opt/google/chrome/chrome "$1"
           }
           probe caption

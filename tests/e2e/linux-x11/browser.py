@@ -531,7 +531,9 @@ alt-shift-2 = 'move-node-to-workspace 2'
         candidate = wait(f"{label} first managed client", lambda: running() and discover(owned),
                          timeout=45)
         if fixture:
-            fixture.place([candidate] if label == "blank-A" else [a, candidate], candidate)
+            windows = [candidate] if label == "blank-A" else [a, candidate]
+            fixture.place(windows, candidate)
+            fixture.settle(windows, candidate, frame, focused)
         print("launch to adoption seconds", round(time.monotonic() - started, 3))
         ready_title = b"fixture-rendered" if label == "cold" else label.encode()
         window = wait(label, lambda: running() and discover(
@@ -545,7 +547,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
         return child, window
 
     full = (0, 0, 1920, 1080)
-    wait("WM ready", lambda: prop(root, "_NET_SUPPORTING_WM_CHECK"))
+    wait("fixture ready" if fixture else "WM ready", lambda: prop(root, "_NET_SUPPORTING_WM_CHECK"))
     if args.adoption_only:
         child, window = open_window("cold")
 
@@ -721,14 +723,10 @@ alt-shift-2 = 'move-node-to-workspace 2'
                             print("independent held source before placement", source.id, frame(source))
                             fixture.place([a, b, source], source)
             if fixture:
-                if not source or frame(source)[2:] != (640, 1080):
-                    raise RuntimeError("no correctly sized detached source before release")
-                # Without redirection Chrome can move its window during extraction.
-                # Correct position while still held, never resize after release.
-                if frame(source)[:2] != (1280, 0):
-                    fixture.place([a, b, source], source)
-                if frame(source) != (1280, 0, 640, 1080):
-                    raise RuntimeError("independent source moved before release")
+                if not source:
+                    raise RuntimeError("no detached source before release")
+                fixture.settle([a, b, source], source, frame, focused)
+                pointer_at(px, py + 576, held=True)
         finally:
             xtest.fake_input(x, X.ButtonRelease, 1)
             x.sync()
@@ -919,7 +917,7 @@ alt-shift-2 = 'move-node-to-workspace 2'
         def original():
             return original_pair() and title(b) == control_title and b"blank-A" in title(a)
 
-        if fixture:
+        def independent_move():
             outcome = fixture.outcome(tab, *start_point)
             root.change_attributes(event_mask=0)
             if outcome == "move":
@@ -931,15 +929,18 @@ alt-shift-2 = 'move-node-to-workspace 2'
                 if args.mode == "late-press":
                     raise RuntimeError("late document-transfer control requested a move")
                 print("independent result", args.mode, "native move, document stayed on source")
-                return
+                return True
             if caption:
                 raise RuntimeError("caption control did not request a move")
             # Prove transfer before the fixture changes focus or restores the split.
             wait("unassisted document transfer", lambda: same_clients() and set(clients()) == {a, b}
                  and title(a) == nonce and title(b) == control_title, samples=3)
             fixture.place([a, b], a)
+            return False
 
         try:
+            if fixture and independent_move():
+                return
             if multi:
                 close_spare(tab, spare, source_alive, nonce, control_title, tiles)
             wait("merged tab focused on original A, split restored", merged, samples=4)

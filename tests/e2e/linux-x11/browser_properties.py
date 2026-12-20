@@ -51,18 +51,36 @@ class IndependentDesktop(unittest.TestCase):
             self.assertEqual([(w.get_geometry().x, w.get_geometry().width,
                                w.get_geometry().height) for w in windows],
                              [(0, 640, 1080), (640, 640, 1080), (1280, 640, 1080)])
+            # Simulate a client's configure reaching X after the initial placement.
+            windows[2].configure(x=419, y=597)
+            windows[0].set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+            client.sync()
+
+            def frame(w):
+                bounds = w.get_geometry()
+                return bounds.x, bounds.y, bounds.width, bounds.height
+
+            desktop.settle([a, b, tab], tab, frame, lambda w: x.get_input_focus().focus == w)
+            self.assertEqual(frame(windows[2]), (1280, 0, 640, 1080))
+            self.assertEqual(client.get_input_focus().focus, windows[2])
             x.screen().root.change_attributes(event_mask=X.SubstructureNotifyMask)
             x.sync()
 
-            def request(w, direction):
+            def request(w, direction, px=1422, button=0):
                 root.send_event(event.ClientMessage(window=w, client_type=atom("_NET_WM_MOVERESIZE"),
-                                                    data=(32, [1422, 21, direction, 0, 0])),
+                                                    data=(32, [px, 21, direction, button, 0])),
                                 event_mask=X.SubstructureNotifyMask | X.SubstructureRedirectMask)
                 client.sync()
 
             request(windows[2], 8)
             self.assertEqual(desktop.outcome(tab, 1430, 21), "move")
             self.assertEqual(windows[2].get_geometry().x, 1280)
+            request(windows[2], 8, px=1430, button=1)
+            self.assertEqual(desktop.outcome(tab, 1430, 21), "move")
+            for px, button in ((1405, 0), (1422, 2)):
+                request(windows[2], 8, px=px, button=button)
+                with self.assertRaises(RuntimeError):
+                    desktop.outcome(tab, 1430, 21)
             request(windows[1], 8)
             with self.assertRaises(RuntimeError):
                 desktop.outcome(tab, 1430, 21)
@@ -72,9 +90,18 @@ class IndependentDesktop(unittest.TestCase):
             windows[2].destroy()
             client.sync()
             self.assertEqual(desktop.outcome(tab, 1430, 21), "destroy")
+            windows[0].change_property(atom("_GTK_FRAME_EXTENTS"), Xatom.CARDINAL, 32,
+                                       [3, 4, 5, 6])
+            client.sync()
             desktop.place([a, b], a)
+            self.assertEqual(frame(windows[0]), (-3, -5, 967, 1091))
             self.assertEqual(windows[1].get_geometry().x, 960)
             self.assertEqual(client.get_input_focus().focus, windows[0])
+            request(windows[1], 8)
+            windows[1].destroy()
+            client.sync()
+            with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                desktop.outcome(b, 1430, 21)
 
 
 class MergeTiming(unittest.TestCase):
