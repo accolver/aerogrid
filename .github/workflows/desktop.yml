@@ -37,7 +37,8 @@ jobs:
         run: bash tests/e2e/macos/wal_enospc.sh
   wayland:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Six private KWin sessions (120s each plus kill grace) and both builds.
+    timeout-minutes: ${{ matrix.desktop == 'kde' && 20 || 15 }}
     strategy:
       fail-fast: false
       matrix:
@@ -78,6 +79,12 @@ jobs:
           bash tests/e2e/linux-wayland/run-compositor.sh gnome
           AEROGRID_GESTURES=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
           AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
+      - name: Verify GNOME modal shortcuts after bridge replacement
+        if: matrix.desktop == 'gnome'
+        run: |
+          export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics/modal"
+          mkdir -p "$AEROGRID_DIAGNOSTICS"
+          AEROGRID_MODAL=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
       - name: Check KWin failure evidence against recorded observer data
         if: matrix.desktop == 'kde'
         run: python3 -B tests/e2e/test_kwin_failure.py
