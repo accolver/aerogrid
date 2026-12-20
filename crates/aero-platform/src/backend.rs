@@ -396,6 +396,14 @@ impl RepeatPermit {
     }
 }
 
+/// Authenticated GNOME stream identity and positive workspace-hide evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GnomeSnapshot {
+    pub epoch: u64,
+    pub owned: std::collections::BTreeSet<PlatformWindowHandle>,
+    pub ambiguous: std::collections::BTreeSet<PlatformWindowHandle>,
+}
+
 /// Normalized platform events fed into the Brain actor's Causal & Coalesced queues (TDD.md §6.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlatformEvent {
@@ -433,6 +441,8 @@ pub enum PlatformEvent {
     /// newly opened windows, and clears `hidden_handles`/`GeometryEchoFsm` to re-hide inactive
     /// workspaces cleanly without losing workspace assignments.
     BridgeReconnected {
+        #[serde(default)]
+        gnome: Option<Box<GnomeSnapshot>>,
         monitors: Vec<MonitorInfo>,
         live_windows: Vec<WindowCreationInfo>,
         /// All windows report ownership; `is_minimized` excludes bridge-owned hides.
@@ -556,6 +566,13 @@ pub enum PlatformEvent {
         outcome: ApplyOutcome,
         at: SimInstant,
     },
+    /// Raw bridge acknowledgement, never inferred from configure convergence.
+    GnomeFrameApplied {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        epoch: u64,
+        at: SimInstant,
+    },
     RpcResult {
         token: CommandToken,
         result: Result<RpcPayload, PlatformError>,
@@ -601,6 +618,28 @@ pub trait PlatformBackend: Send + Sync {
     }
 
     fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>);
+    /// Enqueue layout only on the authenticated stream that supplied the snapshot.
+    /// Call `admit` after reserving capacity; success commits the slot.
+    fn dispatch_gnome_show(
+        &self,
+        _epoch: u64,
+        _plan_id: u64,
+        _ops: Vec<WindowShowMoveOp>,
+        _restore_only: bool,
+        _admit: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
+    fn dispatch_gnome_hide(
+        &self,
+        _epoch: u64,
+        _plan_id: u64,
+        _hides: Vec<WindowHideOp>,
+        _focus: Option<FocusOp>,
+        _admit: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
     /// Preserve the originating X11 lifetime across asynchronous dispatch.
     fn dispatch_show_with_lifetimes(
         &self,
@@ -765,6 +804,7 @@ pub mod mock {
 
     #[derive(Debug, Default)]
     struct MockState {
+        gnome_epoch: Option<u64>,
         dispatches: Vec<MockDispatch>,
         observed_rects: BTreeMap<PlatformWindowHandle, Rect>,
         hidden: BTreeMap<PlatformWindowHandle, bool>,
@@ -780,17 +820,36 @@ pub mod mock {
     ///
     /// Tracks real window geometry, hidden flags, focus, and pointer coordinates so tests assert
     /// concrete OS-boundary outcomes rather than vacuous call-count expectations (`AGENTS.md §2.4`).
-    #[derive(Debug)]
     pub struct MockPlatformBackend {
         capabilities: BackendCapabilities,
         state: Mutex<MockState>,
+        before_show: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl std::fmt::Debug for MockPlatformBackend {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MockPlatformBackend")
+                .field("state", &self.state)
+                .finish_non_exhaustive()
+        }
     }
 
     impl MockPlatformBackend {
+        pub fn before_next_gnome_show(&self, hook: impl FnOnce() + Send + 'static) {
+            if let Ok(mut slot) = self.before_show.lock() {
+                *slot = Some(Box::new(hook));
+            }
+        }
+        pub fn set_gnome_epoch(&self, epoch: u64) {
+            if let Ok(mut state) = self.state.lock() {
+                state.gnome_epoch = Some(epoch);
+            }
+        }
         pub fn new(capabilities: BackendCapabilities) -> Self {
             Self {
                 capabilities,
                 state: Mutex::new(MockState::default()),
+                before_show: Mutex::new(None),
             }
         }
 
@@ -852,6 +911,58 @@ pub mod mock {
     impl PlatformBackend for MockPlatformBackend {
         fn capabilities(&self) -> BackendCapabilities {
             self.capabilities
+        }
+
+        fn dispatch_gnome_show(
+            &self,
+            epoch: u64,
+            plan_id: u64,
+            ops: Vec<WindowShowMoveOp>,
+            _restore_only: bool,
+            admit: &dyn Fn() -> bool,
+        ) -> bool {
+            if let Some(hook) = self
+                .before_show
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                hook();
+            }
+            if !self
+                .state
+                .lock()
+                .is_ok_and(|state| state.gnome_epoch.is_none_or(|e| e == epoch))
+            {
+                return false;
+            }
+            if !admit() {
+                return false;
+            }
+            self.dispatch_show_and_move(plan_id, ops);
+            true
+        }
+
+        fn dispatch_gnome_hide(
+            &self,
+            epoch: u64,
+            plan_id: u64,
+            hides: Vec<WindowHideOp>,
+            focus: Option<FocusOp>,
+            admit: &dyn Fn() -> bool,
+        ) -> bool {
+            if !self
+                .state
+                .lock()
+                .is_ok_and(|state| state.gnome_epoch.is_none_or(|e| e == epoch))
+            {
+                return false;
+            }
+            if !admit() {
+                return false;
+            }
+            self.dispatch_hide_and_focus(plan_id, hides, focus);
+            true
         }
 
         fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>) {

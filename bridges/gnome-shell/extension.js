@@ -201,21 +201,32 @@ export default class AeroGridGnomeBridge extends Extension {
         this._dbusExport.export(Gio.DBus.session, BRIDGE_DBUS_PATH);
     }
 
-    _restoreOwnedHide(winId, win) {
+    _restoreOwnedHide(winId, entry) {
         if (!this._hiddenByAerospace.has(winId)) {
             return true;
         }
+        const { win } = entry;
         if (win.minimized) {
             const actor = win.get_compositor_private?.();
             if (actor) {
                 Main.wm.skipNextEffect(actor);
             }
+            const pending = this._pendingMinimizeOps.get(winId) || 0;
             this._incPendingMinimize(winId);
             try {
                 win.unminimize();
             } catch (err) {
-                console.warn(`AeroGrid unminimize failed for window ${winId}: ${err.message}`);
+                // Mutter can throw before or after synchronous notify::minimized.
+                if (this._trackedWindows.get(winId) === entry) {
+                    if (this._pendingMinimizeOps.get(winId) > pending) {
+                        if (pending) this._pendingMinimizeOps.set(winId, pending);
+                        else this._pendingMinimizeOps.delete(winId);
+                    }
+                    if (!win.minimized) this._hiddenByAerospace.delete(winId);
+                }
+                throw err;
             }
+            if (this._trackedWindows.get(winId) !== entry) return false;
             // A refused show must still be recoverable on refresh/disconnect.
             if (win.minimized) {
                 this._pendingMinimizeOps.delete(winId);
@@ -237,7 +248,7 @@ export default class AeroGridGnomeBridge extends Extension {
             }
             try {
                 const wasMinimized = entry.win.minimized;
-                if (this._restoreOwnedHide(winId, entry.win) && wasMinimized) {
+                if (this._restoreOwnedHide(winId, entry) && wasMinimized) {
                     restored++;
                 }
             } catch {
@@ -984,12 +995,12 @@ export default class AeroGridGnomeBridge extends Extension {
             const winId = Number(op.window_id);
             const entry = this._trackedWindows.get(winId);
             if (!entry) {
-                this._send({ type: 'WindowGone', window_id: winId, tx_gen: op.tx_gen });
+                this._send({ type: 'WindowDestroyed', window_id: winId });
                 continue;
             }
             const win = entry.win;
             try {
-                if (!this._restoreOwnedHide(winId, win)) {
+                if (!this._restoreOwnedHide(winId, entry)) {
                     continue;
                 }
                 this._pinWindowToWorkspace0(win);
@@ -1013,8 +1024,9 @@ export default class AeroGridGnomeBridge extends Extension {
                     observed_rect: toPlainRect(win.get_frame_rect()),
                 });
             } catch (err) {
+                // Only unmanaged (or a missing entry) proves destruction. Let the
+                // configure observation/deadline resolve a transient failure.
                 console.warn(`AeroGrid ShowAndMove failed for window ${winId}: ${err.message}`);
-                this._send({ type: 'WindowGone', window_id: winId, tx_gen: op.tx_gen });
             }
         }
     }
@@ -1024,7 +1036,7 @@ export default class AeroGridGnomeBridge extends Extension {
             const winId = Number(h.window_id);
             const entry = this._trackedWindows.get(winId);
             if (!entry) {
-                this._send({ type: 'WindowGone', window_id: winId, tx_gen: h.tx_gen });
+                this._send({ type: 'WindowDestroyed', window_id: winId });
                 continue;
             }
             const win = entry.win;
