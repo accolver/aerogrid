@@ -151,6 +151,15 @@ def isolate(stack, home):
     return x
 
 
+def chromium_flags(profile, mode):
+    flags = ["--ozone-platform=x11", f"--user-data-dir={profile}", "--no-first-run",
+             "--no-default-browser-check", "--disable-background-networking",
+             "--proxy-server=127.0.0.1:1", "--disable-sync", "--password-store=basic"]
+    if mode == "direct-short" and profile.name == "blank-A":
+        flags.append("--animation-duration-scale=0.25")
+    return flags
+
+
 def launch(stack, args, profile):
     profile.mkdir()
     page = profile / "blank.html"
@@ -187,9 +196,7 @@ document.title = 'merge-' + crypto.getRandomValues(new Uint32Array(4)).join('-')
             f'user_pref("{key}", {json.dumps(value)});\n' for key, value in prefs.items()))
         flags = ["--no-remote", "--profile", profile]
     else:
-        flags = ["--ozone-platform=x11", f"--user-data-dir={profile}", "--no-first-run",
-                 "--no-default-browser-check", "--disable-background-networking",
-                 "--proxy-server=127.0.0.1:1", "--disable-sync", "--password-store=basic"]
+        flags = chromium_flags(profile, args.merge_source)
     return start(stack, args.binary, *flags, page.as_uri())
 
 
@@ -418,6 +425,7 @@ MERGE_DELAYS = {
     "single": (80, 16),
     "multi": (80, 16),
     "direct": (80, 16),
+    "direct-short": (80, 16),
     "early-held": (80, 240),
     "late-press": (320, 0),
 }
@@ -978,6 +986,8 @@ if __name__ == "__main__":
     scenario.add_argument("--adoption-only", action="store_true")
     scenario.add_argument("--merge-source", default="single", choices=tuple(MERGE_DELAYS))
     options = parser.parse_args()
+    if options.merge_source == "direct-short" and options.browser != "chromium":
+        parser.error("direct-short requires Chromium animation scaling")
     if options.require_renderer_sandbox and options.browser != "chromium":
         parser.error("renderer sandbox check requires Chromium")
     options.binary = options.binary.absolute()

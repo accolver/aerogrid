@@ -22,6 +22,15 @@ from browser import isolate, property_snapshot
 
 
 class MergeTiming(unittest.TestCase):
+    def test_short_animation_only_changes_chromium_source(self):
+        scale = "--animation-duration-scale=0.25"
+        for profile in (Path("blank-A"), Path("blank-B"), Path("cold")):
+            direct = browser.chromium_flags(profile, "direct")
+            self.assertFalse(any("animation-duration" in arg for arg in direct))
+            for mode in browser.MERGE_DELAYS:
+                expected = [scale] if (mode, profile.name) == ("direct-short", "blank-A") else []
+                self.assertEqual(browser.chromium_flags(profile, mode), direct + expected)
+
     def test_controls_deliver_same_held_path(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             stack.callback(os.chdir, Path.cwd())
@@ -54,7 +63,7 @@ class MergeTiming(unittest.TestCase):
     def test_matched_motion_after_different_presses(self):
         # Check the XTEST requests, not elapsed time on a loaded runner.
         for mode, press_ms, first_motion_ms in (
-                ("direct", 80, 96), ("single", 80, 96), ("multi", 80, 96),
+                ("direct", 80, 96), ("direct-short", 80, 96), ("single", 80, 96), ("multi", 80, 96),
                 ("early-held", 80, 320), ("late-press", 320, 320)):
             with self.subTest(mode=mode):
                 press, *motions = browser.merge_start(mode, 1430, 21)

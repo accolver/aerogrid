@@ -16,7 +16,7 @@ permissions: {}
 jobs:
   chrome:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 28
     permissions:
       contents: read
     steps:
@@ -73,6 +73,12 @@ jobs:
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
             /opt/google/chrome/chrome target/debug/aerospaced --merge-source late-press
+      - name: Direct drag with quarter-duration animations in browser A
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source direct-short
       - name: Verify X11 property snapshots and merge timing
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 1

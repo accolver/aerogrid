@@ -17,6 +17,7 @@ python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium targe
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source direct
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source early-held
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source late-press
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source direct-short
 ```
 
 ## Hosted smoke (#85)
@@ -173,8 +174,9 @@ title, focus and exact 1920×1080 frame. Ctrl+W must yield exit status zero,
 an empty managed list and no visible InputOutput root children, including
 override-redirect popups. The WM's InputOnly focus window is allowed.
 
-Chrome then runs `multi`, `single`, `direct`, `early-held` and `late-press`
-once each, even after an earlier failure. All six browser steps are required and use separate displays,
+Chrome then runs `multi`, `single`, `direct`, `early-held`, `late-press` and
+`direct-short` once each, even after an earlier failure. All seven browser
+steps are required and use separate displays,
 buses, homes, profiles and WM processes. Host caches may be warm; these merges do not verify
 cold tab selection. To reproduce the original ordering, run multi first
 on a fresh runner without the adoption step.
@@ -247,7 +249,7 @@ Both timing controls omit the spare, like `direct`. XTEST delays are relative:
 
 | Mode | Press delay | Delay to first motion after press | Scheduled first motion |
 | --- | ---: | ---: | ---: |
-| `direct` | 80 ms | 16 ms | 96 ms |
+| `direct`, `direct-short` | 80 ms | 16 ms | 96 ms |
 | `early-held` | 80 ms | 240 ms | 320 ms |
 | `late-press` | 320 ms | 0 ms | 320 ms |
 
@@ -262,6 +264,24 @@ two merges suggest motion timing may matter. Neither result isolates the
 browser's internal state or rules out run-to-run variation. Each run must
 merge on its first gesture. No control substitutes for a failed `direct`.
 
+[Chrome 158 at `5c38fa9`](https://github.com/accolver/aerogrid/actions/runs/50616564935/job/156184577193)
+swapped after direction 8 in `direct` (83/182 ms to held press/first leg)
+and `early-held` (84/406 ms). `late-press` (323/404 ms) merged and passed
+recovery. The similar first-leg completion times support a press-time effect.
+
+`direct-short` keeps the direct gesture and changes only Chromium A's
+launch flags, adding `--animation-duration-scale=0.25`. Chrome 158's
+[drag-end animator](https://github.com/chromium/chromium/blob/158.0.8127.88/chrome/browser/ui/views/tabs/tab_strip.cc#L749-L776)
+uses a [200 ms default](https://github.com/chromium/chromium/blob/158.0.8127.88/ui/views/animation/bounds_animator.h#L205)
+and [SlideAnimation](https://github.com/chromium/chromium/blob/158.0.8127.88/ui/views/animation/bounds_animator.cc#L202-L208).
+The [compositor reads the scale](https://github.com/chromium/chromium/blob/158.0.8127.88/ui/compositor/compositor.cc#L273-L285)
+used by [LinearAnimation](https://github.com/chromium/chromium/blob/158.0.8127.88/ui/gfx/animation/linear_animation.cc#L99-L104),
+giving a nominal 50 ms duration. The separate `--force-prefers-reduced-motion`
+preference does not set this multiplier. Scaling affects other animations
+in A, including before detachment. A merge here alongside a default swap
+supports animation sensitivity, not a particular hit test. The fixture does
+not measure animation completion or verify the installed build honors the flag.
+
 The two preflight modes click the document tab while a spare is selected.
 Default `--merge-source single` closes the spare before the drag and still
 requires A to gain focus and the document with no intervening focus command.
@@ -269,7 +289,7 @@ requires A to gain focus and the document with no intervening focus command.
 same three windows at their original frames, the document on A and the
 spare title on the original source. It records whether A or the source has
 focus, explicitly visits A and the source, then closes only the verified
-spare. All five must pass the original split, title round trip and recovery checks.
+spare. All six must pass the original split, title round trip and recovery checks.
 
 The observer logs root `_NET_WM_MOVERESIZE` messages (x, y, direction,
 button, source; direction 8 = move, 11 = cancel) alongside native frame
