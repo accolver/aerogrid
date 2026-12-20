@@ -16,6 +16,13 @@ esac
 bin="$PWD/target/debug"
 limit=120
 width=1280
+soak=${AEROGRID_WAYLAND_SOAK_SECONDS-0}
+if [[ ${AEROGRID_WAYLAND_SOAK_SECONDS+x} ]]; then
+    [[ $soak =~ ^[1-9][0-9]{0,4}$ && $soak -le 86400 && ${AEROGRID_BUDGETS:-0} == 0 ]] || {
+        echo 'Use AEROGRID_WAYLAND_SOAK_SECONDS=1..86400 without benchmarks' >&2
+        exit 2
+    }
+fi
 if [[ ${AEROGRID_GNOME_REPLACE:-0} == 1 ]]; then
     [[ ${AEROGRID_GNOME_PRUNE:-0} == 0 && ${AEROGRID_KWIN_EXISTING:-0} == 0 ]]
     export AEROGRID_MID_SHOW=1
@@ -24,7 +31,7 @@ if [[ ${AEROGRID_GNOME_PRUNE:-0} == 1 ]]; then
     export AEROGRID_MID_SHOW=1
 fi
 if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
-    [[ $1 == gnome && ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
+    [[ $soak == 0 && $1 == gnome && ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_BUDGETS:-0} == 0 &&
         ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 ]]
     bin="$PWD/target/release"
@@ -46,24 +53,24 @@ case ${AEROGRID_KWIN_OCCUPIED:-0} in
     *) echo 'AEROGRID_KWIN_OCCUPIED must be 0, 1 or equal' >&2; exit 2 ;;
 esac
 if [[ ${AEROGRID_KWIN_PRIORITY:-0} == 1 || ${AEROGRID_KWIN_OCCUPIED:-0} != 0 ]]; then
-    [[ $1 == kde && $fixture == fixture.py && ${AEROGRID_KWIN_EXISTING:-0} == 0 &&
+    [[ $soak == 0 && $1 == kde && $fixture == fixture.py && ${AEROGRID_KWIN_EXISTING:-0} == 0 &&
        ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
        ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_GNOME_WAL_COLLISION:-0} == 0 &&
        ${AEROGRID_BUDGETS:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 ]]
     outputs_kde=(--output-count 2)
     unset KSCREEN_BACKEND
 fi
-if [[ ${AEROGRID_BUDGETS:-0} != 0 ]]; then
-    [[ ( $AEROGRID_BUDGETS == 1 || $AEROGRID_BUDGETS == loaded || $AEROGRID_BUDGETS == loaded-live ) &&
+if [[ $soak != 0 || ${AEROGRID_BUDGETS:-0} != 0 ]]; then
+    [[ ( $soak != 0 || $AEROGRID_BUDGETS == 1 || $AEROGRID_BUDGETS == loaded || $AEROGRID_BUDGETS == loaded-live ) &&
         $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
-        ${AEROGRID_KWIN_EXISTING:-0} == 0 ]] || {
-        echo 'Set AEROGRID_BUDGETS=1, loaded or loaded-live alone with the GTK fixture' >&2
+        ${AEROGRID_KWIN_EXISTING:-0} == 0 && ${AEROGRID_MODAL:-0} == 0 ]] || {
+        echo 'Run soak or AEROGRID_BUDGETS=1, loaded or loaded-live alone with the GTK fixture' >&2
         exit 2
     }
     bin="$PWD/target/release"
-    limit=240
-    if [[ $AEROGRID_BUDGETS == loaded* ]]; then
+    limit=$((240 + soak))
+    if [[ ${AEROGRID_BUDGETS:-} == loaded* ]]; then
         width=8016
         limit=360
     fi
@@ -117,9 +124,9 @@ if [[ ${AEROGRID_MODAL:-0} == 1 || ${AEROGRID_KWIN_SHORTCUT:-0} == 1 ]]; then
         $(readlink "/proc/$PPID/exe") == */dbus-run-session && -n $DBUS_SESSION_BUS_ADDRESS &&
         -z ${DISPLAY:-}${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-} ]]
 fi
-if [[ ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
+if [[ $soak != 0 || ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
     root=${XDG_RUNTIME_DIR%/run}
-    [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+    [[ ( $soak != 0 || $1 == gnome ) && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
         ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && $GSETTINGS_BACKEND == keyfile &&
         $HOME == "$root/home" && $XDG_DATA_HOME == "$root/data" && $XDG_CONFIG_HOME == "$root/config" &&
         -O $root && $(realpath "$root") == "$root" && $(stat -c %a "$root") == 700 &&
@@ -131,6 +138,13 @@ fi
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
 export AEROSPACE_SOCKET="$XDG_RUNTIME_DIR/aerospace-rs/s.sock"
 "$bin/aerospaced" --install-bridge "$1"
+if [[ $soak != 0 ]]; then
+    ulimit -c 0
+    exec 3> >(/usr/bin/python3 -B tests/e2e/wayland_soak.py "$XDG_RUNTIME_DIR/shell.log")
+    export AEROGRID_SOAK_LOG_PID=$!
+else
+    exec 3>"$XDG_RUNTIME_DIR/shell.log"
+fi
 if [[ $1 == gnome ]]; then
 if [[ ${AEROGRID_MID_SHOW:-0} == 1 ]]; then
     bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
@@ -214,7 +228,7 @@ if [[ ${AEROGRID_MIXED:-0} == pending ]]; then
 fi
 (export AEROGRID_HEADLESS_PID=$BASHPID
 exec env "${debug[@]}" gnome-shell --wayland --no-x11 --headless "${outputs[@]}" --wayland-display aerogrid-test) \
-    >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
+    >&3 3>&- 2>&1 &
 else
     observer="$XDG_DATA_HOME/kwin/scripts/ag-observer"
     mkdir -p "$observer/contents/ui"
@@ -236,12 +250,16 @@ EOF
         kwin_wayland --version | grep -Eq '^kwin(_wayland)? 6\.3\.6$'
     fi
     kwin_wayland --virtual "${outputs_kde[@]}" --width "$width" --height 800 --no-lockscreen --socket aerogrid-test \
-        >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
+        >&3 3>&- 2>&1 &
 fi
 shell_pid=$!
+exec 3>&-
 export AEROGRID_SHELL_PID=$shell_pid
 stop_compositor() {
-    local status=$? term_rc=0 shell_rc=0 i
+    local status=$? term_rc=0 shell_rc=0 failed=0 i
+    if [[ $soak != 0 ]]; then
+        kill -0 "$AEROGRID_SOAK_LOG_PID" 2>/dev/null || failed=1
+    fi
     kill "$shell_pid" 2>/dev/null || term_rc=$?
     for ((i=0; i<50; i++)); do
         kill -0 "$shell_pid" 2>/dev/null || break
@@ -256,10 +274,23 @@ stop_compositor() {
         # Only override a passing fixture. Prefer the actual child status
         # if Shell had already crashed before we could send TERM.
         if ((status == 0)); then
-            if ((shell_rc)); then exit "$shell_rc"; fi
-            exit "$term_rc"
+            status=${shell_rc}
+            if ((status == 0)); then status=$term_rc; fi
         fi
     fi
+    if [[ $soak != 0 ]]; then
+        for ((i=0; i<50; i++)); do
+            kill -0 "$AEROGRID_SOAK_LOG_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -KILL "$AEROGRID_SOAK_LOG_PID" 2>/dev/null || true
+        wait "$AEROGRID_SOAK_LOG_PID" || failed=1
+        if [[ $failed != 0 || -e $XDG_RUNTIME_DIR/shell.error ]]; then
+            echo 'Compositor logger failed or recorded script errors' >&2
+            if ((status == 0)); then status=1; fi
+        fi
+    fi
+    exit "$status"
 }
 trap stop_compositor EXIT
 export WAYLAND_DISPLAY=aerogrid-test
