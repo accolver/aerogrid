@@ -39,6 +39,74 @@ including late or rejected writes. Set `AEROGRID_DIAGNOSTICS` to an existing
 directory (default `/diagnostics` if present, else system temp). Keep these with the run
 log; never treat this list as a passing sample. See TDD §12.2 for intervals.
 
+### GNOME loaded native chords
+
+Run this pair separately, with the same release binaries and no other scenario
+flags. Use the private runner below, never a logged-in Shell. Allow eight
+minutes plus cleanup **per run**. Save both outputs, including failures.
+
+```sh
+AEROGRID_BUDGETS=loaded AEROGRID_GNOME_LOADED_CHORDS=1 AEROGRID_MEASURE_LOADED=0 \
+  bash tests/e2e/linux-wayland/run-compositor.sh gnome
+AEROGRID_BUDGETS=loaded AEROGRID_GNOME_LOADED_CHORDS=1 AEROGRID_MEASURE_LOADED=1 \
+  bash tests/e2e/linux-wayland/run-compositor.sh gnome
+```
+
+Both runs disable competing traces and append 100 Alt+2, Alt+1 pairs to the
+existing IPC schedule. The private Shell observer injects one Clutter chord
+at a time. Two fresh matching native frames, journal and logical checks are
+required before advancing. The first matching frame gives a sampled upper
+bound; neither the 100 ms observer cadence nor the second settling frame is a
+daemon latency measurement. Compare these external observations and CLI
+timings across runs. Use the first run for resource claims.
+
+The measured run requires 405 transactions, 202 Phase 1 writes including
+warmups and 200 accepted dispatch returns in its private v2 export. From
+daemon hotkey ingress, Alt+2 includes the WAL gate through hide acceptance;
+Alt+1 ends at show acceptance before focus and pruning. Neither plan mixes
+shows and hides, so neither takes the arrival barrier. Each direction must
+have 100 samples with nearest-rank p95 strictly below 16,000 µs. This interval
+excludes physical input and Shell-to-daemon delivery. Keep Brain and WAL
+populations separate by input source. Require both runs to exit cleanly and
+verify native restoration, journal removal and accelerator release.
+
+### KWin registered service dispatch
+
+Use a disposable virtual Plasma 6 session with Python Gio and the same locked
+release binaries for both runs. From a clean checkout, record the revision
+and keep the hashes and complete logs. Allow eight minutes plus cleanup per
+run. Do not combine this selector with other scenarios.
+
+```sh
+dbus-run-session -- /usr/bin/python3 -B tests/e2e/linux-wayland/kwin-service-bus.py
+git rev-parse HEAD
+sha256sum target/release/aerospaced target/release/aerospace
+AEROGRID_BUDGETS=loaded AEROGRID_KWIN_LOADED_SERVICE=1 AEROGRID_MEASURE_LOADED=0 \
+  bash tests/e2e/linux-wayland/run-compositor.sh kde
+AEROGRID_BUDGETS=loaded AEROGRID_KWIN_LOADED_SERVICE=1 AEROGRID_MEASURE_LOADED=1 \
+  bash tests/e2e/linux-wayland/run-compositor.sh kde
+sha256sum target/release/aerospaced target/release/aerospace
+```
+
+The runner verifies the private KWin and KGlobalAccel owners and both Alt
+registrations. After the loaded IPC schedule it invokes the registered
+workspace 2 and 1 actions by name for 100 pairs. Each switch needs two fresh
+matching native reports and the correct journal. The first hide writes
+generation 2. For a hide at H the show packet reuses H, but the empty journal
+must settle at H+50 and the next hide at H+51. The final empty journal is
+generation 10,303. The pre-receipt control at `3200705` is historical only.
+Both actions must be released immediately on daemon exit; an empty component
+may remain. Use the control for resource claims.
+
+The measured run requires 405 transactions, 202 Phase 1 hide writes and
+200 service dispatch returns. Each hide, including warmups, requires 50 distinct
+receipt-authorized journal publications (10,100 total). The interval starts at resolved daemon hotkey
+ingress, includes the WAL wait for hides, and stops at backend call return.
+Each direction requires 100 samples and nearest-rank p95 **below 16,000 µs**.
+`invokeShortcut` bypasses key matching. This interval does not measure
+physical input, inbound D-Bus delivery, queue acceptance or rendering.
+Keep failures with the matched pair; a retry cannot replace a missing sample.
+
 ### Fixture modes
 
 Both modes replace the crash test and use a private bus, temporary home,
@@ -77,7 +145,9 @@ After two warmup pairs, the runner measures 100 alternating pairs of fresh
 the original native IDs, PID, visibility, KWin flags, restored frames and
 focus, logical workspace, and a same-daemon journal with exactly the original
 `(handle, PID)` pairs on hide (two or 50, new generation) or no entries on show
-(pruning can reuse that generation). Numbers are nearest-rank:
+(KWin requires a newer generation; GNOME can reuse the hide generation).
+Repeated checks of settled state, including after idle, allow equality.
+Numbers are nearest-rank:
 
 - **CLI** starts before spawn and ends after successful exit, including
   scheduler and pidfd wait overhead. `/bin/true` uses the same path as a

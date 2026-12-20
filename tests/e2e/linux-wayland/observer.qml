@@ -33,6 +33,7 @@ Item {
             }
             const screen = KWin.Workspace.screens[0].geometry
             console.log("AG-FRAMES:" + JSON.stringify({
+                screens: KWin.Workspace.screens.length,
                 order: Array.from(KWin.Workspace.screenOrder || [], s => s ? s.name : null),
                 outputs: Array.from(KWin.Workspace.screens, s => [s.name, s.devicePixelRatio,
                     s.geometry.x, s.geometry.y, s.geometry.width, s.geometry.height]),

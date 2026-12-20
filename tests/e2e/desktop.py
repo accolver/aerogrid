@@ -286,11 +286,63 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
     publish()
 
 
+def build_config(*, chords=False):
+    config = """config-version = 2
+persistent-workspaces = ['1', '2']
+default-root-container-orientation = 'horizontal'
+[gaps]
+inner.horizontal = 8
+inner.vertical = 8
+outer.left = 8
+outer.right = 8
+outer.top = 8
+outer.bottom = 8
+"""
+    if chords:
+        config += """[mode.main.binding]
+alt-2 = 'workspace 2'
+alt-1 = 'workspace 1'
+"""
+    return config
+
+
+def build_daemon_env(base_env, *, timings, probe=None, chords=False, kwin_service=False):
+    env = {k: v for k, v in base_env.items() if not k.startswith("AEROGRID_")}
+    env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
+    env["AEROGRID_X11_WAL_TIMINGS"] = "0"
+    if probe is not None:
+        env.update(probe.env)
+        if kwin_service:
+            if (chords or "AEROGRID_LOADED_TIMINGS" not in env
+                    or env.get("AEROGRID_KWIN_SERVICE_TIMINGS") != "1"):
+                raise RuntimeError("missing or conflicting KWin service timings")
+        elif "AEROGRID_KWIN_SERVICE_TIMINGS" in env:
+            raise RuntimeError("unexpected KWin service timings")
+        if chords:
+            if "AEROGRID_LOADED_TIMINGS" not in env or env.get("AEROGRID_GNOME_CHORD_TIMINGS") != "1":
+                raise RuntimeError(
+                    "measured GNOME chords require AEROGRID_LOADED_TIMINGS and AEROGRID_GNOME_CHORD_TIMINGS=1"
+                )
+        elif "AEROGRID_GNOME_CHORD_TIMINGS" in env:
+            raise RuntimeError("unexpected AEROGRID_GNOME_CHORD_TIMINGS outside GNOME chords")
+    return env
+
+
 def run(work, daemon, cli, fixture_cmd):
     mac = sys.platform == "darwin"
+    raw_service = os.getenv("AEROGRID_KWIN_LOADED_SERVICE", "0")
+    if raw_service not in ("0", "1"):
+        raise RuntimeError("AEROGRID_KWIN_LOADED_SERVICE must be 0 or 1")
+    kwin_service = raw_service == "1"
     if mac and os.environ.get("AEROGRID_DISPOSABLE_AQUA") != "1":
         raise RuntimeError("requires a dedicated disposable Aqua login")
     kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
+    if kwin_service and (not kde or os.getenv("AEROGRID_BUDGETS") != "loaded"
+                         or "AEROGRID_KWIN_DELTA" in os.environ
+                         or any(os.getenv("AEROGRID_KWIN_" + key, "0") != "0"
+                                for key in ("REVERSE", "DRAW", "OCCUPIED", "REPLACEMENT", "MID_SHOW"))
+                         or fixture_cmd != ["/usr/bin/python3", "tests/e2e/linux-wayland/fixture.py"]):
+        raise RuntimeError("KWin service requires the private KDE loaded GTK runner")
     existing = kde and os.environ.get("AEROGRID_KWIN_EXISTING") == "1"
     mid_show = kde and os.environ.get("AEROGRID_KWIN_MID_SHOW") in (
         "before", "live", "partial", "partial-before", "no-receipt")
@@ -302,6 +354,7 @@ def run(work, daemon, cli, fixture_cmd):
     outputs = None
     priority = kde and os.environ.get("AEROGRID_KWIN_PRIORITY") == "1"
     occupied_kde = kde and os.environ.get("AEROGRID_KWIN_OCCUPIED") in ("1", "equal")
+    delta_probe = occupied_kde and "AEROGRID_KWIN_DELTA" in os.environ
     if occupied_kde:
         from kwin_occupied import configure, run_occupied
         configure(work, True)
@@ -318,21 +371,6 @@ def run(work, daemon, cli, fixture_cmd):
     report = work / "frames.json"
     socket = os.environ["AEROSPACE_SOCKET"]
     cfg = work / "aerospace.toml"
-    shortcut = kde and os.environ.get("AEROGRID_KWIN_SHORTCUT") == "1"
-    if shortcut:
-        from kwin_shortcut import private_owner
-        wait("private virtual KWin owns KGlobalAccel", lambda: private_owner(work), [])
-    cfg.write_text("""config-version = 2
-persistent-workspaces = ['1', '2']
-default-root-container-orientation = 'horizontal'
-[gaps]
-inner.horizontal = 8
-inner.vertical = 8
-outer.left = 8
-outer.right = 8
-outer.top = 8
-outer.bottom = 8
-""" + ("[mode.main.binding]\nctrl-alt-shift-9 = 'workspace 2'\n" if shortcut else ""))
 
     def query(*args):
         return subprocess.check_output(
@@ -349,8 +387,34 @@ outer.bottom = 8
     last_rehide_probe = None
     last_mid_show = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
+    raw_chords = os.environ.get("AEROGRID_GNOME_LOADED_CHORDS", "0")
+    if raw_chords not in ("", "0", "1"):
+        raise RuntimeError("AEROGRID_GNOME_LOADED_CHORDS must be 0 or 1")
+    raw_measure = os.environ.get("AEROGRID_MEASURE_LOADED", "0")
+    if raw_measure not in ("", "0", "1"):
+        raise RuntimeError("AEROGRID_MEASURE_LOADED must be 0 or 1")
+    chords = raw_chords == "1"
+    if chords and (mac or kde or budget != "loaded"):
+        raise RuntimeError("AEROGRID_GNOME_LOADED_CHORDS=1 requires the private GNOME loaded runner")
+    shell_pid = None
+    pinned_actions = None
+    if chords:
+        from wayland_budgets import verify_chords_free, verify_private_gnome_session, wait_chords_registered
+        shell_pid = int(os.environ["AEROGRID_SHELL_PID"])
+        verify_private_gnome_session(work, shell_pid)
+    service = None
+    if kwin_service:
+        from kwin_service import Service
+        service = Service(work)
     soak = None if mac else os.environ.get("AEROGRID_WAYLAND_SOAK_SECONDS")
-    instrument = not mac and os.getenv("AEROGRID_MEASURE_LOADED") == "1"
+    shortcut = kde and os.environ.get("AEROGRID_KWIN_SHORTCUT") == "1"
+    config = build_config(chords=chords or kwin_service)
+    if shortcut:
+        from kwin_shortcut import private_owner
+        wait("private virtual KWin owns KGlobalAccel", lambda: private_owner(work), [])
+        config += "[mode.main.binding]\nctrl-alt-shift-9 = 'workspace 2'\n"
+    cfg.write_text(config)
+    instrument = not mac and raw_measure == "1"
     if instrument and (budget != "loaded" or os.getenv("AEROGRID_GNOME_TRACE") != "0"):
         raise RuntimeError("loaded timings require the untraced loaded compositor runner")
     probe = None
@@ -362,7 +426,14 @@ outer.bottom = 8
         if budget in ("loaded", "loaded-live"):
             from wayland_budgets import adopt, launch, measure
             if budget == "loaded":
-                clients, identities = launch(work, fixture_cmd, children, kde, wait)
+                clients, identities = launch(work, fixture_cmd, children, kde, wait, service=service)
+        if chords:
+            verify_chords_free(work, shell_pid)
+        if service:
+            service.free()
+        if delta_probe:
+            from kwin_delta import start_panel, traced_fixture
+            start_panel(work, children, wait)
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
@@ -374,15 +445,16 @@ outer.bottom = 8
                 os.environ, LD_PRELOAD=str(work.parent / "prune.so"), AG_TEST_WAL=str(wal),
                 AG_TEST_ARM=str(work / "prune.arm"), AG_TEST_CUT=str(work / "prune.cut")))
         else:
-            env = os.environ.copy()
-            env.pop("AEROGRID_LOADED_TIMINGS", None)
-            env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
-            if inject:
-                env["LD_PRELOAD"] = str(work.parent / "collision.so")
             if instrument:
                 from loaded_timings import Probe
-                probe = Probe(work, "kde" if kde else "gnome")
-                env.update(probe.env)
+                probe = (Probe(work, "kde", kwin_service=True) if service
+                         else Probe(work, "gnome", gnome_chords=True) if chords
+                         else Probe(work, "kde" if kde else "gnome"))
+            env = build_daemon_env(os.environ, timings=timings, probe=probe, chords=chords,
+                                   kwin_service=kwin_service)
+            if inject:
+                env["LD_PRELOAD"] = str(work.parent / "collision.so")
+                env["AEROGRID_GNOME_WAL_DELAY"] = "1" if delayed else "0"
             manager = subprocess.Popen(args, env=env)
         children.append(manager)
 
@@ -424,6 +496,17 @@ outer.bottom = 8
                            check=True, timeout=5)
 
         wait("two KWin displays" if priority or occupied_kde else "real single display", connected, children, 30)
+        if service:
+            deadline = time.monotonic() + 5
+            wait("both KWin service actions registered", service.registered, children, 5)
+            if time.monotonic() > deadline:
+                raise TimeoutError("KWin shortcut registration")
+        if chords:
+            pinned_actions = wait_chords_registered(work, shell_pid, children, wait)
+        if chords or service:
+            for target in ("2", "1"):
+                if query("config", "--get", f"mode.main.binding.alt-{target}") != f"workspace {target}":
+                    raise RuntimeError(f"unexpected live Alt+{target} binding")
         if mac and query("list-windows", "--all", "--count") != "0":
             raise RuntimeError("expected an empty disposable Aqua login")
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
@@ -432,11 +515,13 @@ outer.bottom = 8
         if budget in ("loaded", "loaded-live"):
             if budget == "loaded-live":
                 clients, identities = launch(work, fixture_cmd, children, kde, wait)
-            before = adopt(work, identities, children, query, kde, wait)
-            measure(work, manager, clients, cli, query, before, kde, checkpoints)
+            before = adopt(work, identities, children, query, kde, wait, chords=pinned_actions, service=service)
+            measure(work, manager, clients, cli, query, before, kde, checkpoints,
+                    chords=pinned_actions, shell_pid=shell_pid, service=service)
             return
         if not existing:
-            fixture = subprocess.Popen(fixture_cmd)
+            fixture = (traced_fixture(work, children, fixture_cmd) if delta_probe
+                       else subprocess.Popen(fixture_cmd))
             children.append(fixture)
 
         def adopted():

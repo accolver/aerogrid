@@ -62,7 +62,11 @@ async fn wal_deadline_allows_focus_but_never_records_hide_return() {
         None,
         None,
         allowed,
-        (None, Some(&sample)),
+        FinishTelemetry {
+            trace: None,
+            sample: Some(&sample),
+            hide_dispatch: None,
+        },
         &mut outcomes
     ));
     assert!(matches!(backend.dispatches().as_slice(),

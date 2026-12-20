@@ -40,8 +40,7 @@ use crate::gnome::WaylandEventSink;
 use crate::kde_capabilities;
 use crate::keymap::{encode_kde_binding, mode_needs_modal_grab};
 use crate::kglobalaccel::{
-    KGLOBALACCEL_BUS_NAME, cleanup_aerospace_shortcuts, register_mode_shortcuts,
-    spawn_kglobalaccel_listener,
+    KGLOBALACCEL_BUS_NAME, cleanup_aerospace_shortcuts, register_mode_shortcuts, spawn_listener,
 };
 use crate::lock_watcher::{LockStateEmitter, spawn_lock_watchers};
 use crate::protocol::{
@@ -54,6 +53,10 @@ use crate::reconciler::{
     classify_kde_wire_window,
 };
 use crate::sni_tray::{SNI_WATCHER_BUS_NAME, SniTrayHandle};
+
+pub(crate) mod service;
+#[doc(hidden)]
+pub use service::KdeServiceWitness;
 
 /// Well-known D-Bus name owned by `aerospaced` for the KDE Plasma 6 `KWin` bridge.
 pub const KWIN_BRIDGE_BUS_NAME: &str = "org.aerospace_rs.KWinBridge";
@@ -143,6 +146,7 @@ struct PendingRestore {
 
 #[derive(Default)]
 struct KWinBridgeState {
+    witness: Option<Arc<KdeServiceWitness>>,
     fenced: bool,
     batch_cursor: BatchCursor,
     gestures: crate::gesture::Gestures,
@@ -173,7 +177,14 @@ struct KWinBridgeState {
 }
 
 impl KWinBridgeState {
+    fn fault(&self, bit: u64) {
+        if let Some(w) = &self.witness {
+            w.fault(bit);
+        }
+    }
+
     fn superseded_poll(&self) -> fdo::Result<String> {
+        self.fault(service::POLL);
         serde_json::to_string(&KWinPollResponse {
             daemon_epoch: self.daemon_epoch,
             seq: self.next_seq,
@@ -196,6 +207,7 @@ impl KWinBridgeState {
     fn push_command(&mut self, cmd: KWinCommand) {
         self.next_seq = self.next_seq.saturating_add(1);
         if self.replay_buffer.len() >= MAX_KWIN_PENDING_CMDS {
+            self.fault(service::REPLAY);
             if let Some((dropped_seq, _)) = self.replay_buffer.pop_front() {
                 self.dropped_through_seq = self.dropped_through_seq.max(dropped_seq);
                 if dropped_seq > self.offered_through_seq {
@@ -294,6 +306,17 @@ impl KWinBridgeState {
     fn snapshot_unacked(&mut self, last_ack_seq: u64, now: SimInstant) -> KWinPollResponse {
         self.prune_acked(last_ack_seq);
         let resync_required = last_ack_seq < self.dropped_through_seq;
+        if let Some(w) = &self.witness {
+            // ACK pruning leaves exactly the offered suffix, in seq order.
+            if resync_required
+                || self
+                    .replay_buffer
+                    .front()
+                    .is_some_and(|(seq, _)| *seq <= self.offered_through_seq)
+            {
+                w.fault(service::REPLAY);
+            }
+        }
         if resync_required {
             self.dropped_through_seq = self.next_seq;
         }
@@ -320,6 +343,7 @@ impl KWinBridgeState {
 }
 
 struct KWinBridgeIface {
+    witness: Option<Arc<KdeServiceWitness>>,
     #[cfg(test)]
     gates: delivery_tests::Gates,
     /// Order snapshot and event publication without holding bridge state in the sink.
@@ -347,8 +371,18 @@ impl KWinBridgeIface {
         #[zbus(header)] hdr: zbus::message::Header<'_>,
         request_json: &str,
     ) -> fdo::Result<String> {
-        verify_kwin_caller(&self.dbus_conn, &hdr, &self.kwin_bus_name).await?;
-        let req = parse_kwin_poll_request(request_json).map_err(fdo::Error::InvalidArgs)?;
+        let observation = self.witness.as_ref().and_then(|w| w.begin());
+        let rejected = |_: &fdo::Error| {
+            if let Some(w) = &self.witness {
+                w.fault(service::POLL);
+            }
+        };
+        verify_kwin_caller(&self.dbus_conn, &hdr, &self.kwin_bus_name)
+            .await
+            .inspect_err(rejected)?;
+        let req = parse_kwin_poll_request(request_json)
+            .map_err(fdo::Error::InvalidArgs)
+            .inspect_err(rejected)?;
         #[cfg(test)]
         if self.publication.try_lock().is_err() {
             self.gates.contended.notify_one();
@@ -370,6 +404,7 @@ impl KWinBridgeIface {
             };
             let snapshot = req.monitors.is_some() && req.windows.is_some();
             if req.bridge_id.is_empty() || req.bridge_id.len() > 128 {
+                g.fault(service::POLL);
                 return Err(fdo::Error::InvalidArgs("invalid bridge ID".into()));
             }
             if g.retired_bridge_ids.contains(&req.bridge_id) {
@@ -377,11 +412,15 @@ impl KWinBridgeIface {
             }
             if !snapshot {
                 if g.active_bridge_id.is_none() || req.daemon_epoch != g.daemon_epoch {
+                    g.fault(service::POLL);
                     // The script's failure callback reconnects with a full snapshot.
                     return Err(fdo::Error::Failed("KWin snapshot required".into()));
                 }
                 if g.active_bridge_id.as_deref() != Some(req.bridge_id.as_str()) {
                     return g.superseded_poll();
+                }
+                if self.witness.is_some() && req.last_ack_seq != g.offered_through_seq {
+                    g.fault(service::POLL);
                 }
             }
 
@@ -393,6 +432,9 @@ impl KWinBridgeIface {
             let mut ack_seq = req.last_ack_seq.min(g.offered_through_seq);
 
             if snapshot {
+                if g.active_bridge_id.is_some() {
+                    g.fault(service::AUTHORITY);
+                }
                 if g.active_bridge_id.as_ref() != Some(&req.bridge_id) {
                     // Never evict a tombstone and permit an old handshake to take over.
                     if g.retired_bridge_ids.len() >= 4096 {
@@ -473,6 +515,9 @@ impl KWinBridgeIface {
                             Some(info)
                         })
                         .collect();
+                    if let Some(w) = self.witness.as_ref().filter(|_| observation.is_some()) {
+                        w.snapshot(&g, &live_windows);
+                    }
                     recon_ev = Some(PlatformEvent::BridgeReconnected {
                         gnome: None,
                         monitors,
@@ -518,6 +563,9 @@ impl KWinBridgeIface {
             // already-signalled waiter whose oneshot sender has been taken.
             g.poll_generation = g.poll_generation.wrapping_add(1);
             let snap = g.snapshot_unacked(ack_seq, (self.clock_now)());
+            if let Some(w) = g.witness.as_ref().filter(|_| observation.is_some()) {
+                w.admit_poll(!snap.resync_required && snap.commands.is_empty());
+            }
             if snap.resync_required || !snap.commands.is_empty() {
                 if let Some(old) = g.waiter.take() {
                     let _ = old.send(WaitWake::Superseded);
@@ -595,6 +643,7 @@ impl KWinBridgeIface {
                 .map_err(|err| fdo::Error::Failed(format!("serialize poll response: {err}")));
         }
 
+        drop(observation); // An idle parked poll is not unfinished evidence.
         if let Some(rx) = maybe_rx {
             #[cfg(test)]
             self.gates.parked.notify_one();
@@ -616,6 +665,7 @@ impl KWinBridgeIface {
             }
         }
 
+        let _observation = self.witness.as_ref().and_then(|w| w.begin());
         let env = {
             let mut g = match self.state.lock() {
                 Ok(guard) => guard,
@@ -625,6 +675,9 @@ impl KWinBridgeIface {
             // before replaying commands on either wake or heartbeat.
             if g.poll_generation != generation {
                 return g.superseded_poll();
+            }
+            if let Some(w) = &g.witness {
+                w.wake_poll();
             }
             g.snapshot_unacked(effective_ack, (self.clock_now)())
         };
@@ -638,8 +691,18 @@ impl KWinBridgeIface {
         #[zbus(header)] hdr: zbus::message::Header<'_>,
         batch_json: &str,
     ) -> fdo::Result<bool> {
-        verify_kwin_caller(&self.dbus_conn, &hdr, &self.kwin_bus_name).await?;
-        let batch = parse_kwin_event_batch(batch_json).map_err(fdo::Error::InvalidArgs)?;
+        let observation = self.witness.as_ref().and_then(|w| w.begin());
+        let rejected = |_: &fdo::Error| {
+            if let Some(w) = &self.witness {
+                w.fault(service::BATCH);
+            }
+        };
+        verify_kwin_caller(&self.dbus_conn, &hdr, &self.kwin_bus_name)
+            .await
+            .inspect_err(rejected)?;
+        let batch = parse_kwin_event_batch(batch_json)
+            .map_err(fdo::Error::InvalidArgs)
+            .inspect_err(rejected)?;
 
         let _publication = self.publication.lock().await;
         let events_to_emit = {
@@ -650,12 +713,14 @@ impl KWinBridgeIface {
             if batch.daemon_epoch != g.daemon_epoch
                 || g.active_bridge_id.as_deref() != Some(batch.bridge_id.as_str())
             {
+                g.fault(service::BATCH);
                 return Ok(false);
             }
             // The publication guard also covers sink delivery: a retry cannot
             // acknowledge the original while it is still publishing events.
             if let Some(last) = g.batch_cursor.sequence() {
                 if batch.batch_seq <= Some(last) {
+                    g.fault(service::BATCH);
                     return Ok(batch.batch_seq == Some(last)
                         && matches!(g.batch_cursor, BatchCursor::Accepted(_)));
                 }
@@ -674,12 +739,14 @@ impl KWinBridgeIface {
         for ev in events_to_emit {
             (self.event_sink)(ev);
         }
+        drop(observation);
         Ok(true)
     }
 }
 
 /// Live KDE Plasma 6 `KWin` [`PlatformBackend`].
 pub struct KdeBackend {
+    witness: Option<Arc<KdeServiceWitness>>,
     dbus_conn: Connection,
     kwin_bus_name: String,
     kglobalaccel_bus_name: String,
@@ -721,13 +788,51 @@ impl KdeBackend {
     }
 
     /// Same as [`Self::start`] with configurable poll heartbeat duration (used in fast D-Bus tests).
-    #[allow(clippy::too_many_lines)]
     pub async fn start_with_heartbeat(
         cfg: KdeBackendConfig,
         dbus_conn: Connection,
         event_sink: WaylandEventSink,
         poll_heartbeat: Duration,
     ) -> Result<Arc<Self>, WaylandError> {
+        Self::start_inner(cfg, dbus_conn, event_sink, poll_heartbeat, None).await
+    }
+
+    #[doc(hidden)]
+    pub async fn start_observed(
+        cfg: KdeBackendConfig,
+        dbus_conn: Connection,
+        event_sink: WaylandEventSink,
+        witness: Arc<KdeServiceWitness>,
+    ) -> Result<Arc<Self>, WaylandError> {
+        Self::start_inner(
+            cfg,
+            dbus_conn,
+            event_sink,
+            KWIN_POLL_HEARTBEAT,
+            Some(witness),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn start_inner(
+        cfg: KdeBackendConfig,
+        dbus_conn: Connection,
+        event_sink: WaylandEventSink,
+        poll_heartbeat: Duration,
+        witness: Option<Arc<KdeServiceWitness>>,
+    ) -> Result<Arc<Self>, WaylandError> {
+        let mut observers = Vec::new();
+        if let Some(w) = &witness {
+            for name in [&cfg.kwin_bus_name, &cfg.kglobalaccel_bus_name] {
+                // Failure drops the guard, invalidating evidence only.
+                if let Ok(observer) =
+                    service::watch_owner(&dbus_conn, name, service::StreamGuard(w.clone())).await
+                {
+                    observers.push(observer);
+                }
+            }
+        }
         let started_at = cfg.clock_origin.unwrap_or_else(Instant::now);
         let clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync> = Arc::new(move || {
             let us = u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -763,6 +868,7 @@ impl KdeBackend {
         let configure_notify = Arc::new(Notify::new());
         let publication = Arc::new(AsyncMutex::new(()));
         let state = Arc::new(Mutex::new(KWinBridgeState {
+            witness: witness.clone(),
             fenced: false,
             batch_cursor: BatchCursor::Legacy,
             gestures: crate::gesture::Gestures::default(),
@@ -791,6 +897,7 @@ impl KdeBackend {
         let kga_gen = Arc::new(AtomicU64::new(0));
 
         let iface = KWinBridgeIface {
+            witness: witness.clone(),
             #[cfg(test)]
             gates: delivery_tests::Gates::default(),
             publication: Arc::clone(&publication),
@@ -820,7 +927,7 @@ impl KdeBackend {
                 ))
             })?;
 
-        let mut tasks = Vec::new();
+        let mut tasks: Vec<_> = observers.into_iter().map(tokio::spawn).collect();
         // Coalesced single-writer SNI tray task (`R1-M6` — prevents out-of-order updates).
         let tray_tx = match SniTrayHandle::start(
             dbus_conn.clone(),
@@ -902,12 +1009,13 @@ impl KdeBackend {
             }));
         }
 
-        tasks.push(spawn_kglobalaccel_listener(
+        tasks.push(spawn_listener(
             dbus_conn.clone(),
             cfg.kglobalaccel_bus_name.clone(),
             Arc::clone(&kga_action_map),
             Arc::clone(&event_sink),
             Arc::clone(&clock_now),
+            witness.clone().map(service::StreamGuard),
         ));
 
         let lock_emitter =
@@ -919,6 +1027,7 @@ impl KdeBackend {
         ));
 
         Ok(Arc::new(Self {
+            witness,
             dbus_conn,
             kwin_bus_name: cfg.kwin_bus_name,
             kglobalaccel_bus_name: cfg.kglobalaccel_bus_name,
@@ -983,6 +1092,10 @@ impl KdeBackend {
     }
 
     pub fn shutdown(&self) {
+        if let Some(w) = &self.witness {
+            // Task cancellation may not run its drop guards until after freeze.
+            w.fault(service::AUTHORITY);
+        }
         if let Ok(mut tasks) = self.tasks.lock() {
             for t in tasks.drain(..) {
                 t.abort();
@@ -1009,7 +1122,8 @@ impl PlatformBackend for KdeBackend {
         kde_capabilities(self.modal_overlay_enabled.load(Ordering::Acquire))
     }
 
-    fn dispatch_show_and_move(&self, _plan_id: u64, ops: Vec<WindowShowMoveOp>) {
+    fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>) {
+        let observation = self.witness.as_ref().and_then(|w| w.begin());
         let gone = {
             let mut g = match self.state.lock() {
                 Ok(guard) => guard,
@@ -1032,6 +1146,21 @@ impl PlatformBackend for KdeBackend {
                     missing.push((op.handle, op.tx_gen));
                 }
             }
+            if let Some(w) = g.witness.as_ref().filter(|_| observation.is_some()) {
+                if !missing.is_empty() || !wire_ops.is_empty() {
+                    w.translated(
+                        &g,
+                        plan_id,
+                        wire_ops.iter().map(|op| op.internal_id.as_str()),
+                        (
+                            wire_ops.len(),
+                            wire_ops.iter().filter(|op| op.unhide).count(),
+                            0,
+                        ),
+                        !missing.is_empty(),
+                    );
+                }
+            }
             if !wire_ops.is_empty() {
                 g.push_command(KWinCommand::ShowAndMove { ops: wire_ops });
             }
@@ -1047,10 +1176,11 @@ impl PlatformBackend for KdeBackend {
 
     fn dispatch_hide_and_focus(
         &self,
-        _plan_id: u64,
+        plan_id: u64,
         hides: Vec<WindowHideOp>,
         focus: Option<FocusOp>,
     ) {
+        let observation = self.witness.as_ref().and_then(|w| w.begin());
         let gone = {
             let mut g = match self.state.lock() {
                 Ok(guard) => guard,
@@ -1080,6 +1210,18 @@ impl PlatformBackend for KdeBackend {
                     focus_gen: f.focus_gen,
                 })
             });
+            if let Some(w) = g.witness.as_ref().filter(|_| observation.is_some()) {
+                let filtered = !missing.is_empty() || (focus.is_some() && wire_focus.is_none());
+                if filtered || !wire_hides.is_empty() {
+                    w.translated(
+                        &g,
+                        plan_id,
+                        wire_hides.iter().map(|op| op.internal_id.as_str()),
+                        (0, 0, wire_hides.len()),
+                        filtered,
+                    );
+                }
+            }
             if !wire_hides.is_empty() || wire_focus.is_some() {
                 g.push_command(KWinCommand::HideAndFocus {
                     hides: wire_hides,
@@ -1337,6 +1479,9 @@ impl PlatformBackend for KdeBackend {
         entries: &[RecoveryEntry],
         timeout: Duration,
     ) -> RestoreSummary {
+        if let Some(w) = &self.witness {
+            w.fault(service::AUTHORITY);
+        }
         let deadline = Instant::now() + timeout;
         let tok = self.next_internal_token.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
@@ -1543,6 +1688,7 @@ fn reduce_kwin_event(
 ) {
     match ev {
         KWinBridgeEvent::FullSnapshot { monitors, windows } => {
+            g.fault(service::AUTHORITY);
             g.gestures.reconcile();
             let mon_infos: Vec<_> = monitors
                 .iter()
@@ -1573,7 +1719,7 @@ fn reduce_kwin_event(
             g.configure_tracker
                 .reconcile_snapshot(|h| g.window_commands.contains_key(&h));
             g.xwayland_handles.clear();
-            let live_windows = windows
+            let live_windows: Vec<_> = windows
                 .iter()
                 .filter_map(|w| {
                     if w.internal_window {
@@ -1587,6 +1733,11 @@ fn reduce_kwin_event(
                     Some(info)
                 })
                 .collect();
+            if let Some(w) = &g.witness {
+                if let Some(_guard) = w.begin() {
+                    w.snapshot(g, &live_windows);
+                }
+            }
             out.push(PlatformEvent::BridgeReconnected {
                 gnome: None,
                 monitors: mon_infos,
@@ -1740,6 +1891,7 @@ fn reduce_kwin_event(
             }
         }
         KWinBridgeEvent::HotkeyTriggered { binding_id } => {
+            g.fault(service::BATCH);
             out.push(PlatformEvent::HotkeyTriggered {
                 binding_id,
                 at: now,
