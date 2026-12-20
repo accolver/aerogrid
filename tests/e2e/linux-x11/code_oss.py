@@ -14,7 +14,7 @@ import time
 from Xlib import X, XK, display, error
 from Xlib.ext import xtest
 
-from browser import wait_for_b
+from browser import wait_for_workspace
 
 
 def journal_matches(wal, daemon_pid, target, birth):
@@ -173,7 +173,7 @@ alt-2 = 'workspace 2'
     marker, control = prop(a, lifetime), prop(b, lifetime)
     targets = {"A": (a.id, first.pid, marker), "B": (b.id, second.pid, control)}
     # On failure sample native state and WAL before cleanup or any daemon query.
-    transition = partial(wait_for_b, wal=wal, daemon=wm, targets=targets, timeout=30)
+    transition = partial(wait_for_workspace, wal=wal, daemon=wm, targets=targets, timeout=30)
 
     def same_clients():
         return (first.poll() is None and second.poll() is None

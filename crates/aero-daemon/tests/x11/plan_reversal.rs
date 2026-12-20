@@ -937,6 +937,7 @@ async fn stage(
     root: Window,
     atoms: &X11Atoms,
     sock: &Path,
+    wal: &Path,
     journal: impl Fn(&[Window]) -> bool,
 ) -> [Window; 3] {
     let create = |name| {
@@ -964,7 +965,12 @@ async fn stage(
         poll_until(TIMEOUT, || hidden(left)
             && hidden(right)
             && journal(&[left, right]))
-        .await
+        .await,
+        "{next:?} initial hide: left={:?} right={:?} journal={:?} traces={:?}",
+        observed_visibility(conn, atoms, left),
+        observed_visibility(conn, atoms, right),
+        aero_daemon::wal::read_and_verify_wal(wal),
+        ["Left", "Right"].map(|title| hide_trace(sock, title))
     );
     let control = create("Control");
     assert!(
@@ -981,7 +987,15 @@ async fn stage(
     assert!(conn.grab_server().is_ok_and(|c| c.check().is_ok()));
     command(&["workspace", "1"]);
     let staged = || journal(&[left, right, control]);
-    assert!(poll_until(TIMEOUT, staged).await);
+    if !poll_until(TIMEOUT, staged).await {
+        // Debug RPCs need the WM's X connection. Release the grab on failure only.
+        assert!(conn.ungrab_server().is_ok_and(|c| c.check().is_ok()));
+        panic!(
+            "{next:?} staging: journal={:?} traces={:?}",
+            aero_daemon::wal::read_and_verify_wal(wal),
+            ["Left", "Right", "Control"].map(|title| hide_trace(sock, title))
+        );
+    }
     match next {
         Successor::Focus => command(&["focus", "left"]),
         Successor::Warp => command(&["move-mouse", "monitor-force-center"]),
@@ -1029,7 +1043,7 @@ async fn exercise(next: Successor) {
     let root = conn.setup().roots[screen].root;
     let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
     let journal = |hidden: &[Window]| journal_matches_hidden(&wal, daemon.pid(), hidden);
-    let [left, right, control] = stage(next, &conn, root, &atoms, &sock, journal).await;
+    let [left, right, control] = stage(next, &conn, root, &atoms, &sock, &wal, journal).await;
     let visible = |win| observed_visibility(&conn, &atoms, win) == Some(true);
     let hidden = |win| observed_visibility(&conn, &atoms, win) == Some(false);
     let focused = |win| {
@@ -1062,12 +1076,13 @@ async fn exercise(next: Successor) {
     };
     assert!(
         poll_until(TIMEOUT, settled).await,
-        "{next:?}: left={:?}, right={:?}, control={:?}, focus={}, wal={:?}",
+        "{next:?}: left={:?}, right={:?}, control={:?}, focus={}, wal={:?}, traces={:?}",
         observed_visibility(&conn, &atoms, left),
         observed_visibility(&conn, &atoms, right),
         observed_visibility(&conn, &atoms, control),
         read_input_focus(&conn),
-        aero_daemon::wal::read_and_verify_wal(&wal)
+        aero_daemon::wal::read_and_verify_wal(&wal),
+        ["Left", "Right", "Control"].map(|title| hide_trace(&sock, title))
     );
     // `list-windows --all` filters by monitor, excluding workspace-less minimized
     // windows. Check the WM's native client list to rule out an orphaned iconic XID.
