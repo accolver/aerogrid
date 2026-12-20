@@ -39,6 +39,18 @@ if [[ $# == 1 ]]; then
     exit
 fi
 [[ $2 == --private-session && $XDG_RUNTIME_DIR == /tmp/aerogrid-test.*/run ]]
+if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
+    [[ ${AEROGRID_GESTURES:-0} == 0 ]]
+    root=${XDG_RUNTIME_DIR%/run}
+    [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+        ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && $GSETTINGS_BACKEND == keyfile &&
+        $root =~ ^/tmp/aerogrid-test\.[[:alnum:]]{8}$ && -O $root &&
+        $(realpath "$root") == "$root" && $(stat -c %a "$root") == 700 &&
+        $HOME == "$root/home" && $XDG_DATA_HOME == "$root/data" && $XDG_CONFIG_HOME == "$root/config" &&
+        $XDG_CACHE_HOME == "$root/cache" && $XDG_STATE_HOME == "$root/state" &&
+        $(readlink "/proc/$PPID/exe") == */dbus-run-session && -n $DBUS_SESSION_BUS_ADDRESS &&
+        -z ${DISPLAY:-}${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-} ]]
+fi
 if [[ ${AEROGRID_GESTURES:-0} == 1 ]]; then
     root=${XDG_RUNTIME_DIR%/run}
     [[ $1 == gnome && $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
@@ -70,7 +82,11 @@ if [[ ${AEROGRID_MINIMIZE_REFRESH:-0} == 1 ]]; then
 fi
 observer="$XDG_DATA_HOME/gnome-shell/extensions/observer@aerogrid.test"
 mkdir "$observer"
-cp tests/e2e/linux-wayland/observer.js "$observer/extension.js"
+if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
+    cp tests/e2e/linux-wayland/modal.js "$observer/extension.js"
+else
+    cp tests/e2e/linux-wayland/observer.js "$observer/extension.js"
+fi
 cp tests/e2e/linux-wayland/virtual-input.js "$observer/"
 cat > "$observer/metadata.json" <<'EOF'
 {"uuid":"observer@aerogrid.test","name":"AeroGrid test observer","description":"Observe fixture frames","shell-version":["46","47","48","49","50","51"]}
@@ -151,5 +167,9 @@ for ((i=0; i<200; i++)); do
     sleep 0.1
 done
 [[ ${exec_ready:-0} == 1 ]] || { echo 'Shell extensions did not become ready' >&2; exit 1; }
+if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
+    /usr/bin/python3 -B tests/e2e/linux-wayland/modal.py "$shell_pid" "$bin"
+    exit
+fi
 AEROGRID_SHELL_PID=$shell_pid /usr/bin/python3 -B tests/e2e/desktop.py "$XDG_RUNTIME_DIR" "$bin/aerospaced" "$bin/aerospace" \
     /usr/bin/python3 "tests/e2e/linux-wayland/$fixture"
