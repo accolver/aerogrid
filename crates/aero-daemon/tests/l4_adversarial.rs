@@ -1158,7 +1158,14 @@ async fn gnome_late_wal_publication_cannot_authorize_stage_b()
 
 #[tokio::test(start_paused = true)]
 async fn gnome_lifecycle_fences_an_inflight_retry() -> Result<(), Box<dyn std::error::Error>> {
-    for action in ["lock", "locked_refresh", "disable", "destroy", "minimize"] {
+    for action in [
+        "replace",
+        "lock",
+        "locked_refresh",
+        "disable",
+        "destroy",
+        "minimize",
+    ] {
         let tmp = tempfile::tempdir()?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let gate = Arc::new(late_wal::Gate {
@@ -1180,49 +1187,44 @@ async fn gnome_lifecycle_fences_an_inflight_retry() -> Result<(), Box<dyn std::e
         h.run_ipc_sync(&["workspace", "2"]);
         let p = h.next_hide();
         let at = h.clock.advance_ms(1);
-        for outcome in h.execute(p).await {
+        let failed = h.execute(p).await;
+        assert!(matches!(
+            failed.as_slice(),
+            [ApplyOutcome::WalFailed { .. }]
+        ));
+        for outcome in failed {
             h.brain
                 .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
         }
         h.brain.drain_all(at);
         h.brain.drain_all(h.clock.advance_ms(100));
         let retry = h.next_hide();
-        let task = tokio::spawn(h.coordinator.clone().execute_plan_async(
-            retry.plan,
-            retry.monitors,
-            retry.now_ms,
-        ));
+        let retry_id = retry.plan.plan_id;
+        let retry_seq = retry.plan.wal_seq;
+        let task = tokio::spawn(h.coordinator.clone().execute_packet_async(retry));
         gate.entered.notified().await;
-        let at = h.clock.advance_ms(1);
         let handle = PlatformWindowHandle(10);
-        match action {
-            "disable" => {
-                h.run_ipc_sync(&["enable", "off"]);
-            }
-            "destroy" => h
-                .brain
-                .push_platform_event(PlatformEvent::WindowDestroyed { handle, at }),
-            "minimize" => h
-                .brain
-                .push_platform_event(PlatformEvent::WindowStateChanged {
-                    handle,
-                    is_native_fullscreen: None,
-                    is_minimized: Some(true),
-                    is_app_hidden: None,
-                    at,
-                }),
-            _ => h
-                .brain
-                .push_platform_event(PlatformEvent::SessionLocked { at }),
-        }
-        if action == "locked_refresh" {
-            reconnect_editor(&mut h.brain, at);
-        }
-        h.brain.drain_all(at);
+        interrupt_gnome_retry(&mut h, action, handle);
         tx.send(())?;
-        assert_eq!(task.await?, []);
-        assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+        let outcomes = task.await?;
+        assert!(!h.backend.is_hidden(handle), "stale hide after {action}");
         assert_eq!(h.coordinator.current_recovery_entries(), []);
+        let rollback = aero_daemon::read_and_verify_wal(gate.disk.path())?.ok_or("no retry WAL")?;
+        assert_eq!(rollback.payload.wal_seq, retry_seq);
+        assert_eq!(rollback.payload.entries, [], "{action}");
+        if action == "replace" {
+            assert_eq!(
+                outcomes,
+                [ApplyOutcome::GnomeHideRejected {
+                    plan_id: retry_id,
+                    epoch: 1,
+                    cancelled_at_show: false,
+                }]
+            );
+            verify_replacement_ownership(&mut h, &gate.disk, retry_seq, outcomes).await?;
+            continue;
+        }
+        assert_eq!(outcomes, []);
         for p in h.brain.take_pending_async_plans() {
             assert_eq!(p.plan.hides, []);
             if action == "disable" {
@@ -1240,6 +1242,90 @@ async fn gnome_lifecycle_fences_an_inflight_retry() -> Result<(), Box<dyn std::e
             assert!(h.backend.is_hidden(PlatformWindowHandle(10)));
         }
     }
+    Ok(())
+}
+
+fn interrupt_gnome_retry(h: &mut L4Harness, action: &str, handle: PlatformWindowHandle) {
+    let at = h.clock.advance_ms(1);
+    match action {
+        // The replacement sender is live before Brain receives its Hello.
+        "replace" => h.backend.set_gnome_epoch(2),
+        "disable" => {
+            h.run_ipc_sync(&["enable", "off"]);
+        }
+        "destroy" => h
+            .brain
+            .push_platform_event(PlatformEvent::WindowDestroyed { handle, at }),
+        "minimize" => h
+            .brain
+            .push_platform_event(PlatformEvent::WindowStateChanged {
+                handle,
+                is_native_fullscreen: None,
+                is_minimized: Some(true),
+                is_app_hidden: None,
+                at,
+            }),
+        "lock" | "locked_refresh" => {
+            h.brain
+                .push_platform_event(PlatformEvent::SessionLocked { at });
+            if action == "locked_refresh" {
+                reconnect_editor(&mut h.brain, at);
+            }
+        }
+        _ => panic!("unexpected lifecycle action: {action}"),
+    }
+    h.brain.drain_all(at);
+}
+
+async fn verify_replacement_ownership(
+    h: &mut L4Harness,
+    disk: &aero_daemon::DiskWalWriter,
+    retry_seq: u64,
+    stale: Vec<ApplyOutcome>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let handle = PlatformWindowHandle(10);
+    let at = h.clock.advance_ms(1);
+    h.stream = 2;
+    h.brain
+        .push_platform_event(PlatformEvent::BridgeReconnected {
+            gnome: Some(Box::new(aero_platform::backend::GnomeSnapshot {
+                epoch: h.stream,
+                owned: std::collections::BTreeSet::new(),
+                ambiguous: std::collections::BTreeSet::new(),
+            })),
+            minimize_ownership_known: true,
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+            live_windows: vec![test_window(10, 100, "Editor")],
+            at,
+        });
+    h.brain.drain_all(at);
+    h.run_disable_queue().await;
+    let fresh = aero_daemon::read_and_verify_wal(disk.path())?.ok_or("no replacement WAL")?;
+    assert!(fresh.payload.wal_seq > retry_seq);
+    assert_eq!(fresh.payload.entries.len(), 1);
+    assert_eq!(fresh.payload.entries[0].handle, handle);
+    assert_eq!(
+        h.coordinator.current_recovery_entries(),
+        fresh.payload.entries
+    );
+    assert!(h.backend.is_hidden(handle));
+
+    // Late rejection of epoch 1 cannot undo epoch 2 or earn another retry.
+    let at = h.clock.advance_ms(1);
+    for outcome in stale {
+        h.brain
+            .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
+    }
+    h.brain.drain_all(at);
+    h.brain.drain_all(h.clock.advance_ms(100));
+    assert!(h.brain.take_pending_coordinator_ops().is_empty());
+    assert!(h.brain.is_window_hidden(handle));
+    assert!(h.backend.is_hidden(handle));
+    assert_eq!(
+        h.coordinator.current_recovery_entries(),
+        fresh.payload.entries
+    );
+    assert_eq!(aero_daemon::read_and_verify_wal(disk.path())?, Some(fresh));
     Ok(())
 }
 
