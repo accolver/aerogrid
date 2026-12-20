@@ -98,6 +98,14 @@ long-term resource stability.
   rejected a 1,200 ms timer. Before #116, the same journal assertion failed
   on Shell 46 and 48. The [hosted Shell 46 run](https://github.com/accolver/aerogrid/actions/runs/50591779952/job/156107080957)
   passed with 3,000,324 µs grace, one restoration and no control mutations.
+- **GNOME after native show:** At `3a60965`, the native show preceded the
+  journal rename by 247 µs on local Shell 48.7 and by 301/262 µs on
+  [Shell 46 PR](https://github.com/accolver/aerogrid/actions/runs/50620626668/job/156197222817)
+  and [push](https://github.com/accolver/aerogrid/actions/runs/50620608541/job/156197166830).
+  Killing the daemon at rename entry preserved both the published sequence 2
+  and empty unpublished candidate 4 byte-for-byte. The target was restored
+  exactly once. Neither frame changed during the three-second disconnect
+  grace period. Both hosted runs also passed the withheld-show test.
 - **KWin 6.3.6:** [#177 at `08cfea7`](https://github.com/accolver/aerogrid/issues/177#issuecomment-7881760024)
   failed. Before rename, sequence 2 still had one entry but the pending
   sequence 3 was empty. After rename, a new inode held zero entries while
