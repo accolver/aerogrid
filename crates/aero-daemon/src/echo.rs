@@ -684,8 +684,9 @@ impl GeometryEchoFsm {
         now: SimInstant,
     ) {
         if matches!(self.state(handle),
-            Some(GeometryState::Applying { expected_gen, req_rect, .. })
-                if *expected_gen == generation && rects_within_tolerance(rect, *req_rect, tolerance))
+            Some(GeometryState::Applying { expected_gen, req_rect, settle_deadline, .. })
+                if *expected_gen == generation && now < *settle_deadline
+                    && rects_within_tolerance(rect, *req_rect, tolerance))
         {
             self.reduce_applied(handle, generation, rect, tolerance, now);
         }
