@@ -11,6 +11,7 @@ use aero_ipc::ClientRequest;
 use aero_ipc::client::{IpcClient, IpcClientConfig};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, MapState, WindowClass};
@@ -44,10 +45,16 @@ async fn launch(program: &str, args: &[&str]) -> (Child, String) {
     (child, line.trim().to_owned())
 }
 
+enum Lookup {
+    Suspend,
+    Hint(bool),
+    Hold(oneshot::Sender<()>, oneshot::Receiver<()>),
+}
+
 struct Login {
     path: &'static str,
     requested_pid: Option<u32>,
-    suspend_during_lookup: bool,
+    lookup: Option<Lookup>,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
@@ -59,9 +66,24 @@ impl Login {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> OwnedObjectPath {
         self.requested_pid = Some(pid);
-        if self.suspend_during_lookup {
-            // This signal precedes the method reply and final match rule.
-            suspend(conn, true).await;
+        // Emit once, in wire order before the method reply. A second
+        // GetSessionByPID cannot rescue a lost notification.
+        match self.lookup.take() {
+            Some(Lookup::Suspend) => suspend(conn, true).await,
+            Some(Lookup::Hint(active)) => {
+                hint(conn, self.path, active).await;
+                // More than a zbus receive queue of unrelated transitions
+                // must not evict our one notification or stall the reply.
+                for i in 0..80 {
+                    hint(conn, "/org/freedesktop/login1/session/other", i % 2 == 0).await;
+                }
+            }
+            Some(Lookup::Hold(started, release)) => {
+                hint(conn, self.path, true).await;
+                started.send(()).unwrap();
+                release.await.unwrap();
+            }
+            None => {}
         }
         self.path.try_into().unwrap()
     }
@@ -132,7 +154,7 @@ impl Bus {
             .unwrap();
     }
 
-    async fn own_login(&self, path: &'static str, suspend_during_lookup: bool) {
+    async fn own_login(&self, path: &'static str, lookup: Lookup) {
         self.conn
             .object_server()
             .at(
@@ -140,31 +162,30 @@ impl Bus {
                 Login {
                     path,
                     requested_pid: None,
-                    suspend_during_lookup,
+                    lookup: Some(lookup),
                 },
             )
             .await
             .unwrap();
         self.conn.request_name(LOGIN).await.unwrap();
     }
+}
 
-    async fn hint(&self, path: &str, active: bool) {
-        let changed = std::collections::HashMap::from([("LockedHint", Value::Bool(active))]);
-        self.conn
-            .emit_signal(
-                None::<&str>,
-                path,
-                "org.freedesktop.DBus.Properties",
-                "PropertiesChanged",
-                &(
-                    "org.freedesktop.login1.Session",
-                    changed,
-                    Vec::<String>::new(),
-                ),
-            )
-            .await
-            .unwrap();
-    }
+async fn hint(conn: &zbus::Connection, path: &str, active: bool) {
+    let changed = std::collections::HashMap::from([("LockedHint", Value::Bool(active))]);
+    conn.emit_signal(
+        None::<&str>,
+        path,
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        &(
+            "org.freedesktop.login1.Session",
+            changed,
+            Vec::<String>::new(),
+        ),
+    )
+    .await
+    .unwrap();
 }
 
 async fn suspend(conn: &zbus::Connection, active: bool) {
@@ -282,6 +303,11 @@ impl Desktop {
     }
 
     async fn wait_session(&self, expected: &str) {
+        self.wait_session_with_map(expected, MapState::VIEWABLE)
+            .await;
+    }
+
+    async fn wait_session_with_map(&self, expected: &str, map: MapState) {
         let id = self
             .query(&["list-windows", "--all", "--format", "%{window-id}"])
             .unwrap();
@@ -291,7 +317,7 @@ impl Desktop {
                 let snapshot = self
                     .query(&["debug-windows", "--window-id", id.trim()])
                     .unwrap();
-                assert_eq!(self.state(), MapState::VIEWABLE);
+                assert_eq!(self.state(), map);
                 if snapshot.lines().any(|line| line == expected) {
                     break;
                 }
@@ -347,12 +373,12 @@ impl Desktop {
 async fn wake_while_locked_then_relock_during_grace() {
     let session = Bus::start().await;
     let system = Bus::start().await;
-    system.own_login(SESSION, true).await;
+    system.own_login(SESSION, Lookup::Suspend).await;
     session.conn.request_name(SAVER).await.unwrap();
     let d = Desktop::start(&session.address, &system.address).await;
     session.subscribed("ActiveChanged", SAVER).await;
-    system.subscribed("PropertiesChanged", SESSION).await;
     system.subscribed("NameOwnerChanged", LOGIN).await;
+    d.wait_session("locked").await;
     let login = system
         .conn
         .object_server()
@@ -360,13 +386,12 @@ async fn wake_while_locked_then_relock_during_grace() {
         .await
         .unwrap();
     assert_eq!(login.get().await.requested_pid, d.daemon.id());
-    d.wait_session("locked").await;
     assert!(d.command(&["workspace", "2"]));
     d.remains_visible(200).await;
-    system.hint(SESSION, true).await;
+    hint(&system.conn, SESSION, true).await;
     suspend(&system.conn, false).await;
     d.remains_visible(1650).await;
-    system.hint(SESSION, false).await;
+    hint(&system.conn, SESSION, false).await;
     d.wait_session("grace").await;
     session.saver(true).await;
     d.wait_session("locked").await;
@@ -381,12 +406,12 @@ async fn wake_while_locked_then_relock_during_grace() {
 #[tokio::test]
 async fn system_only_survives_login_service_replacement() {
     let bus = Bus::start().await;
-    bus.own_login(SESSION, false).await;
+    bus.own_login(SESSION, Lookup::Hint(true)).await;
     let d = Desktop::start(MISSING, &bus.address).await;
-    bus.subscribed("PropertiesChanged", SESSION).await;
     bus.subscribed("NameOwnerChanged", LOGIN).await;
-    bus.hint(SESSION, true).await;
     d.wait_session("locked").await;
+    bus.subscribed("PropertiesChanged", "org.freedesktop.login1.Session")
+        .await;
     assert!(d.command(&["workspace", "2"]));
     bus.conn.release_name(LOGIN).await.unwrap();
     d.remains_visible(1650).await;
@@ -399,13 +424,87 @@ async fn system_only_survives_login_service_replacement() {
         conn: replacement,
         ..bus
     };
-    replacement.own_login(REPLACEMENT, false).await;
+    let before = Instant::now();
     replacement
-        .subscribed("PropertiesChanged", REPLACEMENT)
+        .own_login(REPLACEMENT, Lookup::Hint(false))
         .await;
-    replacement.hint(SESSION, false).await;
+    d.wait_session("grace").await;
+    d.hides().await;
+    assert!(before.elapsed() >= Duration::from_millis(1500));
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn sleep_and_wake_do_not_wait_for_stalled_session_lookup() {
+    let bus = Bus::start().await;
+    let (started, entered) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    bus.own_login(SESSION, Lookup::Hold(started, held)).await;
+    let d = Desktop::start(MISSING, &bus.address).await;
+    timeout(LIMIT, entered).await.unwrap().unwrap();
+    timeout(Duration::from_millis(750), async {
+        suspend(&bus.conn, true).await;
+        d.wait_session("locked").await;
+        assert!(d.command(&["workspace", "2"]));
+        suspend(&bus.conn, false).await;
+        d.wait_session("grace").await;
+    })
+    .await
+    .unwrap();
+    d.hides().await;
+    release.send(()).unwrap();
+    // Barrier: the timed-out reply (and its buffered true) must not be
+    // accepted. A fresh sleep/wake still settles normally on this owner.
+    let login = bus
+        .conn
+        .object_server()
+        .interface::<_, Login>(MANAGER)
+        .await
+        .unwrap();
+    assert_eq!(login.get().await.requested_pid, d.daemon.id());
+    suspend(&bus.conn, true).await;
+    d.wait_session_with_map("locked", MapState::UNMAPPED).await;
+    suspend(&bus.conn, false).await;
+    d.wait_session_with_map("grace", MapState::UNMAPPED).await;
+    assert!(d.command(&["workspace", "1"]));
+    timeout(LIMIT, async {
+        while d.state() != MapState::VIEWABLE {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn replacement_before_old_reply_discards_the_old_lookup_and_its_hints() {
+    let bus = Bus::start().await;
+    let (started, entered) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    bus.own_login(SESSION, Lookup::Hold(started, held)).await;
+    let d = Desktop::start(MISSING, &bus.address).await;
+    timeout(LIMIT, entered).await.unwrap().unwrap();
+    let old = bus.conn.clone();
+    old.release_name(LOGIN).await.unwrap();
+    let replacement = Bus {
+        conn: zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap(),
+        ..bus
+    };
+    replacement.own_login(REPLACEMENT, Lookup::Hint(true)).await;
+    timeout(Duration::from_millis(750), d.wait_session("locked"))
+        .await
+        .unwrap();
+    assert!(d.command(&["workspace", "2"]));
+    release.send(()).unwrap();
+    hint(&replacement.conn, SESSION, false).await;
     d.remains_visible(1650).await;
-    replacement.hint(REPLACEMENT, false).await;
+    hint(&replacement.conn, REPLACEMENT, false).await;
+    d.wait_session("grace").await;
     d.hides().await;
     d.stop().await;
 }

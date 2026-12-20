@@ -897,8 +897,14 @@ neither is a startup prerequisite. Serialize source-mask changes and FIFO
 delivery using the Brain clock origin. Stop both watches before Brain shutdown.
 These are live signals, not an initial lock-state probe: `LockedHint` requires
 login1 to resolve the daemon PID to a session. Wake clears only the sleep bit.
-On login1 owner change, retire the old path rule and resolve the PID again
-against the new owner. Only its current session path may release `LockedHint`.
+Subscribe to login1 `PropertiesChanged` for `org.freedesktop.login1.Session`
+before PID lookup. Keep this sender-scoped rule across owner changes. Read
+sleep, owner and lookup messages in bus order; never wait for the session
+reply to process sleep. During the 1 s lookup, retain the last two distinct
+hint transitions per path (first 64 paths, up to 512 bytes each); replay only
+those matching the exact PID path
+from the current unique owner and request serial. Discard unresolved hints
+on timeout or owner change and resolve again for each new owner.
 While frozen, `debug-windows` reports `x11_session: locked` or `x11_session: grace`.
 Loss of a service or bus is not proof of unlock: keep any active bit until an
 explicit release. If the bus itself disappears or a replacement service cannot
