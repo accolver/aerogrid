@@ -827,6 +827,7 @@ except (BrokenPipeError, ConnectionResetError):
     })
     .await;
     let mut next = UnixStream::connect(backend.socket_path()).await.unwrap();
+    next.write_all(&hello_line).await.unwrap();
     next.write_all(b"{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n")
         .await
         .unwrap();
@@ -882,7 +883,7 @@ except (BrokenPipeError, ConnectionResetError):
             cross_dpi_move: false,
         }]
     };
-    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_show(3, 118, restore(), true, &|| true));
     replacement.get_mut().write_all(&hello_line).await.unwrap();
     let mut line = String::new();
     tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
@@ -898,8 +899,10 @@ except (BrokenPipeError, ConnectionResetError):
     ));
     assert!(!backend.dispatch_gnome_show(1, 118, restore(), true, &|| true));
     assert!(!backend.dispatch_gnome_hide(1, 118, vec![], None, &|| true));
-    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| false));
-    assert!(backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_hide(2, 118, vec![], None, &|| true));
+    assert!(!backend.dispatch_gnome_show(3, 118, restore(), true, &|| false));
+    assert!(backend.dispatch_gnome_show(3, 118, restore(), true, &|| true));
     for _ in 0..2 {
         line.clear();
         tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
@@ -917,7 +920,7 @@ except (BrokenPipeError, ConnectionResetError):
             matches!(
                 ev,
                 PlatformEvent::GnomeFrameApplied {
-                    epoch: 2,
+                    epoch: 3,
                     handle: PlatformWindowHandle(101),
                     tx_gen: 118,
                     ..
