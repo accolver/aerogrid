@@ -741,6 +741,25 @@ async fn run_coordinator_worker(
                     .retire_async(receipt, Some(ack))
                     .await;
             }
+            PendingCoordinatorOp::QueryGnomePointer {
+                epoch,
+                plan_id,
+                flushed,
+                token,
+            } => {
+                if !coordinator
+                    .query_gnome_pointer(epoch, plan_id, flushed, token)
+                    .await
+                {
+                    let _ = feedback_tx
+                        .send(ActorMsg::PlatformEvent(PlatformEvent::RpcResult {
+                            token,
+                            result: Err(aero_platform::PlatformError::BridgeDisconnected),
+                            at: sim_now(started),
+                        }))
+                        .await;
+                }
+            }
             PendingCoordinatorOp::ConfirmDestroy(receipt) => {
                 Arc::clone(&coordinator)
                     .confirm_destroy_async(receipt)
@@ -749,11 +768,9 @@ async fn run_coordinator_worker(
             PendingCoordinatorOp::ConfirmShow(receipt) => {
                 Arc::clone(&coordinator).confirm_show_async(receipt).await;
             }
-            PendingCoordinatorOp::ExecutePlan(packet) => {
-                let after_states = packet.after_plan_native_states;
-                let outcomes = Arc::clone(&coordinator)
-                    .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
-                    .await;
+            PendingCoordinatorOp::ExecutePlan(mut packet) => {
+                let after_states = std::mem::take(&mut packet.after_plan_native_states);
+                let outcomes = Arc::clone(&coordinator).execute_packet_async(*packet).await;
                 for (token, handle, state_op) in after_states {
                     coordinator
                         .dispatch_native_window_state_serialized(token, handle, state_op, None)
@@ -795,12 +812,13 @@ async fn run_coordinator_worker(
                     .await;
             }
             PendingCoordinatorOp::PruneAllHidden {
+                retain_gnome,
                 wal_seq,
                 monitors,
                 now_ms,
             } => {
                 Arc::clone(&coordinator)
-                    .prune_all_hidden_async(wal_seq, monitors, now_ms)
+                    .prune_all_hidden_async(wal_seq, monitors, now_ms, retain_gnome)
                     .await;
             }
         }

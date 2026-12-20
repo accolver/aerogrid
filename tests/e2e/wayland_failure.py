@@ -41,7 +41,9 @@ def checkpoint_summary(checkpoints):
 
     evidence = counters(checkpoints, (
         "before_seq", "first_hide_seq", "shown_seq", "after_wal_seq", "pair",
-        "switches", "seq", "wal_seq", "previous_seq", "previous_wal"))
+        "switches", "seq", "wal_seq", "previous_seq", "previous_wal", "last_pair_seq",
+        *(f"reload_{cycle}_{stage}_seq" for cycle in (1, 2)
+          for stage in ("parked", "fence", "shown", "rehidden"))))
     seconds = checkpoints.get("seconds")
     if type(seconds) in (float, int) and 0 <= seconds < 2**64:
         evidence["seconds"] = seconds

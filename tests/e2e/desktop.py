@@ -77,6 +77,52 @@ def fixture_snapshot(data, fixture_pid, gesture):
     return data
 
 
+def rehide_trace(work):
+    """Freeze the last observer flush without trusting arbitrary JSON fields."""
+    numbers = {"us", "stream", "depth", "id", "pending", "tx", "focus", "wal", "order", "count"}
+    flags = {"locked", "refresh", "minimized", "owned", "unhide", "reconnect", "active"}
+    kinds = {"hello", "close", "notify", "warning", "runtime", "restore",
+             "hidden-attempt", "frame-attempt", "focus-notify", "focus-attempt", "activation-attempt"}
+    kinds.update(op + suffix for op in ("hide", "show", "focus", "disable")
+                 for suffix in ("", "-result", "-error"))
+
+    def event(row):
+        if not isinstance(row, dict) or row.get("kind") not in kinds:
+            raise ValueError
+        result = {"kind": row["kind"]}
+        for key, value in row.items():
+            if key in numbers and type(value) is int and 0 <= value < 2**53:
+                result[key] = value
+            if key in flags and type(value) is bool:
+                result[key] = value
+        if row.get("warning") in ("collision", "timeout", "other"):
+            result["warning"] = row["warning"]
+        return result
+
+    try:
+        with (work / "rehide-live.json").open("rb") as source:
+            raw = source.read(65537)
+        if len(raw) > 65536:
+            return "oversized"
+        trace = json.loads(raw)
+        if not isinstance(trace, dict) or not isinstance(trace["events"], list) or len(trace["events"]) > 96:
+            raise ValueError
+        frozen = {"events": [event(row) for row in trace["events"]]}
+        for key in ("observerSeq", "flushedUs", "order", "streams", "dropped", "errors"):
+            if type(trace[key]) is not int or not 0 <= trace[key] < 2**53:
+                raise ValueError
+            frozen[key] = trace[key]
+        frozen["locked"] = trace.get("locked") is True
+        for key in ("reconnect", "disable", "close", "warning"):
+            if key in trace:
+                frozen[key] = event(trace[key])
+        return frozen
+    except FileNotFoundError:
+        return "missing"
+    except (KeyError, TypeError, ValueError, OSError, RecursionError):
+        return "unreadable"
+
+
 def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
 
@@ -122,7 +168,13 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
         }
 
     def capture():
-        return {"native": sample("frames.json", native), "journal": sample("recovery.json", journal)}
+        result = {"native": sample("frames.json", native), "journal": sample("recovery.json", journal)}
+        if os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1":
+            result["warning"] = sample("wal-warning.json", lambda data: {
+                "seq": int(data["seq"]),
+                "collision": None if data["collision"] is None else int(data["collision"]),
+            })
+        return result
 
     def publish():
         tmp = work / "failure.json.tmp"
@@ -135,6 +187,7 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
     if gesture:
         evidence["gesture"] = gesture
     evidence.update(capture())
+    evidence["bridge"] = rehide_trace(work)
     publish()
     if daemon_pid is None:
         return
@@ -156,6 +209,15 @@ def run(work, daemon, cli, fixture_cmd):
                     or os.environ.get("WAYLAND_DISPLAY") != "aerogrid-test"):
         raise RuntimeError("bridge lifecycle requires the private compositor runner")
     outputs = None
+    priority = kde and os.environ.get("AEROGRID_KWIN_PRIORITY") == "1"
+    occupied_kde = kde and os.environ.get("AEROGRID_KWIN_OCCUPIED") in ("1", "equal")
+    if occupied_kde:
+        from kwin_occupied import configure, run_occupied
+        configure(work, True)
+    if priority:
+        from kwin_priority import doctor, verify
+        doctor(work, "output.Virtual-1.scale.2", "output.Virtual-1.priority.1",
+               "output.Virtual-0.priority.2")
     mixed = os.environ.get("AEROGRID_MIXED")
     if not mac and not kde and mixed in ("1", "occupied", "pending"):
         from mutter import VirtualOutputs
@@ -206,6 +268,8 @@ outer.bottom = 8
 
         def connected():
             names = query("list-monitors", "--format", "%{monitor-name}").splitlines()
+            if priority or occupied_kde:
+                return names == ["Virtual-0", "Virtual-1"]
             return len(names) == 1 and names[0] != "Wayland Display"
 
         def snapshot():
@@ -218,7 +282,10 @@ outer.bottom = 8
                                        if "AG-FRAMES:" in line))
             else:
                 data = json.loads(report.read_text())
-            return fixture_snapshot(data, fixture.pid, gesture)
+            result = fixture_snapshot(data, fixture.pid, gesture)
+            if kde and result:
+                checkpoints["last_pair_seq"] = result["seq"]
+            return result
 
         if existing:
             fixture = subprocess.Popen(fixture_cmd)
@@ -233,7 +300,7 @@ outer.bottom = 8
                             "--object-path", "/KWin", "--method", "org.kde.KWin.reconfigure"],
                            check=True, timeout=5)
 
-        wait("real single display", connected, children, 30)
+        wait("two KWin displays" if priority or occupied_kde else "real single display", connected, children, 30)
         if mac and query("list-windows", "--all", "--count") != "0":
             raise RuntimeError("expected an empty disposable Aqua login")
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
@@ -307,6 +374,10 @@ outer.bottom = 8
             from wayland_soak import endure
             endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkpoints, int(soak))
             return
+        if priority:
+            return verify(work, adopted, query, wait, children, handles)
+        if occupied_kde:
+            return run_occupied(work, before, snapshot, query, wait, children, manager, wal, fixture.pid)
         if budget == "1":
             from wayland_budgets import measure
             measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
@@ -417,7 +488,7 @@ outer.bottom = 8
 
         if kde:
             replace_script(work, wait, children, snapshot, hidden, query, events,
-                           before, last_focus, manager.pid)
+                           before, last_focus, manager.pid, checkpoints)
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
         if refresh:
@@ -427,6 +498,38 @@ outer.bottom = 8
             wait("both owned hides return after refresh", adopted, children)
             query("workspace", "2")
             parked = wait("both tiles hidden again", hidden, children)
+            query("enable", "off")
+            wait("same-stream Hello during disable",
+                 lambda: "AG-DISABLE-REFRESH" in (work / "shell.log").read_text(errors="replace"), children)
+
+            def disabled_restored():
+                data = snapshot()
+                return (data and data["seq"] > parked["seq"] and len(data["windows"]) == 2
+                        and all(not w["minimized"] and w["frame"] == original.get(w["id"])
+                                for w in data["windows"])
+                        and not json.loads(wal.read_text())["entries"])
+
+            wait("disable refresh restores both frames and prunes WAL", disabled_restored, children)
+            query("enable", "on")
+            parked = wait("re-enable hides both tiles under fresh WAL", hidden, children)
+            query("enable", "off")
+
+            def inactive_replayed():
+                for line in (work / "shell.log").read_text(errors="replace").splitlines():
+                    if "AG-INACTIVE-REPLAY:" in line:
+                        return int(line.split("AG-INACTIVE-REPLAY:")[1].split()[0]) < 3_000_000
+                return False
+
+            wait("inactive config replayed before disconnect timer", inactive_replayed, children)
+            wait("fast reconnect restores owned tiles and prunes WAL", disabled_restored, children)
+            query("enable", "on")
+            parked = wait("re-hide after disabled reconnect", hidden, children)
+            query("enable", "off")
+            wait("visible Hello followed by both delayed Hidden replies",
+                 lambda: "AG-VISIBLE-BEFORE-HIDDEN" in (work / "shell.log").read_text(errors="replace"), children)
+            wait("delayed Hidden restores both tiles and prunes WAL", disabled_restored, children)
+            query("enable", "on")
+            parked = wait("re-hide after delayed acknowledgements", hidden, children)
         if not mac:
             def switch(name):
                 offset = events.stat().st_size
@@ -450,9 +553,26 @@ outer.bottom = 8
                 set_bridge(False, children)
                 shown = wait("disable restores hidden frames", lambda: visible(False), children)
                 visible_seq = json.loads(wal.read_text())["wal_seq"]
+                inject = os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1"
+                if inject:
+                    wal.with_name(f".recovery.json.tmp.{manager.pid}.3").touch(exist_ok=False)
                 checkpoints.update(shown_seq=shown["seq"], after_wal_seq=visible_seq)
                 set_bridge(True, children)
                 parked = wait("same daemon re-hides after bridge reload", rehidden, children)
+                if inject:
+                    # The panel update can lag native minimization. Require a newer
+                    # observation of the failed write between the prune and retry.
+                    def collision_confirmed():
+                        data = rehidden()
+                        if not data or data["seq"] <= parked["seq"]:
+                            return None
+                        warning = json.loads((work / "wal-warning.json").read_text())
+                        if warning.get("seq") != data["seq"] or warning.get("collision") != visible_seq + 2:
+                            return None
+                        return data if json.loads(wal.read_text())["wal_seq"] == visible_seq + 3 else None
+
+                    parked = wait("GNOME WAL collision and fresh native re-hide without CLI probes",
+                                  collision_confirmed, children)
 
             switch("1")
             shown = wait("same frames, flags and native focus after unhide", visible, children)

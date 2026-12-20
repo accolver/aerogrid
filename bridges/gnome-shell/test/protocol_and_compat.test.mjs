@@ -287,6 +287,72 @@ test('a delayed workspace hide, show and focus cannot claim a native minimize', 
     assert.equal(bridge._pendingMinimizeOps.size, 0);
 });
 
+test('a transient Mutter move failure does not retire a tracked window', async () => {
+    const { bridge, drain } = heldBridge();
+    const target = { x: 10, y: 20, width: 800, height: 600 };
+    let attempts = 0;
+    const win = {
+        move_resize_frame() {
+            if (++attempts === 1) throw new Error('transient move failure');
+        },
+        get_frame_rect: () => target,
+    };
+    bridge._firstFrameTimers = new Map();
+    bridge._firstFrameSignals = new Map();
+    bridge._pendingMinimizeOps = new Map();
+    bridge._trackedWindows.set(42, { win, signals: [] });
+    const op = { window_id: 42, target_rect: target };
+    bridge._cmdShowAndMove([{ ...op, tx_gen: 1 }, { ...op, tx_gen: 2 }]);
+    bridge._onWindowUnmanaged(42);
+    assert.equal(attempts, 2);
+    assert.deepEqual(await drain(), [
+        { type: 'FrameApplied', window_id: 42, tx_gen: 2, observed_rect: target },
+        { type: 'WindowDestroyed', window_id: 42 },
+    ]);
+});
+
+test('failed unminimize retains recovery ownership; missing entries report destruction', async () => {
+    const { bridge, drain } = heldBridge();
+    bridge._pendingMinimizeOps = new Map();
+    bridge._hiddenByAerospace.add(42);
+    bridge._trackedWindows.set(42, {
+        win: { minimized: true, unminimize() { throw new Error('transient unminimize'); } },
+    });
+    bridge._cmdShowAndMove([{ window_id: 42, tx_gen: 1 }, { window_id: 43, tx_gen: 2 }]);
+    bridge._cmdHideAndFocus([{ window_id: 44, tx_gen: 3 }], null);
+    assert.ok(bridge._hiddenByAerospace.has(42));
+    assert.equal(bridge._pendingMinimizeOps.size, 0);
+    const { win } = bridge._trackedWindows.get(42);
+    win.unminimize = () => { win.minimized = false; };
+    assert.equal(bridge._recoverAllHiddenSync(), 1);
+    assert.equal(win.minimized, false);
+    assert.deepEqual(await drain(), [
+        { type: 'WindowDestroyed', window_id: 43 },
+        { type: 'WindowDestroyed', window_id: 44 },
+    ]);
+});
+
+test('unminimize notifying before throwing cannot undo a later user minimize', async () => {
+    const { bridge, drain } = heldBridge();
+    bridge._pendingMinimizeOps = new Map();
+    bridge._hiddenByAerospace.add(42);
+    const win = {
+        minimized: true,
+        unminimize() {
+            this.minimized = false;
+            bridge._onWindowMinimizedChanged(this, 42);
+            throw new Error('already visible');
+        },
+    };
+    bridge._trackedWindows.set(42, { win });
+    bridge._cmdShowAndMove([{ window_id: 42, tx_gen: 1 }]);
+    win.minimized = true;
+    bridge._onWindowMinimizedChanged(win, 42);
+    bridge._recoverAllHiddenSync();
+    assert.equal(win.minimized, true);
+    assert.deepEqual(await drain(), [{ type: 'WindowStateChanged', window_id: 42, is_minimized: true }]);
+});
+
 test('overflow finishes partial drag start then reconciles once without another signal', async () => {
     const { bridge, layoutManager, signals, drain, step } = heldBridge();
     const win = { get_id: () => 42, get_frame_rect: () => ({ width: 30, height: 20 }) };

@@ -2,9 +2,11 @@
 
 import json
 import os
+import re
+import subprocess
 import uuid
 
-from wayland_failure import LIMIT, checkpoint_summary, logical_summary
+from wayland_failure import LIMIT, checkpoint_summary, inspect, logical_summary
 
 
 def read_sample(path):
@@ -26,6 +28,39 @@ def read_sample(path):
 
 def kwin_id(value):
     return "{" + str(uuid.UUID(value)) + "}"
+
+
+def script_status(work):
+    """Query only the private runner's KWin, even if the well-known name changes."""
+    status = {"ag-observer": "unavailable", "aerospace-rs": "unavailable"}
+    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    if (not address or not work.match("/tmp/aerogrid-test.*/run")
+            or str(work) != os.environ.get("XDG_RUNTIME_DIR")
+            or os.environ.get("WAYLAND_DISPLAY") != "aerogrid-test"):
+        return status
+
+    def call(dest, path, method, arg):
+        return inspect("gdbus", "call", "--address", address, "--dest", dest,
+                       "--object-path", path, "--method", method, arg)
+
+    bus = "org.freedesktop.DBus"
+    path = "/org/freedesktop/DBus"
+    try:
+        pid = int(os.environ["AEROGRID_SHELL_PID"])
+        owner = re.fullmatch(r"\('(:[0-9]+\.[0-9]+)',\)",
+                             call(bus, path, bus + ".GetNameOwner", "org.kde.KWin"))
+        if not owner or call(bus, path, bus + ".GetConnectionUnixProcessID",
+                             owner[1]) != f"(uint32 {pid},)":
+            return status
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError):
+        return status
+    for name in status:
+        try:
+            reply = call(owner[1], "/Scripting", "org.kde.kwin.Scripting.isScriptLoaded", name)
+            status[name] = {"(true,)": True, "(false,)": False}[reply]
+        except (KeyError, ValueError, OSError, subprocess.SubprocessError):
+            pass
+    return status
 
 
 def save_kwin_failure(work, cli, fixture_pid, daemon_pid, checkpoints, last_probe=None):
@@ -99,6 +134,9 @@ def save_kwin_failure(work, cli, fixture_pid, daemon_pid, checkpoints, last_prob
         }
     evidence.update(capture())
     publish()
+    if "reload_1_parked_seq" in checkpoints and "reload_2_rehidden_seq" not in checkpoints:
+        evidence["scripts_after_failure"] = script_status(work)
+        publish()
     if daemon_pid is None:
         return
     logical_summary(evidence, cli, fixture_pid)

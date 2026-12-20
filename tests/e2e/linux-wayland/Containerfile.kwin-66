@@ -1,6 +1,19 @@
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+# During mirror sync, refetch signed metadata and indexes together (#173).
 RUN set -eu; \
-    apt-get update; \
+    index='https?://archive\.ubuntu\.com/ubuntu/dists/resolute(-[a-z]+)?/[a-z]+/binary-amd64/Packages(\.(gz|xz))?'; \
+    skew='File has unexpected size \([0-9]+ != [0-9]+\)\. Mirror sync in progress\?'; \
+    retry="^E: Failed to fetch $index +(404 +Not Found|$skew)( |$)"; \
+    for attempt in 1 2 3; do \
+        rm -rf /var/lib/apt/lists/*; \
+        if LC_ALL=C apt-get update --error-on=any > /tmp/update.log 2>&1; then \
+            cat /tmp/update.log; rm /tmp/update.log; break; \
+        fi; \
+        cat /tmp/update.log; \
+        if [ "$attempt" -eq 3 ] || ! grep -Eq "$retry" /tmp/update.log; then exit 1; fi; \
+        if grep -E '^(E|W|Error|Warning):' /tmp/update.log | grep -Evq "$retry|^E: Some index files failed to download\."; then exit 1; fi; \
+        sleep 10; \
+    done; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         dbus-daemon libglib2.0-bin libcap2-bin kwin-wayland kwin-common kwin-data \
         libgl1-mesa-dri fonts-dejavu-core python3-gi gir1.2-gtk-3.0 \
