@@ -13,6 +13,7 @@ export default class Observer extends Extension {
     enable() {
         let seq = 0;
         const changes = GLib.getenv('AEROGRID_MID_SHOW') === '1' ? new Map() : null;
+        const replacement = GLib.getenv('AEROGRID_GNOME_REPLACE') === '1';
         this.changes = changes;
         if (GLib.getenv('AEROGRID_GESTURES') === '1')
             this.input = new VirtualInput();
@@ -48,12 +49,18 @@ export default class Observer extends Extension {
                     if (changes.has(w))
                         continue;
                     changes.set(w, 0);
-                    for (const signal of ['position-changed', 'size-changed', 'notify::minimized'])
+                    const signals = ['position-changed', 'size-changed', 'notify::minimized'];
+                    if (replacement)
+                        signals.push('notify::fullscreen', 'notify::maximized-horizontally',
+                            'notify::maximized-vertically', 'notify::skip-taskbar', 'notify::above');
+                    for (const signal of signals)
                         w.connectObject(signal, () => changes.set(w, changes.get(w) + 1), this);
                 }
             }
             const windows = fixtures.map(w => ({
                 changes: changes?.get(w),
+                flags: replacement ? [w.is_fullscreen(), w.maximized_horizontally,
+                    w.maximized_vertically, w.is_skip_taskbar(), w.is_above()] : undefined,
                 pid: w.get_pid(),
                 id: w.get_id(),
                 title: w.get_title(),
