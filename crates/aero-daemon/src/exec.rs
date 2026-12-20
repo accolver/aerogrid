@@ -99,6 +99,8 @@ async fn run_exec_worker(
 ) {
     let rt_handle = tokio::runtime::Handle::current();
     let mut reapers: JoinSet<()> = JoinSet::new();
+    #[cfg(all(test, unix))]
+    let mut generation = 0_u64;
 
     loop {
         tokio::select! {
@@ -127,7 +129,8 @@ async fn run_exec_worker(
                                 Ok(None) => "pending".to_owned(),
                                 Err(e) => format!("error {:?}", e.kind()),
                             };
-                            let message = format!("spawned pid={pid:?}; handoff={status}");
+                            generation = generation.wrapping_add(1);
+                            let message = format!("job={generation}; spawned pid={pid:?}; handoff={status}");
                             state_tx.send_replace(message.clone());
                             message
                         };
@@ -143,7 +146,13 @@ async fn run_exec_worker(
                                         Ok(status) => status.to_string(),
                                         Err(e) => format!("error {:?}", e.kind()),
                                     };
-                                    observation.send_replace(format!("{snapshot}; reaped={status}"));
+                                    observation.send_if_modified(|current| {
+                                        if *current != snapshot {
+                                            return false;
+                                        }
+                                        *current = format!("{snapshot}; reaped={status}");
+                                        true
+                                    });
                                 }
                             });
                         } else {
@@ -384,10 +393,20 @@ mod tests {
         });
         let observed = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            state.wait_for(|s| s.contains("reaped=exit status: 17")),
+            state.wait_for(|s| s.contains("; reaped=")),
         )
         .await;
-        assert!(matches!(observed, Ok(Ok(_))), "missing child exit status");
+        let Ok(Ok(result)) = observed else {
+            panic!(
+                "missing child exit status: {}",
+                dispatcher.spawn_state.borrow().as_str()
+            );
+        };
+        assert!(
+            result.ends_with("; reaped=exit status: 17"),
+            "{}",
+            result.as_str()
+        );
     }
 
     #[cfg(unix)]
