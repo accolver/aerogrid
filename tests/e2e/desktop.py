@@ -234,6 +234,30 @@ outer.bottom = 8
 
         before = wait("two native IDs adopted and tiled with 8px gaps", adopted, children)
         checkpoints["before_seq"] = before["seq"]
+        refresh = not mac and not kde and os.environ.get("AEROGRID_MINIMIZE_REFRESH") == "1"
+        if refresh:
+            first, second = before["windows"]
+
+            def request(action, value):
+                path = work / "request"
+                path.write_text(str(first["id"]))
+                path.rename(work / action)
+                marker = f'AG-DROP-MINIMIZE:{first["id"]}:{value}'
+                wait(marker, lambda: marker in (work / "shell.log").read_text(errors="replace"), children)
+
+            def expanded():
+                data = snapshot()
+                if not data or not data["windows"][0]["minimized"]:
+                    return False
+                peer = data["windows"][1]
+                x, y, w, h = data["area"]
+                return (peer["id"] == second["id"] and not peer["minimized"]
+                        and near(peer["frame"], [x + 8, y + 8, w - 16, h - 16]))
+
+            request("minimize", "true")
+            wait("peer fills released tile after lost minimize", expanded, children)
+            request("unminimize", "false")
+            before = wait("two tiles after lost unminimize", adopted, children)
         original = {w["id"]: w["frame"] for w in before["windows"]}
         if existing and set(original) != {w["id"] for w in initial["windows"]}:
             raise RuntimeError("the bridge did not adopt the original KWin UUIDs")
@@ -338,6 +362,13 @@ outer.bottom = 8
 
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
+        if refresh:
+            wait("same-stream refresh of owned hides",
+                 lambda: "AG-REFRESH-HIDDEN" in (work / "shell.log").read_text(errors="replace"), children)
+            query("workspace", "1")
+            wait("both owned hides return after refresh", adopted, children)
+            query("workspace", "2")
+            parked = wait("both tiles hidden again", hidden, children)
         if not mac:
             def switch(name):
                 offset = events.stat().st_size

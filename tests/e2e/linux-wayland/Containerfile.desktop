@@ -10,7 +10,7 @@ FROM common AS gnome48
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     gnome-shell && rm -rf /var/lib/apt/lists/*
 USER fixture
-CMD ["bash", "-ec", "gnome-shell --version | grep -F 'GNOME Shell 48.'; for mode in 1 occupied pending; do AEROGRID_MIXED=$mode bash tests/e2e/linux-wayland/run-compositor.sh gnome; done; AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome"]
+CMD ["bash", "-ec", "gnome-shell --version | grep -F 'GNOME Shell 48.'; for mode in 1 occupied pending; do AEROGRID_MIXED=$mode bash tests/e2e/linux-wayland/run-compositor.sh gnome; done; AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome; AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome"]
 
 FROM common AS kde
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

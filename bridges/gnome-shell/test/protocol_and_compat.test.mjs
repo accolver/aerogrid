@@ -35,7 +35,7 @@ function heldBridge() {
             ...compat, BoundedNdjsonReader, encodeNdjsonLine, console, READ_CHUNK_BYTES: 65536,
             Extension: class {}, GLib: { Bytes, timeout_add: (_, delay) => delay },
             Config: { PACKAGE_VERSION: '46' },
-            global: { get_pointer: () => [1, 2, 8] }, Main: { layoutManager },
+            global: { get_pointer: () => [1, 2, 8], get_current_time: () => 1 }, Main: { layoutManager },
             Meta: { GrabOp: { MOVING: 1 } }, Clutter: { ModifierType: { MOD1_MASK: 8 } },
         });
     const bridge = new Bridge();
@@ -79,6 +79,64 @@ function heldBridge() {
     }
     return { bridge, layoutManager, signals, retries, drain, step: n => complete(n) };
 }
+
+test('skipped or re-minimized focus targets never receive FocusApplied', async () => {
+    const { bridge, drain } = heldBridge();
+    const focus = focus_gen => bridge._cmdHideAndFocus([], { window_id: 42, focus_gen });
+    focus(1); // Already unmanaged.
+    const win = { minimized: true, activate() { assert.fail('activated minimized window'); } };
+    bridge._trackedWindows.set(42, { win });
+    focus(2);
+    win.minimized = false;
+    win.activate = () => { win.minimized = true; };
+    focus(3);
+    win.minimized = false;
+    win.activate = () => { bridge._trackedWindows.set(42, { win }); };
+    focus(4);
+    let activated = false;
+    win.activate = () => { activated = true; };
+    focus(5);
+    assert.equal(activated, true);
+    bridge._cmdHideAndFocus([], { focus_gen: 6 });
+    bridge._cmdHideAndFocus([], { window_id: null, focus_gen: 7 });
+    assert.deepEqual(await drain(), [
+        { type: 'FocusApplied', window_id: 42, focus_gen: 5 },
+        { type: 'FocusApplied', window_id: null, focus_gen: 7 },
+    ]);
+});
+
+test('a delayed workspace hide, show and focus cannot claim a native minimize', () => {
+    const { bridge } = heldBridge();
+    bridge._pendingMinimizeOps = new Map();
+    const win = {
+        get_id: () => 42, minimized: true, get_frame_rect: () => ({}),
+        minimize() { this.minimized = true; bridge._onWindowMinimizedChanged(this, 42); },
+        unminimize() { this.minimized = false; bridge._onWindowMinimizedChanged(this, 42); },
+        activate() { this.minimized = false; },
+    };
+    bridge._trackedWindows.set(42, { win });
+    const op = { window_id: 42, tx_gen: 1, unhide: true, is_native_fullscreen: true };
+    bridge._cmdHideAndFocus([op], op);
+    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerospace, false);
+    bridge._cmdShowAndMove([op]);
+    assert.equal(win.minimized, true);
+    win.unminimize();
+    bridge._cmdHideAndFocus([op], null);
+    bridge._cmdHideAndFocus([op], null);
+    assert.equal(bridge._snapshot(true).windows[0].hidden_by_aerospace, true);
+    const unminimize = win.unminimize;
+    win.unminimize = () => {};
+    bridge._cmdShowAndMove([op]);
+    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerospace, true);
+    assert.equal(bridge._pendingMinimizeOps.size, 0);
+    win.unminimize = unminimize;
+    bridge._cmdShowAndMove([op]);
+    assert.equal(win.minimized, false);
+    win.minimize = () => {};
+    bridge._cmdHideAndFocus([op], null);
+    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerospace, false);
+    assert.equal(bridge._pendingMinimizeOps.size, 0);
+});
 
 test('overflow finishes partial drag start then reconciles once without another signal', async () => {
     const { bridge, layoutManager, signals, drain, step } = heldBridge();

@@ -201,6 +201,31 @@ export default class AeroGridGnomeBridge extends Extension {
         this._dbusExport.export(Gio.DBus.session, BRIDGE_DBUS_PATH);
     }
 
+    _restoreOwnedHide(winId, win) {
+        if (!this._hiddenByAerospace.has(winId)) {
+            return true;
+        }
+        if (win.minimized) {
+            const actor = win.get_compositor_private?.();
+            if (actor) {
+                Main.wm.skipNextEffect(actor);
+            }
+            this._incPendingMinimize(winId);
+            try {
+                win.unminimize();
+            } catch (err) {
+                console.warn(`AeroGrid unminimize failed for window ${winId}: ${err.message}`);
+            }
+            // A refused show must still be recoverable on refresh/disconnect.
+            if (win.minimized) {
+                this._pendingMinimizeOps.delete(winId);
+                return false;
+            }
+        }
+        this._hiddenByAerospace.delete(winId);
+        return true;
+    }
+
     _recoverAllHiddenSync() {
         this._exitModalMode();
         this._clearAllAccelerators();
@@ -211,20 +236,14 @@ export default class AeroGridGnomeBridge extends Extension {
                 continue;
             }
             try {
-                if (entry.win.minimized) {
-                    const actor = entry.win.get_compositor_private?.();
-                    if (actor) {
-                        Main.wm.skipNextEffect(actor);
-                    }
-                    this._incPendingMinimize(winId);
-                    entry.win.unminimize();
+                const wasMinimized = entry.win.minimized;
+                if (this._restoreOwnedHide(winId, entry.win) && wasMinimized) {
                     restored++;
                 }
             } catch {
                 // Ignore windows destroyed concurrently.
             }
         }
-        this._hiddenByAerospace.clear();
         return restored;
     }
 
@@ -688,8 +707,10 @@ export default class AeroGridGnomeBridge extends Extension {
 
     _snapshot(isReconnect) {
         const windows = [];
-        for (const entry of this._trackedWindows.values()) {
-            windows.push(extractGnomeWindowSnapshot(entry.win, Meta));
+        for (const [winId, entry] of this._trackedWindows) {
+            const snapshot = extractGnomeWindowSnapshot(entry.win, Meta);
+            snapshot.hidden_by_aerospace = this._hiddenByAerospace.has(winId);
+            windows.push(snapshot);
         }
         const monitors = extractGnomeMonitors(global, Main.layoutManager);
         this._monitorSignature = JSON.stringify(monitors);
@@ -938,16 +959,8 @@ export default class AeroGridGnomeBridge extends Extension {
             }
             const win = entry.win;
             try {
-                if (op.unhide || this._hiddenByAerospace.has(winId)) {
-                    this._hiddenByAerospace.delete(winId);
-                    if (win.minimized) {
-                        const actor = win.get_compositor_private?.();
-                        if (actor) {
-                            Main.wm.skipNextEffect(actor);
-                        }
-                        this._incPendingMinimize(winId);
-                        win.unminimize();
-                    }
+                if (!this._restoreOwnedHide(winId, win)) {
+                    continue;
                 }
                 this._pinWindowToWorkspace0(win);
                 if (op.is_native_fullscreen) {
@@ -985,28 +998,51 @@ export default class AeroGridGnomeBridge extends Extension {
                 continue;
             }
             const win = entry.win;
-            this._hiddenByAerospace.add(winId);
+            // A workspace switch can race a lost native minimize signal.
+            // Never acquire restore authority over an already minimized window.
+            if (win.minimized && !this._hiddenByAerospace.has(winId)) {
+                this._send({ type: 'WindowStateChanged', window_id: winId, is_minimized: true });
+                continue;
+            }
             if (!win.minimized) {
                 const actor = win.get_compositor_private?.();
                 if (actor) {
                     Main.wm.skipNextEffect(actor);
                 }
                 this._incPendingMinimize(winId);
-                win.minimize();
+                try {
+                    win.minimize();
+                } finally {
+                    if (win.minimized) {
+                        this._hiddenByAerospace.add(winId);
+                    } else {
+                        this._hiddenByAerospace.delete(winId);
+                        this._pendingMinimizeOps.delete(winId);
+                    }
+                }
+                if (!win.minimized) {
+                    continue;
+                }
             }
             this._send({ type: 'WindowHidden', window_id: winId, tx_gen: h.tx_gen });
         }
         if (focus) {
-            if (focus.window_id !== null && focus.window_id !== undefined) {
-                const entry = this._trackedWindows.get(Number(focus.window_id));
-                if (entry) {
-                    entry.win.activate(global.get_current_time());
+            if (focus.window_id !== null) {
+                const winId = Number(focus.window_id);
+                const entry = this._trackedWindows.get(winId);
+                if (!entry || entry.win.minimized) {
+                    return;
+                }
+                entry.win.activate(global.get_current_time());
+                // Activation can synchronously retire or re-minimize the target.
+                if (this._trackedWindows.get(winId) !== entry || entry.win.minimized) {
+                    return;
                 }
             }
             this._send({
                 type: 'FocusApplied',
                 focus_gen: focus.focus_gen,
-                window_id: focus.window_id ?? null,
+                window_id: focus.window_id,
             });
         }
     }

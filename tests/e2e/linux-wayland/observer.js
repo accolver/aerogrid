@@ -15,6 +15,19 @@ export default class Observer extends Extension {
             if (Main.overview.visible)
                 Main.overview.hide();
             const ws = global.workspace_manager.get_workspace_by_index(0);
+            if (GLib.getenv('AEROGRID_MINIMIZE_REFRESH') === '1') {
+                for (const action of ['minimize', 'unminimize']) {
+                    const request = GLib.build_filenamev([GLib.get_user_runtime_dir(), action]);
+                    if (GLib.file_test(request, GLib.FileTest.EXISTS)) {
+                        const [, bytes] = GLib.file_get_contents(request);
+                        const id = Number(new TextDecoder().decode(bytes));
+                        GLib.unlink(request);
+                        const win = global.get_window_actors().map(a => a.meta_window)
+                            .find(w => w?.get_id() === id && w.get_title()?.startsWith('AeroGridFixture-'));
+                        win[action]();
+                    }
+                }
+            }
             const windows = global.get_window_actors().map(actor => actor.meta_window)
                 .filter(w => w?.get_title()?.startsWith('AeroGridFixture-'))
                 .map(w => ({
