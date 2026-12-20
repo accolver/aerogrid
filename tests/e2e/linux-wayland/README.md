@@ -85,6 +85,16 @@ This directory provides reproducible headless verification for `aero-backend-lin
    `after_queries` is for comparison only. Missing or unreadable sources are
    reported separately. No diagnostic observation can satisfy a test assertion.
 
+   For GTK gestures (#139), `gesture.expected` identifies the pending native
+   window, aim point and command serial before button-down. `gesture.probes`
+   keeps the last eight distinct observer ticks read while aiming, including
+   stale serials and ticks without two distinct fixture IDs (`fixture_valid`
+   is false). Compare the reactive `hit` and raw window `owner` with
+   `target`, which also requires normal Shell mode and a hidden overview.
+   `native.input` is a separate pre-query sample. Never infer the failed
+   pick from `frames.json` after cleanup. Replay the diagnostic checks with
+   `python3 -B tests/e2e/test_gnome_failure.py`.
+
    For GNOME re-hide failures (#92), `failure.json` freezes `bridge` before the
    queries. The private runner appends a test-only shim to the installed copy.
    Its last 96 events use increasing `order`, monotonic microseconds `us`, and
@@ -134,6 +144,23 @@ This directory provides reproducible headless verification for `aero-backend-lin
    hide the same UUIDs under a newer journal sequence on the same daemon.
    A round trip to workspace 1 checks native focus, journal pruning and
    a fresh hide before the separate SIGKILL recovery check.
+
+   For [#134](https://github.com/accolver/aerogrid/issues/134), repeat the Qt
+   command in fresh sessions without adding delays or extra CLI queries.
+   If a lifecycle assertion fails after fixture launch, `failure.json` is
+   published in the private runtime directory before diagnostic CLI requests.
+   The runner copies it to the mounted diagnostics directory on failure.
+   Inspect `last_rehide_probe` first when present: these are the native and
+   journal observations from the actual re-hide check. Compare `native.seq`
+   to `shown_seq` and `journal.wal_seq` to `after_wal_seq`. Both must advance.
+   Check the original UUIDs and adopted handles (`null` for an unknown UUID),
+   minimize state, taskbar/switcher/pager flags, same-daemon ownership and
+   both fixture journal handles. Top-level `native` and `journal` are separate
+   failure-time samples. `logical`, `focused_workspace` and `after_queries`
+   are later diagnostics only: even read-only requests may trigger layout.
+   Sources and CLI responses are limited to 64 KiB each, with a one-second
+   deadline per CLI request. Run the offline checks with
+   `python3 -B tests/e2e/test_kwin_failure.py`.
 
 5. **Protocol suite in a container (`Containerfile`)**:
    ```bash

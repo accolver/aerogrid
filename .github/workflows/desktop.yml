@@ -65,6 +65,11 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/bridge-tools" --ignore-scripts --no-audit --no-fund eslint@9.39.5
           export PATH="$RUNNER_TEMP/bridge-tools/node_modules/.bin:$PATH"
           bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh
+      - name: Replay GNOME gesture failure diagnostics
+        if: matrix.desktop == 'gnome'
+        run: |
+          node tests/e2e/linux-wayland/test-observer-startup.mjs
+          python3 -B tests/e2e/test_gnome_failure.py
       - name: Run native Wayland clients and verify Shell crash restoration
         if: matrix.desktop == 'gnome'
         run: |
@@ -73,6 +78,9 @@ jobs:
           bash tests/e2e/linux-wayland/run-compositor.sh gnome
           AEROGRID_GESTURES=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
           AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
+      - name: Check KWin failure evidence against recorded observer data
+        if: matrix.desktop == 'kde'
+        run: python3 -B tests/e2e/test_kwin_failure.py
       - name: Verify GNOME re-hide after a one-shot WAL collision
         if: matrix.desktop == 'gnome'
         run: |

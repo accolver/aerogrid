@@ -13,6 +13,24 @@ case "${AEROGRID_TOOLKIT:-gtk}" in
     qt) fixture=qt_fixture.py ;;
     *) echo "AEROGRID_TOOLKIT must be gtk or qt" >&2; exit 2 ;;
 esac
+bin="$PWD/target/debug"
+limit=120
+width=1280
+if [[ ${AEROGRID_BUDGETS:-0} != 0 ]]; then
+    [[ ( $AEROGRID_BUDGETS == 1 || $AEROGRID_BUDGETS == loaded || $AEROGRID_BUDGETS == loaded-live ) &&
+        $fixture == fixture.py && ${AEROGRID_MIXED:-0} == 0 &&
+        ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 && ${AEROGRID_GESTURES:-0} == 0 &&
+        ${AEROGRID_KWIN_EXISTING:-0} == 0 ]] || {
+        echo 'Set AEROGRID_BUDGETS=1, loaded or loaded-live alone with the GTK fixture' >&2
+        exit 2
+    }
+    bin="$PWD/target/release"
+    limit=240
+    if [[ $AEROGRID_BUDGETS == loaded* ]]; then
+        width=8016
+        limit=360
+    fi
+fi
 if [[ $# == 1 ]]; then
     work=$(mktemp -d /tmp/aerogrid-test.XXXXXXXX)
     export HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_DATA_HOME="$work/data"
@@ -23,7 +41,7 @@ if [[ $# == 1 ]]; then
     unset DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE AT_SPI_BUS_ADDRESS GNOME_DESKTOP_SESSION_ID
     export GSETTINGS_BACKEND=keyfile XDG_SESSION_TYPE=wayland
     export LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland NO_AT_BRIDGE=1
-    if timeout -k 10 120 dbus-run-session -- bash tests/e2e/linux-wayland/run-compositor.sh "$1" --private-session; then
+    if timeout -k 10 "$limit" dbus-run-session -- bash tests/e2e/linux-wayland/run-compositor.sh "$1" --private-session; then
         if [[ $1 == gnome && ${AEROGRID_GNOME_TRACE:-1} == keep && -d ${AEROGRID_DIAGNOSTICS:-} ]]; then
             cp "$work/run/rehide-live.json" "$AEROGRID_DIAGNOSTICS/" || true
         fi
@@ -54,7 +72,6 @@ fi
 # Shell opens a system-bus connection even in headless mode. Route it to the
 # disposable bus, never to the host's login manager or power services.
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
-bin="$PWD/target/debug"
 export AEROSPACE_SOCKET="$XDG_RUNTIME_DIR/aerospace-rs/s.sock"
 "$bin/aerospaced" --install-bridge "$1"
 if [[ $1 == gnome ]]; then
@@ -93,7 +110,7 @@ else
     gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
 fi
 gsettings set org.gnome.desktop.interface enable-animations false
-outputs=(--virtual-monitor 1280x800)
+outputs=(--virtual-monitor "${width}x800")
 if [[ ${AEROGRID_MIXED:-0} != 0 ]]; then
     case "$AEROGRID_MIXED" in
         1|occupied|pending) ;;
@@ -127,7 +144,7 @@ EOF
     fi
     export KWIN_COMPOSE=Q QT_QUICK_BACKEND=software
     kwin_wayland --version
-    kwin_wayland --virtual --width 1280 --height 800 --no-lockscreen --socket aerogrid-test \
+    kwin_wayland --virtual --width "$width" --height 800 --no-lockscreen --socket aerogrid-test \
         >"$XDG_RUNTIME_DIR/shell.log" 2>&1 &
 fi
 shell_pid=$!
