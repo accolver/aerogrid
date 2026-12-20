@@ -670,6 +670,12 @@ impl std::fmt::Debug for DaemonBrain {
 }
 
 impl DaemonBrain {
+    fn initial_focus(world: &WorldState) -> (LogicalWorkspaceName, String) {
+        let focused = &world.workspaces()[world.global_focus().workspace];
+        let monitor = &world.monitors()[focused.monitor()].info;
+        (focused.name.clone(), monitor.id.clone())
+    }
+
     #[must_use]
     pub fn new(
         cfg: BrainConfig,
@@ -680,9 +686,7 @@ impl DaemonBrain {
     ) -> Self {
         let core_settings = build_core_settings(&cfg.config, &cfg.monitors);
         let world = WorldState::new(cfg.monitors, core_settings);
-        let focused = &world.workspaces()[world.global_focus().workspace];
-        let initial_ws = focused.name.clone();
-        let initial_mon = world.monitors()[focused.monitor()].info.id.clone();
+        let (initial_ws, initial_mon) = Self::initial_focus(&world);
         let initial_mode = Self::initial_mode(&cfg.config);
 
         let mut brain = Self {
