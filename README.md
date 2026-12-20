@@ -87,6 +87,10 @@ flowchart TB
 
 ---
 
+### Plasma tray actions
+
+Reinstall the matching KWin bridge with `aerospace install-bridge kde` and reload it before upgrading a running session. Older bridges can report success when a window stays minimized. Tray actions require the current same-user `org.kde.plasmashell` D-Bus owner. Other panels can display the menu but cannot activate it. This trusts ownership of the session role, including a replacement owner, rather than verifying the executable. In read-only mode, only Quit is available; it leaves windows and the recovery journal alone.
+
 ### Drag a tile into floating mode
 
 Hold **Option** (macOS) or **Alt** (X11 or GNOME) before starting a title-bar move. Drag the window to the desired position and release. It stays floating, and the other tiles fill the gap. Use `aerospace layout tiling` to put the focused window back. Plain dragging still swaps tiles. Resizing or clicking without a move does not detach a tile.

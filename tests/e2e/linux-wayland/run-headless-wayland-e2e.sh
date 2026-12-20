@@ -9,6 +9,7 @@ node --check bridges/gnome-shell/protocol.js
 node --check bridges/gnome-shell/compat.js
 node --check bridges/gnome-shell/extension.js
 node --test bridges/gnome-shell/test/protocol_and_compat.test.mjs
+node --test tests/e2e/linux-wayland/kwin-restore.test.mjs
 
 if command -v eslint >/dev/null 2>&1; then
     echo "==> Running eslint on bridges/gnome-shell"

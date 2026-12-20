@@ -22,7 +22,7 @@ Item {
     property double daemonEpoch: 0
     property double lastAckSeq: 0
     property bool connected: false
-    property bool wmActive: true
+    property bool wmActive: false
     property bool modalOverlayEnabled: false
     property bool pollInFlight: false
     property bool pushInFlight: false
@@ -195,6 +195,8 @@ Item {
         repeat: false
         onTriggered: {
             if (!root.connected) {
+                root.wmActive = false;
+                root.closeModalOverlay();
                 root.restoreAllHiddenSync();
                 root.startKGlobalAccelCleanup();
             }
@@ -1078,13 +1080,14 @@ Item {
                 break;
             }
             case "RestoreAll": {
+                root.wmActive = false;
                 root.closeModalOverlay();
                 const restored = root.restoreAllHiddenSync();
                 root.queueEvent({
                     type: "RestoreSummary",
                     token: cmd.token,
                     restored: restored,
-                    failed: 0
+                    failed: Object.keys(root.hiddenSavedFlags).length
                 });
                 break;
             }

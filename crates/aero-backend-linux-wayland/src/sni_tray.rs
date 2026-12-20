@@ -4,16 +4,19 @@
 //! Exports:
 //! - `/StatusNotifierItem` (`org.kde.StatusNotifierItem`) with big-endian ARGB32 `IconPixmap`
 //! - `/MenuBar` (`com.canonical.dbusmenu`) with dynamic workspace/mode items forwarding menu
-//!   activations straight to `PlatformEvent::TrayAction`
+//!   activations from the current Plasma owner to `PlatformEvent::TrayAction`
 //! - Watches `org.freedesktop.DBus.NameOwnerChanged` for `org.kde.StatusNotifierWatcher` so Plasma
 //!   panel restarts automatically re-register the tray icon!
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_lite::StreamExt;
 use tokio::task::JoinHandle;
-use zbus::fdo::DBusProxy;
+use zbus::fdo::{self, DBusProxy};
+use zbus::message::Header;
+use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy, interface};
@@ -26,6 +29,36 @@ pub const SNI_OBJECT_PATH: &str = "/StatusNotifierItem";
 pub const DBUSMENU_OBJECT_PATH: &str = "/MenuBar";
 /// Well-known D-Bus name of the `StatusNotifierWatcher` (parameterized in tests).
 pub const SNI_WATCHER_BUS_NAME: &str = "org.kde.StatusNotifierWatcher";
+
+// The watcher runs in kded, not the panel. Check the exact connection (even
+// another connection in the same process is not the role owner). Do the owner
+// lookup last, with no cached decision or further awaits before dispatch.
+async fn authorize_plasma(conn: &Connection, header: &Header<'_>) -> fdo::Result<()> {
+    let denied = || fdo::Error::AccessDenied("current Plasma panel required".into());
+    let sender = header.sender().ok_or_else(denied)?;
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let bus = DBusProxy::builder(conn)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .map_err(|_| denied())?;
+        let uid = bus
+            .get_connection_unix_user(BusName::from(sender.clone()))
+            .await
+            .map_err(|_| denied())?;
+        if uid != rustix::process::geteuid().as_raw() {
+            return Err(denied());
+        }
+        let role = BusName::try_from("org.kde.plasmashell").map_err(|_| denied())?;
+        let owner = bus.get_name_owner(role).await.map_err(|_| denied())?;
+        if owner.as_str() != sender.as_str() {
+            return Err(denied());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| denied())?
+}
 
 /// Fixed menu IDs for `com.canonical.dbusmenu`.
 const MENU_ID_ROOT: i32 = 0;
@@ -133,12 +166,23 @@ impl StatusNotifierItemIface {
         true
     }
 
-    fn activate(&self, x: i32, y: i32) {
+    async fn activate(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        x: i32,
+        y: i32,
+    ) -> fdo::Result<()> {
         let _ = (x, y);
+        authorize_plasma(conn, &header).await?;
+        if self.shared.lock().map_or(true, |g| g.state.read_only) {
+            return Err(fdo::Error::AccessDenied("read-only session".into()));
+        }
         (self.event_sink)(PlatformEvent::TrayAction {
             action: TrayAction::ToggleEnable,
             at: (self.clock_now)(),
         });
+        Ok(())
     }
 
     fn secondary_activate(&self, x: i32, y: i32) {
@@ -244,6 +288,13 @@ fn build_menu_entries(guard: &mut SharedTrayData) -> Vec<(i32, HashMap<String, O
         make_menu_item_props("Recover Windows", true),
     ));
     items.push((MENU_ID_QUIT, make_menu_item_props("Quit AeroGrid", true)));
+    if guard.state.read_only {
+        for (id, props) in &mut items {
+            if *id != MENU_ID_QUIT {
+                props.insert("enabled".into(), OwnedValue::from(false));
+            }
+        }
+    }
     items
 }
 
@@ -327,10 +378,22 @@ impl DbusMenuIface {
             .collect()
     }
 
-    fn event(&self, id: i32, event_id: &str, data: Value<'_>, timestamp: u32) {
+    async fn event(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        id: i32,
+        event_id: &str,
+        data: Value<'_>,
+        timestamp: u32,
+    ) -> fdo::Result<()> {
         let _ = (data, timestamp);
         if event_id != "clicked" {
-            return;
+            return Ok(());
+        }
+        authorize_plasma(conn, &header).await?;
+        if id != MENU_ID_QUIT && self.shared.lock().map_or(true, |g| g.state.read_only) {
+            return Err(fdo::Error::AccessDenied("read-only session".into()));
         }
         let action = match id {
             MENU_ID_EXIT_MODE => Some(TrayAction::ExitModeToMain),
@@ -351,6 +414,7 @@ impl DbusMenuIface {
                 at: (self.clock_now)(),
             });
         }
+        Ok(())
     }
 
     fn about_to_show(&self, id: i32) -> bool {
@@ -380,16 +444,20 @@ impl std::fmt::Debug for SniTrayHandle {
 }
 
 impl SniTrayHandle {
-    /// Exports `/StatusNotifierItem` and `/MenuBar` on `conn`, registers with
-    /// `watcher_bus_name`, and spawns a `NameOwnerChanged` watcher for Plasma panel restarts.
+    /// Exports `/StatusNotifierItem` and `/MenuBar` on `conn`. Register with
+    /// `watcher_bus_name` asynchronously at startup and after watcher restarts.
     pub async fn start(
         conn: Connection,
         watcher_bus_name: String,
+        read_only: bool,
         event_sink: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
         clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync>,
     ) -> Result<Self, String> {
         let shared = Arc::new(Mutex::new(SharedTrayData {
-            state: TrayMenuState::default(),
+            state: TrayMenuState {
+                read_only,
+                ..TrayMenuState::default()
+            },
             revision: 1,
             workspace_by_id: HashMap::new(),
         }));
@@ -414,8 +482,8 @@ impl SniTrayHandle {
             .await
             .map_err(|err| format!("failed exporting dbusmenu: {err}"))?;
 
-        let _ = register_with_watcher(&conn, &watcher_bus_name).await;
-
+        // Never wait for the watcher on the daemon startup path after
+        // exporting Quit. Subscribe before registering to cover replacement.
         let watch_conn = conn.clone();
         let watcher_task = tokio::spawn(async move {
             let Ok(dbus) = DBusProxy::new(&watch_conn).await else {
@@ -424,6 +492,13 @@ impl SniTrayHandle {
             let Ok(mut stream) = dbus.receive_name_owner_changed().await else {
                 return;
             };
+            let register = || {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    register_with_watcher(&watch_conn, &watcher_bus_name),
+                )
+            };
+            let _ = register().await;
             while let Some(sig) = stream.next().await {
                 let Ok(args) = sig.args() else {
                     continue;
@@ -431,7 +506,7 @@ impl SniTrayHandle {
                 if args.name().as_str() == watcher_bus_name
                     && args.new_owner().as_ref().is_some_and(|o| !o.is_empty())
                 {
-                    let _ = register_with_watcher(&watch_conn, &watcher_bus_name).await;
+                    let _ = register().await;
                 }
             }
         });
@@ -444,12 +519,14 @@ impl SniTrayHandle {
     }
 
     /// Updates tray state and emits `NewTitle` + `LayoutUpdated` signals asynchronously.
-    pub async fn update_state(&self, next: TrayMenuState) {
+    pub async fn update_state(&self, mut next: TrayMenuState) {
         let rev = {
             let mut guard = match self.shared.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
+            // Read-only is a session policy, not a mutable UI preference.
+            next.read_only = guard.state.read_only;
             guard.state = next;
             guard.revision = guard.revision.saturating_add(1);
             guard.revision

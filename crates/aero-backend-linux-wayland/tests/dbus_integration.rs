@@ -54,19 +54,23 @@ struct PrivateDbus {
 
 impl PrivateDbus {
     async fn start() -> Self {
+        Self::with_policy("--session").await
+    }
+
+    async fn with_policy(policy: &str) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("session-bus.sock");
         let address = format!("unix:path={}", sock.display());
         let child = Command::new("dbus-daemon")
             .args([
-                "--session",
+                policy,
                 "--nofork",
                 "--nopidfile",
                 &format!("--address={address}"),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("dbus-daemon must be installed to run live Wayland D-Bus tests");
 
@@ -1877,6 +1881,26 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     assert!(!push(&stale_epoch).await, "accepted uninitialized epoch");
     assert_eq!(events.lock().unwrap().len(), count);
     assert!(push(&batch).await);
+    let modal = KWinEventBatchRequest {
+        events: ["Quit", "ToggleEnable", "ExitModeToMain"]
+            .map(|action| KWinBridgeEvent::TrayAction {
+                action: action.into(),
+                workspace: None,
+            })
+            .into(),
+        ..batch.clone()
+    };
+    assert!(push(&modal).await);
+    let tray = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            PlatformEvent::TrayAction { action, .. } => Some(action.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tray, [TrayAction::ExitModeToMain]);
     assert!(events.lock().unwrap().iter().any(|e| matches!(
         e,
         PlatformEvent::ApplyOutcome {
@@ -1984,6 +2008,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
 
 #[derive(Default)]
 struct MockKgaState {
+    pause_registration: Option<Arc<tokio::sync::Notify>>,
     registered_actions: Vec<String>,
     set_calls: Vec<(String, KGlobalAccelKeySeqList, u32)>,
     unregistered: Vec<(String, String)>,
@@ -2004,7 +2029,11 @@ impl MockKGlobalAccelRoot {
     }
 
     #[zbus(name = "doRegister")]
-    fn do_register(&self, action_id: Vec<String>) {
+    async fn do_register(&self, action_id: Vec<String>) {
+        let gate = self.state.lock().unwrap().pause_registration.take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         if let Some(unique) = action_id.get(1) {
             self.state
                 .lock()
@@ -2239,6 +2268,105 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
     assert!(st.unregistered.len() >= 2);
 }
 
+#[tokio::test]
+async fn kwin_shutdown_cleans_up_after_inflight_shortcut_replay() {
+    use aero_backend_linux_wayland::kde::KWIN_BRIDGE_BUS_NAME;
+    use aero_backend_linux_wayland::protocol::KWinCommand;
+    use serde_json::json;
+
+    let bus = PrivateDbus::start().await;
+    let kwin = bus.connect().await;
+    kwin.request_name("org.kde.KWin").await.unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let state = Arc::new(Mutex::new(MockKgaState {
+        pause_registration: Some(gate.clone()),
+        ..MockKgaState::default()
+    }));
+    let kga = bus.connect().await;
+    kga.object_server()
+        .at(
+            KGLOBALACCEL_PATH,
+            MockKGlobalAccelRoot {
+                state: state.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    kga.object_server()
+        .at(
+            "/component/aerospace_rs",
+            MockKGlobalAccelComponent {
+                state: state.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    kga.request_name("org.kde.kglobalaccel").await.unwrap();
+    let mut cfg = KdeBackendConfig::new(CompiledKeymap {
+        mode: "main".into(),
+        bindings: vec![CompiledBinding {
+            id: 1,
+            raw_notation: "alt-h".into(),
+            modifiers: KeyModifiers::ALT,
+            logical_key: LogicalKey("h".into()),
+            ansi_physical_key: PhysicalKey::H,
+            repeatable: true,
+        }],
+    });
+    cfg.include_system_lock_bus = false;
+    let backend = KdeBackend::start(cfg, bus.connect().await, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let proxy = Proxy::new(
+        &kwin,
+        KWIN_BRIDGE_BUS_NAME,
+        KWIN_BRIDGE_OBJECT_PATH,
+        KWIN_BRIDGE_BUS_NAME,
+    )
+    .await
+    .unwrap();
+    let poll = async |request: serde_json::Value| {
+        let response: String = proxy
+            .call("PollCommands", &(request.to_string(),))
+            .await
+            .unwrap();
+        serde_json::from_str::<KWinPollResponse>(&response).unwrap()
+    };
+    let snapshot = json!({"bridge_id":"fixture","monitors":[],"windows":[]});
+    let _ = poll(snapshot.clone()).await;
+    wait_until(Duration::from_secs(2), || {
+        state.lock().unwrap().pause_registration.is_none()
+    })
+    .await;
+    // A second snapshot queues a newer registration behind the first.
+    let replay = poll(snapshot.clone()).await;
+    let worker = backend.clone();
+    let restore = tokio::task::spawn_blocking(move || {
+        worker.restore_all_windows_blocking(&[], Duration::from_secs(3))
+    });
+    let response = poll(
+        json!({"bridge_id":"fixture","daemon_epoch":replay.daemon_epoch,
+        "last_ack_seq":replay.seq}),
+    )
+    .await;
+    assert!(matches!(
+        response.commands.as_slice(),
+        [KWinCommand::RestoreAll { .. }]
+    ));
+    gate.notify_one();
+    // A discarded restore still requires cleanup.
+    let _ = poll(snapshot).await;
+    assert_eq!(restore.await.unwrap().failed, 1);
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.set_calls.len(),
+        1,
+        "queued registration survived shutdown"
+    );
+    assert_eq!(st.registered_actions, Vec::<String>::new());
+    assert_eq!(st.unregistered.len(), 1);
+}
+
 struct MockSniWatcher {
     registered: Arc<Mutex<Vec<String>>>,
 }
@@ -2277,6 +2405,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     let handle = SniTrayHandle::start(
         tray_conn.clone(),
         watcher_name.to_owned(),
+        false,
         Arc::new(move |ev| {
             if let PlatformEvent::TrayAction { action, .. } = ev {
                 actions_clone.lock().unwrap().push(action);
@@ -2287,7 +2416,10 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     .await
     .expect("start SniTrayHandle");
 
-    assert_eq!(registered.lock().unwrap().len(), 1);
+    wait_until(Duration::from_secs(2), || {
+        registered.lock().unwrap().len() == 1
+    })
+    .await;
     handle
         .update_state(TrayMenuState {
             active_workspace: "2".to_owned(),
@@ -2357,7 +2489,54 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     })
     .await;
 
-    // Click workspace "1" (id 100) and ExitModeToMain (id 1)
+    // All peers (including the watcher) have the same PID and UID here.
+    let role = "org.kde.plasmashell";
+    let panel = bus.connect().await;
+    let panel_menu = Proxy::new(
+        &panel,
+        tray_unique.as_str(),
+        DBUSMENU_OBJECT_PATH,
+        "com.canonical.dbusmenu",
+    )
+    .await
+    .unwrap();
+    let panel_item = Proxy::new(
+        &panel,
+        tray_unique.as_str(),
+        SNI_OBJECT_PATH,
+        "org.kde.StatusNotifierItem",
+    )
+    .await
+    .unwrap();
+    let denied = |result: zbus::Result<()>| {
+        assert!(
+            matches!(result, Err(zbus::Error::MethodError(ref name, ..))
+            if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied"),
+            "{result:?}"
+        );
+    };
+    let click = (5i32, "clicked", Value::from(""), 0u32);
+    denied(menu_proxy.call("Event", &click).await);
+    panel.request_name(role).await.unwrap();
+    denied(sni_proxy.call("Activate", &(0i32, 0i32)).await);
+    for id in [1, 2, 3, 4, 5, 100] {
+        denied(
+            menu_proxy
+                .call("Event", &(id, "clicked", Value::from(""), 0u32))
+                .await,
+        );
+    }
+    assert!(actions.lock().unwrap().is_empty());
+    panel_item
+        .call::<_, _, ()>("Activate", &(0i32, 0i32))
+        .await
+        .unwrap();
+    panel_menu.call::<_, _, ()>("Event", &click).await.unwrap();
+    panel.release_name(role).await.unwrap();
+    watcher_conn.request_name(role).await.unwrap();
+    denied(panel_menu.call("Event", &click).await);
+    denied(panel_item.call("Activate", &(0i32, 0i32)).await);
+    // The replacement is now the current owner.
     let _: () = menu_proxy
         .call("Event", &(100i32, "clicked", Value::from(""), 0u32))
         .await
@@ -2370,11 +2549,55 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     assert_eq!(
         actions.lock().unwrap().as_slice(),
         &[
+            TrayAction::ToggleEnable,
+            TrayAction::Quit,
             TrayAction::SwitchWorkspace("1".to_owned()),
             TrayAction::ExitModeToMain
         ]
     );
     drop(handle);
+}
+
+#[tokio::test]
+async fn plasma_role_without_uid_lookup_cannot_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("session.conf");
+    std::fs::write(
+        &config,
+        r#"<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><auth>EXTERNAL</auth>
+        <policy context="default"><allow user="*"/><allow own="*"/>
+        <allow send_destination="*"/><allow receive_sender="*"/>
+        <deny send_destination="org.freedesktop.DBus" send_interface="org.freedesktop.DBus"
+            send_member="GetConnectionUnixUser"/></policy></busconfig>"#,
+    )
+    .unwrap();
+    let bus = PrivateDbus::with_policy(&format!("--config-file={}", config.display())).await;
+    let tray = bus.connect().await;
+    let panel = bus.connect().await;
+    panel.request_name("org.kde.plasmashell").await.unwrap();
+    let _handle = SniTrayHandle::start(
+        tray.clone(),
+        "org.kde.StatusNotifierWatcher".into(),
+        false,
+        Arc::new(|_| panic!("unverified dispatch")),
+        Arc::new(|| SimInstant(1)),
+    )
+    .await
+    .unwrap();
+    let proxy = Proxy::new(
+        &panel,
+        tray.unique_name().unwrap().as_str(),
+        DBUSMENU_OBJECT_PATH,
+        "com.canonical.dbusmenu",
+    )
+    .await
+    .unwrap();
+    let result = proxy
+        .call::<_, _, ()>("Event", &(5i32, "clicked", Value::from(""), 0u32))
+        .await;
+    assert!(
+        matches!(result, Err(zbus::Error::MethodError(name,..)) if name.as_str()=="org.freedesktop.DBus.Error.AccessDenied")
+    );
 }
 
 struct MockScreenSaver;
