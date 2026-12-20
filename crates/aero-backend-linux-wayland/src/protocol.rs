@@ -242,6 +242,8 @@ pub enum GnomeBridgeToDaemon {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GnomeTitleEntryWire {
     pub window_id: u64,
+    // A missing field must never be mistaken for explicit absence (#109).
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub title: Option<String>,
 }
 
@@ -761,6 +763,14 @@ mod tests {
             parse_kwin_event_batch(r#"{"bridge_id":"b","batch_seq":9007199254740991}"#).is_ok()
         );
         assert!(parse_kwin_poll_request(r#"{"bridge_id":"b","batch_floor":0}"#).is_ok());
+    }
+
+    #[test]
+    fn omitted_gnome_title_is_not_proof_of_absence() {
+        assert!(
+            parse_gnome_line(br#"{"type":"TitlesResult","token":1,"entries":[{"window_id":42}]}"#)
+                .is_err()
+        );
     }
 
     #[test]

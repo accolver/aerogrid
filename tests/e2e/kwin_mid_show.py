@@ -44,12 +44,12 @@ def instrument():
         from kwin_partial import install
         install(bridge, inject, mode == "no-receipt")
     else:
-        inject(bridge, "root.restoreOwned(win, op.internal_id);", """
+        inject(bridge, "root.restoreOwned(win, id, () => live(previous));", """
                         // Reconnect snapshots reset the live registration's txGen.
                         root.held = {internal_id: op.internal_id, tx_gen: op.tx_gen,
                                      unhide: op.unhide, hide: saved.hideGen}
                         root.trace("held", 0)
-                        continue
+                        return
 """)
     inject(bridge, "root.connected = true;", """
             if (root.held && !root.connected) root.trace("reconnected", 0)
