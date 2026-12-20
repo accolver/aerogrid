@@ -74,16 +74,21 @@ def x11_summary(output, workspace):
         if len(summaries) != 1 or not (passed := PASS.fullmatch(summaries[0])):
             return None
         ignored = int(passed[2])
+        ignored_rows = [s for s in lines if s.startswith("test ") and " ... ignored" in s]
+        if len(ignored_rows) != ignored:
+            return None
         if ignored:
             # #191 launches this entry point only inside a disposable compositor.
             if (not workspace or fixture_seen or not DAEMON.fullmatch(lines[0])
-                    or lines.count(LOCK_FIXTURE) != 1):
+                    or ignored_rows != [LOCK_FIXTURE]):
                 return None
             fixture_seen = True
         if workspace:
             counts = [s for s in lines if re.fullmatch(r"running [0-9]+ tests?", s)]
             if (len(counts) != 1 or counts[0].split()[1] != str(int(passed[1]) + ignored)
-                    or lines.index(counts[0]) > lines.index(summaries[0])):
+                    or lines.index(counts[0]) > lines.index(summaries[0])
+                    or (ignored and not lines.index(counts[0]) < lines.index(LOCK_FIXTURE)
+                        < lines.index(summaries[0]))):
                 return None
             if not lines[0].startswith("tests/l5_linux_x11_e2e.rs ("):
                 continue
