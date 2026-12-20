@@ -153,7 +153,7 @@ def run(work, daemon, cli, fixture_cmd):
         raise RuntimeError("requires a dedicated disposable Aqua login")
     kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
     existing = kde and os.environ.get("AEROGRID_KWIN_EXISTING") == "1"
-    mid_show = kde and os.environ.get("AEROGRID_KWIN_MID_SHOW") in ("before", "live")
+    mid_show = kde and os.environ.get("AEROGRID_KWIN_MID_SHOW") in ("before", "live", "partial", "no-receipt")
     if not mac and (not work.match("/tmp/aerogrid-test.*/run")
                     or Path(os.environ["XDG_CONFIG_HOME"]) != work.parent / "config"
                     or os.environ.get("GSETTINGS_BACKEND") != "keyfile"
@@ -518,7 +518,9 @@ outer.bottom = 8
             # KWin already retains every report in shell.log.
             if report.exists():
                 (work / "budget-native.json").write_bytes(report.read_bytes())
-        if kde and fixture is not None:
+        # Mid-show cuts retain shell.log and the WAL; don't issue diagnostic
+        # CLI commands after the workspace return or daemon death.
+        if kde and fixture is not None and not mid_show:
             try:
                 from kwin_failure import save_kwin_failure
                 save_kwin_failure(work, cli, fixture.pid, manager.pid, checkpoints, last_rehide_probe)

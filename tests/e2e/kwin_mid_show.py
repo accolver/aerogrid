@@ -1,4 +1,4 @@
-"""#35: interrupt KWin disable with an owned show pending, optionally blocking WAL replacement."""
+"""#35: interrupt KWin disable or workspace return with an owned show pending."""
 
 import json
 import os
@@ -39,7 +39,12 @@ def instrument():
         }))
     }
 """)
-    inject(bridge, "root.restoreOwned(win, op.internal_id);", """
+    mode = os.environ["AEROGRID_KWIN_MID_SHOW"]
+    if mode in ("partial", "no-receipt"):
+        from kwin_partial import install
+        install(bridge, inject, mode == "no-receipt")
+    else:
+        inject(bridge, "root.restoreOwned(win, op.internal_id);", """
                         // Reconnect snapshots reset the live registration's txGen.
                         root.held = {internal_id: op.internal_id, tx_gen: op.tx_gen,
                                      unhide: op.unhide, hide: saved.hideGen}
@@ -92,6 +97,10 @@ def run(before, manager, fixture, wal, snapshot, query, wait, children):
     rows = query("list-windows", "--workspace", "1", "--pid", str(fixture.pid),
                  "--format", "%{window-id-native}|%{window-id}")
     ids = dict(row.split("|") for row in rows.splitlines())
+    if mode in ("partial", "no-receipt"):
+        from kwin_partial import partial
+        query("focus", "--window-id", ids[str(control["handle"])])
+        return partial(before, manager, fixture, wal, snapshot, query, wait, children, mode)
     query("move-node-to-workspace", "--window-id", ids[str(target["handle"])], "--fail-if-noop", "2")
     x, y, width, height = before["area"]
     expanded = [x + 8, y + 8, width - 16, height - 16]
