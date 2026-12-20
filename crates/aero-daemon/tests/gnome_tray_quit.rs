@@ -41,7 +41,9 @@ fn journal() -> Result<Vec<u8>> {
 enum Scenario {
     Success,
     Failed,
+    NoReply,
     Overlap,
+    ReadOnly,
 }
 
 async fn connect(
@@ -83,6 +85,21 @@ async fn private_shell() -> Result<(tokio::process::Child, zbus::Connection, Str
     Ok((bus, shell, address))
 }
 
+async fn restore_token(
+    lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+) -> Result<u64> {
+    timeout(Duration::from_secs(3), async {
+        while let Some(line) = lines.next_line().await? {
+            if let DaemonToGnomeBridge::RestoreAll { token } = serde_json::from_str(&line)? {
+                return Ok::<_, Box<dyn std::error::Error>>(token);
+            }
+        }
+        Err("bridge closed before RestoreAll".into())
+    })
+    .await
+    .map_err(|_| "authenticated Quit did not initiate RestoreAll")?
+}
+
 async fn quit(scenario: Scenario) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
@@ -103,6 +120,7 @@ async fn quit(scenario: Scenario) -> Result<()> {
         .env("DBUS_SYSTEM_BUS_ADDRESS", address.trim())
         .args(["--backend", "gnome", "--config-path"])
         .arg(config)
+        .args((scenario == Scenario::ReadOnly).then_some("--read-only"))
         .arg("--socket")
         .arg(&socket)
         .arg("--wal-path")
@@ -123,36 +141,32 @@ async fn quit(scenario: Scenario) -> Result<()> {
     writer
         .write_all(b"{\"type\":\"TrayAction\",\"action\":\"Quit\"}\n")
         .await?;
-    let token = timeout(Duration::from_secs(3), async {
-        while let Some(line) = lines.next_line().await? {
-            if let DaemonToGnomeBridge::RestoreAll { token } = serde_json::from_str(&line)? {
-                return Ok::<_, Box<dyn std::error::Error>>(token);
-            }
+    if scenario != Scenario::ReadOnly {
+        let token = restore_token(&mut lines).await?;
+        assert_eq!(std::fs::read(&wal)?, original);
+        assert!(matches!(
+            try_acquire_socket_lock(&socket)?,
+            SocketLockAttempt::HeldByAnotherProcess
+        ));
+        if scenario == Scenario::Overlap {
+            // Hold the first restore open so a second Quit and SIGTERM overlap
+            // shutdown without letting SIGTERM initiate it.
+            writer
+                .write_all(b"{\"type\":\"TrayAction\",\"action\":\"Quit\"}\n")
+                .await?;
+            let pid =
+                rustix::process::Pid::from_raw(daemon.id().ok_or("daemon exited")?.try_into()?)
+                    .ok_or("invalid daemon pid")?;
+            rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
         }
-        Err("bridge closed before RestoreAll".into())
-    })
-    .await
-    .map_err(|_| "authenticated Quit did not initiate RestoreAll")??;
-    assert_eq!(std::fs::read(&wal)?, original);
-    assert!(matches!(
-        try_acquire_socket_lock(&socket)?,
-        SocketLockAttempt::HeldByAnotherProcess
-    ));
-    if scenario == Scenario::Overlap {
-        // Hold the first restore open so a second Quit and SIGTERM overlap
-        // shutdown without letting SIGTERM initiate it.
-        writer
-            .write_all(b"{\"type\":\"TrayAction\",\"action\":\"Quit\"}\n")
-            .await?;
-        let pid = rustix::process::Pid::from_raw(daemon.id().ok_or("daemon exited")?.try_into()?)
-            .ok_or("invalid daemon pid")?;
-        rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
+        if scenario != Scenario::NoReply {
+            let failed = usize::from(scenario == Scenario::Failed);
+            let summary = serde_json::json!({
+                "type": "RestoreSummary", "token": token, "restored": 1 - failed, "failed": failed
+            });
+            writer.write_all(format!("{summary}\n").as_bytes()).await?;
+        }
     }
-    let failed = usize::from(scenario == Scenario::Failed);
-    let summary = serde_json::json!({
-        "type": "RestoreSummary", "token": token, "restored": 1 - failed, "failed": failed
-    });
-    writer.write_all(format!("{summary}\n").as_bytes()).await?;
     assert!(
         timeout(Duration::from_secs(3), daemon.wait())
             .await??
@@ -236,4 +250,14 @@ async fn gnome_tray_quit_failed_restore_preserves_wal() -> Result<()> {
 #[tokio::test]
 async fn gnome_tray_quit_overlapping_sigterm_restores_once() -> Result<()> {
     timeout(Duration::from_secs(10), quit(Scenario::Overlap)).await?
+}
+
+#[tokio::test]
+async fn gnome_tray_quit_read_only_preserves_wal() -> Result<()> {
+    timeout(Duration::from_secs(10), quit(Scenario::ReadOnly)).await?
+}
+
+#[tokio::test]
+async fn gnome_tray_quit_missing_reply_preserves_wal() -> Result<()> {
+    timeout(Duration::from_secs(10), quit(Scenario::NoReply)).await?
 }
