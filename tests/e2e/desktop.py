@@ -214,6 +214,10 @@ def run(work, daemon, cli, fixture_cmd):
         raise RuntimeError("bridge lifecycle requires the private compositor runner")
     outputs = None
     priority = kde and os.environ.get("AEROGRID_KWIN_PRIORITY") == "1"
+    occupied_kde = kde and os.environ.get("AEROGRID_KWIN_OCCUPIED") == "1"
+    if occupied_kde:
+        from kwin_occupied import configure, run_occupied
+        configure(work, True)
     if priority:
         from kwin_priority import doctor, verify
         doctor(work, "output.Virtual-1.scale.2", "output.Virtual-1.priority.1",
@@ -266,7 +270,7 @@ outer.bottom = 8
 
         def connected():
             names = query("list-monitors", "--format", "%{monitor-name}").splitlines()
-            if priority:
+            if priority or occupied_kde:
                 return names == ["Virtual-0", "Virtual-1"]
             return len(names) == 1 and names[0] != "Wayland Display"
 
@@ -295,7 +299,7 @@ outer.bottom = 8
                             "--object-path", "/KWin", "--method", "org.kde.KWin.reconfigure"],
                            check=True, timeout=5)
 
-        wait("two KWin displays" if priority else "real single display", connected, children, 30)
+        wait("two KWin displays" if priority or occupied_kde else "real single display", connected, children, 30)
         if mac and query("list-windows", "--all", "--count") != "0":
             raise RuntimeError("expected an empty disposable Aqua login")
         if query("list-modes", "--current") != "main" or query("config", "--config-path") != str(cfg):
@@ -367,6 +371,8 @@ outer.bottom = 8
         (work / "before.json").write_text(json.dumps(before))
         if priority:
             return verify(work, adopted, query, wait, children, handles)
+        if occupied_kde:
+            return run_occupied(work, before, snapshot, query, wait, children, manager, wal, fixture.pid)
         if budget == "1":
             from wayland_budgets import measure
             measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
