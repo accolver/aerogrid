@@ -111,6 +111,13 @@ and repeat with `kde`. The private fixture holds a reload FIFO open across
 SIGTERM, checks native restoration and bounded clean exit, then starts a
 successor on the same socket and journal for a normal hide and shutdown.
 
+For direct `s.lock` evidence run `bash tests/e2e/linux-wayland/run-runtime-lock.sh gnome`
+and repeat with `kde`. A test-only pending task opens the same lock independently
+when Tokio cancels it. The harness requires contention there and immediately
+after `shutdown_timeout`, then successful acquisition after session release.
+The FIFO writer remains open through daemon exit. The successor uses the
+regular binary.
+
 The two native clients must tile with 8 logical pixel gaps. The runner transfers
 focus to the other tile and compares the CLI's native handle with Mutter's
 focus window or KWin's active UUID. It checks a fresh subscription event on

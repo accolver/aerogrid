@@ -178,6 +178,14 @@ outer.bottom = 8
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
+        elif os.getenv("AEROGRID_BLOCKED_RELOAD") == "1" and os.getenv("AEROGRID_LOCK_PROBE"):
+            # Run the real daemon entrypoint in its test binary. The normal
+            # successor below still uses the uninstrumented executable.
+            manager = subprocess.Popen(
+                [os.environ["AEROGRID_LOCK_PROBE"], "--exact", "--ignored", "--nocapture",
+                 "runtime_lock_test::blocked_reload_daemon"],
+                env=dict(os.environ, AEROGRID_LOCK_PROBE_ARGS=json.dumps(list(map(str, args[1:])))),
+            )
         else:
             manager = subprocess.Popen(args)
         children.append(manager)

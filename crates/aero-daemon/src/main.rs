@@ -1028,10 +1028,14 @@ fn run_tokio_daemon(flags: DaemonCliFlags, mode: UnixRuntimeMode) -> u8 {
             };
             let mut session = WaylandSession::default();
             let status = rt.block_on(run_wayland_daemon_async(flags, kind, &mut session));
+            #[cfg(test)]
+            let probe = runtime_lock_test::arm(&rt);
             // A blocking reload can still be waiting for EOF after actor
             // shutdown. Its only destination is the closed actor mailbox.
             // Bound the wait here, at process exit, after the WAL fence.
             rt.shutdown_timeout(std::time::Duration::from_millis(500));
+            #[cfg(test)]
+            runtime_lock_test::verify(probe);
             drop(session);
             status
         }
@@ -2547,6 +2551,9 @@ fn main() -> StdExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     StdExitCode::from(run_args(&args))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod runtime_lock_test;
 
 #[cfg(test)]
 mod tests {
