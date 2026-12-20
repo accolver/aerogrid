@@ -133,11 +133,13 @@ class Observer(unittest.TestCase):
 
     def test_reject_hidden_gap_restart_or_identity_change(self):
         for middle in (self.row(2).replace(b'"screens": 1', b'"screens": 2'),
+                       self.row(2).replace(b'8016', b'8016.0'),
+                       self.row(2).replace(b'"seq": 2', b'"seq": 9, "seq": 2'),
                        self.row(1), self.row(3), self.row(2, "replacement"), self.row(2, pid=24),
                        b"AG-FRAMES:bad\n", b"x" * 65537):
             self.path.write_bytes(self.row(1) + middle + self.row(3))
             cursor = Frames(self.path)
-            with cursor.file, self.assertRaises(RuntimeError):
+            with self.subTest(record=middle[:90]), cursor.file, self.assertRaises(RuntimeError):
                 cursor.original = self.frames.original
                 cursor.latest()
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import time
 
+from loaded_timings import unique
 from wayland_budgets import _check_original_identities, verify_private_loaded_session
 
 
@@ -81,12 +82,13 @@ class Frames:
                 if b"AG-FRAMES:" not in line:
                     continue
                 try:
-                    data = json.loads(line.split(b"AG-FRAMES:", 1)[1])
+                    data = json.loads(line.split(b"AG-FRAMES:", 1)[1], object_pairs_hook=unique)
                 except ValueError as error:
                     # desktop.wait may retry JSONDecodeError; never skip a corrupt record.
                     raise RuntimeError("malformed KWin report") from error
                 if (not isinstance(data, dict) or not isinstance(data.get("instance"), str)
                         or not data["instance"] or data.get("area") != [0, 0, 8016, 800]
+                        or any(type(n) is not int for n in data["area"])
                         or type(data.get("screens")) is not int or data["screens"] != 1
                         or type(data.get("seq")) is not int or not isinstance(data.get("windows"), list)
                         or data["seq"] != (self.last["seq"] + 1 if self.last else 1)
