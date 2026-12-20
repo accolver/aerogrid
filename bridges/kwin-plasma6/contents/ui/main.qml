@@ -1025,6 +1025,7 @@ Item {
                         });
                         continue;
                     }
+                    root.windowSignals[h.internal_id].txGen = h.tx_gen;
                     if (!root.hiddenSavedFlags[h.internal_id]) {
                         if (win.minimized) {
                             // A native minimize won the race with this hide.
@@ -1041,7 +1042,6 @@ Item {
                             skipPager: Boolean(win.skipPager)
                         };
                     }
-                    root.windowSignals[h.internal_id].txGen = h.tx_gen;
                     win.skipTaskbar = true;
                     win.skipSwitcher = true;
                     win.skipPager = true;

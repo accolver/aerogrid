@@ -4010,7 +4010,7 @@ impl DaemonBrain {
         }
     }
 
-    fn drain_background(&mut self) -> bool {
+    fn drain_background_geometry(&mut self) -> bool {
         let mut did_work = false;
         let geom_items: Vec<_> = std::mem::take(&mut self.bg_geometry).into_iter().collect();
         for (handle, (rect, left_mouse_down, at, queued_gen)) in geom_items {
@@ -4098,6 +4098,11 @@ impl DaemonBrain {
             }
         }
 
+        did_work
+    }
+
+    fn drain_background(&mut self) -> bool {
+        let mut did_work = self.drain_background_geometry();
         if let Some((point, hit, at)) = self.bg_pointer_moved.take() {
             did_work = true;
             self.advance_now(at);
@@ -6260,15 +6265,7 @@ impl DaemonBrain {
         }
     }
 
-    fn dispatch_built_plan(
-        &mut self,
-        mut plan: DesiredLayoutPlan,
-        gnome_shows: BTreeMap<PlatformWindowHandle, GnomeShowGuard>,
-    ) {
-        self.stamp_x11_lifetimes(&mut plan);
-        self.record_kwin_generations(&plan);
-        self.plan_id = plan.plan_id;
-        self.coordinator.mark_latest_plan_id(plan.plan_id);
+    fn record_mac_generations(&mut self, plan: &DesiredLayoutPlan) {
         if self.profile == TargetProfile::MacOs {
             self.mac_geometry_generation.extend(
                 plan.show_and_move
@@ -6297,6 +6294,18 @@ impl DaemonBrain {
                     .map(|op| (op.handle, (op.tx_gen, op.topology_epoch))),
             );
         }
+    }
+
+    fn dispatch_built_plan(
+        &mut self,
+        mut plan: DesiredLayoutPlan,
+        gnome_shows: BTreeMap<PlatformWindowHandle, GnomeShowGuard>,
+    ) {
+        self.stamp_x11_lifetimes(&mut plan);
+        self.record_kwin_generations(&plan);
+        self.plan_id = plan.plan_id;
+        self.coordinator.mark_latest_plan_id(plan.plan_id);
+        self.record_mac_generations(&plan);
         for op in &plan.show_and_move {
             if self.async_gnome() && self.enabled && op.unhide {
                 self.gnome_retries.restore.insert(op.handle, op.tx_gen);

@@ -63,7 +63,7 @@ impl DaemonBrain {
         }
 
         match cmd {
-            // Focus can change the layout diff without renewing silent GNOME moves.
+            // Focus can change the layout diff without renewing silent Wayland moves.
             CmdArgs::Focus { .. } | CmdArgs::FocusBackAndForth => self.exec_tree_cmd(cmd, tx),
             CmdArgs::FocusMonitor { .. } => self.exec_workspace_monitor_cmd(cmd, tx),
 
