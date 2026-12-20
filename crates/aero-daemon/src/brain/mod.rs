@@ -597,11 +597,7 @@ impl DaemonBrain {
         let focused = &world.workspaces()[world.global_focus().workspace];
         let initial_ws = focused.name.clone();
         let initial_mon = world.monitors()[focused.monitor()].info.id.clone();
-        let initial_mode = if cfg.config.modes.contains_key("main") {
-            Some("main".to_owned())
-        } else {
-            cfg.config.modes.keys().next().cloned()
-        };
+        let initial_mode = Self::initial_mode(&cfg.config);
 
         let mut brain = Self {
             world,
@@ -694,6 +690,14 @@ impl DaemonBrain {
         brain.sync_tray_state();
         brain.sync_ewmh_desktops();
         brain
+    }
+
+    fn initial_mode(config: &SynthesizedConfig) -> Option<String> {
+        if config.modes.contains_key("main") {
+            Some("main".to_owned())
+        } else {
+            config.modes.keys().next().cloned()
+        }
     }
 
     // --- Read-only inspection getters (used by tests & runtime) ---
