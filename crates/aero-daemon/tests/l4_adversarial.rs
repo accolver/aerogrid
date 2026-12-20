@@ -1954,6 +1954,7 @@ async fn assert_late_ack_trace(h: &mut L4Harness) {
     })
     .await
     .unwrap_or_else(|_| panic!("late writer return was not recorded"));
+    assert!(!trace.contains(" dir_ready="));
     assert!(trace.lines().any(|l| l.contains("seq=2 in_first32=true")
         && l.contains("renamed=Some((")
         && l.contains("\"ok\"")
