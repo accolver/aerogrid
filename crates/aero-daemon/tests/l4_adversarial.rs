@@ -676,6 +676,150 @@ fn docking_zero_displays_does_not_park_against_a_virtual_fallback() {
 }
 
 #[test]
+fn docking_zero_displays_keeps_bounded_hide_focus_suppression() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::MacOs, false);
+    h.spawn_window(1, 111, "Sibling");
+    h.spawn_window(2, 222, "Focused");
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    let empty = h.brain.world().global_focus().workspace;
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 2,
+            monitors: vec![],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    for explicit_user_click in [false, true] {
+        let at = h.clock.advance_ms(10);
+        h.brain.push_platform_event(PlatformEvent::WindowFocused {
+            handle: Some(PlatformWindowHandle(1)),
+            explicit_user_click,
+            at,
+        });
+        h.brain.drain_all(at);
+        assert_eq!(
+            h.brain.world().global_focus().workspace != empty,
+            explicit_user_click
+        );
+        assert_eq!(h.coordinator.current_recovery_entries().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn docking_zero_displays_fences_queued_layout_and_defers_disable() {
+    let mut h = L4Harness::with_execution("config-version = 2", TargetProfile::MacOs, false, false);
+    let mut initial = test_monitor("m1", 0, 1920, 1080, 1.0);
+    initial.work_area = Rect::new(40, 30, 1400, 1000);
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 1,
+            monitors: vec![initial],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    h.spawn_window(1, 111, "Client");
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    let hide = h.next_hide();
+    assert_eq!(h.execute(hide).await, []);
+    let original = h.coordinator.current_recovery_entries();
+    assert_eq!(original.len(), 1);
+    h.spawn_window(2, 222, "Queued");
+    let queued = h.brain.take_pending_async_plans();
+    assert_eq!(queued.len(), 1);
+    let start = h.backend.dispatches().len();
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 2,
+            monitors: vec![],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    for packet in queued {
+        assert_eq!(h.execute(packet).await, []);
+    }
+    assert!(!h.backend.dispatches().iter().skip(start).any(|d| matches!(
+        d,
+        MockDispatch::ShowAndMove { .. } | MockDispatch::HideAndFocus { .. }
+    )));
+    assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0);
+    assert!(h.brain.take_pending_async_plans().is_empty());
+    assert_eq!(h.coordinator.current_recovery_entries(), original);
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 3,
+            monitors: vec![test_monitor("replacement", 0, 1512, 982, 2.0)],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let mut packets = h.brain.take_pending_async_plans();
+    assert_eq!(packets.len(), 1);
+    let packet = packets.remove(0);
+    assert_eq!(packet.plan.show_and_move.len(), 1);
+    assert_eq!(h.execute(packet).await, []);
+    let show = h.last_unhide();
+    assert_eq!(show.handle, original[0].handle);
+    assert_eq!(show.target_rect, Rect::new(40, 0, 1400, 982));
+    assert_eq!(show.topology_epoch, 3);
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries), Some(original));
+    h.report_frame(&show, show.target_rect);
+    h.run_disable_queue().await;
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    assert!(h.wal.latest().is_some_and(|d| d.payload.entries.is_empty()));
+}
+
+#[test]
+fn docking_zero_displays_defers_show_until_physical_adoption() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::MacOs, false);
+    let handle = PlatformWindowHandle(1);
+    h.spawn_window(1, 111, "Client");
+    assert_eq!(h.run_ipc_sync(&["workspace", "2"]).exit_code, 0);
+    let original = h.coordinator.current_recovery_entries();
+    assert_eq!(original.len(), 1);
+    let start = h.backend.dispatches().len();
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 2,
+            monitors: vec![],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    h.brain.expire_deadlines(h.clock.advance_ms(501));
+    h.brain.world().assert_invariants(true, true);
+    let shows = |h: &L4Harness| {
+        h.backend
+            .dispatches()
+            .into_iter()
+            .skip(start)
+            .filter_map(|d| match d {
+                MockDispatch::ShowAndMove { ops, .. } => Some(ops),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shows(&h), []);
+    assert!(h.brain.is_window_hidden(handle));
+    assert!(h.backend.is_hidden(handle));
+    assert_eq!(h.coordinator.current_recovery_entries(), original);
+    let screen = test_monitor("replacement", 0, 1512, 982, 2.0);
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 3,
+            monitors: vec![screen.clone()],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    h.brain.world().assert_invariants(true, true);
+    let moves = shows(&h);
+    assert_eq!(moves.len(), 1);
+    let show = &moves[0];
+    assert_eq!(show.handle, handle);
+    assert!(show.unhide);
+    assert_eq!(show.topology_epoch, 3);
+    assert_eq!(show.target_rect, screen.work_area);
+    assert_eq!(h.wal.latest().map(|d| d.payload.entries), Some(original));
+    h.report_frame(show, show.target_rect);
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
+    assert!(h.wal.latest().is_some_and(|d| d.payload.entries.is_empty()));
+    assert_eq!(shows(&h), moves);
+}
+
+#[test]
 fn docking_hides_never_borrow_the_next_mac_display_epoch() {
     let mut h = L4Harness::new("config-version = 2", TargetProfile::MacOs, false);
     h.spawn_window(1, 111, "Client");

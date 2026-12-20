@@ -281,6 +281,7 @@ pub enum PendingTransition {
 - `window_by_handle: HashMap<PlatformWindowHandle, WindowKey>` (exact bijection over `{ w | w.platform_handle.is_some() }`).
 - **`PendingClose` semantics:** Marking a focused window `PendingClose` immediately repairs `global_focus.window` to the next non-`PendingClose` MRU window (so chained `close; close` closes two distinct windows, never the same window twice) while recording a transient `last_closed_origin` for an immediately chained directional `focus` (`close; focus left`).
 - **Zero-Display Fallback:** Whenever the OS reports 0 displays (macOS lid close, RDP disconnect, DPMS blackout), `WorldState` retains a synthetic virtual fallback `MonitorNode` so `I5` and `I10` remain unconditionally satisfied.
+  On macOS (#52) this monitor is model-only: fence queued layout packets on display loss, discard synthetic pointer warps, and defer layout dispatch, focus and disable restores until physical adoption. Preserve WAL failure bookkeeping and parked restore frames through model refreshes. Reset stale echo state and re-solve against the returning display. For deferred disable, fit the original parked restore frame into the adopted work area. A synthetic monitor cannot supply WAL visibility evidence. Native state changes still take precedence over workspace intent; never infer ownership from a journal entry alone.
 
 #### Executable Structural Invariants (`I1`–`I10`, verified via `WorldState::assert_invariants`)
 Verified under `#[cfg(debug_assertions)]` after commands and after every transition in `proptest`:

@@ -2087,10 +2087,15 @@ impl DaemonBrain {
     }
 
     fn reset_dispatch_state(&mut self) {
-        self.last_dispatched_rects.clear();
-        self.last_dispatched_floating.clear();
+        self.reset_geometry_dispatch();
         self.last_dispatched_focus = None;
         self.last_observed_native_focus = None;
+        self.focus_fsm.clear();
+    }
+
+    fn reset_geometry_dispatch(&mut self) {
+        self.last_dispatched_rects.clear();
+        self.last_dispatched_floating.clear();
         self.bg_geometry.clear();
         let clamped_windows: Vec<WindowKey> = self
             .world
@@ -2105,7 +2110,6 @@ impl DaemonBrain {
                 .set_window_manageability(wk, Manageability::Managed);
         }
         self.geometry_fsm.clear_all();
-        self.focus_fsm.clear();
     }
 
     fn handle_session_locked(&mut self, at: SimInstant) {
@@ -2459,7 +2463,7 @@ impl DaemonBrain {
 
     fn resume_after_refresh(&mut self) {
         if !self.enabled && self.async_gnome() && !self.gnome_retry_frozen() {
-            self.dispatch_disable_handles(self.gnome_disable_handles());
+            self.dispatch_disable_handles(self.gnome_disable_handles(), false);
         } else {
             self.emit_layout_plan();
         }
@@ -2477,7 +2481,17 @@ impl DaemonBrain {
         }
     }
 
+    fn mac_without_display(&self) -> bool {
+        self.profile == TargetProfile::MacOs
+            && self
+                .world
+                .monitors()
+                .values()
+                .all(|m| m.is_virtual_fallback)
+    }
+
     fn handle_monitor_topology_changed(&mut self, epoch: u64, monitors: Vec<MonitorInfo>) {
+        let adopting = self.mac_without_display() && !monitors.is_empty();
         if self.profile == TargetProfile::MacOs {
             // The worker already incremented this epoch. Advancing again
             // would authorize stale writes across the next reconfiguration.
@@ -2504,7 +2518,17 @@ impl DaemonBrain {
                 });
         self.world.settings = settings;
         self.world.sync_monitors(monitors);
-        if reset_clamps {
+        if self.mac_without_display() {
+            // An empty diff won't supersede a queued Stage A or focus packet.
+            // Keep park ownership and rollback bookkeeping for in-flight WAL writes.
+            self.plan_id = self.plan_id.saturating_add(1);
+            self.coordinator.mark_latest_plan_id(self.plan_id);
+            self.pending_warp_pointer = None;
+            // Keep bounded suppression of delayed AX focus hops from the last hide.
+            self.reset_geometry_dispatch();
+        } else if adopting {
+            self.reset_dispatch_state();
+        } else if reset_clamps {
             let cleared = self.geometry_fsm.clear_all_clamped();
             for h in cleared {
                 if let Some(wk) = self.world.window_by_handle(h) {
@@ -2514,7 +2538,10 @@ impl DaemonBrain {
             }
             self.last_dispatched_rects.clear();
         }
-        if !self.enabled && !self.pending_native_shows.is_empty() {
+        if adopting && !self.enabled && !self.hidden_handles.is_empty() {
+            let handles = self.take_disable_restore_handles();
+            self.dispatch_disable_handles(handles, true);
+        } else if !self.enabled && !self.pending_native_shows.is_empty() {
             // Old-epoch receipts can no longer release the restore journal.
             self.emit_enable_off_unhide_plan();
         } else {
@@ -5800,6 +5827,10 @@ impl DaemonBrain {
         let retry_hide = retry_hide || interrupted;
         self.world.refresh_model();
         self.update_prev_live_focus();
+        if self.mac_without_display() {
+            self.pending_warp_pointer = None;
+            return;
+        }
         self.tx_gen = self.tx_gen.saturating_add(1);
         let tx_gen = self.tx_gen;
         let mut diff = self.collect_layout_diff(tx_gen, retry_hide);
@@ -6321,11 +6352,7 @@ impl DaemonBrain {
                 }) {
                     continue;
                 }
-                if self.profile == TargetProfile::MacOs
-                    && (self.world.is_lock_frozen()
-                        || self.world.monitors()[self.world.workspaces()[ws].monitor()]
-                            .is_virtual_fallback)
-                {
+                if self.profile == TargetProfile::MacOs && self.world.is_lock_frozen() {
                     continue;
                 }
                 if prior.is_some_and(|p| {
@@ -6515,6 +6542,9 @@ impl DaemonBrain {
     }
 
     pub(super) fn emit_enable_off_unhide_plan(&mut self) {
+        if self.mac_without_display() {
+            return;
+        }
         // Enabled tray recovery must not consume hidden intent during lock.
         // Disabled compensation still collects obligations for unlock.
         if self.enabled && self.async_gnome() && self.gnome_retry_frozen() {
@@ -6541,9 +6571,9 @@ impl DaemonBrain {
             if self.gnome_retry_frozen() {
                 return;
             }
-            self.dispatch_disable_handles(self.gnome_disable_handles());
+            self.dispatch_disable_handles(self.gnome_disable_handles(), false);
         } else {
-            self.dispatch_disable_handles(handles);
+            self.dispatch_disable_handles(handles, false);
         }
     }
 
@@ -6564,7 +6594,30 @@ impl DaemonBrain {
             .collect()
     }
 
-    fn dispatch_disable_handles(&mut self, handles: BTreeSet<PlatformWindowHandle>) {
+    // During fallback, model layout may have overwritten last_restore_rect.
+    // Fit the original park frame to the physical workspace on deferred disable.
+    fn adopted_park_rect(&self, handle: PlatformWindowHandle, wk: WindowKey) -> Option<Rect> {
+        let mut rect = self.mac_parks.get(&handle)?.op.restore_rect;
+        let ws = self.world.window_workspace(wk)?;
+        let monitor = self.world.workspaces()[ws].monitor();
+        let area = self.world.monitors()[monitor].info.work_area;
+        rect.width = rect.width.min(area.width);
+        rect.height = rect.height.min(area.height);
+        rect.x = rect
+            .x
+            .clamp(area.x, area.right().saturating_sub(rect.width).max(area.x));
+        rect.y = rect.y.clamp(
+            area.y,
+            area.bottom().saturating_sub(rect.height).max(area.y),
+        );
+        Some(rect)
+    }
+
+    fn dispatch_disable_handles(
+        &mut self,
+        handles: BTreeSet<PlatformWindowHandle>,
+        adopting: bool,
+    ) {
         let mut guards = BTreeMap::new();
         self.tx_gen = self.tx_gen.saturating_add(1);
         let tx_gen = self.tx_gen;
@@ -6589,6 +6642,11 @@ impl DaemonBrain {
                     .window_by_handle(handle)
                     .map_or(Rect::new(0, 0, 800, 600), |wk| {
                         let win = &self.world.windows()[wk];
+                        if adopting {
+                            if let Some(rect) = self.adopted_park_rect(handle, wk) {
+                                return rect;
+                            }
+                        }
                         if matches!(win.placement(), WindowPlacement::NativeFullscreen { .. }) {
                             if let Some(ws) = self.world.window_workspace(wk) {
                                 return self.world.monitors()
@@ -6849,6 +6907,9 @@ impl DaemonBrain {
     }
 
     pub(super) fn wal_monitor_entries(&self) -> Vec<WalMonitorEntry> {
+        if self.mac_without_display() {
+            return Vec::new();
+        }
         self.world
             .monitor_order()
             .iter()
