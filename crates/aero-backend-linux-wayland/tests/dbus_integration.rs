@@ -10,7 +10,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,61 +44,39 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, Value};
-use zbus::{Connection, Proxy, connection, interface};
+use zbus::{Proxy, interface};
 
-struct PrivateDbus {
-    _dir: tempfile::TempDir,
-    address: String,
-    child: Child,
-}
+mod support;
+use support::PrivateDbus;
 
-impl PrivateDbus {
-    async fn start() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("session-bus.sock");
-        let address = format!("unix:path={}", sock.display());
-        let child = Command::new("dbus-daemon")
-            .args([
-                "--session",
-                "--nofork",
-                "--nopidfile",
-                &format!("--address={address}"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("dbus-daemon must be installed to run live Wayland D-Bus tests");
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !sock.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "dbus-daemon failed to bind {}",
-                sock.display()
-            );
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        Self {
-            _dir: dir,
-            address,
-            child,
+fn assert_gesture_order(events: &[PlatformEvent], alt: bool, same_tick: bool) {
+    let mut trace = Vec::new();
+    for event in events {
+        match event {
+            PlatformEvent::UserDragStarted {
+                alt_move_start, at, ..
+            } => trace.push((
+                if alt_move_start.is_some() {
+                    "alt"
+                } else {
+                    "plain"
+                },
+                *at,
+            )),
+            PlatformEvent::BridgeDragCancelled { at } => trace.push(("cancel", *at)),
+            PlatformEvent::UserDragEnded { final_rect, at, .. } => {
+                assert_eq!(final_rect.x, 77);
+                trace.push(("end", *at));
+            }
+            _ => {}
         }
     }
-
-    async fn connect(&self) -> Connection {
-        connection::Builder::address(self.address.as_str())
-            .expect("valid D-Bus address")
-            .build()
-            .await
-            .expect("connect to private dbus-daemon")
-    }
-}
-
-impl Drop for PrivateDbus {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    assert_eq!(
+        trace.iter().map(|t| t.0).collect::<Vec<_>>(),
+        ["plain", "cancel", if alt { "alt" } else { "plain" }, "end"]
+    );
+    if same_tick {
+        assert!(trace.iter().all(|t| t.1 == trace[0].1));
     }
 }
 
@@ -230,7 +208,7 @@ async fn assert_retired(events: &mut tokio::sync::mpsc::Receiver<PlatformEvent>,
 async fn exercise_accept_pressure(address: &str) {
     use aero_platform::{CommandToken, RpcPayload};
     use rustix::process::{Resource, getrlimit, setrlimit};
-    let connect = || connection::Builder::address(address).unwrap().build();
+    let connect = || zbus::connection::Builder::address(address).unwrap().build();
     let shell = connect().await.unwrap();
     let name = "io.aerogrid.test.AcceptPressure";
     shell.request_name(name).await.unwrap();
@@ -798,6 +776,9 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
+    let point = aero_platform::Point::new(137, 9);
+    assert!(!backend.query_gnome_pointer(1, aero_platform::CommandToken(137)));
+    assert!(!backend.dispatch_gnome_warp(1, 1, point, &|| panic!("not ready")));
     let hello = GnomeBridgeToDaemon::Hello {
         protocol_version: 1,
         gnome_shell_version: "50.0".to_owned(),
@@ -922,6 +903,19 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
         DaemonToGnomeBridge::SetBindings { .. }
     ));
 
+    assert!(!backend.dispatch_gnome_warp(2, 2, point, &|| panic!("wrong epoch")));
+    assert!(!backend.dispatch_gnome_warp(1, 2, aero_platform::Point::new(9, 9), &|| false));
+    assert!(backend.dispatch_gnome_warp(1, 3, point, &|| true));
+    let mut warp = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut warp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&warp).unwrap(),
+        DaemonToGnomeBridge::WarpPointer { point }
+    );
+
     // Dispatch `ShowAndMove` with `is_native_fullscreen: true` and `HideAndFocus`.
     backend.dispatch_show_and_move(
         1,
@@ -955,26 +949,41 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     // Real bridge frames from both older and Alt-aware GNOME extensions.
     write_half.write_all(concat!(
         "{\"type\":\"UserDragStarted\",\"window_id\":101}\n",
-        "{\"type\":\"UserDragStarted\",\"window_id\":102,\"alt_move_start\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n"
+        "{\"type\":\"UserDragStarted\",\"window_id\":102,\"alt_move_start\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":102,\"final_rect\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n"
     ).as_bytes()).await.unwrap();
     wait_until(Duration::from_secs(2), || {
         let events = events.lock().unwrap();
-        events.iter().any(|e| {
-            matches!(
-                e,
-                PlatformEvent::UserDragStarted {
-                    handle: PlatformWindowHandle(101),
-                    alt_move_start: None,
-                    ..
-                }
-            )
-        }) && events.iter().any(|e| {
-            matches!(e, PlatformEvent::UserDragStarted {
+        events
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::UserDragEnded { .. }))
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    PlatformEvent::UserDragStarted {
+                        handle: PlatformWindowHandle(101),
+                        alt_move_start: None,
+                        ..
+                    }
+                )
+            })
+            && events.iter().any(|e| {
+                matches!(e, PlatformEvent::UserDragStarted {
             handle: PlatformWindowHandle(102), alt_move_start: Some(frame), ..
         } if *frame == Rect::new(960,32,960,1048))
-        })
+            })
     })
     .await;
+
+    let before = events.lock().unwrap().len();
+    write_half.write_all(concat!(
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":2,\"alt_move_start\":{\"x\":0,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":2}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":1,\"final_rect\":{\"x\":1,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":2,\"final_rect\":{\"x\":77,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n"
+    ).as_bytes()).await.unwrap();
 
     // Send `FrameApplied` back and assert `ApplyOutcome::Applied`.
     let mut ack = serde_json::to_vec(&GnomeBridgeToDaemon::FrameApplied {
@@ -998,6 +1007,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     })
     .await;
 
+    assert_gesture_order(&events.lock().unwrap()[before..], true, false);
     // #107: the bridge has read the hide, but its acknowledgement is still in flight
     // when a newer show arms the async configure tracker.
     let start = events.lock().unwrap().len();
@@ -1175,6 +1185,18 @@ except (BrokenPipeError, ConnectionResetError):
         "unauthorized different-PID peer MUST be rejected on gnome-bridge.sock (`R1-H8`)"
     );
 
+    // Replace an active reader, reuse ID 1 and close the old socket late.
+    let before = events.lock().unwrap().len();
+    write_half
+        .write_all(b"{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":3}\n")
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::UserDragStarted { .. }))
+    })
+    .await;
     // Leave a real UDS restore outstanding. Replacement must release its waiter
     // to D-Bus well before the ten-second UDS budget expires (#143).
     let restoring = Arc::clone(&backend);
@@ -1193,8 +1215,27 @@ except (BrokenPipeError, ConnectionResetError):
     assert_eq!((summary.restored, summary.failed), (3, 0));
     assert_eq!(*recover_calls.lock().unwrap(), 1);
     next.write_all(&hello_line).await.unwrap();
+    next.write_all(b"{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n")
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .filter(|ev| matches!(ev, PlatformEvent::UserDragStarted { .. }))
+            .count()
+            == 2
+    })
+    .await;
     drop(write_half);
     drop(reader);
+    next.write_all(b"{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":1,\"final_rect\":{\"x\":77,\"y\":0,\"width\":10,\"height\":10}}\n").await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::UserDragEnded { .. }))
+    })
+    .await;
+    assert_gesture_order(&events.lock().unwrap()[before..], false, false);
     wait_until(Duration::from_secs(2), || {
         events.lock().unwrap().iter().any(|event| {
             matches!(event,
@@ -1298,6 +1339,47 @@ except (BrokenPipeError, ConnectionResetError):
     assert!(!backend.dispatch_gnome_show(1, 118, restore(), true, &|| true));
     assert!(!backend.dispatch_gnome_hide(1, 118, vec![], None, &|| true));
     assert!(!backend.dispatch_gnome_show(2, 118, restore(), true, &|| true));
+    assert!(!backend.dispatch_gnome_warp(1, 137, point, &|| panic!("old stream")));
+    assert!(!backend.query_gnome_pointer(1, aero_platform::CommandToken(137)));
+    backend.query_pointer_position_async(aero_platform::CommandToken(140));
+    assert_eq!(
+        read_command(&mut replacement).await,
+        DaemonToGnomeBridge::QueryPointer { token: 140 }
+    );
+    assert!(backend.query_gnome_pointer(3, aero_platform::CommandToken(138)));
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::QueryPointer { token: 138 }
+    );
+    // Lane 2 serializes lazy moves. A newer query means the previous RPC expired.
+    assert!(backend.query_gnome_pointer(3, aero_platform::CommandToken(139)));
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(2), replacement.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<DaemonToGnomeBridge>(&line).unwrap(),
+        DaemonToGnomeBridge::QueryPointer { token: 139 }
+    );
+    for token in [138, 140, 139] {
+        replacement.get_mut().write_all(format!("{{\"type\":\"PointerPosition\",\"token\":{token},\"point\":{{\"x\":4,\"y\":5}}}}\n").as_bytes()).await.unwrap();
+    }
+    let answered = |id| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::RpcResult {token, ..} if token.0 == id))
+    };
+    wait_until(Duration::from_secs(2), || answered(139)).await;
+    assert!(answered(140));
+    assert!(!answered(138));
     assert!(!backend.dispatch_gnome_hide(2, 118, vec![], None, &|| true));
     assert!(!backend.dispatch_gnome_show(3, 118, restore(), true, &|| false));
     assert!(backend.dispatch_gnome_show(3, 118, restore(), true, &admit));
@@ -1523,6 +1605,196 @@ async fn binding_reply(peer: &mut BufReader<UnixStream>, token: u64, mode: &str,
     peer.write_all(&line).await.unwrap();
 }
 
+async fn send_live_replies(peer: &mut BufReader<UnixStream>) {
+    // Wrong kinds in both directions, and a mode valid for a different token.
+    peer.write_all(
+        br#"{"type":"CloseResult","token":1,"closed":true}
+{"type":"TitlesResult","token":1,"entries":[]}
+{"type":"DebugInfoResult","token":1,"info":"wrong"}
+{"type":"PointerPosition","token":1,"point":{"x":1,"y":2}}
+{"type":"NativeWindowStateResult","token":1,"changed":true,"active":true}
+"#,
+    )
+    .await
+    .unwrap();
+    binding_reply(peer, 2, "first", true).await;
+    binding_reply(peer, 3, "Third", false).await;
+    binding_reply(peer, 4, "third", true).await;
+    peer.write_all(
+        br#"{"type":"BindingsResult","token":2,"mode":"second","ok":false,"warnings":["denied"]}
+{"type":"CloseResult","token":4,"closed":true}
+"#,
+    )
+    .await
+    .unwrap();
+    binding_reply(peer, 1, "first", true).await;
+    binding_reply(peer, 1, "first", false).await;
+    binding_reply(peer, 2, "second", true).await;
+}
+
+async fn check_other_live_replies(
+    backend: &GnomeBackend,
+    peer: &mut BufReader<UnixStream>,
+    events: &mut tokio::sync::mpsc::Receiver<PlatformEvent>,
+) {
+    use aero_platform::{CommandToken, NativeWindowStateOp, Point, RpcPayload};
+
+    let handle = PlatformWindowHandle(7);
+    backend.fetch_window_titles_async(CommandToken(5), vec![handle]);
+    backend.dump_window_debug_info_async(CommandToken(6), handle);
+    backend.query_pointer_position_async(CommandToken(7));
+    backend.set_native_window_state_async(CommandToken(8), handle, NativeWindowStateOp::Minimize);
+    assert!(matches!(
+        read_command(peer).await,
+        DaemonToGnomeBridge::FetchTitles { token: 5, .. }
+    ));
+    assert!(matches!(
+        read_command(peer).await,
+        DaemonToGnomeBridge::DumpDebugInfo { token: 6, .. }
+    ));
+    assert!(matches!(
+        read_command(peer).await,
+        DaemonToGnomeBridge::QueryPointer { token: 7 }
+    ));
+    assert!(matches!(
+        read_command(peer).await,
+        DaemonToGnomeBridge::SetNativeWindowState { token: 8, .. }
+    ));
+    for token in 5..=8 {
+        binding_reply(peer, token, "third", true).await;
+    }
+    peer.write_all(
+        br#"{"type":"TitlesResult","token":5,"entries":[{"window_id":7,"title":"title"}]}
+{"type":"DebugInfoResult","token":6,"info":"debug"}
+{"type":"PointerPosition","token":7,"point":{"x":1,"y":2}}
+{"type":"NativeWindowStateResult","token":8,"changed":true,"active":false}
+"#,
+    )
+    .await
+    .unwrap();
+    for (id, expected) in [
+        (
+            5,
+            RpcPayload::WindowTitles(vec![(handle, Some("title".into()))]),
+        ),
+        (6, RpcPayload::WindowDebugInfo("debug".into())),
+        (7, RpcPayload::PointerPosition(Point::new(1, 2))),
+        (
+            8,
+            RpcPayload::NativeWindowStateApplied {
+                changed: true,
+                active: false,
+            },
+        ),
+    ] {
+        let Some(PlatformEvent::RpcResult { token, result, .. }) = events.recv().await else {
+            panic!("missing RPC result for {id}");
+        };
+        assert_eq!(token, CommandToken(id));
+        assert_eq!(result.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn gnome_live_binding_reply_identity() {
+    use aero_platform::{CommandToken, PlatformError, RpcPayload};
+
+    let bus = PrivateDbus::start().await;
+    let shell = bus.connect().await;
+    let name = "io.aerogrid.test.LiveBindings";
+    shell.request_name(name).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let map = |mode: &str| CompiledKeymap {
+        mode: mode.into(),
+        bindings: vec![],
+    };
+    let mut cfg = GnomeBackendConfig::new(dir.path().join("state"), map("main"));
+    cfg.expected_shell_bus_name = name.into();
+    cfg.include_system_lock_bus = false;
+    let (sink, mut events) = tokio::sync::mpsc::channel(32);
+    let backend = GnomeBackend::start(
+        cfg,
+        bus.connect().await,
+        Arc::new(move |ev| {
+            let _ = sink.try_send(ev);
+        }),
+    )
+    .unwrap();
+    let connect =
+        async || BufReader::new(UnixStream::connect(backend.socket_path()).await.unwrap());
+    let hello = b"{\"type\":\"Hello\",\"protocol_version\":1}\n";
+    let mut peer = connect().await;
+    peer.write_all(hello).await.unwrap();
+    assert!(matches!(
+        read_command(&mut peer).await,
+        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+    ));
+    assert!(matches!(
+        read_command(&mut peer).await,
+        DaemonToGnomeBridge::SetBindings { token: 0, .. }
+    ));
+    for (id, requested) in [(1, "first"), (2, "second"), (3, "third")] {
+        backend.set_active_bindings_async(CommandToken(id), requested, Arc::new(map(requested)));
+        assert!(matches!(read_command(&mut peer).await,
+            DaemonToGnomeBridge::SetBindings { token, mode, .. }
+                if token == id && mode == requested));
+    }
+    backend.close_window_async(CommandToken(4), PlatformWindowHandle(7), false);
+    assert!(matches!(
+        read_command(&mut peer).await,
+        DaemonToGnomeBridge::CloseWindow { token: 4, .. }
+    ));
+
+    send_live_replies(&mut peer).await;
+    drop(peer);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut next = async || events.recv().await.unwrap();
+        assert!(matches!(
+            next().await,
+            PlatformEvent::BridgeReconnected { .. }
+        ));
+        let ev = next().await;
+        assert!(
+            matches!(&ev, PlatformEvent::RpcResult { token: CommandToken(2),
+            result: Err(PlatformError::OsError(reason)), .. } if reason == "denied"),
+            "{ev:?}"
+        );
+        assert!(matches!(
+            next().await,
+            PlatformEvent::RpcResult {
+                token: CommandToken(4),
+                result: Ok(RpcPayload::CloseDispatched { closed: true }),
+                ..
+            }
+        ));
+        assert!(
+            matches!(next().await, PlatformEvent::RpcResult { token: CommandToken(1),
+            result: Ok(RpcPayload::BindingsApplied { mode, .. }), .. } if mode == "first")
+        );
+        assert_retired(&mut events, 3).await;
+        // A fresh Hello fences any extra completions from lease teardown.
+        let mut replacement = connect().await;
+        replacement.write_all(hello).await.unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(PlatformEvent::BridgeReconnected { .. })
+        ));
+        assert!(matches!(
+            read_command(&mut replacement).await,
+            DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
+        ));
+        assert!(matches!(
+            read_command(&mut replacement).await,
+            DaemonToGnomeBridge::SetBindings { token: 0, .. }
+        ));
+        check_other_live_replies(&backend, &mut replacement, &mut events).await;
+    })
+    .await
+    .unwrap();
+    backend.shutdown();
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn gnome_modal_replay_only_current_failure_exits() {
@@ -1634,16 +1906,13 @@ async fn gnome_modal_replay_only_current_failure_exits() {
     }
     binding_reply(&mut peer, 0, "second", false).await;
     binding_reply(&mut peer, 0, "second", false).await;
-    assert!(matches!(
-        next().await,
-        PlatformEvent::TrayAction {
-            action: TrayAction::ExitModeToMain,
-            ..
-        }
-    ));
+    let PlatformEvent::GnomeBindingReplayFailed { permit: stale, .. } = next().await else {
+        panic!("expected rollback");
+    };
 
     // Repeated reconnect on one socket: same mode, distinct receipts.
     let a = modal_replay(&mut peer, "third").await;
+    assert!(!stale.claim(), "new replay must revoke queued failure");
     let b = modal_replay(&mut peer, "third").await;
     assert!((1 << 52) <= a && a < b && b < (1 << 53));
     for _ in 0..2 {
@@ -1672,13 +1941,31 @@ async fn gnome_modal_replay_only_current_failure_exits() {
         PlatformEvent::BridgeReconnected { .. }
     ));
     binding_reply(&mut peer, current, "third", false).await;
+    let PlatformEvent::GnomeBindingReplayFailed { permit, .. } = next().await else {
+        panic!("expected current rollback");
+    };
+    peer.write_all(refresh).await.unwrap();
     assert!(matches!(
         next().await,
-        PlatformEvent::TrayAction {
-            action: TrayAction::ExitModeToMain,
-            ..
-        }
+        PlatformEvent::BridgeReconnected { .. }
     ));
+    assert!(permit.claim());
+    assert!(!permit.claim());
+    let last = modal_replay(&mut peer, "third").await;
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeReconnected { .. }
+    ));
+    binding_reply(&mut peer, last, "third", false).await;
+    let PlatformEvent::GnomeBindingReplayFailed { permit, .. } = next().await else {
+        panic!("expected pending rollback");
+    };
+    let _replacement = UnixStream::connect(backend.socket_path()).await.unwrap();
+    assert!(matches!(
+        next().await,
+        PlatformEvent::BridgeDragCancelled { .. }
+    ));
+    assert!(!permit.claim());
     backend.shutdown();
 }
 
@@ -1821,6 +2108,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     // 1. Initial `PollCommands(s)->s` carries monitors + 1 normal window + 1 `internal_window: true`
     //    overlay (which MUST be dropped by `classify_kde_wire_window`!).
     let init_req = KWinPollRequest {
+        batch_floor: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: 0,
         last_ack_seq: 0,
@@ -1933,6 +2221,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     // 2. TRUE concurrent Poll 1 + Poll 2 `&self` non-stealing supersession + `last_ack_seq`
     //    replay buffer verification (`R2-C3`, `R1-C4`, `R1-H8`)!
     let poll_req_json = serde_json::to_string(&KWinPollRequest {
+        batch_floor: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: resp.daemon_epoch,
         last_ack_seq: resp.seq,
@@ -1942,27 +2231,29 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     .unwrap();
     let p1_proxy = proxy.clone();
     let p1_json = poll_req_json.clone();
-    let poll1 = tokio::spawn(async move {
+    let mut poll1 = tokio::spawn(async move {
         p1_proxy
             .call::<_, _, String>("PollCommands", &(p1_json,))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
-
-    // Launch Poll 2 concurrently while Poll 1 is parked -> Poll 1 MUST immediately wake as
-    // `superseded: true` with ZERO commands (never stealing Poll 2's commands!)!
+    // Authentication can finish in either order. Wait for the superseded
+    // reply before dispatching a command to the remaining poll.
     let p2_proxy = proxy.clone();
     let p2_json = poll_req_json.clone();
-    let poll2 = tokio::spawn(async move {
+    let mut poll2 = tokio::spawn(async move {
         p2_proxy
             .call::<_, _, String>("PollCommands", &(p2_json,))
             .await
     });
-    let p1_res = tokio::time::timeout(Duration::from_millis(500), poll1)
-        .await
-        .expect("poll1 must wake immediately upon supersession by poll2")
-        .unwrap()
-        .expect("poll1 ok");
+    let (superseded, pending) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::select! {
+            reply = &mut poll1 => (reply, poll2),
+            reply = &mut poll2 => (reply, poll1),
+        }
+    })
+    .await
+    .expect("one poll must wake immediately upon supersession");
+    let p1_res = superseded.unwrap().expect("superseded poll");
     let p1_env: KWinPollResponse = serde_json::from_str(&p1_res).unwrap();
     assert!(p1_env.superseded, "poll1 MUST report superseded=true");
     assert!(
@@ -1988,7 +2279,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             raise: true,
         }),
     );
-    let p2_res = tokio::time::timeout(Duration::from_millis(500), poll2)
+    let p2_res = tokio::time::timeout(Duration::from_millis(500), pending)
         .await
         .expect("poll2 must wake immediately on command push")
         .unwrap()
@@ -2044,6 +2335,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
 
     // 3. `PushEventBatch(s)->b` delivers `WindowHidden` & `FocusApplied` cleanly.
     let batch = KWinEventBatchRequest {
+        batch_seq: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: resp.daemon_epoch,
         events: vec![
@@ -2109,6 +2401,47 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             ..
         }
     )));
+    // All events in a KWin batch have exactly the same SimInstant.
+    let gestures = serde_json::json!({
+        "bridge_id": batch.bridge_id, "daemon_epoch": batch.daemon_epoch,
+        "events": [
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":1},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":2},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":2},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":1,"final_rect":{"x":4,"y":0,"width":10,"height":10}},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":3,"final_rect":{"x":5,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":3},
+            {"type":"UserDragEnded","internal_id":"{unknown}","gesture_id":4,"final_rect":{"x":5,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":4},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":9_007_199_254_740_992_u64},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","final_rect":{"x":6,"y":0,"width":10,"height":10}},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":2,"final_rect":{"x":77,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":1}
+        ]
+    });
+    let before = events.lock().unwrap().len();
+    assert!(
+        proxy
+            .call::<_, _, bool>("PushEventBatch", &(gestures.to_string(),))
+            .await
+            .unwrap()
+    );
+    assert_gesture_order(&events.lock().unwrap()[before..], false, true);
+    let _: String = proxy
+        .call(
+            "PollCommands",
+            &(serde_json::to_string(&init_req).unwrap(),),
+        )
+        .await
+        .unwrap();
+    let before = events.lock().unwrap().len();
+    let mut retry: KWinEventBatchRequest = serde_json::from_value(gestures).unwrap();
+    assert!(push(&retry).await);
+    assert_eq!(
+        events.lock().unwrap().len(),
+        before,
+        "snapshot reopened replay"
+    );
     let mut replacement = init_req.clone();
     replacement.bridge_id.clone_from(&other.bridge_id);
     let accepted: String = proxy
@@ -2141,6 +2474,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
         "retired snapshot reclaimed ownership"
     );
     let current = KWinPollRequest {
+        batch_floor: None,
         bridge_id: other.bridge_id.clone(),
         daemon_epoch: accepted.daemon_epoch,
         last_ack_seq: accepted.seq,
@@ -2160,6 +2494,9 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     assert_eq!(events.lock().unwrap().len(), count);
     assert!(push(&other).await);
     assert_eq!(events.lock().unwrap().len(), count + 2);
+    retry.bridge_id.clone_from(&other.bridge_id);
+    assert!(push(&retry).await);
+    assert_gesture_order(&events.lock().unwrap()[count + 2..], false, true);
 
     // 4. `recover_kde_via_kwin_scripting` creates exclusive 0600 script, runs & unloads it, and deletes temp file (`R2-C5`).
     let tmp = tempfile::tempdir().unwrap();
@@ -2495,6 +2832,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
             enabled: true,
             read_only: false,
             workspaces: vec!["1".to_owned(), "2".to_owned()],
+            visible_workspaces: Vec::new(),
             focused_monitor_id: Some("mon-0".to_owned()),
             wal_warning: Some("disk full".to_owned()),
             login_item_warning: None,

@@ -1,0 +1,957 @@
+"""#29: real browser lifecycle on a disposable authenticated X server."""
+
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import signal
+import socket
+import stat
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+from Xlib import X, XK, display, error
+from Xlib.ext import xtest
+
+
+def wait(label, probe, *, samples=1, timeout=12):
+    deadline = time.monotonic() + timeout
+    previous = None
+    count = 0
+    while time.monotonic() < deadline:
+        result = probe()
+        count = count + 1 if result and result == previous else 1
+        previous = result
+        if result and count >= samples:
+            print(label, flush=True)
+            return result
+        time.sleep(0.05)
+    raise RuntimeError(f"timeout: {label}")
+
+
+def stop(child):
+    child.terminate()
+    try:
+        child.wait(timeout=5)
+    except sp.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=3)
+    # Each child leads a private session. Only clean up surviving helpers
+    # after the leader's normal shutdown (or the completed watchdog test).
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            os.killpg(child.pid, 0)
+            time.sleep(0.05)
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def start(stack, *args, **kwargs):
+    child = sp.Popen(args, start_new_session=True, **kwargs)
+    if child.stdout is not None:
+        stack.callback(child.stdout.close)
+    stack.callback(stop, child)
+    return child
+
+
+def ready(child):
+    # Sole reader of each startup pipe. Read only available bytes: a readable
+    # pipe need not contain a newline, and fragments share one deadline.
+    deadline = time.monotonic() + 5
+    limit = 4096
+    fd = child.stdout.fileno()
+    line = bytearray()
+    while len(line) <= limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise RuntimeError("server startup timeout")
+        chunk = os.read(fd, limit + 1 - len(line))
+        if time.monotonic() >= deadline:
+            raise RuntimeError("server startup timeout")
+        if not chunk:
+            raise RuntimeError("server startup failed")
+        data, newline, _ = chunk.partition(b"\n")
+        line.extend(data)
+        if newline:
+            value = line.decode().strip()
+            if not value:
+                raise RuntimeError("server startup failed")
+            return value
+    raise RuntimeError("server startup too long")
+
+
+def check_rejection(x):
+    # python-xlib leaves its socket open when Display construction fails.
+    # Connect to the authenticated display's Unix peer without sending a cookie.
+    with socket.fromfd(x.fileno(), socket.AF_UNIX, socket.SOCK_STREAM) as authenticated:
+        peer = authenticated.getpeername()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(3)
+        probe.connect(peer)
+        # X11 little-endian setup, version 11.0, empty auth name and data.
+        probe.sendall(struct.pack("<cxHHHHxx", b"l", 11, 0, 0, 0))
+        with probe.makefile("rb") as reply:
+            header = reply.read(8)
+            if len(header) != 8:
+                raise RuntimeError("incomplete Xvfb setup reply")
+            status, size, major, minor, words = struct.unpack("<BBHHH", header)
+            if status == 1:
+                raise RuntimeError("Xvfb accepts unauthenticated clients")
+            if (status, major, minor, words) != (0, 11, 0, (size + 3) // 4):
+                raise RuntimeError("unexpected Xvfb setup reply")
+            reason = reply.read(words * 4)
+            if len(reason) != words * 4 or reason[:size].strip() not in (
+                    b"Authorization required, but no authorization protocol specified",
+                    b"No protocol specified"):
+                raise RuntimeError("expected Xvfb authorization rejection")
+
+
+def isolate(stack, home):
+    # Keep only paths needed for user-extracted Debian libraries and fonts.
+    paths = {key: os.environ[key] for key in (
+        "PATH", "LD_LIBRARY_PATH", "FONTCONFIG_FILE", "XDG_DATA_DIRS",
+        "GSETTINGS_SCHEMA_DIR", "GDK_PIXBUF_MODULE_FILE"
+    ) if key in os.environ}
+    os.environ.clear()
+    os.environ.update(paths, HOME=str(home), XDG_RUNTIME_DIR=str(home),
+                      LANG="C.UTF-8", GDK_BACKEND="x11", NO_AT_BRIDGE="1",
+                      TMPDIR=str(home), XAUTHORITY=str(home / ".Xauthority"))
+    os.chdir(home)
+    cookie = secrets.token_hex(16)
+
+    def authorize(name):
+        sp.run(["xauth", "-q"], input=f"add {name} . {cookie}\n",
+               text=True, check=True, timeout=3)
+
+    # Xvfb loads cookies irrespective of display number; add the client
+    # record for the allocated number only after -displayfd reports it.
+    authorize(":0")
+    server = start(stack, "Xvfb", "-displayfd", "1", "-auth", os.environ["XAUTHORITY"],
+                   "-screen", "0", "1920x1080x24", "-nolisten", "tcp", "-noreset",
+                   stdout=sp.PIPE)
+    name = f":{int(ready(server))}"
+    os.environ["DISPLAY"] = name
+    authorize(name)
+    x = display.Display()
+    stack.callback(x.close)
+    check_rejection(x)
+    bus = start(stack, "dbus-daemon", "--session", "--nofork", "--print-address=1",
+                stdout=sp.PIPE)
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = ready(bus)
+    return x
+
+
+def launch(stack, args, profile):
+    profile.mkdir()
+    page = profile / "blank.html"
+    content = f"<!doctype html><title>{profile.name}</title>"
+    if profile.name == "cold":
+        content = """<!doctype html><title>loading</title><script>
+requestAnimationFrame(() => requestAnimationFrame(() => document.title = 'fixture-rendered'));
+</script>"""
+    if profile.name == "blank-A":
+        content += """<script>
+addEventListener('keydown', e => {
+  if (e.isTrusted && !e.repeat && e.key === 'm' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey)
+    window.open('merge.html', '_blank', 'noopener');
+});
+</script>"""
+        # A fresh document load (including a URL drop) cannot reproduce this title.
+        (profile / "merge.html").write_text("""<!doctype html><script>
+document.title = 'merge-' + crypto.getRandomValues(new Uint32Array(4)).join('-');
+</script>""")
+    page.write_text(content)
+    if args.browser == "firefox":
+        prefs = {
+            "ui.prefersReducedMotion": 1, "browser.tabs.allowTabDetach": True,
+            "browser.startup.homepage_override.mstone": "ignore",
+            "browser.startup.page": 0, "browser.newtabpage.enabled": False,
+            "browser.shell.checkDefaultBrowser": False, "browser.aboutwelcome.enabled": False,
+            "browser.startup.firstrunSkipsHomepage": True,
+            "datareporting.policy.dataSubmissionEnabled": False,
+            "network.proxy.type": 1, "network.proxy.http": "127.0.0.1",
+            "network.proxy.http_port": 1, "network.proxy.ssl": "127.0.0.1",
+            "network.proxy.ssl_port": 1, "widget.use-xdg-desktop-portal.file-picker": 0,
+        }
+        (profile / "user.js").write_text("".join(
+            f'user_pref("{key}", {json.dumps(value)});\n' for key, value in prefs.items()))
+        flags = ["--no-remote", "--profile", profile]
+    else:
+        flags = ["--ozone-platform=x11", f"--user-data-dir={profile}", "--no-first-run",
+                 "--no-default-browser-check", "--disable-background-networking",
+                 "--proxy-server=127.0.0.1:1", "--disable-sync", "--password-store=basic"]
+    return start(stack, args.binary, *flags, page.as_uri())
+
+
+def renderer_form(cmdline):
+    argv = cmdline.rstrip(b"\0").split(b"\0")
+    if b"--type=renderer" in argv:
+        return "argv"
+    # Chromium's Linux zygote uses setproctitle: one space-joined string,
+    # with the process type first. Never split spaces inside ordinary argv.
+    if len(argv) == 1:
+        head = argv[0].split(b" ", 2)
+        if (len(head) >= 2 and head[0] in (b"/usr/lib/chromium/chromium", b"/proc/self/exe")
+                and head[1] == b"--type=renderer"):
+            return "title"
+    return None
+
+
+def renderer_sandbox(browser, counts):
+    """Sample the private procfs after the fixture has rendered, before gestures."""
+    def identity(pid):
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        return int(fields[1]), int(fields[19])  # parent and start ticks
+
+    def status(pid):
+        lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+        return dict(line.split(":", 1) for line in lines)
+
+    def snapshot():
+        return {int(p.name): identity(p.name) for p in Path("/proc").glob("[0-9]*")}
+
+    counts.update(descendants=0, markers=0, argv=0, title=0, verified=0, stable=False)
+    if browser.poll() is not None:
+        raise RuntimeError("browser exited during sandbox check")
+    try:
+        tree = snapshot()
+        baseline = status(browser.pid)
+        renderers = []
+        for pid in tree:
+            ancestor = pid
+            while ancestor and ancestor != browser.pid:
+                parent, birth = tree[ancestor]
+                if parent and (parent not in tree or tree[parent][1] > birth):
+                    return None
+                ancestor = parent
+            if not ancestor or pid == browser.pid:
+                continue
+            counts["descendants"] += 1
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+            # An ambiguous marker cannot prove isolation or be silently
+            # omitted when another renderer passes the kernel checks.
+            marker = re.search(rb"(?:^|[\0\s])--type=renderer(?=$|[\0\s])", cmdline)
+            counts["markers"] += int(marker is not None)
+            form = renderer_form(cmdline)
+            if not form:
+                if marker:
+                    raise RuntimeError("unrecognized renderer command line")
+                continue
+            counts[form] += 1
+            info = status(pid)
+            if not (len(info["NSpid"].split()) > len(baseline["NSpid"].split())
+                    and int(info["NoNewPrivs"]) == 1 and int(info["CapEff"], 16) == 0
+                    and int(info["Seccomp"]) == 2
+                    and int(info["Seccomp_filters"]) > int(baseline["Seccomp_filters"])):
+                raise RuntimeError("renderer lacks sandbox evidence")
+            counts["verified"] += 1
+            renderers.append((pid, tree[pid][1]))
+        # Reject PID reuse, reparenting and partial observations during startup.
+        if tree != snapshot():
+            return None
+        counts["stable"] = True
+        return tuple(sorted(renderers))
+    except (ProcessLookupError, FileNotFoundError):
+        return None
+    except OSError:
+        raise RuntimeError("renderer procfs unavailable") from None
+
+
+def property_snapshot(window, atom):
+    # GetProperty lengths are in 32-bit units, even for 8-bit titles.
+    # A second request could read a different value or start past its end.
+    reply = window.get_property(atom, X.AnyPropertyType, 0, 65536 // 4)
+    if reply is None:
+        return []
+    if reply.bytes_after:
+        raise RuntimeError(f"oversized property XID={window.id} atom={atom} "
+                           f"bytes_after={reply.bytes_after}")
+    return list(reply.value)
+
+
+def remap_wal(path, daemon, targets, births):
+    """Describe identities, never copy arbitrary recovery data into the log."""
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return "not regular"
+            data = f.read(65537)
+        if len(data) > 65536:
+            return "oversized"
+        doc = json.loads(data)
+        entries = doc["entries"]
+        if type(doc["daemon_pid"]) is not int or not isinstance(entries, list):
+            return "invalid"
+        for entry in entries:
+            if not isinstance(entry, dict) or any(type(entry.get(k)) is not int
+                    for k in ("handle", "pid", "process_start_time")):
+                return "invalid"
+            method = entry.get("hide_method")
+            if isinstance(method, dict) and "X11UnmapMarked" in method:
+                words = method["X11UnmapMarked"]
+                if (not isinstance(words, list) or len(words) != 4
+                        or any(type(v) is not int or not 0 <= v < 2**32 for v in words)):
+                    return "invalid"
+        result = {"daemon": doc["daemon_pid"] == daemon, "entries": len(entries)}
+        for label, (xid, pid, marker) in targets.items():
+            matches = [e for e in entries if e["handle"] == xid]
+            result[label] = {"handles": len(matches), "identity": any(
+                e["pid"] == pid and e["process_start_time"] == births[label]
+                and e.get("hide_method") == {"X11UnmapMarked": marker} for e in matches)}
+        return result
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "unreadable"
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return "invalid"
+
+
+def remap_snapshot():
+    """Failure-only child: use a new X connection, not the harness socket."""
+    path, daemon, targets = json.load(sys.stdin)
+    births = {}
+    report = {}
+    for label, (_, pid, _) in targets.items():
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+            births[label] = int(fields[19])
+            report[label] = {"stopped": fields[0] in (b"T", b"t")}
+        except OSError:
+            births[label] = None
+            report[label] = {"process": "unavailable"}
+    report["wal"] = remap_wal(path, daemon, targets, births)
+    x = display.Display()
+    root = x.screen().root
+
+    def prop(w, name):
+        return property_snapshot(w, x.intern_atom(name))
+
+    def scalar(w, key):
+        value = prop(w, key)
+        return value[0] if len(value) == 1 else None
+
+    def input_owner():
+        focus = x.get_input_focus().focus
+        for _ in range(32):
+            if focus in (X.NONE, X.PointerRoot, root):
+                return {X.NONE: "none", X.PointerRoot: "pointer"}.get(focus, "root")
+            for label, (xid, _, _) in targets.items():
+                if focus.id == xid:
+                    return label
+            try:
+                focus = focus.query_tree().parent
+            except error.BadWindow:
+                return "vanished"
+            if focus == root:
+                return "other"
+        return "truncated"
+
+    managed = prop(root, "_NET_CLIENT_LIST")
+    active = prop(root, "_NET_ACTIVE_WINDOW")
+    report.update(clients=len(managed), desktop=scalar(root, "_NET_CURRENT_DESKTOP"),
+                  input=input_owner())
+    for label, (xid, pid, marker) in targets.items():
+        w = x.create_resource_object("window", xid)
+        item = report[label]
+        item.update(managed=xid in managed, active=active == [xid])
+        try:
+            item.update(mapped=w.get_attributes().map_state,
+                        lifetime=prop(w, "_AEROGRID_WINDOW_LIFETIME") == marker,
+                        pid=prop(w, "_NET_WM_PID") == [pid],
+                        desktop=scalar(w, "_NET_WM_DESKTOP"),
+                        wm_state=next(iter(prop(w, "WM_STATE")), None),
+                        hidden=x.intern_atom("_NET_WM_STATE_HIDDEN") in prop(w, "_NET_WM_STATE"))
+            g = w.get_geometry()
+            l, r, t, b = prop(w, "_GTK_FRAME_EXTENTS") or [0] * 4
+            item["frame"] = [g.x + l, g.y + t, g.width - l - r, g.height - t - b]
+        except (error.BadWindow, error.BadDrawable):
+            item["window"] = "vanished"
+        except (ValueError, RuntimeError):
+            item["window"] = "invalid"
+    return report
+
+
+def wait_for_b(stage, probe, wal, daemon, targets, **options):
+    try:
+        return wait(stage, probe, **options)
+    except Exception:
+        # A server grab can block even GetInputFocus. Bound the entire sample,
+        # including connection setup, without interrupting the harness display.
+        try:
+            command = ("import sys; sys.stdout = sys.stderr; import browser, json; "
+                       "print(json.dumps(browser.remap_snapshot()), file=sys.__stdout__)")
+            # isolate() clears PYTHONPATH; reuse just the loaded Xlib's package root.
+            env = dict(os.environ, PYTHONPATH=str(Path(X.__file__).resolve().parents[1]))
+            sample = sp.run([sys.executable, "-B", "-c", command], cwd=Path(__file__).parent, env=env,
+                            input=json.dumps([str(wal), daemon.pid, targets]), text=True,
+                            stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=2, check=True)
+            summary = sample.stdout.strip()
+        except sp.TimeoutExpired:
+            summary = "timeout"
+        except Exception:
+            summary = "unavailable"
+        try:
+            print(stage, "snapshot daemon alive", daemon.poll() is None, summary, flush=True)
+        except Exception:
+            pass  # Diagnostic failures must not replace the original failure.
+        raise
+
+
+def exercise(stack, args, home, x):
+    cfg = home / ".aerospace.toml"
+    cfg.write_text("""config-version = 2
+[mode.main.binding]
+alt-1 = 'workspace 1'
+alt-2 = 'workspace 2'
+alt-h = 'focus left'
+alt-l = 'focus right'
+alt-shift-2 = 'move-node-to-workspace 2'
+""")
+    wal = home / "state/recovery.json"
+    daemon = start(stack, args.daemon, "--backend", "x11", "--display", os.environ["DISPLAY"],
+                   "--config-path", cfg, "--socket", home / "run/s.sock", "--wal-path", wal)
+    root = x.screen().root
+    atom = x.intern_atom
+
+    def prop(w, key):
+        return property_snapshot(w, atom(key))
+
+    def clients():
+        return [x.create_resource_object("window", i) for i in prop(root, "_NET_CLIENT_LIST")]
+
+    def discover(matches):
+        for w in clients():
+            try:
+                if matches(w):
+                    return w
+            except error.BadWindow:
+                # The client list can lag transient destruction. Never mask
+                # errors on an established client outside discovery.
+                continue
+        return None
+
+    def raw(w):
+        g = w.get_geometry()
+        return g.x, g.y, g.width, g.height
+
+    def frame(w):
+        left, top, width, height = raw(w)
+        l, r, t, b = prop(w, "_GTK_FRAME_EXTENTS") or [0] * 4
+        return left + l, top + t, width - l - r, height - t - b
+
+    def visible(w, show=True):
+        return (w.get_attributes().map_state == (X.IsViewable if show else X.IsUnmapped)
+                and prop(w, "WM_STATE")[:1] == [1 if show else 3]
+                and (atom("_NET_WM_STATE_HIDDEN") in prop(w, "_NET_WM_STATE")) != show)
+
+    def has_input(w):
+        f = x.get_input_focus().focus
+        while f not in (root, X.NONE, X.PointerRoot):
+            if f == w:
+                return True
+            try:
+                f = f.query_tree().parent
+            except error.BadWindow:
+                # Focus can still point into a closing tab during Ctrl+W.
+                return False
+        return False
+
+    def focused(w):
+        return has_input(w) and prop(root, "_NET_ACTIVE_WINDOW") == [w.id] and visible(w)
+
+    def key(*names):
+        codes = [x.keysym_to_keycode(XK.string_to_keysym(name)) for name in names]
+        if not all(codes):
+            raise RuntimeError(names)
+        for code in codes:
+            xtest.fake_input(x, X.KeyPress, code)
+        for code in reversed(codes):
+            xtest.fake_input(x, X.KeyRelease, code)
+        x.sync()
+
+    def open_window(label):
+        started = time.monotonic()
+        child = launch(stack, args, home / label)
+
+        def running():
+            if child.poll() is not None:
+                raise RuntimeError(f"browser exited: {child.returncode}")
+            return True
+
+        # Cold process startup is separate from native title/focus convergence.
+        def owned(w):
+            return prop(w, "_NET_WM_PID") == [child.pid]
+
+        wait(f"{label} first managed client", lambda: running() and discover(owned), timeout=45)
+        print("launch to adoption seconds", round(time.monotonic() - started, 3))
+        ready_title = b"fixture-rendered" if label == "cold" else label.encode()
+        window = wait(label, lambda: running() and discover(
+            lambda w: owned(w) and ready_title in bytes(prop(w, "_NET_WM_NAME")) and focused(w)))
+        if args.require_renderer_sandbox:
+            counts = {}
+            try:
+                wait("renderer sandbox", lambda: renderer_sandbox(child, counts), samples=2)
+            finally:
+                print(label, "renderer sandbox last sample", counts, flush=True)
+        return child, window
+
+    full = (0, 0, 1920, 1080)
+    wait("WM ready", lambda: prop(root, "_NET_SUPPORTING_WM_CHECK"))
+    if args.adoption_only:
+        child, window = open_window("cold")
+
+        def adopted():
+            lifetime = prop(window, "_AEROGRID_WINDOW_LIFETIME")
+            return (child.poll() is None and clients() == [window] and focused(window)
+                    and prop(window, "_NET_WM_PID") == [child.pid] and frame(window) == full
+                    and b"fixture-rendered" in bytes(prop(window, "_NET_WM_NAME"))
+                    and len(lifetime) == 4 and lifetime)
+
+        wait("cold rendered, focused and full", adopted, samples=4)
+        key("Control_L", "w")
+        if child.wait(timeout=12) != 0:
+            raise RuntimeError(f"cold browser exit: {child.returncode}")
+
+        def cleared():
+            if daemon.poll() is not None or clients():
+                return False
+            for w in root.query_tree().children:
+                try:
+                    attrs = w.get_attributes()
+                except error.BadWindow:
+                    return False
+                # The WM keeps an InputOnly focus window on an empty desktop.
+                if attrs.win_class != X.InputOnly and attrs.map_state == X.IsViewable:
+                    return False
+            return True
+
+        wait("cold browser exited, desktop clear", cleared, samples=4)
+        return
+
+    first, a = open_window("blank-A")
+    wait("A full", lambda: frame(a) == full)
+    second, b = open_window("blank-B")
+
+    def split():
+        return frame(a) == (0, 0, 960, 1080) and frame(b) == (960, 0, 960, 1080)
+
+    wait("split", split)
+    marker = prop(a, "_AEROGRID_WINDOW_LIFETIME")
+    control = prop(b, "_AEROGRID_WINDOW_LIFETIME")
+
+    def same_clients():
+        return (len(marker) == len(control) == 4 and marker != control
+                and prop(a, "_AEROGRID_WINDOW_LIFETIME") == marker
+                and prop(b, "_AEROGRID_WINDOW_LIFETIME") == control)
+
+    key("Alt_L", "h")
+    wait("focus A", lambda: focused(a))
+
+    def title(w):
+        return bytes(prop(w, "_NET_WM_NAME"))
+
+    def original_pair():
+        return (sorted(w.id for w in clients()) == sorted((a.id, b.id))
+                and same_clients() and split() and visible(b) and focused(a))
+
+    def pointer_at(px, py, held=False, *, target=None):
+        pointer = root.query_pointer()
+        if ((pointer.root_x, pointer.root_y) != (px, py)
+                or pointer.mask != (X.Button1Mask if held else 0)):
+            raise RuntimeError(f"unexpected pointer: {pointer.root_x},{pointer.root_y} "
+                               f"mask={pointer.mask}")
+        if target is not None:
+            child = pointer.child
+            if child:
+                try:
+                    print("pointer child", child.id, "expected", target.id, "bounds", raw(child),
+                          "override", bool(child.get_attributes().override_redirect))
+                except (error.BadWindow, error.BadDrawable):
+                    print("vanished pointer child", child.id)
+            if child != target:
+                raise RuntimeError("unexpected pointer child before press")
+
+    def document_token(name):
+        match = re.search(rb"\bmerge-(?:[0-9]{1,10}-){3}[0-9]{1,10}\b", name)
+        return match[0] if match else None
+
+    def selection_report(first_title, new_title, previous):
+        # One bounded snapshot, even if a window vanished during the wait.
+        windows = clients()
+        active = prop(root, "_NET_ACTIVE_WINDOW")
+        expected = document_token(new_title or b"")
+        print("selection client count", len(windows))
+        for w in (a, b):
+            try:
+                name = title(w)
+                observed = document_token(name)
+                print("selection XID", w.id, "managed", w in windows, "frame", frame(w),
+                      "visible", visible(w), "input", has_input(w), "active", active == [w.id],
+                      "first title", name == first_title,
+                      "new title", name == new_title if new_title else "unknown",
+                      "nonce match", observed == expected if expected else "unknown",
+                      "nonce present", bool(observed),
+                      "matches previous", observed == previous if previous else "unknown")
+            except (error.BadWindow, error.BadDrawable):
+                print("vanished selection XID", w.id)
+
+    def select_drag_target(first_title, new_title):
+        # Firefox on Linux uses Alt+1, which the WM owns in this fixture.
+        key("Control_L", "1" if args.browser == "chromium" else "Page_Up")
+        wait("first tab selected", lambda: original_pair() and title(a) == first_title, samples=8)
+        # One candidate on the verified 960px horizontal strip at 1x. Prove
+        # selection by native title and neighbors, never by theme or paint.
+        left, top, _, _ = frame(a)
+        px = left + (395 if args.browser == "chromium" else 382)
+        py = top + 21
+        print("second tab candidate", px, py)
+        xtest.fake_input(x, X.MotionNotify, x=px, y=py)
+        if not original_pair() or title(a) != first_title:
+            raise RuntimeError("original pair changed before click")
+        pointer_at(px, py, target=a)
+        xtest.fake_input(x, X.ButtonPress, 1)
+        xtest.fake_input(x, X.ButtonRelease, 1, time=40)
+        pointer_at(px, py)
+        wait("click selected second tab", lambda: original_pair() and title(a) == new_title,
+             samples=4)
+        # Check adjacency independently of the exact clicked title.
+        key("Control_L", "Page_Up")
+        wait("previous tab is blank-A", lambda: original_pair() and title(a) == first_title,
+             samples=4)
+        key("Control_L", "Page_Down")
+        # Require a stable selection through the double-click interval before
+        # pressing again at the exact point proven by the click.
+        wait("second tab settled", lambda: original_pair() and title(a) == new_title,
+             samples=20)
+        return px, py
+
+    def open_drag_document(previous=None):
+        first_title = wait("original before local tab", lambda: original_pair()
+                           and (name := title(a)) and b"blank-A" in name and name, samples=3)
+        key("m")
+
+        def fresh():
+            name = title(a)
+            token = document_token(name)
+            if token and token != previous and original_pair():
+                return name, token
+
+        new_title = None
+        try:
+            new_title, token = wait("fresh local drag document", fresh, samples=6)
+            px, py = select_drag_target(first_title, new_title)
+        except (RuntimeError, error.BadWindow, error.BadDrawable):
+            selection_report(first_title, new_title, previous)
+            raise
+        return new_title, token, drag_tab(px, py, new_title)
+
+    def drag_tab(px, py, new_title):
+        # Cross the horizontal drag threshold, then pull down off the strip.
+        pointer_at(px, py, target=a)
+        xtest.fake_input(x, X.ButtonPress, 1, time=80)
+        try:
+            pointer_at(px, py, held=True)
+            for dx in range(4, 25, 4):
+                xtest.fake_input(x, X.MotionNotify, x=px + dx, y=py, time=20)
+            px += 24
+            pointer_at(px, py, held=True)
+            for dy in range(8, 577, 8):
+                xtest.fake_input(x, X.MotionNotify, x=px, y=py + dy, time=16)
+                if dy in (96, 288, 576):
+                    pointer_at(px, py + dy, held=True)
+                    print("drag held", px, py + dy, "A original", b"blank-A" in title(a),
+                          "clients", [w.id for w in clients()])
+        finally:
+            xtest.fake_input(x, X.ButtonRelease, 1)
+            x.sync()
+
+        def detached():
+            windows = clients()
+            if len(windows) != 3 or a not in windows or b not in windows:
+                return None
+            tab = next(w for w in windows if w not in (a, b))
+            if not (same_clients() and visible(a) and visible(b) and b"blank-A" in title(a)):
+                return None
+            try:
+                token = prop(tab, "_AEROGRID_WINDOW_LIFETIME")
+                if (len(token) == 4 and token not in (marker, control)
+                        and prop(tab, "_NET_WM_PID") == [first.pid] and title(tab) == new_title
+                        and sorted(map(frame, windows)) == [(i * 640, 0, 640, 1080) for i in range(3)]
+                        and focused(tab)):
+                    return tab, token
+            except (error.BadWindow, error.BadDrawable):
+                # A temporary drag surface can disappear during discovery.
+                return None
+            return None
+
+        try:
+            tab, token = wait("detached tab: focused, three 640x1080 tiles", detached, samples=3)
+        except RuntimeError:
+            for w in clients():
+                try:
+                    print("drag client", w.id, frame(w), "focused", focused(w),
+                          "new title", title(w) == new_title, "A title", b"blank-A" in title(w),
+                          "lifetime", prop(w, "_AEROGRID_WINDOW_LIFETIME"))
+                except (error.BadWindow, error.BadDrawable):
+                    print("vanished drag client", w.id)
+            raise
+        print("detached XID", tab.id, "frames", sorted(map(frame, (a, b, tab))))
+        if detached() != (tab, token):
+            raise RuntimeError("detached client changed before next gesture")
+        return tab, token
+
+    def merge_trace(tab):
+        # Observe (never redirect) root events during the gesture only. A WM
+        # request and a resulting ConfigureNotify are different evidence.
+        root.change_attributes(event_mask=0)
+        x.sync()
+        move = atom("_NET_WM_MOVERESIZE")
+        events = []
+        for _ in range(x.pending_events()):
+            event = x.next_event()
+            if event.type == X.ClientMessage and event.client_type == move and event.data[0] == 32:
+                events.append(("WM moveresize", event.window.id, list(event.data[1])))
+            elif event.type in (X.MapNotify, X.UnmapNotify, X.DestroyNotify, X.ConfigureNotify):
+                if event.type == X.ConfigureNotify and event.window not in (a, b, tab):
+                    continue  # Skip the drag thumbnail's frame-by-frame motion.
+                bounds = ((event.x, event.y, event.width, event.height)
+                          if event.type == X.ConfigureNotify else ())
+                events.append((type(event).__name__, event.window.id, bounds))
+        print("merge event count", len(events))
+        for i, event in enumerate(events):
+            if i < 8 or i >= len(events) - 12 or event[0] == "WM moveresize":
+                print("merge event", i, *event)
+
+    def close_spare(tab, spare, source_alive, nonce, control_title, tiles):
+        # A surviving source can keep focus (Firefox). Prove the transfer
+        # before any focus command, then explicitly visit both windows.
+        ids = sorted(w.id for w in tiles)
+
+        def transferred():
+            return (same_clients() and source_alive() and visible(a) and title(a) == nonce
+                    and title(tab) == spare and visible(b) and title(b) == control_title
+                    and sorted(w.id for w in clients()) == ids and list(map(frame, tiles)) ==
+                    [(i * 640, 0, 640, 1080) for i in range(3)])
+
+        def owner():
+            if transferred():
+                return next((w for w in (a, tab) if focused(w)), None)
+            return None
+
+        current = wait("transferred tab with spare source intact", owner, samples=4)
+        print("post-transfer focus XID", current.id)
+        for destination in (a, tab):
+            while current != destination:
+                index = tiles.index(current)
+                step = 1 if tiles.index(destination) > index else -1
+                current = tiles[index + step]
+                key("Alt_L", "l" if step == 1 else "h")
+                wait(f"focus XID {current.id}", lambda: focused(current) and transferred())
+        if not (transferred() and focused(tab)):
+            raise RuntimeError("spare source changed before close")
+        key("Control_L", "w")
+        wait("spare source closed", lambda: tab not in clients() and split()
+             and (focused(a) or focused(b)))
+        if focused(b):
+            key("Alt_L", "h")
+
+    def merge_back(previous, previous_document):
+        control_title = title(b)
+        nonce, _, (tab, token) = open_drag_document(previous_document)
+        if tab == previous[0] or token == previous[1]:
+            raise RuntimeError("detached identity reused across cycles")
+        source, target = frame(tab), frame(a)
+        sx, sy = source[0] + 150, source[1] + 21
+        multi = args.merge_source == "multi"
+        print("merge source mode", args.merge_source)
+
+        def source_alive():
+            return (prop(tab, "_AEROGRID_WINDOW_LIFETIME") == token
+                    and prop(tab, "_NET_WM_PID") == [first.pid] and visible(tab))
+
+        # Prove the first tab hit on the narrow source, independently of
+        # A's earlier two-tab preflight. Keep the spare only in multi mode.
+        key("Control_L", "t")
+        spare = wait("source spare tab", lambda: focused(tab) and (name := title(tab))
+                     and name != nonce and name, samples=6)
+        xtest.fake_input(x, X.MotionNotify, x=sx, y=sy)
+        pointer_at(sx, sy, target=tab)
+        xtest.fake_input(x, X.ButtonPress, 1)
+        xtest.fake_input(x, X.ButtonRelease, 1, time=40)
+        wait("source click selected merge document", lambda: focused(tab) and title(tab) == nonce,
+             samples=4)
+        if not multi:
+            key("Control_L", "Page_Down")
+            wait("source spare selected", lambda: focused(tab) and title(tab) == spare)
+            key("Control_L", "w")
+        wait("source settled", lambda: focused(tab) and source_alive() and title(tab) == nonce,
+             samples=20)
+        if not (same_clients() and focused(tab) and title(tab) == nonce
+                and visible(a) and visible(b) and b"blank-A" in title(a)
+                and prop(tab, "_AEROGRID_WINDOW_LIFETIME") == token
+                and frame(tab) == source and frame(a) == target and title(b) == control_title
+                and sorted((source, target, frame(b))) == [(i * 640, 0, 640, 1080) for i in range(3)]):
+            raise RuntimeError("merge source changed")
+        tiles = sorted((a, b, tab), key=frame)
+        print("merge XID", tab.id, "source", source, "target", a.id, target, "control", b.id)
+        root.change_attributes(event_mask=X.SubstructureNotifyMask)
+        x.sync()
+        for _ in range(x.pending_events()):
+            x.next_event()
+        xtest.fake_input(x, X.MotionNotify, x=sx, y=sy)
+        pointer_at(sx, sy, target=tab)
+        xtest.fake_input(x, X.ButtonPress, 1, time=80)
+        try:
+            pointer_at(sx, sy, held=True)
+            # The control may be between these tiles. Cross below the tab
+            # strips and only approach the original browser's strip from below.
+            def move(ex, ey, steps):
+                nonlocal sx, sy
+                for i in range(1, steps + 1):
+                    xtest.fake_input(x, X.MotionNotify, x=sx + (ex - sx) * i // steps,
+                                     y=sy + (ey - sy) * i // steps, time=16)
+                pointer_at(ex, ey, held=True)
+                sx, sy = ex, ey
+                print("merge held", sx, sy, "A frame", frame(a), "clients", [w.id for w in clients()])
+
+            move(sx - 24, sy, 6)
+            move(sx, 160, 16)
+            # Chrome can provision a fourth tile during multi-tab extraction.
+            move(frame(a)[0] + 210, 160, 64)
+            live = frame(a)
+            move(live[0] + 210, live[1] + 21, 24)
+        finally:
+            xtest.fake_input(x, X.ButtonRelease, 1)
+            x.sync()
+
+        def merged():
+            return original_pair() and title(b) == control_title and title(a) == nonce
+
+        def original():
+            return original_pair() and title(b) == control_title and b"blank-A" in title(a)
+
+        try:
+            if multi:
+                close_spare(tab, spare, source_alive, nonce, control_title, tiles)
+            wait("merged tab focused on original A, split restored", merged, samples=4)
+        except RuntimeError:
+            for w in clients():
+                try:
+                    print("merge client", w.id, frame(w), "focused", focused(w),
+                          "merged title", title(w) == nonce, "A title", b"blank-A" in title(w))
+                except (error.BadWindow, error.BadDrawable):
+                    print("vanished merge client", w.id)
+            raise
+        finally:
+            merge_trace(tab)
+        key("Control_L", "Page_Up")
+        wait("original tab beside merged tab", original, samples=3)
+        key("Control_L", "Page_Down")
+        wait("merged document title round trip", merged, samples=3)
+        key("Control_L", "w")
+        wait("merged tab closed, original pair intact", original, samples=3)
+
+    def tabs():
+        key("Control_L", "t")
+        wait("new tab", lambda: focused(a) and (name := title(a)) and b"blank-A" not in name)
+        key("Control_L", "w")
+        wait("original tab", lambda: focused(a) and b"blank-A" in title(a))
+
+    tabs()
+    _, first_document, closed = open_drag_document()
+    key("Control_L", "w")
+    wait("detached window closed", lambda: original_pair() and b"blank-A" in title(a))
+    merge_back(closed, first_document)
+    key("Control_L", "o")
+    dialog = wait("file chooser", lambda: split() and discover(
+        lambda w: prop(w, "WM_TRANSIENT_FOR") == [a.id] and focused(w)))
+    print("dialog frame", frame(dialog))
+    key("Escape")
+    wait("dismiss", lambda: dialog not in clients() and focused(a))
+    # Signal only our unreaped Popen child, never an X property-derived PID.
+    try:
+        first.send_signal(signal.SIGSTOP)
+        wait("A stopped", lambda: "\nState:\tT" in Path(f"/proc/{first.pid}/status").read_text())
+        key("Alt_L", "l")
+        wait("focus B during stall", lambda: focused(b))
+    finally:
+        first.send_signal(signal.SIGCONT)
+    targets = {"A": (a.id, first.pid, marker), "B": (b.id, second.pid, control)}
+    key("Alt_L", "Shift_L", "2")
+    wait_for_b("move B", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False),
+               wal, daemon, targets)
+    key("Alt_L", "2")
+    wait_for_b("remap B", lambda: same_clients() and focused(b) and frame(b) == full and visible(a, False),
+               wal, daemon, targets)
+    key("Alt_L", "1")
+    wait("remap A", lambda: same_clients() and focused(a) and frame(a) == full and visible(b, False))
+    tabs()
+    key("Alt_L", "2")
+    # /proc field 22, counting from the state after the parenthesized command.
+    birth = int(Path(f"/proc/{first.pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+
+    def journaled():
+        if not (focused(b) and visible(a, False) and frame(a) == frame(b) == full
+                and same_clients()):
+            return False
+        try:
+            doc = json.loads(wal.read_text())
+        except FileNotFoundError:
+            return False
+        entries = doc["entries"]
+        return (doc["daemon_pid"] == daemon.pid and len(entries) == 1
+                and entries[0]["handle"] == a.id and entries[0]["pid"] == first.pid
+                and entries[0]["process_start_time"] == birth
+                and entries[0]["hide_method"] == {"X11UnmapMarked": marker})
+
+    wait("A hidden and journaled", journaled)
+    baseline = raw(b)
+    b.change_attributes(event_mask=X.StructureNotifyMask | X.PropertyChangeMask)
+    x.sync()
+    daemon.kill()
+    if daemon.wait(timeout=3) != -signal.SIGKILL:
+        raise RuntimeError("daemon was not killed")
+    wait("watchdog restore", lambda: not wal.exists() and visible(a) and visible(b)
+         and first.poll() is None and second.poll() is None
+         and same_clients() and frame(a) == frame(b) == full)
+    while x.pending_events():
+        event = x.next_event()
+        if (event.type == X.UnmapNotify
+                or (event.type == X.PropertyNotify and event.atom in
+                    (atom("WM_STATE"), atom("_NET_WM_STATE")))
+                or (event.type == X.ConfigureNotify and
+                    (event.x, event.y, event.width, event.height) != baseline)):
+            raise RuntimeError("visible control disturbed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("browser", choices=("firefox", "chromium"))
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("daemon", type=Path)
+    parser.add_argument("--require-renderer-sandbox", action="store_true",
+                        help="require Chromium renderer isolation in a private PID namespace")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--adoption-only", action="store_true")
+    scenario.add_argument("--merge-source", choices=("single", "multi"), default="single")
+    options = parser.parse_args()
+    if options.require_renderer_sandbox and options.browser != "chromium":
+        parser.error("renderer sandbox check requires Chromium")
+    options.binary = options.binary.absolute()
+    options.daemon = options.daemon.absolute()
+    if not os.getuid():
+        parser.error("requires a non-root account")
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as resources:
+        base = Path(directory)
+        exercise(resources, options, base, isolate(resources, base))

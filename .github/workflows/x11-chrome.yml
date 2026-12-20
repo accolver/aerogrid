@@ -1,0 +1,61 @@
+name: X11 Google Chrome smoke (Chromium engine)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/x11-chrome.yml'
+      - 'tests/e2e/linux-x11/browser.py'
+      - 'tests/e2e/linux-x11/browser_properties.py'
+      - 'crates/aero-backend-linux-x11/src/**'
+      - 'crates/aero-classify/src/x11.rs'
+      - 'crates/aero-daemon/src/wal.rs'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  chrome:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Identify preinstalled Google Chrome and tested revision
+        run: |
+          git rev-parse HEAD
+          /opt/google/chrome/chrome --version
+      - name: Install private display and session prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth dbus-daemon python3-xlib
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - id: build
+        run: cargo build --locked --bin aerospaced
+      - name: Cold browser adoption, rendering and clean exit
+        timeout-minutes: 2
+        run: |
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
+            /opt/google/chrome/chrome target/debug/aerospaced --adoption-only
+      - name: Multi-tab source merge and browser lifecycle
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
+            /opt/google/chrome/chrome target/debug/aerospaced --merge-source multi
+      - name: Single-tab source merge and browser lifecycle
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 4
+        # The harness creates authenticated Xvfb, a session bus and fresh profiles.
+        # Use the browser executable directly so the UI PID belongs to the harness.
+        run: |
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
+            /opt/google/chrome/chrome target/debug/aerospaced
+      - name: Verify X11 property snapshots during title changes
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 1
+        run: /usr/bin/python3 -Bu tests/e2e/linux-x11/browser_properties.py

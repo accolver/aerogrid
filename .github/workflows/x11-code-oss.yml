@@ -1,0 +1,54 @@
+name: X11 Code OSS (VSCodium)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/x11-code-oss.yml'
+      - 'tests/e2e/linux-x11/code_oss.py'
+      - 'tests/e2e/linux-x11/code_oss_evidence.py'
+      - 'tests/e2e/linux-x11/browser.py'
+      - 'crates/aero-backend-linux-x11/src/**'
+      - 'crates/aero-classify/src/x11.rs'
+      - 'crates/aero-core/src/**'
+      - 'crates/aero-daemon/src/**'
+      - 'crates/aero-watchdog/src/**'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  codium:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - run: cargo build --locked --bin aerospaced
+      - name: Prepare private display dependencies on the disposable runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth dbus-daemon python3-xlib libgtk-3-0 libnss3 libasound2
+      - name: Check pre-query evidence with a missing switch and stale journal
+        timeout-minutes: 2
+        run: /usr/bin/python3 -Bu tests/e2e/linux-x11/code_oss_evidence.py
+      - name: Verify VSCodium and exercise native IDE windows
+        timeout-minutes: 5
+        run: |
+          git rev-parse HEAD
+          unshare -Ur true
+          stage=$(mktemp -d "$RUNNER_TEMP/codium.XXXXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          version=1.143.17232
+          echo "VSCodium $version on Xvfb"
+          curl --fail --silent --show-error --location --proto '=https' --retry 2 \
+            "https://github.com/VSCodium/vscodium/releases/download/$version/VSCodium-linux-x64-$version.tar.gz" \
+            -o "$stage/editor.tar.gz"
+          echo "ca1895aa040bd91a09c709d79eac7862d8c1aa0237fdc25b503deeb8bcd87efd  $stage/editor.tar.gz" | sha256sum -c -
+          tar -xzf "$stage/editor.tar.gz" -C "$stage" --no-same-owner
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/code_oss.py "$stage/codium" target/debug/aerospaced

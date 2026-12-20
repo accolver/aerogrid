@@ -1,0 +1,5 @@
+aerogrid (0.5.0-1) UNRELEASED; urgency=medium
+
+  * Initial Linux package with the X11 session and GNOME and KWin bridges.
+
+ -- AeroGrid Contributors <accolver@users.noreply.github.com>  Wed, 16 Dec 2026 12:00:00 +0000

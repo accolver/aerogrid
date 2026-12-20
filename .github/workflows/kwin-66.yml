@@ -1,0 +1,66 @@
+name: KWin 6.6 native recovery
+on:
+  push:
+    paths:
+      - '.github/workflows/kwin-66.yml'
+      - '.cargo/**'
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'bridges/kwin-plasma6/**'
+      - 'tests/e2e/*.py'
+      - 'tests/e2e/linux-wayland/**'
+  pull_request:
+    paths:
+      - '.github/workflows/kwin-66.yml'
+      - '.cargo/**'
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'bridges/kwin-plasma6/**'
+      - 'tests/e2e/*.py'
+      - 'tests/e2e/linux-wayland/**'
+  workflow_dispatch:
+permissions: {}
+
+jobs:
+  kwin:
+    name: Ubuntu 26.04 / ${{ matrix.adoption }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - adoption: windowAdded
+            existing: '0'
+          - adoption: pre-existing
+            existing: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check APT mirror retry policy
+        run: sh tests/e2e/linux-wayland/test-kwin-mirror.sh
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - run: cargo build --locked --bin aerospaced --bin aerospace
+      - name: Build the compositor image without sending the checkout
+        run: docker build -t aerogrid-kwin-66 - < tests/e2e/linux-wayland/Containerfile.kwin-66
+      - name: Check native adoption, layout, script replacement and SIGKILL recovery
+        shell: bash
+        env:
+          AEROGRID_KWIN_EXISTING: ${{ matrix.existing }}
+        run: |
+          log="$RUNNER_TEMP/kwin-66.log"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            -e AEROGRID_KWIN_EXISTING \
+            -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
+            -v "$PWD/target/debug/aerospaced:/workspace/target/debug/aerospaced:ro" \
+            -v "$PWD/target/debug/aerospace:/workspace/target/debug/aerospace:ro" \
+            aerogrid-kwin-66 | tee "$log"
+          grep -Fxq 'PASS: two native IDs adopted and tiled with 8px gaps' "$log"
+          test "$(grep -Fxc 'PASS: replacement automatically re-hid both clients with fresh WAL' "$log")" -eq 2
+          grep -Fxq 'PASS: both original frames restored after SIGKILL' "$log"

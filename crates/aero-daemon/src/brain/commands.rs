@@ -63,24 +63,31 @@ impl DaemonBrain {
         }
 
         match cmd {
-            CmdArgs::Focus { .. }
-            | CmdArgs::FocusBackAndForth
-            | CmdArgs::Move { .. }
+            // Focus can change the layout diff without renewing silent Wayland moves.
+            CmdArgs::Focus { .. } | CmdArgs::FocusBackAndForth => self.exec_tree_cmd(cmd, tx),
+            CmdArgs::FocusMonitor { .. } => self.exec_workspace_monitor_cmd(cmd, tx),
+
+            CmdArgs::Move { .. }
             | CmdArgs::JoinWith { .. }
             | CmdArgs::Split { .. }
             | CmdArgs::Swap { .. }
             | CmdArgs::Layout { .. }
             | CmdArgs::Resize { .. }
             | CmdArgs::BalanceSizes { .. }
-            | CmdArgs::FlattenWorkspaceTree { .. } => self.exec_tree_cmd(cmd, tx),
+            | CmdArgs::FlattenWorkspaceTree { .. } => {
+                self.invalidate_unobserved_moves();
+                self.exec_tree_cmd(cmd, tx)
+            }
 
             CmdArgs::Workspace { .. }
             | CmdArgs::WorkspaceBackAndForth
             | CmdArgs::SummonWorkspace { .. }
             | CmdArgs::MoveNodeToWorkspace { .. }
-            | CmdArgs::FocusMonitor { .. }
             | CmdArgs::MoveNodeToMonitor { .. }
-            | CmdArgs::MoveWorkspaceToMonitor { .. } => self.exec_workspace_monitor_cmd(cmd, tx),
+            | CmdArgs::MoveWorkspaceToMonitor { .. } => {
+                self.invalidate_unobserved_moves();
+                self.exec_workspace_monitor_cmd(cmd, tx)
+            }
 
             CmdArgs::Fullscreen { .. }
             | CmdArgs::Close { .. }
@@ -88,7 +95,12 @@ impl DaemonBrain {
             | CmdArgs::MoveMouse { .. }
             | CmdArgs::MacosNativeFullscreen { .. }
             | CmdArgs::MacosNativeMinimize { .. }
-            | CmdArgs::Volume { .. } => self.exec_window_input_cmd(cmd, tx),
+            | CmdArgs::Volume { .. } => {
+                if matches!(cmd, CmdArgs::Fullscreen { .. }) {
+                    self.invalidate_unobserved_moves();
+                }
+                self.exec_window_input_cmd(cmd, tx)
+            }
 
             CmdArgs::ListWindows { .. }
             | CmdArgs::ListWorkspaces { .. }
@@ -1019,7 +1031,11 @@ impl DaemonBrain {
             target,
             MouseTarget::MonitorLazyCenter | MouseTarget::WindowLazyCenter
         );
-        if needs_query && self.last_pointer_pos.is_none() {
+        let gnome_origin = self.gnome_pointer_origin();
+        if self.async_gnome() && gnome_origin.is_none() {
+            return fail_outcome("GNOME pointer move requires a ready session");
+        }
+        if needs_query && (self.async_gnome() || self.last_pointer_pos.is_none()) {
             if !self
                 .backend
                 .capabilities()
@@ -1028,12 +1044,15 @@ impl DaemonBrain {
                 return fail_outcome("Platform backend does not support POINTER_QUERY");
             }
             let token = self.alloc_cmd_token();
-            self.backend.query_pointer_position_async(token);
+            if !self.async_gnome() {
+                self.backend.query_pointer_position_async(token);
+            }
             return CmdStepOutcome::Suspend {
                 token,
                 kind: PendingRpcKind::QueryPointerForMoveMouse {
                     target,
                     fail_if_noop,
+                    gnome_origin,
                 },
                 pid_hint: None,
             };
@@ -1429,7 +1448,7 @@ impl DaemonBrain {
         let token = self.alloc_cmd_token();
         self.latest_bindings_token = Some(token);
         self.backend
-            .set_active_bindings_async(token, target_mode, Arc::new(keymap));
+            .set_foreground_bindings_async(token, target_mode, Arc::new(keymap));
         CmdStepOutcome::Suspend {
             token,
             kind: PendingRpcKind::SetActiveMode {
