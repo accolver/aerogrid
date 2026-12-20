@@ -130,8 +130,8 @@ def replace_script(work, wait, children, snapshot, hidden, query, events, before
 
     def pruned():
         data = journal()
-        # Phase-2 pruning rewrites the last hide generation; only hides advance it.
-        if not data["entries"] and data["wal_seq"] == parked["wal_seq"]:
+        # A native show receipt publishes a newer journal than the hide.
+        if not data["entries"] and data["wal_seq"] > parked["wal_seq"]:
             return data["wal_seq"]
         return None
 

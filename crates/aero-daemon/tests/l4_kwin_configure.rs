@@ -36,6 +36,7 @@ use support::PrivateDbus;
 const LIMIT: Duration = Duration::from_secs(8);
 
 struct Session {
+    wal: Arc<FaultWalWriter>,
     backend: Arc<KdeBackend>,
     brain: DaemonBrain,
     clock: SimClock,
@@ -87,9 +88,10 @@ impl Session {
         )
         .await
         .unwrap();
+        let wal = Arc::new(FaultWalWriter::new());
         let coordinator = Arc::new(PlanCoordinator::new(
             backend.clone(),
-            Arc::new(FaultWalWriter::new()),
+            wal.clone(),
             PlanCoordinatorConfig::default(),
         ));
         let clock = SimClock::new(10_000_000);
@@ -150,6 +152,7 @@ impl Session {
         };
         brain.drain_all(clock.now());
         Self {
+            wal,
             backend,
             brain,
             clock,
@@ -164,6 +167,12 @@ impl Session {
     async fn enqueue(&mut self) {
         for op in self.brain.take_pending_coordinator_ops() {
             match op {
+                PendingCoordinatorOp::ConfirmShow(r) => {
+                    self.coordinator.clone().confirm_show_async(r).await;
+                }
+                PendingCoordinatorOp::ConfirmDestroy(r) => {
+                    self.coordinator.clone().confirm_destroy_async(r).await;
+                }
                 PendingCoordinatorOp::PruneAllHidden {
                     wal_seq,
                     monitors,
@@ -195,6 +204,74 @@ impl Session {
                 .await
                 .unwrap()
         );
+    }
+
+    fn command(&mut self, args: &[&str]) {
+        let now = self.clock.advance_ms(1);
+        let request = aero_ipc::ClientRequest::new(
+            args.iter().map(|s| (*s).to_owned()).collect(),
+            String::new(),
+            None,
+            None,
+        );
+        self.brain.submit_ipc_request(1, request, false, now);
+        self.brain.drain_all(now);
+        let reply = self.brain.take_completed_ipc().pop().unwrap();
+        assert_eq!(reply.answer.exit_code, 0, "{args:?}");
+    }
+
+    async fn feedback(&mut self, seq: u64, events: Value) {
+        self.push(seq, events).await;
+        while let Ok(ev) = self.events.try_recv() {
+            self.brain.push_platform_event(ev);
+        }
+        self.brain.drain_all(self.clock.advance_ms(1));
+        self.enqueue().await;
+    }
+
+    async fn fail_hide(&mut self) {
+        self.wal.fail_next_writes(1, "storage");
+        let PendingCoordinatorOp::ExecutePlan(packet) =
+            self.brain.take_pending_coordinator_ops().pop().unwrap()
+        else {
+            panic!("missing hide");
+        };
+        let outcomes = self
+            .coordinator
+            .clone()
+            .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
+            .await;
+        assert!(matches!(
+            outcomes.as_slice(),
+            [ApplyOutcome::WalFailed { .. }]
+        ));
+        for outcome in outcomes {
+            self.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+                outcome,
+                at: self.clock.now(),
+            });
+        }
+        self.brain.drain_all(self.clock.now());
+    }
+
+    fn check_hidden(&self, hidden: bool) {
+        let entries = self.wal.latest().unwrap().payload.entries;
+        assert_eq!(entries, self.coordinator.current_recovery_entries());
+        assert_eq!(entries.len(), usize::from(hidden));
+        if hidden {
+            assert_eq!(entries[0].handle, self.handles[0]);
+        }
+    }
+
+    fn hide_generation(&self) -> u64 {
+        self.last
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                KWinCommand::HideAndFocus { hides, .. } => hides.first().map(|h| h.tx_gen),
+                _ => None,
+            })
+            .unwrap()
     }
 
     async fn next_poll(&mut self) {
@@ -239,6 +316,282 @@ impl Session {
             .flatten()
             .collect()
     }
+}
+
+#[tokio::test]
+async fn kwin_shutdown_rejects_empty_or_mismatched_release_evidence() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        s.dispatch().await;
+        s.command(&["workspace", "2"]);
+        s.dispatch().await;
+        let hide = s.hide_generation();
+        for (seq, releases) in [
+            (1, json!({"silent":hide})),
+            (2, json!({"silent":hide+1})),
+            (3, json!({})),
+        ] {
+            if seq == 3 {
+                s.last = poll(
+                    &s.proxy,
+                    json!({"bridge_id":"replacement","batch_floor":0,
+                    "monitors":[],"windows":[window("silent", 100)]}),
+                )
+                .await;
+            }
+            let id = if seq == 3 { "replacement" } else { "script" };
+            let coordinator = s.coordinator.clone();
+            let pending = tokio::task::spawn_blocking(move || {
+                coordinator.restore_all_windows_blocking(LIMIT)
+            });
+            s.last = poll(
+                &s.proxy,
+                json!({"bridge_id":id,"daemon_epoch":s.last.daemon_epoch,
+                "last_ack_seq":s.last.seq}),
+            )
+            .await;
+            let [KWinCommand::RestoreAll { token }] = s.last.commands.as_slice() else {
+                panic!("missing restore: {:?}", s.last);
+            };
+            let batch = json!({"bridge_id":id,"daemon_epoch":s.last.daemon_epoch,
+                "batch_seq":seq,"events":[{"type":"RestoreSummary","token":token,"restored":0,
+                    "failed":0,"releases":releases}]});
+            assert!(
+                s.proxy
+                    .call::<_, _, bool>("PushEventBatch", &(batch.to_string(),))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(pending.await.unwrap().all_restored(), seq == 1);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn kwin_failed_rehide_retries_even_with_a_prior_wal_entry() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        s.dispatch().await;
+        s.command(&["workspace", "2"]);
+        s.dispatch().await;
+        let first = s.hide_generation();
+        s.command(&["workspace", "1"]);
+        let show = s.dispatch().await.remove(0);
+        s.command(&["workspace", "2"]);
+        s.fail_hide().await;
+        s.feedback(
+            1,
+            json!([{"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":show.tx_gen,"observed_rect":show.target_rect,"restored_hide":first}]),
+        )
+        .await;
+        s.check_hidden(true);
+        // A second hidden workspace refresh must not consume the timer.
+        s.command(&["workspace", "3"]);
+        s.enqueue().await;
+        assert_eq!(s.wal.recorded_writes().len(), 1);
+        s.brain.expire_deadlines(s.clock.advance_ms(101));
+        s.dispatch().await;
+        assert!(s.hide_generation() > show.tx_gen);
+        s.check_hidden(true);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn kwin_exhausted_storage_retry_needs_a_new_hide_intent() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        s.dispatch().await;
+        s.command(&["workspace", "2"]);
+        s.fail_hide().await;
+        s.brain.expire_deadlines(s.clock.advance_ms(100));
+        s.fail_hide().await;
+        s.brain.expire_deadlines(s.clock.advance_ms(600));
+        s.command(&["workspace", "3"]);
+        s.enqueue().await;
+        assert!(s.wal.recorded_writes().is_empty());
+        s.command(&["workspace", "1"]);
+        s.enqueue().await;
+        s.command(&["workspace", "2"]);
+        s.enqueue().await;
+        s.check_hidden(true);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn kwin_retirement_queues_behind_first_uncommitted_hide() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        let initial = s.dispatch().await.remove(0);
+        s.command(&["workspace", "2"]);
+        // Only the old show has been offered; its late WindowGone cannot
+        // erase the identity needed to retire the queued hide.
+        s.push(
+            1,
+            json!([{"type":"WindowGone","internal_id":"silent","tx_gen":initial.tx_gen},
+                   {"type":"WindowDestroyed","internal_id":"silent"}]),
+        )
+        .await;
+        while let Ok(ev) = s.events.try_recv() {
+            s.brain.push_platform_event(ev);
+        }
+        s.brain.drain_all(s.clock.advance_ms(1));
+        s.enqueue().await;
+        assert_eq!(s.wal.recorded_writes().len(), 1);
+        s.check_hidden(false);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn kwin_disable_requires_offered_native_show_and_successful_prune() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        s.dispatch().await;
+        s.command(&["workspace", "2"]);
+        s.dispatch().await;
+        s.check_hidden(true);
+        let hide = s.hide_generation();
+        s.command(&["enable", "off"]);
+        s.enqueue().await;
+        s.check_hidden(true);
+        s.next_poll().await;
+        let show = s
+            .last
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                KWinCommand::ShowAndMove { ops } => ops.first(),
+                _ => None,
+            })
+            .unwrap();
+        assert!(show.unhide);
+        let frame = json!({"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":show.tx_gen,"observed_rect":show.target_rect});
+        let mut receipt = frame.clone();
+        receipt["restored_hide"] = json!(hide);
+        let mut stale = receipt.clone();
+        stale["tx_gen"] = json!(show.tx_gen - 1);
+        s.feedback(1, json!([frame, stale])).await;
+        s.check_hidden(true);
+        s.wal.fail_next_prunes(1, "disk failure");
+        s.feedback(2, json!([receipt])).await;
+        s.check_hidden(true);
+        s.feedback(
+            3,
+            json!([{"type":"WindowDestroyed","internal_id":"silent"}]),
+        )
+        .await;
+        s.check_hidden(false);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn kwin_reconnect_retires_the_offer_but_not_the_journal() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        s.dispatch().await;
+        s.command(&["workspace", "2"]);
+        s.dispatch().await;
+        let hide = s.hide_generation();
+        s.command(&["enable", "off"]);
+        let show = s.dispatch().await.remove(0);
+        let frame = json!({"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":show.tx_gen,"observed_rect":show.target_rect,"restored_hide":hide});
+        let mut owned = window("silent", 100);
+        owned["hidden_by_aerospace"] = json!(true);
+        owned["minimized"] = json!(true);
+        s.last = poll(
+            &s.proxy,
+            json!({"bridge_id":"script","batch_floor":10,
+            "monitors":[],"windows":[owned]}),
+        )
+        .await;
+        let rejected = json!({"bridge_id":"script","daemon_epoch":s.last.daemon_epoch,
+            "batch_seq":9,"events":[frame]});
+        assert!(
+            !s.proxy
+                .call::<_, _, bool>("PushEventBatch", &(rejected.to_string(),))
+                .await
+                .unwrap()
+        );
+        s.feedback(11, json!([frame])).await;
+        s.check_hidden(true);
+        s.next_poll().await;
+        let retry = s
+            .last
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                KWinCommand::ShowAndMove { ops } => ops.first(),
+                _ => None,
+            })
+            .unwrap();
+        assert!(retry.unhide && retry.tx_gen > show.tx_gen);
+        let mut confirmed = frame;
+        confirmed["tx_gen"] = json!(retry.tx_gen);
+        s.feedback(12, json!([confirmed])).await;
+        s.check_hidden(false);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn kwin_bulk_prune_and_rehide_do_not_release_a_live_registration() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        s.dispatch().await;
+        s.command(&["workspace", "2"]);
+        s.dispatch().await;
+        s.check_hidden(true);
+        let seq = s.wal.latest().unwrap().payload.wal_seq;
+        s.coordinator
+            .clone()
+            .prune_all_hidden_async(seq + 1, vec![], 0)
+            .await;
+        s.check_hidden(true);
+        let first_hide = s.hide_generation();
+        let restored = |op: &KWinShowMoveWire, hide: u64| {
+            json!([{"type":"FrameApplied","internal_id":"silent",
+            "tx_gen":op.tx_gen,"observed_rect":op.target_rect,"restored_hide":hide}])
+        };
+        s.command(&["workspace", "1"]);
+        let first = s.dispatch().await.remove(0);
+        s.check_hidden(true);
+        s.command(&["workspace", "2"]);
+        s.dispatch().await;
+        let second_hide = s.hide_generation();
+        s.feedback(1, restored(&first, first_hide)).await;
+        s.check_hidden(true);
+        s.command(&["workspace", "1"]);
+        let second = s.dispatch().await.remove(0);
+        assert!(second.tx_gen > first.tx_gen);
+        s.feedback(2, restored(&first, first_hide)).await;
+        s.check_hidden(true);
+        s.feedback(3, restored(&second, first_hide)).await;
+        s.check_hidden(true);
+        s.feedback(4, restored(&second, second_hide)).await;
+        s.check_hidden(false);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

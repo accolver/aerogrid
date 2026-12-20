@@ -42,7 +42,7 @@ def instrument():
     inject(bridge, "root.restoreOwned(win, op.internal_id);", """
                         // Reconnect snapshots reset the live registration's txGen.
                         root.held = {internal_id: op.internal_id, tx_gen: op.tx_gen,
-                                     unhide: op.unhide, hide: registration.txGen}
+                                     unhide: op.unhide, hide: saved.hideGen}
                         root.trace("held", 0)
                         continue
 """)

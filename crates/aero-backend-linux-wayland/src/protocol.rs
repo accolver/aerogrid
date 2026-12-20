@@ -561,6 +561,8 @@ pub enum KWinBridgeEvent {
         internal_id: String,
         tx_gen: u64,
         observed_rect: Rect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restored_hide: Option<u64>,
     },
     WindowHidden {
         internal_id: String,
@@ -603,6 +605,8 @@ pub enum KWinBridgeEvent {
         token: u64,
         restored: usize,
         failed: usize,
+        #[serde(default)]
+        releases: std::collections::BTreeMap<String, u64>,
     },
 }
 

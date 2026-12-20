@@ -294,6 +294,26 @@ impl DiskWalWriter {
         Ok(())
     }
 
+    /// Fence late renames before deciding whether this daemon's native
+    /// restoration receipts can authorize removal of the on-disk journal.
+    #[must_use]
+    pub fn finish_matching(&self, entries: &[RecoveryEntry]) -> bool {
+        let Ok(mut guard) = self.last_written_seq.lock() else {
+            return false;
+        };
+        let Some(seq) = guard.take() else {
+            return false;
+        };
+        seq != 0
+            && read_and_verify_wal(&self.path).is_ok_and(|doc| {
+                doc.is_some_and(|doc| {
+                    doc.payload.daemon_pid == std::process::id()
+                        && doc.payload.wal_seq == seq
+                        && doc.payload.entries == entries
+                })
+            })
+    }
+
     fn write_atomic(&self, doc: &WalDocument) -> io::Result<()> {
         let mut seq_guard = self
             .last_written_seq
@@ -576,6 +596,23 @@ mod tests {
         assert_eq!(read_and_verify_wal(&path).ok().flatten(), Some(next));
         println!("verified ENOSPC, journal preservation and retry");
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_never_uses_current_receipts_for_prior_or_unmatched_disk_entries() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = tmp.path().join("state/recovery.json");
+        let mut payload = sample_payload(2);
+        payload.daemon_pid = std::process::id();
+        let doc = WalDocument::seal(payload).unwrap_or_else(|e| panic!("{e}"));
+        let writer = DiskWalWriter::new(path.clone());
+        assert!(writer.write_wal(&doc).is_ok());
+        assert!(!DiskWalWriter::new(path.clone()).finish_matching(&doc.payload.entries));
+        assert!(!writer.finish_matching(&[]));
+        assert!(writer.write_wal(&doc).is_err());
+        let current = DiskWalWriter::new(path);
+        assert!(current.write_wal(&doc).is_ok());
+        assert!(current.finish_matching(&doc.payload.entries));
     }
 
     #[test]

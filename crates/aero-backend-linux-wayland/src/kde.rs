@@ -131,11 +131,19 @@ enum DirectReadback {
 struct WindowCommand {
     seq: u64,
     tx_gen: u64,
+    unhide: bool,
     readback: Option<DirectReadback>,
+}
+
+struct PendingRestore {
+    seq: u64,
+    handles: Vec<PlatformWindowHandle>,
+    reply: std_mpsc::SyncSender<RestoreSummary>,
 }
 
 #[derive(Default)]
 struct KWinBridgeState {
+    fenced: bool,
     batch_cursor: BatchCursor,
     gestures: crate::gesture::Gestures,
     daemon_epoch: u64,
@@ -154,7 +162,8 @@ struct KWinBridgeState {
     handles: KWinHandleBijection,
     cache: BridgeReconnectCache,
     pending_rpcs: BTreeMap<u64, (CommandToken, Option<String>)>,
-    pending_restore: BTreeMap<u64, std_mpsc::SyncSender<RestoreSummary>>,
+    pending_restore: BTreeMap<u64, PendingRestore>,
+    last_hide: BTreeMap<PlatformWindowHandle, u64>,
     configure_tracker: AsyncConfigureTracker,
     /// Latest show or hide per live handle, independent of replay acknowledgement.
     window_commands: BTreeMap<PlatformWindowHandle, WindowCommand>,
@@ -210,7 +219,13 @@ impl KWinBridgeState {
         }
     }
 
-    fn supersede(&mut self, handle: PlatformWindowHandle, tx_gen: u64, fullscreen: bool) {
+    fn supersede(
+        &mut self,
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        fullscreen: bool,
+        unhide: bool,
+    ) {
         self.configure_tracker.remove(handle);
         self.window_commands.insert(
             handle,
@@ -218,6 +233,7 @@ impl KWinBridgeState {
                 seq: self.next_seq.saturating_add(1),
                 tx_gen,
                 readback: fullscreen.then_some(DirectReadback::Fullscreen),
+                unhide,
             },
         );
     }
@@ -397,6 +413,7 @@ impl KWinBridgeIface {
                         "missing or stale batch floor".into(),
                     ));
                 }
+                g.fenced = req.batch_floor.is_some();
                 g.batch_cursor = req
                     .batch_floor
                     .map_or(BatchCursor::Legacy, BatchCursor::Snapshot);
@@ -436,6 +453,10 @@ impl KWinBridgeIface {
                         .map(|w| w.internal_id.as_str())
                         .collect();
                     g.handles.retain_uuids(&live_uuids);
+                    let KWinBridgeState {
+                        handles, last_hide, ..
+                    } = &mut *g;
+                    last_hide.retain(|h, _| handles.uuid_for(*h).is_some());
 
                     g.xwayland_handles.clear();
                     let live_windows: Vec<_> = windows_wire
@@ -738,6 +759,7 @@ impl KdeBackend {
         let configure_notify = Arc::new(Notify::new());
         let publication = Arc::new(AsyncMutex::new(()));
         let state = Arc::new(Mutex::new(KWinBridgeState {
+            fenced: false,
             batch_cursor: BatchCursor::Legacy,
             gestures: crate::gesture::Gestures::default(),
             daemon_epoch,
@@ -753,6 +775,7 @@ impl KdeBackend {
             cache: initial_cache,
             pending_rpcs: BTreeMap::new(),
             pending_restore: BTreeMap::new(),
+            last_hide: BTreeMap::new(),
             configure_tracker: AsyncConfigureTracker::new(),
             window_commands: BTreeMap::new(),
             configure_notify: Arc::clone(&configure_notify),
@@ -992,7 +1015,7 @@ impl PlatformBackend for KdeBackend {
             let mut missing = Vec::new();
             for op in ops {
                 if let Some(uuid) = g.handles.uuid_for(op.handle).map(str::to_owned) {
-                    g.supersede(op.handle, op.tx_gen, op.is_native_fullscreen);
+                    g.supersede(op.handle, op.tx_gen, op.is_native_fullscreen, op.unhide);
                     wire_ops.push(KWinShowMoveWire {
                         internal_id: uuid,
                         tx_gen: op.tx_gen,
@@ -1033,7 +1056,8 @@ impl PlatformBackend for KdeBackend {
             let mut missing = Vec::new();
             for h in hides {
                 if let Some(uuid) = g.handles.uuid_for(h.handle).map(str::to_owned) {
-                    g.supersede(h.handle, h.tx_gen, false);
+                    g.last_hide.insert(h.handle, h.tx_gen);
+                    g.supersede(h.handle, h.tx_gen, false, false);
                     wire_hides.push(KWinHideWire {
                         internal_id: uuid,
                         tx_gen: h.tx_gen,
@@ -1319,8 +1343,16 @@ impl PlatformBackend for KdeBackend {
             };
             g.configure_tracker.clear();
             g.window_commands.clear();
-            g.pending_restore.insert(tok, reply_tx);
             g.push_command(KWinCommand::RestoreAll { token: tok });
+            let seq = g.next_seq;
+            g.pending_restore.insert(
+                tok,
+                PendingRestore {
+                    seq,
+                    handles: entries.iter().map(|entry| entry.handle).collect(),
+                    reply: reply_tx,
+                },
+            );
         }
 
         // Also run 3-step `KGlobalAccel` cleanup on shutdown (`R1-C2`).
@@ -1516,6 +1548,7 @@ fn reduce_kwin_event(
                 .map(|w| w.internal_id.as_str())
                 .collect();
             g.handles.retain_uuids(&live_uuids);
+            g.last_hide.retain(|h, _| g.handles.uuid_for(*h).is_some());
             // Overflow snapshots precede execution of the retained suffix.
             // Keep its original deadlines, never pre-snapshot observations.
             // The next poll may already have acknowledged the suffix before
@@ -1578,9 +1611,13 @@ fn reduce_kwin_event(
         }
         KWinBridgeEvent::WindowDestroyed { internal_id } => {
             if let Some(handle) = g.handles.remove_uuid(&internal_id) {
+                g.last_hide.remove(&handle);
                 g.window_commands.remove(&handle);
                 g.configure_tracker.remove(handle);
                 g.xwayland_handles.remove(&handle);
+                if g.fenced {
+                    out.push(PlatformEvent::KWinRetired { handle });
+                }
                 out.push(PlatformEvent::WindowDestroyed { handle, at: now });
             }
         }
@@ -1723,6 +1760,7 @@ fn reduce_kwin_event(
             internal_id,
             tx_gen,
             observed_rect,
+            restored_hide,
         } => {
             if let Some(handle) = g.handles.handle_for(&internal_id) {
                 // Route through `AsyncConfigureTracker` so stale pre-configure rects do NOT trip
@@ -1730,6 +1768,15 @@ fn reduce_kwin_event(
                 let Some(cmd) = g.offered(handle, tx_gen) else {
                     return;
                 };
+                // A compositor can finish unminimizing before the client
+                // commits its frame. Neither geometry nor a poll ACK proves it.
+                if let Some(hide_gen) = restored_hide.filter(|_| g.fenced && cmd.unhide) {
+                    out.push(PlatformEvent::KWinRestored {
+                        handle,
+                        tx_gen,
+                        hide_gen,
+                    });
+                }
                 let immediate = if let Some(kind) = cmd.readback {
                     // Consume the direct reply once, but retain the generation
                     // for subsequent geometry from older, untagged scripts.
@@ -1882,9 +1929,21 @@ fn reduce_kwin_event(
             token,
             restored,
             failed,
+            releases,
         } => {
-            if let Some(tx) = g.pending_restore.remove(&token) {
-                let _ = tx.send(RestoreSummary { restored, failed });
+            if let Some(pending) = g.pending_restore.remove(&token) {
+                let missing = pending
+                    .handles
+                    .iter()
+                    .filter(|handle| {
+                        let released = g.handles.uuid_for(**handle).and_then(|id| releases.get(id));
+                        !g.fenced || released.is_none() || released != g.last_hide.get(*handle)
+                    })
+                    .count();
+                let failed = failed
+                    .max(missing)
+                    .max(usize::from(pending.seq > g.offered_through_seq));
+                let _ = pending.reply.send(RestoreSummary { restored, failed });
             }
         }
     }

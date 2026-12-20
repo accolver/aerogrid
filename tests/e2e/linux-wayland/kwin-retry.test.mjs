@@ -55,6 +55,99 @@ function minimizeFixture() {
     return {root, track, hide, show, events, activations, workspace, focus, later, receipts};
 }
 
+test('KWin reports native restoration only after visibility and saved flags read back', () => {
+    for (const fault of ['none', 'refuse', 'flags', 'user']) {
+        const {track, hide, show, events} = minimizeFixture();
+        const win = track('a');
+        if (fault === 'user') win.minimized = true;
+        else hide('a');
+        if (fault === 'refuse') win.refuse = true;
+        if (fault === 'flags') {
+            Object.defineProperty(win, 'skipSwitcher', {get: () => true, set() {}});
+        }
+        show('a');
+        const confirmed = () => events.some(e => e.type === 'FrameApplied' &&
+            e.internal_id === 'a' && e.tx_gen === 2 && e.restored_hide === 1);
+        assert.equal(confirmed(), fault === 'none', fault);
+        if (fault === 'flags') {
+            show('a');
+            assert.equal(confirmed(), false, 'a retry must not forget refused flags');
+        }
+    }
+});
+
+test('KWin remembers only the latest applied hide on the same registration', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const a = track('a');
+    hide('a');
+    root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+    const offer = tx_gen => root.executeCommand({type: 'ShowAndMove',
+        ops: [{internal_id: 'a', tx_gen, is_native_fullscreen: true, unhide: true}]});
+    offer(4);
+    offer(5);
+    assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true]);
+    root.disconnectWindow('a');
+    delete root.trackedWindows.a;
+    track('a');
+    offer(6);
+    assert.deepEqual(events.filter(e => e.restored_hide).map(e => [e.tx_gen, e.restored_hide]),
+        [[4, 3], [5, 3]]);
+});
+
+test('KWin shutdown repair cannot release a newer sibling hide', () => {
+    const {root, track, hide, show, events} = minimizeFixture();
+    const a = track('a'), b = track('b');
+    hide('a');
+    let blocked = true, skip = true;
+    Object.defineProperty(a, 'skipSwitcher', {
+        get() { return skip; },
+        set(value) {
+            if (blocked) throw Error('refused');
+            skip = value;
+            root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'b', tx_gen: 3}]});
+        },
+    });
+    show('a');
+    blocked = false;
+    root.executeCommand({type: 'RestoreAll', token: 42});
+    assert.equal(b.minimized, true);
+    assert.equal(events.at(-1).failed, 1);
+    assert.deepEqual({...events.at(-1).releases}, {a: 1});
+});
+
+test('KWin new epoch during minimize cannot certify the old hide', () => {
+    const {root, track, hide, show, events} = minimizeFixture();
+    const a = track('a');
+    root.daemonEpoch = 1;
+    a.afterWrite = minimized => {
+        if (!minimized) return;
+        root.snapshotFloor++;
+        root.daemonEpoch++;
+    };
+    hide('a');
+    show('a');
+    assert.equal(events.some(e => e.type === 'WindowHidden' || e.restored_hide), false);
+});
+
+test('KWin repair retries skip flags without consuming user minimization', () => {
+    const {root, track, hide, show, events} = minimizeFixture();
+    const a = track('a');
+    hide('a');
+    let blocked = true, skip = true;
+    Object.defineProperty(a, 'skipSwitcher', {
+        get() { return skip; },
+        set(value) { if (blocked) throw Error('refused'); skip = value; },
+    });
+    show('a');
+    assert.equal(a.minimized, false);
+    a.minimized = true;
+    blocked = false;
+    root.restoreAllHiddenSync();
+    assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager],
+        [true, false, false, true]);
+    assert.equal(events.some(e => e.restored_hide), false);
+});
+
 test('KWin rejected activation, refused restore and nested minimize never confirm focus', () => {
     for (const fault of ['reject', 'refuse', 'nested']) {
         const {track, hide, show, workspace, focus, later, receipts} = minimizeFixture();
@@ -154,12 +247,13 @@ test('KWin owned restore ignores duplicate signals without swallowing nested ext
 });
 
 test('KWin delayed hide notification cannot consume a later external unminimize', () => {
-    const {track, hide, show, events, activations} = minimizeFixture();
+    const {root, track, hide, show, events, activations} = minimizeFixture();
     const a = track('a');
     a.delay = true;
     hide('a');
     show('a');
-    hide('a');
+    root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
+    assert.equal(a.minimized, true);
     a.delay = false;
     a.minimized = false;
     a.minimizedChanged.emit();
@@ -220,8 +314,9 @@ test('KWin failed recovery restores manual access and keeps unresolved evidence 
         const saved = root.hiddenSavedFlags.a;
         for (const token of [41, 42]) {
             root.executeCommand({type: 'RestoreAll', token});
-            assert.deepEqual({...events.at(-1)}, {
+            assert.deepEqual(structuredClone(events.at(-1)), {
                 type: 'RestoreSummary', token, restored: token === 41 ? 1 : 0, failed: 1,
+                releases: {b: 1},
             });
             assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, true]);
             assert.equal(a.minimized, true);
@@ -231,8 +326,9 @@ test('KWin failed recovery restores manual access and keeps unresolved evidence 
         a[fault] = false;
         if (fault === 'refuse') a.minimized = false;
         root.executeCommand({type: 'RestoreAll', token: 43});
-        assert.deepEqual({...events.at(-1)}, {
+        assert.deepEqual(structuredClone(events.at(-1)), {
             type: 'RestoreSummary', token: 43, restored: fault === 'refuse' ? 0 : 1, failed: 0,
+            releases: {a: 1, b: 1},
         });
         assert.deepEqual(activations(), fault === 'refuse' ? ['a'] : []);
         assert.equal(a.minimized, false);
@@ -254,7 +350,7 @@ test('KWin recovery cannot restore a successor installed while processing an ear
         hide('b');
     };
     root.executeCommand({type: 'RestoreAll', token: 44});
-    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 44, restored: 1, failed: 1});
+    assert.deepEqual(structuredClone(events.at(-1)), {type: 'RestoreSummary', token: 44, restored: 1, failed: 1, releases: {a: 1}});
     assert.equal(successor.minimized, true);
     assert.equal(successor.skipTaskbar, true);
     assert.equal(root.hiddenSavedFlags.b.skipTaskbar, false);
@@ -277,7 +373,7 @@ test('KWin failed recovery cannot overwrite a newer hide during manual flag rest
         },
     });
     root.executeCommand({type: 'RestoreAll', token: 45});
-    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 45, restored: 0, failed: 1});
+    assert.deepEqual(structuredClone(events.at(-1)), {type: 'RestoreSummary', token: 45, restored: 0, failed: 1, releases: {}});
     assert.equal(root.windowSignals.a.txGen, 3);
     assert.deepEqual([a.skipTaskbar, a.skipSwitcher, a.skipPager], [true, true, true]);
     a.refuse = false;
@@ -303,7 +399,7 @@ test('KWin newer show during successful recovery keeps its generation and finish
     root.executeCommand({type: 'RestoreAll', token: 46});
     assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher, a.skipPager], [false, false, false, false]);
     assert.equal(root.windowSignals.a.txGen, 2);
-    assert.deepEqual({...events.at(-1)}, {type: 'RestoreSummary', token: 46, restored: 1, failed: 0});
+    assert.deepEqual(structuredClone(events.at(-1)), {type: 'RestoreSummary', token: 46, restored: 1, failed: 0, releases: {a: 1}});
     next = 5;
     root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: 3}]});
     events.length = 0;
@@ -484,7 +580,7 @@ function fixture() {
         reconnectTimer: {start() { this.running = true; }},
         disconnectRestoreTimer: {start() { this.running = true; }, stop() { this.running = false; }},
         modalFocusTimer: {stop() {}}, modalOverlay: {visible: true}};
-    for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'handlePollEnvelope', 'executeCommand', 'queueEvent', 'affectsGrab', 'pollFailed']) {
+    for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'handlePollEnvelope', 'executeCommand', 'verifiedRelease', 'queueEvent', 'affectsGrab', 'pollFailed']) {
         const source = qml.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n    \\}`))[0];
         root[name] = runInNewContext(`(${source})`, context);
     }
@@ -527,6 +623,24 @@ for (const setter of ['setMaximize', 'desktops', 'tile', 'frameGeometry']) {
         assert.equal(a.minimized, false);
     });
 }
+
+test('KWin reentrant sibling restore reports the original hide only for the winning show', () => {
+    const {root, track, hide, events} = minimizeFixture();
+    const a = track('a');
+    const b = track('b');
+    hide('b');
+    const restore = tx_gen => ({internal_id: 'b', tx_gen, unhide: true, is_native_fullscreen: true});
+    a.moveable = a.resizeable = true;
+    a.setMaximize = () => root.executeCommand({type: 'ShowAndMove', ops: [restore(3)]});
+    root.executeCommand({type: 'ShowAndMove', ops: [
+        {internal_id: 'a', tx_gen: 2, target_rect: {x: 10, y: 20, width: 400, height: 300}},
+        restore(2),
+    ]});
+    assert.equal(root.windowSignals.b.txGen, 3);
+    assert.deepEqual([b.minimized, b.skipTaskbar, b.skipSwitcher, b.skipPager], [false, false, false, true]);
+    assert.deepEqual(events.filter(e => e.type === 'FrameApplied' && e.internal_id === 'b')
+        .map(e => [e.tx_gen, e.restored_hide]), [[3, 1]]);
+});
 
 test('KWin unmaximize cannot let a stale sibling move undo a newer hide', () => {
     const {root, track, events} = minimizeFixture();
@@ -652,6 +766,16 @@ test('buffered geometry retains its capture generation across two moves and rese
     root.startPoll();
     win.frameGeometryChanged.emit();
     assert.deepEqual(tags(), [0]);
+});
+
+test('a superseded poll cannot replenish the recovery budget', () => {
+    const {root} = fixture();
+    root.startPoll();
+    root.recoveryAttempts = 2;
+    root.pollFinished([JSON.stringify({daemon_epoch: 7, seq: 2, commands: [],
+        superseded: true, resync_required: false})]);
+    assert.equal(root.recoveryAttempts, 2);
+    assert.equal(root.connected, false);
 });
 
 test('only a valid poll reply releases events behind the snapshot floor', () => {

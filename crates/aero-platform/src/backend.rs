@@ -447,6 +447,16 @@ pub enum PlatformEvent {
     SessionUnlocked {
         at: SimInstant,
     },
+    /// Native visibility and saved flags verified independently of geometry.
+    KWinRestored {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+        hide_gen: u64,
+    },
+    /// Fenced native registration removal, even after a command reported `WindowGone`.
+    KWinRetired {
+        handle: PlatformWindowHandle,
+    },
     /// Atomic Wayland bridge reconnect/unlock snapshot (`TDD.md §6.2, §8.3`).
     ///
     /// Emitted when a GNOME or KDE compositor bridge connects/reconnects (e.g., after GNOME
