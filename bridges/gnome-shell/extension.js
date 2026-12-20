@@ -195,13 +195,19 @@ export default class AeroGridGnomeBridge extends Extension {
 
     _setupDbusRecovery() {
         const impl = {
-            RecoverWindows: () => this._recoverAllHiddenSync(),
+            RecoverWindows: () => {
+                const { restored, failed } = this._recoverAllHiddenSync();
+                if (failed) {
+                    throw new Error(`RecoverWindows: ${failed} owned hides unresolved`);
+                }
+                return restored;
+            },
         };
         this._dbusExport = Gio.DBusExportedObject.wrapJSObject(BRIDGE_DBUS_XML, impl);
         this._dbusExport.export(Gio.DBus.session, BRIDGE_DBUS_PATH);
     }
 
-    _restoreOwnedHide(winId, entry) {
+    _restoreOwnedHide(winId, entry, recovery = null) {
         if (!this._hiddenByAerospace.has(winId)) {
             return true;
         }
@@ -210,6 +216,14 @@ export default class AeroGridGnomeBridge extends Extension {
             const actor = win.get_compositor_private?.();
             if (actor) {
                 Main.wm.skipNextEffect(actor);
+            }
+            if (this._trackedWindows.get(winId) !== entry ||
+                !this._hiddenByAerospace.has(winId)) {
+                return false;
+            }
+            if (!win.minimized) {
+                this._hiddenByAerospace.delete(winId);
+                return true;
             }
             const pending = this._pendingMinimizeOps.get(winId) || 0;
             this._incPendingMinimize(winId);
@@ -222,7 +236,10 @@ export default class AeroGridGnomeBridge extends Extension {
                         if (pending) this._pendingMinimizeOps.set(winId, pending);
                         else this._pendingMinimizeOps.delete(winId);
                     }
-                    if (!win.minimized) this._hiddenByAerospace.delete(winId);
+                    if (!win.minimized) {
+                        const owned = this._hiddenByAerospace.delete(winId);
+                        if (owned && recovery) recovery.restored++;
+                    }
                 }
                 throw err;
             }
@@ -232,6 +249,7 @@ export default class AeroGridGnomeBridge extends Extension {
                 this._pendingMinimizeOps.delete(winId);
                 return false;
             }
+            if (recovery && this._hiddenByAerospace.has(winId)) recovery.restored++;
         }
         this._hiddenByAerospace.delete(winId);
         return true;
@@ -240,22 +258,24 @@ export default class AeroGridGnomeBridge extends Extension {
     _recoverAllHiddenSync() {
         this._exitModalMode();
         this._clearAllAccelerators();
-        let restored = 0;
-        for (const winId of Array.from(this._hiddenByAerospace)) {
-            const entry = this._trackedWindows.get(winId);
-            if (!entry) {
+        const summary = { restored: 0, failed: 0 };
+        // Restoring one window can synchronously release or replace another.
+        const owners = Array.from(this._hiddenByAerospace, id => [id, this._trackedWindows.get(id)]);
+        for (const [winId, entry] of owners) {
+            if (!entry || this._trackedWindows.get(winId) !== entry) {
                 continue;
             }
             try {
-                const wasMinimized = entry.win.minimized;
-                if (this._restoreOwnedHide(winId, entry) && wasMinimized) {
-                    restored++;
-                }
+                this._restoreOwnedHide(winId, entry, summary);
             } catch {
-                // Ignore windows destroyed concurrently.
+                // Continue the batch. Only remaining live ownership is a failure.
             }
         }
-        return restored;
+        for (const id of this._hiddenByAerospace) {
+            if (this._trackedWindows.has(id)) summary.failed++;
+            else this._hiddenByAerospace.delete(id);
+        }
+        return summary;
     }
 
     // --- Panel Tray Indicator (`PanelMenu.Button`, constructed in `enable()` only) ---
@@ -940,8 +960,8 @@ export default class AeroGridGnomeBridge extends Extension {
                 break;
             }
             case 'RestoreAll': {
-                const restored = this._recoverAllHiddenSync();
-                this._send({ type: 'RestoreSummary', token: msg.token, restored, failed: 0 });
+                const summary = this._recoverAllHiddenSync();
+                this._send({ type: 'RestoreSummary', token: msg.token, ...summary });
                 break;
             }
             default:
