@@ -118,6 +118,8 @@ struct MacMove {
     press: Point,
     alt: bool,
     release: Option<(Point, SimInstant)>,
+    // Keep the original wait bound even when a newer frame replaces the drop geometry.
+    first_frame_at: Option<SimInstant>,
     frame: Option<(Rect, SimInstant)>,
 }
 
@@ -1229,8 +1231,8 @@ impl DaemonBrain {
 
         if self
             .mac_move
-            .and_then(|m| m.frame)
-            .is_some_and(|(_, at)| self.now.0.saturating_sub(at.0) > CLICK_INTENT_GRACE_US)
+            .and_then(|m| m.first_frame_at)
+            .is_some_and(|at| self.now.0.saturating_sub(at.0) > CLICK_INTENT_GRACE_US)
         {
             self.flush_mac_frame();
             self.mac_move = None;
@@ -2550,6 +2552,7 @@ impl DaemonBrain {
             alt,
             generation: self.tx_gen,
             release: None,
+            first_frame_at: None,
             frame: None,
         })
     }
@@ -2603,14 +2606,14 @@ impl DaemonBrain {
             }
             return false;
         }
+        // Lane 1 may deliver a late release before the next deadline sweep.
+        let first = *m.first_frame_at.get_or_insert(at);
+        if self.now.0.saturating_sub(first.0) > CLICK_INTENT_GRACE_US {
+            self.mac_move = None;
+            self.option_press = None;
+            return false;
+        }
         let Some((point, up)) = m.release else {
-            // AX may beat the global AppKit release callback. Bound the wait even if it is lost.
-            if m.frame
-                .is_some_and(|(_, first)| at.0.saturating_sub(first.0) > CLICK_INTENT_GRACE_US)
-            {
-                self.mac_move = None;
-                return false;
-            }
             m.frame = Some((rect, at));
             self.mac_move = Some(m);
             return true;

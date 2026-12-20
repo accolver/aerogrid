@@ -386,6 +386,77 @@ fn settle_macos_tiles(h: &mut L4Harness) {
 }
 
 #[test]
+fn macos_titlebar_missing_release_has_a_fixed_deadline() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::MacOs, false);
+    h.spawn_window(1, 111, "Target");
+    h.spawn_window(2, 222, "Source");
+    settle_macos_tiles(&mut h);
+    let handle = PlatformWindowHandle(2);
+    let wk = h
+        .brain
+        .world()
+        .window_by_handle(handle)
+        .unwrap_or_else(|| panic!("source"));
+    let at = h.clock.advance_ms(10);
+    h.brain.push_platform_event(PlatformEvent::WindowFocused {
+        handle: Some(handle),
+        explicit_user_click: true,
+        at,
+    });
+    h.brain.drain_all(at);
+    let press = |at| PlatformEvent::LeftMouseDown {
+        point: Point::new(990, 10),
+        alt: true,
+        at,
+    };
+    let frame = |x, at| PlatformEvent::WindowGeometryObserved {
+        handle,
+        rect: Rect::new(x, 0, 960, 1080),
+        left_mouse_down: false,
+        at,
+    };
+    let at = h.clock.advance_ms(10);
+    h.brain.push_platform_event(press(at));
+    h.brain.drain_all(at);
+    for x in [800, 700, 600] {
+        let at = h.clock.advance_ms(100);
+        h.brain.push_platform_event(frame(x, at));
+        h.brain.drain_all(at);
+        assert!(h.brain.has_pending_deadlines());
+    }
+    h.brain.drain_all(h.clock.advance_ms(51));
+    assert!(
+        !h.brain.has_pending_deadlines(),
+        "AX frames extended the wait"
+    );
+    assert!(matches!(
+        h.brain.world().windows()[wk].placement(),
+        aero_core::WindowPlacement::Tiling { .. }
+    ));
+
+    settle_macos_tiles(&mut h);
+    let at = h.clock.advance_ms(10);
+    h.brain.push_platform_event(press(at));
+    h.brain.drain_all(at);
+    for x in [300, 100] {
+        let at = h.clock.advance_ms(50);
+        h.brain.push_platform_event(frame(x, at));
+        h.brain.drain_all(at);
+    }
+    let at = h.clock.advance_ms(10);
+    h.brain.push_platform_event(PlatformEvent::LeftMouseUp {
+        point: Point::new(130, 10),
+        at,
+    });
+    h.brain.drain_all(at);
+    h.brain.world().assert_invariants(true, true);
+    assert_eq!(
+        h.brain.world().windows()[wk].floating_rect,
+        Some(Rect::new(100, 0, 960, 1080))
+    );
+}
+
+#[test]
 fn macos_titlebar_release_only_ax_motion() {
     for (alt, frame_first, delay, drift, accepted, cancel) in [
         (false, false, 12, 0, true, false),
