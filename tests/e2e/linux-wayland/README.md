@@ -213,6 +213,22 @@ This directory provides reproducible headless verification for `aero-backend-lin
    moving either output. Two fresh observations per state must agree on
    priority, stable IDs, focus and exact GTK frames.
 
+   **Per-monitor gaps (#263), private KWin 6.3.6 evidence.** In a scratch copy
+   of the `equal` case, replace `outer.right = 8` in `desktop.py` with
+   `outer.right = [{ monitor.main = 8 }, 625]`. In `kwin_occupied.py` after
+   the first `move(2)`, keep both GTK windows on their outputs. Sample the
+   observer's frames by original UUID, then use the verified private socket
+   via `doctor(work, "output.Virtual-1.priority.1", "output.Virtual-0.priority.2")`
+   and sample again. Require fresh increasing observer sequences, unchanged
+   1280×800 1× output geometry, both windows unminimized and agreement
+   between QML order and `list-monitors --format '%{monitor-name}|%{monitor-is-main}'`.
+   Stop before the ordinary equal-width assertions. With `1442cc0` both
+   widths stayed 1264 in both states. With `7c16733` the observed frames
+   were `(8,8,1264,784)` and `(1288,8,647,784)` before reversal, then
+   `(8,8,647,784)` and `(1288,8,1264,784)` after. All 30 samples per state
+   agreed in each run. This checks native frames independently of the
+   `per_monitor_gaps_follow_primary_changes_without_moving_outputs` dispatch test.
+
    The Debian KDE job runs both occupied-output cases (#242, #28) after
    priority, each in a fresh private KWin 6.3.6 session with its own D-Bus
    and verified Wayland socket. The 20-minute job budget includes both

@@ -22,31 +22,63 @@ use aero_core::{
 };
 use aero_platform::{MonitorInfo, Point};
 
+fn resolve_gaps(
+    config: &SynthesizedConfig,
+    monitors: &[MonitorInfo],
+) -> (GapConfig, Vec<GapConfig>) {
+    let resolve = |mon: &MonitorInfo, monitors: &[MonitorInfo]| GapConfig {
+        inner_horizontal: config
+            .gaps
+            .inner_horizontal
+            .resolve_for_monitor(mon, monitors),
+        inner_vertical: config
+            .gaps
+            .inner_vertical
+            .resolve_for_monitor(mon, monitors),
+        outer_left: config.gaps.outer_left.resolve_for_monitor(mon, monitors),
+        outer_right: config.gaps.outer_right.resolve_for_monitor(mon, monitors),
+        outer_top: config.gaps.outer_top.resolve_for_monitor(mon, monitors),
+        outer_bottom: config.gaps.outer_bottom.resolve_for_monitor(mon, monitors),
+    };
+    match monitors {
+        [] => return (GapConfig::default(), Vec::new()),
+        [only] => return (resolve(only, monitors), Vec::new()),
+        _ => {}
+    }
+
+    // Wayland screen order need not be spatial. Keep the permutation local:
+    // CLI and workspace assignments still index the original snapshot.
+    let mut order: Vec<_> = (0..monitors.len()).collect();
+    order.sort_by_key(|&i| {
+        let m = &monitors[i];
+        (m.rect.x, m.rect.y, &m.id)
+    });
+    let spatial: Vec<_> = order
+        .iter()
+        .map(|&i| {
+            // The resolver compares IDs, but real IDs may be absent or duplicated.
+            // Use snapshot identity only after tie-breaking on the original ID.
+            let mut m = monitors[i].clone();
+            m.id = i.to_string();
+            m
+        })
+        .collect();
+    let mut gaps = vec![GapConfig::default(); monitors.len()];
+    for (index, mon) in order.into_iter().zip(&spatial) {
+        gaps[index] = resolve(mon, &spatial);
+    }
+    let first = gaps[0];
+    if gaps.iter().all(|&g| g == first) {
+        (first, Vec::new())
+    } else {
+        (GapConfig::default(), gaps)
+    }
+}
+
 /// Converts a synthesized config into [`CoreSettings`] for the current monitor topology.
 #[must_use]
 pub fn build_core_settings(config: &SynthesizedConfig, monitors: &[MonitorInfo]) -> CoreSettings {
-    let primary = monitors
-        .iter()
-        .find(|m| m.is_primary)
-        .or_else(|| monitors.first());
-    let gaps = if let Some(mon) = primary {
-        GapConfig {
-            inner_horizontal: config
-                .gaps
-                .inner_horizontal
-                .resolve_for_monitor(mon, monitors),
-            inner_vertical: config
-                .gaps
-                .inner_vertical
-                .resolve_for_monitor(mon, monitors),
-            outer_left: config.gaps.outer_left.resolve_for_monitor(mon, monitors),
-            outer_right: config.gaps.outer_right.resolve_for_monitor(mon, monitors),
-            outer_top: config.gaps.outer_top.resolve_for_monitor(mon, monitors),
-            outer_bottom: config.gaps.outer_bottom.resolve_for_monitor(mon, monitors),
-        }
-    } else {
-        GapConfig::default()
-    };
+    let (gaps, monitor_gaps) = resolve_gaps(config, monitors);
 
     let mut force_assigned = BTreeMap::new();
     for (ws_name, descs) in &config.workspace_to_monitor_force_assignment {
@@ -75,6 +107,7 @@ pub fn build_core_settings(config: &SynthesizedConfig, monitors: &[MonitorInfo])
         },
         accordion_padding: config.accordion_padding,
         gaps,
+        monitor_gaps,
         persistent_workspaces: config.persistent_workspaces.clone(),
         force_assigned_workspaces: force_assigned,
     }
