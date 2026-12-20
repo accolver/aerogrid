@@ -273,6 +273,21 @@ atomic and can miss brief changes. `pair` covers membership, lifetimes, frames a
 separate flags. No title or token is printed. A transient match cannot
 replace four consecutive valid samples or the subsequent neighbor checks.
 
+Opt in to `document lifecycle` with `browser.py chromium … --merge-source direct`
+or `browser_independent.py /opt/google/chrome/chrome direct`. Both use the
+same launch path. Only Chrome A gets `--enable-logging=stderr`; other modes
+(including `direct-short`) and B keep their normal controls. At teardown the
+harness extracts only tagged `[original|merge, event, ms]` records from a
+private 256 KiB memory file. It never prints raw stderr. Each document emits
+up to 24 observations: start, visibility, focus, first and second animation
+frame callbacks, and pagehide. Milliseconds are relative to **each document**
+(`performance.now()` resets on each merge load), not to the click.
+
+`sampled` means some records matched; `unavailable` means none matched.
+`capped` means the byte limit or 64-record report limit was reached. Missing
+events are unknown in every case. Frame callbacks cannot establish native
+tab-strip readiness, Chrome's internal hit target or click delivery.
+
 ## Separate merge-back cycle (#29)
 
 For each cycle, an XTEST `m` on A opens a sibling local file in a new tab.
