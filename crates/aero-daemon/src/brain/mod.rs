@@ -201,6 +201,7 @@ pub(super) struct GnomePointerOrigin {
 /// Outbound plan queued for async Tokio `PlanCoordinator::execute_packet_async`.
 #[derive(Debug, Clone)]
 pub struct DispatchedPlanPacket {
+    pub(crate) x11_retry: bool,
     pub(crate) gnome_epoch: Option<u64>,
     /// Distinguish pre-Hello GNOME from backends without stream epochs.
     pub(crate) requires_gnome_hello: bool,
@@ -439,6 +440,7 @@ pub(super) enum BgRpcKind {
 
 #[derive(Default)]
 struct X11Handoffs {
+    interrupted_hides: bool,
     activations: BTreeMap<WindowId, [u32; 4]>,
     deferred: BTreeSet<WindowId>,
     retirements: VecDeque<X11Retirement>,
@@ -898,6 +900,21 @@ impl DaemonBrain {
 
     fn async_gnome(&self) -> bool {
         self.profile == TargetProfile::LinuxGnome && !self.sync_plan_execution
+    }
+
+    // An empty layout diff cannot revoke a packet already waiting on disk.
+    // Keep pending ownership and per-window budgets for the next live solve.
+    fn fence_x11_hides(&mut self) {
+        if self.profile != TargetProfile::LinuxX11 || self.sync_plan_execution {
+            return;
+        }
+        if let Some(handles) = self.plan_hidden_handles.remove(&self.plan_id) {
+            self.plan_id = self.plan_id.saturating_add(1);
+            self.coordinator.mark_latest_plan_id(self.plan_id);
+            self.x11_handoffs.interrupted_hides |= handles
+                .iter()
+                .any(|h| self.pending_x11_hides.contains_key(h));
+        }
     }
 
     fn gnome_retry_frozen(&self) -> bool {
@@ -1717,6 +1734,9 @@ impl DaemonBrain {
             self.world.unlock_and_prune_dead_tombstones(&live);
             self.lock_frozen_handles.clear();
             self.unlock_prune_deadline = None;
+            if self.x11_handoffs.interrupted_hides {
+                self.emit_layout_plan();
+            }
         }
     }
 
@@ -2091,6 +2111,7 @@ impl DaemonBrain {
 
     fn handle_session_locked(&mut self, at: SimInstant) {
         self.advance_now(at);
+        self.fence_x11_hides();
         self.gnome_retries.locked = self.async_gnome();
         if self.gnome_retries.locked {
             self.unlock_prune_deadline = None;
@@ -2861,6 +2882,11 @@ impl DaemonBrain {
 
     fn handle_window_destroyed(&mut self, handle: PlatformWindowHandle) {
         if self.profile == TargetProfile::LinuxX11 {
+            if self.pending_x11_hides.contains_key(&handle)
+                && self.handle_last_plan_id.get(&handle) == Some(&self.plan_id)
+            {
+                self.fence_x11_hides();
+            }
             if let Some(wk) = self.world.window_by_handle(handle) {
                 let id = self.world.windows()[wk].id;
                 self.cancel_x11_activation(id);
@@ -5762,6 +5788,14 @@ impl DaemonBrain {
         if !self.enabled || (self.async_gnome() && self.gnome_retry_frozen()) {
             return;
         }
+        if self.profile == TargetProfile::LinuxX11
+            && !self.sync_plan_execution
+            && self.world.is_lock_frozen()
+        {
+            return;
+        }
+        let interrupted = std::mem::take(&mut self.x11_handoffs.interrupted_hides);
+        let retry_hide = retry_hide || interrupted;
         self.world.refresh_model();
         self.update_prev_live_focus();
         self.tx_gen = self.tx_gen.saturating_add(1);
@@ -6477,6 +6511,8 @@ impl DaemonBrain {
         if self.enabled && self.async_gnome() && self.gnome_retry_frozen() {
             return;
         }
+        self.fence_x11_hides();
+        self.x11_handoffs.interrupted_hides = false;
         self.x11_handoffs.activations.clear();
         self.x11_handoffs.deferred.clear();
         self.x11_handoffs.blocked_hides.clear();
@@ -6783,6 +6819,12 @@ impl DaemonBrain {
             self.pending_coordinator_ops
                 .push_back(PendingCoordinatorOp::ExecutePlan(Box::new(
                     DispatchedPlanPacket {
+                        x11_retry: self.profile == TargetProfile::LinuxX11
+                            && !plan.hides.is_empty()
+                            && plan
+                                .hides
+                                .iter()
+                                .all(|op| self.x11_wal_retries.contains_key(&op.handle)),
                         gnome_epoch: self.gnome_retries.epoch,
                         requires_gnome_hello: self.async_gnome(),
                         restore_only: !self.enabled,

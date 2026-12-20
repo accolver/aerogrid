@@ -253,6 +253,7 @@ pub fn is_linux_pid_alive(pid: u32) -> bool {
 /// Passive phase-one disk milestones. A skipped write has no rename timestamps.
 #[derive(Debug, Default)]
 pub struct WalPublication {
+    pub(crate) reused: OnceLock<bool>,
     pub(crate) locked: OnceLock<Instant>,
     pub(crate) rename: OnceLock<Instant>,
     pub(crate) result: OnceLock<(Instant, bool)>,
@@ -270,8 +271,54 @@ pub trait WalWriter: Send + Sync {
         self.write_wal(doc)
     }
 
+    /// Fresh phase-one authorization for an X11 retry. Writers without
+    /// serialized readback support must publish normally.
+    fn write_x11_retry(&self, doc: &WalDocument, trace: Option<&WalPublication>) -> io::Result<()> {
+        if let Some(t) = trace {
+            let _ = t.reused.set(false);
+            self.write_observed(doc, t)
+        } else {
+            self.write_wal(doc)
+        }
+    }
+
     /// Phase-2 non-blocking follow-up prune AFTER Stage A shows succeed.
     fn prune_wal(&self, doc: &WalDocument) -> io::Result<()>;
+}
+
+#[derive(Debug)]
+struct PublicationState {
+    // A retry can advance the ordering fence without changing the shutdown image.
+    logical_seq: u64,
+    physical_seq: u64,
+    #[cfg(unix)]
+    physical_stamp: Option<(u64, String)>,
+}
+
+impl PublicationState {
+    #[cfg(unix)]
+    fn covers(&self, path: &Path, doc: &WalDocument) -> bool {
+        let Some((time, seal)) = &self.physical_stamp else {
+            return false;
+        };
+        // Reconstruct the exact canonical image, varying only sequence and time.
+        // Check its seal before reading; a different snapshot needs a real write.
+        let mut payload = doc.payload.clone();
+        payload.wal_seq = self.physical_seq;
+        payload.updated_at_ms = *time;
+        let Ok(expected) = WalDocument::seal(payload) else {
+            return false;
+        };
+        if expected.blake3_hex != *seal {
+            return false;
+        }
+        let Ok(bytes) = serde_json::to_vec(&expected) else {
+            return false;
+        };
+        u64::try_from(bytes.len()).is_ok_and(|n| n <= MAX_WAL_FILE_BYTES)
+            && aero_ipc::unix_sec::read_private_file_0600_bounded(path, bytes.len())
+                .is_ok_and(|actual| actual == bytes)
+    }
 }
 
 /// Real page-cache atomic WAL writer (`O_CREAT | O_EXCL` `0600` temp file + atomic `rename`,
@@ -283,7 +330,7 @@ pub trait WalWriter: Send + Sync {
 pub struct DiskWalWriter {
     path: PathBuf,
     temp_seq: AtomicU64,
-    last_written_seq: Mutex<Option<u64>>,
+    publication: Mutex<Option<PublicationState>>,
     #[cfg(all(target_os = "linux", debug_assertions))]
     sample_scheduler: bool,
     #[cfg(target_os = "linux")]
@@ -315,7 +362,12 @@ impl DiskWalWriter {
         Self {
             path,
             temp_seq: AtomicU64::new(1),
-            last_written_seq: Mutex::new(Some(0)),
+            publication: Mutex::new(Some(PublicationState {
+                logical_seq: 0,
+                physical_seq: 0,
+                #[cfg(unix)]
+                physical_stamp: None,
+            })),
             #[cfg(all(target_os = "linux", debug_assertions))]
             sample_scheduler: false,
             #[cfg(target_os = "linux")]
@@ -351,10 +403,10 @@ impl DiskWalWriter {
             gate.finishing.notify_one();
         }
         let mut guard = self
-            .last_written_seq
+            .publication
             .lock()
             .map_err(|_| io::Error::other("WAL write lock poisoned"))?;
-        Ok(guard.take())
+        Ok(guard.take().map(|state| state.physical_seq))
     }
 
     /// Stop admitting Wayland publications without waiting for disk I/O.
@@ -413,11 +465,12 @@ impl DiskWalWriter {
         Ok(())
     }
 
-    fn write_atomic(&self, doc: &WalDocument) -> io::Result<()> {
-        self.publish(doc, None)
-    }
-
-    fn publish(&self, doc: &WalDocument, trace: Option<&WalPublication>) -> io::Result<()> {
+    fn publish(
+        &self,
+        doc: &WalDocument,
+        trace: Option<&WalPublication>,
+        retry: bool,
+    ) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         if self.closing.load(Ordering::Acquire) {
             return Err(io::Error::other("WAL writer closed"));
@@ -425,7 +478,7 @@ impl DiskWalWriter {
         #[cfg(all(test, target_os = "linux"))]
         self.pause_write(WritePoint::BeforeLock)?;
         let mut seq_guard = self
-            .last_written_seq
+            .publication
             .lock()
             .map_err(|_| io::Error::other("WAL write lock poisoned"))?;
         if let Some(t) = trace {
@@ -440,12 +493,41 @@ impl DiskWalWriter {
         let last = seq_guard
             .as_mut()
             .ok_or_else(|| io::Error::other("WAL writer closed"))?;
-        if doc.payload.wal_seq < *last {
+        if doc.payload.wal_seq < last.logical_seq {
             // A successful phase 1 authorizes hiding; a successful phase 2
             // releases recovery. Neither is true for a skipped publication.
             return Err(io::Error::other("superseded WAL sequence"));
         }
 
+        if retry {
+            doc.verify().map_err(io::Error::other)?;
+            #[cfg(unix)]
+            if last.covers(&self.path, doc) {
+                #[cfg(target_os = "linux")]
+                if self.closing.load(Ordering::Acquire) {
+                    return Err(io::Error::other("WAL writer closed"));
+                }
+                last.logical_seq = doc.payload.wal_seq;
+                if let Some(t) = trace {
+                    let _ = t.reused.set(true);
+                }
+                return Ok(());
+            }
+            if let Some(t) = trace {
+                let _ = t.reused.set(false);
+            }
+        }
+        self.write_atomic(doc, trace)?;
+        last.logical_seq = doc.payload.wal_seq;
+        last.physical_seq = doc.payload.wal_seq;
+        #[cfg(unix)]
+        {
+            last.physical_stamp = Some((doc.payload.updated_at_ms, doc.blake3_hex.clone()));
+        }
+        Ok(())
+    }
+
+    fn write_atomic(&self, doc: &WalDocument, trace: Option<&WalPublication>) -> io::Result<()> {
         let Some(parent) = self.path.parent() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -511,22 +593,25 @@ impl DiskWalWriter {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        *last = doc.payload.wal_seq;
         Ok(())
     }
 }
 
 impl WalWriter for DiskWalWriter {
     fn write_wal(&self, doc: &WalDocument) -> io::Result<()> {
-        self.write_atomic(doc)
+        self.publish(doc, None, false)
     }
 
     fn write_observed(&self, doc: &WalDocument, trace: &WalPublication) -> io::Result<()> {
-        self.publish(doc, Some(trace))
+        self.publish(doc, Some(trace), false)
+    }
+
+    fn write_x11_retry(&self, doc: &WalDocument, trace: Option<&WalPublication>) -> io::Result<()> {
+        self.publish(doc, trace, true)
     }
 
     fn prune_wal(&self, doc: &WalDocument) -> io::Result<()> {
-        self.write_atomic(doc)
+        self.publish(doc, None, false)
     }
 }
 
@@ -672,13 +757,16 @@ impl WalWriter for FaultWalWriter {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod retry_tests;
+
 #[cfg(test)]
 mod tests {
     use aero_platform::{HideMethod, PlatformWindowHandle, Point};
 
     use super::*;
 
-    fn sample_payload(seq: u64) -> WalPayload {
+    pub(super) fn sample_payload(seq: u64) -> WalPayload {
         WalPayload {
             schema_version: WAL_SCHEMA_VERSION,
             daemon_pid: 4242,
@@ -1001,7 +1089,7 @@ mod tests {
         disk.write_wal(&WalDocument::seal(sample_payload(1))?)?;
         let original = fs::read(disk.path())?;
         let _ = std::panic::catch_unwind(|| {
-            let _guard = disk.last_written_seq.lock();
+            let _guard = disk.publication.lock();
             panic!("interrupted writer");
         });
         assert!(

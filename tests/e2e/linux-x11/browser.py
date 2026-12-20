@@ -495,7 +495,7 @@ SCHED = (
     rf"(?:switches=unavailable|voluntary={NUMBER} involuntary={NUMBER}))"
 )
 TIMING = (
-    rf"x11_wal_us: plan={NUMBER} seq={NUMBER} in_first32={BOOL} queue={STAMP} "
+    rf"x11_wal_us: plan={NUMBER} seq={NUMBER} in_first32={BOOL}(?: reused={BOOL})? queue={STAMP} "
     rf"locked={STAMP} rename={STAMP} renamed={attempt_result(BOOL)} returned={WRITER} "
     rf"wait={STAMP} verdict={VERDICT} hide_dispatch={STAMP}(?:{SCHED})?"
 )

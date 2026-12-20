@@ -1074,6 +1074,7 @@ impl PlanCoordinator {
         now_ms: u64,
     ) -> Vec<ApplyOutcome> {
         self.execute_packet_async(crate::DispatchedPlanPacket {
+            x11_retry: false,
             gnome_epoch: None,
             requires_gnome_hello: false,
             restore_only: false,
@@ -1344,8 +1345,15 @@ impl PlanCoordinator {
         let staged_dispatch =
             self.classify_dispatch(loaded_dispatch, &plan, gnome, packet.restore_only);
         let wal_cancelled = Arc::new(AtomicBool::new(false));
-        let mut wal_future = (has_hides && !gnome)
-            .then(|| self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled)));
+        let mut wal_future = (has_hides && !gnome).then(|| {
+            self.start_wal(
+                &plan,
+                &monitors,
+                now_ms,
+                Arc::clone(&wal_cancelled),
+                packet.x11_retry,
+            )
+        });
         if has_shows
             && !self.dispatch_stage_a(
                 &mut plan,
@@ -1360,7 +1368,8 @@ impl PlanCoordinator {
         }
         self.observe_show_return(wal_future.as_ref(), plan.plan_id, has_shows);
         if has_hides && gnome {
-            wal_future = Some(self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled)));
+            wal_future =
+                Some(self.start_wal(&plan, &monitors, now_ms, Arc::clone(&wal_cancelled), false));
         }
         if has_shows
             && has_hides
@@ -1506,6 +1515,7 @@ impl PlanCoordinator {
         monitors: &[WalMonitorEntry],
         now_ms: u64,
         cancelled: Arc<AtomicBool>,
+        x11_retry: bool,
     ) -> WalJob {
         let doc =
             self.prepare_wal_doc_with_hides(plan.wal_seq, &plan.recovery_entries, monitors, now_ms);
@@ -1536,12 +1546,15 @@ impl PlanCoordinator {
                 finish("cancelled");
                 return Err("WAL commit cancelled after timeout".to_owned());
             }
+            // A measured publication must still time a physical write, never a readback.
             let written = if let Some(s) = &physical {
                 let start = Instant::now();
                 let result = wal.write_wal(&doc);
                 let ns = start.elapsed().as_nanos();
                 s.complete(if result.is_ok() { "ok" } else { "write_error" }, Some(ns));
                 result
+            } else if x11_retry {
+                wal.write_x11_retry(&doc, worker.as_ref().map(|t| &t.disk))
             } else if let Some(t) = &worker {
                 wal.write_observed(&doc, &t.disk)
             } else {
