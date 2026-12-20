@@ -158,10 +158,13 @@ This directory provides reproducible headless verification for `aero-backend-lin
    moving either output. Two fresh observations per state must agree on
    priority, stable IDs, focus and exact GTK frames.
 
-   The occupied-output cases (#242, #28) require the same private KWin
-   6.3.6 setup. `equal` moves the unfocused GTK tile to a 1× secondary
-   and back. `1` repeats the round trip at 2×, reoccupies that output,
-   then disables it. Only the displaced tile may be minimized and journaled.
+   The Debian KDE job runs both occupied-output cases (#242, #28) after
+   priority, each in a fresh private KWin 6.3.6 session with its own D-Bus
+   and verified Wayland socket. The 20-minute job budget includes both
+   builds and six individually bounded sessions. `equal` moves the unfocused
+   GTK tile to a 1× secondary and back. `1` repeats the round trip at 2×,
+   reoccupies that output, then disables it. Only the displaced tile may
+   be minimized and journaled.
    With the daemon killed and the output still disabled, both windows must
    be reachable with their original flags. Re-enabling the output must
    preserve reachability and the stationary control's exact frame.
