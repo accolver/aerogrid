@@ -107,6 +107,16 @@ This directory provides reproducible headless verification for `aero-backend-lin
    before any CLI probe. This demonstrates a failure mechanism, not the hosted cause
    (#92). A late write after timeout can also publish entries without a hide.
 
+   For GTK gestures (#139), `gesture.expected` identifies the pending native
+   window, aim point and command serial before button-down. `gesture.probes`
+   keeps the last eight distinct observer ticks read while aiming, including
+   stale serials and ticks without two distinct fixture IDs (`fixture_valid`
+   is false). Compare the reactive `hit` and raw window `owner` with
+   `target`, which also requires normal Shell mode and a hidden overview.
+   `native.input` is a separate pre-query sample. Never infer the failed
+   pick from `frames.json` after cleanup. Replay the diagnostic checks with
+   `python3 -B tests/e2e/test_gnome_failure.py`.
+
 4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):
    ```bash
    cargo build --locked --bin aerospaced --bin aerospace

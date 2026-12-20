@@ -20,7 +20,7 @@ class MidShowEvidence(unittest.TestCase):
             last = dict(seq=45, windows=[window, dict(window, id=18, pid=92)],
                         midShow=dict(cut, unrelated="private"))
             (work / "frames.json").write_text(json.dumps(dict(seq=46, windows=[])))
-            save_gnome_failure(work, "/bin/false", 91, 42, {}, last)
+            save_gnome_failure(work, "/bin/false", 91, 42, {}, last_mid_show=last)
             raw = (work / "failure.json").read_text()
             self.assertNotIn("private", raw)
             saved = json.loads(raw)

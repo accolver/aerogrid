@@ -3,7 +3,44 @@
 import json
 
 
-def gestures(work, before, snapshot, query, children, wait, set_bridge):
+def safe_integer(value):
+    return type(value) is int and -(2**53) < value < 2**53
+
+
+def input_summary(state):
+    """Keep only bounded scalar evidence from the independent observer."""
+    if not isinstance(state, dict):
+        return "unreadable"
+    result = {}
+    for key in ("serial", "x", "y", "mode", "owner", "target"):
+        value = state.get(key)
+        if safe_integer(value):
+            result[key] = value
+        elif key in ("owner", "target") and key in state and value is None:
+            result[key] = None
+    for key in ("alt", "down", "hit", "normal", "overview"):
+        if type(state.get(key)) is bool:
+            result[key] = state[key]
+    if isinstance(state.get("events"), list):
+        result["event_count"] = len(state["events"])
+    return result
+
+
+def record_probe(trace, data, fixture_valid):
+    """Retain distinct observer ticks even if fixture or serial checks reject them."""
+    seq = data.get("seq")
+    probes = trace["probes"]
+    if not safe_integer(seq) or seq < 0 or (probes and probes[-1]["seq"] == seq):
+        return
+    summary = input_summary(data.get("input"))
+    probe = {"seq": seq, "fixture_valid": fixture_valid}
+    if isinstance(summary, dict):
+        probe.update(summary)
+    probes.append(probe)
+    del probes[:-8]
+
+
+def gestures(work, before, snapshot, query, children, wait, set_bridge, trace):
     serial = 0
     left, right = sorted(before["windows"], key=lambda w: w["frame"])
     a, b = left["id"], right["id"]
@@ -22,6 +59,9 @@ def gestures(work, before, snapshot, query, children, wait, set_bridge):
     def send(action, test, **params):
         nonlocal serial
         serial += 1
+        if trace:
+            trace["expected"]["serial"] = serial
+            trace["waiting_for"] = action
         path = work / "pending-input"
         path.write_text(json.dumps(dict(action=action, serial=serial, **params)))
         path.rename(work / "input.json")
@@ -59,10 +99,14 @@ def gestures(work, before, snapshot, query, children, wait, set_bridge):
         x, y, w, h = start
         x += w + 2 if resize else w // 2
         y += h // 2 if resize else 20
+        expected = {k: v for k, v in (("id", handle), ("x", x), ("y", y)) if safe_integer(v)}
+        trace.update(expected=expected, probes=[], mode=mode)
         motion(x, y)
         if modified:
             alt(True)
+        trace["waiting_for"] = "target"
         observe("GTK surface under pointer", lambda d: d["input"].get("target") == handle)
+        trace.clear()
         button(True)
         if not resize:
             motion(x + 32, y + 10)
