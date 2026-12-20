@@ -3421,6 +3421,10 @@ async fn gnome_unobserved_transport() -> Result<(), Box<dyn std::error::Error>> 
     peer.write
         .write_all(format!("{}\n", serde_json::to_string(&reply)?).as_bytes())
         .await?;
+    assert!(matches!(
+        tokio::time::timeout(wait, peer.events.recv()).await?,
+        Some(PlatformEvent::GnomeFrameApplied { handle: PlatformWindowHandle(200), tx_gen, epoch: 1, .. }) if tx_gen == op.tx_gen
+    ));
     let event = tokio::time::timeout(wait, peer.events.recv())
         .await?
         .ok_or("no expiry")?;
