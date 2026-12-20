@@ -60,7 +60,18 @@ def invoke(owner, path, action):
         raise RuntimeError("unexpected invokeShortcut reply")
 
 
-def crash_recovery(work, manager, args, wait, children, connected, query, snapshot, cli, before):
+def replacement_wal(journal, daemon_pid, fixture_pid, handles):
+    entries = journal["entries"]
+    return (type(journal["daemon_pid"]) is int and journal["daemon_pid"] == daemon_pid
+            and len(handles) == 2 and len(entries) == 2
+            and all(type(e["handle"]) is int and type(e["pid"]) is int
+                    and e["pid"] == fixture_pid and e["hide_method"] == "WaylandMinimize"
+                    for e in entries)
+            and {e["handle"] for e in entries} == handles)
+
+
+def crash_recovery(work, manager, args, wait, children, connected, query, snapshot,
+                   cli, before, adopted, fixture_pid):
     owner, _, action = registered(work)
     manager.kill()
     if manager.wait(timeout=5) != -9:
@@ -76,13 +87,13 @@ def crash_recovery(work, manager, args, wait, children, connected, query, snapsh
     wait("SIGKILL released Ctrl+Alt+Shift+9 before restart", released, children, 12)
     originals = {w["id"]: (w["frame"], w["flags"]) for w in before["windows"]}
 
-    def visible():
-        data = snapshot()
+    def visible(data):
         return (data and data["instance"] == before["instance"] and len(data["windows"]) == 2
+                and {w["id"] for w in data["windows"]} == originals.keys()
                 and all(not w["minimized"] and (w["frame"], w["flags"]) == originals[w["id"]]
                         for w in data["windows"]) and data)
 
-    wait("both clients restored after daemon death", visible, children)
+    wait("both clients restored after daemon death", lambda: visible(snapshot()), children)
     replacement = subprocess.Popen(args)
     children.append(replacement)
     wait("replacement daemon connected", connected, children)
@@ -92,8 +103,13 @@ def crash_recovery(work, manager, args, wait, children, connected, query, snapsh
         raise RuntimeError("replacement reused the crashed connection's action")
     if query("list-workspaces", "--focused", "--format", "%{workspace}") != "1":
         raise RuntimeError("replacement did not start on workspace 1")
-    shown = wait("replacement exact visible frames and focus", lambda: (
-        (data := visible()) and sum(w["focused"] for w in data["windows"]) == 1 and data), children)
+    # The replacement backend can allocate different opaque handles for the same UUIDs.
+    def readopted():
+        data = visible(adopted())
+        return data if data and sum(w["focused"] for w in data["windows"]) == 1 else None
+
+    shown = wait("replacement exact visible frames, handles and focus", readopted, children)
+    handles = {w["handle"] for w in shown["windows"]}
     events = work / "replacement.jsonl"
     with events.open("w") as out:
         children.append(subprocess.Popen([cli, "subscribe", "focused-workspace-changed",
@@ -110,11 +126,11 @@ def crash_recovery(work, manager, args, wait, children, connected, query, snapsh
             {"event": "binding-triggered", "mode": "main", "binding": "alt-ctrl-shift-9"},
             {"event": "focused-workspace-changed", "prevWorkspace": "1", "workspace": "2"},
         ] and data and data["instance"] == shown["instance"] and data["seq"] > shown["seq"]
+            and {w["id"] for w in data["windows"]} == originals.keys()
             and len(data["windows"]) == 2 and all(w["minimized"] and not w["focused"]
                 and w["flags"] == [True] * 3 and w["frame"] == originals[w["id"]][0]
-                for w in data["windows"]) and journal["daemon_pid"] == replacement.pid
-            and len(journal["entries"]) == 2 and all(e["hide_method"] == "WaylandMinimize"
-                for e in journal["entries"])
+                for w in data["windows"])
+            and replacement_wal(journal, replacement.pid, fixture_pid, handles)
             and query("list-workspaces", "--focused", "--format", "%{workspace}") == "2")
 
     wait("replacement shortcut events, native hide and WAL", dispatched, children)

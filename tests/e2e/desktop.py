@@ -543,7 +543,8 @@ outer.bottom = 8
                 from kwin_shortcut import crash_recovery
                 close(subscriber)
                 children.remove(subscriber)
-                crash_recovery(work, manager, args, wait, children, connected, query, snapshot, cli, before)
+                crash_recovery(work, manager, args, wait, children, connected, query, snapshot,
+                               cli, before, adopted, fixture.pid)
                 return
         parked = wait("journal and native hide evidence for both windows", hidden, children)
         checkpoints["first_hide_seq"] = parked["seq"]
