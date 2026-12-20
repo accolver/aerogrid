@@ -247,7 +247,7 @@ def gnome_wal_snapshot(cli):
 
 
 def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None,
-                       *, timings=False, last_mid_show=None):
+                       *, timings=False, last_mid_show=None, wal=None):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
 
     from wayland_failure import checkpoint_summary, logical_summary
@@ -309,7 +309,7 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
         }
 
     def capture():
-        result = {"native": sample("frames.json", native), "journal": sample("recovery.json", journal)}
+        result = {"native": sample("frames.json", native), "journal": sample(wal or "recovery.json", journal)}
         if os.getenv("AEROGRID_GNOME_WAL_COLLISION") == "1":
             result["warning"] = sample("wal-warning.json", lambda data: {
                 "seq": int(data["seq"]),
@@ -371,6 +371,10 @@ def build_daemon_env(base_env, *, timings, probe=None, chords=False, kwin_servic
     env = {k: v for k, v in base_env.items() if not k.startswith("AEROGRID_")}
     env["AEROGRID_GNOME_WAL_TIMINGS"] = "1" if timings else "0"
     env["AEROGRID_X11_WAL_TIMINGS"] = "0"
+    if base_env.get("AEROGRID_GNOME_OPEN_SCHED") == "1":
+        if not timings or probe is not None:
+            raise RuntimeError("GNOME open sampling requires a traced debug session")
+        env["AEROGRID_GNOME_OPEN_SCHED"] = "1"
     if probe is not None:
         env.update(probe.env)
         if kwin_service:
@@ -429,6 +433,14 @@ def run(work, daemon, cli, fixture_cmd):
         outputs = VirtualOutputs(int(os.environ["AEROGRID_SHELL_PID"]))
         outputs.configure(False)
     wal = work / "recovery.json"
+    open_sched = os.getenv("AEROGRID_GNOME_OPEN_SCHED") == "1"
+    if os.getenv("AEROGRID_GNOME_STATE_WAL") == "1":
+        state = work.parent / "state"
+        if (not open_sched or mac or kde or os.getenv("AEROGRID_TOOLKIT") != "qt"
+                or os.getenv("XDG_STATE_HOME") != str(state) or state.resolve() != state
+                or state.stat().st_dev != work.stat().st_dev):
+            raise RuntimeError("expected the private Qt state directory on the runtime filesystem")
+        wal = state / "aerospace-rs" / "recovery.json"
     report = work / "frames.json"
     socket = os.environ["AEROSPACE_SOCKET"]
     cfg = work / "aerospace.toml"
@@ -947,6 +959,11 @@ def run(work, daemon, cli, fixture_cmd):
             switch("2")
             parked = wait("fresh journal and native re-hide", rehidden, children)
         (work / "hidden.json").write_text(json.dumps(parked))
+        if open_sched:
+            rows = gnome_wal_snapshot(cli)
+            if not rows:
+                raise RuntimeError("missing GNOME WAL open diagnostics")
+            print("GNOME WAL open diagnostics", *rows, sep="\n", flush=True)
         if mac:
             subprocess.run(["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"],
                            check=True, timeout=3)
@@ -1092,7 +1109,7 @@ def run(work, daemon, cli, fixture_cmd):
                     save_kwin_failure(work, cli, owners, daemon_pid, checkpoints, last_rehide_probe)
                 else:
                     save_gnome_failure(work, cli, owners, daemon_pid, checkpoints, gesture,
-                                       last_mid_show=last_mid_show, timings=timings)
+                                       last_mid_show=last_mid_show, timings=timings, wal=wal)
             except Exception as error:
                 print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
         raise

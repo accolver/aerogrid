@@ -144,6 +144,17 @@ if [[ $soak != 0 || ${AEROGRID_BUDGETS:-0} != 0 ]]; then
     fi
 fi
 collision=${AEROGRID_GNOME_WAL_COLLISION:-0}
+case "${AEROGRID_GNOME_OPEN_SCHED-0}:${AEROGRID_GNOME_STATE_WAL-0}" in
+    0:0) ;;
+    1:0|1:1)
+        [[ $1 == gnome && $fixture == qt_fixture.py && $soak == 0 && $collision == 0 &&
+           ${AEROGRID_GNOME_TRACE-1} != 0 && ${AEROGRID_BUDGETS:-0} == 0 &&
+           ${AEROGRID_MID_SHOW:-0} == 0 && ${AEROGRID_MIXED:-0} == 0 &&
+           ${AEROGRID_GESTURES:-0} == 0 && ${AEROGRID_MINIMIZE_REFRESH:-0} == 0 &&
+           ${AEROGRID_MODAL:-0} == 0 && ${AEROGRID_BLOCKED_RELOAD:-0} == 0 &&
+           ${AEROGRID_GNOME_RESTORE_FAILURE:-0} == 0 && ${AEROGRID_GNOME_TRAY_QUIT:-0} == 0 ]] || exit 2 ;;
+    *) exit 2 ;;
+esac
 [[ $collision == 0 || $collision == 1 ]] || exit 2
 [[ ${AEROGRID_GNOME_WAL_DELAY:-0} == 0 || ( $collision == 1 && $AEROGRID_GNOME_WAL_DELAY == 1 ) ]] || exit 2
 if [[ $collision == 1 ]]; then
