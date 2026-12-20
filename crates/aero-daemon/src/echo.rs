@@ -587,6 +587,7 @@ impl GeometryEchoFsm {
             ApplyOutcome::FocusApplied { .. }
             | ApplyOutcome::WindowGone { .. }
             | ApplyOutcome::AccessDenied { .. }
+            | ApplyOutcome::GnomeHideRejected { .. }
             | ApplyOutcome::WalFailed { .. } => GeometryOutcomeAction::None,
         }
     }
