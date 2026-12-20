@@ -4,6 +4,91 @@ import test from 'node:test';
 import {runInNewContext} from 'node:vm';
 import {toPlainRect} from '../../../bridges/gnome-shell/compat.js';
 
+test('Qt adoption separates requests, synchronous geometry and immediate replies from re-hide evidence', () => {
+    const source = readFileSync(new URL('../../../bridges/gnome-shell/extension.js', import.meta.url), 'utf8');
+    const shim = readFileSync(new URL('rehide-trace.js', import.meta.url), 'utf8');
+    const flush = readFileSync(new URL('flush-rehide-trace.js', import.meta.url), 'utf8');
+    const global = {get_pointer: () => [0, 0, 0], get_current_time: () => 1};
+    const Main = {sessionMode: {isLocked: false}};
+    const files = new Map();
+    const GLib = {
+        getenv: () => 'qt', get_monotonic_time: () => 42, get_user_runtime_dir: () => '/private',
+        build_filenamev: parts => parts.at(-1),
+        file_set_contents: (file, body) => files.set(file, JSON.parse(body)),
+    };
+    const Bridge = runInNewContext(
+        source.slice(source.indexOf('const BRIDGE_DBUS_PATH')).replace('export default ', '') +
+        '\n' + shim + '\nAeroGridGnomeBridge',
+        {Extension: class {}, global, Main, toPlainRect, GLib, safeUnmaximize() {},
+            Clutter: {ModifierType: {BUTTON1_MASK: 1}}});
+    const bridge = new Bridge();
+    const win = {
+        get_id: () => 17,
+        activate() {},
+        move_resize_frame() { bridge._emitGeometryObserved(this); },
+        get_frame_rect: () => ({x: 460, y: 48, width: 628, height: 752}),
+    };
+    Object.assign(bridge, {
+        _connection: {}, _trackedWindows: new Map([[17, {win}]]),
+        _hiddenByAerospace: new Set(), _pendingMinimizeOps: new Map(), _writeQueue: [],
+        _pinWindowToWorkspace0() {}, _rebuildTrayMenu() {},
+    });
+    bridge._handleDaemonMessage({type: 'UpdateTrayState', state: {
+        wal_warning: 'WAL commit failed (plan=11, wal_seq=6): private (os error 17)',
+    }});
+    bridge._handleDaemonMessage({type: 'ShowAndMove', ops: [{window_id: 17, tx_gen: 7,
+        target_rect: {x: -8, y: 40, width: 628, height: 752, title: 'private'}}]});
+    bridge._send({type: 'WindowFocused', window_id: 17});
+    const context = {global, Main, GLib, seq: 7};
+    runInNewContext(flush, context);
+    const sample = files.get('adoption-live.json');
+    assert.ok(sample, 'missing Qt adoption evidence');
+    assert.deepEqual(sample.events.map(e => [e.kind, e.order, e.tx, e.rect]), [
+        ['target', 1, 7, [-8, 40, 628, 752]],
+        ['geometry', 2, undefined, [460, 48, 628, 752]],
+        ['readback', 3, 7, [460, 48, 628, 752]],
+        ['focus-notify', 4, undefined, undefined],
+    ]);
+    assert.ok(sample.events.every(e => e.id === 17 && e.stream === 1));
+    assert.ok(!JSON.stringify(sample).includes('private'));
+    const save = GLib.file_set_contents;
+    GLib.file_set_contents = () => { throw new Error('private'); };
+    context.seq++;
+    runInNewContext(flush, context);
+    GLib.file_set_contents = save;
+    context.seq++;
+    runInNewContext(flush, context);
+    assert.equal(files.get('adoption-live.json').observerSeq, 9);
+    assert.equal(files.get('adoption-live.json').flushErrors, 1);
+    bridge._send({type: 'WindowCreated', window: {window_id: 21, title: 'private', frame: win.get_frame_rect()}});
+    bridge._send({type: 'WindowDestroyed', window_id: 21});
+    for (const id of [17, null])
+        bridge._handleDaemonMessage({type: 'HideAndFocus', hides: [], focus: {window_id: id, focus_gen: 2}});
+    bridge._send({type: 'WindowFocused', window_id: null});
+    bridge._send({type: 'FocusApplied', window_id: null, focus_gen: 'private'});
+    runInNewContext(flush, context);
+    const lifecycle = files.get('adoption-live.json');
+    assert.deepEqual(lifecycle.events.slice(4).map(e => [e.kind, e.id, e.focus]), [
+        ['created', 21, undefined], ['destroyed', 21, undefined],
+        ['focus', 17, 2], ['focus-attempt', 17, 2],
+        ['focus', undefined, 2], ['focus-attempt', undefined, 2],
+        ['focus-notify', undefined, undefined],
+    ]);
+    assert.ok(!JSON.stringify(lifecycle).includes('private'));
+    for (let i = 0; i < 100; i++)
+        bridge._emitGeometryObserved(win);
+    bridge._send({type: 'WindowGeometryObserved', window_id: 17, rect: {x: 'private'}});
+    runInNewContext(flush, context);
+    const full = files.get('adoption-live.json');
+    assert.equal(full.events.length, 64);
+    assert.equal(full.dropped, 47);
+    assert.equal(full.errors, 2);
+    assert.equal(full.bridgeOrder, files.get('rehide-live.json').order);
+    assert.ok(!JSON.stringify(full).includes('private'));
+    assert.equal(files.get('rehide-live.json').warning.warning, 'collision');
+    assert.equal(files.get('rehide-live.json').dropped, 0);
+});
+
 // Drive the installed-copy hooks through actual bridge handlers, including
 // synchronous Mutter notify between command receipt and immediate readback.
 test('GNOME re-hide evidence survives refresh, renewal, pressure and I/O errors', () => {
@@ -40,6 +125,7 @@ test('GNOME re-hide evidence survives refresh, renewal, pressure and I/O errors'
     bridge._handleDaemonMessage(hide);
     assert.equal(win.minimized, true);
     const trace = global.aeroGridRehide;
+    assert.equal(global.aeroGridAdoption, undefined);
     assert.ok(trace, 'missing bridge evidence');
     const events = trace.events;
     assert.deepEqual(Array.from(events, e => e.kind),
