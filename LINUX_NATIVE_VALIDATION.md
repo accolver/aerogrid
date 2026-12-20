@@ -4,6 +4,26 @@ Release status: **blocked**. See [Linux release gates](LINUX_TODO.md).
 All local desktops below are disposable. Never use these commands to replace
 an active user's WM. No physical display or session settings were changed.
 
+## Integrated Linux checks (2026-12-19 update)
+
+Local integration `80e0bf6` passed 49 release Xvfb tests, 162 Rust 1.85
+adversarial tests, four browser fixture tests and both KWin crash-journal
+scenarios. With 50 tiles across 15 GTK clients opened after connection,
+KWin preserved exact frames and focus over 100 measured switches each way.
+CLI p95 was 1.632/1.462 ms, peak private memory 10,208 KiB and idle CPU
+zero ticks over 60 seconds. This does not settle the separate
+[pre-mapped latency case](https://github.com/accolver/aerogrid/issues/147).
+
+[GNOME `f994a6d`](https://github.com/accolver/aerogrid/pull/169#issuecomment-7881524879)
+also tested disabling shortcuts before a pending correction could be sent.
+All 130 Rust 1.85 adversarial cases, ten transport tests and four GNOME
+46/48 GTK/Qt recovery runs passed. Native modal-grab testing remains open.
+
+On `cef3b3e`, [Debian Chromium](https://github.com/accolver/aerogrid/actions/runs/49896172521/job/153769961326)
+passed, but [Chrome](https://github.com/accolver/aerogrid/actions/runs/49896136975/job/153769834038)
+timed out at `move B` in the single-tab case, before the `remap B` probe.
+The two timeouts do not establish a common cause.
+
 ## Linux candidate evidence (base `2c2512c`, 2026-12-16)
 
 These checks used separate PR heads, not a single release artifact.
@@ -350,9 +370,13 @@ removed the journal without unmapping, rewriting state or moving either
 visible client. Review rejected a synchronous stderr diagnostic; the final
 test uses no production instrumentation. Replacement interruption remains open.
 
-The `ce570d2` 24-hour campaign started with `AEROGRID_X11_SOAK_SECONDS=86400
+PASS [24-hour X11 campaign on `ce570d2`](https://github.com/accolver/aerogrid/issues/33#issuecomment-7881521177):
+`AEROGRID_X11_SOAK_SECONDS=86400
 cargo test --release --locked -p aero-daemon --test l5_linux_x11_e2e
-workspace_churn -- --nocapture`. No completed result yet.
+workspace_churn -- --nocapture`. Final sample: 86,400.009 s, 4,023,120
+switches, private KiB 4,840 → 3,600 (peak 5,816), 16 descriptors throughout
+and 16 → 17 tasks. The watchdog restored only hidden tiles. This run
+predates the integrated candidate and covers X11 only.
 
 ### Same-socket takeover interruption `1ebe806`
 
