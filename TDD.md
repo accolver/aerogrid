@@ -46,7 +46,7 @@
 ### 1.3 Upstream AeroSpace Practices Preserved vs. Intentional Divergence Allowlist
 
 **Private GNOME L5 diagnostics (#92, §6.2).** Only under explicit daemon
-opt-in, bare `debug-windows` returns local WAL timings instead of inspecting
+opt-in, bare `debug-windows` returns local WAL timings and hide decisions instead of inspecting
 the focused client. This works without a responsive bridge or focused window
 and avoids retrieving client data. Explicit `--window-id` retains its meaning.
 
@@ -670,6 +670,21 @@ success nor late publication counts. This is not evidence of native delivery.
 An absent stamp alone cannot distinguish rejection from supersession or a
 pending dispatch. Freeze failure observations before querying; retain only validated timing
 lines and correlate by WAL sequence, not the compositor's clock.
+
+For #249 the same query reads `gnome_hide` **after** sampling the six writer
+rows. Independently retain the last eight GNOME packets with nonempty hides
+at async coordinator entry, before Hello and stage-lock checks. Record only
+plan, proposed WAL sequence, optional stream epoch, hide count and decision.
+`pending` means no recorded decision (including a dropped future). Distinguish
+`no_hello`, `shutdown`, `superseded`, `minimize_failed`, `stage_a_rejected`
+and `stage_a_superseded` (no longer current, including shutdown at admission).
+Set `submitted` on entering the WAL submission path, before publishing a timing
+row; only the worker stamp proves execution. Both rings use nonblocking reads
+and can independently report `busy` or evict rows. This is not an atomic join:
+match plan and sequence; a decision can be newer than the timing snapshot.
+No row proves nothing about Brain suppression, queue drops or unpolled work.
+Never export client identifiers or free text. Validate both sections of a
+single bounded reply separately; keep the existing timing-only parser limits.
 
 Only this GNOME diagnostic adds offsets between `locked` and `rename` (#243, #281):
 `dir_ready` after private-directory checks, `encoded` after serialization,

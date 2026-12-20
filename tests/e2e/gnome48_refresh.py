@@ -131,9 +131,8 @@ def filtered(raw):
     result = fields(data, before_seq=int, first_hide_seq=int, shown_seq=int, after_wal_seq=int)
     if data.get("focused_workspace") in ("1", "2", "other"):
         result["focused_workspace"] = data["focused_workspace"]
-    rows = data.get("wal_timings", [])
-    if isinstance(rows, list) and len(rows) <= 6 and all(isinstance(row, str) for row in rows):
-        result["wal_timings"] = desktop.gnome_wal_lines("\n".join(rows))
+    result["wal_timings"] = desktop.wal_evidence(data.get("wal_timings", []))
+    result["hide_decisions"] = desktop.hide_decisions(data.get("hide_decisions", []))
     for key in ("native", "journal", "bridge"):
         result[key] = observation(key, data.get(key, "missing"))
     return result
