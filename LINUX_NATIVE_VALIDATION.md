@@ -9,6 +9,21 @@ an active user's WM. No physical display or session settings were changed.
 These revisions are separate candidates. No single build has passed every
 release gate.
 
+### Wayland version matrix ([#31](https://github.com/accolver/aerogrid/issues/31))
+
+Hosted headless sessions on the `35586c9` source tree verified two native
+clients tiled with 8 px gaps, bridge replacement and restoration of both
+original frames after SIGKILL. Counts are completed crash scenarios in the
+linked jobs. They do not establish physical session support.
+
+| Compositor | SIGKILL recoveries | Evidence and exceptions |
+|---|---:|---|
+| GNOME Shell 46.0 | 3 | [Rerun](https://github.com/accolver/aerogrid/actions/runs/50603847680/job/156147424437) after [WAL deadlines on reload](https://github.com/accolver/aerogrid/actions/runs/50603847680/job/156144612730), tracked in #92 |
+| GNOME Shell 48.7 | 3 | [Lifecycle and fast reconnect](https://github.com/accolver/aerogrid/actions/runs/50603847680/job/156147426127) |
+| GNOME Shell 51.0 | 1 | [Lifecycle and gestures](https://github.com/accolver/aerogrid/actions/runs/50603847685/job/156144612316) |
+| KWin 6.3.6 | 3 | [Six unload restorations](https://github.com/accolver/aerogrid/actions/runs/50603847680/job/156147425827); separate timeout on `f08a857` tracked in #212 |
+| KWin 6.6.7 | 2 | [New windows](https://github.com/accolver/aerogrid/actions/runs/50603847651/job/156144612596) and [pre-existing clients](https://github.com/accolver/aerogrid/actions/runs/50603847651/job/156144612259), two unload restorations each |
+
 ### Merged Wayland checks
 
 `35586c9` has the same tree as `d7a59ba` from [#103](https://github.com/accolver/aerogrid/pull/103).
@@ -18,8 +33,9 @@ re-hid both windows after an injected WAL collision without a CLI probe.
 restored owned windows and pruned the journal after fast reconnect.
 [Transport and daemon tests](https://github.com/accolver/aerogrid/actions/runs/50603847635/job/156147273738)
 covered delayed hide receipts, legacy probe pressure, silent configure
-expiry, authenticated replacement and stale modal replies. The original
-[#92](https://github.com/accolver/aerogrid/issues/92) timeout remains unexplained.
+expiry, authenticated replacement and stale modal replies. The first Shell 46
+attempt recorded deadlines for WAL 4 and 5 with both tiles still visible.
+The source of that delay remains open in [#92](https://github.com/accolver/aerogrid/issues/92).
 
 On `323389c` (same tree as `b2a1ac9`), [KWin delivery tests](https://github.com/accolver/aerogrid/actions/runs/50600327404/job/156133667124)
 verified stale epoch rejection, ACK limits, lost reply deduplication and
