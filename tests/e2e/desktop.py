@@ -65,18 +65,34 @@ def tiled(windows, area):
     )
 
 
-def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
+def fixture_snapshot(data, fixture_pid, gesture):
+    windows = [w for w in data["windows"] if w["pid"] == fixture_pid]
+    valid = len(windows) == 2 and len({w["id"] for w in windows}) == 2
+    if gesture:
+        from gnome_gestures import record_probe
+        record_probe(gesture, data, valid)
+    if not valid:
+        return None
+    data["windows"] = sorted(windows, key=lambda w: w["id"])
+    return data
+
+
+def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None):
     """Capture independent evidence before closing the fixture and pruning the WAL."""
     def sample(name, read):
         try:
-            return read(json.loads((work / name).read_text()))
+            with (work / name).open("rb") as stream:
+                raw = stream.read(65537)
+            if len(raw) > 65536:
+                return "oversize"
+            return read(json.loads(raw))
         except FileNotFoundError:
             return "missing"
-        except (KeyError, TypeError, ValueError, OSError):
+        except (KeyError, TypeError, ValueError, OSError, RecursionError, OverflowError):
             return "unreadable"
 
     def native(data):
-        return {
+        result = {
             "seq": int(data["seq"]),
             "windows": [
                 {"id": int(w["id"]), "frame": list(map(int, w["frame"])),
@@ -84,6 +100,10 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
                 for w in data["windows"] if w["pid"] == fixture_pid
             ],
         }
+        if "input" in data:
+            from gnome_gestures import input_summary
+            result["input"] = input_summary(data["input"])
+        return result
 
     def journal(data):
         return {
@@ -101,6 +121,8 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints):
     # Even a read-only CLI request can trigger a new layout transaction. Keep
     # the failing observation separate and never use the queries as a probe.
     evidence = {key: int(value) for key, value in checkpoints.items()}
+    if gesture:
+        evidence["gesture"] = gesture
     evidence.update(capture())
 
     def inspect(*args):
@@ -168,6 +190,7 @@ outer.bottom = 8
     children = []
     fixture = None
     checkpoints = {}
+    gesture = {}
     last_rehide_probe = None
     budget = os.environ.get("AEROGRID_BUDGETS") if not mac else None
     try:
@@ -193,11 +216,7 @@ outer.bottom = 8
                                        if "AG-FRAMES:" in line))
             else:
                 data = json.loads(report.read_text())
-            windows = [w for w in data["windows"] if w["pid"] == fixture.pid]
-            if len(windows) != 2 or len({w["id"] for w in windows}) != 2:
-                return None
-            data["windows"] = sorted(windows, key=lambda w: w["id"])
-            return data
+            return fixture_snapshot(data, fixture.pid, gesture)
 
         if existing:
             fixture = subprocess.Popen(fixture_cmd)
@@ -248,7 +267,7 @@ outer.bottom = 8
         checkpoints["before_seq"] = before["seq"]
         if not mac and not kde and os.environ.get("AEROGRID_GESTURES") == "1":
             from gnome_gestures import gestures
-            gestures(work, before, snapshot, query, children, wait, set_bridge)
+            gestures(work, before, snapshot, query, children, wait, set_bridge, gesture)
             return
         refresh = not mac and not kde and os.environ.get("AEROGRID_MINIMIZE_REFRESH") == "1"
         if refresh:
@@ -484,7 +503,7 @@ outer.bottom = 8
                 print("KWin failure capture unavailable:", type(error).__name__, file=sys.stderr)
         if not mac and not kde and fixture is not None:
             try:
-                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints)
+                save_gnome_failure(work, cli, fixture.pid, manager.pid, checkpoints, gesture)
             except Exception as error:
                 print("Failure capture unavailable:", type(error).__name__, file=sys.stderr)
         raise
