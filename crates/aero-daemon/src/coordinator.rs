@@ -21,6 +21,7 @@ use aero_platform::{
 };
 
 use crate::wal::{WAL_SCHEMA_VERSION, WalDocument, WalMonitorEntry, WalPayload, WalWriter};
+use aero_platform::backend::WalFailure;
 
 /// Default WAL gate timeout (`50 ms` on Unix, `250 ms` on Windows per `TDD.md §6.2.3`).
 #[cfg(target_os = "windows")]
@@ -618,6 +619,7 @@ impl PlanCoordinator {
         let has_hides = !plan.hides.is_empty();
         if !self.consume_minimized(&plan, &monitors, now_ms) {
             return vec![ApplyOutcome::WalFailed {
+                kind: WalFailure::Write,
                 plan_id: plan.plan_id,
                 wal_seq: plan.wal_seq,
                 reason: "cannot consume minimize ownership".into(),
@@ -646,6 +648,7 @@ impl PlanCoordinator {
                 Ok(()) => true,
                 Err(reason) => {
                     outcomes.push(ApplyOutcome::WalFailed {
+                        kind: WalFailure::Write,
                         plan_id: plan.plan_id,
                         wal_seq: plan.wal_seq,
                         reason,
@@ -703,6 +706,7 @@ impl PlanCoordinator {
         let has_hides = !plan.hides.is_empty();
         if !self.consume_minimized(&plan, &monitors, now_ms) {
             return vec![ApplyOutcome::WalFailed {
+                kind: WalFailure::Write,
                 plan_id: plan.plan_id,
                 wal_seq: plan.wal_seq,
                 reason: "cannot consume minimize ownership".into(),
@@ -839,6 +843,7 @@ impl PlanCoordinator {
                 }
                 Ok(Ok(Err(reason))) => {
                     outcomes.push(ApplyOutcome::WalFailed {
+                        kind: WalFailure::Write,
                         plan_id,
                         wal_seq,
                         reason,
@@ -847,6 +852,7 @@ impl PlanCoordinator {
                 }
                 Ok(Err(join_err)) => {
                     outcomes.push(ApplyOutcome::WalFailed {
+                        kind: WalFailure::Worker,
                         plan_id,
                         wal_seq,
                         reason: format!("WAL worker panicked/cancelled: {join_err}"),
@@ -856,6 +862,7 @@ impl PlanCoordinator {
                 Err(_elapsed) => {
                     wal_cancelled.store(true, Ordering::Release);
                     outcomes.push(ApplyOutcome::WalFailed {
+                        kind: WalFailure::Deadline,
                         plan_id,
                         wal_seq,
                         reason: format!(

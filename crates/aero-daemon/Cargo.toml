@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "aerospaced"
 path = "src/main.rs"
 
+[[example]]
+name = "x11-load-client"
+path = "../../tests/e2e/linux-x11/client.rs"
+
 [dependencies]
 aero-classify.workspace = true
 aero-cli-args.workspace = true
@@ -38,6 +42,7 @@ zbus.workspace = true
 aero-backend-macos.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 aero-backend-macos.workspace = true
 aero-platform = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

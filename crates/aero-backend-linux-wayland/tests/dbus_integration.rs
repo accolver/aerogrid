@@ -10,7 +10,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,61 +44,39 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, Value};
-use zbus::{Connection, Proxy, connection, interface};
+use zbus::{Proxy, interface};
 
-struct PrivateDbus {
-    _dir: tempfile::TempDir,
-    address: String,
-    child: Child,
-}
+mod support;
+use support::PrivateDbus;
 
-impl PrivateDbus {
-    async fn start() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("session-bus.sock");
-        let address = format!("unix:path={}", sock.display());
-        let child = Command::new("dbus-daemon")
-            .args([
-                "--session",
-                "--nofork",
-                "--nopidfile",
-                &format!("--address={address}"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("dbus-daemon must be installed to run live Wayland D-Bus tests");
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !sock.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "dbus-daemon failed to bind {}",
-                sock.display()
-            );
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        Self {
-            _dir: dir,
-            address,
-            child,
+fn assert_gesture_order(events: &[PlatformEvent], alt: bool, same_tick: bool) {
+    let mut trace = Vec::new();
+    for event in events {
+        match event {
+            PlatformEvent::UserDragStarted {
+                alt_move_start, at, ..
+            } => trace.push((
+                if alt_move_start.is_some() {
+                    "alt"
+                } else {
+                    "plain"
+                },
+                *at,
+            )),
+            PlatformEvent::BridgeDragCancelled { at } => trace.push(("cancel", *at)),
+            PlatformEvent::UserDragEnded { final_rect, at, .. } => {
+                assert_eq!(final_rect.x, 77);
+                trace.push(("end", *at));
+            }
+            _ => {}
         }
     }
-
-    async fn connect(&self) -> Connection {
-        connection::Builder::address(self.address.as_str())
-            .expect("valid D-Bus address")
-            .build()
-            .await
-            .expect("connect to private dbus-daemon")
-    }
-}
-
-impl Drop for PrivateDbus {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    assert_eq!(
+        trace.iter().map(|t| t.0).collect::<Vec<_>>(),
+        ["plain", "cancel", if alt { "alt" } else { "plain" }, "end"]
+    );
+    if same_tick {
+        assert!(trace.iter().all(|t| t.1 == trace[0].1));
     }
 }
 
@@ -400,26 +378,41 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     // Real bridge frames from both older and Alt-aware GNOME extensions.
     write_half.write_all(concat!(
         "{\"type\":\"UserDragStarted\",\"window_id\":101}\n",
-        "{\"type\":\"UserDragStarted\",\"window_id\":102,\"alt_move_start\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n"
+        "{\"type\":\"UserDragStarted\",\"window_id\":102,\"alt_move_start\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":102,\"final_rect\":{\"x\":960,\"y\":32,\"width\":960,\"height\":1048}}\n"
     ).as_bytes()).await.unwrap();
     wait_until(Duration::from_secs(2), || {
         let events = events.lock().unwrap();
-        events.iter().any(|e| {
-            matches!(
-                e,
-                PlatformEvent::UserDragStarted {
-                    handle: PlatformWindowHandle(101),
-                    alt_move_start: None,
-                    ..
-                }
-            )
-        }) && events.iter().any(|e| {
-            matches!(e, PlatformEvent::UserDragStarted {
+        events
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::UserDragEnded { .. }))
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    PlatformEvent::UserDragStarted {
+                        handle: PlatformWindowHandle(101),
+                        alt_move_start: None,
+                        ..
+                    }
+                )
+            })
+            && events.iter().any(|e| {
+                matches!(e, PlatformEvent::UserDragStarted {
             handle: PlatformWindowHandle(102), alt_move_start: Some(frame), ..
         } if *frame == Rect::new(960,32,960,1048))
-        })
+            })
     })
     .await;
+
+    let before = events.lock().unwrap().len();
+    write_half.write_all(concat!(
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":2,\"alt_move_start\":{\"x\":0,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":2}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":1,\"final_rect\":{\"x\":1,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":2,\"final_rect\":{\"x\":77,\"y\":32,\"width\":960,\"height\":1048}}\n",
+        "{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n"
+    ).as_bytes()).await.unwrap();
 
     // Send `FrameApplied` back and assert `ApplyOutcome::Applied`.
     let mut ack = serde_json::to_vec(&GnomeBridgeToDaemon::FrameApplied {
@@ -443,6 +436,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     })
     .await;
 
+    assert_gesture_order(&events.lock().unwrap()[before..], true, false);
     // Test `AsyncConfigureTracker` (`R1-C3`): non-fullscreen resize receives stale pre-configure
     // `FrameApplied` (MUST be suppressed!) and settles immediately on matching `WindowGeometryObserved`.
     backend.dispatch_show_and_move(
@@ -542,10 +536,43 @@ except (BrokenPipeError, ConnectionResetError):
         "unauthorized different-PID peer MUST be rejected on gnome-bridge.sock (`R1-H8`)"
     );
 
-    // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
-    let before_eof = events.lock().unwrap().len();
+    // Replace an active reader, reuse ID 1 and close the old socket late.
+    let before = events.lock().unwrap().len();
+    write_half
+        .write_all(b"{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":3}\n")
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::UserDragStarted { .. }))
+    })
+    .await;
+    let mut next = UnixStream::connect(backend.socket_path()).await.unwrap();
+    next.write_all(b"{\"type\":\"UserDragStarted\",\"window_id\":101,\"gesture_id\":1}\n")
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .filter(|ev| matches!(ev, PlatformEvent::UserDragStarted { .. }))
+            .count()
+            == 2
+    })
+    .await;
     drop(write_half);
     drop(reader);
+    next.write_all(b"{\"type\":\"UserDragEnded\",\"window_id\":101,\"gesture_id\":1,\"final_rect\":{\"x\":77,\"y\":0,\"width\":10,\"height\":10}}\n").await.unwrap();
+    wait_until(Duration::from_secs(2), || {
+        events.lock().unwrap()[before..]
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::UserDragEnded { .. }))
+    })
+    .await;
+    assert_gesture_order(&events.lock().unwrap()[before..], false, false);
+    // Closing the socket MUST NOT emit `WindowDestroyed` (`R2-C1`)!
+    let before_eof = events.lock().unwrap().len();
+    drop(next);
     wait_until(Duration::from_secs(2), || {
         events.lock().unwrap()[before_eof..]
             .iter()
@@ -710,6 +737,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     // 1. Initial `PollCommands(s)->s` carries monitors + 1 normal window + 1 `internal_window: true`
     //    overlay (which MUST be dropped by `classify_kde_wire_window`!).
     let init_req = KWinPollRequest {
+        batch_floor: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: 0,
         last_ack_seq: 0,
@@ -815,6 +843,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     // 2. TRUE concurrent Poll 1 + Poll 2 `&self` non-stealing supersession + `last_ack_seq`
     //    replay buffer verification (`R2-C3`, `R1-C4`, `R1-H8`)!
     let poll_req_json = serde_json::to_string(&KWinPollRequest {
+        batch_floor: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: resp.daemon_epoch,
         last_ack_seq: resp.seq,
@@ -824,27 +853,29 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     .unwrap();
     let p1_proxy = proxy.clone();
     let p1_json = poll_req_json.clone();
-    let poll1 = tokio::spawn(async move {
+    let mut poll1 = tokio::spawn(async move {
         p1_proxy
             .call::<_, _, String>("PollCommands", &(p1_json,))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
-
-    // Launch Poll 2 concurrently while Poll 1 is parked -> Poll 1 MUST immediately wake as
-    // `superseded: true` with ZERO commands (never stealing Poll 2's commands!)!
+    // Authentication can finish in either order. Wait for the superseded
+    // reply before dispatching a command to the remaining poll.
     let p2_proxy = proxy.clone();
     let p2_json = poll_req_json.clone();
-    let poll2 = tokio::spawn(async move {
+    let mut poll2 = tokio::spawn(async move {
         p2_proxy
             .call::<_, _, String>("PollCommands", &(p2_json,))
             .await
     });
-    let p1_res = tokio::time::timeout(Duration::from_millis(500), poll1)
-        .await
-        .expect("poll1 must wake immediately upon supersession by poll2")
-        .unwrap()
-        .expect("poll1 ok");
+    let (superseded, pending) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::select! {
+            reply = &mut poll1 => (reply, poll2),
+            reply = &mut poll2 => (reply, poll1),
+        }
+    })
+    .await
+    .expect("one poll must wake immediately upon supersession");
+    let p1_res = superseded.unwrap().expect("superseded poll");
     let p1_env: KWinPollResponse = serde_json::from_str(&p1_res).unwrap();
     assert!(p1_env.superseded, "poll1 MUST report superseded=true");
     assert!(
@@ -870,7 +901,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             raise: true,
         }),
     );
-    let p2_res = tokio::time::timeout(Duration::from_millis(500), poll2)
+    let p2_res = tokio::time::timeout(Duration::from_millis(500), pending)
         .await
         .expect("poll2 must wake immediately on command push")
         .unwrap()
@@ -926,6 +957,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
 
     // 3. `PushEventBatch(s)->b` delivers `WindowHidden` & `FocusApplied` cleanly.
     let batch = KWinEventBatchRequest {
+        batch_seq: None,
         bridge_id: "kwin-test-1".to_owned(),
         daemon_epoch: resp.daemon_epoch,
         events: vec![
@@ -974,6 +1006,47 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
             ..
         }
     )));
+    // All events in a KWin batch have exactly the same SimInstant.
+    let gestures = serde_json::json!({
+        "bridge_id": batch.bridge_id, "daemon_epoch": batch.daemon_epoch,
+        "events": [
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":1},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":2},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":2},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":1,"final_rect":{"x":4,"y":0,"width":10,"height":10}},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":3,"final_rect":{"x":5,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":3},
+            {"type":"UserDragEnded","internal_id":"{unknown}","gesture_id":4,"final_rect":{"x":5,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":4},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":9_007_199_254_740_992_u64},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","final_rect":{"x":6,"y":0,"width":10,"height":10}},
+            {"type":"UserDragEnded","internal_id":"{aaa-111}","gesture_id":2,"final_rect":{"x":77,"y":0,"width":10,"height":10}},
+            {"type":"UserDragStarted","internal_id":"{aaa-111}","gesture_id":1}
+        ]
+    });
+    let before = events.lock().unwrap().len();
+    assert!(
+        proxy
+            .call::<_, _, bool>("PushEventBatch", &(gestures.to_string(),))
+            .await
+            .unwrap()
+    );
+    assert_gesture_order(&events.lock().unwrap()[before..], false, true);
+    let _: String = proxy
+        .call(
+            "PollCommands",
+            &(serde_json::to_string(&init_req).unwrap(),),
+        )
+        .await
+        .unwrap();
+    let before = events.lock().unwrap().len();
+    let mut retry: KWinEventBatchRequest = serde_json::from_value(gestures).unwrap();
+    assert!(push(&retry).await);
+    assert_eq!(
+        events.lock().unwrap().len(),
+        before,
+        "snapshot reopened replay"
+    );
     let mut replacement = init_req.clone();
     replacement.bridge_id.clone_from(&other.bridge_id);
     let accepted: String = proxy
@@ -1006,6 +1079,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
         "retired snapshot reclaimed ownership"
     );
     let current = KWinPollRequest {
+        batch_floor: None,
         bridge_id: other.bridge_id.clone(),
         daemon_epoch: accepted.daemon_epoch,
         last_ack_seq: accepted.seq,
@@ -1025,6 +1099,9 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     assert_eq!(events.lock().unwrap().len(), count);
     assert!(push(&other).await);
     assert_eq!(events.lock().unwrap().len(), count + 2);
+    retry.bridge_id.clone_from(&other.bridge_id);
+    assert!(push(&retry).await);
+    assert_gesture_order(&events.lock().unwrap()[count + 2..], false, true);
 
     // 4. `recover_kde_via_kwin_scripting` creates exclusive 0600 script, runs & unloads it, and deletes temp file (`R2-C5`).
     let tmp = tempfile::tempdir().unwrap();
