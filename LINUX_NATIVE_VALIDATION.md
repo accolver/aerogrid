@@ -98,6 +98,16 @@ SIGKILL both windows were reachable before and after re-enable, with the
 control frame unchanged. The workaround requires an unambiguous destination
 and a rounded width or height change greater than 18 logical pixels.
 
+Both [hosted KDE runs](https://github.com/accolver/aerogrid/issues/28#issuecomment-7888648937)
+at `18a8dce` verified the round trips and disconnected recovery. At or below
+18 logical pixels, the [drawing GTK probe](https://github.com/accolver/aerogrid/issues/258#issuecomment-7889597059)
+at `d5545c5` stalled twice each at +2 and +18 px and once in two trials at +1 px. The
+client acknowledged both resize offers without committing the new size.
+Same-size and 19 px moves passed in both directions. A separate
+[gap test](https://github.com/accolver/aerogrid/issues/263#issuecomment-7889864351)
+found both windows stayed 1264 px wide after a priority change when only
+the primary should have that width and the secondary should be 647 px wide.
+
 ### Plasma shortcut service
 
 On [KWin 6.3.6 at `88f2f47`](https://github.com/accolver/aerogrid/pull/246),
@@ -222,6 +232,16 @@ occurred after publication, unlike the unchanged journal in the long run.
   port `695f3d3`](https://github.com/accolver/aerogrid/issues/177#issuecomment-7884014551)
   both release probes retained sequence 2, the inode and the sole entry.
   The timer restored one window and the visible control never changed.
+- **GNOME extension replacement:** [Three private Shell 48.7 trials](https://github.com/accolver/aerogrid/issues/35#issuecomment-7888445984)
+  at `b69a32c` killed the daemon with one replacement hide receipt withheld.
+  The stream advanced from 1 to 2, hide generation from 14 to 15 and journal
+  sequence from 2 to 4. Each trial restored exactly one window after at least
+  three seconds, preserving the sibling, frames, flags and journal bytes.
+  In a [separate hosted GTK test](https://github.com/accolver/aerogrid/issues/260),
+  reload and workspace return passed but the final hide timed out. Journal
+  sequences 37 and 38 both drew timeout warnings. Delaying the two final
+  renames reproduced the symptom locally. [Ten hosted repeats](https://github.com/accolver/aerogrid/actions/runs/50642242155/job/156264820337)
+  at `46e164a` passed through crash recovery. The original writer timing is unknown.
 - **KWin partial recovery:** [Private KWin 6.3.6 at `69a9caa`](https://github.com/accolver/aerogrid/pull/248)
   showed one of two hidden windows. With the matching restoration receipt,
   the new journal retained only the hidden sibling. Withholding that receipt
@@ -298,6 +318,13 @@ The pointer reached the expected child and released at 40 ms, but the first
 title persisted for 12 seconds. Caption and late-transfer controls passed.
 Both [managed immediate gestures](https://github.com/accolver/aerogrid/actions/runs/50628671194/job/156222258999)
 selected the tab, then requested native movement instead of merging.
+
+At `e554b42`, [two cold runs without AeroGrid](https://github.com/accolver/aerogrid/issues/238#issuecomment-7888851985)
+hid the new document at 308 ms on its own clock. Only the successful
+selection recorded animation callbacks before then (159 and 171 ms).
+Those callbacks do not identify the tab under the pointer. After successful
+selection, [both managed gestures](https://github.com/accolver/aerogrid/issues/96#issuecomment-7888831126)
+requested native movement and failed the strict transfer check.
 
 [Debian Chromium at `f351ba8`](https://github.com/accolver/aerogrid/actions/runs/50627162555/job/156217569989)
 transferred the document and remapped B, then timed out returning to A.

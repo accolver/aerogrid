@@ -221,6 +221,8 @@ def run(work, daemon, cli, fixture_cmd):
         raise RuntimeError("requires a dedicated disposable Aqua login")
     kde = not mac and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE"
     existing = kde and os.environ.get("AEROGRID_KWIN_EXISTING") == "1"
+    mid_show = kde and os.environ.get("AEROGRID_KWIN_MID_SHOW") in (
+        "before", "live", "partial", "partial-before", "no-receipt")
     if not mac and (not work.match("/tmp/aerogrid-test.*/run")
                     or Path(os.environ["XDG_CONFIG_HOME"]) != work.parent / "config"
                     or os.environ.get("GSETTINGS_BACKEND") != "keyfile"
@@ -285,6 +287,9 @@ outer.bottom = 8
         if mac:
             from macos.launch import AquaDaemon
             manager = AquaDaemon(args, work)
+        elif mid_show and os.environ["AEROGRID_KWIN_MID_SHOW"] in ("before", "partial-before"):
+            manager = subprocess.Popen(args, env=dict(os.environ, LD_PRELOAD=str(work / "kwin-prune.so"),
+                                                      AG_TEST_WAL=str(wal)))
         elif not kde and os.getenv("AEROGRID_GNOME_PRUNE") == "1":
             manager = subprocess.Popen(args, env=dict(
                 os.environ, LD_PRELOAD=str(work.parent / "prune.so"), AG_TEST_WAL=str(wal),
@@ -422,6 +427,14 @@ outer.bottom = 8
         if budget == "1":
             from wayland_budgets import measure
             measure(work, manager, [fixture], cli, query, before, kde, checkpoints)
+            return
+        if kde and os.environ.get("AEROGRID_KWIN_REPLACEMENT") == "1":
+            from kwin_replacement import interrupt
+            interrupt(before, manager, fixture, wal, snapshot, query, wait, children)
+            return
+        if mid_show:
+            from kwin_mid_show import interrupt
+            interrupt(before, manager, fixture, wal, snapshot, query, wait, children)
             return
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
@@ -799,7 +812,11 @@ outer.bottom = 8
                         dest.write_bytes(raw if len(raw) <= 65536 else b'"oversize"')
                 except Exception as error:
                     print(f"Budget {name} capture unavailable:", type(error).__name__, file=sys.stderr)
-        if not mac and (fixture is not None or budget in ("loaded", "loaded-live")):
+        # Mid-show cuts retain shell.log and the WAL; don't issue diagnostic
+        # CLI commands after the workspace return or daemon death.
+        replacement = kde and os.environ.get("AEROGRID_KWIN_REPLACEMENT") == "1"
+        if (not mac and not mid_show and not replacement
+                and (fixture is not None or budget in ("loaded", "loaded-live"))):
             try:
                 # Loaded runs only launch GTK clients and the daemon. Even a
                 # partial pre-mapped launch can fail before the daemon starts.

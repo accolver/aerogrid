@@ -140,6 +140,16 @@ async fn kwin_restore_requires_current_confirmation_even_without_entries() {
         assert_ne!(token(&old), token(&current));
         reply("first", token(&old)).await;
         let replacement = poll(&proxy, snapshot("second")).await;
+        assert!(
+            replacement.commands.iter().any(|cmd| matches!(
+                cmd,
+                KWinCommand::UpdateRuntimeConfig {
+                    wm_active: false,
+                    ..
+                }
+            )),
+            "shutdown replay re-enabled the window manager"
+        );
         let disconnected = pending.await.unwrap();
         assert_eq!((disconnected.restored, disconnected.failed), (0, 1));
 

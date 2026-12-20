@@ -20,9 +20,11 @@ Item {
     // Strictly `double` (safe up to 2^53 - 1) so 41-bit Unix-ms `u64` epochs NEVER truncate to
     // signed 32-bit `qint32` (`R1-C2`)!
     property double daemonEpoch: 0
+    property int recoveryAttempts: 0
     property double lastAckSeq: 0
     property bool connected: false
-    property bool wmActive: true
+    property var connectionToken: ({})
+    property bool wmActive: false
     property bool modalOverlayEnabled: false
     property bool pollInFlight: false
     property bool pushInFlight: false
@@ -48,6 +50,7 @@ Item {
     property string cleanupComponentPath: ""
     property var cleanupNamesQueue: []
     property bool cleanupInFlight: false
+    property var cleanupFence: null
 
     // --- D-Bus Long-Poll (`PollCommands(s) -> s`) & Batched Events (`PushEventBatch(s) -> b`) ---
 
@@ -82,6 +85,8 @@ Item {
                 reconnectTimer.start();
                 return;
             }
+            root.recoveryAttempts = 0;
+            if (!root.connected) root.connectionToken = {};
             root.connected = true;
             try {
                 root.handlePollEnvelope(envelope);
@@ -145,18 +150,19 @@ Item {
         method: "getComponent"
 
         onFinished: (replyArgs) => {
+            if (!root.cleanupCurrent()) return;
             if (replyArgs && replyArgs.length > 0 && replyArgs[0]) {
                 root.cleanupComponentPath = String(replyArgs[0]);
                 cleanupNamesCall.path = root.cleanupComponentPath;
                 cleanupNamesCall.arguments = [];
                 cleanupNamesCall.call();
             } else {
-                root.cleanupInFlight = false;
+                root.endCleanup();
             }
         }
 
         onFailed: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -168,6 +174,7 @@ Item {
         method: "shortcutNames"
 
         onFinished: (replyArgs) => {
+            if (!root.cleanupCurrent()) return;
             const names = (replyArgs && replyArgs.length > 0 && Array.isArray(replyArgs[0]))
                 ? replyArgs[0].slice()
                 : [];
@@ -176,7 +183,7 @@ Item {
         }
 
         onFailed: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -199,10 +206,10 @@ Item {
         method: "cleanUp"
 
         onFinished: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
         onFailed: () => {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -219,8 +226,19 @@ Item {
         repeat: false
         onTriggered: {
             if (!root.connected) {
+                const sameSession = root.recoveryFence();
+                root.wmActive = false;
+                if (!sameSession() || root.connected) return;
+                root.closeModalOverlay();
+                if (!sameSession() || root.connected) return;
                 root.restoreAllHiddenSync();
+                if (!sameSession() || root.connected) return;
                 root.startKGlobalAccelCleanup();
+                if (!sameSession() || root.connected) return;
+                root.recoveryAttempts++;
+                if (root.recoveryAttempts < 3 && root.outstandingRestores()) {
+                    disconnectRestoreTimer.restart();
+                }
             }
         }
     }
@@ -352,7 +370,7 @@ Item {
                 return;
             }
             const id = String(win.internalId);
-            if (root.trackedWindows[id] && root.trackedWindows[id] !== win) {
+            if (root.trackedWindows[id] !== win) {
                 return;
             }
             root.disconnectWindow(id);
@@ -408,6 +426,7 @@ Item {
         // disconnect or synchronous restore, retaining the windows themselves.
         root.lifetime.live = false;
         workspaceSignals.enabled = false;
+        root.retryFlagRepairs();
         const ids = Object.keys(root.windowSignals);
         for (let i = 0; i < ids.length; i++) {
             root.disconnectWindow(ids[i]);
@@ -740,9 +759,39 @@ Item {
         }
     }
 
+    function flagsMatch(win, saved) {
+        return win.skipTaskbar === saved.skipTaskbar && win.skipSwitcher === saved.skipSwitcher
+            && win.skipPager === saved.skipPager;
+    }
+
+    function verifiedRelease(id, registration, win) {
+        const saved = registration.released;
+        return saved && saved.epoch === root.daemonEpoch && registration.live
+            && !registration.repair && !registration.releasing && !root.hiddenSavedFlags[id]
+            && win && !win.deleted && !win.minimized && root.flagsMatch(win, saved)
+            ? saved.hideGen : undefined;
+    }
+
+    function recoveryFence() {
+        // Teardown starts with live=false. A pass already underway must
+        // stop if a setter causes teardown or a new handshake.
+        const script = root.lifetime;
+        const live = script.live;
+        const floor = root.snapshotFloor;
+        const epoch = root.daemonEpoch;
+        // A pending snapshot can connect without changing floor or epoch.
+        // Remember that transition even if the connection fails again.
+        const connection = root.connectionToken;
+        const disconnected = live && !root.connected;
+        return () => script.live === live && root.lifetime === script
+            && connection === root.connectionToken && (!disconnected || !root.connected)
+            && floor === root.snapshotFloor && epoch === root.daemonEpoch;
+    }
+
     function releaseHide(win, id, retainOwnership, guard) {
-        const saved = root.hiddenSavedFlags[id];
+        const sameSession = root.recoveryFence();
         const registration = root.windowSignals[id];
+        const saved = root.hiddenSavedFlags[id] || (registration && registration.repair);
         const generation = registration && registration.txGen;
         const attempt = registration && registration.attempt;
         if (!saved || !win || root.trackedWindows[id] !== win || win.deleted) {
@@ -751,12 +800,16 @@ Item {
         // A nested hide must inherit the original user flags, not a mix
         // sampled halfway through this release. Give it a distinct token.
         if (!retainOwnership) {
-            if (registration) registration.releasing = saved;
+            if (registration) {
+                registration.releasing = saved;
+                registration.repair = saved;
+            }
             delete root.hiddenSavedFlags[id];
         }
         // Only retained ownership can be reused by a newer hide. A newer
         // show by itself must not interrupt release of the remaining flags.
-        const current = () => (!registration || (registration.live
+        const current = () => sameSession() && root.windowSignals[id] === registration
+            && (!registration || (registration.live
                 && (!retainOwnership || (registration.txGen === generation && registration.attempt === attempt))))
             && root.trackedWindows[id] === win && !win.deleted
             && root.hiddenSavedFlags[id] === (retainOwnership ? saved : undefined)
@@ -768,7 +821,15 @@ Item {
             if (win.skipSwitcher !== saved.skipSwitcher) win.skipSwitcher = saved.skipSwitcher;
             if (!current()) return false;
             if (win.skipPager !== saved.skipPager) win.skipPager = saved.skipPager;
-            return current();
+            if (!current() || !root.flagsMatch(win, saved)) return false;
+            if (registration && !retainOwnership && registration.repair === saved) {
+                registration.repair = null;
+                registration.released = saved;
+            }
+            return true;
+        } catch (err) {
+            console.warn("AeroGrid flag restore failed", id, err);
+            return false;
         } finally {
             if (registration && registration.releasing === saved) registration.releasing = null;
         }
@@ -776,12 +837,14 @@ Item {
 
     function restoreOwned(win, id, guard) {
         // An external unminimize may precede delivery of its notification.
+        const sameSession = root.recoveryFence();
         const registration = root.windowSignals[id];
         const generation = registration && registration.txGen;
         const attempt = registration && registration.attempt;
         const saved = root.hiddenSavedFlags[id];
-        const owns = () => (!registration || (registration.live && registration.txGen === generation
-                && registration.attempt === attempt))
+        const owns = () => sameSession()
+            && (!registration || (registration.live && registration.txGen === generation
+                    && registration.attempt === attempt))
             && root.windowSignals[id] === registration && root.trackedWindows[id] === win
             && saved && root.hiddenSavedFlags[id] === saved && (!guard || guard());
         if (registration && registration.observeMinimized) {
@@ -813,14 +876,40 @@ Item {
             // A delayed user minimize during a skip setter must relinquish
             // ownership before a snapshot or recovery sees a bridge hide.
             if (owns() && win.minimized && !registration.minimized) registration.observeMinimized();
+            if (owns() && !win.minimized) {
+                // A refused skip setter leaves repair work, not minimize ownership.
+                registration.repair = saved;
+                delete root.hiddenSavedFlags[id];
+            }
             return false;
         }
         delete root.hiddenSavedFlags[id];
+        registration.released = saved;
         return true;
+    }
+
+    function pendingRepairs() {
+        return Object.keys(root.windowSignals).filter(id => root.windowSignals[id].repair);
+    }
+
+    function outstandingRestores() {
+        return Object.keys(root.hiddenSavedFlags).length + root.pendingRepairs().length;
+    }
+
+    function retryFlagRepairs() {
+        const sameSession = root.recoveryFence();
+        for (const id of root.pendingRepairs()) {
+            if (!sameSession()) break;
+            const registration = root.windowSignals[id];
+            if (registration && !registration.releasing && !root.hiddenSavedFlags[id]) {
+                root.releaseHide(root.trackedWindows[id], id);
+            }
+        }
     }
 
     function restoreAllHiddenSync() {
         // Includes the disconnect watchdog and script teardown.
+        const sameSession = root.recoveryFence();
         root.focusFence++;
         // Snapshot actual ownership, not just IDs. An earlier setter can
         // replace another client or issue a newer hide with the same flags.
@@ -830,13 +919,14 @@ Item {
             const generation = registration && registration.txGen;
             const attempt = registration && registration.attempt;
             const saved = root.hiddenSavedFlags[id];
-            const current = () => root.windowSignals[id] === registration
+            const current = () => sameSession() && root.windowSignals[id] === registration
                 && (!registration || (registration.live && registration.txGen === generation
                     && registration.attempt === attempt))
                 && root.hiddenSavedFlags[id] === saved && root.trackedWindows[id] === win
                 && win && !win.deleted;
             return { id: id, win: win, current: current };
         });
+        root.retryFlagRepairs();
         let restored = 0;
         for (const entry of pending) {
             if (!entry.current()) continue;
@@ -851,15 +941,34 @@ Item {
     }
 
     function startKGlobalAccelCleanup() {
-        if (root.cleanupInFlight) {
+        if (!root.lifetime.live || root.connected || root.cleanupInFlight) {
             return;
         }
+        root.cleanupFence = root.recoveryFence();
         root.cleanupInFlight = true;
         cleanupGetCompCall.arguments = ["aerospace-rs"];
         cleanupGetCompCall.call();
     }
 
+    // Keep the slot until the outstanding callback returns. A late reply
+    // must never be interpreted using a newer cleanup's fence.
+    function endCleanup() {
+        if (!root.lifetime.live) return;
+        root.cleanupNamesQueue = [];
+        root.cleanupComponentPath = "";
+        root.cleanupFence = null;
+        root.cleanupInFlight = false;
+    }
+
+    function cleanupCurrent() {
+        if (!root.lifetime.live) return false;
+        if (root.cleanupFence && root.cleanupFence()) return true;
+        root.endCleanup();
+        return false;
+    }
+
     function pumpNextUnregister() {
+        if (!root.cleanupCurrent()) return;
         if (root.cleanupNamesQueue.length > 0) {
             const nextName = root.cleanupNamesQueue.shift();
             cleanupUnregCall.arguments = ["aerospace-rs", nextName];
@@ -869,7 +978,7 @@ Item {
             cleanupFinishCall.arguments = [];
             cleanupFinishCall.call();
         } else {
-            root.cleanupInFlight = false;
+            root.endCleanup();
         }
     }
 
@@ -883,6 +992,10 @@ Item {
     }
 
     function closeModalOverlay() {
+        const sameSession = root.recoveryFence();
+        const prev = root.preModalWindow;
+        root.preModalWindow = null;
+        root.modalBindings = [];
         modalFocusTimer.stop();
         // Never leak `pendingModalToken` if closed before focus arrives (`R1-M4`).
         if (root.pendingModalToken !== 0) {
@@ -895,15 +1008,11 @@ Item {
                 error: "KDE modal overlay closed before acquiring focus"
             });
         }
+        if (!sameSession()) return;
         modalOverlay.visible = false;
-        root.modalBindings = [];
-        const prev = root.preModalWindow;
-        root.preModalWindow = null;
-        const lifetime = root.lifetime;
-        if (prev && lifetime.live) {
-            const focusFloor = root.snapshotFloor;
+        if (prev && sameSession() && root.lifetime.live && !modalOverlay.visible) {
             Qt.callLater(() => {
-                if (lifetime.live && focusFloor === root.snapshotFloor && prev && !prev.deleted && !prev.minimized) {
+                if (sameSession() && !modalOverlay.visible && !prev.deleted && !prev.minimized) {
                     KWin.Workspace.activeWindow = prev;
                 }
             });
@@ -913,7 +1022,7 @@ Item {
     function pollFailed() {
         root.pollInFlight = false;
         root.connected = false;
-        if (!disconnectRestoreTimer.running) {
+        if (!disconnectRestoreTimer.running && !(root.recoveryAttempts >= 3)) {
             disconnectRestoreTimer.start();
         }
         reconnectTimer.start();
@@ -1033,6 +1142,12 @@ Item {
             if (epochChanged) {
                 // Snapshot capture already fenced the old queue. Preserve
                 // events observed since then, including newly mapped windows.
+                // Unsent command receipts must not acquire the new epoch
+                // when flushEvents serializes them.
+                root.pendingEvents = root.pendingEvents.filter(ev =>
+                    ev.type !== "RestoreSummary" && ev.type !== "FrameApplied"
+                    && ev.type !== "WindowHidden" && ev.type !== "WindowGone"
+                    && ev.type !== "FocusApplied");
                 root.inFlightBatch = "";
                 root.inFlightGrabRisk = false;
                 root.pushFailCount = 0;
@@ -1049,10 +1164,11 @@ Item {
         }
         const script = root.lifetime;
         const floor = root.snapshotFloor;
+        const epoch = root.daemonEpoch;
         const cmds = Array.isArray(env.commands) ? env.commands : [];
         for (let i = 0; i < cmds.length; i++) {
             root.executeCommand(cmds[i]);
-            if (!script.live || floor !== root.snapshotFloor) return;
+            if (!script.live || floor !== root.snapshotFloor || epoch !== root.daemonEpoch) return;
         }
         if (root.pendingEvents.length > 0) {
             root.flushEvents();
@@ -1119,30 +1235,44 @@ Item {
                 || registration.txGen !== previous || registration.attempt !== captured.attempt
                 || (saved && saved !== captured.saved)) return;
 
-        const move = !op.is_native_fullscreen && win.moveable;
+        // A disabled reconnect can request proof for an already visible client.
+        if (!root.wmActive && !op.unhide) return;
+        const position = root.wmActive || Boolean(saved);
+        const move = position && !op.is_native_fullscreen && win.moveable;
         const resize = move && win.resizeable;
-        if (!batchLive() || (move && (win.fullScreen || win.move || win.resize))) return;
+        if (!batchLive() || (move && (win.fullScreen || win.move || win.resize)
+                && !(op.unhide && (saved || registration.repair)))) return;
         // Only accepted operations supersede the caller, even on same-gen replay.
         const attempt = {};
         registration.attempt = attempt;
         const live = generation => batchLive() && registration.live
             && registration.attempt === attempt && registration.txGen === generation
             && root.windowSignals[id] === registration && root.trackedWindows[id] === win
-            && !win.deleted
+            && !win.deleted;
+        const authorized = generation => live(generation) && !root.hiddenSavedFlags[id]
+            && !registration.repair && !registration.releasing
             && (!move || (win.moveable && !win.fullScreen && !win.move && !win.resize))
             && (!resize || win.resizeable);
-        const authorized = generation => live(generation) && !root.hiddenSavedFlags[id];
         const current = generation => {
-            if (!authorized(generation)) return false;
-            if (!win.minimized) return true;
+            if (!live(generation) || root.hiddenSavedFlags[id]) return false;
+            if (!win.minimized) return authorized(generation);
             // Publish even a delayed user minimize before a restore can coalesce it.
             registration.observeMinimized();
             return false;
         };
         if (!live(previous)) return;
-        if (saved) root.restoreOwned(win, id, () => live(previous));
+        if (saved) {
+            root.restoreOwned(win, id, () => live(previous));
+        } else if (registration.releasing) {
+            // The outer repair owns the remaining writes. Record supersession
+            // without positioning or certifying a partly repaired window.
+            registration.txGen = op.tx_gen;
+            return;
+        } else if (registration.repair) {
+            root.releaseHide(win, id);
+        }
         if (!current(previous)) return;
-        root.pinWindowToDesktop0(win);
+        if (position) root.pinWindowToDesktop0(win);
         if (!current(previous)) return;
         if (resize) {
             win.tile = null;
@@ -1180,9 +1310,10 @@ Item {
         }
         if (!current(op.tx_gen)) return;
         const observed = root.roundRect(win.frameGeometry);
+        const released = root.verifiedRelease(id, registration, win);
         if (current(op.tx_gen)) {
             root.queueEvent({ type: "FrameApplied", internal_id: id,
-                              tx_gen: op.tx_gen, observed_rect: observed });
+                              tx_gen: op.tx_gen, restored_hide: released, observed_rect: observed });
         }
     }
 
@@ -1191,9 +1322,12 @@ Item {
             case "ShowAndMove": {
                 const script = root.lifetime;
                 const floor = root.snapshotFloor;
+                const epoch = root.daemonEpoch;
+                const active = root.wmActive;
                 const fence = root.focusFence;
                 const batchLive = () => script.live && root.lifetime === script
-                    && floor === root.snapshotFloor && fence === root.focusFence && root.wmActive;
+                    && floor === root.snapshotFloor && fence === root.focusFence
+                    && epoch === root.daemonEpoch && active === root.wmActive;
                 const ops = Array.isArray(cmd.ops) ? cmd.ops : [];
                 // A setter on an earlier client can supersede a later sibling.
                 const targets = ops.map(op => {
@@ -1221,6 +1355,7 @@ Item {
                 // the target, fence this snapshot or issue a newer command.
                 const focus = cmd.focus;
                 const focusFloor = root.snapshotFloor;
+                const epoch = root.daemonEpoch;
                 const fence = root.focusFence;
                 const script = root.lifetime;
                 const targetId = focus && focus.internal_id;
@@ -1231,7 +1366,15 @@ Item {
                     root.latestFocusGen = focus.focus_gen;
                 }
                 const hides = Array.isArray(cmd.hides) ? cmd.hides : [];
+                const batchLive = () => script.live && root.lifetime === script
+                    && focusFloor === root.snapshotFloor && epoch === root.daemonEpoch
+                    && fence === root.focusFence && root.wmActive;
+                const targets = hides.map(h => {
+                    const registration = root.windowSignals[h.internal_id];
+                    return { registration, attempt: registration && registration.attempt };
+                });
                 for (let i = 0; i < hides.length; i++) {
+                    if (!batchLive()) break;
                     const h = hides[i];
                     const win = root.trackedWindows[h.internal_id];
                     if (!win || win.deleted) {
@@ -1242,7 +1385,10 @@ Item {
                         });
                         continue;
                     }
-                    const registration = root.windowSignals[h.internal_id];
+                    const registration = targets[i].registration;
+                    if (!registration || !registration.live || registration.txGen > h.tx_gen
+                            || registration.attempt !== targets[i].attempt
+                            || root.windowSignals[h.internal_id] !== registration) continue;
                     // Even a native minimize supersedes the previous move.
                     const attempt = {};
                     registration.attempt = attempt;
@@ -1265,18 +1411,21 @@ Item {
                         // Establish the visible baseline before publishing
                         // provisional ownership for the skip writes.
                         registration.observeMinimized();
-                        const flags = registration.releasing || win;
+                        const flags = registration.releasing || registration.repair || win;
+                        registration.repair = null;
+                        registration.released = null;
                         root.hiddenSavedFlags[h.internal_id] = {
                             skipTaskbar: Boolean(flags.skipTaskbar),
                             skipSwitcher: Boolean(flags.skipSwitcher),
                             skipPager: Boolean(flags.skipPager)
                         };
                     }
-                    const lifetime = root.lifetime;
                     const saved = root.hiddenSavedFlags[h.internal_id];
                     // Native setters may synchronously release or replace the hide.
                     // The final minimized bit alone cannot prove ownership.
-                    const ownsHide = () => lifetime.live && registration.live
+                    const ownsHide = () => batchLive() && registration.live
+                        && root.windowSignals[h.internal_id] === registration
+                        && root.trackedWindows[h.internal_id] === win
                         && registration.attempt === attempt
                         && registration.txGen === h.tx_gen
                         && root.hiddenSavedFlags[h.internal_id] === saved
@@ -1303,6 +1452,8 @@ Item {
                             continue;
                         }
                     }
+                    saved.hideGen = h.tx_gen;
+                    saved.epoch = epoch;
                     root.queueEvent({
                         type: "WindowHidden",
                         internal_id: h.internal_id,
@@ -1311,6 +1462,7 @@ Item {
                 }
                 if (newest) {
                     const current = () => script.live && focusFloor === root.snapshotFloor
+                        && epoch === root.daemonEpoch
                         && fence === root.focusFence && root.wmActive
                         && focus.focus_gen === root.latestFocusGen
                         && (targetId === null || (listener && listener.live && target
@@ -1451,15 +1603,27 @@ Item {
                 break;
             }
             case "RestoreAll": {
+                const sameSession = root.recoveryFence();
+                root.wmActive = false;
+                if (!sameSession()) break;
                 root.closeModalOverlay();
+                if (!sameSession()) break;
                 const restored = root.restoreAllHiddenSync();
+                if (!sameSession()) break;
+                const releases = {};
+                for (const id of Object.keys(root.windowSignals)) {
+                    const generation = root.verifiedRelease(id, root.windowSignals[id], root.trackedWindows[id]);
+                    if (generation !== undefined) releases[id] = generation;
+                }
+                if (!sameSession()) break;
                 root.queueEvent({
                     type: "RestoreSummary",
                     token: cmd.token,
                     restored: restored,
+                    releases: releases,
                     // Include hides created during recovery. Zero authorizes
                     // daemon WAL removal, so it requires no outstanding owner.
-                    failed: Object.keys(root.hiddenSavedFlags).length
+                    failed: root.outstandingRestores()
                 });
                 break;
             }

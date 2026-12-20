@@ -52,6 +52,13 @@ pub struct DragResizeSnapshot {
     pub child_weights: Vec<(TilingChild, f64)>,
 }
 
+#[derive(Clone, Copy)]
+struct LayoutMetrics {
+    unit_scale: f64,
+    inner_horizontal: i32,
+    inner_vertical: i32,
+}
+
 impl WorldState {
     /// Scales a logical config length into `monitor`'s native coordinate space (TDD.md §3.3 #1).
     pub fn scale_logical_px(logical: i32, unit_scale: f64) -> i32 {
@@ -72,10 +79,24 @@ impl WorldState {
 
     /// Computes `(virtual_root_rect, physical_root_rect, unit_scale)` for `ws`.
     pub fn workspace_root_rects(&self, ws: WorkspaceKey) -> Option<(Rect, Rect, f64)> {
+        let (virtual_root, physical_root, metrics) = self.workspace_layout_inputs(ws)?;
+        Some((virtual_root, physical_root, metrics.unit_scale))
+    }
+
+    fn workspace_layout_inputs(&self, ws: WorkspaceKey) -> Option<(Rect, Rect, LayoutMetrics)> {
         let ws_node = self.workspaces.get(ws)?;
         let mon = self.monitors.get(ws_node.monitor)?;
         let unit_scale = mon.info.unit_scale();
-        let virtual_root = inset_outer_gaps(mon.info.work_area, self.settings.gaps, unit_scale);
+        let gaps = if self.settings.monitor_gaps.is_empty() {
+            self.settings.gaps
+        } else {
+            let index = self
+                .monitor_order
+                .iter()
+                .position(|&mk| mk == ws_node.monitor)?;
+            *self.settings.monitor_gaps.get(index)?
+        };
+        let virtual_root = inset_outer_gaps(mon.info.work_area, gaps, unit_scale);
         let inset_h = i32::try_from(mon.info.tiling_height_inset).unwrap_or(i32::MAX);
         let physical_root = Rect::new(
             virtual_root.x,
@@ -83,25 +104,30 @@ impl WorldState {
             virtual_root.width,
             virtual_root.height.saturating_sub(inset_h).max(0),
         );
-        Some((virtual_root, physical_root, unit_scale))
+        let metrics = LayoutMetrics {
+            unit_scale,
+            inner_horizontal: Self::scale_logical_px(gaps.inner_horizontal, unit_scale),
+            inner_vertical: Self::scale_logical_px(gaps.inner_vertical, unit_scale),
+        };
+        Some((virtual_root, physical_root, metrics))
     }
 
     /// Pure on-demand virtual layout pass ensuring `last_virtual_rect` is fresh on `ws` even on
     /// background workspaces or mid-command chains (TDD.md §3.3 #4, §3.4).
     pub fn ensure_virtual_rects_fresh(&mut self, ws: WorkspaceKey) {
-        let Some((virtual_root, _, unit_scale)) = self.workspace_root_rects(ws) else {
+        let Some((virtual_root, _, metrics)) = self.workspace_layout_inputs(ws) else {
             return;
         };
         let Some(root) = self.workspaces.get(ws).map(|w| w.root_tiling) else {
             return;
         };
-        self.layout_container_recursive(root, virtual_root, virtual_root, unit_scale, true, None);
+        self.layout_container_recursive(root, virtual_root, virtual_root, metrics, true, None);
     }
 
     /// Runs full DPI-aware layout on `ws`, enforcing `I9` fullscreen rules on visible workspaces,
     /// caching both `last_virtual_rect` and `last_physical_rect`, and returning target physical rects.
     pub fn layout_workspace(&mut self, ws: WorkspaceKey) -> WorkspaceLayoutOutput {
-        let Some((virtual_root, physical_root, unit_scale)) = self.workspace_root_rects(ws) else {
+        let Some((virtual_root, physical_root, metrics)) = self.workspace_layout_inputs(ws) else {
             return WorkspaceLayoutOutput::default();
         };
         let Some(ws_node) = self.workspaces.get(ws) else {
@@ -127,7 +153,7 @@ impl WorldState {
             root,
             virtual_root,
             physical_root,
-            unit_scale,
+            metrics,
             false,
             Some(&mut output),
         );
@@ -249,7 +275,7 @@ impl WorldState {
         container: ContainerKey,
         virtual_rect: Rect,
         physical_rect: Rect,
-        unit_scale: f64,
+        metrics: LayoutMetrics,
         virtual_only: bool,
         out: Option<&mut WorkspaceLayoutOutput>,
     ) {
@@ -288,7 +314,7 @@ impl WorldState {
                 inhabited[0],
                 virtual_rect,
                 physical_rect,
-                unit_scale,
+                metrics,
                 virtual_only,
                 out,
             );
@@ -302,7 +328,7 @@ impl WorldState {
                     orientation,
                     virtual_rect,
                     physical_rect,
-                    unit_scale,
+                    metrics,
                     virtual_only,
                     out,
                 );
@@ -314,7 +340,7 @@ impl WorldState {
                     orientation,
                     virtual_rect,
                     physical_rect,
-                    unit_scale,
+                    metrics,
                     virtual_only,
                     out,
                 );
@@ -332,7 +358,7 @@ impl WorldState {
         orientation: Orientation,
         virtual_rect: Rect,
         physical_rect: Rect,
-        unit_scale: f64,
+        metrics: LayoutMetrics,
         virtual_only: bool,
         mut out: Option<&mut WorkspaceLayoutOutput>,
     ) {
@@ -353,11 +379,10 @@ impl WorldState {
             allocate_proportional_spans(p_axis_span, &weights)
         };
 
-        let raw_inner_gap = match orientation {
-            Orientation::Horizontal => self.settings.gaps.inner_horizontal,
-            Orientation::Vertical => self.settings.gaps.inner_vertical,
+        let inner_gap = match orientation {
+            Orientation::Horizontal => metrics.inner_horizontal,
+            Orientation::Vertical => metrics.inner_vertical,
         };
-        let inner_gap = Self::scale_logical_px(raw_inner_gap, unit_scale);
         let k = inhabited.len();
 
         let mut v_cursor = match orientation {
@@ -388,7 +413,7 @@ impl WorldState {
                 child,
                 child_virtual_rect,
                 child_physical_rect,
-                unit_scale,
+                metrics,
                 virtual_only,
                 out.as_deref_mut(),
             );
@@ -406,7 +431,7 @@ impl WorldState {
         orientation: Orientation,
         virtual_rect: Rect,
         physical_rect: Rect,
-        unit_scale: f64,
+        metrics: LayoutMetrics,
         virtual_only: bool,
         mut out: Option<&mut WorkspaceLayoutOutput>,
     ) {
@@ -415,7 +440,7 @@ impl WorldState {
             .iter()
             .find_map(|mru_child| inhabited.iter().position(|ch| ch == mru_child))
             .unwrap_or(0);
-        let pad = Self::scale_logical_px(self.settings.accordion_padding, unit_scale);
+        let pad = Self::scale_logical_px(self.settings.accordion_padding, metrics.unit_scale);
 
         for (i, &child) in inhabited.iter().enumerate() {
             let (pad_before, pad_after) = accordion_padding_for_index(pad, i, k, mru_index);
@@ -428,7 +453,7 @@ impl WorldState {
                 child,
                 virtual_rect,
                 child_physical_rect,
-                unit_scale,
+                metrics,
                 virtual_only,
                 out.as_deref_mut(),
             );
@@ -440,7 +465,7 @@ impl WorldState {
         child: TilingChild,
         virtual_rect: Rect,
         physical_rect: Rect,
-        unit_scale: f64,
+        metrics: LayoutMetrics,
         virtual_only: bool,
         out: Option<&mut WorkspaceLayoutOutput>,
     ) {
@@ -464,7 +489,7 @@ impl WorldState {
                     sub_ck,
                     virtual_rect,
                     physical_rect,
-                    unit_scale,
+                    metrics,
                     virtual_only,
                     out,
                 );
