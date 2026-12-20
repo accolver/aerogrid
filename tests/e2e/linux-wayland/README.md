@@ -30,6 +30,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_GNOME_RESTORE_FAILURE=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=occupied bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=pending bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -45,6 +46,11 @@ This directory provides reproducible headless verification for `aero-backend-lin
    A passing fixture also requires Shell to exit normally on SIGTERM. The
    Debian teardown control withholds SIGTERM to verify that forced cleanup
    fails a passing run and preserves an earlier readiness failure.
+
+   `AEROGRID_GNOME_RESTORE_FAILURE=1` makes the disposable extension throw
+   before unminimizing one live fixture. Check the partial shutdown reply,
+   unchanged journal across shutdown and a failed D-Bus recovery, then
+   a successful one-window `--recover-only` retry and journal removal (#166).
 
    The GNOME 46 and 48 desktop jobs run `AEROGRID_MODAL=1` in a separate
    headless session with its own observer and no client windows. It checks
