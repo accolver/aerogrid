@@ -63,9 +63,11 @@ impl DaemonBrain {
         }
 
         match cmd {
-            CmdArgs::Focus { .. }
-            | CmdArgs::FocusBackAndForth
-            | CmdArgs::Move { .. }
+            // Focus can change the layout diff without renewing silent Wayland moves.
+            CmdArgs::Focus { .. } | CmdArgs::FocusBackAndForth => self.exec_tree_cmd(cmd, tx),
+            CmdArgs::FocusMonitor { .. } => self.exec_workspace_monitor_cmd(cmd, tx),
+
+            CmdArgs::Move { .. }
             | CmdArgs::JoinWith { .. }
             | CmdArgs::Split { .. }
             | CmdArgs::Swap { .. }
@@ -81,7 +83,6 @@ impl DaemonBrain {
             | CmdArgs::WorkspaceBackAndForth
             | CmdArgs::SummonWorkspace { .. }
             | CmdArgs::MoveNodeToWorkspace { .. }
-            | CmdArgs::FocusMonitor { .. }
             | CmdArgs::MoveNodeToMonitor { .. }
             | CmdArgs::MoveWorkspaceToMonitor { .. } => {
                 self.invalidate_unobserved_moves();
@@ -1466,6 +1467,7 @@ impl DaemonBrain {
         self.config_generation = self.config_generation.saturating_add(1);
         self.sync_runtime_backend_config();
         if want {
+            self.cancel_gnome_disable();
             self.last_dispatched_rects.clear();
             let restore_mode = if self.config.modes.contains_key("main") {
                 Some("main".to_owned())

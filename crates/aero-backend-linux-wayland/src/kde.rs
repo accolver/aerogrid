@@ -453,6 +453,7 @@ impl KWinBridgeIface {
                         })
                         .collect();
                     recon_ev = Some(PlatformEvent::BridgeReconnected {
+                        gnome: None,
                         monitors,
                         live_windows,
                         minimize_ownership_known: windows_wire
@@ -1540,6 +1541,7 @@ fn reduce_kwin_event(
                 })
                 .collect();
             out.push(PlatformEvent::BridgeReconnected {
+                gnome: None,
                 monitors: mon_infos,
                 live_windows,
                 minimize_ownership_known: windows.iter().all(|w| w.hidden_by_aerospace.is_some()),

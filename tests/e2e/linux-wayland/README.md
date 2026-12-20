@@ -24,8 +24,10 @@ This directory provides reproducible headless verification for `aero-backend-lin
    ```bash
    cargo build --locked --bin aerospaced --bin aerospace
    bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_GESTURES=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=occupied bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MIXED=pending bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -38,11 +40,39 @@ This directory provides reproducible headless verification for `aero-backend-lin
    Each invocation creates two native top levels in one fixture process.
    Missing prerequisites or a bridge that fails to load fail the test.
 
+   `AEROGRID_GESTURES=1` runs a separate single-output GTK 3 scenario for
+   [#42](https://github.com/accolver/aerogrid/issues/42). The disposable
+   observer drives Clutter virtual devices in the new headless Shell only.
+   GTK handles Button1 on its own header bar. The observer records Mutter's
+   move grabs, modifier masks, native IDs and frames independently of the
+   installed bridge. Check the printed frame pairs and CLI layouts for plain
+   swap, Alt+Escape, disabling mid-grab, Alt edge resize, and Alt moves
+   with the modifier held through release or released early.
+   This exercises compositor input routing, not physical devices, kernel
+   input drivers or the user's desktop shortcut configuration.
+
+   Local evidence (production base `b0a141b`, extracted GNOME Shell 46.0
+   and 48.7, virtual 1280×800): the left frame `[8,40,628,752]` moved to
+   `[490,80,628,752]`. Plain drop swapped the two tiles; Escape returned
+   the original frame at grab end. Disabling the bridge left the grab active
+   until release, then re-enabling restored both tiles. Alt resize changed
+   widths to 548 and 708 with the 8px gap intact. After balancing, both
+   early and held Alt drops left the moved window floating at the drop frame
+   and its peer at `[8,40,1264,752]`. Both native IDs remained unminimized.
+   Physical input and current-stable Shell verification remain open in #42.
+
    `AEROGRID_MINIMIZE_REFRESH=1` injects signal loss into the disposable
    extension copy only. The observer minimizes and restores a real fixture.
    Each lost delta is replaced by a same-stream Hello. Check the peer's
    expanded frame, the restored split, and both workspace-owned hides across
-   a third Hello before the normal reload and crash recovery checks (#89).
+   a third Hello (#89). The installed test copy also sends a Hello on
+   `enable off` with both hides owned. Check both original frames and the
+   empty journal before re-enabling, re-hiding and testing crash recovery
+   (#108). Then disconnect immediately after inactive config, require replay
+   within the three-second recovery timer (#118), and on the next disable
+   send a pre-hide visible Hello followed by both delayed Hidden replies
+   (#117). Check native frames and disk WAL without CLI probes between
+   disable and convergence. L4 holds Stage A to force cancellation ordering.
 
    On GNOME failure after fixture launch, inspect `failure.json` in the private
    runtime directory or the uploaded diagnostics. Unlike `frames.json`, this
@@ -54,6 +84,42 @@ This directory provides reproducible headless verification for `aero-backend-lin
    **after** the failure. Those queries can trigger another layout transaction;
    `after_queries` is for comparison only. Missing or unreadable sources are
    reported separately. No diagnostic observation can satisfy a test assertion.
+
+   For GTK gestures (#139), `gesture.expected` identifies the pending native
+   window, aim point and command serial before button-down. `gesture.probes`
+   keeps the last eight distinct observer ticks read while aiming, including
+   stale serials and ticks without two distinct fixture IDs (`fixture_valid`
+   is false). Compare the reactive `hit` and raw window `owner` with
+   `target`, which also requires normal Shell mode and a hidden overview.
+   `native.input` is a separate pre-query sample. Never infer the failed
+   pick from `frames.json` after cleanup. Replay the diagnostic checks with
+   `python3 -B tests/e2e/test_gnome_failure.py`.
+
+   For GNOME re-hide failures (#92), `failure.json` freezes `bridge` before the
+   queries. The private runner appends a test-only shim to the installed copy.
+   Its last 96 events use increasing `order`, monotonic microseconds `us`, and
+   a `stream` number per socket (zero means disconnected). A same-stream Hello
+   is not a reconnect. Check `dropped` (overwritten events), `errors`, and
+   `observerSeq`/`flushedUs` for gaps or staleness. `rehide-live.json` can
+   advance during cleanup. The ring retains separate reconnect, close, disable
+   and WAL warning summaries. Only the warning class and sequence are included.
+
+   Compare `hide` and `show` receipts by `id`, `tx` and `unhide`; compare their
+   immediate `-result` states with Mutter `notify`, `pending`, `owned` and
+   independent native frames. `focus` uses its own generation. An `-attempt`
+   records a call to send, not delivery; `depth` and `refresh` are pre-send
+   samples. `locked` is Shell session state, not the daemon's lock fence.
+   Missing receipts cannot distinguish a daemon omission from lost delivery
+   or trace gaps. Use `AEROGRID_GNOME_TRACE=0` for an uninstrumented control,
+   or `AEROGRID_GNOME_TRACE=keep` with an existing `AEROGRID_DIAGNOSTICS`
+   directory to retain the live trace on success.
+
+   The separate Ubuntu GTK collision step reserves `.recovery.json.tmp.<daemon_pid>.3`
+   before re-enabling the bridge. The observer pairs `wal-warning.json` with
+   `frames.json` by sample sequence. A fresh sample must show the file-exists
+   warning for the failed write and both clients hidden under the retry WAL
+   before any CLI probe. This demonstrates a failure mechanism, not the hosted cause
+   (#92). A late write after timeout can also publish entries without a hide.
 
 4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):
    ```bash
@@ -78,6 +144,23 @@ This directory provides reproducible headless verification for `aero-backend-lin
    hide the same UUIDs under a newer journal sequence on the same daemon.
    A round trip to workspace 1 checks native focus, journal pruning and
    a fresh hide before the separate SIGKILL recovery check.
+
+   For [#134](https://github.com/accolver/aerogrid/issues/134), repeat the Qt
+   command in fresh sessions without adding delays or extra CLI queries.
+   If a lifecycle assertion fails after fixture launch, `failure.json` is
+   published in the private runtime directory before diagnostic CLI requests.
+   The runner copies it to the mounted diagnostics directory on failure.
+   Inspect `last_rehide_probe` first when present: these are the native and
+   journal observations from the actual re-hide check. Compare `native.seq`
+   to `shown_seq` and `journal.wal_seq` to `after_wal_seq`. Both must advance.
+   Check the original UUIDs and adopted handles (`null` for an unknown UUID),
+   minimize state, taskbar/switcher/pager flags, same-daemon ownership and
+   both fixture journal handles. Top-level `native` and `journal` are separate
+   failure-time samples. `logical`, `focused_workspace` and `after_queries`
+   are later diagnostics only: even read-only requests may trigger layout.
+   Sources and CLI responses are limited to 64 KiB each, with a one-second
+   deadline per CLI request. Run the offline checks with
+   `python3 -B tests/e2e/test_kwin_failure.py`.
 
 5. **Protocol suite in a container (`Containerfile`)**:
    ```bash

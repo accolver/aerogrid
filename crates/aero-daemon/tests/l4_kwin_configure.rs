@@ -165,20 +165,18 @@ impl Session {
         for op in self.brain.take_pending_coordinator_ops() {
             match op {
                 PendingCoordinatorOp::PruneAllHidden {
+                    retain_gnome,
                     wal_seq,
                     monitors,
                     now_ms,
                 } => {
                     self.coordinator
                         .clone()
-                        .prune_all_hidden_async(wal_seq, monitors, now_ms)
+                        .prune_all_hidden_async(wal_seq, monitors, now_ms, retain_gnome)
                         .await;
                 }
                 PendingCoordinatorOp::ExecutePlan(packet) => assert_eq!(
-                    self.coordinator
-                        .clone()
-                        .execute_plan_async(packet.plan, packet.monitors, packet.now_ms)
-                        .await,
+                    self.coordinator.clone().execute_packet_async(*packet).await,
                     []
                 ),
                 _ => panic!("unexpected coordinator operation"),
