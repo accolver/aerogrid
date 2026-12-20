@@ -7,6 +7,8 @@ from gi.repository import GLib
 loaded = os.environ.get("AEROGRID_BUDGETS") in ("loaded", "loaded-live")
 gestures = os.environ.get("AEROGRID_GESTURES") == "1"
 indices = range(2)
+if sys.argv[1:] == ["--control"]:
+    indices = [2]
 if loaded:
     client = int(sys.argv[1])
     GLib.set_prgname(f"aerogrid-editor-{client}")

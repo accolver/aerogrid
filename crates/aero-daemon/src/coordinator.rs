@@ -13,7 +13,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+mod timing;
+
+struct WalJob {
+    handle: tokio::task::JoinHandle<Result<WalDocument, String>>,
+    trace: Option<Arc<timing::Attempt>>,
+}
 
 use aero_platform::{
     ApplyOutcome, DesiredLayoutPlan, HideMethod, PlatformBackend, PlatformWindowHandle,
@@ -107,6 +114,7 @@ pub struct RetirementReceipt {
 /// rapid workspace switches can NEVER overtake each other, hide a newly visible window, or
 /// overwrite `recovery.json` with a stale `wal_seq`.
 pub struct PlanCoordinator {
+    timings: Option<timing::History>,
     backend: Arc<dyn PlatformBackend>,
     wal: Arc<dyn WalWriter>,
     config: PlanCoordinatorConfig,
@@ -141,6 +149,7 @@ impl PlanCoordinator {
         config: PlanCoordinatorConfig,
     ) -> Self {
         Self {
+            timings: None,
             backend,
             wal,
             config,
@@ -150,6 +159,18 @@ impl PlanCoordinator {
             last_gnome_flush: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             stage_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    #[must_use]
+    pub fn with_x11_wal_timings(mut self) -> Self {
+        self.timings = Some(timing::History::default());
+        self
+    }
+
+    pub(crate) fn append_wal_timings(&self, handle: PlatformWindowHandle, out: &mut String) {
+        if let Some(history) = &self.timings {
+            history.append(handle, out);
         }
     }
 
@@ -983,6 +1004,7 @@ impl PlanCoordinator {
         // prune below. finish_plan checks current authority independently.
         let gnome = packet.gnome_epoch.is_some();
         let superseded = !gnome && self.superseded(plan.plan_id);
+        let trace = wal_future.as_ref().and_then(|job| job.trace.clone());
         let hides_allowed = self
             .await_wal_stage_async(
                 wal_future,
@@ -1000,6 +1022,7 @@ impl PlanCoordinator {
             packet.gnome_epoch,
             focus_lifetime,
             hides_allowed,
+            trace.as_deref(),
             &mut outcomes,
         );
         if !admitted && hides_allowed && has_hides && packet.gnome_epoch.is_some() {
@@ -1028,6 +1051,7 @@ impl PlanCoordinator {
         gnome_epoch: Option<u64>,
         focus_lifetime: Option<[u32; 4]>,
         hides_allowed: bool,
+        trace: Option<&timing::Attempt>,
         outcomes: &mut Vec<ApplyOutcome>,
     ) -> bool {
         let admitted = if !self.current_plan(plan.plan_id) {
@@ -1042,6 +1066,9 @@ impl PlanCoordinator {
                 outcomes,
             )
         } else {
+            if let Some(t) = trace.filter(|_| hides_allowed) {
+                let _ = t.dispatch.set(Instant::now());
+            }
             self.dispatch_stage_b(
                 plan.plan_id,
                 plan.hides,
@@ -1082,18 +1109,39 @@ impl PlanCoordinator {
         monitors: &[WalMonitorEntry],
         now_ms: u64,
         cancelled: Arc<AtomicBool>,
-    ) -> tokio::task::JoinHandle<Result<WalDocument, String>> {
+    ) -> WalJob {
         let doc =
             self.prepare_wal_doc_with_hides(plan.wal_seq, &plan.recovery_entries, monitors, now_ms);
         let wal = Arc::clone(&self.wal);
-        tokio::task::spawn_blocking(move || {
-            let doc = doc?;
+        let trace = self.timings.as_ref().and_then(|h| h.begin(plan));
+        let worker = trace.clone();
+        if let Some(t) = &trace {
+            let _ = t.submitted.set(Instant::now());
+        }
+        let handle = tokio::task::spawn_blocking(move || {
+            if let Some(t) = &worker {
+                let _ = t.worker.set(Instant::now());
+            }
+            let finish = |status| {
+                if let Some(t) = &worker {
+                    let _ = t.returned.set((Instant::now(), status));
+                }
+            };
+            let doc = doc.inspect_err(|_| finish("prepare_error"))?;
             if cancelled.load(Ordering::Acquire) {
+                finish("cancelled");
                 return Err("WAL commit cancelled after timeout".to_owned());
             }
-            wal.write_wal(&doc).map_err(|e| e.to_string())?;
+            let written = if let Some(t) = &worker {
+                wal.write_observed(&doc, &t.disk)
+            } else {
+                wal.write_wal(&doc)
+            };
+            finish(if written.is_ok() { "ok" } else { "write_error" });
+            written.map_err(|e| e.to_string())?;
             Ok(doc)
-        })
+        });
+        WalJob { handle, trace }
     }
 
     fn rollback_unadmitted(&self, seq: u64, monitors: Vec<WalMonitorEntry>, now_ms: u64) {
@@ -1165,21 +1213,32 @@ impl PlanCoordinator {
 
     async fn await_wal_stage_async(
         &self,
-        wal_future: Option<tokio::task::JoinHandle<Result<WalDocument, String>>>,
+        wal_future: Option<WalJob>,
         wal_cancelled: &AtomicBool,
         superseded: bool,
         (plan_id, wal_seq, gnome): (u64, u64, bool),
         recovery_entries: &[RecoveryEntry],
         outcomes: &mut Vec<ApplyOutcome>,
     ) -> bool {
+        let trace = wal_future.as_ref().and_then(|job| job.trace.clone());
+        let record = |kind| {
+            if let Some(t) = &trace {
+                let _ = t.verdict.set((Instant::now(), kind));
+            }
+        };
+        if let Some(t) = trace.as_ref().filter(|_| !superseded) {
+            let _ = t.wait.set(Instant::now());
+        }
         match wal_future {
             None => !superseded,
             Some(_) if superseded => {
                 wal_cancelled.store(true, Ordering::Release);
+                record("superseded");
                 false
             }
-            Some(handle) => match tokio::time::timeout(self.config.wal_timeout, handle).await {
+            Some(job) => match tokio::time::timeout(self.config.wal_timeout, job.handle).await {
                 Ok(Ok(Ok(_doc))) => {
+                    record("ack");
                     if !gnome && self.latest_plan_id.load(Ordering::Acquire) > plan_id {
                         false
                     } else {
@@ -1188,6 +1247,7 @@ impl PlanCoordinator {
                     }
                 }
                 Ok(Ok(Err(reason))) => {
+                    record("write_error");
                     outcomes.push(ApplyOutcome::WalFailed {
                         kind: WalFailure::Write,
                         plan_id,
@@ -1197,6 +1257,7 @@ impl PlanCoordinator {
                     false
                 }
                 Ok(Err(join_err)) => {
+                    record("join_error");
                     outcomes.push(ApplyOutcome::WalFailed {
                         kind: WalFailure::Worker,
                         plan_id,
@@ -1207,6 +1268,7 @@ impl PlanCoordinator {
                 }
                 Err(_elapsed) => {
                     wal_cancelled.store(true, Ordering::Release);
+                    record("deadline");
                     outcomes.push(ApplyOutcome::WalFailed {
                         kind: WalFailure::Deadline,
                         plan_id,
