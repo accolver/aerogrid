@@ -85,15 +85,24 @@ jobs:
           export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics/modal"
           mkdir -p "$AEROGRID_DIAGNOSTICS"
           AEROGRID_MODAL=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
-      - name: Check KWin failure evidence against recorded observer data
-        if: matrix.desktop == 'kde'
-        run: python3 -B tests/e2e/test_kwin_failure.py
       - name: Verify GNOME re-hide after a one-shot WAL collision
         if: matrix.desktop == 'gnome'
         run: |
           export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics/wal-collision"
           mkdir -p "$AEROGRID_DIAGNOSTICS"
           AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+      - name: Verify GNOME SIGKILL before native show and before prune publication
+        if: matrix.desktop == 'gnome'
+        run: |
+          python3 -B tests/e2e/test_gnome_mid_show.py
+          cargo build --release --locked --bin aerospaced --bin aerospace
+          export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics/mid-show"
+          mkdir -p "$AEROGRID_DIAGNOSTICS"
+          AEROGRID_MID_SHOW=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+          AEROGRID_GNOME_PRUNE=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
+      - name: Check KWin failure evidence against recorded observer data
+        if: matrix.desktop == 'kde'
+        run: python3 -B tests/e2e/test_kwin_failure.py
       - name: Verify Debian compositor in a private virtual display
         if: matrix.desktop != 'gnome'
         env:
