@@ -61,6 +61,11 @@ if [[ $# == 1 ]]; then
         fi
         rm -rf "$work"
     else
+        status=$?
+        if [[ $1 == gnome ]]; then
+            # Diagnostic collection must not replace the private session's failure.
+            set +e
+        fi
         echo "$1 test failed; diagnostics retained in $work" >&2
         grep -v 'AG-FRAMES:' "$work/run/shell.log" | uniq | tail -100 >&2 || true
         tail -2 "$work/run/shell.log" >&2 || true
@@ -69,6 +74,7 @@ if [[ $# == 1 ]]; then
         if [[ -d $diagnostics ]]; then
             find "$work/run" -maxdepth 1 -type f -exec cp '{}' "$diagnostics/" \;
         fi
+        if [[ $1 == gnome ]]; then exit "$status"; fi
         exit 1
     fi
     exit
@@ -185,13 +191,25 @@ fi
 shell_pid=$!
 export AEROGRID_SHELL_PID=$shell_pid
 stop_compositor() {
-    kill "$shell_pid" 2>/dev/null || true
+    local status=$? term_rc=0 shell_rc=0 i
+    kill "$shell_pid" 2>/dev/null || term_rc=$?
     for ((i=0; i<50; i++)); do
         kill -0 "$shell_pid" 2>/dev/null || break
         sleep 0.1
     done
-    kill -KILL "$shell_pid" 2>/dev/null || true
-    wait "$shell_pid" || true
+    if ((i == 50)) || [[ $XDG_CURRENT_DESKTOP == KDE ]]; then
+        kill -KILL "$shell_pid" 2>/dev/null || true
+    fi
+    wait "$shell_pid" || shell_rc=$?
+    if [[ $XDG_CURRENT_DESKTOP == GNOME ]] && ((term_rc || shell_rc)); then
+        echo "GNOME Shell teardown: TERM=$term_rc wait=$shell_rc" >&2
+        # Only override a passing fixture. Prefer the actual child status
+        # if Shell had already crashed before we could send TERM.
+        if ((status == 0)); then
+            if ((shell_rc)); then exit "$shell_rc"; fi
+            exit "$term_rc"
+        fi
+    fi
 }
 trap stop_compositor EXIT
 export WAYLAND_DISPLAY=aerogrid-test
