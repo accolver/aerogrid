@@ -1505,6 +1505,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
             enabled: true,
             read_only: false,
             workspaces: vec!["1".to_owned(), "2".to_owned()],
+            visible_workspaces: Vec::new(),
             focused_monitor_id: Some("mon-0".to_owned()),
             wal_warning: Some("disk full".to_owned()),
             login_item_warning: None,
