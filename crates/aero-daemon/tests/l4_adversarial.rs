@@ -297,7 +297,7 @@ impl L4Harness {
         let id = self.send_ipc(args);
         let replies = self.brain.take_completed_ipc();
         let Some(found) = replies.into_iter().find(|r| r.request_id == id) else {
-            panic!("expected immediate reply for {args:?}");
+            panic!("expected immediate IPC reply for request {id:?}");
         };
         found.answer
     }
@@ -6831,18 +6831,18 @@ alt-1 = 'workspace 1'
         let ans = h.run_ipc_sync(forbidden);
         assert_eq!(
             ans.exit_code, 2,
-            "expected --read-only rejection for {forbidden:?}, got {ans:?}"
+            "expected --read-only rejection for {forbidden:?}"
         );
     }
     for secret_key in ["exec", "exec.env-vars"] {
         let ans = h.run_ipc_sync(&["config", "--get", secret_key]);
         assert_eq!(
             ans.exit_code, 2,
-            "expected --read-only redaction for config key '{secret_key}', got {ans:?}"
+            "expected --read-only rejection for protected config"
         );
         assert!(
             ans.stderr.contains("redacted"),
-            "expected explicit redaction message (not missing-key error) for '{secret_key}', got: {ans:?}"
+            "expected explicit redaction message, not a missing-key error"
         );
     }
     // Safe read-only queries (`list-windows --json`, `config --get mode.main.binding --keys`) succeed!
