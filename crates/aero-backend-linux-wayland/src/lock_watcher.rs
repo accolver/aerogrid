@@ -177,6 +177,9 @@ pub async fn watch_session_screensaver(
     emitter: LockStateEmitter,
 ) -> Result<(), zbus::Error> {
     let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
+    // Activate the receiver before AddMatch: a signal may follow the
+    // first rule immediately, while the second RPC is still in flight.
+    let mut stream = MessageStream::from(&conn);
     for iface in ["org.gnome.ScreenSaver", "org.freedesktop.ScreenSaver"] {
         if let Ok(rule) = MatchRule::builder()
             .msg_type(MessageType::Signal)
@@ -188,7 +191,6 @@ pub async fn watch_session_screensaver(
         }
     }
 
-    let mut stream = MessageStream::from(&conn);
     while let Some(msg_res) = stream.next().await {
         let Ok(msg) = msg_res else {
             break;
@@ -289,10 +291,11 @@ async fn watch_login1_system_bus(
 ) -> Result<(), zbus::Error> {
     const LOGIN1_BUS: &str = "org.freedesktop.login1";
     let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
+    // Retain transitions received during match installation and owner lookup.
+    let mut stream = MessageStream::from(&conn);
     let (my_session_path, mut login1_owner) =
         subscribe_login1_rules(&conn, &dbus, LOGIN1_BUS).await;
 
-    let mut stream = MessageStream::from(&conn);
     while let Some(msg_res) = stream.next().await {
         let Ok(msg) = msg_res else {
             break;

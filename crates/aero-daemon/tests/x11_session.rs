@@ -82,7 +82,7 @@ impl Bus {
         }
     }
 
-    async fn subscribed(&self, member: &str) {
+    async fn subscribed(&self, member: &str, source: &str) {
         let stats = zbus::Proxy::new(
             &self.conn,
             "org.freedesktop.DBus",
@@ -95,14 +95,11 @@ impl Bus {
             loop {
                 let rules: std::collections::HashMap<String, Vec<String>> =
                     stats.call("GetAllMatchRules", &()).await.unwrap();
-                if rules.values().flatten().any(|rule| {
-                    rule.contains(member)
-                        && if member == SAVER {
-                            rule.contains("ActiveChanged")
-                        } else {
-                            rule.contains(SESSION)
-                        }
-                }) {
+                if rules
+                    .values()
+                    .flatten()
+                    .any(|rule| rule.contains(member) && rule.contains(source))
+                {
                     break;
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -185,6 +182,7 @@ impl Desktop {
         let daemon = Command::new(env!("CARGO_BIN_EXE_aerospaced"))
             .env("DBUS_SESSION_BUS_ADDRESS", session)
             .env("DBUS_SYSTEM_BUS_ADDRESS", system)
+            .arg("--no-watchdog")
             .args(["--backend", "x11", "--display", &display, "--socket"])
             .arg(&sock)
             .arg("--wal-path")
@@ -306,8 +304,9 @@ async fn wake_while_locked_then_relock_during_grace() {
     system.conn.request_name(LOGIN).await.unwrap();
     session.conn.request_name(SAVER).await.unwrap();
     let d = Desktop::start(&session.address, &system.address).await;
-    session.subscribed("org.freedesktop.ScreenSaver").await;
-    system.subscribed("PropertiesChanged").await;
+    session.subscribed("ActiveChanged", SAVER).await;
+    system.subscribed("PropertiesChanged", SESSION).await;
+    system.subscribed("NameOwnerChanged", LOGIN).await;
     let login = system
         .conn
         .object_server()
@@ -343,7 +342,8 @@ async fn system_only_survives_login_service_replacement() {
         .unwrap();
     bus.conn.request_name(LOGIN).await.unwrap();
     let d = Desktop::start(MISSING, &bus.address).await;
-    bus.subscribed("PropertiesChanged").await;
+    bus.subscribed("PropertiesChanged", SESSION).await;
+    bus.subscribed("NameOwnerChanged", LOGIN).await;
     bus.hint(true).await;
     d.remains_visible(100).await;
     assert!(d.command(&["workspace", "2"]));
@@ -369,6 +369,10 @@ async fn missing_buses_and_absent_services_allow_normal_switches() {
     let bus = Bus::start().await;
     for address in [MISSING, &bus.address] {
         let d = Desktop::start(address, address).await;
+        if address != MISSING {
+            bus.subscribed("ActiveChanged", SAVER).await;
+            bus.subscribed("NameOwnerChanged", LOGIN).await;
+        }
         assert!(d.command(&["workspace", "2"]));
         d.hides().await;
         d.stop().await;
@@ -403,7 +407,7 @@ async fn loss_of_locker_and_bus_is_not_an_unlock() {
     let mut bus = Bus::start().await;
     bus.conn.request_name(SAVER).await.unwrap();
     let d = Desktop::start(&bus.address, MISSING).await;
-    bus.subscribed("org.freedesktop.ScreenSaver").await;
+    bus.subscribed("ActiveChanged", SAVER).await;
     bus.saver(true).await;
     d.remains_visible(100).await;
     assert!(d.command(&["workspace", "2"]));
