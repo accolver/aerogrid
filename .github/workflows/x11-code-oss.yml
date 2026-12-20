@@ -29,7 +29,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
-      - run: cargo build --locked --bin aerospaced
+      - run: cargo build --locked --bin aerospaced --bin aerospace
       - name: Prepare private display dependencies on the disposable runner
         run: |
           sudo apt-get update
@@ -51,4 +51,5 @@ jobs:
             -o "$stage/editor.tar.gz"
           echo "ca1895aa040bd91a09c709d79eac7862d8c1aa0237fdc25b503deeb8bcd87efd  $stage/editor.tar.gz" | sha256sum -c -
           tar -xzf "$stage/editor.tar.gz" -C "$stage" --no-same-owner
-          /usr/bin/python3 -Bu tests/e2e/linux-x11/code_oss.py "$stage/codium" target/debug/aerospaced
+          /usr/bin/python3 -Bu tests/e2e/linux-x11/code_oss.py "$stage/codium" target/debug/aerospaced \
+            --diagnostic-cli target/debug/aerospace
