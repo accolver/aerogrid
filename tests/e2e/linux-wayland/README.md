@@ -24,6 +24,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    ```bash
    cargo build --locked --bin aerospaced --bin aerospace
    bash tests/e2e/linux-wayland/run-compositor.sh gnome
+   AEROGRID_GESTURES=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_MINIMIZE_REFRESH=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh gnome
    AEROGRID_GNOME_WAL_COLLISION=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -38,6 +39,27 @@ This directory provides reproducible headless verification for `aero-backend-lin
    test-only extension reports Mutter frames, focus and minimized state.
    Each invocation creates two native top levels in one fixture process.
    Missing prerequisites or a bridge that fails to load fail the test.
+
+   `AEROGRID_GESTURES=1` runs a separate single-output GTK 3 scenario for
+   [#42](https://github.com/accolver/aerogrid/issues/42). The disposable
+   observer drives Clutter virtual devices in the new headless Shell only.
+   GTK handles Button1 on its own header bar. The observer records Mutter's
+   move grabs, modifier masks, native IDs and frames independently of the
+   installed bridge. Check the printed frame pairs and CLI layouts for plain
+   swap, Alt+Escape, disabling mid-grab, Alt edge resize, and Alt moves
+   with the modifier held through release or released early.
+   This exercises compositor input routing, not physical devices, kernel
+   input drivers or the user's desktop shortcut configuration.
+
+   Local evidence (production base `b0a141b`, extracted GNOME Shell 46.0
+   and 48.7, virtual 1280×800): the left frame `[8,40,628,752]` moved to
+   `[490,80,628,752]`. Plain drop swapped the two tiles; Escape returned
+   the original frame at grab end. Disabling the bridge left the grab active
+   until release, then re-enabling restored both tiles. Alt resize changed
+   widths to 548 and 708 with the 8px gap intact. After balancing, both
+   early and held Alt drops left the moved window floating at the drop frame
+   and its peer at `[8,40,1264,752]`. Both native IDs remained unminimized.
+   Physical input and current-stable Shell verification remain open in #42.
 
    `AEROGRID_MINIMIZE_REFRESH=1` injects signal loss into the disposable
    extension copy only. The observer minimizes and restores a real fixture.
