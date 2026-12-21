@@ -110,7 +110,11 @@ pub fn encode_kde_binding(
 
     let (base_qt_key, is_keypad) = physical_key_to_qt6(key);
     let (qt_key, shift_consumed) = if binding.modifiers.contains(KeyModifiers::SHIFT) {
-        if let Some(shifted) = shifted_qt6_punctuation(key) {
+        if key == PhysicalKey::Tab {
+            // Qt6 / Wayland translates Shift+Tab (ISO_Left_Tab) to Qt::Key_Backtab while keeping
+            // QT_SHIFT_MODIFIER in QKeySequence.
+            (0x0100_0002, false)
+        } else if let Some(shifted) = shifted_qt6_punctuation(key) {
             (shifted, true)
         } else {
             (base_qt_key, false)
