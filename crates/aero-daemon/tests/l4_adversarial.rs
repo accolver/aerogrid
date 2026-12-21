@@ -2828,8 +2828,14 @@ async fn gnome_two_late_publications_preserve_both_deadlines_without_bridge_prob
     }
     let trace = h.run_ipc_sync(&["debug-windows"]).stdout;
     assert!(!trace.contains("private"));
-    let lines: Vec<_> = trace.trim().lines().collect();
-    assert_eq!(lines.len(), 2);
+    let rows: Vec<_> = trace.trim().lines().collect();
+    assert_eq!(rows.len(), 4);
+    let (lines, decisions) = rows.split_at(2);
+    assert!(
+        decisions
+            .iter()
+            .all(|line| line.starts_with("gnome_hide: ") && line.ends_with("decision=submitted"))
+    );
     // The fresh solve was submitted after the first deadline. Simulated
     // retry intervals aren't wall-clock lower bounds on the measured gap.
     let offset = |line: &str, key: &str| {
@@ -3410,6 +3416,159 @@ async fn gnome_admission_remap_retains_disable_ownership() {
 }
 
 #[tokio::test]
+async fn gnome_hide_decisions_while_queued() -> Result<(), Box<dyn std::error::Error>> {
+    use std::task::{Context, Waker};
+    let tmp = tempfile::tempdir()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let gate = Arc::new(late_wal::Gate {
+        disk: aero_daemon::DiskWalWriter::new(tmp.path().join("state/recovery.json")),
+        fail_first: false.into(),
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(rx)),
+        finished: tokio::sync::Notify::new(),
+    });
+    let mut h = L4Harness::with_writer(
+        "config-version = 2",
+        TargetProfile::LinuxGnome,
+        false,
+        false,
+        Some(gate),
+    );
+    empty_gnome_snapshot(&mut h);
+    h.spawn_window(10, 100, "private");
+    h.run_ipc_sync(&["workspace", "2"]);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut first = Box::pin(h.coordinator.clone().execute_packet_async(h.next_hide()));
+    // Poll exactly once: the gated writer cannot complete, so the first
+    // future owns stage_lock until we resume it below.
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let mut pending = Vec::new();
+    let mut queue = |h: &mut L4Harness| {
+        h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+        let packet = h.next_hide();
+        pending.push(format!(
+            "gnome_hide: plan={} seq={} epoch=Some(1) hides=1 decision=",
+            packet.plan.plan_id, packet.plan.wal_seq
+        ));
+        let mut future = Box::pin(h.coordinator.clone().execute_packet_async(packet));
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        future
+    };
+    drop(queue(&mut h));
+    let last = queue(&mut h);
+    let trace = h.run_ipc_sync(&["debug-windows"]).stdout;
+    for prefix in &pending {
+        assert!(trace.contains(&format!("{prefix}pending")));
+    }
+    assert_eq!(trace.matches("gnome_wal_us:").count(), 1);
+    tx.send(())?;
+    assert_eq!(first.await, []);
+    assert_eq!(last.await, []);
+    let trace = h.run_ipc_sync(&["debug-windows"]).stdout;
+    assert!(trace.contains(&format!("{}pending", pending[0])));
+    assert!(trace.contains(&format!("{}submitted", pending[1])));
+    assert_eq!(trace.matches("gnome_wal_us:").count(), 2);
+    assert!(h.backend.is_hidden(PlatformWindowHandle(10)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn gnome_hide_decisions_before_first_writer() {
+    for hello in [false, true] {
+        let writer = Arc::new(FaultWalWriter::new());
+        let mut h = L4Harness::with_writer(
+            "config-version = 2",
+            TargetProfile::LinuxGnome,
+            false,
+            false,
+            Some(writer.clone()),
+        );
+        if hello {
+            empty_gnome_snapshot(&mut h);
+        }
+        h.spawn_window(10, 100, "private");
+        h.run_ipc_sync(&["workspace", "2"]);
+        let packet = h.next_hide();
+        let (id, seq) = (packet.plan.plan_id, packet.plan.wal_seq);
+        let (epoch, reason) = if hello {
+            h.coordinator.wait_in_flight_idle().await;
+            ("Some(1)", "shutdown")
+        } else {
+            ("None", "no_hello")
+        };
+        assert_eq!(h.execute(packet).await, []);
+        assert!(writer.latest().is_none());
+        assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
+        assert_eq!(
+            h.run_ipc_sync(&["debug-windows"]).stdout.trim(),
+            format!("gnome_hide: plan={id} seq={seq} epoch={epoch} hides=1 decision={reason}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn gnome_hide_decisions_preserve_pre_submission_failures() {
+    for reason in ["superseded", "stage_a_rejected", "stage_a_superseded"] {
+        let writer = Arc::new(FaultWalWriter::new());
+        let mut h = L4Harness::with_writer(
+            "config-version = 2",
+            TargetProfile::LinuxGnome,
+            false,
+            false,
+            Some(writer.clone()),
+        );
+        empty_gnome_snapshot(&mut h);
+        h.spawn_window(10, 100, "private");
+        h.run_ipc_sync(&["workspace", "2"]);
+        let first = h.next_hide();
+        assert_eq!(h.execute(first).await, []);
+        h.spawn_window(20, 200, "private");
+        for p in h.brain.take_pending_async_plans() {
+            assert_eq!(h.execute(p).await, []);
+        }
+        h.run_ipc_sync(&["workspace", "1"]);
+        let mixed = h.next_hide();
+        let id = mixed.plan.plan_id;
+        let seq = mixed.plan.wal_seq;
+        let before = writer
+            .latest()
+            .unwrap_or_else(|| panic!("missing initial journal"));
+        assert!(seq > before.payload.wal_seq);
+        let newer = h.coordinator.clone();
+        match reason {
+            "superseded" => newer.mark_latest_plan_id(id + 1),
+            "stage_a_superseded" => h
+                .backend
+                .before_next_gnome_show(move || newer.mark_latest_plan_id(id + 1)),
+            _ => h.backend.set_gnome_queue_full(true),
+        }
+        let outcomes = h.execute(mixed).await;
+        if reason == "stage_a_rejected" {
+            assert!(matches!(
+                outcomes.as_slice(),
+                [ApplyOutcome::GnomeHideRejected {
+                    cancelled_at_show: true,
+                    ..
+                }]
+            ));
+        } else {
+            assert_eq!(outcomes, []);
+        }
+        assert_eq!(writer.latest(), Some(before));
+        assert!(!h.backend.is_hidden(PlatformWindowHandle(20)));
+        let trace = h.run_ipc_sync(&["debug-windows"]).stdout;
+        assert!(!trace.contains("private"));
+        assert!(!trace.contains(&format!("gnome_wal_us: plan={id} ")));
+        let expected =
+            format!("gnome_hide: plan={id} seq={seq} epoch=Some(1) hides=1 decision={reason}");
+        assert!(
+            trace.lines().any(|line| line == expected),
+            "{expected}: {trace}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn gnome_wal_history_bounds_rejected_admissions_and_preserves_window_debug() {
     let mut h = L4Harness::with_writer(
         "config-version = 2",
@@ -3423,7 +3582,7 @@ async fn gnome_wal_history_bounds_rejected_admissions_and_preserves_window_debug
     h.run_ipc_sync(&["workspace", "2"]);
     h.backend.set_gnome_queue_full(true);
     let mut sequences = Vec::new();
-    for attempt in 0..7 {
+    for attempt in 0..9 {
         if attempt > 0 {
             h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
         }
@@ -3439,15 +3598,23 @@ async fn gnome_wal_history_bounds_rejected_admissions_and_preserves_window_debug
     }
     assert!(!h.backend.is_hidden(PlatformWindowHandle(10)));
     let snapshot = h.run_ipc_sync(&["debug-windows"]).stdout;
-    let lines: Vec<_> = snapshot.trim().lines().collect();
-    assert_eq!(lines.len(), 6);
+    let rows: Vec<_> = snapshot.trim().lines().collect();
+    assert_eq!(rows.len(), 14);
+    let (lines, decisions) = rows.split_at(6);
+    for (line, seq) in decisions.iter().zip(&sequences[1..]) {
+        assert!(line.starts_with("gnome_hide: "));
+        assert!(line.ends_with(&format!(
+            " seq={seq} epoch=Some(1) hides=1 decision=submitted"
+        )));
+    }
     assert!(lines[0].contains(" submitted_us=0 "));
-    for (line, seq) in lines.iter().zip(&sequences[1..]) {
+    for (line, seq) in lines.iter().zip(&sequences[3..]) {
         assert!(line.contains(&format!(" seq={seq} ")));
         assert!(line.ends_with("\"ack\")) hide_dispatch=None"));
     }
     h.backend.set_gnome_queue_full(false);
-    assert!(!read_ack_trace(&mut h, &window.0.to_string()).contains("gnome_wal_us"));
+    let explicit = read_ack_trace(&mut h, &window.0.to_string());
+    assert!(!explicit.contains("gnome_wal_us") && !explicit.contains("gnome_hide:"));
 }
 
 #[tokio::test]
@@ -15655,6 +15822,178 @@ fn check_fullscreen_return(interleave_float: bool) {
             assert_eq!(frames(&h), before);
         }
     }
+}
+
+fn mac_press(mode: &str, registration: Option<CommandToken>, at: SimInstant) -> PlatformEvent {
+    PlatformEvent::MacHotkeyPressed {
+        binding_id: 1,
+        mode: mode.into(),
+        registration,
+        at,
+    }
+}
+
+fn mac_registration(h: &L4Harness, target: &str) -> CommandToken {
+    h.backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::SetActiveBindings { token, mode, .. } if mode == target => Some(token),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {target} registration"))
+}
+
+fn mac_workspace(h: &L4Harness) -> &str {
+    let world = h.brain.world();
+    world.workspaces()[world.global_focus().workspace]
+        .name
+        .as_str()
+}
+
+fn mac_ack(h: &mut L4Harness, token: CommandToken, mode: &str) {
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token,
+        result: Ok(RpcPayload::BindingsApplied {
+            mode: mode.into(),
+            warnings: vec![],
+        }),
+        at: h.clock.now(),
+    });
+}
+
+const MAC_PRESS_CONFIG: &str = "config-version = 2
+[mode.main.binding]
+alt-a = 'workspace 2'
+[mode.service.binding]
+alt-b = 'workspace 3'";
+
+#[tokio::test]
+async fn mac_press_follows_queued_ack_and_rejects_delayed_startup_ordinal() {
+    let mut h = L4Harness::new(MAC_PRESS_CONFIG, TargetProfile::MacOs, false);
+    let sub = h
+        .hub
+        .register(
+            &[aero_cli_args::ServerEventType::BindingTriggered],
+            2,
+            vec![],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    h.brain
+        .push_platform_event(mac_press("main", None, h.clock.advance_ms(1)));
+    h.brain.drain_all(h.clock.now());
+    assert_eq!(mac_workspace(&h), "2");
+    let delayed = mac_press("main", None, h.clock.advance_ms(1));
+    h.send_ipc(&["mode", "service"]);
+    let token = mac_registration(&h, "service");
+    let at = h.clock.advance_ms(1);
+    mac_ack(&mut h, token, "service");
+    // A fresh press immediately behind the ACK must resolve in service, even
+    // before the suspended mode transaction has finished driving Lane 2.
+    h.brain
+        .push_platform_event(mac_press("service", Some(token), at));
+    h.brain.drain_all(at);
+    assert_eq!(mac_workspace(&h), "3");
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::SessionLocked { at });
+    h.brain.drain_all(at);
+    h.brain.push_platform_event(delayed);
+    h.brain
+        .push_platform_event(mac_press("main", Some(token), at));
+    h.brain.drain_all(at);
+    assert!(h.brain.world().is_lock_frozen());
+    assert_eq!(mac_workspace(&h), "1");
+    sub.queue().close();
+    assert!(matches!(sub.queue().next_batch().await.as_slice(), [
+        aero_ipc::ServerEvent::BindingTriggered { mode: first, .. },
+        aero_ipc::ServerEvent::BindingTriggered { mode: second, .. }
+    ] if first == "main" && second == "service"));
+}
+
+#[test]
+fn mac_press_same_mode_reload_never_reinterprets_old_ordinal() {
+    let mut h = L4Harness::with_execution(MAC_PRESS_CONFIG, TargetProfile::MacOs, false, false);
+    let delayed = mac_press("main", None, h.clock.advance_ms(1));
+    h.send_ipc(&["reload-config"]);
+    let pending = h.brain.take_pending_async_reloads();
+    let [reload] = pending.as_slice() else {
+        panic!("missing reload")
+    };
+    let raw_toml = MAC_PRESS_CONFIG.replace("workspace 2", "workspace 4");
+    h.brain.resume_config_reload(
+        reload.token,
+        Ok(aero_daemon::LoadedConfigSource {
+            content_hash: *blake3::hash(raw_toml.as_bytes()).as_bytes(),
+            raw_toml,
+            active_path: None,
+        }),
+        h.clock.advance_ms(1),
+    );
+    h.brain.drain_all(h.clock.now());
+    let token = mac_registration(&h, "main");
+    let at = h.clock.advance_ms(1);
+    mac_ack(&mut h, token, "main");
+    h.brain.drain_all(at);
+    h.brain.push_platform_event(delayed);
+    h.brain.drain_all(at);
+    assert_eq!(mac_workspace(&h), "1");
+    h.brain
+        .push_platform_event(mac_press("main", Some(token), at));
+    h.brain.drain_all(at);
+    assert_eq!(mac_workspace(&h), "4");
+}
+
+#[test]
+fn mac_press_recovers_committed_mode_after_late_carbon_install() {
+    let mut h = L4Harness::new(MAC_PRESS_CONFIG, TargetProfile::MacOs, false);
+    h.send_ipc(&["mode", "service"]);
+    let late = mac_registration(&h, "service");
+    let at = h.clock.advance_ms(1501);
+    h.brain.expire_deadlines(at);
+    assert_eq!(h.brain.take_completed_ipc()[0].answer.exit_code, 2);
+    assert_eq!(h.brain.active_mode(), Some("main"));
+    let restored = mac_registration(&h, "main");
+    assert_ne!(restored, late);
+    mac_ack(&mut h, late, "service");
+    h.brain
+        .push_platform_event(mac_press("service", Some(late), at));
+    h.brain.drain_all(at);
+    assert_eq!(mac_workspace(&h), "1");
+    mac_ack(&mut h, restored, "main");
+    h.brain
+        .push_platform_event(mac_press("main", Some(restored), at));
+    h.brain.drain_all(at);
+    assert_eq!(mac_workspace(&h), "2");
+}
+
+#[test]
+fn mac_press_tray_escape_supersedes_pending_registration() {
+    let mut h = L4Harness::new(MAC_PRESS_CONFIG, TargetProfile::MacOs, false);
+    h.send_ipc(&["mode", "service"]);
+    let first = mac_registration(&h, "service");
+    mac_ack(&mut h, first, "service");
+    h.brain.drain_all(h.clock.now());
+    assert_eq!(h.brain.active_mode(), Some("service"));
+    h.send_ipc(&["mode", "service"]);
+    let pending = mac_registration(&h, "service");
+    assert_ne!(first, pending);
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::TrayAction {
+        action: aero_platform::TrayAction::ExitModeToMain,
+        at,
+    });
+    h.brain.drain_all(at);
+    let main = mac_registration(&h, "main");
+    mac_ack(&mut h, pending, "service");
+    mac_ack(&mut h, main, "main");
+    h.brain
+        .push_platform_event(mac_press("main", Some(main), at));
+    h.brain.drain_all(at);
+    assert_eq!(h.brain.active_mode(), Some("main"));
+    assert_eq!(mac_workspace(&h), "2");
 }
 
 #[test]

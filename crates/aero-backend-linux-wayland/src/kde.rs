@@ -152,6 +152,7 @@ struct PendingRestore {
 #[derive(Default)]
 struct KWinBridgeState {
     wal_trace: Option<Arc<KwinWalTrace>>,
+    bindings_closed: bool,
     witness: Option<Arc<KdeServiceWitness>>,
     fenced: bool,
     batch_cursor: BatchCursor,
@@ -646,8 +647,8 @@ impl KWinBridgeIface {
                 )
                 .await
                 {
-                    if kga_gen.load(Ordering::Acquire) == my_gen {
-                        if let Ok(mut map) = action_map.lock() {
+                    if let Ok(mut map) = action_map.lock() {
+                        if kga_gen.load(Ordering::Acquire) == my_gen {
                             *map = report.action_to_binding;
                         }
                     }
@@ -767,6 +768,8 @@ impl KWinBridgeIface {
 
 /// Live KDE Plasma 6 `KWin` [`PlatformBackend`].
 pub struct KdeBackend {
+    #[cfg(test)]
+    binding_gate: delivery_tests::BindingGate,
     witness: Option<Arc<KdeServiceWitness>>,
     dbus_conn: Connection,
     kwin_bus_name: String,
@@ -890,6 +893,7 @@ impl KdeBackend {
         let publication = Arc::new(AsyncMutex::new(()));
         let state = Arc::new(Mutex::new(KWinBridgeState {
             wal_trace: cfg.wal_trace.clone(),
+            bindings_closed: false,
             witness: witness.clone(),
             fenced: false,
             batch_cursor: BatchCursor::Legacy,
@@ -1050,6 +1054,8 @@ impl KdeBackend {
         ));
 
         Ok(Arc::new(Self {
+            #[cfg(test)]
+            binding_gate: delivery_tests::BindingGate::default(),
             witness,
             dbus_conn,
             kwin_bus_name: cfg.kwin_bus_name,
@@ -1069,15 +1075,7 @@ impl KdeBackend {
         }))
     }
 
-    /// Stops background tasks and auxiliary worker cleanly.
-    fn enter_modal_overlay(
-        &self,
-        token: CommandToken,
-        mode: &str,
-        keymap: &CompiledKeymap,
-        use_physical: bool,
-        my_gen: u64,
-    ) {
+    fn clear_global_shortcuts_for_modal(&self, my_gen: u64) {
         // Clear `KGlobalAccel` shortcuts + `kga_action_map` serially so `main`-mode global
         // chords NEVER leak into modal mode (`R1-H2`)!
         let conn = self.dbus_conn.clone();
@@ -1095,26 +1093,23 @@ impl KdeBackend {
             }
             let _ = cleanup_aerospace_shortcuts(&conn, &service).await;
         });
-
-        let modal_bindings: Vec<KWinModalBindingWire> = keymap
-            .bindings
-            .iter()
-            .filter_map(|b| encode_kde_binding(b, use_physical, true).ok())
-            .map(|enc| enc.to_modal_wire())
-            .collect();
-        let mut g = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(p) => p.into_inner(),
-        };
-        g.pending_rpcs
-            .insert(token.0, (token, Some(mode.to_owned())));
-        g.push_command(KWinCommand::EnterModalOverlay {
-            token: token.0,
-            bindings: modal_bindings,
-        });
     }
 
+    fn close_bindings(&self, g: &mut KWinBridgeState) {
+        g.bindings_closed = true;
+        g.cache.active_bindings = None;
+        g.cache.runtime_config.wm_active = false;
+        self.kga_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut map) = self.kga_action_map.lock() {
+            map.clear();
+        }
+    }
+
+    /// Stops background tasks and auxiliary worker cleanly.
     pub fn shutdown(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            self.close_bindings(&mut g);
+        }
         if let Some(w) = &self.witness {
             // Task cancellation may not run its drop guards until after freeze.
             w.fault(service::AUTHORITY);
@@ -1277,33 +1272,50 @@ impl PlatformBackend for KdeBackend {
         mode: &str,
         keymap: Arc<CompiledKeymap>,
     ) {
-        let my_gen = self.kga_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let (use_physical, modal_enabled) = {
-            let mut g = match self.state.lock() {
-                Ok(guard) => guard,
-                Err(p) => p.into_inner(),
-            };
-            g.cache.active_bindings = Some((mode.to_owned(), Arc::clone(&keymap)));
-            (
-                g.cache.runtime_config.use_physical_preset,
-                g.cache.runtime_config.kde_modal_overlay,
-            )
-        };
-
+        #[cfg(test)]
+        self.binding_gate.before_lock();
         let needs_modal = mode_needs_modal_grab(mode, &keymap.bindings);
-        if needs_modal && modal_enabled {
-            self.enter_modal_overlay(token, mode, &keymap, use_physical, my_gen);
-            return;
-        }
-
-        // Standard global shortcuts via `org.kde.kglobalaccel` (`0x6` + `[combo, 0, 0, 0]`),
-        // strictly serialized behind `kga_lock` + `kga_gen` cancellation (`R1-H2`).
-        {
+        let (my_gen, use_physical, modal) = {
             let mut g = match self.state.lock() {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
-            g.push_command(KWinCommand::ExitModalOverlay);
+            if g.bindings_closed {
+                drop(g);
+                (self.event_sink)(PlatformEvent::RpcResult {
+                    token,
+                    result: Err(PlatformError::BridgeDisconnected),
+                    at: (self.clock_now)(),
+                });
+                return;
+            }
+            // Snapshot replay and terminal restore use this same admission lock.
+            // Neither may reserve a newer generation against the previous mode.
+            let generation = self.kga_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            g.cache.active_bindings = Some((mode.to_owned(), Arc::clone(&keymap)));
+            let use_physical = g.cache.runtime_config.use_physical_preset;
+            let modal = needs_modal && g.cache.runtime_config.kde_modal_overlay;
+            if modal {
+                let bindings = keymap
+                    .bindings
+                    .iter()
+                    .filter_map(|b| encode_kde_binding(b, use_physical, true).ok())
+                    .map(|enc| enc.to_modal_wire())
+                    .collect();
+                g.pending_rpcs
+                    .insert(token.0, (token, Some(mode.to_owned())));
+                g.push_command(KWinCommand::EnterModalOverlay {
+                    token: token.0,
+                    bindings,
+                });
+            } else {
+                g.push_command(KWinCommand::ExitModalOverlay);
+            }
+            (generation, use_physical, modal)
+        };
+        if modal {
+            self.clear_global_shortcuts_for_modal(my_gen);
+            return;
         }
 
         let conn = self.dbus_conn.clone();
@@ -1338,8 +1350,8 @@ impl PlatformBackend for KdeBackend {
             .await;
             let payload = match res {
                 Ok(report) => {
-                    if kga_gen.load(Ordering::Acquire) == my_gen {
-                        if let Ok(mut map) = action_map.lock() {
+                    if let Ok(mut map) = action_map.lock() {
+                        if kga_gen.load(Ordering::Acquire) == my_gen {
                             *map = report.action_to_binding;
                         }
                     }
@@ -1484,12 +1496,15 @@ impl PlatformBackend for KdeBackend {
     }
 
     fn on_runtime_config_changed(&self, cfg: RuntimeBackendConfig) {
-        self.modal_overlay_enabled
-            .store(cfg.kde_modal_overlay, Ordering::Release);
         let mut g = match self.state.lock() {
             Ok(guard) => guard,
             Err(p) => p.into_inner(),
         };
+        if g.bindings_closed {
+            return;
+        }
+        self.modal_overlay_enabled
+            .store(cfg.kde_modal_overlay, Ordering::Release);
         g.cache.runtime_config = cfg;
         g.push_command(KWinCommand::UpdateRuntimeConfig {
             wm_active: cfg.wm_active,
@@ -1525,9 +1540,7 @@ impl PlatformBackend for KdeBackend {
                 trace.retire(|_| true);
             }
             // Brain has stopped, but KWin can still send a fresh snapshot.
-            g.cache.active_bindings = None;
-            g.cache.runtime_config.wm_active = false;
-            self.kga_gen.fetch_add(1, Ordering::AcqRel);
+            self.close_bindings(&mut g);
             g.push_command(KWinCommand::RestoreAll { token: tok });
             let seq = g.next_seq;
             g.pending_restore.insert(

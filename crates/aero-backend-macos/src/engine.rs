@@ -1196,12 +1196,14 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
     }
 
     /// Handles Carbon hotkey callback, dropping stale callbacks from superseded modes via `keymap_gen` (`H7`).
-    pub fn on_carbon_hotkey_fired(&self, binding_id: u32, keymap_gen: u64) -> bool {
-        if keymap_gen != self.current_keymap_gen.load(Ordering::SeqCst) {
+    pub fn on_carbon_hotkey_fired(&self, spec: &CarbonHotkeySpec) -> bool {
+        if spec.keymap_gen != self.current_keymap_gen.load(Ordering::SeqCst) {
             return false;
         }
-        (self.event_sink)(PlatformEvent::HotkeyTriggered {
-            binding_id,
+        (self.event_sink)(PlatformEvent::MacHotkeyPressed {
+            binding_id: spec.binding_id,
+            mode: spec.mode.clone(),
+            registration: spec.registration,
             at: self.clock.now(),
         });
         true
@@ -2546,6 +2548,7 @@ mod tests {
         eui: Mutex<BTreeMap<u32, bool>>,
         activations: Mutex<Vec<(u32, u64)>>,
         hotkey_failures: Mutex<Vec<(u32, i32)>>,
+        carbon_specs: Mutex<Vec<CarbonHotkeySpec>>,
         start_times: Mutex<BTreeMap<u32, u64>>,
         fail_eui_restore_once: AtomicBool,
         drain_mode: Mutex<PidDrainSchedule>,
@@ -2569,6 +2572,7 @@ mod tests {
                 eui: Mutex::new(BTreeMap::new()),
                 activations: Mutex::new(Vec::new()),
                 hotkey_failures: Mutex::new(Vec::new()),
+                carbon_specs: Mutex::new(Vec::new()),
                 start_times: Mutex::new(BTreeMap::new()),
                 fail_eui_restore_once: AtomicBool::new(false),
                 drain_mode: Mutex::new(PidDrainSchedule::RunInline),
@@ -2601,6 +2605,10 @@ mod tests {
             &self,
             specs: &[CarbonHotkeySpec],
         ) -> Vec<(CarbonHotkeySpec, i32)> {
+            *self
+                .carbon_specs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = specs.to_vec();
             let fails = self
                 .hotkey_failures
                 .lock()
@@ -3101,7 +3109,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_enforces_stage0_deferral_zoom_park_hotkey_gen_and_desktop_focus() {
+    fn engine_enforces_stage0_deferral_zoom_park_and_desktop_focus() {
         let TestEngineHarness {
             driver,
             events,
@@ -3147,30 +3155,7 @@ mod tests {
             Some(Point::new(1920, 1080))
         );
 
-        // 3. Hotkey generation cookie drops stale mode callbacks & surfaces Sequoia -9868 warning (`H7`).
-        if let Ok(mut g) = driver.hotkey_failures.lock() {
-            g.push((1, crate::keymap::OSSTATUS_EVENT_INTERNAL_ERR));
-        }
-        engine.set_active_bindings_async(
-            CommandToken(1),
-            "main",
-            Arc::new(CompiledKeymap {
-                mode: "main".to_owned(),
-                bindings: vec![CompiledBinding {
-                    id: 1,
-                    raw_notation: "alt-h".to_owned(),
-                    modifiers: KeyModifiers::ALT,
-                    logical_key: LogicalKey("h".to_owned()),
-                    ansi_physical_key: PhysicalKey::H,
-                    repeatable: false,
-                }],
-            }),
-        );
-        // Stale keymap_gen 0 rejected; live keymap_gen 1 accepted.
-        assert!(!engine.on_carbon_hotkey_fired(1, 0));
-        assert!(engine.on_carbon_hotkey_fired(1, 1));
-
-        // 4. Desktop focus (`target: None`) immediately emits `FocusApplied { target: None }` (`H7`).
+        // 3. Desktop focus (`target: None`) immediately emits `FocusApplied { target: None }` (`H7`).
         engine.dispatch_hide_and_focus(
             1,
             Vec::new(),
@@ -3195,6 +3180,64 @@ mod tests {
             })
         });
         assert!(saw_desktop_focus);
+    }
+
+    #[test]
+    fn carbon_press_preserves_registration_and_rejects_superseded_callbacks() {
+        let TestEngineHarness {
+            driver,
+            events,
+            engine,
+            ..
+        } = setup_test_engine();
+        if let Ok(mut g) = driver.hotkey_failures.lock() {
+            g.push((2, crate::keymap::OSSTATUS_EVENT_INTERNAL_ERR));
+        }
+        let mut keymap = CompiledKeymap {
+            mode: "main".to_owned(),
+            bindings: vec![
+                CompiledBinding {
+                    id: 1,
+                    raw_notation: "alt-h".to_owned(),
+                    modifiers: KeyModifiers::ALT,
+                    logical_key: LogicalKey("h".to_owned()),
+                    ansi_physical_key: PhysicalKey::H,
+                    repeatable: false,
+                },
+                CompiledBinding {
+                    id: 2,
+                    raw_notation: "alt-j".to_owned(),
+                    modifiers: KeyModifiers::ALT,
+                    logical_key: LogicalKey("j".to_owned()),
+                    ansi_physical_key: PhysicalKey::J,
+                    repeatable: false,
+                },
+            ],
+        };
+        let registered = || {
+            driver
+                .carbon_specs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+                .clone()
+        };
+        engine.install_initial_keymap(&keymap, |warnings| {
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("alt-j"));
+        });
+        let startup = registered();
+        assert!(engine.on_carbon_hotkey_fired(&startup));
+        assert!(events.lock().is_ok_and(|g| matches!(g.last(),
+            Some(PlatformEvent::MacHotkeyPressed { binding_id: 1, mode, registration: None, .. }) if mode == "main"
+        )));
+        keymap.mode = "service".into();
+        engine.set_active_bindings_async(CommandToken(1), "service", Arc::new(keymap));
+        let spec = registered();
+        assert!(engine.on_carbon_hotkey_fired(&spec));
+        assert!(!engine.on_carbon_hotkey_fired(&startup));
+        assert!(events.lock().is_ok_and(|g| matches!(g.last(),
+            Some(PlatformEvent::MacHotkeyPressed { binding_id: 1, mode, registration: Some(CommandToken(1)), .. }) if mode == "service"
+        )));
     }
 
     #[test]

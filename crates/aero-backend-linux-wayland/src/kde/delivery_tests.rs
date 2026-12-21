@@ -3,11 +3,15 @@
 
 use super::support::PrivateDbus;
 use super::*;
+use crate::kglobalaccel::{KGLOBALACCEL_COMPONENT, KGLOBALACCEL_PATH, KGlobalAccelKeySeqList};
 use crate::protocol::{KWinEventBatchRequest, KWinPollRequest};
 use aero_platform::{HideMethod, Rect};
 use serde_json::json;
 
 mod wal;
+
+#[path = "../../tests/support/kga.rs"]
+mod kga;
 
 #[derive(Default)]
 pub(super) struct Gates {
@@ -108,6 +112,220 @@ async fn replace_awake(id: &str, future_ack: bool) {
 }
 
 const LIMIT: Duration = Duration::from_secs(5);
+
+fn shortcut(
+    mode: &str,
+    id: u32,
+    key: &str,
+    physical: aero_platform::PhysicalKey,
+) -> Arc<CompiledKeymap> {
+    Arc::new(CompiledKeymap {
+        mode: mode.into(),
+        bindings: vec![aero_platform::CompiledBinding {
+            id,
+            raw_notation: format!("alt-{key}"),
+            modifiers: aero_platform::KeyModifiers::ALT,
+            logical_key: aero_platform::LogicalKey(key.into()),
+            ansi_physical_key: physical,
+            repeatable: true,
+        }],
+    })
+}
+
+#[derive(Default)]
+pub(super) struct BindingGate(Mutex<Option<(oneshot::Sender<()>, std_mpsc::Receiver<()>)>>);
+
+impl BindingGate {
+    pub(super) fn before_lock(&self) {
+        let gate = self.0.lock().unwrap().take();
+        if let Some((ready, resume)) = gate {
+            ready.send(()).unwrap();
+            resume.recv_timeout(LIMIT).unwrap();
+        }
+    }
+}
+
+async fn park_live_update(backend: &Arc<KdeBackend>) -> (std_mpsc::SyncSender<()>, JoinHandle<()>) {
+    let (ready, parked) = oneshot::channel();
+    let (resume, wait) = std_mpsc::sync_channel(1);
+    *backend.binding_gate.0.lock().unwrap() = Some((ready, wait));
+    let worker = backend.clone();
+    let live = tokio::task::spawn_blocking(move || {
+        worker.set_active_bindings_async(
+            CommandToken(3),
+            "resize",
+            shortcut("resize", 3, "j", aero_platform::PhysicalKey::J),
+        );
+    });
+    tokio::time::timeout(LIMIT, parked).await.unwrap().unwrap();
+    (resume, live)
+}
+
+async fn start_with_main(
+    bus: &PrivateDbus,
+) -> (
+    Arc<KdeBackend>,
+    Proxy<'static>,
+    tokio::sync::mpsc::Receiver<PlatformEvent>,
+) {
+    use aero_platform::PhysicalKey;
+    let (tx, mut events) = tokio::sync::mpsc::channel(16);
+    let (backend, proxy) = start(
+        bus,
+        Arc::new(move |ev| {
+            if matches!(
+                ev,
+                PlatformEvent::RpcResult { .. } | PlatformEvent::HotkeyTriggered { .. }
+            ) {
+                tx.try_send(ev).unwrap();
+            }
+        }),
+    )
+    .await;
+    backend.set_active_bindings_async(
+        CommandToken(1),
+        "main",
+        shortcut("main", 1, "h", PhysicalKey::H),
+    );
+    assert!(matches!(
+        tokio::time::timeout(LIMIT, events.recv()).await.unwrap(),
+        Some(PlatformEvent::RpcResult {
+            token: CommandToken(1),
+            result: Ok(RpcPayload::BindingsApplied { .. }),
+            ..
+        })
+    ));
+
+    (backend, proxy, events)
+}
+
+async fn wait_for_replay(state: &Mutex<kga::MockKgaState>) {
+    // Require actual replay of the previous mode before admitting the live update.
+    tokio::time::timeout(LIMIT, async {
+        while state.lock().unwrap().set_calls.len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn terminal_restore_fences_live_shortcut_waiting_for_admission() {
+    let bus = PrivateDbus::start().await;
+    let state = Arc::new(Mutex::new(kga::MockKgaState::default()));
+    let _registrar = kga::serve_kglobalaccel(&bus, state.clone()).await;
+    let (backend, proxy, mut events) = start_with_main(&bus).await;
+    let first = poll(proxy.clone(), snapshot("script")).await;
+    wait_for_replay(&state).await;
+    assert_eq!(backend.kga_action_map.lock().unwrap().len(), 1);
+    let active = backend.state.lock().unwrap().cache.runtime_config;
+    assert!(active.wm_active);
+    let (resume, live) = park_live_update(&backend).await;
+    let worker = backend.clone();
+    let restore =
+        tokio::task::spawn_blocking(move || worker.restore_all_windows_blocking(&[], LIMIT));
+    let terminal = poll(
+        proxy.clone(),
+        KWinPollRequest {
+            daemon_epoch: first.daemon_epoch,
+            last_ack_seq: first.seq,
+            monitors: None,
+            windows: None,
+            ..snapshot("script")
+        },
+    )
+    .await;
+    assert!(matches!(
+        terminal.commands.as_slice(),
+        [KWinCommand::RestoreAll { .. }]
+    ));
+    resume.send(()).unwrap();
+    live.await.unwrap();
+    let result = tokio::time::timeout(LIMIT, events.recv()).await.unwrap();
+    backend.on_runtime_config_changed(active);
+    let replay = poll(proxy, snapshot("replacement")).await;
+    assert_eq!(restore.await.unwrap().failed, 1);
+    assert!(matches!(
+        result,
+        Some(PlatformEvent::RpcResult {
+            token: CommandToken(3),
+            result: Err(PlatformError::BridgeDisconnected),
+            ..
+        })
+    ));
+    assert!(replay.commands.iter().any(|cmd| matches!(
+        cmd,
+        KWinCommand::UpdateRuntimeConfig {
+            wm_active: false,
+            ..
+        }
+    )));
+    assert!(
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .cache
+            .active_bindings
+            .is_none()
+    );
+    assert_eq!(*backend.kga_action_map.lock().unwrap(), BTreeMap::new());
+    let st = state.lock().unwrap();
+    assert_eq!(st.set_calls.len(), 2);
+    assert_eq!(st.registered_actions, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn live_shortcut_wins_over_snapshot_before_cache_admission() {
+    let bus = PrivateDbus::start().await;
+    let state = Arc::new(Mutex::new(kga::MockKgaState::default()));
+    let registrar = kga::serve_kglobalaccel(&bus, state.clone()).await;
+    let (backend, proxy, mut events) = start_with_main(&bus).await;
+    let (resume, live) = park_live_update(&backend).await;
+    assert!(!poll(proxy, snapshot("script")).await.superseded);
+    wait_for_replay(&state).await;
+    resume.send(()).unwrap();
+    live.await.unwrap();
+    assert!(
+        matches!(tokio::time::timeout(LIMIT, events.recv()).await.unwrap(),
+        Some(PlatformEvent::RpcResult {token: CommandToken(3), result: Ok(RpcPayload::BindingsApplied { mode, warnings }), ..}) if mode == "resize" && warnings.is_empty())
+    );
+    let (old, new) = {
+        let st = state.lock().unwrap();
+        let old = st.set_calls[0].0.clone();
+        assert_eq!(st.set_calls[1].0, old);
+        let [action] = st.registered_actions.as_slice() else {
+            panic!("{:?}", st.registered_actions)
+        };
+        assert!(action.ends_with(":mode-resize-id-3"), "{action}");
+        let (name, keys, flags) = st.set_calls.last().unwrap();
+        assert_eq!(name, action);
+        assert_eq!(*flags, 0x6);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0, [crate::keymap::QT_ALT_MODIFIER | 0x4a, 0, 0, 0]);
+        (old, action.clone())
+    };
+    let iface = registrar
+        .object_server()
+        .interface::<_, kga::MockKGlobalAccelComponent>("/component/aerospace_rs")
+        .await
+        .unwrap();
+    for action in [&old, &new] {
+        kga::MockKGlobalAccelComponent::global_shortcut_pressed(
+            iface.signal_emitter(),
+            KGLOBALACCEL_COMPONENT,
+            action,
+            1,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(matches!(
+        tokio::time::timeout(LIMIT, events.recv()).await.unwrap(),
+        Some(PlatformEvent::HotkeyTriggered { binding_id: 3, .. })
+    ));
+}
 
 async fn observed(
     bus: &PrivateDbus,

@@ -345,7 +345,9 @@ impl PlanCoordinator {
 
     pub(crate) fn gnome_wal_timings(&self) -> Option<String> {
         let mut snapshot = String::new();
-        self.timings.as_ref()?.append(None, &mut snapshot);
+        let history = self.timings.as_ref()?;
+        history.append(None, &mut snapshot);
+        history.append_decisions(&mut snapshot);
         Some(snapshot)
     }
 
@@ -1224,9 +1226,12 @@ impl PlanCoordinator {
         true
     }
 
-    fn superseded(&self, plan_id: u64) -> bool {
-        self.shutting_down.load(Ordering::SeqCst)
-            || self.latest_plan_id.load(Ordering::Acquire) > plan_id
+    fn supersession(&self, plan_id: u64) -> Option<&'static str> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            Some("shutdown")
+        } else {
+            (self.latest_plan_id.load(Ordering::Acquire) > plan_id).then_some("superseded")
+        }
     }
 
     fn skipped_wal(&self, plan: &DesiredLayoutPlan, reason: &'static str) {
@@ -1239,12 +1244,15 @@ impl PlanCoordinator {
         &self,
         plan: &DesiredLayoutPlan,
         gnome_epoch: Option<u64>,
-        has_hides: bool,
+        decision: timing::Decision,
         outcomes: &mut Vec<ApplyOutcome>,
     ) {
         // Only GNOME can refuse Stage A, before its writer is reserved.
         // Use the same authority decision as the actual rejection event.
-        if let Some(epoch) = gnome_epoch.filter(|_| has_hides && self.current_plan(plan.plan_id)) {
+        if let Some(epoch) =
+            gnome_epoch.filter(|_| !plan.hides.is_empty() && self.current_plan(plan.plan_id))
+        {
+            decision.finish("stage_a_rejected");
             self.skipped_wal(plan, "stage_a_rejected");
             outcomes.push(ApplyOutcome::GnomeHideRejected {
                 plan_id: plan.plan_id,
@@ -1252,6 +1260,7 @@ impl PlanCoordinator {
                 cancelled_at_show: true,
             });
         } else {
+            decision.finish("stage_a_superseded");
             self.skipped_wal(plan, "superseded");
         }
     }
@@ -1306,7 +1315,7 @@ impl PlanCoordinator {
         let has_hides = !plan_state.plan.hides.is_empty();
         // A superseded GNOME writer can still publish. Await its WAL verdict
         // and compensate any unadmitted hide under stage_lock before the next plan.
-        let superseded = !gnome && self.superseded(plan_state.plan.plan_id);
+        let superseded = !gnome && self.supersession(plan_state.plan.plan_id).is_some();
         let trace = wal_future.as_ref().and_then(|job| job.trace.clone());
         let sample = wal_future.as_ref().and_then(|job| job.sample.clone());
         let hides_allowed = self
@@ -1347,15 +1356,18 @@ impl PlanCoordinator {
         self: Arc<Self>,
         mut packet: crate::DispatchedPlanPacket,
     ) -> Vec<ApplyOutcome> {
+        let decision = timing::Decision::enter(self.timings.as_ref(), &packet);
         let mut loaded_dispatch = packet.loaded_dispatch.take();
         if packet.requires_gnome_hello && packet.gnome_epoch.is_none() {
+            decision.finish("no_hello");
             let zero = crate::loaded::DispatchCounts::default();
             self.abort_early_dispatch(&packet.plan, loaded_dispatch.take(), "no_hello", zero);
             return Vec::new();
         }
         self.mark_latest_plan_id(packet.plan.plan_id);
         let stage_guard = self.stage_lock.clone().lock_owned().await;
-        if self.superseded(packet.plan.plan_id) {
+        if let Some(reason) = self.supersession(packet.plan.plan_id) {
+            decision.finish(reason);
             let zero = crate::loaded::DispatchCounts::default();
             self.abort_early_dispatch(&packet.plan, loaded_dispatch.take(), "superseded", zero);
             return Vec::new();
@@ -1366,6 +1378,7 @@ impl PlanCoordinator {
         let mut outcomes = Vec::new();
         let (has_shows, has_hides) = (!plan.show_and_move.is_empty(), !plan.hides.is_empty());
         if !self.consume_minimized(&plan, &monitors, now_ms) {
+            decision.finish("minimize_failed");
             let counts = loaded_dispatch
                 .as_ref()
                 .map(|_| crate::loaded::DispatchCounts::from_plan(&plan))
@@ -1403,11 +1416,12 @@ impl PlanCoordinator {
             )
         {
             wal_cancelled.store(true, Ordering::Release);
-            self.handle_stage_a_abort(&plan, packet.gnome_epoch, has_hides, &mut outcomes);
+            self.handle_stage_a_abort(&plan, packet.gnome_epoch, decision, &mut outcomes);
             return outcomes;
         }
         self.observe_show_return(wal_future.as_ref(), plan.plan_id, has_shows);
         if has_hides && gnome {
+            decision.finish("submitted");
             wal_future = Some(self.start_wal(
                 &plan,
                 &monitors,

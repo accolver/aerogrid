@@ -271,13 +271,56 @@ def verify_collision(rows, visible_seq, delayed):
             raise RuntimeError("expected late publication without hide after initial WAL timeout")
 
 
-def gnome_wal_snapshot(cli):
-    try:
-        text = subprocess.check_output([cli, "debug-windows"], timeout=1, text=True,
-                                       stderr=subprocess.DEVNULL)
-        return gnome_wal_lines(text)
-    except (ValueError, OSError, subprocess.SubprocessError):
+def hide_decisions(rows):
+    if not isinstance(rows, list) or len(rows) > 8:
         return []
+    if rows == ["gnome_hide: busy"]:
+        return rows
+    number = r"([0-9]{1,20})"
+    pattern = re.compile(
+        rf"gnome_hide: plan={number} seq={number} epoch=(?:None|Some\({number}\)) "
+        r"hides=([1-9][0-9]{0,19}) decision=(pending|no_hello|shutdown|superseded|"
+        r"minimize_failed|stage_a_rejected|stage_a_superseded|submitted)"
+    )
+    for row in rows:
+        match = isinstance(row, str) and pattern.fullmatch(row)
+        if not match or any(int(n) >= 2**64 for n in match.groups()[:-1] if n is not None):
+            return []
+        if match[5] != "pending" and (match[3] is None) != (match[5] == "no_hello"):
+            return []
+    return rows
+
+
+def wal_evidence(rows):
+    if rows == ["gnome_wal_us: busy"]:
+        return rows
+    if not isinstance(rows, list) or len(rows) > 6 or not all(isinstance(row, str) for row in rows):
+        return []
+    return gnome_wal_lines("\n".join(rows))
+
+
+def gnome_snapshot(text):
+    """Keep the two independent histories separate, including before the first write."""
+    if len(text) > 6144:
+        return [], []
+    timings, decisions = [], []
+    for line in text.strip("\n").split("\n"):
+        if line.startswith("gnome_wal_us: ") and not decisions:
+            timings.append(line)
+        elif line.startswith("gnome_hide: "):
+            decisions.append(line)
+        else:
+            return [], []
+    return wal_evidence(timings), hide_decisions(decisions)
+
+
+def gnome_wal_snapshot(cli):
+    from wayland_failure import inspect
+
+    try:
+        return gnome_snapshot(inspect(cli, "debug-windows"))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return [], []
 
 
 def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=None,
@@ -373,7 +416,7 @@ def save_gnome_failure(work, cli, fixture_pid, daemon_pid, checkpoints, gesture=
     if daemon_pid is None:
         return
     if timings:
-        evidence["wal_timings"] = gnome_wal_snapshot(cli)
+        evidence["wal_timings"], evidence["hide_decisions"] = gnome_wal_snapshot(cli)
         publish()
 
     logical_summary(evidence, cli, fixture_pid)
@@ -991,7 +1034,7 @@ def run(work, daemon, cli, fixture_cmd):
                     reserved, = work.glob(f".recovery.json.tmp.{manager.pid}.*")
                     if reserved.read_bytes() != b"reserved" or (delayed and reserved.suffix != ".4"):
                         raise RuntimeError("missing or clobbered GNOME WAL collision reservation")
-                    rows = gnome_wal_snapshot(cli)
+                    rows, _ = gnome_wal_snapshot(cli)
                     print("GNOME WAL collision and retry timings", *rows, sep="\n", flush=True)
                     verify_collision(rows, visible_seq, delayed)
 
@@ -1010,7 +1053,7 @@ def run(work, daemon, cli, fixture_cmd):
             parked = wait("fresh journal and native re-hide", rehidden, children)
         (work / "hidden.json").write_text(json.dumps(parked))
         if open_sched:
-            rows = gnome_wal_snapshot(cli)
+            rows, _ = gnome_wal_snapshot(cli)
             if not rows or any(" open_sched=complete " not in row for row in rows):
                 raise RuntimeError("missing or incomplete GNOME WAL open diagnostics")
             print("GNOME WAL open diagnostics", *rows, sep="\n", flush=True)

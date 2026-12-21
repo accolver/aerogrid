@@ -2058,6 +2058,25 @@ impl DaemonBrain {
                 self.advance_now(at);
                 self.resume_suspended_rpc(token, result);
             }
+            PlatformEvent::MacHotkeyPressed {
+                binding_id,
+                registration,
+                mode,
+                at,
+            } => {
+                // Reduce behind queued BindingsApplied replies before resolving
+                // the ordinal. A stale press isn't evidence of live activity.
+                if self.enabled
+                    && !self.read_only_daemon
+                    && !self.shutdown_requested
+                    && registration == self.latest_bindings_token
+                    && self.active_mode.as_ref() == Some(&mode)
+                {
+                    self.advance_now(at);
+                    self.auto_unlock_on_live_activity();
+                    self.enqueue_hotkey_binding(binding_id, false, at);
+                }
+            }
             PlatformEvent::HotkeyRepeat {
                 binding_id,
                 registration,
@@ -3854,6 +3873,30 @@ impl DaemonBrain {
         });
     }
 
+    fn reassert_bindings(&mut self, mode: &str) {
+        let keymap = self
+            .config
+            .keymaps
+            .iter()
+            .find(|km| km.mode == mode)
+            .cloned()
+            .unwrap_or_else(|| aero_platform::CompiledKeymap {
+                mode: mode.to_owned(),
+                bindings: Vec::new(),
+            });
+        let token = self.alloc_cmd_token();
+        self.latest_bindings_token = Some(token);
+        self.pending_bg_rpc_tokens.insert(
+            token,
+            BgRpcKind::SetBindings {
+                mode: mode.to_owned(),
+                fallback_to_main: false,
+            },
+        );
+        self.backend
+            .set_active_bindings_async(token, mode, Arc::new(keymap));
+    }
+
     fn urgent_exit_mode_to_main(&mut self) {
         if !self.enabled || self.read_only_daemon || !self.config.modes.contains_key("main") {
             return;
@@ -3870,27 +3913,7 @@ impl DaemonBrain {
             return;
         }
         // Urgent escape hatch: bypasses any suspended Lane-2 RPC (`H8`, `TDD.md §7.3.4`).
-        let keymap = self
-            .config
-            .keymaps
-            .iter()
-            .find(|km| km.mode == "main")
-            .cloned()
-            .unwrap_or_else(|| aero_platform::CompiledKeymap {
-                mode: "main".to_owned(),
-                bindings: Vec::new(),
-            });
-        let token = self.alloc_cmd_token();
-        self.latest_bindings_token = Some(token);
-        self.pending_bg_rpc_tokens.insert(
-            token,
-            BgRpcKind::SetBindings {
-                mode: "main".to_owned(),
-                fallback_to_main: false,
-            },
-        );
-        self.backend
-            .set_active_bindings_async(token, "main", Arc::new(keymap));
+        self.reassert_bindings("main");
         if already_main {
             return;
         }
@@ -5304,6 +5327,29 @@ impl DaemonBrain {
         }
     }
 
+    fn finish_carbon_registration(
+        &mut self,
+        token: CommandToken,
+        result: Result<RpcPayload, PlatformError>,
+    ) -> Result<RpcPayload, PlatformError> {
+        if self.latest_bindings_token != Some(token) {
+            // A tray escape may already have installed a newer keymap.
+            return Err(PlatformError::OsError("Mode command superseded".into()));
+        }
+        if matches!(result, Err(PlatformError::Timeout))
+            && self.enabled
+            && !self.read_only_daemon
+            && !self.shutdown_requested
+        {
+            // A timeout cannot cancel an AppKit block. Queue the committed
+            // mode behind it and invalidate both earlier registrations.
+            if let Some(mode) = self.active_mode.clone() {
+                self.reassert_bindings(&mode);
+            }
+        }
+        result
+    }
+
     fn resume_suspended_rpc(
         &mut self,
         token: CommandToken,
@@ -5383,6 +5429,11 @@ impl DaemonBrain {
         }
 
         let mut result = result;
+        if self.profile == TargetProfile::MacOs
+            && matches!(rpc.kind, PendingRpcKind::SetActiveMode { .. })
+        {
+            result = self.finish_carbon_registration(token, result);
+        }
         if let (TargetProfile::LinuxGnome, PendingRpcKind::SetActiveMode { target_mode }) =
             (self.profile, &rpc.kind)
         {
