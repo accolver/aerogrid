@@ -3455,7 +3455,9 @@ async fn gnome_admission_remap_retains_disable_ownership() {
     }));
 }
 
-#[tokio::test]
+// The writer gate controls queue order. Host scheduling must not turn the
+// final, unblocked submission into a deadline test.
+#[tokio::test(start_paused = true)]
 async fn gnome_hide_decisions_while_queued() -> Result<(), Box<dyn std::error::Error>> {
     use std::task::{Context, Waker};
     let tmp = tempfile::tempdir()?;
