@@ -81,6 +81,212 @@ struct SharedTrayData {
     workspace_by_id: HashMap<i32, String>,
 }
 
+/// Returns a 5x7 monochrome glyph bitmap (7 rows of 5-bit masks, MSB = leftmost pixel).
+#[allow(clippy::too_many_lines)]
+const fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        _ => [
+            0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+    }
+}
+
+/// Renders a 24x24 big-endian ARGB32 workspace badge (`1`, `2`, `A`, ...) matching the macOS
+/// menu-bar workspace indicator.
+#[must_use]
+pub fn render_workspace_badge_argb32(
+    label: &str,
+    mode_active: bool,
+    enabled: bool,
+) -> Vec<(i32, i32, Vec<u8>)> {
+    const W: usize = 24;
+    const H: usize = 24;
+    let mut buf = vec![0u8; W * H * 4];
+    let bg: [u8; 4] = if mode_active {
+        [0xFF, 0x25, 0x63, 0xEB] // accent blue when in non-main mode
+    } else if !enabled {
+        [0xE0, 0x3A, 0x3F, 0x47] // muted gray when disabled
+    } else {
+        [0xFF, 0x1E, 0x24, 0x2B] // crisp dark pill
+    };
+    let border: [u8; 4] = if mode_active {
+        [0xFF, 0x93, 0xC5, 0xFD]
+    } else {
+        [0xFF, 0x52, 0x5D, 0x6A]
+    };
+    let fg: [u8; 4] = if enabled {
+        [0xFF, 0xF8, 0xFA, 0xFC]
+    } else {
+        [0xFF, 0x94, 0xA3, 0xB8]
+    };
+
+    // Draw rounded 22x22 badge centered in 24x24.
+    for y in 1..23 {
+        for x in 1..23 {
+            let corner = (x == 1 || x == 22) && (y == 1 || y == 22);
+            if corner {
+                continue;
+            }
+            let is_border = x == 1 || x == 22 || y == 1 || y == 22;
+            let px = if is_border { border } else { bg };
+            let idx = (y * W + x) * 4;
+            buf[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+
+    let trimmed = label.trim();
+    let chars: Vec<char> = if trimmed.is_empty() {
+        vec!['1']
+    } else {
+        trimmed
+            .chars()
+            .take(3)
+            .map(|c| c.to_ascii_uppercase())
+            .collect()
+    };
+    let scale = if chars.len() == 1 { 2 } else { 1 };
+    let glyph_w = 5 * scale;
+    let glyph_h = 7 * scale;
+    let gap = usize::from(chars.len() > 1);
+    let total_w = chars.len() * glyph_w + (chars.len().saturating_sub(1)) * gap;
+    let start_x = (W.saturating_sub(total_w)) / 2;
+    let start_y = (H.saturating_sub(glyph_h)) / 2;
+
+    for (ci, ch) in chars.iter().enumerate() {
+        let rows = glyph_5x7(*ch);
+        let ox = start_x + ci * (glyph_w + gap);
+        for (ry, &mask) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (mask & (1 << (4 - rx))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = ox + rx * scale + sx;
+                            let py = start_y + ry * scale + sy;
+                            if px < W && py < H {
+                                let idx = (py * W + px) * 4;
+                                buf[idx..idx + 4].copy_from_slice(&fg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    vec![(24, 24, buf)]
+}
+
 /// Big-endian ARGB32 16x16 `AeroGrid` 2x2 tiling grid icon (`(width, height, bytes)`).
 #[must_use]
 pub fn aerogrid_argb32_icon_16x16() -> Vec<(i32, i32, Vec<u8>)> {
@@ -153,7 +359,21 @@ impl StatusNotifierItemIface {
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        aerogrid_argb32_icon_16x16()
+        let guard = match self.shared.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let ws = if guard.state.active_workspace.is_empty() {
+            "1"
+        } else {
+            guard.state.active_workspace.as_str()
+        };
+        let mode_active = guard
+            .state
+            .active_mode
+            .as_deref()
+            .is_some_and(|m| m != "main");
+        render_workspace_badge_argb32(ws, mode_active, guard.state.enabled)
     }
 
     #[zbus(property)]
@@ -538,6 +758,7 @@ impl SniTrayHandle {
             .await
         {
             let _ = StatusNotifierItemIface::new_title(iface_ref.signal_emitter()).await;
+            let _ = StatusNotifierItemIface::new_icon(iface_ref.signal_emitter()).await;
         }
         if let Ok(iface_ref) = self
             .conn

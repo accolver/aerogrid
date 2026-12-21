@@ -108,7 +108,12 @@ pub fn encode_kde_binding(
         ));
     }
 
-    let (qt_key, is_keypad) = physical_key_to_qt6(key);
+    let (base_qt_key, is_keypad) = physical_key_to_qt6(key);
+    let qt_key = if binding.modifiers.contains(KeyModifiers::SHIFT) {
+        shifted_qt6_key(key).unwrap_or(base_qt_key)
+    } else {
+        base_qt_key
+    };
     let mut combo = qt_key;
     if binding.modifiers.contains(KeyModifiers::SHIFT) {
         combo |= QT_SHIFT_MODIFIER;
@@ -397,6 +402,27 @@ pub const fn physical_key_to_gdk(key: PhysicalKey) -> (&'static str, u32) {
         PhysicalKey::KeypadDivide => ("KP_Divide", 0xffaf),
         PhysicalKey::KeypadEnter => ("KP_Enter", 0xff8d),
         PhysicalKey::KeypadClear => ("Clear", 0xff0b),
+    }
+}
+
+/// Maps keys whose Qt6 `QKeySequence` / `KGlobalAccel` code changes when `Shift` is held
+/// (e.g. `Shift+Tab` -> `Qt::Key_Backtab`, `Shift+,` -> `Qt::Key_Less`, `Shift+.` -> `Qt::Key_Greater`,
+/// `Shift+;` -> `Qt::Key_Colon`).
+const fn shifted_qt6_key(key: PhysicalKey) -> Option<i32> {
+    match key {
+        PhysicalKey::Tab => Some(0x0100_0002),  // Qt::Key_Backtab
+        PhysicalKey::Semicolon => Some(0x003a), // Qt::Key_Colon ':'
+        PhysicalKey::Comma => Some(0x003c),     // Qt::Key_Less '<'
+        PhysicalKey::Period => Some(0x003e),    // Qt::Key_Greater '>'
+        PhysicalKey::Slash => Some(0x003f),     // Qt::Key_Question '?'
+        PhysicalKey::Minus => Some(0x005f),     // Qt::Key_Underscore '_'
+        PhysicalKey::Equal => Some(0x002b),     // Qt::Key_Plus '+'
+        PhysicalKey::LeftSquareBracket => Some(0x007b), // Qt::Key_BraceLeft '{'
+        PhysicalKey::RightSquareBracket => Some(0x007d), // Qt::Key_BraceRight '}'
+        PhysicalKey::Backslash => Some(0x007c), // Qt::Key_Bar '|'
+        PhysicalKey::Quote => Some(0x0022),     // Qt::Key_QuoteDbl '"'
+        PhysicalKey::Backtick => Some(0x007e),  // Qt::Key_AsciiTilde '~'
+        _ => None,
     }
 }
 
