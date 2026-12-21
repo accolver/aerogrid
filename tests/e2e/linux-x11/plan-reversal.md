@@ -29,6 +29,26 @@ destroyed client. Each case sends SIGKILL and requires the watchdog to
 remove the journal, restore hidden survivors and leave native minimization
 intact.
 
+## Populated workspace WAL deadline (#200)
+
+`warp_pointer` and `minimize_incoming` each repeat on a separate Xvfb
+display using the private daemon rename barrier from `fullscreen_recovers`
+(`cc` and an executable temporary directory required). The second pass
+holds the three-client replacement after rename. It checks all three lifetime
+markers under the server grab, releases X, and verifies the coordinator entered
+the wait for that sequence before issuing the successor. The writer stays
+blocked. The wait may still be pending or its deadline may already be recorded
+when the observer runs. Neither observation dates the WM's handling of the request.
+
+Control must stay visible without an unmap through the deadline. After the
+writer returns, its attempt must still have no dispatch. The first subsequent
+hide dispatch must target Control with a newer plan, sequence and ACK.
+Incoming show receipts can change coverage, so a fresh rename is valid as
+well as a verified readback. The final sealed journal must contain only
+Control with its current lifetime. Both passes apply the same focus, geometry,
+visibility, managed-client and watchdog assertions. Run with `--nocapture`
+to see logical and physical sequences and whether the dispatch used readback.
+
 ## Minimize and focus handoffs (#136, #146, #149, #155)
 
 The additional cases use a private Xvfb display with either a daemon or a

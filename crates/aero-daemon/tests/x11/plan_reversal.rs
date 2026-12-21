@@ -1,4 +1,5 @@
 //! #49: supersede an unhide while native execution is blocked, not after convergence.
+use super::delayed_publication::UnionCut;
 use super::*;
 use std::os::unix::process::ExitStatusExt;
 
@@ -934,14 +935,14 @@ fn split(conn: &RustConnection, left: Window, right: Window) -> bool {
 }
 
 async fn stage(
-    next: Successor,
+    (next, delay): (Successor, Option<&Path>),
     conn: &RustConnection,
     root: Window,
     atoms: &X11Atoms,
     sock: &Path,
     wal: &Path,
     journal: impl Fn(&[Window]) -> bool,
-) -> [Window; 3] {
+) -> ([Window; 3], Option<UnionCut>) {
     let create = |name| {
         create_test_window(
             conn,
@@ -987,6 +988,7 @@ async fn stage(
     // A checked server grab fences the WM's X connection, but not IPC or the WAL writer.
     // The three-entry journal proves the first switch reached the coordinator.
     assert!(conn.grab_server().is_ok_and(|c| c.check().is_ok()));
+    let mut cut = delay.map(UnionCut::arm);
     command(&["workspace", "1"]);
     let staged = || journal(&[left, right, control]);
     if !poll_until(TIMEOUT, staged).await {
@@ -997,6 +999,13 @@ async fn stage(
             aero_daemon::wal::read_and_verify_wal(wal),
             ["Left", "Right", "Control"].map(|title| hide_trace(sock, title))
         );
+    }
+    if let Some(gate) = &mut cut {
+        assert!(hidden(left) && hidden(right) && visible(control) && staged());
+        gate.capture(conn, atoms, wal);
+        drain_switch_events(conn);
+        assert!(conn.ungrab_server().is_ok_and(|c| c.check().is_ok()));
+        gate.await_writer_fence(sock).await;
     }
     match next {
         Successor::Focus => command(&["focus", "left"]),
@@ -1013,9 +1022,13 @@ async fn stage(
         ),
         Successor::Disable => command(&["enable", "off"]),
     }
-    assert!(hidden(left) && visible(control) && staged());
-    assert!(conn.ungrab_server().is_ok_and(|c| c.check().is_ok()));
-    [left, right, control]
+    if let Some(gate) = &cut {
+        gate.release(sock, conn, atoms, control).await;
+    } else {
+        assert!(hidden(left) && visible(control) && staged());
+        assert!(conn.ungrab_server().is_ok_and(|c| c.check().is_ok()));
+    }
+    ([left, right, control], cut)
 }
 
 fn managed(conn: &RustConnection, root: Window, atoms: &X11Atoms, expected: &[Window]) -> bool {
@@ -1033,19 +1046,32 @@ fn managed(conn: &RustConnection, root: Window, atoms: &X11Atoms, expected: &[Wi
 }
 
 async fn exercise(next: Successor) {
+    run_reversal(next, false).await;
+    if matches!(next, Successor::Warp | Successor::Minimize) {
+        run_reversal(next, true).await;
+    }
+}
+
+async fn run_reversal(next: Successor, delayed: bool) {
     let xvfb = XvfbSession::start(1920, 1080).await;
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
-    let cfg = write_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = if delayed {
+        delayed_publication::start(tmp.path(), &xvfb.display, &sock, &wal)
+    } else {
+        let cfg = write_test_config(tmp.path());
+        spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[])
+    };
     wait_for_socket(&sock).await;
     let (conn, screen) =
         RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
     let root = conn.setup().roots[screen].root;
     let atoms = intern_all_atoms(&conn).unwrap_or_else(|e| panic!("{e}"));
     let journal = |hidden: &[Window]| journal_matches_hidden(&wal, daemon.pid(), hidden);
-    let [left, right, control] = stage(next, &conn, root, &atoms, &sock, &wal, journal).await;
+    let scenario = (next, delayed.then_some(tmp.path()));
+    let ([left, right, control], cut) =
+        stage(scenario, &conn, root, &atoms, &sock, &wal, journal).await;
     let visible = |win| observed_visibility(&conn, &atoms, win) == Some(true);
     let hidden = |win| observed_visibility(&conn, &atoms, win) == Some(false);
     let focused = |win| {
@@ -1077,7 +1103,13 @@ async fn exercise(next: Successor) {
         }
     };
     assert!(
-        poll_until(TIMEOUT, settled).await,
+        poll_until(cut.as_ref().map_or(TIMEOUT, UnionCut::remaining), || {
+            settled()
+                && cut.as_ref().is_none_or(|gate| {
+                    gate.authorized(&sock, &wal, &conn, &atoms, daemon.pid(), control)
+                })
+        })
+        .await,
         "{next:?}: left={:?}, right={:?}, control={:?}, focus={}, wal={:?}, traces={:?}",
         observed_visibility(&conn, &atoms, left),
         observed_visibility(&conn, &atoms, right),
