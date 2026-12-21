@@ -66,6 +66,15 @@ pub struct ResizePark {
     pub previous: Option<Rect>,
 }
 
+/// Identity of one ordinary macOS corner move across superseding plans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CornerAttempt {
+    pub pid: u32,
+    pub process_start_time: u64,
+    pub lifetime: OneShotPermit,
+    pub write: OneShotPermit,
+}
+
 /// Phase 3 workspace-hiding operation (dispatched ONLY after WAL confirms `wal_seq`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowHideOp {
@@ -75,6 +84,8 @@ pub struct WindowHideOp {
     pub method: HideMethod,
     /// Target corner anchor when `method == HideMethod::CornerPark`.
     pub park_position: Option<Point>,
+    #[serde(skip)]
+    pub corner_attempt: Option<CornerAttempt>,
     /// Temporary size for a verified macOS built-in park. Never used for restoration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resize_park: Option<ResizePark>,
@@ -304,6 +315,11 @@ pub enum ApplyOutcome {
         observed_rect: Rect,
         min_size: Size,
     },
+    /// AX accepted the move but readback did not prove the park. Retain the WAL.
+    ParkUnconfirmed {
+        handle: PlatformWindowHandle,
+        tx_gen: u64,
+    },
     /// Position verified, but the parked frame is smaller than the restore frame.
     ParkSizeChanged {
         handle: PlatformWindowHandle,
@@ -407,6 +423,8 @@ impl PartialEq for OneShotPermit {
     }
 }
 
+impl Eq for OneShotPermit {}
+
 impl OneShotPermit {
     pub fn cancel(&self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
@@ -440,6 +458,12 @@ pub enum PlatformEvent {
     X11WindowDestroyed {
         handle: PlatformWindowHandle,
         lifetime: [u32; 4],
+        at: SimInstant,
+    },
+    MacWindowCreated {
+        info: Box<WindowCreationInfo>,
+        #[serde(skip)]
+        lifetime: OneShotPermit,
         at: SimInstant,
     },
     X11WindowCreated {
@@ -608,6 +632,14 @@ pub enum PlatformEvent {
     /// or `MapRequest` on a minimized window, `TDD.md §6.2, §8.2`).
     ExternalActivateWindowRequested {
         handle: PlatformWindowHandle,
+        at: SimInstant,
+    },
+    /// Carbon ordinals are local to one registration. Only startup uses `None`.
+    #[serde(skip)]
+    MacHotkeyPressed {
+        binding_id: u32,
+        registration: Option<CommandToken>,
+        mode: String,
         at: SimInstant,
     },
     /// In-process only. A repeat is never an IPC command or an unlock signal.

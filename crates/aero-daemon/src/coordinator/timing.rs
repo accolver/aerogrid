@@ -9,6 +9,18 @@ use crate::wal::WalPublication;
 use aero_platform::{DesiredLayoutPlan, PlatformWindowHandle};
 
 const HISTORY: usize = 6;
+const DECISIONS: usize = 8;
+
+struct Hide {
+    plan: u64,
+    seq: u64,
+    epoch: Option<u64>,
+    hides: usize,
+    decision: OnceLock<&'static str>,
+}
+
+#[derive(Default)]
+pub(super) struct Decision(Option<Arc<Hide>>);
 
 #[cfg(all(test, target_os = "linux", debug_assertions))]
 #[test]
@@ -85,6 +97,37 @@ fn in_flight_scheduler_sample_is_not_a_zero_delta() {
 pub(super) struct History {
     recent: Mutex<VecDeque<Arc<Attempt>>>,
     gnome: bool,
+    hides: Mutex<VecDeque<Arc<Hide>>>,
+}
+
+#[cfg(test)]
+#[test]
+fn gnome_snapshot_never_waits_for_either_history() {
+    let history = History::gnome();
+    let hide = Arc::new(Hide {
+        plan: 4,
+        seq: 3,
+        epoch: Some(1),
+        hides: 2,
+        decision: OnceLock::new(),
+    });
+    let mut out = String::new();
+    {
+        let mut guard = history.hides.lock().unwrap_or_else(|e| panic!("{e}"));
+        guard.push_back(hide.clone());
+        history.append_decisions(&mut out);
+        assert_eq!(out, "\ngnome_hide: busy");
+    }
+    let _guard = history.recent.lock().unwrap_or_else(|e| panic!("{e}"));
+    out.clear();
+    history.append(None, &mut out);
+    history.append_decisions(&mut out);
+    assert!(out.starts_with("\ngnome_wal_us: busy\ngnome_hide: "));
+    assert!(out.ends_with("decision=pending"));
+    Decision(Some(hide)).finish("submitted");
+    out.clear();
+    history.append_decisions(&mut out);
+    assert!(out.ends_with("decision=submitted"));
 }
 
 #[derive(Default)]
@@ -101,7 +144,59 @@ pub(super) struct Attempt {
     pub dispatch: OnceLock<Instant>,
 }
 
+impl Decision {
+    pub fn enter(history: Option<&History>, packet: &crate::DispatchedPlanPacket) -> Self {
+        let Some(history) = history else {
+            return Self::default();
+        };
+        if !history.gnome
+            || packet.plan.hides.is_empty()
+            || !(packet.requires_gnome_hello || packet.gnome_epoch.is_some())
+        {
+            return Decision::default();
+        }
+        let Ok(mut hides) = history.hides.lock() else {
+            return Decision::default();
+        };
+        if hides.len() == DECISIONS {
+            hides.pop_front();
+        }
+        let hide = Arc::new(Hide {
+            plan: packet.plan.plan_id,
+            seq: packet.plan.wal_seq,
+            epoch: packet.gnome_epoch,
+            hides: packet.plan.hides.len(),
+            decision: OnceLock::new(),
+        });
+        hides.push_back(hide.clone());
+        Self(Some(hide))
+    }
+
+    pub fn finish(self, reason: &'static str) {
+        if let Some(slot) = self.0 {
+            let _ = slot.decision.set(reason);
+        }
+    }
+}
+
 impl History {
+    pub fn append_decisions(&self, out: &mut String) {
+        let Ok(hides) = self.hides.try_lock() else {
+            out.push_str("\ngnome_hide: busy");
+            return;
+        };
+        let snapshot = hides.clone();
+        drop(hides);
+        for h in snapshot {
+            let reason = h.decision.get().copied().unwrap_or("pending");
+            let _ = write!(
+                out,
+                "\ngnome_hide: plan={} seq={} epoch={:?} hides={} decision={reason}",
+                h.plan, h.seq, h.epoch, h.hides
+            );
+        }
+    }
+
     pub fn gnome() -> Self {
         Self {
             gnome: true,

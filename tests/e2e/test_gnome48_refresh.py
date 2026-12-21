@@ -118,6 +118,12 @@ touch first
             report = json.loads((self.output / "attempt-01/failure.json").read_bytes())
             self.assertEqual(report["exit_code"], status)
 
+    def test_busy_histories_are_distinct_from_empty(self):
+        data = dict(wal_timings=["gnome_wal_us: busy"], hide_decisions=["gnome_hide: busy"])
+        result = refresh.filtered(json.dumps(data).encode())
+        for key, rows in data.items():
+            self.assertEqual(result[key], rows)
+
     def test_partial_evidence_keeps_timings_and_source_status(self):
         rows = [
             f'gnome_wal_us: plan={seq} submitted_us={start} seq={seq} queue=Some(21) '
@@ -132,8 +138,12 @@ touch first
                       events=[dict(kind="warning", stream=3, warning="timeout", wal=39, title="private")])
         data = dict(after_wal_seq=37, native=dict(windows=None), journal=journal,
                     bridge=bridge, wal_timings=rows)
+        data["hide_decisions"] = ["gnome_hide: plan=48 seq=39 epoch=Some(3) hides=2 decision=submitted"]
         result = refresh.filtered(json.dumps(data).encode())
         self.assertEqual(result["wal_timings"], rows)
+        self.assertEqual(result["hide_decisions"], data["hide_decisions"])
+        data["hide_decisions"].append("private")
+        self.assertEqual(refresh.filtered(json.dumps(data).encode())["hide_decisions"], [])
         self.assertEqual(result["journal"], journal)
         self.assertEqual(result["native"], "unreadable")
         self.assertEqual(result["bridge"]["events"][0]["wal"], 39)

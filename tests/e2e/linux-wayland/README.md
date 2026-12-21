@@ -232,7 +232,9 @@ This directory provides reproducible headless verification for `aero-backend-lin
    daemon outside budget runs. After freezing native, journal and bridge
    evidence, the first query (bare `debug-windows`) reads a local snapshot
    without asking Shell for client details. `failure.json` stores only
-   validated `wal_timings` lines (up to six; `[]` if unavailable). Match
+   validated `wal_timings` lines (up to six) and `hide_decisions` (up to
+   eight GNOME hide packets at coordinator entry, #249). Each can report
+   `busy` independently; `[]` means empty or unavailable. Match
    `seq` to each warning, including both the original attempt and retry.
    `submitted_us` is the start relative to the oldest retained submission
    in this snapshot. Other offsets are microseconds from each submission.
@@ -246,6 +248,14 @@ This directory provides reproducible headless verification for `aero-backend-lin
    with `wait` and `verdict`. A return before the deadline verdict can indicate
    delayed acknowledgement; a later rename does not authorize a hide.
    `hide_dispatch` means admitted, not delivered. See TDD §6.2.
+
+   On an unchanged soak journal compare proposed `seq` with `previous_wal`.
+   Match `plan` and `seq` across rings. `pending` has no recorded decision;
+   `submitted` enters WAL submission, not necessarily worker execution.
+   `no_hello`, `shutdown`, `superseded`, `minimize_failed`, `stage_a_rejected`
+   and `stage_a_superseded` stopped before submission. An absent newer
+   decision cannot distinguish Brain suppression from delayed or dropped
+   packets, ring eviction or unavailable diagnostics. Do not probe during churn.
 
    The separate Ubuntu GTK collision step arms a private daemon-only rename
    shim before re-enabling the bridge. At the reconnect prune, while the

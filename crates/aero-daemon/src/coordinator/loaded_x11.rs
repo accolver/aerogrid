@@ -20,6 +20,7 @@ async fn wal_deadline_allows_focus_but_never_records_hide_return() {
             topology_epoch: 1,
             method: HideMethod::X11Unmap,
             park_position: None,
+            corner_attempt: None,
             resize_park: None,
             restore_rect: aero_platform::Rect::new(0, 0, 800, 600),
         }],

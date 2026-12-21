@@ -383,6 +383,7 @@ struct MacOsEngineState {
     workers: BTreeMap<u32, Arc<PidWorker>>,
     manager_minimized: BTreeSet<PlatformWindowHandle>,
     handle_to_pid: BTreeMap<PlatformWindowHandle, u32>,
+    lifetimes: BTreeMap<PlatformWindowHandle, aero_platform::backend::OneShotPermit>,
     deferred_stage0: BTreeMap<u32, DiscoveredMacOsWindow>,
     last_known_native_focused: Option<PlatformWindowHandle>,
     hidden_pids: BTreeSet<u32>,
@@ -461,6 +462,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 workers: BTreeMap::new(),
                 manager_minimized: BTreeSet::new(),
                 handle_to_pid: BTreeMap::new(),
+                lifetimes: BTreeMap::new(),
                 deferred_stage0: BTreeMap::new(),
                 last_known_native_focused: None,
                 hidden_pids: BTreeSet::new(),
@@ -713,6 +715,9 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                     true
                 }
             });
+            for handle in &owned {
+                st.lifetimes.remove(handle);
+            }
             if let Some(focused) = st.last_known_native_focused {
                 if owned.contains(&focused) {
                     st.last_known_native_focused = None;
@@ -969,11 +974,15 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
 
         let handle = PlatformWindowHandle(u64::from(cg_wid));
         let process_start_time = self.driver.process_start_time_us(win.pid).unwrap_or(0);
-        let worker = {
+        let (worker, lifetime) = {
             let Ok(mut st) = self.state.lock() else {
                 return false;
             };
-            st.handle_to_pid.insert(handle, win.pid);
+            // Enumeration and AXWindowCreated can discover the same live window.
+            if st.handle_to_pid.insert(handle, win.pid) != Some(win.pid) {
+                st.lifetimes.remove(&handle);
+            }
+            let lifetime = st.lifetimes.entry(handle).or_default().clone();
             if win.app_is_hidden {
                 st.hidden_pids.insert(win.pid);
             }
@@ -981,7 +990,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 .workers
                 .entry(win.pid)
                 .or_insert_with(|| Arc::new(PidWorker::new(self.cfg.experimental_native_tabs)));
-            Arc::clone(w)
+            (Arc::clone(w), lifetime)
         };
         if let Ok(mut wins) = worker.windows.lock() {
             wins.insert(handle);
@@ -1017,7 +1026,11 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             ),
             is_xwayland: false,
         };
-        (self.event_sink)(PlatformEvent::WindowCreated { info, at: now });
+        (self.event_sink)(PlatformEvent::MacWindowCreated {
+            info: Box::new(info),
+            lifetime,
+            at: now,
+        });
         if win.app_is_hidden {
             self.handle_discovered_hidden_app(win.pid, handle, classification.native_state, now);
         }
@@ -1067,6 +1080,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 wid_u32.is_some_and(|wid| st.deferred_stage0.remove(&wid).is_some());
             st.manager_minimized.remove(&handle);
             let was_registered = st.handle_to_pid.remove(&handle).is_some();
+            st.lifetimes.remove(&handle);
             if st.last_known_native_focused == Some(handle) {
                 st.last_known_native_focused = None;
             }
@@ -1146,6 +1160,9 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             st.manager_minimized.remove(&remap.old_handle);
             st.handle_to_pid.remove(&remap.old_handle);
             st.handle_to_pid.insert(remap.new_handle, pid);
+            if let Some(lifetime) = st.lifetimes.remove(&remap.old_handle) {
+                st.lifetimes.insert(remap.new_handle, lifetime);
+            }
             if st.last_known_native_focused == Some(remap.old_handle) {
                 st.last_known_native_focused = Some(remap.new_handle);
             }
@@ -1196,12 +1213,14 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
     }
 
     /// Handles Carbon hotkey callback, dropping stale callbacks from superseded modes via `keymap_gen` (`H7`).
-    pub fn on_carbon_hotkey_fired(&self, binding_id: u32, keymap_gen: u64) -> bool {
-        if keymap_gen != self.current_keymap_gen.load(Ordering::SeqCst) {
+    pub fn on_carbon_hotkey_fired(&self, spec: &CarbonHotkeySpec) -> bool {
+        if spec.keymap_gen != self.current_keymap_gen.load(Ordering::SeqCst) {
             return false;
         }
-        (self.event_sink)(PlatformEvent::HotkeyTriggered {
-            binding_id,
+        (self.event_sink)(PlatformEvent::MacHotkeyPressed {
+            binding_id: spec.binding_id,
+            mode: spec.mode.clone(),
+            registration: spec.registration,
             at: self.clock.now(),
         });
         true
@@ -1561,6 +1580,30 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { handle, tx_gen })
     }
 
+    fn corner_readback(hide: &WindowHideOp, frame: Option<Rect>) -> ApplyOutcome {
+        let handle = hide.handle;
+        let tx_gen = hide.tx_gen;
+        let restore = hide.restore_rect;
+        let Some(r) = frame.filter(|r| {
+            Some(Point::new(r.x, r.y)) == hide.park_position
+                && r.width > 0
+                && r.height > 0
+                && r.width <= restore.width
+                && r.height <= restore.height
+        }) else {
+            return ApplyOutcome::ParkUnconfirmed { handle, tx_gen };
+        };
+        if r.width == restore.width && r.height == restore.height {
+            ApplyOutcome::Hidden { handle, tx_gen }
+        } else {
+            ApplyOutcome::ParkSizeChanged {
+                handle,
+                tx_gen,
+                observed_rect: r,
+            }
+        }
+    }
+
     fn exec_pid_hide(
         &self,
         pid: u32,
@@ -1574,12 +1617,18 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 park.pid == pid
                     && park.process_start_time != 0
                     && self.driver.process_start_time_us(pid) == Some(park.process_start_time)
+            }) && hide.corner_attempt.as_ref().is_none_or(|attempt| {
+                attempt.pid == pid
+                    && attempt.process_start_time != 0
+                    && self.driver.process_start_time_us(pid) == Some(attempt.process_start_time)
             }) && !self.all_stopped.load(Ordering::SeqCst)
                 && self.current_topology_epoch.load(Ordering::SeqCst) <= hide.topology_epoch
-                && self
-                    .state
-                    .lock()
-                    .is_ok_and(|st| st.handle_to_pid.get(&handle) == Some(&pid))
+                && self.state.lock().is_ok_and(|st| {
+                    st.handle_to_pid.get(&handle) == Some(&pid)
+                        && hide.corner_attempt.as_ref().is_none_or(|attempt| {
+                            st.lifetimes.get(&handle) == Some(&attempt.lifetime)
+                        })
+                })
                 && worker
                     .mailbox
                     .lock()
@@ -1618,32 +1667,40 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         let right_edge = screens.iter().map(|m| m.rect.right()).max();
         let exterior_right = screens.len() > 1 && right_edge == park_pos.x.checked_add(1);
         if !exterior_right {
-            let outcome = eui.apply_corner_hide(&mut ax_ops, handle, tx_gen, park_pos, now);
-            if screens.len() > 1
-                && matches!(
-                    outcome,
-                    AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { .. })
-                )
-            {
-                if let Ok(r) = ax_ops.get_window_frame(handle).value {
-                    if r.x == park_pos.x
-                        && r.y == park_pos.y
-                        && r.width > 0
-                        && r.height > 0
-                        && r.width <= hide.restore_rect.width
-                        && r.height <= hide.restore_rect.height
-                        && (r.width < hide.restore_rect.width
-                            || r.height < hide.restore_rect.height)
-                    {
-                        return AxGeometryExecOutcome::Apply(ApplyOutcome::ParkSizeChanged {
-                            handle,
-                            tx_gen,
-                            observed_rect: r,
-                        });
-                    }
-                }
+            if !current() {
+                return AxGeometryExecOutcome::TransientFailure;
             }
-            return outcome;
+            if screens.len() > 1
+                && !hide
+                    .corner_attempt
+                    .as_ref()
+                    .is_some_and(|a| a.write.claim())
+            {
+                return AxGeometryExecOutcome::Apply(ApplyOutcome::ParkUnconfirmed {
+                    handle,
+                    tx_gen,
+                });
+            }
+            let outcome = eui.apply_corner_hide(&mut ax_ops, handle, tx_gen, park_pos, now);
+            if screens.len() <= 1 {
+                return outcome;
+            }
+            if !current() {
+                return AxGeometryExecOutcome::TransientFailure;
+            }
+            if !matches!(
+                outcome,
+                AxGeometryExecOutcome::Apply(ApplyOutcome::Hidden { .. })
+            ) {
+                return outcome;
+            }
+            // AX can accept a move without performing it. Away from the far
+            // right, even a width increase can expose a visible window.
+            let read = ax_ops.get_window_frame(handle);
+            if !current() {
+                return AxGeometryExecOutcome::TransientFailure;
+            }
+            return AxGeometryExecOutcome::Apply(Self::corner_readback(hide, read.value.ok()));
         }
         let outcome = eui.park_across_screens(&mut ax_ops, handle, tx_gen, park_pos, now, current);
         if !matches!(outcome, AxGeometryExecOutcome::Apply(_)) {
@@ -2540,12 +2597,16 @@ mod tests {
 
     struct SimMacOsDriver {
         refuse_position: AtomicBool,
+        position_writes: AtomicU64,
+        on_frame_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        fail_frame_read: AtomicBool,
         left_mouse_down: AtomicBool,
         layers: Mutex<Vec<(u32, i32)>>,
         frames: Mutex<BTreeMap<PlatformWindowHandle, Rect>>,
         eui: Mutex<BTreeMap<u32, bool>>,
         activations: Mutex<Vec<(u32, u64)>>,
         hotkey_failures: Mutex<Vec<(u32, i32)>>,
+        carbon_specs: Mutex<Vec<CarbonHotkeySpec>>,
         start_times: Mutex<BTreeMap<u32, u64>>,
         fail_eui_restore_once: AtomicBool,
         drain_mode: Mutex<PidDrainSchedule>,
@@ -2563,12 +2624,16 @@ mod tests {
         fn new() -> Self {
             Self {
                 refuse_position: AtomicBool::new(false),
+                position_writes: AtomicU64::new(0),
+                on_frame_read: Mutex::new(None),
+                fail_frame_read: AtomicBool::new(false),
                 left_mouse_down: AtomicBool::new(false),
                 layers: Mutex::new(Vec::new()),
                 frames: Mutex::new(BTreeMap::new()),
                 eui: Mutex::new(BTreeMap::new()),
                 activations: Mutex::new(Vec::new()),
                 hotkey_failures: Mutex::new(Vec::new()),
+                carbon_specs: Mutex::new(Vec::new()),
                 start_times: Mutex::new(BTreeMap::new()),
                 fail_eui_restore_once: AtomicBool::new(false),
                 drain_mode: Mutex::new(PidDrainSchedule::RunInline),
@@ -2601,6 +2666,10 @@ mod tests {
             &self,
             specs: &[CarbonHotkeySpec],
         ) -> Vec<(CarbonHotkeySpec, i32)> {
+            *self
+                .carbon_specs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = specs.to_vec();
             let fails = self
                 .hotkey_failures
                 .lock()
@@ -2657,6 +2726,7 @@ mod tests {
             handle: PlatformWindowHandle,
             origin: Point,
         ) -> AxCallResult<()> {
+            self.position_writes.fetch_add(1, Ordering::SeqCst);
             if self.refuse_position.load(Ordering::SeqCst) {
                 return AxCallResult::ok((), 100);
             }
@@ -2673,6 +2743,12 @@ mod tests {
             _pid: u32,
             handle: PlatformWindowHandle,
         ) -> AxCallResult<Rect> {
+            if let Some(action) = self.on_frame_read.lock().ok().and_then(|mut g| g.take()) {
+                action();
+            }
+            if self.fail_frame_read.load(Ordering::SeqCst) {
+                return AxCallResult::err(AxErrorCode::CannotComplete, 100);
+            }
             let maybe = self
                 .frames
                 .lock()
@@ -2909,6 +2985,238 @@ mod tests {
         }
     }
 
+    fn discover_park_fixture(engine: &MacOsEngine<SimMacOsDriver>, frame: Rect) {
+        assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+            pid: 810,
+            app_id: "fixture".into(),
+            app_name: "Fixture".into(),
+            title: "Test".into(),
+            frame,
+            app_is_hidden: false,
+            snapshot: standard_snapshot(8100, "fixture"),
+            tab_fingerprint: None,
+        }));
+    }
+
+    fn three_screen_hide(
+        engine: &MacOsEngine<SimMacOsDriver>,
+        driver: &SimMacOsDriver,
+    ) -> Result<WindowHideOp, &'static str> {
+        let epoch = engine.on_display_reconfigured(&[1, 2, 3].map(|id| {
+            let rect = AppKitRect::new(f64::from(id - 1) * 1920., 0., 1920., 1080.);
+            RawMacOsDisplay {
+                cg_display_id: id,
+                name: id.to_string(),
+                appkit_frame: rect,
+                appkit_visible_frame: rect,
+                backing_scale_factor: 2.,
+            }
+        }));
+        let screens = engine.current_monitors();
+        let point = engine.plan_corner_park_position(
+            &screens[0],
+            &screens,
+            Size::new(800, 600),
+            "fixture",
+            false,
+        );
+        assert_eq!(point, Some(Point::new(-799, 1079)));
+        let handle = PlatformWindowHandle(8100);
+        let visible = Rect::new(50, 40, 800, 600);
+        driver
+            .start_times
+            .lock()
+            .map_err(|_| "starts")?
+            .insert(810, 42);
+        driver.layers.lock().map_err(|_| "layers")?.push((8100, 0));
+        discover_park_fixture(engine, visible);
+        *driver.drain_mode.lock().map_err(|_| "mode")? = PidDrainSchedule::AsyncScheduled;
+        Ok(WindowHideOp {
+            handle,
+            tx_gen: 1,
+            topology_epoch: epoch,
+            method: HideMethod::CornerPark,
+            park_position: point,
+            corner_attempt: Some(aero_platform::backend::CornerAttempt {
+                pid: 810,
+                process_start_time: 42,
+                lifetime: engine.state.lock().map_err(|_| "state")?.lifetimes[&handle].clone(),
+                write: aero_platform::backend::OneShotPermit::default(),
+            }),
+            resize_park: None,
+            restore_rect: visible,
+        })
+    }
+
+    #[test]
+    fn non_exterior_park_requires_current_exact_readback() -> Result<(), &'static str> {
+        let TestEngineHarness {
+            engine,
+            driver,
+            events,
+            ..
+        } = setup_test_engine();
+        let engine = Arc::new(engine);
+        let hide = three_screen_hide(&engine, &driver)?;
+        let handle = hide.handle;
+        let visible = hide.restore_rect;
+        let parked = Rect::new(-799, 1079, 800, 600);
+        let run = |tx_gen, frame, refuse, fail| -> Result<_, &'static str> {
+            driver
+                .frames
+                .lock()
+                .map_err(|_| "frames")?
+                .insert(handle, frame);
+            driver.refuse_position.store(refuse, Ordering::SeqCst);
+            driver.fail_frame_read.store(fail, Ordering::SeqCst);
+            events.lock().map_err(|_| "events")?.clear();
+            let mut op = hide.clone();
+            op.tx_gen = tx_gen;
+            op.corner_attempt.as_mut().ok_or("attempt")?.write =
+                aero_platform::backend::OneShotPermit::default();
+            engine.dispatch_hide_and_focus(tx_gen, vec![op], None);
+            engine.drain_pid_worker(810);
+            assert_eq!(driver.position_writes.swap(0, Ordering::SeqCst), 1);
+            let actual = driver.frames.lock().map_err(|_| "frames")?[&handle];
+            let outcomes = events
+                .lock()
+                .map_err(|_| "events")?
+                .iter()
+                .filter_map(|event| match event {
+                    PlatformEvent::ApplyOutcome { outcome, .. } => Some(outcome.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            Ok((actual, outcomes))
+        };
+        let unconfirmed = |tx_gen| vec![ApplyOutcome::ParkUnconfirmed { handle, tx_gen }];
+        // A duplicate AXWindowCreated after enumeration is still the same window.
+        discover_park_fixture(&engine, visible);
+        assert_eq!(run(1, visible, true, false)?, (visible, unconfirmed(1)));
+        assert_eq!(run(2, visible, false, true)?, (parked, unconfirmed(2)));
+        for (generation, frame) in (3..).zip([
+            Rect::new(-799, 1078, 700, 600),
+            Rect::new(-798, 1079, 800, 600),
+            Rect::new(-799, 1079, 0, 600),
+            Rect::new(-799, 1079, 850, 600),
+        ]) {
+            assert_eq!(
+                run(generation, frame, true, false)?,
+                (frame, unconfirmed(generation))
+            );
+        }
+        assert_eq!(
+            run(7, visible, false, false)?,
+            (parked, vec![ApplyOutcome::Hidden { handle, tx_gen: 7 }])
+        );
+        let smaller = Rect::new(-799, 1079, 700, 600);
+        assert_eq!(
+            run(8, smaller, false, false)?,
+            (
+                smaller,
+                vec![ApplyOutcome::ParkSizeChanged {
+                    handle,
+                    tx_gen: 8,
+                    observed_rect: smaller
+                }]
+            )
+        );
+
+        let next = Arc::clone(&engine);
+        *driver.on_frame_read.lock().map_err(|_| "hook")? = Some(Box::new(move || {
+            next.dispatch_show_and_move(
+                10,
+                vec![WindowShowMoveOp {
+                    handle,
+                    tx_gen: 10,
+                    topology_epoch: hide.topology_epoch,
+                    unhide: true,
+                    target_rect: visible,
+                    is_floating: false,
+                    is_native_fullscreen: false,
+                    cross_dpi_move: false,
+                }],
+            );
+        }));
+        assert_eq!(run(9, smaller, false, false)?, (smaller, vec![]));
+        engine.drain_pid_worker(810);
+        assert_eq!(
+            driver.frames.lock().map_err(|_| "frames")?[&handle],
+            visible
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_exterior_park_carry_during_refusal_cannot_move_visible_window()
+    -> Result<(), &'static str> {
+        let TestEngineHarness {
+            engine,
+            driver,
+            events,
+            ..
+        } = setup_test_engine();
+        let engine = Arc::new(engine);
+        let hide = three_screen_hide(&engine, &driver)?;
+        let handle = hide.handle;
+        let visible = hide.restore_rect;
+        driver
+            .frames
+            .lock()
+            .map_err(|_| "frames")?
+            .insert(handle, visible);
+        driver.refuse_position.store(true, Ordering::SeqCst);
+        let next = Arc::clone(&engine);
+        let carry = WindowHideOp {
+            tx_gen: 2,
+            ..hide.clone()
+        };
+        *driver.on_frame_read.lock().map_err(|_| "hook")? = Some(Box::new(move || {
+            next.dispatch_hide_and_focus(2, vec![carry], None);
+        }));
+        events.lock().map_err(|_| "events")?.clear();
+        engine.dispatch_hide_and_focus(1, vec![hide], None);
+        engine.drain_pid_worker(810);
+        driver.refuse_position.store(false, Ordering::SeqCst);
+        engine.drain_pid_worker(810);
+        assert_eq!(
+            driver.frames.lock().map_err(|_| "frames")?[&handle],
+            visible
+        );
+        assert_eq!(driver.position_writes.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            events.lock().map_err(|_| "events")?.as_slice(),
+            [PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::ParkUnconfirmed { tx_gen: 2, .. },
+                ..
+            }]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn non_exterior_park_rejects_replacement_owner() -> Result<(), &'static str> {
+        let TestEngineHarness { engine, driver, .. } = setup_test_engine();
+        let mut hide = three_screen_hide(&engine, &driver)?;
+        for (pid, start) in [(811, 42), (810, 43)] {
+            hide.tx_gen += 1;
+            let attempt = hide.corner_attempt.as_mut().ok_or("missing attempt")?;
+            attempt.pid = pid;
+            attempt.process_start_time = start;
+            engine.dispatch_hide_and_focus(hide.tx_gen, vec![hide.clone()], None);
+            engine.drain_pid_worker(810);
+            assert_eq!(driver.position_writes.load(Ordering::SeqCst), 0);
+        }
+        let attempt = hide.corner_attempt.as_mut().ok_or("missing attempt")?;
+        attempt.process_start_time = 42;
+        engine.on_window_destroyed(810, hide.handle);
+        discover_park_fixture(&engine, hide.restore_rect);
+        engine.dispatch_hide_and_focus(hide.tx_gen, vec![hide], None);
+        engine.drain_pid_worker(810);
+        assert_eq!(driver.position_writes.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
     #[test]
     fn fitted_hide_cannot_target_replacement_process_after_wal_delay() {
         let TestEngineHarness { engine, driver, .. } = setup_test_engine();
@@ -2959,6 +3267,7 @@ mod tests {
             topology_epoch: epoch,
             method: aero_platform::HideMethod::CornerPark,
             park_position: Some(Point::new(-1199, 981)),
+            corner_attempt: None,
             resize_park: Some(aero_platform::backend::ResizePark {
                 size: Size::new(1200, 800),
                 pid: 810,
@@ -3101,7 +3410,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_enforces_stage0_deferral_zoom_park_hotkey_gen_and_desktop_focus() {
+    fn engine_enforces_stage0_deferral_zoom_park_and_desktop_focus() {
         let TestEngineHarness {
             driver,
             events,
@@ -3147,30 +3456,7 @@ mod tests {
             Some(Point::new(1920, 1080))
         );
 
-        // 3. Hotkey generation cookie drops stale mode callbacks & surfaces Sequoia -9868 warning (`H7`).
-        if let Ok(mut g) = driver.hotkey_failures.lock() {
-            g.push((1, crate::keymap::OSSTATUS_EVENT_INTERNAL_ERR));
-        }
-        engine.set_active_bindings_async(
-            CommandToken(1),
-            "main",
-            Arc::new(CompiledKeymap {
-                mode: "main".to_owned(),
-                bindings: vec![CompiledBinding {
-                    id: 1,
-                    raw_notation: "alt-h".to_owned(),
-                    modifiers: KeyModifiers::ALT,
-                    logical_key: LogicalKey("h".to_owned()),
-                    ansi_physical_key: PhysicalKey::H,
-                    repeatable: false,
-                }],
-            }),
-        );
-        // Stale keymap_gen 0 rejected; live keymap_gen 1 accepted.
-        assert!(!engine.on_carbon_hotkey_fired(1, 0));
-        assert!(engine.on_carbon_hotkey_fired(1, 1));
-
-        // 4. Desktop focus (`target: None`) immediately emits `FocusApplied { target: None }` (`H7`).
+        // 3. Desktop focus (`target: None`) immediately emits `FocusApplied { target: None }` (`H7`).
         engine.dispatch_hide_and_focus(
             1,
             Vec::new(),
@@ -3195,6 +3481,64 @@ mod tests {
             })
         });
         assert!(saw_desktop_focus);
+    }
+
+    #[test]
+    fn carbon_press_preserves_registration_and_rejects_superseded_callbacks() {
+        let TestEngineHarness {
+            driver,
+            events,
+            engine,
+            ..
+        } = setup_test_engine();
+        if let Ok(mut g) = driver.hotkey_failures.lock() {
+            g.push((2, crate::keymap::OSSTATUS_EVENT_INTERNAL_ERR));
+        }
+        let mut keymap = CompiledKeymap {
+            mode: "main".to_owned(),
+            bindings: vec![
+                CompiledBinding {
+                    id: 1,
+                    raw_notation: "alt-h".to_owned(),
+                    modifiers: KeyModifiers::ALT,
+                    logical_key: LogicalKey("h".to_owned()),
+                    ansi_physical_key: PhysicalKey::H,
+                    repeatable: false,
+                },
+                CompiledBinding {
+                    id: 2,
+                    raw_notation: "alt-j".to_owned(),
+                    modifiers: KeyModifiers::ALT,
+                    logical_key: LogicalKey("j".to_owned()),
+                    ansi_physical_key: PhysicalKey::J,
+                    repeatable: false,
+                },
+            ],
+        };
+        let registered = || {
+            driver
+                .carbon_specs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+                .clone()
+        };
+        engine.install_initial_keymap(&keymap, |warnings| {
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("alt-j"));
+        });
+        let startup = registered();
+        assert!(engine.on_carbon_hotkey_fired(&startup));
+        assert!(events.lock().is_ok_and(|g| matches!(g.last(),
+            Some(PlatformEvent::MacHotkeyPressed { binding_id: 1, mode, registration: None, .. }) if mode == "main"
+        )));
+        keymap.mode = "service".into();
+        engine.set_active_bindings_async(CommandToken(1), "service", Arc::new(keymap));
+        let spec = registered();
+        assert!(engine.on_carbon_hotkey_fired(&spec));
+        assert!(!engine.on_carbon_hotkey_fired(&startup));
+        assert!(events.lock().is_ok_and(|g| matches!(g.last(),
+            Some(PlatformEvent::MacHotkeyPressed { binding_id: 1, mode, registration: Some(CommandToken(1)), .. }) if mode == "service"
+        )));
     }
 
     #[test]
@@ -3640,6 +3984,7 @@ mod tests {
                 tx_gen: 3,
                 topology_epoch: 1,
                 method: aero_platform::HideMethod::CornerPark,
+                corner_attempt: None,
                 resize_park: None,
                 park_position: Some(Point::new(1919, 1079)),
                 restore_rect: Rect::new(20, 40, 920, 720),

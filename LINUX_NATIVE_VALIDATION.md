@@ -70,6 +70,17 @@ gesture cancellation on a fresh snapshot. [Native KWin](https://github.com/accol
 passed repeated unload and crash recovery. A later [unload timeout](https://github.com/accolver/aerogrid/issues/212)
 on `f08a857` ended with no observer samples after tick 22.
 
+### GNOME Qt adoption
+
+On [hosted Shell 48.7 at `0babc9f`](https://github.com/accolver/aerogrid/issues/274),
+both windows were logical `h_tiles` but still overlapped after 15 seconds.
+The first frame was `[460,48,628,752]` instead of `[8,40,628,752]`.
+Merged [#280](https://github.com/accolver/aerogrid/pull/280) added diagnostics.
+At `e8441ce` the [injected displacement](https://github.com/accolver/aerogrid/issues/274#issuecomment-7891644234)
+captured the 444 px overlap and a retry through sample 152. It did not
+establish the hosted event order. [Ten fresh uninjected sessions](https://github.com/accolver/aerogrid/issues/274#issuecomment-7891997241)
+passed through SIGKILL recovery at the original deadline. #274 remains open.
+
 ### Plasma mixed-scale display priority
 
 On `35586c9`, KWin 6.3.6 changed output priority while AeroGrid kept the
@@ -107,6 +118,17 @@ Same-size and 19 px moves passed in both directions. A separate
 [gap test](https://github.com/accolver/aerogrid/issues/263#issuecomment-7889864351)
 found both windows stayed 1264 px wide after a priority change when only
 the primary should have that width and the secondary should be 647 px wide.
+
+Merged [#273](https://github.com/accolver/aerogrid/pull/273) resolved gaps per
+workspace monitor. [#263 at `834845f`](https://github.com/accolver/aerogrid/issues/263#issuecomment-7890407323)
+verified widths `(1264,647)` → `(647,1264)` over 30 fresh observations per
+priority state on KWin 6.3.6.
+
+The separate [#276 test harness](https://github.com/accolver/aerogrid/pull/276)
+merged with [#258 still open](https://github.com/accolver/aerogrid/issues/258#issuecomment-7891010031).
+At `fa3169c`, 19/20 cases passed. Drawing GTK outbound +18 px timed out:
+the client acknowledged serials 34 and 35 but committed neither resize.
+The frame remained `[644,8,628,784]` instead of `[1288,8,646,784]`.
 
 ### Plasma shortcut service
 
@@ -162,6 +184,17 @@ dispatched. The timestamps include time the writer may have been off CPU.
 Two [scheduler diagnostic runs](https://github.com/accolver/aerogrid/issues/200#issuecomment-7887839389)
 on `660e719` passed 294/294 Xvfb cases without reproducing those stalls.
 
+### KWin receipt and prune checks
+
+On merged `020ad1c`, [#177](https://github.com/accolver/aerogrid/issues/177#issuecomment-7893022696)
+passed 20/20 configure tests plus restoration, stale re-hide and failed-prune
+checks. Private KWin 6.3.6 preserved frames, identities, flags and focus for
+50 GTK windows across 102 hide/show pairs **per** workload. CLI p95 hide/show
+was 0.838/0.808 ms (`loaded`) and 0.747/0.794 ms (`loaded-live`).
+[Independent journal captures for #207](https://github.com/accolver/aerogrid/issues/207#issuecomment-7893019332)
+verified +50 generations per show (first 2→52, last 5153→5203) and +1 per
+subsequent hide. These runs did not measure hotkey latency.
+
 ### X11 hotkey dispatch
 
 At [`8326c0e`](https://github.com/accolver/aerogrid/pull/255), each loaded
@@ -201,7 +234,41 @@ loaded and loaded-live failure controls on each compositor. A separate
 verified 326 switches and crash recovery in 65 seconds. Its injected failure
 occurred after publication, unlike the unchanged journal in the long run.
 
+The [KWin 6.3.6 attempt at `c037773`](https://github.com/accolver/aerogrid/issues/33#issuecomment-7896643408)
+failed after about 9.6 hours, before SIGKILL. The last periodic checkpoint
+recorded 172,320 switches at 34,537.697 seconds. The [#290 reconstruction](https://github.com/accolver/aerogrid/issues/290#issuecomment-7896678948)
+found 75 more complete hide/show pairs in a contiguous native trace,
+implying 172,470 completed switches. Attempt 172,471 failed: both tiles
+remained visible in all 50 fresh samples observed during the five-second
+deadline. The sample count was not a separate limit. Unlike GNOME, the
+journal advanced from 258708 to 258710 with two `WaylandMinimize` entries.
+This proves neither retry nor dispatch. The older recorder raised `TypeError`.
+
+On merged `020ad1c`, [#252](https://github.com/accolver/aerogrid/issues/252#issuecomment-7893022738)
+verified that forced KWin soak, loaded-live and loaded timeouts preserved
+the original exceptions and bounded, title-free evidence for 2/50/50 windows.
+The 30-switch control restored both originals after SIGKILL with focus
+preserved. Neither Wayland backend has completed the 24-hour gate.
+
 ### Recovery during a pending show
+
+[#35 passed on merged `afea27b`](https://github.com/accolver/aerogrid/issues/35#issuecomment-7892352811)
+with locked release builds. Repeat these checks on the final release candidate:
+
+- [X11/Xvfb 643/643](https://github.com/accolver/aerogrid/issues/35#issuecomment-7891977588):
+  100 trials each for interrupted adoption, shutdown and topology refresh,
+  marker write/readback refusal and watchdog redirect refusal/recovery,
+  plus 43 other cases.
+- [GNOME 48.7 7/7](https://github.com/accolver/aerogrid/issues/35#issuecomment-7891488333):
+  two trials each for withheld show, interrupted prune and replacement,
+  plus ordinary lifecycle.
+- [KWin 6.3.6 9/9](https://github.com/accolver/aerogrid/issues/35#issuecomment-7892350377):
+  six interruptions plus lifecycle and two occupied-output controls.
+  Partial proof retired only the confirmed entry. Missing proof or a blocked
+  rename retained both entries at sequence 2. On both compositors each
+  interrupted trial restored once without disturbing the visible control.
+
+Earlier failures and individual regression trials:
 
 - **GNOME Shell 48.7:** [#187 at `869782c`](https://github.com/accolver/aerogrid/issues/35#issuecomment-7881967973)
   passed five release trials. The bridge received the show but had not
@@ -428,8 +495,9 @@ already delivered recovery request.
 [Shutdown barrier `8a9d004`](https://github.com/accolver/aerogrid/pull/194)
 passed ten journal tests, including a late rename after a timed-out hide.
 An empty KWin reply previously removed that late publication. Removal now
-requires the same daemon PID, sequence and entries. This disk check still
-needs #177's per-window native release evidence. [Tray and runtime `c5a1872`](https://github.com/accolver/aerogrid/pull/195)
+requires the same daemon PID, sequence and entries. The disk check alone
+did not establish [per-window release under #177](#kwin-receipt-and-prune-checks).
+[Tray and runtime `c5a1872`](https://github.com/accolver/aerogrid/pull/195)
 was tested on the earlier barrier `c1a632a`. With a reload FIFO held open,
 GNOME 48.7 and KWin 6.3.6 restored both clients and exited. A successor
 authenticated on the same socket, hid both clients and restored them.
@@ -651,6 +719,20 @@ These checks used separate PR heads, not a single release artifact.
   built and verified offline payloads at `64640dd` after excluding vendored
   manifests from `dh_clean`. Debian's generated service enablement guard
   was checked. No login session or published release archive was tested.
+
+## X11 delayed replacement regression (#50, #200)
+
+Run `cargo test --locked -p aero-daemon --test l5_linux_x11_e2e -- fullscreen_recovers workspace_churn`.
+The fullscreen test runs a second private Xvfb daemon with a test-only
+`rename` interposer (requires `cc` and an executable temporary directory).
+It holds the fullscreen replacement before rename and the two-tile replacement
+after rename until the original plan reports a deadline without dispatch.
+Both switches target an empty workspace so incoming shows cannot change the
+coverage. A newer plan must report `reused=true`, ACK and dispatch while
+the physical journal retains the delayed sequence and exact marked entries.
+Check fullscreen restoration on switch-back and selective two-tile recovery
+after SIGKILL. The ordinary populated-workspace churn test runs separately.
+These controlled delays do not distinguish filesystem stalls from scheduling.
 
 ## X11 delayed acknowledgement `2c2512c` → `b949395` (#48, #50)
 

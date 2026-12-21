@@ -32,6 +32,8 @@ use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
+#[path = "x11/delayed_publication.rs"]
+mod delayed_publication;
 #[path = "x11/plan_reversal.rs"]
 mod plan_reversal;
 
@@ -213,6 +215,16 @@ fn spawn_with_stderr(
     extra_args: &[&str],
     stderr: Stdio,
 ) -> ChildGuard {
+    let mut cmd = daemon_command(display, sock, wal, cfg);
+    cmd.args(extra_args).stderr(stderr);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => panic!("failed to spawn aerospaced: {err}"),
+    };
+    ChildGuard { child }
+}
+
+fn daemon_command(display: &str, sock: &Path, wal: &Path, cfg: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_aerospaced"));
     cmd.args([
         "--backend",
@@ -226,19 +238,13 @@ fn spawn_with_stderr(
         "--config-path",
         cfg.to_str().unwrap_or_default(),
     ])
-    .args(extra_args)
     .env("AEROGRID_X11_WAL_TIMINGS", "1")
     .env_remove("AEROGRID_X11_WAL_SCHED")
-    .stdout(Stdio::null())
-    .stderr(stderr);
+    .stdout(Stdio::null());
     if scheduler_diagnostic() {
         cmd.env("AEROGRID_X11_WAL_SCHED", "1");
     }
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => panic!("failed to spawn aerospaced: {err}"),
-    };
-    ChildGuard { child }
+    cmd
 }
 
 fn create_test_window(
@@ -1655,6 +1661,11 @@ async fn x11_populated_gap_reload_and_invalid_config_rollback() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn x11_fullscreen_recovers_after_first_wal_write_collision() {
+    first_write_collision().await;
+    delayed_publication::fullscreen_and_churn().await;
+}
+
+async fn first_write_collision() {
     use std::os::unix::fs::DirBuilderExt;
     let xvfb = XvfbSession::start(1920, 1080).await;
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
