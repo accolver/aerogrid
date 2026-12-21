@@ -920,6 +920,7 @@ pub(crate) mod tests {
                 tx_gen: 2,
                 topology_epoch: 0,
                 method: entry.hide_method,
+                corner_attempt: None,
                 resize_park: None,
                 park_position: None,
                 restore_rect: entry.restore_rect,

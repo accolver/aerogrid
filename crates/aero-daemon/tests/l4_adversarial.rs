@@ -619,6 +619,46 @@ outer.bottom = 8
     assert_eq!([before, after], [frames(1264, 647), frames(647, 1264)]);
 }
 
+#[test]
+fn docking_carried_park_shares_discovery_identity_and_one_write() {
+    let mut h = L4Harness::with_execution("config-version = 2", TargetProfile::MacOs, false, false);
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 2,
+            monitors: vec![
+                test_monitor("m1", 0, 1512, 982, 2.0),
+                test_monitor("m2", 1512, 1920, 1080, 2.0),
+            ],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    let lifetime = aero_platform::backend::OneShotPermit::default();
+    h.brain
+        .push_platform_event(PlatformEvent::MacWindowCreated {
+            info: Box::new(test_window(1, 111, "Client")),
+            lifetime: lifetime.clone(),
+            at: h.clock.advance_ms(1),
+        });
+    h.brain.drain_all(h.clock.now());
+    h.run_ipc_sync(&["workspace", "12"]);
+    h.spawn_window(2, 222, "Other");
+    let hides: Vec<_> = h
+        .brain
+        .take_pending_async_plans()
+        .into_iter()
+        .flat_map(|p| p.plan.hides)
+        .filter(|op| op.handle == PlatformWindowHandle(1))
+        .collect();
+    assert_eq!(hides.len(), 2);
+    assert!(hides[1].tx_gen > hides[0].tx_gen);
+    let first = hides[0]
+        .corner_attempt
+        .as_ref()
+        .unwrap_or_else(|| panic!("missing park"));
+    assert_eq!(first.lifetime, lifetime);
+    assert_eq!((first.pid, first.process_start_time), (111, 1111));
+    assert_eq!(hides[1].corner_attempt.as_ref(), Some(first));
+}
+
 #[tokio::test]
 async fn docking_superseded_first_hide_does_not_claim_recovery_after_disk_failure() {
     let mut h = L4Harness::with_execution("config-version = 2", TargetProfile::MacOs, false, false);
@@ -8909,6 +8949,7 @@ fn make_switch_plan(
             tx_gen: plan_id,
             topology_epoch: 1,
             method: HideMethod::CornerPark,
+            corner_attempt: None,
             resize_park: None,
             park_position: None,
             restore_rect: rect,
@@ -10139,8 +10180,13 @@ fn resize_park_commits_laptop_edge_and_original_external_frame() {
     );
 }
 
-#[test]
-fn docking_only_current_verified_shrink_can_change_a_journaled_anchor_once() {
+fn pending_middle_park() -> (
+    DaemonBrain,
+    Arc<SimClock>,
+    Arc<FaultWalWriter>,
+    Arc<PlanCoordinator>,
+    u64,
+) {
     let (mut brain, clock, wal, coord) = docking_brain();
     let handle = PlatformWindowHandle(1);
     brain.push_platform_event(PlatformEvent::WindowCreated {
@@ -10173,6 +10219,57 @@ fn docking_only_current_verified_shrink_can_change_a_journaled_anchor_once() {
     else {
         panic!("missing hide")
     };
+    (brain, clock, wal, coord, expected_gen)
+}
+
+#[test]
+fn docking_unconfirmed_park_retains_wal_without_carrying_into_unrelated_plans() {
+    let (mut brain, clock, wal, coord, expected_gen) = pending_middle_park();
+    let handle = PlatformWindowHandle(1);
+    let original = coord.current_recovery_entries();
+    let seq = wal.latest().map(|w| w.payload.wal_seq);
+    brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::ParkUnconfirmed {
+            handle,
+            tx_gen: expected_gen,
+        },
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    for id in [2, 3] {
+        brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: test_window(id, 222, "Other"),
+            at: clock.advance_ms(1),
+        });
+        brain.drain_all(clock.now());
+        assert!(
+            brain
+                .geometry_fsm()
+                .state(PlatformWindowHandle(id))
+                .is_some()
+        );
+        assert_eq!(
+            brain.geometry_fsm().state(handle),
+            Some(&GeometryState::Hidden { expected_gen })
+        );
+        assert_eq!(coord.current_recovery_entries(), original);
+        assert_eq!(wal.latest().map(|w| w.payload.wal_seq), seq);
+    }
+}
+
+#[test]
+fn docking_only_current_verified_shrink_can_change_a_journaled_anchor_once() {
+    let (mut brain, clock, wal, coord, expected_gen) = pending_middle_park();
+    let original = coord.current_recovery_entries()[0].clone();
+    let handle = PlatformWindowHandle(1);
+    brain.push_platform_event(PlatformEvent::ApplyOutcome {
+        outcome: ApplyOutcome::ParkUnconfirmed {
+            handle,
+            tx_gen: expected_gen - 1,
+        },
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
     for (generation, x) in [
         (expected_gen - 1, 2951),
         (expected_gen, 2951),
@@ -10595,6 +10692,7 @@ async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_resto
                     tx_gen: 999,
                     topology_epoch: 1,
                     method: HideMethod::CornerPark,
+                    corner_attempt: None,
                     resize_park: None,
                     park_position: Some(Point::new(1919, 1079)),
                     restore_rect: Rect::new(0, 25, 800, 600),
@@ -12256,6 +12354,7 @@ esc = 'mode main'
             tx_gen: 1,
             topology_epoch: 1,
             method: HideMethod::CornerPark,
+            corner_attempt: None,
             resize_park: None,
             park_position: Some(Point::new(999, 799)),
             restore_rect: Rect::new(0, 0, 500, 800),
@@ -13348,6 +13447,7 @@ persistent-workspaces = ['1', '2']
             tx_gen: 1,
             topology_epoch: 1,
             method: HideMethod::CornerPark,
+            corner_attempt: None,
             resize_park: None,
             park_position: Some(Point::new(999, 799)),
             restore_rect: Rect::new(0, 0, 500, 800),
