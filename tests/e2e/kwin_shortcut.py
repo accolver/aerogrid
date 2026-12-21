@@ -17,11 +17,22 @@ def call(dest, path, method, *args):
 def private_owner(work):
     pid = int(os.environ["AEROGRID_SHELL_PID"])
     proc = Path(f"/proc/{pid}")
+    argv = (proc / "cmdline").read_bytes().split(b"\0")
+    exe_name = (proc / "exe").resolve().name
+    is_kwin = (
+        exe_name == "kwin_wayland"
+        or (
+            exe_name == "exe"
+            and (proc / "comm").read_text().strip() == "kwin_wayland"
+            and bool(argv)
+            and Path(os.fsdecode(argv[0])).name == "kwin_wayland"
+        )
+    )
     if (not work.match("/tmp/aerogrid-test.*/run") or work != Path(os.environ["XDG_RUNTIME_DIR"])
             or os.environ["WAYLAND_DISPLAY"] != "aerogrid-test"
             or os.environ["DBUS_SYSTEM_BUS_ADDRESS"] != os.environ["DBUS_SESSION_BUS_ADDRESS"]
-            or (proc / "exe").resolve().name != "kwin_wayland"
-            or b"--virtual" not in (proc / "cmdline").read_bytes().split(b"\0")
+            or not is_kwin
+            or b"--virtual" not in argv
             or int((proc / "status").read_text().split("PPid:")[1].split()[0]) != os.getppid()):
         raise RuntimeError("expected sibling virtual KWin in the private runner")
     bus = "org.freedesktop.DBus"
