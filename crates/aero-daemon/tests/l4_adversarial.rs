@@ -221,6 +221,8 @@ impl L4Harness {
         let backend = Arc::new(MockPlatformBackend::new(profile.default_capabilities()));
         let transport = transport.unwrap_or_else(|| backend.clone());
         let wal = Arc::new(FaultWalWriter::new());
+        #[cfg(target_os = "linux")]
+        let kwin_trace = writer.is_some() && profile == TargetProfile::LinuxKde;
         let trace = writer.is_some()
             && matches!(profile, TargetProfile::LinuxX11 | TargetProfile::LinuxGnome);
         let coordinator = PlanCoordinator::new(
@@ -228,6 +230,12 @@ impl L4Harness {
             writer.unwrap_or_else(|| wal.clone()),
             PlanCoordinatorConfig::default(),
         );
+        #[cfg(target_os = "linux")]
+        let coordinator = if kwin_trace {
+            coordinator.with_kwin_wal_timings(Arc::default())
+        } else {
+            coordinator
+        };
         let coordinator = Arc::new(if trace && profile == TargetProfile::LinuxGnome {
             coordinator.with_gnome_wal_timings()
         } else if trace {
@@ -2116,6 +2124,10 @@ async fn x11_late_wal_ack_after_collision_requires_fresh_authorization() {
 
 fn read_ack_trace(h: &mut L4Harness, window: &str) -> String {
     let id = h.send_ipc(&["debug-windows", "--window-id", window]);
+    complete_window_debug(h, id)
+}
+
+fn complete_window_debug(h: &mut L4Harness, id: u64) -> String {
     let token = h
         .backend
         .dispatches()
@@ -2601,6 +2613,106 @@ mod late_wal {
             self.disk.prune_wal(doc)
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn kwin_wal_publication_is_not_stage_b_authority() -> Result<(), Box<dyn std::error::Error>> {
+    for mode in ["deadline", "superseded", "current"] {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("state/recovery.json");
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let gate = Arc::new(late_wal::Gate {
+            disk: aero_daemon::DiskWalWriter::new(path.clone()),
+            fail_first: false.into(),
+            entered: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(Some(rx)),
+            finished: tokio::sync::Notify::new(),
+        });
+        let mut h = L4Harness::with_writer(
+            "config-version = 2",
+            TargetProfile::LinuxKde,
+            false,
+            false,
+            Some(gate.clone()),
+        );
+        let read = |h: &mut L4Harness| -> serde_json::Result<serde_json::Value> {
+            let text = h.run_ipc_sync(&["debug-windows"]).stdout;
+            assert!(!text.contains("private"));
+            serde_json::from_str(&text)
+        };
+        assert_eq!(read(&mut h)?["attempts"], serde_json::json!([]));
+        let window = h.spawn_window(10, 100, "private");
+        h.spawn_window(20, 100, "private");
+        h.run_ipc_sync(&["workspace", "2"]);
+        let packet = h.next_hide();
+        let seq = packet.plan.wal_seq;
+        let plan = packet.plan.plan_id;
+        let task = tokio::spawn(h.coordinator.clone().execute_packet_async(packet));
+        gate.entered.notified().await;
+        if mode == "superseded" {
+            h.coordinator.mark_latest_plan_id(plan + 1);
+        }
+        if mode == "deadline" {
+            tokio::time::advance(
+                PlanCoordinatorConfig::default().wal_timeout + Duration::from_millis(1),
+            )
+            .await;
+            assert!(matches!(
+                task.await?.as_slice(),
+                [ApplyOutcome::WalFailed {
+                    kind: aero_platform::backend::WalFailure::Deadline,
+                    ..
+                }]
+            ));
+            let pending = read(&mut h)?;
+            assert_eq!(pending["attempts"][0]["verdict"], "deadline");
+            assert!(pending["attempts"][0]["published"].is_null());
+            tx.send(())?;
+            gate.finished.notified().await;
+        } else {
+            tx.send(())?;
+            gate.finished.notified().await;
+            assert_eq!(task.await?, [] as [ApplyOutcome; 0]);
+        }
+        let trace = read(&mut h)?;
+        let row = &trace["attempts"][0];
+        assert_eq!(row["plan"], plan);
+        assert_eq!(row["wal_seq"], seq);
+        assert_eq!(row["published"], true);
+        assert_eq!(
+            row["verdict"],
+            if mode == "deadline" {
+                "deadline"
+            } else {
+                "ack"
+            }
+        );
+        assert_eq!(row["current"], mode != "superseded");
+        assert_eq!(row["authorized"], mode == "current");
+        assert_eq!(row["dispatch_return_us"].is_number(), mode == "current");
+        assert_eq!(row["delivery"]["total"], 2);
+        assert!(row["delivery"]["seq"].is_null());
+        assert!(aero_daemon::wal::read_and_verify_wal(&path)?.is_some());
+        for handle in [10, 20] {
+            assert_eq!(
+                h.backend.is_hidden(PlatformWindowHandle(handle)),
+                mode == "current"
+            );
+        }
+        assert!(
+            !h.backend
+                .dispatches()
+                .iter()
+                .any(|op| matches!(op, MockDispatch::DumpDebugInfo { .. }))
+        );
+        let request = h.send_ipc(&["debug-windows", "--window-id", &window.0.to_string()]);
+        let _ = h.brain.take_pending_async_plans();
+        assert_eq!(read(&mut h)?["attempts"][0]["plan"], plan);
+        assert!(h.brain.take_pending_async_plans().is_empty());
+        assert!(!complete_window_debug(&mut h, request).contains("attempts"));
+    }
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
@@ -3343,7 +3455,9 @@ async fn gnome_admission_remap_retains_disable_ownership() {
     }));
 }
 
-#[tokio::test]
+// The writer gate controls queue order. Host scheduling must not turn the
+// final, unblocked submission into a deadline test.
+#[tokio::test(start_paused = true)]
 async fn gnome_hide_decisions_while_queued() -> Result<(), Box<dyn std::error::Error>> {
     use std::task::{Context, Waker};
     let tmp = tempfile::tempdir()?;

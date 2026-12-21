@@ -63,7 +63,8 @@ def tiles_match(windows, original, hidden, kde):
                for i, w in original.items())
 
 
-def endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkpoints, seconds):
+def endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkpoints, seconds,
+           *, soak_failure=None):
     original = {w["id"]: w for w in before["windows"]}
     logical = sorted((w["handle"], w["pid"], w["title"]) for w in original.values())
     handles = {(handle, pid) for handle, pid, _ in logical}
@@ -94,6 +95,10 @@ def endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkp
             if not data or data["seq"] == seq:
                 time.sleep(0.01)
                 continue
+            # Keep the last evaluated frame off the printed checkpoint path.
+            # Empty/stale ticks cannot replace it, and convergence retires it.
+            if soak_failure is not None:
+                soak_failure["native"] = data
             if (data["seq"] < seq or data["area"] != before["area"]
                     or data.get("instance") != before.get("instance")):
                 raise RuntimeError("observer or work area changed")
@@ -123,6 +128,8 @@ def endure(work, manager, children, fixture_cmd, query, cli, before, kde, checkp
             active = [i for i in original if windows[i]["focused"]]
             if (matched and len(active) == int(not hidden and not control)
                     and (not active or focus is None or active == [focus])):
+                if soak_failure is not None:
+                    soak_failure.clear()
                 return active[0] if active else None
             if strict:
                 raise RuntimeError(f"native state regressed at {seq}")

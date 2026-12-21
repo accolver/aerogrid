@@ -56,6 +56,9 @@ use crate::sni_tray::{SNI_WATCHER_BUS_NAME, SniTrayHandle};
 pub(crate) mod service;
 #[doc(hidden)]
 pub use service::KdeServiceWitness;
+mod wal_trace;
+#[doc(hidden)]
+pub use wal_trace::{KwinDelivery, KwinWalTrace};
 
 /// Well-known D-Bus name owned by `aerospaced` for the KDE Plasma 6 `KWin` bridge.
 pub const KWIN_BRIDGE_BUS_NAME: &str = "org.aerospace_rs.KWinBridge";
@@ -80,6 +83,8 @@ pub struct KdeBackendConfig {
     pub kde_modal_overlay: bool,
     pub read_only: bool,
     pub clock_origin: Option<Instant>,
+    #[doc(hidden)]
+    pub wal_trace: Option<Arc<KwinWalTrace>>,
 }
 
 impl KdeBackendConfig {
@@ -96,6 +101,7 @@ impl KdeBackendConfig {
             kde_modal_overlay: false,
             read_only: false,
             clock_origin: None,
+            wal_trace: None,
         }
     }
 }
@@ -145,6 +151,7 @@ struct PendingRestore {
 
 #[derive(Default)]
 struct KWinBridgeState {
+    wal_trace: Option<Arc<KwinWalTrace>>,
     bindings_closed: bool,
     witness: Option<Arc<KdeServiceWitness>>,
     fenced: bool,
@@ -209,6 +216,9 @@ impl KWinBridgeState {
         if self.replay_buffer.len() >= MAX_KWIN_PENDING_CMDS {
             self.fault(service::REPLAY);
             if let Some((dropped_seq, _)) = self.replay_buffer.pop_front() {
+                if let Some(trace) = &self.wal_trace {
+                    trace.evict(dropped_seq);
+                }
                 self.dropped_through_seq = self.dropped_through_seq.max(dropped_seq);
                 if dropped_seq > self.offered_through_seq {
                     self.window_commands.retain(|_, cmd| cmd.seq != dropped_seq);
@@ -239,6 +249,9 @@ impl KWinBridgeState {
         unhide: bool,
     ) {
         self.configure_tracker.remove(handle);
+        if let Some(trace) = &self.wal_trace {
+            trace.supersede(handle, tx_gen);
+        }
         self.window_commands.insert(
             handle,
             WindowCommand {
@@ -305,6 +318,9 @@ impl KWinBridgeState {
 
     fn snapshot_unacked(&mut self, last_ack_seq: u64, now: SimInstant) -> KWinPollResponse {
         self.prune_acked(last_ack_seq);
+        if let Some(trace) = &self.wal_trace {
+            trace.poll(self, last_ack_seq);
+        }
         let resync_required = last_ack_seq < self.dropped_through_seq;
         if let Some(w) = &self.witness {
             // ACK pruning leaves exactly the offered suffix, in seq order.
@@ -454,6 +470,9 @@ impl KWinBridgeIface {
                     return Err(fdo::Error::InvalidArgs(
                         "missing or stale batch floor".into(),
                     ));
+                }
+                if let Some(trace) = &g.wal_trace {
+                    trace.handshake();
                 }
                 g.fenced = req.batch_floor.is_some();
                 g.batch_cursor = req
@@ -731,6 +750,9 @@ impl KWinBridgeIface {
             let now = (self.clock_now)();
             let mut out = Vec::with_capacity(batch.events.len());
             for ev in batch.events {
+                if let Some(trace) = &g.wal_trace {
+                    trace.receipt(&g.handles, &ev, batch.batch_seq);
+                }
                 reduce_kwin_event(&mut g, ev, now, &mut out);
             }
             out
@@ -870,6 +892,7 @@ impl KdeBackend {
         let configure_notify = Arc::new(Notify::new());
         let publication = Arc::new(AsyncMutex::new(()));
         let state = Arc::new(Mutex::new(KWinBridgeState {
+            wal_trace: cfg.wal_trace.clone(),
             bindings_closed: false,
             witness: witness.clone(),
             fenced: false,
@@ -1183,7 +1206,7 @@ impl PlatformBackend for KdeBackend {
             };
             let mut wire_hides = Vec::with_capacity(hides.len());
             let mut missing = Vec::new();
-            for h in hides {
+            for h in &hides {
                 if let Some(uuid) = g.handles.uuid_for(h.handle).map(str::to_owned) {
                     g.last_hide.insert(h.handle, h.tx_gen);
                     g.supersede(h.handle, h.tx_gen, false, false);
@@ -1217,11 +1240,17 @@ impl PlatformBackend for KdeBackend {
                     );
                 }
             }
-            if !wire_hides.is_empty() || wire_focus.is_some() {
+            let translated = wire_hides.len();
+            if translated != 0 || wire_focus.is_some() {
                 g.push_command(KWinCommand::HideAndFocus {
                     hides: wire_hides,
                     focus: wire_focus,
                 });
+            }
+            if let Some(trace) = &g.wal_trace {
+                if translated != 0 || !missing.is_empty() {
+                    trace.dispatch(&g, plan_id, &hides, translated);
+                }
             }
             missing
         };
@@ -1507,6 +1536,9 @@ impl PlatformBackend for KdeBackend {
             };
             g.configure_tracker.clear();
             g.window_commands.clear();
+            if let Some(trace) = &g.wal_trace {
+                trace.retire(|_| true);
+            }
             // Brain has stopped, but KWin can still send a fresh snapshot.
             self.close_bindings(&mut g);
             g.push_command(KWinCommand::RestoreAll { token: tok });
@@ -1722,6 +1754,9 @@ fn reduce_kwin_event(
                 .map(|w| w.internal_id.as_str())
                 .collect();
             g.handles.retain_uuids(&live_uuids);
+            if let Some(trace) = &g.wal_trace {
+                trace.retire(|h| g.handles.uuid_for(h).is_none());
+            }
             g.last_hide.retain(|h, _| g.handles.uuid_for(*h).is_some());
             // Overflow snapshots precede execution of the retained suffix.
             // Keep its original deadlines, never pre-snapshot observations.
@@ -1791,6 +1826,9 @@ fn reduce_kwin_event(
         }
         KWinBridgeEvent::WindowDestroyed { internal_id } => {
             if let Some(handle) = g.handles.remove_uuid(&internal_id) {
+                if let Some(trace) = &g.wal_trace {
+                    trace.retire(|h| h == handle);
+                }
                 g.last_hide.remove(&handle);
                 g.window_commands.remove(&handle);
                 g.configure_tracker.remove(handle);

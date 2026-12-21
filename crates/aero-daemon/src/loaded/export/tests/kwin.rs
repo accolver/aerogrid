@@ -7,6 +7,148 @@ use crate::loaded::KdeServiceWitness;
 
 mod releases;
 
+#[test]
+fn wal_trace_closes_before_tray_binding_handoff() -> Result<(), Box<dyn std::error::Error>> {
+    let writer = Arc::new(FaultWalWriter::new());
+    let (_, cfg, inner, _) = linux_fixture(
+        TargetProfile::LinuxKde,
+        GNOME_CHORD_BINDINGS,
+        writer.clone(),
+    );
+    let hooked = HookedGnomeBackend::new(inner);
+    let coord = Arc::new(
+        PlanCoordinator::new(
+            hooked.clone(),
+            writer,
+            crate::PlanCoordinatorConfig::default(),
+        )
+        .with_kwin_wal_timings(Arc::default()),
+    );
+    let clock = SimClock::new(0);
+    let mut brain = DaemonBrain::new(
+        cfg,
+        hooked.clone(),
+        coord.clone(),
+        SubscriberHub::new(),
+        clock.now(),
+    );
+    let enabled = || {
+        coord
+            .kwin_debug_enabled()
+            .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire))
+    };
+    assert!(enabled());
+    let c = coord.clone();
+    *hooked.before_bindings.lock().map_err(|_| "hook")? = Some(Box::new(move || {
+        assert!(
+            !c.kwin_debug_enabled()
+                .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire))
+        );
+    }));
+    brain.push_platform_event(PlatformEvent::TrayAction {
+        action: aero_platform::TrayAction::ToggleEnable,
+        at: clock.advance_ms(1),
+    });
+    brain.drain_all(clock.now());
+    assert!(hooked.before_bindings.lock().map_err(|_| "hook")?.is_none());
+    assert!(!enabled());
+    Ok(())
+}
+
+// Reuse the external dispatch hook, but never attach a loaded scoring probe.
+#[tokio::test]
+async fn wal_trace_distinguishes_lost_currency_on_return_from_focus_only_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    for blocked in [false, true] {
+        let writer = Arc::new(FaultWalWriter::new());
+        let (_, cfg, inner, _) = linux_fixture(
+            TargetProfile::LinuxKde,
+            GNOME_CHORD_BINDINGS,
+            writer.clone(),
+        );
+        let hooked = HookedGnomeBackend::new(inner);
+        let coord = Arc::new(
+            PlanCoordinator::new(
+                hooked.clone(),
+                writer.clone(),
+                crate::PlanCoordinatorConfig::default(),
+            )
+            .with_kwin_wal_timings(Arc::default()),
+        );
+        let clock = SimClock::new(0);
+        let monitors = cfg.monitors.clone();
+        let mut brain = DaemonBrain::new(
+            cfg,
+            hooked.clone(),
+            coord.clone(),
+            SubscriberHub::new(),
+            clock.now(),
+        );
+        brain.push_platform_event(PlatformEvent::BridgeReconnected {
+            gnome: None,
+            minimize_ownership_known: true,
+            monitors,
+            live_windows: vec![window(10)],
+            at: clock.advance_ms(1),
+        });
+        brain.drain_all(clock.now());
+        drain_plans(&mut brain, &coord).await;
+        brain.submit_ipc_request(1, request("2"), false, clock.advance_ms(1));
+        brain.drain_all(clock.now());
+        let mut packet = brain
+            .take_pending_async_plans()
+            .pop()
+            .ok_or("missing hide")?;
+        let id = packet.plan.plan_id;
+        let generation = packet.plan.hides[0].tx_gen;
+        coord.remap_handle_sync(
+            id,
+            PlatformWindowHandle(10),
+            PlatformWindowHandle(20),
+            1,
+            vec![],
+            0,
+        );
+        if blocked {
+            writer.fail_next_writes(1, "disk");
+            packet.plan.focus = Some(aero_platform::FocusOp {
+                target: None,
+                focus_gen: 7,
+                raise: true,
+            });
+        }
+        let c = coord.clone();
+        hooked.after_next_hide_admit(move || {
+            let raw = c.kwin_wal_timings().unwrap_or_default();
+            let snapshot: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+            let attempt = &snapshot["attempts"][0];
+            assert_eq!(attempt["dispatch_us"].is_u64(), !blocked);
+            assert!(attempt["dispatch_return_us"].is_null());
+            c.mark_latest_plan_id(id + 1);
+        });
+        let outcomes = coord.clone().execute_packet_async(packet).await;
+        assert_eq!(
+            matches!(outcomes.as_slice(), [ApplyOutcome::WalFailed { .. }]),
+            blocked
+        );
+        let data: serde_json::Value =
+            serde_json::from_str(&coord.kwin_wal_timings().ok_or("trace")?)?;
+        let a = &data["attempts"][0];
+        assert_eq!(a["delivery"]["targets"][0]["handle"], 20);
+        assert_eq!(a["delivery"]["targets"][0]["tx_gen"], generation);
+        assert_eq!(a["current"], true);
+        assert_eq!(a["authorized"], !blocked);
+        assert_eq!(a["verdict"], if blocked { "write_error" } else { "ack" });
+        assert_eq!(
+            a["current_on_return"].as_bool(),
+            (!blocked).then_some(false)
+        );
+        assert_eq!(hooked.inner.is_hidden(PlatformWindowHandle(20)), !blocked);
+        assert!(!hooked.inner.is_hidden(PlatformWindowHandle(10)));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn service_requires_fresh_private_kde_opt_in_and_uses_backend_origin()
 -> Result<(), Box<dyn std::error::Error>> {

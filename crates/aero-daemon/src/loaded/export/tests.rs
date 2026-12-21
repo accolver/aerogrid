@@ -682,6 +682,7 @@ fn export_is_private_and_never_replaces_existing_files() -> std::io::Result<()> 
 
 struct HookedGnomeBackend {
     inner: Arc<MockPlatformBackend>,
+    before_bindings: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     before_hide: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     after_show_admit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     after_hide_admit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -691,6 +692,7 @@ impl HookedGnomeBackend {
     fn new(inner: Arc<MockPlatformBackend>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            before_bindings: std::sync::Mutex::new(None),
             before_hide: std::sync::Mutex::new(None),
             after_show_admit: std::sync::Mutex::new(None),
             after_hide_admit: std::sync::Mutex::new(None),
@@ -826,6 +828,14 @@ impl aero_platform::PlatformBackend for HookedGnomeBackend {
         mode: &str,
         keymap: Arc<aero_platform::CompiledKeymap>,
     ) {
+        if let Some(hook) = self
+            .before_bindings
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            hook();
+        }
         self.inner.set_active_bindings_async(token, mode, keymap);
     }
 

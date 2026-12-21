@@ -201,6 +201,8 @@ pub(super) struct GnomePointerOrigin {
 /// Outbound plan queued for async Tokio `PlanCoordinator::execute_packet_async`.
 #[derive(Debug, Clone)]
 pub struct DispatchedPlanPacket {
+    #[cfg(target_os = "linux")]
+    pub(crate) kwin_trace_epoch: u64,
     pub(crate) x11_retry: bool,
     pub(crate) gnome_epoch: Option<u64>,
     /// Distinguish pre-Hello GNOME from backends without stream epochs.
@@ -1041,6 +1043,15 @@ impl DaemonBrain {
         self.pending_exec_jobs.drain(..).collect()
     }
 
+    // Close diagnostic admission before any handoff which can wait for KDE.
+    fn set_enabled(&mut self, value: bool) {
+        #[cfg(target_os = "linux")]
+        if let Some(enabled) = self.coordinator.kwin_debug_enabled() {
+            enabled.store(value, Ordering::Release);
+        }
+        self.enabled = value;
+    }
+
     /// Synchronizes effective dynamic runtime config toggles (`C4`, `C6`, `H4`, `H1`, `H2`) to the platform backend.
     pub(super) fn sync_runtime_backend_config(&self) {
         self.backend
@@ -1398,6 +1409,17 @@ impl DaemonBrain {
             return;
         }
 
+        // Direct, non-runtime callers use the same opt-in and targeting rules.
+        #[cfg(target_os = "linux")]
+        if self.async_kde() && runtime::bare_kwin_debug(&request) {
+            if let Some(snapshot) = self.coordinator.kwin_wal_timings() {
+                self.push_ipc_reply(
+                    request_id,
+                    ServerAnswer::ok(snapshot, &self.server_version_and_hash),
+                );
+                return;
+            }
+        }
         let anchor_window = request.window_id.into_option().map(WindowId);
         let anchor_workspace = match request.workspace.into_option() {
             Some(raw) => match LogicalWorkspaceName::parse(&raw) {
@@ -3941,7 +3963,7 @@ impl DaemonBrain {
                 self.cancel_active_transaction("disabled via tray");
             }
             self.abort_active_user_drag();
-            self.enabled = false;
+            self.set_enabled(false);
             self.active_mode = None;
             let tok = self.alloc_cmd_token();
             self.pending_bg_rpc_tokens.insert(
@@ -6991,6 +7013,8 @@ impl DaemonBrain {
             self.pending_coordinator_ops
                 .push_back(PendingCoordinatorOp::ExecutePlan(Box::new(
                     DispatchedPlanPacket {
+                        #[cfg(target_os = "linux")]
+                        kwin_trace_epoch: self.coordinator.kwin_trace_epoch(),
                         x11_retry: self.profile == TargetProfile::LinuxX11
                             && !plan.hides.is_empty()
                             && plan
