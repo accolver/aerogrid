@@ -1432,13 +1432,8 @@ impl PlanCoordinator {
                 0,
             ));
         }
-        if has_shows
-            && has_hides
-            && !self.config.arrival_barrier.is_zero()
-            && self.latest_plan_id.load(Ordering::Acquire) == plan.plan_id
-        {
-            tokio::time::sleep(self.config.arrival_barrier).await;
-        }
+        self.wait_for_arrival(plan.plan_id, has_shows && has_hides)
+            .await;
         let state = StagedPlanState {
             plan,
             gnome_epoch: packet.gnome_epoch,
@@ -1457,6 +1452,15 @@ impl PlanCoordinator {
         )
         .await;
         outcomes
+    }
+
+    async fn wait_for_arrival(&self, plan_id: u64, mixed: bool) {
+        if mixed
+            && !self.config.arrival_barrier.is_zero()
+            && self.latest_plan_id.load(Ordering::Acquire) == plan_id
+        {
+            tokio::time::sleep(self.config.arrival_barrier).await;
+        }
     }
 
     fn observe_show_return(&self, job: Option<&WalJob>, plan_id: u64, has_shows: bool) {

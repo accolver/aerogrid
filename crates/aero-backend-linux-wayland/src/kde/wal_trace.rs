@@ -309,6 +309,7 @@ mod tests {
                 tx_gen: i,
                 topology_epoch: 1,
                 method: HideMethod::WaylandMinimize,
+                corner_attempt: None,
                 park_position: None,
                 resize_park: None,
                 restore_rect: Rect::new(0, 0, 100, 100),
