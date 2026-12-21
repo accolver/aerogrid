@@ -1843,7 +1843,137 @@ test('KWin output proof rejects gaps, overlaps, outer boundaries and missing, th
     }
 });
 
-test('KWin staging requires a strict rounded size delta greater than 18', () => {
+function pulseFixture(delta = 18, reverse = false) {
+    const fx = stagingFixture();
+    fx.secondary.devicePixelRatio = 1;
+    fx.secondary.geometry = {...fx.primary.geometry, x: 1280};
+    const left = {...F_RED, x: 644};
+    const right = {...F_RED, x: 1288, width: 628 + delta};
+    const [start, target] = reverse ? [right, left] : [left, right];
+    const pulse = {...start, x: reverse ? 1248 : 684};
+    const win = fx.managed('m', start);
+    fx.workspace.activeWindow = fx.managed('control');
+    win.syncSignal = true;
+    const move = (extra = {}) => fx.move([{internal_id: 'm', tx_gen: 25, unhide: false,
+        is_floating: false, target_rect: target, ...extra}]);
+    return {...fx, win, start, pulse, target, move};
+}
+
+test('KWin small occupied moves damage the idle output but wait for GTK at the source', () => {
+    for (const reverse of [false, true]) for (const delta of [1, 2, 18]) {
+        const fx = pulseFixture(delta, reverse);
+        const {win, start, pulse, target} = fx;
+        win.onFrameWrite = r => r.width === target.width ? 'defer' : undefined;
+        fx.move();
+        assert.deepEqual(win.writes, [pulse, start, target]);
+        assert.equal(fx.activeWrites(), 1);
+        assert.deepEqual(fx.observed(), []);
+        assert.deepEqual(fx.applied(), [{type: 'FrameApplied', internal_id: 'm',
+            tx_gen: 25, observed_rect: start}]);
+        win.setFrame(target);
+        win.frameGeometryChanged.emit();
+        assert.deepEqual(fx.observed().map(e => [e.tx_gen, e.rect]), [[25, target]]);
+    }
+});
+
+test('KWin damage pulse cannot settle an adjusted frame, including across same-gen replay', () => {
+    for (const step of [0, 1]) {
+        const fx = pulseFixture(1);
+        const {win, start, target} = fx;
+        const adjusted = {...target, width: start.width};
+        win.onFrameWrite = (_, index) => index === step ? adjusted : undefined;
+        fx.move();
+        assert.equal(win.writes.length, step + 1);
+        assert.deepEqual(fx.applied(), []);
+        win.frameGeometryChanged.emit();
+        win.onMaximize = () => win.frameGeometryChanged.emit();
+        fx.move();
+        assert.deepEqual(fx.observed().map(e => [e.tx_gen, e.rect]),
+            [[0, adjusted], [0, adjusted], [0, adjusted], [25, target]]);
+        assert.deepEqual(fx.applied().map(e => e.observed_rect), [target]);
+    }
+});
+
+test('KWin refused return reports the stranded source-centered frame without a receipt', () => {
+    const fx = pulseFixture(2);
+    fx.win.onFrameWrite = (_, index) => index === 1 ? 'refuse' : undefined;
+    fx.move();
+    assert.deepEqual(fx.win.writes, [fx.pulse, fx.start]);
+    assert.deepEqual(fx.applied(), []);
+    assert.deepEqual(fx.observed().map(e => [e.tx_gen, e.rect]), [[25, fx.pulse]]);
+});
+
+test('KWin a deferred retry cannot credit an unchanged near-target pulse adjustment', () => {
+    const fx = pulseFixture(2);
+    const {win, start, target} = fx;
+    const adjusted = {...target, width: start.width};
+    win.onFrameWrite = () => adjusted;
+    fx.move();
+    win.moveable = false;
+    fx.move();
+    win.moveable = true;
+    win.resizeable = false;
+    fx.move();
+    win.resizeable = true;
+    fx.move({tx_gen: 26});
+    win.frameGeometryChanged.emit();
+    assert.deepEqual(fx.applied(), []);
+    assert.deepEqual(fx.observed().map(e => e.tx_gen), [0, 0, 0, 0]);
+    win.setFrame(target);
+    win.frameGeometryChanged.emit();
+    assert.deepEqual(fx.observed().at(-1).rect, target);
+    assert.equal(fx.observed().at(-1).tx_gen, 26);
+});
+
+test('KWin a focus change during the pulse does not strand the window or steal focus back', () => {
+    const fx = pulseFixture();
+    fx.win.afterFrameWrite = (_, index) => {
+        if (index === 0) fx.workspace.activeWindow = fx.win;
+    };
+    fx.move();
+    assert.deepEqual(fx.win.writes, [fx.pulse, fx.start, fx.target]);
+    assert.equal(fx.workspace.activeWindow, fx.win);
+    assert.equal(fx.activeWrites(), 2);
+});
+
+test('KWin pulse stops between writes on reentry, gesture, scale or authority change', () => {
+    for (const step of [0, 1]) for (const fault of ['gesture', 'scale', 'disable', 'floor', 'throw', 'successor']) {
+        const fx = pulseFixture();
+        const {win, root, target} = fx;
+        const next = {...target, x: 24, width: 500};
+        win.afterFrameWrite = (_, index) => {
+            if (index !== step) return;
+            if (fault === 'gesture') {
+                win.interactiveMoveResizeStarted.emit();
+                win.interactiveMoveResizeFinished.emit();
+            } else if (fault === 'scale') fx.secondary.devicePixelRatio = 2;
+            else if (fault === 'disable') root.wmActive = false;
+            else if (fault === 'floor') root.snapshotFloor++;
+            else if (fault === 'throw') throw Error('setter');
+            else fx.move({target_rect: next});
+        };
+        fx.move();
+        const expected = [fx.pulse, fx.start].slice(0, step + 1);
+        if (fault === 'successor') expected.push(next);
+        assert.deepEqual(win.writes, expected, fault);
+        assert.deepEqual(fx.applied().map(e => e.observed_rect), fault === 'successor' ? [next] : [], fault);
+        if (fault === 'gesture') assert.deepEqual(fx.events.map(e => e.type), ['UserDragStarted', 'UserDragEnded']);
+    }
+});
+
+test('KWin damage pulse requires a visible unfocused tiled move on adjacent integral 1x outputs', () => {
+    for (const fault of ['sameSize', 'focus', 'gap', 'scale', 'fraction', 'unhide', 'floating']) {
+        const fx = pulseFixture(fault === 'sameSize' ? 0 : 2);
+        if (fault === 'focus') fx.workspace.activeWindow = fx.win;
+        if (fault === 'gap') fx.secondary.geometry.x++;
+        if (fault === 'scale') fx.primary.devicePixelRatio = 1.25;
+        if (fault === 'fraction') fx.win.setFrame({...fx.start, x: 644.5});
+        fx.move({is_floating: fault === 'floating', unhide: fault === 'unhide'});
+        assert.deepEqual(fx.win.writes, [fx.target], fault);
+    }
+});
+
+test('KWin destination staging requires a strict rounded size delta greater than 18', () => {
     for (const [label, start, shouldStage] of [
         ['width delta 1', {x: 8, y: 8, width: 625, height: 384}, false],
         ['width delta 2', {x: 8, y: 8, width: 626, height: 384}, false],

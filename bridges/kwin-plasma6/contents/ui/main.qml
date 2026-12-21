@@ -601,6 +601,17 @@ Item {
         registration.pairs = [];
     }
 
+    function pulsePending(registration, frame) {
+        // true during preliminary writes; on an ambiguous retry, retain only
+        // the unchanged native readback until the compositor actually moves.
+        const pending = registration.pulsing;
+        if (!pending || pending === true) return Boolean(pending);
+        if (frame.x === pending.x && frame.y === pending.y
+                && frame.width === pending.width && frame.height === pending.height) return true;
+        registration.pulsing = false;
+        return false;
+    }
+
     function trackWindow(win, emitCreated) {
         const lifetime = root.lifetime;
         if (!lifetime.live || !win || !win.internalId || win.internalWindow) {
@@ -656,7 +667,10 @@ Item {
             root.queueEvent({
                 type: "WindowGeometryObserved",
                 internal_id: id,
-                tx_gen: registration.txGen,
+                // A damage pulse is not a configure. Even a delayed adjustment
+                // after an interrupted pulse must not settle an unissued target.
+                tx_gen: registration.pulsing && !win.move && !win.resize
+                    && root.pulsePending(registration, frame) ? 0 : registration.txGen,
                 rect: root.roundRect(frame),
                 left_mouse_down: Boolean(win.move || win.resize)
             });
@@ -708,6 +722,8 @@ Item {
         listen(win.interactiveMoveResizeStarted, () => {
             if (!win.deleted) {
                 grab = ++root.gestureSerial;
+                registration.lastGrab = grab;
+                registration.pulsing = false;
                 root.queueEvent({ type: "UserDragStarted", internal_id: id, gesture_id: grab });
             }
         });
@@ -1103,6 +1119,7 @@ Item {
                 const w = root.trackedWindows[ids[i]];
                 if (w && !w.deleted && !w.internalWindow && !w.dock) {
                     root.windowSignals[ids[i]].txGen = 0;
+                    root.windowSignals[ids[i]].pulsing = false;
                     wins.push(root.snapshotWindow(w));
                 }
             }
@@ -1261,6 +1278,32 @@ Item {
         return { source, destination, rect };
     }
 
+    function damagePulse(frame, target) {
+        // #258: leave the center on the source. KWin damages both bounds on
+        // each move, so the idle destination can deliver GTK's frame callback
+        // even after we return to the exact source before requesting a resize.
+        if (![frame.x, frame.y, frame.width, frame.height].every(Number.isInteger)
+                || frame.width < 128 || (frame.width === target.width && frame.height === target.height)
+                || Math.max(Math.abs(frame.width - target.width),
+                            Math.abs(frame.height - target.height)) > 18) return null;
+        const source = root.outputForFrame(frame);
+        const destination = root.outputForFrame(target);
+        if (!source || !destination || source === destination
+                || source.devicePixelRatio !== 1 || destination.devicePixelRatio !== 1) return null;
+        const s = source.geometry;
+        const d = destination.geometry;
+        const inside = (r, g) => r.x >= g.x && r.y >= g.y
+            && r.x + r.width <= g.x + g.width && r.y + r.height <= g.y + g.height;
+        if (s.y !== d.y || s.width !== d.width || s.height !== d.height
+                || Math.abs(s.x - d.x) !== s.width
+                || !inside(frame, s) || !inside(target, d)) return null;
+        const x = d.x > s.x ? d.x - frame.width + 32 : s.x - 32;
+        const rect = Qt.rect(x, frame.y, frame.width, frame.height);
+        if (Math.abs(frame.x - target.x) <= 18 || Math.abs(x - target.x) <= 18
+                || root.outputForFrame(rect) !== source) return null;
+        return { source, destination, rect };
+    }
+
     function applyShowMove(op, captured, batchLive) {
         const id = op.internal_id;
         const { win, registration, previous } = captured;
@@ -1326,28 +1369,67 @@ Item {
             const size = resize ? r : frame;
             const target = Qt.rect(Math.round(r.x), Math.round(r.y),
                                    Math.round(size.width), Math.round(size.height));
+            // Settlement compares the original offer, even if a retry lost
+            // resize permission and the actuator can only move the window.
+            const distance = observed => Math.max(Math.abs(observed.x - target.x),
+                Math.abs(observed.y - target.y), Math.abs(observed.width - Math.round(r.width)),
+                Math.abs(observed.height - Math.round(r.height)));
             const stage = resize && root.crossOutputStage(frame, target);
+            const pulse = !stage && resize && !saved && op.unhide === false
+                && op.is_floating === false && op.tx_gen > 0
+                && KWin.Workspace.activeWindow && KWin.Workspace.activeWindow !== win
+                && root.damagePulse(frame, target);
             if (!current(previous)) return;
             registration.txGen = op.tx_gen;
-            if (stage) {
-                const marker = { attempt, rect: stage.rect,
+            const preliminary = rect => {
+                const marker = { attempt, rect,
                     current: () => authorized(op.tx_gen) && !win.minimized };
                 registration.stage = marker;
                 try {
-                    win.frameGeometry = stage.rect;
+                    win.frameGeometry = rect;
                 } finally {
                     if (registration.stage === marker) registration.stage = null;
                 }
+            };
+            if (pulse) {
+                const grab = registration.lastGrab;
+                registration.pulsing = true;
+                for (const rect of [pulse.rect, frame]) {
+                    preliminary(rect);
+                    if (!current(op.tx_gen) || registration.lastGrab !== grab) return;
+                    const livePulse = root.damagePulse(frame, target);
+                    if (!livePulse || livePulse.source !== pulse.source
+                            || livePulse.destination !== pulse.destination
+                            || livePulse.rect.x !== pulse.rect.x
+                            || !current(op.tx_gen) || registration.lastGrab !== grab) return;
+                    const actual = win.frameGeometry;
+                    if (actual.x !== rect.x || actual.y !== rect.y
+                            || actual.width !== rect.width || actual.height !== rect.height) {
+                        const observed = root.roundRect(actual);
+                        if (distance(observed) > 18 && current(op.tx_gen))
+                            root.queueEvent({ type: "WindowGeometryObserved", internal_id: id,
+                                tx_gen: op.tx_gen, rect: observed, left_mouse_down: false });
+                        return;
+                    }
+                }
+            } else if (stage) {
+                preliminary(stage.rect);
                 if (!current(op.tx_gen) || root.outputForFrame(frame) !== stage.source
                         || root.outputForFrame(stage.rect) !== stage.destination
                         || root.outputForFrame(target) !== stage.destination
                         || !current(op.tx_gen)) return;
             }
+            // A refused preliminary write may have snapped close enough to
+            // settle a replay before its client commits. Do not credit it.
+            registration.pulsing = registration.pulsing && !op.unhide
+                && distance(frame) > 0 && distance(root.roundRect(frame)) <= 18 ? frame : false;
             win.frameGeometry = target;
         } else {
             registration.txGen = op.tx_gen;
         }
         if (!current(op.tx_gen)) return;
+        if (registration.pulsing && !op.unhide
+                && root.pulsePending(registration, win.frameGeometry)) return;
         const observed = root.roundRect(win.frameGeometry);
         const released = root.verifiedRelease(id, registration, win);
         if (current(op.tx_gen)) {
