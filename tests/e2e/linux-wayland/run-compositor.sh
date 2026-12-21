@@ -429,10 +429,20 @@ EOF
     if [[ ${AEROGRID_KWIN_EXISTING:-0} == 1 ]]; then
         sed -i 's/aerospace-rsEnabled=true/aerospace-rsEnabled=false/' "$XDG_CONFIG_HOME/kwinrc"
     fi
-    export KWIN_COMPOSE=Q QT_QUICK_BACKEND=software
-    kwin_wayland --version
+    export QT_QUICK_BACKEND=software
+    export QT_LOGGING_RULES='qml.debug=true;js.debug=true'
+    export QT_FORCE_STDERR_LOGGING=1
+    kwin_ver=$(kwin_wayland --version)
+    printf '%s\n' "$kwin_ver"
+    # KWin 6.8+ removed the QPainter compositor backend and exits if KWIN_COMPOSE=Q is set.
+    if [[ $kwin_ver =~ ([0-9]+)\.([0-9]+) ]] &&
+        (( BASH_REMATCH[1] < 6 || (BASH_REMATCH[1] == 6 && BASH_REMATCH[2] < 8) )); then
+        export KWIN_COMPOSE=Q
+    else
+        unset KWIN_COMPOSE
+    fi
     if [[ ${AEROGRID_KWIN_OCCUPIED:-0} != 0 ]]; then
-        kwin_wayland --version | grep -Eq '^kwin(_wayland)? 6\.3\.6$'
+        printf '%s\n' "$kwin_ver" | grep -Eq '^kwin(_wayland)? 6\.3\.6$'
     fi
     kwin_wayland --virtual "${outputs_kde[@]}" --width "$width" --height 800 --no-lockscreen --socket aerogrid-test \
         >&3 3>&- 2>&1 &

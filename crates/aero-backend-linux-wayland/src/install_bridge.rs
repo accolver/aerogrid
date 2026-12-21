@@ -111,7 +111,7 @@ pub fn install_kde_bridge(
     ];
     let written = write_bridge_tree(data_home, &root_components, &files, dry_run)?;
     let mut notes = vec![
-        "Enable with: kwriteconfig6 --file kwinrc --group Plugins --key aerospace-rsEnabled true && qdbus6 org.kde.KWin /KWin reconfigure"
+        "Enable with: kwriteconfig6 --file kwinrc --group Plugins --key aerospace-rsEnabled true && gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.reconfigure (or qdbus6 org.kde.KWin /KWin reconfigure; on Plasma 6.8+, log out and back in if KWin does not activate the new script immediately)."
             .to_owned(),
     ];
     if resolve_conflicts {

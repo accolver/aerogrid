@@ -1,0 +1,16 @@
+[Unit]
+Description=AeroGrid tiling window manager daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=60s
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/aerospaced
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=graphical-session.target
