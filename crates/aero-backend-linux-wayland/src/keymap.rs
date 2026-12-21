@@ -108,9 +108,18 @@ pub fn encode_kde_binding(
         ));
     }
 
-    let (qt_key, is_keypad) = physical_key_to_qt6(key);
+    let (base_qt_key, is_keypad) = physical_key_to_qt6(key);
+    let (qt_key, shift_consumed) = if binding.modifiers.contains(KeyModifiers::SHIFT) {
+        if let Some(shifted) = shifted_qt6_punctuation(key) {
+            (shifted, true)
+        } else {
+            (base_qt_key, false)
+        }
+    } else {
+        (base_qt_key, false)
+    };
     let mut combo = qt_key;
-    if binding.modifiers.contains(KeyModifiers::SHIFT) {
+    if binding.modifiers.contains(KeyModifiers::SHIFT) && !shift_consumed {
         combo |= QT_SHIFT_MODIFIER;
     }
     if binding.modifiers.contains(KeyModifiers::CTRL) {
@@ -397,6 +406,26 @@ pub const fn physical_key_to_gdk(key: PhysicalKey) -> (&'static str, u32) {
         PhysicalKey::KeypadDivide => ("KP_Divide", 0xffaf),
         PhysicalKey::KeypadEnter => ("KP_Enter", 0xff8d),
         PhysicalKey::KeypadClear => ("Clear", 0xff0b),
+    }
+}
+
+/// Maps punctuation keys whose Qt6 `QKeySequence` / `KGlobalAccel` code already encodes `Shift`
+/// (matching `KWin`'s own `Alt+~` in `kglobalshortcutsrc`: e.g. `Alt+Shift+,` -> `Alt+<` without
+/// `QT_SHIFT_MODIFIER`, `Alt+Shift+.` -> `Alt+>`, `Alt+Shift+;` -> `Alt+:`).
+const fn shifted_qt6_punctuation(key: PhysicalKey) -> Option<i32> {
+    match key {
+        PhysicalKey::Semicolon => Some(0x003a), // Qt::Key_Colon ':'
+        PhysicalKey::Comma => Some(0x003c),     // Qt::Key_Less '<'
+        PhysicalKey::Period => Some(0x003e),    // Qt::Key_Greater '>'
+        PhysicalKey::Slash => Some(0x003f),     // Qt::Key_Question '?'
+        PhysicalKey::Minus => Some(0x005f),     // Qt::Key_Underscore '_'
+        PhysicalKey::Equal => Some(0x002b),     // Qt::Key_Plus '+'
+        PhysicalKey::LeftSquareBracket => Some(0x007b), // Qt::Key_BraceLeft '{'
+        PhysicalKey::RightSquareBracket => Some(0x007d), // Qt::Key_BraceRight '}'
+        PhysicalKey::Backslash => Some(0x007c), // Qt::Key_Bar '|'
+        PhysicalKey::Quote => Some(0x0022),     // Qt::Key_QuoteDbl '"'
+        PhysicalKey::Backtick => Some(0x007e),  // Qt::Key_AsciiTilde '~'
+        _ => None,
     }
 }
 

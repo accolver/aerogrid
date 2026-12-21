@@ -2926,9 +2926,9 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     assert!(title.contains("2 [service]"), "title={title}");
     let pixmap: Vec<(i32, i32, Vec<u8>)> = sni_proxy.get_property("IconPixmap").await.unwrap();
     assert_eq!(pixmap.len(), 1);
-    assert_eq!(pixmap[0].0, 16);
-    assert_eq!(pixmap[0].1, 16);
-    assert_eq!(pixmap[0].2.len(), 16 * 16 * 4);
+    assert_eq!(pixmap[0].0, 24);
+    assert_eq!(pixmap[0].1, 24);
+    assert_eq!(pixmap[0].2.len(), 24 * 24 * 4);
 
     let menu_proxy = Proxy::new(
         &watcher_conn,
