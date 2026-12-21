@@ -1630,6 +1630,10 @@ async fn run_wayland_daemon_async(
     let event_sink = wayland_event_sink(Arc::clone(&deferred_sink), Arc::clone(&quit));
 
     let loaded = aero_daemon::LoadedProbe::from_env(profile);
+    let kwin_trace = (matches!(kind, WaylandBackendKind::Kde)
+        && std::env::var_os("AEROGRID_LOADED_TIMINGS").is_none()
+        && std::env::var_os("AEROGRID_KWIN_WAL_TIMINGS").is_some_and(|v| v == "1"))
+    .then(|| Arc::new(aero_backend_linux_wayland::kde::KwinWalTrace::default()));
     let mut backend: Arc<dyn PlatformBackend> = match kind {
         WaylandBackendKind::Gnome => {
             let Some(state_dir) = socket_path.parent().map(Path::to_path_buf) else {
@@ -1650,6 +1654,7 @@ async fn run_wayland_daemon_async(
         }
         WaylandBackendKind::Kde => {
             let mut k_cfg = KdeBackendConfig::new(initial_keymap);
+            k_cfg.wal_trace = kwin_trace.clone();
             k_cfg.use_physical_preset = synthesized.linux.use_physical_preset;
             k_cfg.kde_modal_overlay = synthesized.linux.kde.modal_overlay;
             k_cfg.read_only = flags.read_only;
@@ -1711,6 +1716,9 @@ async fn run_wayland_daemon_async(
     let export = loaded.map(|probe| probe.attach(&mut coordinator));
     if gnome_timings {
         coordinator = coordinator.with_gnome_wal_timings();
+    }
+    if let Some(trace) = kwin_trace {
+        coordinator = coordinator.with_kwin_wal_timings(trace);
     }
     let coordinator = Arc::new(coordinator);
     let handle = DaemonHandle::spawn_with_clock_origin_and_options(

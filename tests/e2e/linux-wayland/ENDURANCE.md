@@ -20,6 +20,25 @@ least five minutes for startup, recovery and cleanup. Save stdout, stderr,
 exit status, commit, kernel, compositor versions and host load. Keep failed
 attempts with their reruns; the private directory is retained on failure.
 
+For private KWin failure diagnosis (#290), prefix the KDE soak command with
+`AEROGRID_KWIN_WAL_TIMINGS=1`. This is a separate diagnostic run, incompatible
+with loaded measurements. It adds no CLI requests during successful churn.
+On failure, `run/failure.json` preserves the last evaluated failing native
+sample (`last_soak_native`, when available) separately from the later
+pre-query observation and journal. Only this sanitized projection is copied
+to an existing `AEROGRID_DIAGNOSTICS` directory. Keep raw files private.
+
+Read `kwin_wal.attempts` oldest first (six submissions, first eight targets
+each). Match the same daemon and WAL sequence, then check `verdict`, `current`,
+`authorized`, dispatch entry (`dispatch_us`), actual `delivery.seq` and per-target `inserted`, first poll offer,
+ACK and target receipts separately. A successful `published` result timestamp
+marks rename **return**, not when the file became visible. A deadline stands
+even if the writer later returns successfully. Offsets are microseconds from
+each submission, except `submitted_us` relative to the first retained attempt.
+An epoch mismatch breaks attribution. Null, ambiguous, busy or unavailable
+evidence cannot establish delivery. Neither ACK nor receipt proves convergence;
+the five-second native observer deadline remains authoritative.
+
 Each complete `2 → 1` pair checks the subscription stream, logical handles,
 native IDs, owners, exact frames, focus, visibility and KWin flags, plus
 the same daemon's advancing hide journal and completed prune. KWin must

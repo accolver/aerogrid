@@ -71,10 +71,53 @@ enum ActorMsg {
 /// Handle to a running Tokio-hosted [`DaemonBrain`] actor implementing [`IpcServiceHandler`].
 #[derive(Clone)]
 pub struct DaemonHandle {
+    #[cfg(target_os = "linux")]
+    kwin_debug: Option<Arc<KwinDebug>>,
     tx: mpsc::Sender<ActorMsg>,
     next_request_id: Arc<AtomicU64>,
     hub: Arc<SubscriberHub>,
     shutdown_tx: watch::Sender<bool>,
+}
+
+#[cfg(target_os = "linux")]
+struct KwinDebug {
+    coordinator: std::sync::Weak<PlanCoordinator>,
+    version: String,
+    read_only: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl KwinDebug {
+    fn answer(&self, read_only: bool, stopped: bool) -> ServerAnswer {
+        if self.read_only || read_only {
+            return ServerAnswer::fail(
+                "Command 'debug-windows' is forbidden in --read-only mode",
+                &self.version,
+            );
+        }
+        if let Some(coord) = self.coordinator.upgrade().filter(|_| !stopped) {
+            if !coord
+                .kwin_debug_enabled()
+                .is_some_and(|v| v.load(Ordering::Acquire))
+            {
+                return ServerAnswer::fail(
+                    "AeroSpace is disabled (run 'aerospace enable on' to re-enable)",
+                    &self.version,
+                );
+            }
+            if let Some(snapshot) = coord.kwin_wal_timings() {
+                return ServerAnswer::ok(snapshot, &self.version);
+            }
+        }
+        ServerAnswer::fail("Daemon actor is unavailable", &self.version)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn bare_kwin_debug(request: &ClientRequest) -> bool {
+    request.args == ["debug-windows"]
+        && !matches!(request.window_id, aero_ipc::FieldPresence::Value(_))
+        && !matches!(request.workspace, aero_ipc::FieldPresence::Value(_))
 }
 
 impl std::fmt::Debug for DaemonHandle {
@@ -120,6 +163,16 @@ impl DaemonHandle {
         defer_shutdown_restore: bool,
     ) -> Self {
         cfg.sync_plan_execution = false;
+        #[cfg(target_os = "linux")]
+        let kwin_debug = (cfg.profile == aero_config::TargetProfile::LinuxKde
+            && coordinator.kwin_debug_enabled().is_some())
+        .then(|| {
+            Arc::new(KwinDebug {
+                coordinator: Arc::downgrade(&coordinator),
+                version: cfg.server_version_and_hash.clone(),
+                read_only: cfg.read_only,
+            })
+        });
         if let Some(store) = &coordinator.loaded {
             if cfg.profile == aero_config::TargetProfile::LinuxX11 {
                 let _ = store.x11_origin.set(started_at);
@@ -156,6 +209,8 @@ impl DaemonHandle {
         ));
 
         Self {
+            #[cfg(target_os = "linux")]
+            kwin_debug,
             tx,
             next_request_id: Arc::new(AtomicU64::new(1)),
             hub,
@@ -274,6 +329,13 @@ impl IpcServiceHandler for DaemonHandle {
         read_only: bool,
     ) -> Pin<Box<dyn Future<Output = ServerAnswer> + Send + 'a>> {
         Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if let Some(debug) = &self.kwin_debug {
+                if bare_kwin_debug(&request) {
+                    return debug
+                        .answer(read_only, self.tx.is_closed() || *self.shutdown_tx.borrow());
+                }
+            }
             let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
             let (reply_tx, reply_rx) = oneshot::channel();
             if self
@@ -1314,6 +1376,77 @@ impl FifoPlatformEventSink {
 mod fifo_sink_tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kwin_snapshot_uses_authenticated_ipc_even_with_a_full_undrained_inbox()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use aero_ipc::client::{IpcClient, IpcClientConfig};
+        use aero_ipc::server::{IpcServer, IpcServerConfig};
+        let coord = Arc::new(
+            PlanCoordinator::new(
+                Arc::new(HeadlessMockBackend::new(BackendCapabilities::empty())),
+                Arc::new(crate::FaultWalWriter::new()),
+                crate::PlanCoordinatorConfig::default(),
+            )
+            .with_kwin_wal_timings(Arc::default()),
+        );
+        let enabled = coord.kwin_debug_enabled().ok_or("missing debug flag")?;
+        let tmp = tempfile::tempdir()?;
+        for (index, (daemon_ro, connection_ro, active)) in [
+            (false, false, true),
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            enabled.store(active, Ordering::Release);
+            let socket = tmp.path().join(format!("run{index}/s.sock"));
+            let mut cfg = IpcServerConfig::new(socket.clone(), "test");
+            cfg.read_only = connection_ro;
+            let hub = SubscriberHub::new();
+            let server = IpcServer::bind(cfg, hub.clone())?;
+            let (tx, _rx) = mpsc::channel(1);
+            let _full = tx.try_reserve().map_err(|_| "inbox")?;
+            let handle = Arc::new(DaemonHandle {
+                kwin_debug: Some(Arc::new(KwinDebug {
+                    coordinator: Arc::downgrade(&coord),
+                    version: "test".into(),
+                    read_only: daemon_ro,
+                })),
+                tx: tx.clone(),
+                next_request_id: Arc::new(AtomicU64::new(1)),
+                hub,
+                shutdown_tx: watch::channel(false).0,
+            });
+            let (stop, done) = watch::channel(false);
+            let task = tokio::spawn(async move { server.serve(handle, done).await });
+            let answer = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || {
+                    IpcClient::new(IpcClientConfig::new(socket)).send_request(&ClientRequest::new(
+                        vec!["debug-windows".into()],
+                        String::new(),
+                        None,
+                        None,
+                    ))
+                }),
+            )
+            .await???;
+            assert_eq!(answer.exit_code == 0, index == 0);
+            if index == 0 {
+                let data: serde_json::Value = serde_json::from_str(&answer.stdout)?;
+                assert_eq!(data["attempts"], serde_json::json!([]));
+            } else {
+                assert_eq!(answer.stdout, "");
+            }
+            stop.send(true)?;
+            task.await??;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn x11_full_coordinator_does_not_acknowledge_lost_retirement() {
         use crate::coordinator::RetirementReceipt;
@@ -1357,6 +1490,8 @@ mod fifo_sink_tests {
     async fn x11_causal_handoffs_and_restore_survive_full_actor_inbox() {
         let (tx, mut rx) = mpsc::channel(1);
         let handle = DaemonHandle {
+            #[cfg(target_os = "linux")]
+            kwin_debug: None,
             tx,
             next_request_id: Arc::new(AtomicU64::new(1)),
             hub: SubscriberHub::new(),
@@ -1436,6 +1571,8 @@ mod fifo_sink_tests {
         let (tx, mut rx) = mpsc::channel::<ActorMsg>(1);
         let (shutdown_tx, first) = watch::channel(false);
         let handle = DaemonHandle {
+            #[cfg(target_os = "linux")]
+            kwin_debug: None,
             tx,
             next_request_id: Arc::new(AtomicU64::new(1)),
             hub: SubscriberHub::new(),
@@ -1467,6 +1604,8 @@ mod fifo_sink_tests {
         let (tx, mut rx) = mpsc::channel::<ActorMsg>(1);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let handle = DaemonHandle {
+            #[cfg(target_os = "linux")]
+            kwin_debug: None,
             tx,
             next_request_id: Arc::new(AtomicU64::new(1)),
             hub: SubscriberHub::new(),

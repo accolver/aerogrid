@@ -202,6 +202,8 @@ pub(super) struct GnomePointerOrigin {
 #[derive(Debug, Clone)]
 pub struct DispatchedPlanPacket {
     pub(crate) mac_shows: BTreeMap<PlatformWindowHandle, Arc<AtomicBool>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) kwin_trace_epoch: u64,
     pub(crate) x11_retry: bool,
     pub(crate) gnome_epoch: Option<u64>,
     /// Distinguish pre-Hello GNOME from backends without stream epochs.
@@ -1069,6 +1071,15 @@ impl DaemonBrain {
         self.pending_exec_jobs.drain(..).collect()
     }
 
+    // Close diagnostic admission before any handoff which can wait for KDE.
+    fn set_enabled(&mut self, value: bool) {
+        #[cfg(target_os = "linux")]
+        if let Some(enabled) = self.coordinator.kwin_debug_enabled() {
+            enabled.store(value, Ordering::Release);
+        }
+        self.enabled = value;
+    }
+
     /// Synchronizes effective dynamic runtime config toggles (`C4`, `C6`, `H4`, `H1`, `H2`) to the platform backend.
     pub(super) fn sync_runtime_backend_config(&self) {
         self.backend
@@ -1452,6 +1463,17 @@ impl DaemonBrain {
             return;
         }
 
+        // Direct, non-runtime callers use the same opt-in and targeting rules.
+        #[cfg(target_os = "linux")]
+        if self.async_kde() && runtime::bare_kwin_debug(&request) {
+            if let Some(snapshot) = self.coordinator.kwin_wal_timings() {
+                self.push_ipc_reply(
+                    request_id,
+                    ServerAnswer::ok(snapshot, &self.server_version_and_hash),
+                );
+                return;
+            }
+        }
         let anchor_window = request.window_id.into_option().map(WindowId);
         let anchor_workspace = match request.workspace.into_option() {
             Some(raw) => match LogicalWorkspaceName::parse(&raw) {
@@ -4031,7 +4053,7 @@ impl DaemonBrain {
                 self.cancel_active_transaction("disabled via tray");
             }
             self.abort_active_user_drag();
-            self.enabled = false;
+            self.set_enabled(false);
             self.active_mode = None;
             let tok = self.alloc_cmd_token();
             self.pending_bg_rpc_tokens.insert(
@@ -6115,6 +6137,17 @@ impl DaemonBrain {
         })
     }
 
+    fn carry_pending_hides(&mut self, diff: &mut LayoutDiffBatch, tx_gen: u64) {
+        for (op, entry) in diff.carry_hides.drain(..) {
+            self.geometry_fsm.on_hide(op.handle, tx_gen);
+            if diff.suppress_focus_from_hiding.len() < 8 {
+                diff.suppress_focus_from_hiding.push(op.handle);
+            }
+            diff.hides.push(op);
+            diff.recovery_entries.push(entry);
+        }
+    }
+
     fn emit_layout_plan_inner(&mut self, retry_hide: bool) {
         if !self.enabled || (self.async_gnome() && self.gnome_retry_frozen()) {
             return;
@@ -6154,14 +6187,7 @@ impl DaemonBrain {
             || self.needs_show_epoch_refresh(&diff)
         {
             carried_mac = !self.queued_mac_shows.is_empty() && self.carry_mac_shows(&mut diff);
-            for (op, entry) in diff.carry_hides.drain(..) {
-                self.geometry_fsm.on_hide(op.handle, tx_gen);
-                if diff.suppress_focus_from_hiding.len() < 8 {
-                    diff.suppress_focus_from_hiding.push(op.handle);
-                }
-                diff.hides.push(op);
-                diff.recovery_entries.push(entry);
-            }
+            self.carry_pending_hides(&mut diff, tx_gen);
             self.carry_x11_hides(&mut diff, tx_gen, retry_hide);
             for (request, op) in diff.retry_shows {
                 if request.is_none_or(|req| self.geometry_fsm.prepare_set_frame(req)) {
@@ -7148,24 +7174,10 @@ impl DaemonBrain {
         }
     }
 
-    fn dispatch_built_plan(
+    fn record_dispatched_shows(
         &mut self,
-        mut plan: DesiredLayoutPlan,
-        gnome_shows: BTreeMap<PlatformWindowHandle, GnomeShowGuard>,
-    ) {
-        let loaded_dispatch = if let Some(probe) = &mut self.loaded {
-            if let Some(store) = &self.coordinator.loaded {
-                store.record(&plan);
-            }
-            probe.packet(&plan, self.gnome_retries.epoch, !self.sync_plan_execution)
-        } else {
-            None
-        };
-        self.stamp_x11_lifetimes(&mut plan);
-        self.record_kwin_generations(&plan);
-        self.plan_id = plan.plan_id;
-        self.coordinator.mark_latest_plan_id(plan.plan_id);
-        self.record_mac_generations(&plan);
+        plan: &DesiredLayoutPlan,
+    ) -> BTreeMap<PlatformWindowHandle, Arc<AtomicBool>> {
         self.queued_mac_shows.clear();
         let mut mac_shows = BTreeMap::new();
         for op in &plan.show_and_move {
@@ -7186,6 +7198,28 @@ impl DaemonBrain {
             self.pending_x11_hides.remove(&op.handle);
             self.handle_last_plan_id.insert(op.handle, plan.plan_id);
         }
+        mac_shows
+    }
+
+    fn dispatch_built_plan(
+        &mut self,
+        mut plan: DesiredLayoutPlan,
+        gnome_shows: BTreeMap<PlatformWindowHandle, GnomeShowGuard>,
+    ) {
+        let loaded_dispatch = if let Some(probe) = &mut self.loaded {
+            if let Some(store) = &self.coordinator.loaded {
+                store.record(&plan);
+            }
+            probe.packet(&plan, self.gnome_retries.epoch, !self.sync_plan_execution)
+        } else {
+            None
+        };
+        self.stamp_x11_lifetimes(&mut plan);
+        self.record_kwin_generations(&plan);
+        self.plan_id = plan.plan_id;
+        self.coordinator.mark_latest_plan_id(plan.plan_id);
+        self.record_mac_generations(&plan);
+        let mac_shows = self.record_dispatched_shows(&plan);
         if self.profile == TargetProfile::LinuxX11 && !self.sync_plan_execution {
             for op in &plan.show_and_move {
                 if op.unhide {
@@ -7237,6 +7271,8 @@ impl DaemonBrain {
                 .push_back(PendingCoordinatorOp::ExecutePlan(Box::new(
                     DispatchedPlanPacket {
                         mac_shows,
+                        #[cfg(target_os = "linux")]
+                        kwin_trace_epoch: self.coordinator.kwin_trace_epoch(),
                         x11_retry: self.profile == TargetProfile::LinuxX11
                             && !plan.hides.is_empty()
                             && plan
