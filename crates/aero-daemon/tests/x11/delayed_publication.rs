@@ -19,7 +19,7 @@ fn expired(row: &str) -> bool {
         && row.contains("hide_dispatch=None")
 }
 
-fn verified(trace: &str, plan: u64, seq: u64) -> Option<(u64, u64)> {
+fn fresh_dispatch(trace: &str, plan: u64, seq: u64) -> Option<&str> {
     let mut rows = trace.lines();
     rows.find(|row| {
         expired(row)
@@ -32,16 +32,20 @@ fn verified(trace: &str, plan: u64, seq: u64) -> Option<(u64, u64)> {
     // Never skip an intervening dispatch to find a later successful retry.
     let row =
         rows.find(|row| row.starts_with("x11_wal_us:") && row.contains("hide_dispatch=Some("))?;
-    let retry = (number(row, "plan=")?, number(row, "seq=")?);
-    (retry.0 > plan
-        && retry.1 > seq
-        && row.contains("in_first32=true reused=true")
-        && row.contains("rename=None renamed=None")
+    (number(row, "plan=")? > plan
+        && number(row, "seq=")? > seq
+        && row.contains("in_first32=true")
         && row.contains("\"ack\""))
-    .then_some(retry)
+    .then_some(row)
 }
 
-fn start(dir: &Path, display: &str, sock: &Path, wal: &Path) -> ChildGuard {
+fn verified(trace: &str, plan: u64, seq: u64) -> Option<(u64, u64)> {
+    let row = fresh_dispatch(trace, plan, seq)?;
+    (row.contains("in_first32=true reused=true") && row.contains("rename=None renamed=None"))
+        .then_some((number(row, "plan=")?, number(row, "seq=")?))
+}
+
+pub(super) fn start(dir: &Path, display: &str, sock: &Path, wal: &Path) -> ChildGuard {
     let shim = dir.join("delay.so");
     assert!(
         Command::new("cc")
@@ -172,6 +176,148 @@ fn check_markers(conn: &RustConnection, atoms: &X11Atoms, doc: &aero_daemon::wal
             read_cardinal_vec(conn, win, atoms._AEROGRID_WINDOW_LIFETIME),
             Some(token.to_vec())
         );
+    }
+}
+
+pub(super) struct UnionCut {
+    plan: u64,
+    seq: u64,
+    started: Instant,
+    cut: PathBuf,
+}
+
+impl UnionCut {
+    pub(super) fn arm(dir: &Path) -> Self {
+        assert!(fs::write(dir.join("after"), []).is_ok());
+        assert!(fs::write(dir.join("arm"), []).is_ok());
+        Self {
+            plan: 0,
+            seq: 0,
+            started: Instant::now(),
+            cut: dir.join("cut"),
+        }
+    }
+
+    pub(super) fn remaining(&self) -> Duration {
+        LIMIT.saturating_sub(self.started.elapsed())
+    }
+
+    pub(super) fn capture(&mut self, conn: &RustConnection, atoms: &X11Atoms, wal: &Path) {
+        let Ok(Some(doc)) = read_and_verify_wal(wal) else {
+            panic!("missing union")
+        };
+        check_markers(conn, atoms, &doc);
+        self.seq = doc.payload.wal_seq;
+    }
+
+    // The recorded wait survives its deadline. The writer remains fenced either
+    // way; a slow debug RPC need not sample the brief interval before timeout.
+    pub(super) async fn await_writer_fence(&mut self, sock: &Path) {
+        let mut trace = String::new();
+        assert!(
+            poll_until(self.remaining(), || {
+                if !self.cut.exists() {
+                    return false;
+                }
+                trace = hide_trace(sock, "Control");
+                let Some(row) = trace.lines().find(|row| {
+                    row.starts_with("x11_wal_us:")
+                        && number(row, "seq=") == Some(self.seq)
+                        && row.contains("in_first32=true")
+                        && row.contains("wait=Some(")
+                        && (row.contains("verdict=None") || expired(row))
+                        && row.contains("rename=Some(")
+                        && row.contains("renamed=None")
+                        && row.contains("hide_dispatch=None")
+                }) else {
+                    return false;
+                };
+                self.plan = number(row, "plan=").unwrap_or_else(|| panic!("{row}"));
+                true
+            })
+            .await,
+            "missing fenced WAL wait for union seq={}: {trace}",
+            self.seq
+        );
+    }
+
+    pub(super) async fn release(
+        &self,
+        sock: &Path,
+        conn: &RustConnection,
+        atoms: &X11Atoms,
+        control: Window,
+    ) {
+        let mut trace = String::new();
+        assert!(
+            poll_until(self.remaining(), || {
+                trace = hide_trace(sock, "Control");
+                trace.lines().any(|row| {
+                    expired(row)
+                        && row.contains("renamed=None")
+                        && number(row, "plan=") == Some(self.plan)
+                        && number(row, "seq=") == Some(self.seq)
+                })
+            })
+            .await,
+            "missing union deadline: {trace}"
+        );
+        assert_eq!(observed_visibility(conn, atoms, control), Some(true));
+        while let Some(event) = conn.poll_for_event().unwrap_or_else(|e| panic!("{e}")) {
+            assert!(!matches!(event, Event::UnmapNotify(e) if e.window == control));
+        }
+        assert!(fs::remove_file(&self.cut).is_ok());
+    }
+
+    pub(super) fn authorized(
+        &self,
+        sock: &Path,
+        wal: &Path,
+        conn: &RustConnection,
+        atoms: &X11Atoms,
+        pid: u32,
+        control: Window,
+    ) -> bool {
+        let trace = hide_trace(sock, "Control");
+        let Some(row) = fresh_dispatch(&trace, self.plan, self.seq) else {
+            return false;
+        };
+        let Ok(Some(doc)) = read_and_verify_wal(wal) else {
+            return false;
+        };
+        let [entry] = doc.payload.entries.as_slice() else {
+            return false;
+        };
+        if doc.payload.daemon_pid != pid
+            || entry.handle.0 != u64::from(control)
+            || entry.pid != std::process::id()
+            || doc.payload.wal_seq <= self.seq
+        {
+            return false;
+        }
+        check_markers(conn, atoms, &doc);
+        // Receipt pruning can replace the union before retry, or advance
+        // physical coverage after dispatch. Logical and disk seqs may differ.
+        let Some(seq) = number(row, "seq=") else {
+            return false;
+        };
+        let reused = row.contains("reused=true");
+        let valid = if reused {
+            row.contains("rename=None renamed=None")
+        } else {
+            doc.payload.wal_seq >= seq
+                && row.contains("rename=Some(")
+                && row.contains("renamed=Some((")
+                && row.contains(", true))")
+                && row.contains("\"ok\"")
+        };
+        if valid {
+            println!(
+                "reversal union={} deadline; Control ack={seq} reused={reused} physical={}",
+                self.seq, doc.payload.wal_seq
+            );
+        }
+        valid
     }
 }
 
