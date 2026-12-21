@@ -821,6 +821,84 @@ async fn docking_integration_unstaged_reversal_without_focus_change() {
 }
 
 #[tokio::test]
+async fn docking_integration_disable_keeps_unstaged_hide_intent() -> Result<(), &'static str> {
+    for (cycles, refresh) in [(1, false), (3, false), (3, true)] {
+        let mut h =
+            L4Harness::with_execution("config-version = 2", TargetProfile::MacOs, false, false);
+        change_other_work_area(&mut h, 2);
+        let handle = PlatformWindowHandle(1);
+        h.brain
+            .push_platform_event(PlatformEvent::MacWindowCreated {
+                info: Box::new(test_window(1, 111, "Client")),
+                lifetime: aero_platform::backend::OneShotPermit::default(),
+                at: h.clock.advance_ms(1),
+            });
+        h.brain.drain_all(h.clock.now());
+        assert_eq!(h.run_ipc_sync(&["workspace", "12"]).exit_code, 0);
+        let first = h.next_hide();
+        let original = first.plan.hides[0].clone();
+        let attempt = original
+            .corner_attempt
+            .as_ref()
+            .ok_or("missing original permit")?;
+        let mut packets = vec![first];
+        assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+        for i in 0..cycles {
+            assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0);
+            let tx_gen = original.tx_gen;
+            for outcome in [
+                ApplyOutcome::Hidden { handle, tx_gen },
+                ApplyOutcome::ParkUnconfirmed { handle, tx_gen },
+            ] {
+                h.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+                    outcome,
+                    at: h.clock.advance_ms(1),
+                });
+            }
+            h.brain.drain_all(h.clock.now());
+            if refresh {
+                change_other_work_area(&mut h, 3 + i);
+            }
+            assert_eq!(h.run_ipc_sync(&["enable", "on"]).exit_code, 0);
+        }
+        packets.extend(h.brain.take_pending_async_plans());
+        assert_eq!(h.run_ipc_sync(&["workspace", "12"]).exit_code, 0);
+        let reversal = h.brain.take_pending_async_plans();
+        let hides: Vec<_> = reversal.iter().flat_map(|p| &p.plan.hides).collect();
+        assert_eq!(hides.len(), 1);
+        let renewed = hides[0]
+            .corner_attempt
+            .as_ref()
+            .ok_or("missing replacement permit")?;
+        assert_eq!(attempt.lifetime, renewed.lifetime);
+        assert_eq!(attempt.write != renewed.write, refresh);
+        assert!(hides[0].tx_gen > original.tx_gen);
+        assert_eq!(
+            hides[0].topology_epoch,
+            if refresh { 2 + cycles } else { 2 }
+        );
+        assert_eq!(h.coordinator.current_recovery_entries(), []);
+        for packet in packets {
+            assert_eq!(h.execute(packet).await, []);
+        }
+        assert!(!h.backend.is_hidden(handle));
+        assert_eq!(h.coordinator.current_recovery_entries(), []);
+        for packet in reversal {
+            assert_eq!(h.execute(packet).await, []);
+        }
+        assert!(
+            h.backend.is_hidden(handle),
+            "cycles={cycles}, refresh={refresh}"
+        );
+        let entries = h.coordinator.current_recovery_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].restore_rect, original.restore_rect);
+        assert_eq!(h.wal.latest().map(|d| d.payload.entries), Some(entries));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn docking_integration_settled_reversal_needs_no_hide() {
     let mut h = L4Harness::with_execution("config-version = 2", TargetProfile::MacOs, false, false);
     change_other_work_area(&mut h, 2);
@@ -837,6 +915,8 @@ async fn docking_integration_settled_reversal_needs_no_hide() {
     });
     h.brain.drain_all(h.clock.now());
     assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0);
+    assert_eq!(h.run_ipc_sync(&["enable", "on"]).exit_code, 0);
     assert_eq!(h.run_ipc_sync(&["workspace", "12"]).exit_code, 0);
     for packet in h.brain.take_pending_async_plans() {
         assert_eq!(packet.plan.hides, []);

@@ -502,17 +502,28 @@ struct GeometrySample {
     before_mac_show: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MacHideState {
+    InFlight,
+    // Superseded by a show that has not reached Stage A. The hide may
+    // still be needed, but its old generation cannot settle it.
+    Interrupted,
+    Settled,
+}
+
 struct MacPark {
     transfer_deadline: SimInstant,
     held: bool,
     op: WindowHideOp,
-    pending: bool,
+    state: MacHideState,
     shrank: bool,
 }
 
 impl MacPark {
     fn awaits_result(&self, tx_gen: u64, epoch: u64) -> bool {
-        self.pending && self.op.tx_gen == tx_gen && self.op.topology_epoch == epoch
+        self.state == MacHideState::InFlight
+            && self.op.tx_gen == tx_gen
+            && self.op.topology_epoch == epoch
     }
 }
 
@@ -4328,7 +4339,7 @@ impl DaemonBrain {
                 && park.op.method == HideMethod::CornerPark
                 && park.op.resize_park.is_none()
             {
-                park.pending = false;
+                park.state = MacHideState::Settled;
             }
         }
     }
@@ -4357,7 +4368,7 @@ impl DaemonBrain {
                 if !park.awaits_result(*tx_gen, self.topology_epoch) {
                     return;
                 }
-                park.pending = false;
+                park.state = MacHideState::Settled;
                 if park.op.method == HideMethod::MacMinimizePending
                     && matches!(other, ApplyOutcome::Hidden { .. })
                 {
@@ -6056,10 +6067,8 @@ impl DaemonBrain {
     }
 
     fn reclaim_mac_shows(&mut self) {
-        for (handle, mut queued) in std::mem::take(&mut self.queued_mac_shows) {
+        for (handle, queued) in std::mem::take(&mut self.queued_mac_shows) {
             if !queued.claimed.swap(true, Ordering::AcqRel) {
-                // Display loss or disable needs only the saved restore frame.
-                queued.park.pending = false;
                 self.hidden_handles.insert(handle);
                 self.mac_parks.insert(handle, queued.park);
             }
@@ -6069,7 +6078,7 @@ impl DaemonBrain {
     // Reclaim before computing hide targets: refreshing the visible layout may
     // already have changed the model frame. The original hide may itself have
     // been superseded before WAL submission, so a pending carry must run alone.
-    fn reclaim_reversed_mac_shows(&mut self, tx_gen: u64) -> bool {
+    fn reclaim_reversed_mac_shows(&mut self, tx_gen: u64) {
         let reversed: Vec<_> = self
             .queued_mac_shows
             .keys()
@@ -6081,11 +6090,8 @@ impl DaemonBrain {
                     .is_some_and(|ws| !self.world.is_workspace_visible(ws))
             })
             .collect();
-        let mut pending = false;
         for handle in reversed {
-            if let Some(mut park) = self.take_mac_show(handle) {
-                pending |= park.pending;
-                park.op.tx_gen = tx_gen;
+            if let Some(park) = self.take_mac_show(handle) {
                 self.hidden_handles.insert(handle);
                 self.geometry_fsm.on_hide(handle, tx_gen);
                 self.last_dispatched_rects.remove(&handle);
@@ -6094,7 +6100,6 @@ impl DaemonBrain {
                 self.mac_parks.insert(handle, park);
             }
         }
-        pending
     }
 
     fn carry_mac_shows(&mut self, diff: &mut LayoutDiffBatch) -> bool {
@@ -6168,7 +6173,7 @@ impl DaemonBrain {
         }
         self.tx_gen = self.tx_gen.saturating_add(1);
         let tx_gen = self.tx_gen;
-        let reversed_hide = self.reclaim_reversed_mac_shows(tx_gen);
+        self.reclaim_reversed_mac_shows(tx_gen);
         let mut diff = self.collect_layout_diff(tx_gen, retry_hide);
 
         let desired_focus = self
@@ -6178,8 +6183,7 @@ impl DaemonBrain {
             .and_then(|wk| self.world.windows().get(wk))
             .and_then(aero_core::WindowNode::platform_handle);
         let mut carried_mac = false;
-        if reversed_hide
-            || retry_hide
+        if retry_hide
             || !diff.show_and_move.is_empty()
             || !diff.hides.is_empty()
             || desired_focus != self.last_dispatched_focus
@@ -6697,7 +6701,9 @@ impl DaemonBrain {
                     continue;
                 }
                 if prior.is_some_and(|p| {
-                    !p.pending && !p.shrank && p.op.topology_epoch == self.topology_epoch
+                    p.state == MacHideState::Settled
+                        && !p.shrank
+                        && p.op.topology_epoch == self.topology_epoch
                 }) {
                     continue;
                 }
@@ -6721,7 +6727,9 @@ impl DaemonBrain {
                             || area.height < restore_rect.height
                     });
                 let hide_method = if let Some(p) = prior {
-                    if p.op.method == HideMethod::MacMinimizePending && !p.pending {
+                    if p.op.method == HideMethod::MacMinimizePending
+                        && p.state == MacHideState::Settled
+                    {
                         continue;
                     }
                     p.op.method
@@ -6785,7 +6793,7 @@ impl DaemonBrain {
                 };
                 let win_pid = win.pid;
                 let win_process_start_time = win.process_start_time;
-                let op = WindowHideOp {
+                let mut op = WindowHideOp {
                     handle,
                     tx_gen,
                     topology_epoch: self.topology_epoch,
@@ -6811,7 +6819,7 @@ impl DaemonBrain {
                         process_start_time: win_process_start_time,
                         previous: prior.and_then(|p| {
                             let old = p.op.resize_park?;
-                            if p.pending {
+                            if p.state != MacHideState::Settled {
                                 return old.previous;
                             }
                             let pos = p.op.park_position?;
@@ -6846,18 +6854,18 @@ impl DaemonBrain {
                         && p.op.park_position == park_pos
                         && p.op.resize_park.map(|r| r.size) == park_size
                     {
-                        if p.pending {
-                            // A carry changes the generation, not the write budget
-                            // or the identity that authorized the original park.
-                            diff.carry_hides.push((
-                                WindowHideOp {
-                                    corner_attempt: p.op.corner_attempt.clone(),
-                                    ..op
-                                },
-                                entry,
-                            ));
+                        // Same target and epoch: preserve identity and write budget.
+                        op.corner_attempt.clone_from(&p.op.corner_attempt);
+                        match p.state {
+                            MacHideState::Settled => continue,
+                            MacHideState::InFlight => {
+                                diff.carry_hides.push((op, entry));
+                                continue;
+                            }
+                            // No live hide remains to carry. Dispatch even if
+                            // nothing else in this solve changed.
+                            MacHideState::Interrupted => {}
                         }
-                        continue;
                     }
                 }
                 self.abort_user_drag_for_handle(handle);
@@ -7161,7 +7169,7 @@ impl DaemonBrain {
                         ),
                         held: prior.is_some_and(|p| p.held),
                         op: op.clone(),
-                        pending: true,
+                        state: MacHideState::InFlight,
                         shrank: prior.is_some_and(|p| p.shrank),
                     },
                 );
@@ -7186,8 +7194,9 @@ impl DaemonBrain {
             }
             if let Some(mut park) = self.mac_parks.remove(&op.handle) {
                 if op.unhide && !self.sync_plan_execution {
-                    // Keep unresolved intent for a pre-Stage A hide reversal.
-                    // Only mac_parks (not this queue) accepts hide callbacks.
+                    if park.state == MacHideState::InFlight {
+                        park.state = MacHideState::Interrupted;
+                    }
                     park.held = false;
                     let claimed = Arc::new(AtomicBool::new(false));
                     mac_shows.insert(op.handle, Arc::clone(&claimed));
