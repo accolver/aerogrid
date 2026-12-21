@@ -109,13 +109,17 @@ pub fn encode_kde_binding(
     }
 
     let (base_qt_key, is_keypad) = physical_key_to_qt6(key);
-    let qt_key = if binding.modifiers.contains(KeyModifiers::SHIFT) {
-        shifted_qt6_key(key).unwrap_or(base_qt_key)
+    let (qt_key, shift_consumed) = if binding.modifiers.contains(KeyModifiers::SHIFT) {
+        if let Some(shifted) = shifted_qt6_punctuation(key) {
+            (shifted, true)
+        } else {
+            (base_qt_key, false)
+        }
     } else {
-        base_qt_key
+        (base_qt_key, false)
     };
     let mut combo = qt_key;
-    if binding.modifiers.contains(KeyModifiers::SHIFT) {
+    if binding.modifiers.contains(KeyModifiers::SHIFT) && !shift_consumed {
         combo |= QT_SHIFT_MODIFIER;
     }
     if binding.modifiers.contains(KeyModifiers::CTRL) {
@@ -405,12 +409,11 @@ pub const fn physical_key_to_gdk(key: PhysicalKey) -> (&'static str, u32) {
     }
 }
 
-/// Maps keys whose Qt6 `QKeySequence` / `KGlobalAccel` code changes when `Shift` is held
-/// (e.g. `Shift+Tab` -> `Qt::Key_Backtab`, `Shift+,` -> `Qt::Key_Less`, `Shift+.` -> `Qt::Key_Greater`,
-/// `Shift+;` -> `Qt::Key_Colon`).
-const fn shifted_qt6_key(key: PhysicalKey) -> Option<i32> {
+/// Maps punctuation keys whose Qt6 `QKeySequence` / `KGlobalAccel` code already encodes `Shift`
+/// (matching `KWin`'s own `Alt+~` in `kglobalshortcutsrc`: e.g. `Alt+Shift+,` -> `Alt+<` without
+/// `QT_SHIFT_MODIFIER`, `Alt+Shift+.` -> `Alt+>`, `Alt+Shift+;` -> `Alt+:`).
+const fn shifted_qt6_punctuation(key: PhysicalKey) -> Option<i32> {
     match key {
-        PhysicalKey::Tab => Some(0x0100_0002),  // Qt::Key_Backtab
         PhysicalKey::Semicolon => Some(0x003a), // Qt::Key_Colon ':'
         PhysicalKey::Comma => Some(0x003c),     // Qt::Key_Less '<'
         PhysicalKey::Period => Some(0x003e),    // Qt::Key_Greater '>'
