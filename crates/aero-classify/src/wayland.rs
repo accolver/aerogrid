@@ -278,6 +278,8 @@ pub fn classify_wayland_window_full(
         || snapshot.is_override_redirect
         || snapshot.is_popup_window
         || snapshot.is_special_window
+        || (canonical_app_id.eq_ignore_ascii_case("kwin_wayland")
+            && snapshot.title.trim().is_empty())
         || snapshot.window_type.is_ignored_overlay()
     {
         return WaylandWindowClassification {

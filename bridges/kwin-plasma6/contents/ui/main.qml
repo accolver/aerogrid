@@ -1357,7 +1357,13 @@ Item {
         if (position) root.pinWindowToDesktop0(win);
         if (!current(previous)) return;
         if (resize) {
-            win.tile = null;
+            if (win.tile) {
+                if (typeof win.tile.unmanage === "function") {
+                    win.tile.unmanage(win);
+                } else {
+                    win.tile = null;
+                }
+            }
             if (!current(previous)) return;
             win.setMaximize(false, false);
             if (!current(previous)) return;
