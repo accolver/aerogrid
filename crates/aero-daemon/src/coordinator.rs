@@ -1112,6 +1112,7 @@ impl PlanCoordinator {
         #[cfg(target_os = "linux")]
         let kwin_trace_epoch = self.kwin_trace_epoch();
         self.execute_packet_async(crate::DispatchedPlanPacket {
+            mac_shows: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             kwin_trace_epoch,
             x11_retry: false,
@@ -1352,6 +1353,27 @@ impl PlanCoordinator {
         .await;
     }
 
+    // Claim before consuming minimized ownership or registering a receipt.
+    // A cancelled sibling must not prevent other windows from reaching Stage A.
+    fn claim_mac_shows(packet: &mut crate::DispatchedPlanPacket) {
+        if packet.mac_shows.is_empty() {
+            return;
+        }
+        packet.plan.show_and_move.retain(|op| {
+            if packet
+                .mac_shows
+                .get(&op.handle)
+                .is_some_and(|claimed| claimed.swap(true, Ordering::AcqRel))
+            {
+                if packet.plan.focus.and_then(|f| f.target) == Some(op.handle) {
+                    packet.plan.focus = None;
+                }
+                return false;
+            }
+            true
+        });
+    }
+
     pub async fn execute_packet_async(
         self: Arc<Self>,
         mut packet: crate::DispatchedPlanPacket,
@@ -1373,6 +1395,7 @@ impl PlanCoordinator {
             return Vec::new();
         }
         self.recheck_gnome_shows(&mut packet);
+        Self::claim_mac_shows(&mut packet);
         let (mut plan, monitors, now_ms) = (packet.plan, packet.monitors, packet.now_ms);
         self.rewrite_plan_for_recent_remaps(&mut plan);
         let mut outcomes = Vec::new();
