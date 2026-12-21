@@ -44,7 +44,9 @@ Item {
     property var hiddenSavedFlags: ({})     // internalId -> { skipTaskbar, skipSwitcher, skipPager }
     property var modalBindings: []
     property var preModalWindow: null
+    property var modalOverlayWindow: null
     property double pendingModalToken: 0
+    readonly property string modalOverlayTitle: "__aerospace_rs_modal_overlay__"
 
     // Serialized orphan-only KGlobalAccel cleanup state (`R1-C2`, `R1-M6`)
     property var cleanupRun: null
@@ -262,16 +264,19 @@ Item {
         }
     }
 
-    // Opt-in frameless modal key-capture overlay (`[os.linux.kde] modal-overlay = true`, `R1-H8`)
+    // Opt-in frameless modal key-capture overlay (`[os.linux.kde] modal-overlay = true`, `R1-H8`).
+    // Omit `Qt.BypassWindowManagerHint` so KWin 6.8+ Wayland manages and can activate this window
+    // for keyboard focus; `isInternalOverlay()` + `modalOverlayTitle` keep it out of tracked windows.
     Window {
         id: modalOverlay
+        title: root.modalOverlayTitle
         visible: false
         width: 1
         height: 1
         x: 0
         y: 0
         opacity: 0.01
-        flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.BypassWindowManagerHint
+        flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
         color: "transparent"
 
         onActiveChanged: {
@@ -346,7 +351,10 @@ Item {
         }
 
         function onWindowRemoved(win) {
-            if (!win || !win.internalId || win.internalWindow) {
+            if (win && win === root.modalOverlayWindow) {
+                root.modalOverlayWindow = null;
+            }
+            if (!win || !win.internalId || root.isInternalOverlay(win)) {
                 return;
             }
             const id = String(win.internalId);
@@ -364,7 +372,7 @@ Item {
         }
 
         function onWindowActivated(win) {
-            if (win && win.internalWindow) {
+            if (win && root.isInternalOverlay(win)) {
                 return;
             }
             root.queueEvent({
@@ -612,9 +620,40 @@ Item {
         return false;
     }
 
+    function isModalOverlayWindow(win) {
+        return Boolean(win && win.caption && String(win.caption) === root.modalOverlayTitle);
+    }
+
+    function isInternalOverlay(win) {
+        return Boolean(win && (win.internalWindow || root.isModalOverlayWindow(win)));
+    }
+
+    function hideOverlayChrome(win) {
+        if (!win || win.deleted) {
+            return;
+        }
+        try {
+            win.skipTaskbar = true;
+            win.skipSwitcher = true;
+            win.skipPager = true;
+        } catch (_err) {
+            // Internal windows may expose read-only taskbar/switcher flags.
+        }
+    }
+
     function trackWindow(win, emitCreated) {
         const lifetime = root.lifetime;
-        if (!lifetime.live || !win || !win.internalId || win.internalWindow) {
+        if (!lifetime.live || !win || !win.internalId) {
+            return;
+        }
+        if (root.isInternalOverlay(win)) {
+            if (root.isModalOverlayWindow(win)) {
+                root.modalOverlayWindow = win;
+                root.hideOverlayChrome(win);
+                if (modalOverlay.visible && root.pendingModalToken !== 0 && !win.deleted) {
+                    KWin.Workspace.activeWindow = win;
+                }
+            }
             return;
         }
         const id = String(win.internalId);
@@ -1037,12 +1076,26 @@ Item {
     }
 
     function openModalOverlay(token, bindings) {
-        root.preModalWindow = KWin.Workspace.activeWindow;
+        const active = KWin.Workspace.activeWindow;
+        if (!root.isInternalOverlay(active)) {
+            root.preModalWindow = active;
+        }
         root.modalBindings = Array.isArray(bindings) ? bindings : [];
         root.pendingModalToken = token;
         modalOverlay.visible = true;
+        modalOverlay.raise();
         modalOverlay.requestActivate();
-        modalFocusTimer.restart();
+        if (root.modalOverlayWindow && !root.modalOverlayWindow.deleted) {
+            KWin.Workspace.activeWindow = root.modalOverlayWindow;
+        }
+        if (modalOverlay.active && root.pendingModalToken !== 0) {
+            modalFocusTimer.stop();
+            const tok = root.pendingModalToken;
+            root.pendingModalToken = 0;
+            root.queueEvent({ type: "ModalAck", token: tok, ok: true });
+        } else if (root.pendingModalToken !== 0) {
+            modalFocusTimer.restart();
+        }
     }
 
     function closeModalOverlay() {
