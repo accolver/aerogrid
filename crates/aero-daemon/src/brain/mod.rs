@@ -494,6 +494,12 @@ struct MacPark {
     shrank: bool,
 }
 
+impl MacPark {
+    fn awaits_result(&self, tx_gen: u64, epoch: u64) -> bool {
+        self.pending && self.op.tx_gen == tx_gen && self.op.topology_epoch == epoch
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingGnomeHide {
     InFlight(u64),
@@ -630,6 +636,7 @@ pub struct DaemonBrain {
     experimental_minimize: bool,
     mac_parks: BTreeMap<PlatformWindowHandle, MacPark>,
     mac_geometry_generation: BTreeMap<PlatformWindowHandle, (u64, u64)>,
+    mac_lifetimes: BTreeMap<PlatformWindowHandle, aero_platform::backend::OneShotPermit>,
     /// Fired `[[on-window-detected]]` callback indices per window (for 500ms title-hydration gate).
     pub(super) fired_window_callbacks: BTreeMap<WindowId, BTreeSet<usize>>,
     /// Snapshot of handles observed when `SessionLocked` froze the world.
@@ -763,6 +770,7 @@ impl DaemonBrain {
             experimental_minimize: false,
             mac_parks: BTreeMap::new(),
             mac_geometry_generation: BTreeMap::new(),
+            mac_lifetimes: BTreeMap::new(),
             fired_window_callbacks: BTreeMap::new(),
             lock_frozen_handles: BTreeSet::new(),
             unlock_prune_deadline: None,
@@ -1844,6 +1852,11 @@ impl DaemonBrain {
                 self.x11_lifetimes.insert(info.handle, lifetime);
                 self.handle_window_created(*info, at);
             }
+            PlatformEvent::MacWindowCreated { info, lifetime, at } => {
+                self.advance_now(at);
+                self.mac_lifetimes.insert(info.handle, lifetime);
+                self.handle_window_created(*info, at);
+            }
             PlatformEvent::WindowCreated { info, at } => {
                 self.advance_now(at);
                 self.handle_window_created(info, at);
@@ -2361,6 +2374,7 @@ impl DaemonBrain {
         // un-minimized all hidden windows). Clear local hidden/dispatch/echo/bg caches AND reset
         // any stale `Manageability::Clamped` metadata on `WorldState` (`R2-H3`).
         self.mac_parks.clear();
+        self.mac_lifetimes.clear();
         self.hidden_handles.clear();
         self.pending_x11_hides.clear();
         self.x11_wal_retries.clear();
@@ -2740,6 +2754,7 @@ impl DaemonBrain {
         self.unmanageable_handles.remove(&handle);
         self.geometry_fsm.remove_handle(handle);
         self.mac_geometry_generation.remove(&handle);
+        self.mac_lifetimes.remove(&handle);
         if snapshot_prune {
             // Leave the recovery entry for the snapshot's serialized prune.
             self.forget_gnome_intent(handle);
@@ -3053,6 +3068,9 @@ impl DaemonBrain {
         }
         self.geometry_fsm.remap_handle(old_handle, new_handle);
         self.mac_geometry_generation.remove(&old_handle);
+        if let Some(lifetime) = self.mac_lifetimes.remove(&old_handle) {
+            self.mac_lifetimes.insert(new_handle, lifetime);
+        }
         self.mac_geometry_generation.remove(&new_handle);
         self.focus_fsm.remap_handle(old_handle, new_handle);
         if let Some(pid) = self.handle_last_plan_id.remove(&old_handle) {
@@ -4147,6 +4165,9 @@ impl DaemonBrain {
                 );
                 let _ = self.last_dispatched_rects.remove(&new_handle);
             }
+            ApplyOutcome::ParkUnconfirmed { handle, tx_gen } => {
+                self.park_unconfirmed(handle, tx_gen);
+            }
             ref other => self.reduce_geometry_outcome(other, at),
         }
     }
@@ -4203,6 +4224,19 @@ impl DaemonBrain {
             })
     }
 
+    // A refused move may have left a visible window. Stop carrying this
+    // attempt without releasing ownership or retrying it.
+    fn park_unconfirmed(&mut self, handle: PlatformWindowHandle, tx_gen: u64) {
+        if let Some(park) = self.mac_parks.get_mut(&handle) {
+            if park.awaits_result(tx_gen, self.topology_epoch)
+                && park.op.method == HideMethod::CornerPark
+                && park.op.resize_park.is_none()
+            {
+                park.pending = false;
+            }
+        }
+    }
+
     fn reduce_geometry_outcome(&mut self, other: &ApplyOutcome, at: SimInstant) {
         if let ApplyOutcome::Hidden { handle, tx_gen } = *other {
             self.renew_gnome_restore(handle, tx_gen);
@@ -4224,10 +4258,7 @@ impl DaemonBrain {
                 self.gnome_retries.deadlines.remove(handle);
             }
             if let Some(park) = self.mac_parks.get_mut(handle) {
-                if park.op.tx_gen != *tx_gen
-                    || park.op.topology_epoch != self.topology_epoch
-                    || !park.pending
-                {
+                if !park.awaits_result(*tx_gen, self.topology_epoch) {
                     return;
                 }
                 park.pending = false;
@@ -6072,6 +6103,7 @@ impl DaemonBrain {
                 tx_gen,
                 topology_epoch: self.topology_epoch,
                 method: HideMethod::X11Unmap,
+                corner_attempt: None,
                 resize_park: None,
                 park_position: None,
                 restore_rect,
@@ -6523,6 +6555,20 @@ impl DaemonBrain {
                     topology_epoch: self.topology_epoch,
                     method: hide_method,
                     park_position: park_pos,
+                    corner_attempt: self
+                        .mac_lifetimes
+                        .get(&handle)
+                        .filter(|_| {
+                            hide_method == HideMethod::CornerPark
+                                && park_size.is_none()
+                                && self.world.monitors().len() > 1
+                        })
+                        .map(|lifetime| aero_platform::backend::CornerAttempt {
+                            pid: win_pid,
+                            process_start_time: win_process_start_time,
+                            lifetime: lifetime.clone(),
+                            write: aero_platform::backend::OneShotPermit::default(),
+                        }),
                     resize_park: park_size.map(|size| aero_platform::backend::ResizePark {
                         size,
                         pid: win_pid,
@@ -6565,7 +6611,15 @@ impl DaemonBrain {
                         && p.op.resize_park.map(|r| r.size) == park_size
                     {
                         if p.pending {
-                            diff.carry_hides.push((op, entry));
+                            // A carry changes the generation, not the write budget
+                            // or the identity that authorized the original park.
+                            diff.carry_hides.push((
+                                WindowHideOp {
+                                    corner_attempt: p.op.corner_attempt.clone(),
+                                    ..op
+                                },
+                                entry,
+                            ));
                         }
                         continue;
                     }
@@ -7197,6 +7251,7 @@ const fn outcome_handle(outcome: &ApplyOutcome) -> Option<PlatformWindowHandle> 
         ApplyOutcome::Applied { handle, .. }
         | ApplyOutcome::Clamped { handle, .. }
         | ApplyOutcome::ParkSizeChanged { handle, .. }
+        | ApplyOutcome::ParkUnconfirmed { handle, .. }
         | ApplyOutcome::Hidden { handle, .. }
         | ApplyOutcome::DroppedStaleEpoch { handle, .. }
         | ApplyOutcome::WindowGone { handle, .. }

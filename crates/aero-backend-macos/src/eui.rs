@@ -604,6 +604,7 @@ mod tests {
             topology_epoch: 1,
             method: aero_platform::HideMethod::CornerPark,
             park_position: Some(Point::new(target.x, target.y)),
+            corner_attempt: None,
             resize_park: Some(aero_platform::backend::ResizePark {
                 size: Size::new(1200, 800),
                 pid: 11,

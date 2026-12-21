@@ -535,6 +535,7 @@ fn detached_completion_is_independent_of_deadline_and_snapshot() {
             topology_epoch: 1,
             method: aero_platform::HideMethod::WaylandMinimize,
             park_position: None,
+            corner_attempt: None,
             resize_park: None,
             restore_rect: Rect::new(0, 0, 800, 600),
         }],

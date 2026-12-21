@@ -594,6 +594,7 @@ mod tests {
                 tx_gen: 1,
                 topology_epoch: 1,
                 method: HideMethod::CornerPark,
+                corner_attempt: None,
                 resize_park: None,
                 park_position: Some(Point { x: 1919, y: 1079 }),
                 restore_rect: r2,
