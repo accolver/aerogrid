@@ -1,6 +1,17 @@
-# macOS native validation · 2026-12-15
+# macOS native validation · 2026-12-22
 
 Track remaining work in the [macOS daily-driver checklist](MACOS_TODO.md).
+
+## Disposable login on ae54f55 · December 22
+
+The installed arm64 build on macOS 27.2.1 used one built-in display
+(1800 × 1169). This evidence predates v0.2.0 packaging.
+
+- [Everyday and recovery checks](https://github.com/accolver/aerogrid/issues/26#issuecomment-7937164659) passed 14/14 twice and 10/10 forced exits. Lifecycle, refused restore, partial replay and stalled unhide were exercised.
+- [Stress run](https://github.com/accolver/aerogrid/issues/65#issuecomment-7935494235) exercised 1,040 focus events and 20 reloads with clean exits.
+- [Sleep and wake](https://github.com/accolver/aerogrid/issues/18#issuecomment-7937269992) passed twice with fixture roles reversed. Frames and journal stayed identical. The unlock notification initially reported key=-1. The first automatic sample after wake and unlock matched focus without injecting a focus command.
+
+Manual Spaces switching and a second monitor remain unverified in this run.
 
 ## Compact menu and physical title-bar movement
 

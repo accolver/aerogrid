@@ -9,13 +9,12 @@ checkout as `builder`, then starts a fresh offline container to run
 package and checks ten paths, modes, both binary identities and versions,
 ELF dependencies and eight static assets against source. Debian also checks
 the generated `postinst` for opt-in service activation without executing it.
-Nothing is installed on the runner or published.
-
-This uses local source archives: no `v0.5.0` tag was available. Package
-recipes target 0.5.0 while the workspace reports 0.1.0. Release version
-alignment, a real Arch source checksum (currently `SKIP`), signed downloads,
-arm64 and desktop activation remain outside this smoke test. Distro images
-are digest-pinned; package managers install tools from current distro repos.
+Manual dispatch retains each inspected package and its SHA-256 for seven
+days as a workflow artifact. PR jobs do not upload packages. Neither path
+installs or publishes them. The vendored checkout is a local snapshot.
+Public distribution still requires the original tag archive, Arch checksum,
+signatures and desktop activation tests. These jobs cover amd64 only.
+Distro images are digest-pinned. Package managers use current distro repos.
 
 ## Release-only preflight (#201)
 

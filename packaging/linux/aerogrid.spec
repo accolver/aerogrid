@@ -1,5 +1,5 @@
 Name:           aerogrid
-Version:        0.5.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Cross-platform Rust tiling window manager mimicking AeroSpace
 

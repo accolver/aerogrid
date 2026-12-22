@@ -72,12 +72,11 @@ cargo build --locked --release --target x86_64-apple-darwin  --bin aerospaced --
 
 cargo xtask bundle-macos \
   --release \
-  --version 0.3.0 \
   --universal target/aarch64-apple-darwin/release target/x86_64-apple-darwin/release \
   --identity "Developer ID Application: <Org> (<TeamID>)" \
   --notarize "<keychain-profile>" \
   --dmg \
-  --cask-out packaging/homebrew/aerogrid.rb
+  --cask-out target/release/aerogrid.rb
 ```
 
 ## Everyday workspace and layout checks

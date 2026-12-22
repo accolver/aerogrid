@@ -1,10 +1,14 @@
 # AeroGrid (`aerogrid`)
 
+[Install AeroGrid on Mac or Linux](INSTALL.md) · [v0.2.0 prerelease notes](RELEASE_NOTES.md)
+
+The roadmap numbers below describe engineering milestones. Published downloads use the workspace release version.
+
 > **Status:** Implemented through `v0.5.0` Linux Wayland. Current focus: [Linux desktop validation](./tests/e2e/linux-wayland/README.md) and [macOS recovery testing](./tests/e2e/macos/README.md). Windows Alpha is paused after the offline Win32 classifier. See [TDD.md](./TDD.md) for release gates.
 
 **AeroGrid** (`github.com/accolver/aerogrid`) is a single-repository, cross-platform, i3-inspired tiling window manager written in **Rust** that brings the exact tree paradigm, modal keybindings, CLI/IPC workflow, and drop-in `~/.aerospace.toml` configuration of [`nikitabobko/AeroSpace`](https://github.com/nikitabobko/AeroSpace) to **macOS, Linux (X11 & Wayland), and Windows**.
 
-> **Quick Start (macOS & Linux):**
+> **Build from source (macOS & Linux):**
 > ```bash
 > git clone https://github.com/accolver/aerogrid.git && cd aerogrid
 > cargo xtask check                                    # fmt, clippy (-D warnings), DAG/SAST, full tests
