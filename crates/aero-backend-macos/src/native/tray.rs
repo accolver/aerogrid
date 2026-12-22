@@ -38,6 +38,8 @@ use objc2_foundation::{
     NSObjectProtocol, NSRange, NSString, ns_string,
 };
 
+mod grid;
+
 use crate::audio_math::{tray_label, validate_tcc_reset_bundle};
 use crate::native::ffi::configure_child_default_signals;
 
@@ -457,11 +459,8 @@ impl TrayMenuTarget {
         let occupied = &state.mac.by_workspace;
         let n = occupied.values().map(Vec::len).max().unwrap_or_default();
         let column = (f64::from(u32::try_from(n).unwrap_or(6)) * 40. + 80.).max(205.);
-        for (idx, ws) in state.workspaces.iter().enumerate() {
-            if idx == occupied.len() && idx > 0 {
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
-                Self::add_disabled_label(mtm, menu, "Empty workspaces");
-            }
+        let (filled, empty) = grid::partition(state);
+        for ws in filled {
             let is_cur = ws == &state.active_workspace;
             let item = self.add_action_item(
                 mtm,
@@ -483,6 +482,10 @@ impl TrayMenuTarget {
                     .join(", ");
                 item.setToolTip(Some(&NSString::from_str(&summary)));
             }
+        }
+
+        if !empty.is_empty() {
+            self.add_empty_workspaces(mtm, menu, &empty, &state.active_workspace, interactive);
         }
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -511,7 +514,7 @@ impl TrayMenuTarget {
         );
         for (title, action) in [
             ("Edit Config…", sel!(onEditConfig:)),
-            ("Open in EDITOR", sel!(onExternalEditor:)),
+            ("Open in Editor", sel!(onExternalEditor:)),
         ] {
             self.add_action_item(
                 mtm,

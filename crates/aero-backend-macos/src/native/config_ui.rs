@@ -57,7 +57,7 @@ pub fn preferences(path: &str, p: &Preferences, original: &Preferences) -> Choic
         mtm,
         "AeroGrid settings",
         path,
-        &["Save & Reload", "Cancel", "Edit TOML…", "Open in EDITOR"],
+        &["Save & Reload", "Cancel", "Edit TOML…", "Open in Editor"],
     );
     let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., 392., 206.));
     let label = |title: &str, y| {

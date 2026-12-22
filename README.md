@@ -95,11 +95,11 @@ On first launch, AeroGrid opens System Settings and slides a small panel into pl
 
 ### macOS menu bar
 
-The menu bar shows one workspace per display from left to right, for example 1 | **2** | A. Bold text marks the focused display. Switching workspaces changes the corresponding label. Click the text to switch workspaces. Occupied workspaces appear first. Icons show which apps have windows there, with a number for multiple windows from the same app. Hover for names and counts. Empty workspaces stay available below the divider.
+The menu bar shows one workspace per display from left to right, for example 1 | **2** | A. Bold text marks the focused display. Switching workspaces changes the corresponding label. Click the text to switch workspaces. Occupied workspaces appear first. Icons show which apps have windows there, with a number for multiple windows from the same app. Hover for names and counts. Empty workspaces appear five per row below the divider. Use the Empty workspaces submenu for keyboard navigation or to see full names.
 
 **Edit Config…** opens the active file. Change the layout for new workspaces, split direction, accordion padding, login and automatic reload, or choose **Edit TOML…** for all settings. **Save & Reload** validates the file before writing. If the file changed on disk, reopen it. With embedded defaults, the first save or external edit creates `~/.aerospace.toml`.
 
-**Open in EDITOR** is available in both the dropdown and settings form. It launches a private `.command` in the default terminal handler, using AeroGrid’s inherited `$EDITOR`, then interactive zsh’s `$EDITOR`, then `/usr/bin/vi`. Quoted arguments are supported. After an external edit, choose **Reload Config** if automatic reload is off.
+**Open in Editor** is available in both the dropdown and settings form. It launches a private `.command` in the default terminal handler, using AeroGrid’s inherited `$EDITOR`, then interactive zsh’s `$EDITOR`, then `/usr/bin/vi`. Quoted arguments are supported. After an external edit, choose **Reload Config** if automatic reload is off.
 
 On macOS, `move left|down|up|right` moves a floating window by 50 points up to the work area edge. Tiled windows keep their usual tree movement. A first switch to floating limits each dimension to 80% of the work area. Later toggles reuse the last floating frame.
 
