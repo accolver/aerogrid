@@ -9,6 +9,7 @@ pub mod driver;
 pub mod ffi;
 pub mod hud;
 pub mod login_item;
+mod onboarding;
 mod repeat;
 pub mod secure_input;
 pub mod tray;
@@ -25,6 +26,7 @@ pub use ax::{
 };
 pub use driver::LiveMacOsDriver;
 pub use ffi::{configure_child_default_signals, process_start_time_us, spawn_macos_watchdog_child};
+pub use onboarding::request_startup_access;
 
 /// Queries whether macOS Secure Event Input is currently active (`TDD.md §7.3.4`).
 #[must_use]

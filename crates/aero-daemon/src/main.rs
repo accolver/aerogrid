@@ -2414,7 +2414,7 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
     use std::time::{Duration, Instant};
 
     use aero_backend_macos::native::{
-        MacOsRuntimeStart, MacOsShutdownHooks, is_accessibility_trusted, run_macos_main_loop,
+        MacOsRuntimeStart, MacOsShutdownHooks, request_startup_access, run_macos_main_loop,
     };
     use aero_classify::macos::MacosHiddenAppPolicy;
     use aero_config::TargetProfile;
@@ -2439,10 +2439,10 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
         Err(code) => return code,
     };
 
-    if !is_accessibility_trusted(!flags.no_ax_prompt) {
+    if !request_startup_access(!flags.no_ax_prompt) {
         eprintln!(
             "ERROR: macOS Accessibility permission (kTCCServiceAccessibility) is required. \
-             Grant Accessibility access to AeroSpaceRS.app in System Settings -> Privacy & Security -> Accessibility \
+             Grant Accessibility access to AeroGrid in System Settings -> Privacy & Security -> Accessibility \
              (or pass --mock-backend for headless testing)."
         );
         return 2;

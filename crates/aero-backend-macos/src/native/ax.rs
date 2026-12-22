@@ -728,6 +728,46 @@ fn window_layers(opts: CGWindowListOption) -> Option<Vec<(u32, i32)>> {
     Some(out)
 }
 
+/// One startup-only snapshot of the Settings window, in Quartz points.
+pub(super) fn settings_bounds(pid: i32) -> Option<objc2_core_foundation::CGRect> {
+    use objc2_core_graphics::{
+        CGRectMakeWithDictionaryRepresentation, kCGWindowBounds, kCGWindowOwnerPID,
+    };
+    let windows = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        kCGNullWindowID,
+    )?;
+    for i in 0..windows.count() {
+        // SAFETY: On the startup main thread, the retained immutable snapshot owns
+        // all indexed dictionaries and values. Static CG keys, checked CF types,
+        // no callbacks, and a stack output used only on successful conversion.
+        unsafe {
+            let item = windows.value_at_index(i).cast::<CFType>().as_ref()?;
+            let dict = item.downcast_ref::<CFDictionary>()?;
+            if cf_dict_get_i64(dict, std::ptr::from_ref(kCGWindowOwnerPID).cast())
+                != Some(i64::from(pid))
+                || cf_dict_get_i64(dict, std::ptr::from_ref(kCGWindowLayer).cast()) != Some(0)
+            {
+                continue;
+            }
+            let bounds = dict
+                .value(std::ptr::from_ref(kCGWindowBounds).cast())
+                .cast::<CFType>()
+                .as_ref()?;
+            let mut rect = objc2_core_foundation::CGRect::default();
+            if CGRectMakeWithDictionaryRepresentation(
+                bounds.downcast_ref::<CFDictionary>(),
+                &raw mut rect,
+            ) && rect.size.width >= 480.0
+                && rect.size.height >= 320.0
+            {
+                return Some(rect);
+            }
+        }
+    }
+    None
+}
+
 fn cf_dict_get_i64(dict: &CFDictionary, key: *const c_void) -> Option<i64> {
     // SAFETY: `dict` is valid; `key` is a static `CFString` pointer.
     let val_ptr = unsafe { dict.value(key) };

@@ -89,6 +89,10 @@ flowchart TB
 
 ---
 
+### macOS Accessibility setup
+
+On first launch, AeroGrid opens System Settings and slides a small panel into place. Drag the app from the panel into the Accessibility list, then turn it on. If it’s already listed, just turn it on. You can also use **+** to choose the installed bundle (`AeroGrid.app` or the default build name `AeroSpaceRS.app`). AeroGrid starts managing windows once macOS confirms access. Close the panel to cancel. With Reduce Motion enabled, the panel appears without sliding.
+
 ### macOS menu bar
 
 The menu bar shows one workspace per display from left to right, for example 1 | **2** | A. Bold text marks the focused display. Switching workspaces changes the corresponding label. Click the text for the existing menu.
