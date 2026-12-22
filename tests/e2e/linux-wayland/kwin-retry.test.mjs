@@ -956,7 +956,8 @@ function fixture() {
         disconnectRestoreTimer: {start() { this.running = true; }, stop() { this.running = false; }},
         modalFocusTimer: {stop() {}}, modalOverlay: {visible: true}};
     for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'recoveryFence', 'verifiedRelease', 'handlePollEnvelope', 'executeCommand',
-        'applyShowMove', 'crossOutputStage', 'outputForFrame', 'queueEvent', 'affectsGrab', 'pollFailed']) {
+        'applyShowMove', 'crossOutputStage', 'outputForFrame', 'queueEvent', 'affectsGrab', 'pollFailed',
+        'isInternalOverlay', 'isModalOverlayWindow']) {
         const source = qml.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n    \\}`))[0];
         root[name] = runInNewContext(`(${source})`, context);
     }
@@ -981,7 +982,7 @@ for (const setter of ['setMaximize', 'desktops', 'tile', 'frameGeometry']) {
         a.moveable = a.resizeable = true;
         a.setMaximize = setter === 'setMaximize' ? interrupt : () => assert.equal(a.minimized, false);
         if (setter === 'desktops' || setter === 'tile') {
-            Object.defineProperty(a, setter, {set: interrupt});
+            Object.defineProperty(a, setter, {get: () => setter === 'tile' ? {} : [], set: interrupt});
         }
         Object.defineProperty(a, 'frameGeometry', {
             get: () => frame,
@@ -2184,6 +2185,7 @@ test('KWin staging handles deferred commits, setter refusal and throwing setters
         const b = fx.managed('b', {x: 20, y: 20, width: 300, height: 300});
         const bTarget = {x: 40, y: 40, width: 320, height: 320};
         fx.move([{internal_id: 'a', tx_gen: 2, target_rect: F_RED}]);
+        if (where === 'tile') a.tile = 'left'; // The setup move can detach the original tile.
         fx.resetTrace(a, b);
         if (where === 'desktops') a.onDesktops = () => { throw Error('desk-throw'); };
         else if (where === 'tile') a.onTile = () => { throw Error('tile-throw'); };
@@ -2251,6 +2253,7 @@ test('KWin same-generation nested show and hide invalidate outer attempts withou
             if (boundary === 'restore' || boundary === 'skipTaskbar') {
                 fx.root.executeCommand({type: 'HideAndFocus', hides: [{internal_id: 'a', tx_gen: initialGen || 1}]});
             }
+            if (boundary === 'tile') a.tile = 'left'; // The setup move can detach the original tile.
             fx.resetTrace(a);
             a.syncSignal = true;
             let fired = false;
@@ -2297,6 +2300,7 @@ test('KWin same-generation nested show and hide invalidate outer attempts withou
         } else {
             fx.move([{internal_id: 'a', tx_gen: 5, target_rect: F_RED}]);
         }
+        if (boundary === 'tile') a.tile = 'left'; // The setup move can detach the original tile.
         fx.resetTrace(a);
         let fired = false;
         const inject = () => {
