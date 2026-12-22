@@ -97,6 +97,8 @@ On first launch, AeroGrid opens System Settings and slides a small panel into pl
 
 The menu bar shows one workspace per display from left to right, for example 1 | **2** | A. Bold text marks the focused display. Switching workspaces changes the corresponding label. Click the text for the existing menu.
 
+On macOS, `move left|down|up|right` moves a floating window by 50 points up to the work area edge. Tiled windows keep their usual tree movement. A first switch to floating limits each dimension to 80% of the work area. Later toggles reuse the last floating frame.
+
 ### Plasma tray actions
 
 Reinstall the matching KWin bridge with `aerospace install-bridge kde` and reload it before upgrading a running session. Older bridges can report success when a window stays minimized. Tray actions require the current same-user `org.kde.plasmashell` D-Bus owner. Other panels can display the menu but cannot activate it. This trusts ownership of the session role, including a replacement owner, rather than verifying the executable. In read-only mode, only Quit is available; it leaves windows and the recovery journal alone.

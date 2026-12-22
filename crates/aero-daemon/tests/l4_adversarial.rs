@@ -17199,3 +17199,138 @@ fn kde_stale_gone_and_focus_reconciliation_do_not_restart_moves() {
         Some(first.handle)
     );
 }
+
+const SERVICE_FLOAT_CONFIG: &str = "config-version = 2
+[mode.main.binding]
+alt-shift-semicolon = 'mode service'
+alt-shift-h = 'move left'
+alt-shift-j = 'move down'
+alt-shift-k = 'move up'
+alt-shift-l = 'move right'
+[mode.service.binding]
+f = ['layout floating tiling', 'mode main']";
+
+fn press_main_key(h: &mut L4Harness, key: &str, registration: Option<CommandToken>) {
+    let parsed = parse_config_str(SERVICE_FLOAT_CONFIG, &ParseOptions::default());
+    let id = parsed
+        .active_config()
+        .keymaps
+        .iter()
+        .find(|m| m.mode == "main")
+        .and_then(|m| m.bindings.iter().find(|b| b.logical_key.0 == key))
+        .unwrap_or_else(|| panic!("no binding for {key}"))
+        .id;
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::MacHotkeyPressed {
+            binding_id: id,
+            mode: "main".into(),
+            registration,
+            at,
+        });
+    h.brain.drain_all(at);
+}
+
+fn mac_service_float() -> L4Harness {
+    let mut h = L4Harness::new(SERVICE_FLOAT_CONFIG, TargetProfile::MacOs, false);
+    h.spawn_window(1, 111, "Source");
+    h.run_ipc_sync(&["focus", "--window-id", "1"]);
+    press_main_key(&mut h, "semicolon", None);
+    let service = mac_registration(&h, "service");
+    mac_ack(&mut h, service, "service");
+    h.brain.drain_all(h.clock.now());
+    h.brain
+        .push_platform_event(mac_press("service", Some(service), h.clock.advance_ms(1)));
+    h.brain.drain_all(h.clock.now());
+    let main = mac_registration(&h, "main");
+    mac_ack(&mut h, main, "main");
+    h.brain.drain_all(h.clock.now());
+    assert_eq!(
+        h.run_ipc_sync(&["list-modes", "--current"]).stdout.trim(),
+        "main"
+    );
+    h
+}
+
+fn mac_float_frame(h: &L4Harness) -> Rect {
+    let world = h.brain.world();
+    world.assert_invariants(true, true);
+    let w = world
+        .global_focus()
+        .window
+        .unwrap_or_else(|| panic!("focus lost"));
+    assert_eq!(
+        world.windows()[w].platform_handle(),
+        Some(PlatformWindowHandle(1))
+    );
+    assert!(matches!(
+        world.windows()[w].placement(),
+        aero_core::WindowPlacement::Floating { .. }
+    ));
+    world.windows()[w]
+        .floating_rect
+        .unwrap_or_else(|| panic!("missing frame"))
+}
+
+#[test]
+fn mac_service_float_keyboard_movement() {
+    let mut h = mac_service_float();
+    let mut frame = mac_float_frame(&h);
+    let main = mac_registration(&h, "main");
+    for (key, dx, dy) in [("h", -50, 0), ("j", 0, 50), ("k", 0, -50), ("l", 50, 0)] {
+        press_main_key(&mut h, key, Some(main));
+        frame.x += dx;
+        frame.y += dy;
+        assert_eq!(mac_float_frame(&h), frame);
+        let op = h
+            .backend
+            .dispatches()
+            .into_iter()
+            .rev()
+            .find_map(|dispatch| match dispatch {
+                MockDispatch::ShowAndMove { ops, .. } => ops
+                    .into_iter()
+                    .find(|op| op.handle == PlatformWindowHandle(1)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("move missing from backend"));
+        assert!(op.is_floating);
+        assert_eq!(op.target_rect, frame);
+    }
+}
+
+#[test]
+fn mac_service_float_release_only_drag_is_remembered() {
+    let mut h = mac_service_float();
+    let start = mac_float_frame(&h);
+    let mut end = start;
+    end.x += 61;
+    end.y += 44;
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::LeftMouseDown {
+        point: Point::new(start.x + 36, start.y + 9),
+        alt: false,
+        at,
+    });
+    h.brain.drain_all(at);
+    let at = h.clock.advance_ms(12);
+    h.brain.push_platform_event(PlatformEvent::LeftMouseUp {
+        point: Point::new(end.x + 36, end.y + 9),
+        at,
+    });
+    h.brain.drain_all(at);
+    let at = h.clock.advance_ms(12);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowGeometryObserved {
+            handle: PlatformWindowHandle(1),
+            rect: end,
+            left_mouse_down: false,
+            at,
+        });
+    h.brain.drain_all(at);
+    assert_eq!(mac_float_frame(&h), end);
+    for mode in ["tiling", "floating"] {
+        assert_eq!(h.run_ipc_sync(&["layout", mode]).exit_code, 0);
+    }
+    assert_eq!(mac_float_frame(&h), end);
+}

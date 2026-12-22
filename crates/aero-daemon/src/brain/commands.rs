@@ -348,6 +348,50 @@ impl DaemonBrain {
         ) {
             return fail_outcome(err);
         }
+        if self.profile == aero_config::TargetProfile::MacOs {
+            let win = &self.world.windows()[wk];
+            if let WindowPlacement::Floating { workspace } = win.placement() {
+                let area = self.world.monitors()[self.world.workspaces()[workspace].monitor()]
+                    .info
+                    .work_area;
+                let mut frame = win.floating_rect.unwrap_or(win.last_restore_rect);
+                let old = frame;
+                let shift = |pos: i32, delta: i32, min: i32, max: i32| {
+                    pos.saturating_add(delta).clamp(min, max.max(min))
+                };
+                match direction {
+                    DirectionArg::Left | DirectionArg::Right => {
+                        frame.x = shift(
+                            frame.x,
+                            if direction == DirectionArg::Left {
+                                -50
+                            } else {
+                                50
+                            },
+                            area.x,
+                            area.right().saturating_sub(frame.width),
+                        );
+                    }
+                    DirectionArg::Up | DirectionArg::Down => {
+                        frame.y = shift(
+                            frame.y,
+                            if direction == DirectionArg::Up {
+                                -50
+                            } else {
+                                50
+                            },
+                            area.y,
+                            area.bottom().saturating_sub(frame.height),
+                        );
+                    }
+                }
+                if old == frame && boundaries_action == MoveBoundariesActionArg::Fail {
+                    return fail_outcome("Reached the workspace edge");
+                }
+                self.world.set_window_floating_rect(wk, frame);
+                return ok_outcome(String::new());
+            }
+        }
         let opts = MoveOptions {
             boundaries: match boundaries {
                 FocusBoundariesArg::Workspace => MoveBoundaries::Workspace,
@@ -514,6 +558,15 @@ impl DaemonBrain {
         let target_win = if root { None } else { resolved.window };
 
         self.clear_all_clamped_windows();
+        let detaching = target_win.filter(|&wk| {
+            self.profile == aero_config::TargetProfile::MacOs
+                && matches!(
+                    self.world.windows()[wk].placement(),
+                    WindowPlacement::Tiling { .. }
+                )
+        });
+        let first_float =
+            detaching.is_some_and(|wk| self.world.windows()[wk].floating_rect.is_none());
         let mapped = map_layout_targets(toggle_between);
         let res = self
             .world
@@ -525,6 +578,28 @@ impl DaemonBrain {
                     WindowPlacement::Floating { .. }
                 )
             {
+                if detaching.is_some() {
+                    let _ = self.world.cmd_fullscreen_on(wk, ToggleMode::Off, false);
+                    if first_float {
+                        let area = self.world.monitors()
+                            [self.world.workspaces()[target_ws].monitor()]
+                        .info
+                        .work_area;
+                        if let Some(mut frame) = self.world.windows()[wk].floating_rect {
+                            // Leave a draggable margin on axes previously filled by the tile.
+                            let adjust = |pos: &mut i32, size: &mut i32, span: i32| {
+                                let limit = (span - span / 5).max(1);
+                                if *size > limit {
+                                    *pos = pos.saturating_add((*size - limit) / 2);
+                                    *size = limit;
+                                }
+                            };
+                            adjust(&mut frame.x, &mut frame.width, area.width);
+                            adjust(&mut frame.y, &mut frame.height, area.height);
+                            self.world.set_window_floating_rect(wk, frame);
+                        }
+                    }
+                }
                 if let Some(h) = self.world.windows()[wk].platform_handle() {
                     self.geometry_fsm.on_transition_to_floating(h);
                 }

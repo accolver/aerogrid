@@ -3586,9 +3586,11 @@ impl DaemonBrain {
         let start = self
             .geometry_fsm
             .clamped_observed_rect(handle)
-            .or(win.last_physical_rect)?;
+            .or_else(|| match win.placement() {
+                WindowPlacement::Floating { .. } => win.floating_rect,
+                _ => win.last_physical_rect,
+            })?;
         (self.can_drag(window)
-            && matches!(win.placement(), WindowPlacement::Tiling { .. })
             && start.contains_point(press)
             && !self.hidden_handles.contains(&handle))
         .then_some(MacMove {
