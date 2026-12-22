@@ -1210,6 +1210,53 @@ impl DaemonBrain {
         self.backend.set_login_item_async(token, desired);
     }
 
+    fn mac_tray_details(&self) -> aero_platform::backend::MacTrayDetails {
+        use aero_platform::backend::{MacTrayDetails, TrayApp};
+        let mut details = MacTrayDetails {
+            config_path: self.config_path.clone(),
+            explicit: self.explicit_config_path.is_some(),
+            native_tabs: self.config.experimental_native_tabs,
+            ..Default::default()
+        };
+        let mut groups = BTreeMap::new();
+        for (key, win) in self.world.windows() {
+            if !win.is_alive() {
+                continue;
+            }
+            let Some(ws) = self.world.window_workspace(key) else {
+                continue;
+            };
+            let name = self.world.workspaces()[ws].name.as_str();
+            let fallback = if win.app_id.is_empty() {
+                win.app_name.as_str()
+            } else {
+                ""
+            };
+            let pid = if win.app_id.is_empty() && fallback.is_empty() {
+                win.pid
+            } else {
+                0
+            };
+            let entry = groups
+                .entry((name, win.app_id.as_str(), fallback, pid))
+                .or_insert_with(|| TrayApp {
+                    id: win.app_id.clone(),
+                    name: win.app_name.clone(),
+                    pid: win.pid,
+                    count: 0,
+                });
+            entry.count += 1;
+        }
+        for ((ws, _, _, _), app) in groups {
+            details
+                .by_workspace
+                .entry(ws.to_owned())
+                .or_default()
+                .push(app);
+        }
+        details
+    }
+
     /// Pushes a coalesced, dirty-diffed [`TrayMenuState`] off-Brain (`TDD.md §6.1, §7.3.4`).
     pub(super) fn sync_tray_state(&mut self) {
         if !self
@@ -1246,7 +1293,15 @@ impl DaemonBrain {
                 }
             }
         }
+        let mac = if self.profile == TargetProfile::MacOs {
+            let mac = self.mac_tray_details();
+            workspaces.sort_by_key(|name| !mac.by_workspace.contains_key(name));
+            mac
+        } else {
+            aero_platform::backend::MacTrayDetails::default()
+        };
         let next = TrayMenuState {
+            mac,
             visible_workspaces,
             active_workspace,
             active_mode: self.active_mode.clone(),

@@ -2653,7 +2653,14 @@ const fn default_host_profile() -> aero_config::TargetProfile {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod mac_config;
+
 fn main() -> StdExitCode {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mac-config-editor")) {
+        return StdExitCode::from(mac_config::run());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     StdExitCode::from(run_args(&args))
 }

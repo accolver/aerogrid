@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! macOS text-only `NSStatusBar` menubar tray, lazy `NSMenuDelegate`, and safe post-restore
+//! macOS `NSStatusBar` menubar tray, lazy `NSMenuDelegate`, and safe post-restore
 //! allowlisted `/usr/bin/tccutil reset Accessibility` flow (`TDD.md §7.3.4`, `C2`, `C3`).
 //!
 //! Hard invariants enforced here:
@@ -19,19 +19,23 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use aero_platform::backend::TrayApp;
 use aero_platform::{TrayAction, TrayMenuState};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSControlStateValueOff,
-    NSControlStateValueOn, NSFont, NSFontAttributeName, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication,
+    NSAttributedStringAttachmentConveniences, NSControlStateValueOff, NSControlStateValueOn,
+    NSFont, NSFontAttributeName, NSMenu, NSMenuDelegate, NSMenuItem, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSRunningApplication, NSStatusBar, NSStatusItem,
+    NSTextAlignment, NSTextAttachment, NSTextTab, NSVariableStatusItemLength,
 };
 
 use objc2_foundation::{
-    NSBundle, NSMutableAttributedString, NSObject, NSObjectProtocol, NSRange, NSString, ns_string,
+    NSArray, NSAttributedString, NSBundle, NSDictionary, NSMutableAttributedString, NSObject,
+    NSObjectProtocol, NSRange, NSString, ns_string,
 };
 
 use crate::audio_math::{tray_label, validate_tcc_reset_bundle};
@@ -45,11 +49,103 @@ pub(crate) type RequestTccResetShutdownFn = Arc<dyn Fn(String) + Send + Sync>;
 /// Callback forwarding non-blocking [`TrayAction`]s to `MacOsEngine`.
 pub(crate) type TrayActionSinkFn = Arc<dyn Fn(TrayAction) + Send + Sync>;
 
+fn workspace_title(
+    name: &str,
+    apps: &[TrayApp],
+    column: f64,
+) -> Retained<NSMutableAttributedString> {
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    let title = NSMutableAttributedString::initWithString(
+        NSMutableAttributedString::alloc(),
+        &NSString::from_str(&format!("  {name}\t")),
+    );
+    let text = |s: &str| {
+        NSAttributedString::initWithString(NSAttributedString::alloc(), &NSString::from_str(s))
+    };
+    for (index, app) in apps.iter().enumerate() {
+        if index > 0 {
+            title.appendAttributedString(&text("  "));
+        }
+        let icon = i32::try_from(app.pid)
+            .ok()
+            .and_then(NSRunningApplication::runningApplicationWithProcessIdentifier)
+            .filter(|running| {
+                !app.id.is_empty()
+                    && running
+                        .bundleIdentifier()
+                        .is_some_and(|id| id.to_string() == app.id)
+            })
+            .and_then(|running| running.icon());
+        if let Some(icon) = icon {
+            let attachment = NSTextAttachment::new();
+            attachment.setImage(Some(&icon));
+            attachment.setBounds(CGRect::new(CGPoint::new(0., -4.), CGSize::new(18., 18.)));
+            title.appendAttributedString(&NSAttributedString::attributedStringWithAttachment(
+                &attachment,
+            ));
+        } else {
+            title.appendAttributedString(&text(&app_label(app)));
+        }
+        if app.count > 1 {
+            title.appendAttributedString(&text(&format!(" {}", app.count)));
+        }
+    }
+    let style = NSMutableParagraphStyle::new();
+    // SAFETY: Main-thread AppKit, empty options are valid for a right tab.
+    // The style retains the stop and the title copies the paragraph style.
+    unsafe {
+        let tab = NSTextTab::initWithTextAlignment_location_options(
+            NSTextTab::alloc(),
+            NSTextAlignment::Right,
+            column,
+            &NSDictionary::new(),
+        );
+        style.setTabStops(Some(&NSArray::from_slice(&[&*tab])));
+        title.addAttribute_value_range(
+            NSParagraphStyleAttributeName,
+            &style,
+            NSRange::new(0, title.length()),
+        );
+    }
+    title
+}
+
+fn app_label(app: &TrayApp) -> String {
+    if !app.name.is_empty() {
+        app.name.clone()
+    } else if !app.id.is_empty() {
+        app.id.clone()
+    } else {
+        format!("PID {}", app.pid)
+    }
+}
+
+fn initial_menu() -> TrayMenuState {
+    TrayMenuState {
+        enabled: true,
+        read_only: true,
+        active_mode: Some("main".to_owned()),
+        active_workspace: "1".to_owned(),
+        workspaces: vec!["1".to_owned()],
+        visible_workspaces: Vec::new(),
+        focused_monitor_id: None,
+        wal_warning: None,
+        login_item_warning: None,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn editor_is_locked_until_an_authoritative_snapshot_arrives() {
+    assert!(initial_menu().read_only);
+}
+
 struct TrayTargetIvars {
     state: RefCell<TrayMenuState>,
     secure_input_culprit: RefCell<Option<String>>,
     menu_is_open: Arc<AtomicBool>,
     tcc_modal_open: Arc<AtomicBool>,
+    editing: Arc<AtomicBool>,
     on_action: TrayActionSinkFn,
     on_tcc_reset_shutdown: RequestTccResetShutdownFn,
 }
@@ -97,6 +193,18 @@ define_class!(
     }
 
     impl TrayMenuTarget {
+        // SAFETY: AppKit dispatches the retained menu target on main. No borrowed state escapes.
+        #[unsafe(method(onEditConfig:))]
+        fn edit(&self, _sender: Option<&AnyObject>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.launch_editor(false)));
+        }
+
+        // SAFETY: Same main-thread target lifetime, with panic containment.
+        #[unsafe(method(onExternalEditor:))]
+        fn external(&self, _sender: Option<&AnyObject>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.launch_editor(true)));
+        }
+
         // SAFETY: `NSMenuItem` target-action ObjC selector on Main Thread; wrapped in `catch_unwind`.
         #[unsafe(method(onSelectWorkspace:))]
         fn on_select_workspace(&self, sender: Option<&NSMenuItem>) {
@@ -185,20 +293,11 @@ impl TrayMenuTarget {
         on_tcc_reset_shutdown: RequestTccResetShutdownFn,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TrayTargetIvars {
-            state: RefCell::new(TrayMenuState {
-                enabled: true,
-                read_only: false,
-                active_mode: Some("main".to_owned()),
-                active_workspace: "1".to_owned(),
-                workspaces: vec!["1".to_owned()],
-                visible_workspaces: Vec::new(),
-                focused_monitor_id: None,
-                wal_warning: None,
-                login_item_warning: None,
-            }),
+            state: RefCell::new(initial_menu()),
             secure_input_culprit: RefCell::new(None),
             menu_is_open,
             tcc_modal_open: Arc::new(AtomicBool::new(false)),
+            editing: Arc::new(AtomicBool::new(false)),
             on_action,
             on_tcc_reset_shutdown,
         });
@@ -206,7 +305,57 @@ impl TrayMenuTarget {
         unsafe { objc2::msg_send![super(this), init] }
     }
 
-    fn add_action_item(&self, mtm: MainThreadMarker, menu: &NSMenu, spec: MenuItemSpec<'_>) {
+    fn launch_editor(&self, external: bool) {
+        let ivars = self.ivars();
+        let state = ivars.state.borrow();
+        if !state.enabled || state.read_only || ivars.editing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let details = state.mac.clone();
+        drop(state);
+        let done = Arc::clone(&ivars.editing);
+        let sink = Arc::clone(&ivars.on_action);
+        let worker = std::thread::Builder::new()
+            .name("config-editor".into())
+            .spawn(move || {
+                let result = std::env::current_exe().and_then(|exe| {
+                    let mut cmd = Command::new(exe);
+                    cmd.arg("--mac-config-editor")
+                        .arg(if external { "external" } else { "form" })
+                        .arg(if details.explicit {
+                            "explicit"
+                        } else {
+                            "discover"
+                        })
+                        .arg(if details.native_tabs {
+                            "tabs"
+                        } else {
+                            "normal"
+                        })
+                        .arg(details.config_path.unwrap_or_default())
+                        .stdin(std::process::Stdio::null());
+                    configure_child_default_signals(&mut cmd);
+                    cmd.status()
+                });
+                done.store(false, Ordering::Release);
+                match result {
+                    Ok(status) if status.success() => sink(TrayAction::ReloadConfig),
+                    Ok(status) if status.code() == Some(1) => (),
+                    other => eprintln!("Config editor exited unexpectedly: {other:?}"),
+                }
+            });
+        if let Err(err) = worker {
+            ivars.editing.store(false, Ordering::Release);
+            eprintln!("Could not launch config editor: {err}");
+        }
+    }
+
+    fn add_action_item(
+        &self,
+        mtm: MainThreadMarker,
+        menu: &NSMenu,
+        spec: MenuItemSpec<'_>,
+    ) -> Retained<NSMenuItem> {
         let ns_title = NSString::from_str(spec.title);
         // SAFETY: Allocates & initializes an `NSMenuItem` on the Main Thread (`mtm`) with valid selector.
         let item = unsafe {
@@ -233,6 +382,7 @@ impl TrayMenuTarget {
             NSControlStateValueOff
         });
         menu.addItem(&item);
+        item
     }
 
     fn add_disabled_label(mtm: MainThreadMarker, menu: &NSMenu, title: &str) {
@@ -304,9 +454,16 @@ impl TrayMenuTarget {
         // 3. Workspaces list.
         Self::add_disabled_label(mtm, menu, &format!("Workspace: {}", state.active_workspace));
         let interactive = state.enabled && !state.read_only;
-        for ws in &state.workspaces {
+        let occupied = &state.mac.by_workspace;
+        let n = occupied.values().map(Vec::len).max().unwrap_or_default();
+        let column = (f64::from(u32::try_from(n).unwrap_or(6)) * 40. + 80.).max(205.);
+        for (idx, ws) in state.workspaces.iter().enumerate() {
+            if idx == occupied.len() && idx > 0 {
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                Self::add_disabled_label(mtm, menu, "Empty workspaces");
+            }
             let is_cur = ws == &state.active_workspace;
-            self.add_action_item(
+            let item = self.add_action_item(
                 mtm,
                 menu,
                 MenuItemSpec {
@@ -317,6 +474,15 @@ impl TrayMenuTarget {
                     represented: Some(ws),
                 },
             );
+            if let Some(apps) = occupied.get(ws) {
+                item.setAttributedTitle(Some(&workspace_title(ws, apps, column)));
+                let summary = apps
+                    .iter()
+                    .map(|a| format!("{} × {}", app_label(a), a.count))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                item.setToolTip(Some(&NSString::from_str(&summary)));
+            }
         }
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -343,6 +509,22 @@ impl TrayMenuTarget {
                 represented: None,
             },
         );
+        for (title, action) in [
+            ("Edit Config…", sel!(onEditConfig:)),
+            ("Open in EDITOR", sel!(onExternalEditor:)),
+        ] {
+            self.add_action_item(
+                mtm,
+                menu,
+                MenuItemSpec {
+                    title,
+                    action,
+                    enabled: interactive && !self.ivars().editing.load(Ordering::Acquire),
+                    checked: false,
+                    represented: None,
+                },
+            );
+        }
         self.add_action_item(
             mtm,
             menu,

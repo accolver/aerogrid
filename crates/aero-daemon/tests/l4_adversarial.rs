@@ -17334,3 +17334,38 @@ fn mac_service_float_release_only_drag_is_remembered() {
     }
     assert_eq!(mac_float_frame(&h), end);
 }
+
+#[test]
+fn mac_tray_groups_occupied_before_empty_and_counts_apps() {
+    let mut h = L4Harness::new(
+        "config-version = 2\npersistent-workspaces = ['1','E','Z']",
+        TargetProfile::MacOs,
+        false,
+    );
+    h.run_ipc_sync(&["workspace", "E"]);
+    h.spawn_window(1, 111, "First");
+    h.spawn_window(2, 111, "Second");
+    h.spawn_window(3, 222, "Third");
+    let read = |h: &L4Harness| {
+        h.backend
+            .last_tray_state()
+            .unwrap_or_else(|| panic!("tray"))
+    };
+    let state = read(&h);
+    assert_eq!(state.workspaces[0], "E");
+    let apps = &state.mac.by_workspace["E"];
+    assert_eq!(
+        apps.iter().map(|a| (a.pid, a.count)).collect::<Vec<_>>(),
+        [(111, 2), (222, 1)]
+    );
+    assert_eq!(
+        h.run_ipc_sync(&["move-node-to-workspace", "--window-id", "3", "Z"])
+            .exit_code,
+        0
+    );
+    let state = read(&h);
+    assert_eq!(&state.workspaces[..2], ["E", "Z"]);
+    assert_eq!(state.mac.by_workspace["E"].len(), 1);
+    assert_eq!(state.mac.by_workspace["Z"][0].pid, 222);
+    assert!(!state.mac.by_workspace.contains_key("1"));
+}

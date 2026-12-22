@@ -191,9 +191,29 @@ pub enum PointerHit {
     Unknown,
 }
 
+/// Process identity for lazy icon lookup. Group windows by app, never by title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayApp {
+    pub id: String,
+    pub name: String,
+    pub pid: u32,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MacTrayDetails {
+    pub by_workspace: std::collections::BTreeMap<String, Vec<TrayApp>>,
+    pub config_path: Option<std::path::PathBuf>,
+    pub explicit: bool,
+    pub native_tabs: bool,
+}
+
 /// Coalesced tray/menubar UI snapshot pushed off-Brain from `DaemonBrain` (`TDD.md §6.1, §7.3.4`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TrayMenuState {
+    /// Local only. Never send config paths or process metadata over bridge IPC.
+    #[serde(skip)]
+    pub mac: MacTrayDetails,
     pub active_workspace: String,
     pub active_mode: Option<String>,
     pub enabled: bool,

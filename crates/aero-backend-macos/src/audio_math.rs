@@ -315,6 +315,7 @@ mod tests {
             focused_monitor_id: Some("cg:1".to_owned()),
             wal_warning: None,
             login_item_warning: None,
+            ..Default::default()
         };
         assert_eq!(format_tray_button_title(&st, false), "3 [service]");
         assert_eq!(format_tray_button_title(&st, true), "3 [service] !");

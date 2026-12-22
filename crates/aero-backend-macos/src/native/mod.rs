@@ -5,6 +5,7 @@ pub mod app;
 pub mod audio;
 pub mod ax;
 pub mod carbon;
+pub mod config_ui;
 pub mod driver;
 pub mod ffi;
 pub mod hud;
