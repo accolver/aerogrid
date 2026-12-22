@@ -77,7 +77,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         2 => (any::<bool>(), any::<bool>()).prop_map(|(fwd, ig)| Op::FocusDfs(fwd, ig)),
         3 => (0u8..4).prop_map(Op::Move),
         2 => (0u8..4).prop_map(Op::Swap),
-        3 => (0u8..6).prop_map(Op::Layout),
+        3 => (0u8..8).prop_map(Op::Layout),
         2 => (0u8..3).prop_map(Op::Split),
         3 => (0u8..4).prop_map(Op::JoinWith),
         1 => Just(Op::FlattenWorkspace),
@@ -443,15 +443,20 @@ fn apply_command_op(world: &mut WorldState, op: &Op) {
 fn apply_layout_and_resize_op(world: &mut WorldState, op: &Op) {
     match *op {
         Op::Layout(kind) => {
-            let target = match kind % 6 {
-                0 => LayoutToggleTarget::Tiles,
-                1 => LayoutToggleTarget::Accordion,
-                2 => LayoutToggleTarget::Horizontal,
-                3 => LayoutToggleTarget::Vertical,
-                4 => LayoutToggleTarget::Tiling,
-                _ => LayoutToggleTarget::Floating,
+            use LayoutToggleTarget::{
+                Accordion, Floating, HAccordion, Horizontal, Tiles, Tiling, VAccordion, Vertical,
             };
-            let _ = world.cmd_layout(&[target]);
+            let targets: &[LayoutToggleTarget] = match kind {
+                0 => &[Tiles],
+                1 => &[Accordion],
+                2 => &[Horizontal],
+                3 => &[Vertical],
+                4 => &[Tiling],
+                5 => &[Floating],
+                6 => &[HAccordion, VAccordion],
+                _ => &[VAccordion, HAccordion],
+            };
+            let _ = world.cmd_layout(targets);
         }
         Op::Split(kind) => {
             let split = match kind % 3 {

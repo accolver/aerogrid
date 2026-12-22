@@ -571,6 +571,75 @@ mod tests {
     }
 
     #[test]
+    fn accordion_entry_respects_order_except_when_it_would_rotate_ancestors() {
+        use LayoutToggleTarget::{HAccordion, Tiles, VAccordion};
+        use Orientation::{Horizontal, Vertical};
+        for (axis, join, first, second) in [
+            (Horizontal, CardinalDirection::Right, HAccordion, VAccordion),
+            (Vertical, CardinalDirection::Down, VAccordion, HAccordion),
+        ] {
+            let mut world = WorldState::new(
+                vec![test_monitor(
+                    "m1",
+                    0,
+                    1200,
+                    800,
+                    CoordSpace::Logical,
+                    1.0,
+                    0,
+                )],
+                CoreSettings::default(),
+            );
+            let ws = world.global_focus().workspace;
+            let root = world.workspaces()[ws].root_tiling();
+            for id in 1..=3 {
+                must_insert(
+                    &mut world,
+                    id,
+                    Rect::new(0, 0, 300, 300),
+                    WindowPlacement::Tiling { parent: root },
+                    true,
+                );
+            }
+            let pair = [first, second];
+            assert_eq!(world.cmd_layout(&pair), Ok(true));
+            assert_eq!(world.containers()[root].orientation, axis);
+            assert_eq!(world.cmd_layout(&[Tiles]), Ok(true));
+            let middle = world
+                .window_by_handle(PlatformWindowHandle(2))
+                .unwrap_or_else(|| panic!("missing middle"));
+            assert!(world.focus_window(middle, false));
+            assert_eq!(world.cmd_join_with(join), Ok(true));
+            let (nested, _) = world
+                .nearest_alive_tiling_parent(TilingChild::Window(middle))
+                .unwrap_or_else(|| panic!("missing nested group"));
+            assert_ne!(nested, root);
+            let nested_axis = world.containers()[nested].orientation;
+            assert_ne!(nested_axis, axis);
+
+            for targets in [&[first][..], &[first, second, Tiles][..]] {
+                let mut explicit = world.clone();
+                assert_eq!(explicit.cmd_layout(targets), Ok(true));
+                assert_eq!(explicit.containers()[nested].orientation, axis);
+            }
+            let mut independent = world.clone();
+            independent.settings.opposite_orientation = false;
+            assert_eq!(independent.cmd_layout(&pair), Ok(true));
+            assert_eq!(independent.containers()[nested].orientation, axis);
+            assert_eq!(independent.containers()[root].orientation, axis);
+
+            assert_eq!(world.cmd_layout(&pair), Ok(true));
+            assert_eq!(world.containers()[nested].layout, LayoutKind::Accordion);
+            assert_eq!(world.containers()[nested].orientation, nested_axis);
+            assert_eq!(world.containers()[root].orientation, axis);
+            assert_eq!(world.cmd_layout(&pair), Ok(true));
+            assert_eq!(world.containers()[nested].orientation, axis);
+            assert_eq!(world.containers()[root].orientation, nested_axis);
+            world.assert_invariants(true, false);
+        }
+    }
+
+    #[test]
     fn pending_close_does_not_alter_i7_and_chained_focus_uses_closed_origin() {
         let mut world = WorldState::new(
             vec![test_monitor(

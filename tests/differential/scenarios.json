@@ -335,6 +335,41 @@
     }
   },
   {
+    "id": "nested_accordion_preserves_sibling",
+    "toml": "config-version = 2\naccordion-padding = 30\npersistent-workspaces = ['1']\n",
+    "monitors": [
+      {
+        "id": 1,
+        "name": "Primary",
+        "rect": { "x": 0, "y": 0, "width": 1000, "height": 801 },
+        "visible_rect": { "x": 0, "y": 0, "width": 1000, "height": 801 },
+        "is_primary": true
+      }
+    ],
+    "windows": [
+      { "id": 1, "workspace": "1", "title": "A" },
+      { "id": 2, "workspace": "1", "title": "B" },
+      { "id": 3, "workspace": "1", "title": "C" }
+    ],
+    "initial_focus": 2,
+    "commands": [
+      "join-with right",
+      "layout h_accordion v_accordion"
+    ],
+    "expected_rust": {
+      "config_errors": 0,
+      "exit_codes": [0, 0],
+      "stdouts": ["", ""],
+      "focused_workspace": "1",
+      "focused_window": 2,
+      "window_rects": {
+        "1": { "x": 0, "y": 0, "width": 500, "height": 800 },
+        "2": { "x": 500, "y": 0, "width": 500, "height": 770 },
+        "3": { "x": 500, "y": 30, "width": 500, "height": 770 }
+      }
+    }
+  },
+  {
     "id": "allowlisted_run_callback_zero_match_exit_zero",
     "toml": "config-version = 2\npersistent-workspaces = ['1']\n",
     "monitors": [

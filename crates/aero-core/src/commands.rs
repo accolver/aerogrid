@@ -975,6 +975,8 @@ impl WorldState {
         root_only: bool,
         targets: &[LayoutToggleTarget],
     ) -> Result<bool, CommandError> {
+        use LayoutToggleTarget::{HAccordion, VAccordion};
+
         if targets.is_empty() || !self.workspaces.contains_key(target_ws) {
             return Ok(false);
         }
@@ -987,11 +989,26 @@ impl WorldState {
             }
         };
 
-        let target = targets
-            .iter()
-            .copied()
-            .find(|&t| !matches_layout_target(container_state, t))
-            .unwrap_or(targets[0]);
+        // With opposite-orientation normalization, rotating a nested group also
+        // rotates its ancestors. Prefer the existing axis only on entry (§1.3).
+        let target = match (container_state, targets) {
+            (
+                Some((key, LayoutKind::Tiles, axis)),
+                [HAccordion, VAccordion] | [VAccordion, HAccordion],
+            ) if self.settings.opposite_orientation
+                && matches!(self.containers[key].parent, ContainerParent::Container(_)) =>
+            {
+                match axis {
+                    Orientation::Horizontal => HAccordion,
+                    Orientation::Vertical => VAccordion,
+                }
+            }
+            _ => targets
+                .iter()
+                .copied()
+                .find(|&t| !matches_layout_target(container_state, t))
+                .unwrap_or(targets[0]),
+        };
         if matches_layout_target(container_state, target) {
             self.finalize_command();
             return Ok(false);
