@@ -60,6 +60,13 @@ impl Session {
     }
 
     fn reduce(&mut self, event: PlatformEvent) {
+        // The real bridge timestamps replies from its own monotonic origin.
+        // Brain advances to that timestamp, so start the next simulated
+        // timeout from at least the same point, even after a slow handshake.
+        if let PlatformEvent::RpcResult { at, .. } = &event {
+            self.clock
+                .advance_us(at.0.saturating_sub(self.clock.now().0));
+        }
         self.brain.push_platform_event(event);
         self.brain.drain_all(self.clock.advance_ms(1));
     }
