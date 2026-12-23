@@ -332,7 +332,7 @@ pub enum DaemonToGnomeBridge {
         focus_follows_mouse: bool,
     },
     UpdateTrayState {
-        state: TrayMenuState,
+        state: Box<TrayMenuState>,
     },
     RequestFullRefresh {
         epoch: u64,

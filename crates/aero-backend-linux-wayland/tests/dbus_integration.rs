@@ -1485,6 +1485,8 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
         bindings: vec![],
     };
     let tray = |workspace: &str| TrayMenuState {
+        workspaces: vec![workspace.into()],
+        workspace_window_counts: vec![2],
         active_workspace: workspace.into(),
         ..TrayMenuState::default()
     };
@@ -1526,6 +1528,7 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
         else {
             panic!("expected bindings");
         };
+        assert_eq!(state.workspace_window_counts, [2]);
         wire.push((state.active_workspace, token, mode));
     }
     assert_eq!(
@@ -1586,7 +1589,7 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
         DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
     ));
     assert!(
-        matches!(read_command(&mut replacement).await, DaemonToGnomeBridge::UpdateTrayState { state } if state == tray("new"))
+        matches!(read_command(&mut replacement).await, DaemonToGnomeBridge::UpdateTrayState { state } if *state == tray("new"))
     );
     assert!(
         matches!(read_command(&mut replacement).await, DaemonToGnomeBridge::SetBindings { token: 0, mode, .. } if mode == "latest")
@@ -1604,6 +1607,24 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
         read_command(&mut replacement).await,
         DaemonToGnomeBridge::RequestFullRefresh { epoch: 999 }
     ));
+    // A legacy snapshot at the line cap still fits when optional counts are omitted.
+    let mut full = tray("large");
+    full.workspace_window_counts.clear();
+    let overhead = serde_json::to_vec(&DaemonToGnomeBridge::UpdateTrayState {
+        state: Box::new(full.clone()),
+    })
+    .unwrap()
+    .len();
+    let cap = aero_backend_linux_wayland::protocol::MAX_BRIDGE_FRAME_BYTES;
+    full.workspaces[0].push_str(&"x".repeat(cap - overhead));
+    full.workspace_window_counts.push(1);
+    backend.update_tray_state(full);
+    let DaemonToGnomeBridge::UpdateTrayState { state } = read_command(&mut replacement).await
+    else {
+        panic!("expected compact menu");
+    };
+    assert_eq!(state.workspace_window_counts, [] as [usize; 0]);
+    assert_eq!(state.workspaces[0].len(), 5 + cap - overhead);
     backend.shutdown();
 }
 
@@ -2899,20 +2920,29 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
         registered.lock().unwrap().len() == 1
     })
     .await;
-    handle
-        .update_state(TrayMenuState {
-            active_workspace: "2".to_owned(),
-            active_mode: Some("service".to_owned()),
-            enabled: true,
-            read_only: false,
-            workspaces: vec!["1".to_owned(), "2".to_owned()],
-            visible_workspaces: Vec::new(),
-            focused_monitor_id: Some("mon-0".to_owned()),
-            wal_warning: Some("disk full".to_owned()),
-            login_item_warning: None,
-            ..Default::default()
-        })
-        .await;
+    let mut state = TrayMenuState {
+        active_workspace: "2".to_owned(),
+        active_mode: Some("service".to_owned()),
+        enabled: true,
+        workspaces: vec!["1".to_owned(), "2".to_owned()],
+        focused_monitor_id: Some("mon-0".to_owned()),
+        wal_warning: Some("disk full".to_owned()),
+        ..Default::default()
+    };
+    let app = |id: &str, name: &str, count| aero_platform::backend::TrayApp {
+        id: id.into(),
+        name: name.into(),
+        count,
+        pid: 123,
+    };
+    state.mac.by_workspace.insert(
+        "2".into(),
+        vec![
+            app("org.kde.kate", "Kate", 2),
+            app("/private/application", "Not a theme key", 1),
+        ],
+    );
+    handle.update_state(state.clone()).await;
 
     let tray_unique = tray_conn.unique_name().unwrap().as_str().to_owned();
     let sni_proxy = Proxy::new(
@@ -2944,8 +2974,42 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
         .await
         .unwrap();
     assert_eq!(root_node.0, 0);
-    // ExitMode + sep + WALWarning + sep + Workspace header + 2 workspaces + sep + Enabled + Reload + Recover + sep + Quit = 13 items (`R1-M6`)
-    assert_eq!(root_node.2.len(), 13);
+    let children = |node: DbusMenuNode| {
+        node.2
+            .into_iter()
+            .map(|v| DbusMenuNode::try_from(v).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let root = children(root_node);
+    let prop = |node: &DbusMenuNode, key: &str| <&str>::try_from(&node.1[key]).unwrap().to_owned();
+    assert_eq!(root.len(), 16);
+    assert_eq!(prop(&root[5], "label"), "2    Kate ×2, Not a theme key ×1");
+    assert_eq!(prop(&root[5], "icon-name"), "org.kde.kate");
+    assert_eq!(i32::try_from(&root[5].1["toggle-state"]).unwrap(), 1);
+    assert_eq!(prop(&root[6], "label"), "Applications on 2");
+    let apps = children(root[6].clone());
+    assert_eq!(prop(&apps[0], "label"), "Kate ×2");
+    assert_eq!(prop(&apps[0], "icon-name"), "org.kde.kate");
+    assert_eq!(prop(&apps[1], "icon-name"), "application-x-executable");
+    assert!(!bool::try_from(&apps[1].1["enabled"]).unwrap());
+    assert_eq!(prop(&root[7], "label"), "Empty Workspaces");
+    assert_eq!(prop(&root[7], "children-display"), "submenu");
+    let (_, empty): (u32, DbusMenuNode) = menu_proxy
+        .call("GetLayout", &(root[7].0, 1i32, vec!["label"]))
+        .await
+        .unwrap();
+    let empty = children(empty);
+    assert_eq!(empty.len(), 1);
+    assert_eq!(prop(&empty[0], "label"), "1");
+    assert_eq!(empty[0].1.len(), 1);
+    assert_eq!(empty[0].0, 100);
+    let (_, shallow): (u32, DbusMenuNode) = menu_proxy
+        .call("GetLayout", &(0i32, 1i32, Vec::<String>::new()))
+        .await
+        .unwrap();
+    assert!(children(shallow).iter().all(|entry| entry.2.is_empty()));
+    assert_eq!(prop(&root[10], "label"), "Edit Config…");
+    assert_eq!(prop(&root[11], "label"), "Open in Editor");
 
     // `GetGroupProperties` MUST return real item properties (`R1-M6`)!
     let group_props: Vec<(
@@ -2954,11 +3018,11 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     )> = menu_proxy
         .call(
             "GetGroupProperties",
-            &(vec![1i32, 6i32], vec!["label".to_owned()]),
+            &(vec![1i32, 6i32, 100], vec!["label".to_owned()]),
         )
         .await
         .unwrap();
-    assert_eq!(group_props.len(), 2);
+    assert_eq!(group_props.len(), 3);
 
     // Simulate Plasma panel restart (`NameOwnerChanged`): releasing and re-acquiring
     // `watcher_name` MUST trigger automatic re-registration (`R1-H8`)!
@@ -3000,7 +3064,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     denied(menu_proxy.call("Event", &click).await);
     panel.request_name(role).await.unwrap();
     denied(sni_proxy.call("Activate", &(0i32, 0i32)).await);
-    for id in [1, 2, 3, 4, 5, 100] {
+    for id in [1, 2, 3, 4, 5, 14, 15, 100] {
         denied(
             menu_proxy
                 .call("Event", &(id, "clicked", Value::from(""), 0u32))
@@ -3017,7 +3081,9 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     watcher_conn.request_name(role).await.unwrap();
     denied(panel_menu.call("Event", &click).await);
     denied(panel_item.call("Activate", &(0i32, 0i32)).await);
-    // The replacement is now the current owner.
+    // The replacement is now the current owner. Reordering preserves click targets.
+    state.workspaces.reverse();
+    handle.update_state(state.clone()).await;
     let _: () = menu_proxy
         .call("Event", &(100i32, "clicked", Value::from(""), 0u32))
         .await
@@ -3027,13 +3093,38 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
         .await
         .unwrap();
 
+    let send_click = async |id: i32| {
+        menu_proxy
+            .call::<_, _, ()>("Event", &(id, "clicked", Value::from(""), 0u32))
+            .await
+            .unwrap();
+    };
+    send_click(14).await;
+    send_click(15).await;
+    // A removed workspace's old ID must stay inert even after the menu refreshes.
+    state.workspaces[1] = "3".into();
+    handle.update_state(state.clone()).await;
+    let _: (u32, DbusMenuNode) = menu_proxy
+        .call("GetLayout", &(0i32, -1i32, Vec::<String>::new()))
+        .await
+        .unwrap();
+    send_click(100).await;
+    state.enabled = false;
+    handle.update_state(state).await;
+    send_click(root[5].0).await;
+    send_click(1).await;
+    send_click(3).await;
+    send_click(14).await;
+    send_click(15).await;
     assert_eq!(
         actions.lock().unwrap().as_slice(),
         &[
             TrayAction::ToggleEnable,
             TrayAction::Quit,
             TrayAction::SwitchWorkspace("1".to_owned()),
-            TrayAction::ExitModeToMain
+            TrayAction::ExitModeToMain,
+            TrayAction::EditConfig,
+            TrayAction::OpenInEditor,
         ]
     );
     drop(handle);

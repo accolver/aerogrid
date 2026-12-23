@@ -219,6 +219,9 @@ pub struct TrayMenuState {
     pub enabled: bool,
     pub read_only: bool,
     pub workspaces: Vec<String>,
+    /// GNOME only. One live window count per workspace, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_window_counts: Vec<usize>,
     /// (monitor ID, visible workspace name) in the same spatial order as list-monitors.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visible_workspaces: Vec<(String, String)>,
@@ -236,6 +239,11 @@ pub enum TrayAction {
     ToggleEnable,
     /// Trigger asynchronous `reload-config`.
     ReloadConfig,
+    /// Local desktop actions, never accepted via serialized bridge commands.
+    #[serde(skip)]
+    EditConfig,
+    #[serde(skip)]
+    OpenInEditor,
     /// Switch to the selected workspace name.
     SwitchWorkspace(String),
     /// Trigger Brain-owned non-blocking recovery/unhide (`enable off` / refresh).

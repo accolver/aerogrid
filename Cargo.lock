@@ -138,6 +138,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "shlex",
  "smallvec",
  "tempfile",
  "thiserror",

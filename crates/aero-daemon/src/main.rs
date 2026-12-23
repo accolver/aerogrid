@@ -1516,9 +1516,23 @@ async fn run_until_shutdown(
 fn wayland_event_sink(
     sink: std::sync::Arc<aero_daemon::FifoPlatformEventSink>,
     quit: std::sync::Arc<tokio::sync::Notify>,
+    editor: Option<kde_config::Editor>,
 ) -> aero_backend_linux_wayland::gnome::WaylandEventSink {
     use aero_platform::{PlatformEvent, TrayAction};
     std::sync::Arc::new(move |ev| {
+        if let PlatformEvent::TrayAction {
+            action: action @ (TrayAction::EditConfig | TrayAction::OpenInEditor),
+            ..
+        } = &ev
+        {
+            if let Some(editor) = &editor {
+                editor.open(
+                    *action == TrayAction::OpenInEditor,
+                    std::sync::Arc::clone(&sink),
+                );
+            }
+            return;
+        }
         if matches!(
             ev,
             PlatformEvent::TrayAction {
@@ -1635,7 +1649,9 @@ async fn run_wayland_daemon_async(
     // Tokio worker threads, which panics & `SIGABRT`s on the first causal event, `R2-C1`)!
     let deferred_sink = aero_daemon::FifoPlatformEventSink::new();
     let quit = Arc::new(tokio::sync::Notify::new());
-    let event_sink = wayland_event_sink(Arc::clone(&deferred_sink), Arc::clone(&quit));
+    let editor = (profile == TargetProfile::LinuxKde && !flags.read_only)
+        .then(|| kde_config::Editor::new(flags.config_path.clone(), clock_origin));
+    let event_sink = wayland_event_sink(Arc::clone(&deferred_sink), Arc::clone(&quit), editor);
 
     let loaded = aero_daemon::LoadedProbe::from_env(profile);
     let kwin_trace = (matches!(kind, WaylandBackendKind::Kde)
@@ -2661,6 +2677,10 @@ const fn default_host_profile() -> aero_config::TargetProfile {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod config_file;
+#[cfg(target_os = "linux")]
+mod kde_config;
 #[cfg(target_os = "macos")]
 mod mac_config;
 
@@ -2686,8 +2706,11 @@ mod tests {
         use aero_platform::{PlatformEvent, SimInstant, TrayAction};
         use std::sync::Arc;
         let quit = Arc::new(tokio::sync::Notify::new());
-        let send =
-            super::wayland_event_sink(aero_daemon::FifoPlatformEventSink::new(), Arc::clone(&quit));
+        let send = super::wayland_event_sink(
+            aero_daemon::FifoPlatformEventSink::new(),
+            Arc::clone(&quit),
+            None,
+        );
         for _ in 0..2 {
             send(PlatformEvent::TrayAction {
                 action: TrayAction::Quit,

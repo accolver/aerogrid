@@ -1210,14 +1210,14 @@ impl DaemonBrain {
         self.backend.set_login_item_async(token, desired);
     }
 
-    fn mac_tray_details(&self) -> aero_platform::backend::MacTrayDetails {
+    fn local_tray_details(&self) -> aero_platform::backend::MacTrayDetails {
         use aero_platform::backend::{MacTrayDetails, TrayApp};
-        let mut details = MacTrayDetails {
-            config_path: self.config_path.clone(),
-            explicit: self.explicit_config_path.is_some(),
-            native_tabs: self.config.experimental_native_tabs,
-            ..Default::default()
-        };
+        let mut details = MacTrayDetails::default();
+        if self.profile == TargetProfile::MacOs {
+            details.config_path.clone_from(&self.config_path);
+            details.explicit = self.explicit_config_path.is_some();
+            details.native_tabs = self.config.experimental_native_tabs;
+        }
         let mut groups = BTreeMap::new();
         for (key, win) in self.world.windows() {
             if !win.is_alive() {
@@ -1293,14 +1293,31 @@ impl DaemonBrain {
                 }
             }
         }
-        let mac = if self.profile == TargetProfile::MacOs {
-            let mac = self.mac_tray_details();
+        let mac = if matches!(self.profile, TargetProfile::MacOs | TargetProfile::LinuxKde) {
+            let mac = self.local_tray_details();
             workspaces.sort_by_key(|name| !mac.by_workspace.contains_key(name));
             mac
         } else {
             aero_platform::backend::MacTrayDetails::default()
         };
+        // GNOME gets aggregate counts only. Its workspace names remain sorted.
+        let mut workspace_window_counts = Vec::new();
+        if self.profile == TargetProfile::LinuxGnome {
+            workspace_window_counts.resize(workspaces.len(), 0);
+            for (key, win) in self.world.windows() {
+                if !win.is_alive() {
+                    continue;
+                }
+                if let Some(ws) = self.world.window_workspace(key) {
+                    let name = self.world.workspaces()[ws].name.as_str();
+                    if let Ok(i) = workspaces.binary_search_by(|s| s.as_str().cmp(name)) {
+                        workspace_window_counts[i] += 1;
+                    }
+                }
+            }
+        }
         let next = TrayMenuState {
+            workspace_window_counts,
             mac,
             visible_workspaces,
             active_workspace,
@@ -3928,6 +3945,8 @@ impl DaemonBrain {
             }
             TrayAction::ExitModeToMain => self.urgent_exit_mode_to_main(),
             TrayAction::ToggleEnable => self.handle_tray_toggle_enable(),
+            // Local editor actions are handled off-Brain by the desktop event sink.
+            TrayAction::EditConfig | TrayAction::OpenInEditor => {}
             TrayAction::ReloadConfig => {
                 if self.enabled && !self.read_only_daemon {
                     self.enqueue_internal_cmd(CmdArgs::ReloadConfig {

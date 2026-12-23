@@ -22,7 +22,7 @@ import {
 
 // Run the actual extension with a deterministic Gio write scheduler. Only the
 // compositor and transport boundary are supplied here; no session bus or display.
-function heldBridge(wm = {}, gio = {}) {
+function heldBridge(wm = {}, gio = {}, PopupMenu = {}) {
     const timers = new Map();
     let sourceId = 0;
     const actors = [];
@@ -35,7 +35,7 @@ function heldBridge(wm = {}, gio = {}) {
     const Bridge = runInNewContext(
         source.slice(source.indexOf('const BRIDGE_DBUS_PATH')).replace('export default ', '') +
         '\nAeroGridGnomeBridge', {
-            ...compat, BoundedNdjsonReader, encodeNdjsonLine, console, READ_CHUNK_BYTES: 65536,
+            ...compat, BoundedNdjsonReader, encodeNdjsonLine, console, PopupMenu, READ_CHUNK_BYTES: 65536,
             Gio: { ...gio, DBus: {}, DBusExportedObject: {
                 wrapJSObject: (_, impl) => ({ ...impl, export() {} }),
             } },
@@ -1319,4 +1319,56 @@ test('recovery retires a pending Gio connect and protects disconnected successor
     assert.equal(bridge._dbusExport.FenceAndRecoverWindows(43), 1);
     assert.match(nested, /not quiescent/);
     assert.equal(win.minimized, false);
+});
+
+test('GNOME tray groups workspace counts and retains legacy state and mode escape', async () => {
+    class Menu {
+        items = [];
+        removeAll() { this.items = []; }
+        addMenuItem(item) { this.items.push(item); }
+    }
+    class Item {
+        sensitive = true;
+        constructor(label) { this.label = label; }
+        setSensitive(enabled) { this.sensitive = enabled; }
+        connect(signal, handler) { this[signal] = handler; }
+    }
+    const { bridge, drain } = heldBridge({}, {}, {
+        PopupMenuItem: Item, PopupSeparatorMenuItem: Item,
+        PopupSubMenuMenuItem: class extends Item { menu = new Menu(); },
+    });
+    const menu = new Menu();
+    bridge._indicator = { menu };
+    bridge._panelLabel = { set_text() {} };
+    const update = (counts, extra = {}) => bridge._handleDaemonMessage({
+        type: 'UpdateTrayState',
+        state: { active_workspace: '1', enabled: true, workspaces: ['1', 'E', 'Z'],
+            workspace_window_counts: counts, ...extra },
+    });
+    update([0, 2, 1]);
+    assert.deepEqual(menu.items.slice(0, 3).map(item => item.label),
+        ['  E    2 windows', '  Z    1 window', 'Empty Workspaces']);
+    const empty = menu.items[2].menu.items;
+    assert.deepEqual(empty.map(item => item.label), ['• 1']);
+    menu.items[0].activate();
+    empty[0].activate();
+    for (const counts of [undefined, null, {}, [1], [0, 1, -1], [0, '2', 0], [0, 2.5, 0]]) {
+        update(counts);
+        assert.deepEqual(menu.items.slice(0, 3).map(item => item.label), ['• 1', '  E', '  Z']);
+    }
+    for (const extra of [{ enabled: false }, { read_only: true }]) {
+        update([0, 2, 0], extra);
+        assert.equal(menu.items[0].sensitive, false);
+        assert.equal(menu.items[1].menu.items[0].sensitive, false);
+        assert.equal(menu.items.find(item => item.label === 'Reload Config').sensitive, false);
+    }
+    update([0, 0, 0], { active_mode: 'service', read_only: true });
+    assert.equal(menu.items[0].sensitive, true);
+    assert.equal(menu.items[1].menu.items.length, 3);
+    menu.items[0].activate();
+    assert.deepEqual(await drain(), [
+        { type: 'TrayAction', action: 'SwitchWorkspace', workspace: 'E' },
+        { type: 'TrayAction', action: 'SwitchWorkspace', workspace: '1' },
+        { type: 'TrayAction', action: 'ExitModeToMain' },
+    ]);
 });

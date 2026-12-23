@@ -1,8 +1,7 @@
 //! Isolated macOS config editor. Runs before the daemon takes any locks or starts recovery.
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use aero_backend_macos::native::config_ui::{self, Choice, Preferences};
@@ -10,86 +9,14 @@ use aero_config::{
     DefaultRootLayoutConfig, DefaultRootOrientationConfig, ParseOptions, TargetProfile,
     parse_config_str,
 };
-use aero_daemon::{LoadedConfigSource, load_config_source_blocking};
-use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Value};
 
-type Result<T> = std::result::Result<T, String>;
-
-struct Document {
-    file: PathBuf,
-    target: PathBuf,
-    original: LoadedConfigSource,
-    explicit: bool,
-    tabs: bool,
-}
-
-fn io<T>(result: std::io::Result<T>) -> Result<T> {
-    result.map_err(|e| e.to_string())
-}
+use super::config_file::{Document, Result, io};
 
 impl Document {
-    fn open(path: Option<&Path>, explicit: bool, tabs: bool) -> Result<Self> {
-        let original = load_config_source_blocking(if explicit { path } else { None })?;
-        if original.active_path.as_deref() != path || explicit && path.is_none() {
-            return Err("The active config path changed. Reload Config and try again.".into());
-        }
-        let (file, target) = if let Some(path) = path {
-            (path.to_owned(), io(fs::canonicalize(path))?)
-        } else {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .ok_or("No home directory")?;
-            let file = home.join(".aerogrid.toml");
-            (file.clone(), file)
-        };
-        Ok(Self {
-            file,
-            target,
-            original,
-            explicit,
-            tabs,
-        })
-    }
-
-    fn check_source(&self) -> Result<()> {
-        let current = Self::open(
-            self.original.active_path.as_deref(),
-            self.explicit,
-            self.tabs,
-        )?;
-        if current.target != self.target
-            || current.original.content_hash != self.original.content_hash
-        {
-            return Err("The config changed on disk. Reopen it before saving.".into());
-        }
-        Ok(())
-    }
-
     fn save(&self, raw: &str) -> Result<()> {
         parse(raw, self.tabs)?;
-        self.check_source()?;
-        let mut temp = io(NamedTempFile::new_in(
-            self.target.parent().ok_or("Missing config directory")?,
-        ))?;
-        io(temp.write_all(raw.as_bytes()))?;
-        if self.original.active_path.is_some() {
-            let metadata = io(fs::metadata(&self.target))?;
-            if !metadata.is_file() || metadata.permissions().readonly() {
-                return Err("Choose a writable configuration file.".into());
-            }
-            io(temp.as_file().set_permissions(metadata.permissions()))?;
-        }
-        io(temp.as_file().sync_all())?;
-        self.check_source()?;
-        if self.original.active_path.is_some() {
-            temp.persist(&self.target).map_err(|e| e.to_string())?;
-        } else {
-            temp.persist_noclobber(&self.target)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        self.persist_validated(raw)
     }
 
     fn ensure_file(&self) -> Result<bool> {

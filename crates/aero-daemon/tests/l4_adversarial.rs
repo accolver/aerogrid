@@ -7544,7 +7544,7 @@ mod gnome_probe_backpressure {
             ..Default::default()
         };
         let mut frame = serde_json::to_vec(&Command::UpdateTrayState {
-            state: state.clone(),
+            state: Box::new(state.clone()),
         })?;
         frame.push(b'\n');
         assert!(frame.len() < MAX_BRIDGE_FRAME_BYTES);
@@ -8609,9 +8609,16 @@ async fn kde_unfocused_tile_move_dispatches_both_mixed_scale_frames() {
     let epoch = packet.plan.topology_epoch;
     assert_eq!(h.execute(packet).await, []);
     let dispatches = h.backend.dispatches();
-    let [MockDispatch::ShowAndMove { ops, .. }] = &dispatches[before..] else {
+    let [
+        MockDispatch::TrayStateUpdated(tray),
+        MockDispatch::ShowAndMove { ops, .. },
+    ] = &dispatches[before..]
+    else {
         panic!("unexpected dispatches: {:?}", &dispatches[before..]);
     };
+    assert_eq!(tray.workspaces, ["1", "3", "2"]);
+    assert_eq!(tray.mac.by_workspace["1"][0].count, 1);
+    assert_eq!(tray.mac.by_workspace["3"][0].count, 1);
     assert_eq!(ops.len(), 2);
     let world = h.brain.world();
     for (key, handle, expected) in [
@@ -17336,10 +17343,46 @@ fn mac_service_float_release_only_drag_is_remembered() {
 }
 
 #[test]
-fn mac_tray_groups_occupied_before_empty_and_counts_apps() {
+fn gnome_tray_reports_only_aggregate_counts_in_workspace_order() {
     let mut h = L4Harness::new(
         "config-version = 2\npersistent-workspaces = ['1','E','Z']",
-        TargetProfile::MacOs,
+        TargetProfile::LinuxGnome,
+        false,
+    );
+    assert_eq!(h.run_ipc_sync(&["workspace", "E"]).exit_code, 0);
+    h.spawn_window(1, 111, "Private title");
+    h.spawn_window(2, 222, "Other title");
+    let read = |h: &L4Harness| {
+        h.backend
+            .last_tray_state()
+            .unwrap_or_else(|| panic!("tray"))
+    };
+    let state = read(&h);
+    assert_eq!(state.workspaces, ["1", "E", "Z"]);
+    assert_eq!(state.workspace_window_counts, [0, 2, 0]);
+    assert_eq!(state.mac, aero_platform::backend::MacTrayDetails::default());
+    assert_eq!(
+        h.run_ipc_sync(&["move-node-to-workspace", "--window-id", "2", "Z"])
+            .exit_code,
+        0
+    );
+    assert_eq!(read(&h).workspace_window_counts, [0, 1, 1]);
+}
+
+#[test]
+fn mac_tray_groups_occupied_before_empty_and_counts_apps() {
+    check_local_tray_apps(TargetProfile::MacOs);
+}
+
+#[test]
+fn kde_tray_groups_occupied_before_empty_and_counts_apps() {
+    check_local_tray_apps(TargetProfile::LinuxKde);
+}
+
+fn check_local_tray_apps(profile: TargetProfile) {
+    let mut h = L4Harness::new(
+        "config-version = 2\npersistent-workspaces = ['1','E','Z']",
+        profile,
         false,
     );
     h.run_ipc_sync(&["workspace", "E"]);

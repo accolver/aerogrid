@@ -68,6 +68,10 @@ async fn check_read_only(panel: &zbus::Connection, menu: &Proxy<'_>) -> Result<(
     .await?;
     for result in [
         item.call::<_, _, ()>("Activate", &(0i32, 0i32)).await,
+        menu.call::<_, _, ()>("Event", &(14i32, "clicked", Value::from(""), 0u32))
+            .await,
+        menu.call::<_, _, ()>("Event", &(15i32, "clicked", Value::from(""), 0u32))
+            .await,
         menu.call::<_, _, ()>("Event", &(4i32, "clicked", Value::from(""), 0u32))
             .await,
     ] {
@@ -81,7 +85,7 @@ async fn check_read_only(panel: &zbus::Connection, menu: &Proxy<'_>) -> Result<(
     )> = menu
         .call(
             "GetGroupProperties",
-            &(vec![2i32, 3, 4, 5], vec!["enabled"]),
+            &(vec![2i32, 3, 4, 5, 14, 15], vec!["enabled"]),
         )
         .await?;
     assert_eq!(props.len(), 4);

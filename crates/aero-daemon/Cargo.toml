@@ -37,6 +37,9 @@ tokio.workspace = true
 aero-backend-linux-wayland.workspace = true
 aero-backend-linux-x11.workspace = true
 zbus.workspace = true
+shlex = "2.0.1"
+toml_edit.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 aero-backend-macos.workspace = true

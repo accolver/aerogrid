@@ -370,33 +370,53 @@ export default class AeroGridGnomeBridge extends Extension {
             this._indicator.menu.addMenuItem(exitItem);
         }
 
+        const interactive = Boolean(state.enabled && !state.read_only);
         const workspaces = Array.isArray(state.workspaces) ? state.workspaces : [];
-        for (const name of workspaces) {
+        const counts = state.workspace_window_counts;
+        // Older daemons send just names. A partial snapshot must not mislabel a workspace.
+        const grouped = Array.isArray(counts) && counts.length === workspaces.length &&
+            counts.every(count => Number.isSafeInteger(count) && count >= 0);
+        let empty = null;
+        for (const [index, name] of workspaces.entries()) {
+            const count = grouped ? counts[index] : null;
+            const suffix = count ? `    ${count} window${count === 1 ? '' : 's'}` : '';
             const item = new PopupMenu.PopupMenuItem(
-                name === ws ? `• ${name}` : `  ${name}`
+                `${name === ws ? '• ' : '  '}${name}${suffix}`
             );
+            item.setSensitive(interactive);
             item.connect('activate', () =>
                 this._send({ type: 'TrayAction', action: 'SwitchWorkspace', workspace: name })
             );
-            this._indicator.menu.addMenuItem(item);
+            if (count === 0) {
+                empty ??= new PopupMenu.PopupSubMenuMenuItem('Empty Workspaces');
+                empty.menu.addMenuItem(item);
+            } else {
+                this._indicator.menu.addMenuItem(item);
+            }
+        }
+        if (empty) {
+            this._indicator.menu.addMenuItem(empty);
         }
         this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         const toggleItem = new PopupMenu.PopupMenuItem(
             state.enabled ? 'Disable AeroGrid' : 'Enable AeroGrid'
         );
+        toggleItem.setSensitive(!state.read_only);
         toggleItem.connect('activate', () =>
             this._send({ type: 'TrayAction', action: 'ToggleEnable' })
         );
         this._indicator.menu.addMenuItem(toggleItem);
 
         const reloadItem = new PopupMenu.PopupMenuItem('Reload Config');
+        reloadItem.setSensitive(interactive);
         reloadItem.connect('activate', () =>
             this._send({ type: 'TrayAction', action: 'ReloadConfig' })
         );
         this._indicator.menu.addMenuItem(reloadItem);
 
         const recoverItem = new PopupMenu.PopupMenuItem('Recover Windows');
+        recoverItem.setSensitive(!state.read_only);
         recoverItem.connect('activate', () =>
             this._send({ type: 'TrayAction', action: 'RecoverWindows' })
         );

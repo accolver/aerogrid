@@ -9,6 +9,7 @@
 //!   panel restarts automatically re-register the tray icon!
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy, interface};
 
+use aero_platform::backend::TrayApp;
 use aero_platform::{PlatformEvent, SimInstant, TrayAction, TrayMenuState};
 
 /// Object path exported for `org.kde.StatusNotifierItem`.
@@ -70,11 +72,17 @@ const MENU_ID_QUIT: i32 = 5;
 const MENU_ID_WAL_WARNING: i32 = 6;
 const MENU_ID_LOGIN_WARNING: i32 = 7;
 const MENU_ID_WORKSPACE_HEADER: i32 = 8;
+const MENU_ID_EMPTY: i32 = 9;
 const MENU_ID_SEP_MODE: i32 = 10;
 const MENU_ID_SEP_WARNINGS: i32 = 11;
 const MENU_ID_SEP_WORKSPACES: i32 = 12;
 const MENU_ID_SEP_QUIT: i32 = 13;
+const MENU_ID_EDIT_CONFIG: i32 = 14;
+const MENU_ID_OPEN_EDITOR: i32 = 15;
 const MENU_ID_WORKSPACE_BASE: i32 = 100;
+const MAX_APP_ROWS: i32 = 16;
+// Switch, apps submenu, app rows and overflow summary.
+const WORKSPACE_ID_STRIDE: i32 = MAX_APP_ROWS + 3;
 
 /// Canonical `com.canonical.dbusmenu` layout node tuple `(id, props, children)`.
 pub type DbusMenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
@@ -83,7 +91,28 @@ pub type DbusMenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
 struct SharedTrayData {
     state: TrayMenuState,
     revision: u32,
-    workspace_by_id: HashMap<i32, String>,
+    workspace_ids: HashMap<String, i32>,
+    next_workspace_id: i32,
+}
+
+impl SharedTrayData {
+    // A delayed click must never select a different workspace after a reorder or removal.
+    fn update_workspaces(&mut self, names: &[String]) {
+        let mut previous = std::mem::take(&mut self.workspace_ids);
+        for name in names {
+            let id = if let Some(id) = previous.remove(name) {
+                id
+            } else {
+                let Some(next) = self.next_workspace_id.checked_add(WORKSPACE_ID_STRIDE) else {
+                    continue;
+                };
+                let id = self.next_workspace_id;
+                self.next_workspace_id = next;
+                id
+            };
+            self.workspace_ids.insert(name.clone(), id);
+        }
+    }
 }
 
 /// Returns a 5x7 monochrome glyph bitmap (7 rows of 5-bit masks, MSB = leftmost pixel).
@@ -457,7 +486,7 @@ fn make_checkable_item_props(
     props.insert("toggle-type".to_owned(), owned_str("checkmark"));
     props.insert(
         "toggle-state".to_owned(),
-        OwnedValue::from(if checked { 1i32 } else { 0i32 }),
+        OwnedValue::from(i32::from(checked)),
     );
     props
 }
@@ -482,9 +511,133 @@ fn filter_props(
         .collect()
 }
 
-fn build_menu_entries(guard: &mut SharedTrayData) -> Vec<(i32, HashMap<String, OwnedValue>)> {
-    guard.workspace_by_id.clear();
-    let mut items: Vec<(i32, HashMap<String, OwnedValue>)> = Vec::new();
+type MenuEntry = (i32, HashMap<String, OwnedValue>);
+
+#[derive(Default)]
+struct Menu {
+    root: Vec<MenuEntry>,
+    submenus: HashMap<i32, Vec<MenuEntry>>,
+}
+
+impl Menu {
+    fn add_submenu(&mut self, id: i32, label: &str, enabled: bool, children: Vec<MenuEntry>) {
+        let mut props = make_menu_item_props(label, enabled);
+        props.insert("children-display".into(), owned_str("submenu"));
+        self.root.push((id, props));
+        self.submenus.insert(id, children);
+    }
+
+    fn entries(self) -> impl Iterator<Item = MenuEntry> {
+        self.root
+            .into_iter()
+            .chain(self.submenus.into_values().flatten())
+    }
+
+    fn layout(&mut self, entry: MenuEntry, depth: i32, names: &[String]) -> DbusMenuNode {
+        let (id, props) = entry;
+        let children = if depth == 0 {
+            Vec::new()
+        } else if id == MENU_ID_ROOT {
+            std::mem::take(&mut self.root)
+        } else {
+            self.submenus.remove(&id).unwrap_or_default()
+        };
+        let nodes = children
+            .into_iter()
+            .filter_map(|child| {
+                Value::from(self.layout(child, depth.saturating_sub(1), names))
+                    .try_to_owned()
+                    .ok()
+            })
+            .collect();
+        (id, filter_props(props, names), nodes)
+    }
+}
+
+fn app_label(app: &TrayApp) -> String {
+    let name = [app.name.as_str(), app.id.as_str()]
+        .into_iter()
+        .find(|s| !s.trim().is_empty() && !s.contains(['/', '\\']) && !s.contains(char::is_control))
+        .unwrap_or("Application");
+    let name = name.chars().take(32).collect::<String>().replace('_', "__");
+    format!("{name} ×{}", app.count)
+}
+
+fn app_icon(app: &TrayApp) -> &str {
+    // Pass a theme key only. Never ask the panel to resolve an arbitrary path.
+    [app.id.as_str(), app.name.as_str()]
+        .into_iter()
+        .find(|s| {
+            s.len() <= 128
+                && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+        .unwrap_or("application-x-executable")
+}
+
+fn add_workspaces(menu: &mut Menu, guard: &SharedTrayData, active: &str, interactive: bool) {
+    let mut empty = Vec::new();
+    for ws in &guard.state.workspaces {
+        let Some(&id) = guard.workspace_ids.get(ws) else {
+            continue;
+        };
+        let label = ws.replace('_', "__");
+        let apps = guard
+            .state
+            .mac
+            .by_workspace
+            .get(ws)
+            .map_or(&[][..], Vec::as_slice);
+        let Some(first) = apps.first() else {
+            empty.push((
+                id,
+                make_checkable_item_props(&label, interactive, ws == active),
+            ));
+            continue;
+        };
+        let mut summary = apps
+            .iter()
+            .take(2)
+            .map(app_label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if apps.len() > 2 {
+            let _ = write!(summary, " +{}", apps.len() - 2);
+        }
+        let mut row =
+            make_checkable_item_props(&format!("{label}    {summary}"), interactive, ws == active);
+        row.insert("icon-name".into(), owned_str(app_icon(first)));
+        menu.root.push((id, row));
+
+        // Plasma supports just one icon per item. Keep the workspace itself one click away.
+        if apps.len() > 1 {
+            let mut rows = Vec::new();
+            for (offset, app) in (0..MAX_APP_ROWS).zip(apps) {
+                let mut props = make_menu_item_props(&app_label(app), false);
+                props.insert("icon-name".into(), owned_str(app_icon(app)));
+                rows.push((id + 2 + offset, props));
+            }
+            if apps.len() > rows.len() {
+                rows.push((
+                    id + 2 + MAX_APP_ROWS,
+                    make_menu_item_props(
+                        &format!("+{} more applications", apps.len() - rows.len()),
+                        false,
+                    ),
+                ));
+            }
+            menu.add_submenu(id + 1, &format!("Applications on {label}"), true, rows);
+        }
+    }
+    if !empty.is_empty() {
+        menu.add_submenu(MENU_ID_EMPTY, "Empty Workspaces", interactive, empty);
+    }
+}
+
+fn build_menu_entries(guard: &SharedTrayData) -> Menu {
+    let mut menu = Menu::default();
+    let items = &mut menu.root;
     let interactive = guard.state.enabled && !guard.state.read_only;
 
     // 1. Prominent top escape hatch when in a non-main binding mode (mirrors macOS tray).
@@ -530,18 +683,8 @@ fn build_menu_entries(guard: &mut SharedTrayData) -> Vec<(i32, HashMap<String, O
         MENU_ID_WORKSPACE_HEADER,
         make_menu_item_props(&format!("Workspace: {active_ws}"), false),
     ));
-    let workspaces = guard.state.workspaces.clone();
-    for (idx, ws) in workspaces.into_iter().enumerate() {
-        let item_id = MENU_ID_WORKSPACE_BASE + i32::try_from(idx).unwrap_or(0);
-        let is_cur = ws == active_ws;
-        let label = format!("  {ws}");
-        guard.workspace_by_id.insert(item_id, ws);
-        items.push((
-            item_id,
-            make_checkable_item_props(&label, interactive, is_cur),
-        ));
-    }
-
+    add_workspaces(&mut menu, guard, &active_ws, interactive);
+    let items = &mut menu.root;
     items.push((MENU_ID_SEP_WORKSPACES, make_separator_props()));
 
     // 4. Operational controls (mirrors macOS tray).
@@ -549,6 +692,16 @@ fn build_menu_entries(guard: &mut SharedTrayData) -> Vec<(i32, HashMap<String, O
         MENU_ID_TOGGLE_ENABLE,
         make_checkable_item_props("Enabled", !guard.state.read_only, guard.state.enabled),
     ));
+    if !guard.state.read_only {
+        items.push((
+            MENU_ID_EDIT_CONFIG,
+            make_menu_item_props("Edit Config…", interactive),
+        ));
+        items.push((
+            MENU_ID_OPEN_EDITOR,
+            make_menu_item_props("Open in Editor", interactive),
+        ));
+    }
     items.push((
         MENU_ID_RELOAD,
         make_menu_item_props("Reload Config", interactive),
@@ -561,7 +714,7 @@ fn build_menu_entries(guard: &mut SharedTrayData) -> Vec<(i32, HashMap<String, O
     items.push((MENU_ID_SEP_QUIT, make_separator_props()));
 
     items.push((MENU_ID_QUIT, make_menu_item_props("Quit AeroGrid", true)));
-    items
+    menu
 }
 
 #[interface(name = "com.canonical.dbusmenu")]
@@ -584,45 +737,26 @@ impl DbusMenuIface {
         recursion_depth: i32,
         property_names: Vec<String>,
     ) -> (u32, DbusMenuNode) {
-        let mut guard = match self.shared.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let entries = build_menu_entries(&mut guard);
-
-        if parent_id != MENU_ID_ROOT {
-            if let Some((id, props)) = entries.into_iter().find(|(id, _)| *id == parent_id) {
-                return (
-                    guard.revision,
-                    (id, filter_props(props, &property_names), Vec::new()),
-                );
-            }
-            return (guard.revision, (parent_id, HashMap::new(), Vec::new()));
-        }
-
-        let children: Vec<OwnedValue> = if recursion_depth == 0 {
-            Vec::new()
+        let guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut menu = build_menu_entries(&guard);
+        let revision = guard.revision;
+        drop(guard);
+        let props = if parent_id == MENU_ID_ROOT {
+            HashMap::from([("children-display".into(), owned_str("submenu"))])
         } else {
-            entries
-                .into_iter()
-                .map(|(id, props)| {
-                    let node: DbusMenuNode = (id, filter_props(props, &property_names), Vec::new());
-                    Value::from(node)
-                        .try_to_owned()
-                        .unwrap_or_else(|_| OwnedValue::from(0i32))
-                })
-                .collect()
+            menu.root
+                .iter_mut()
+                .chain(menu.submenus.values_mut().flatten())
+                .find(|(id, _)| *id == parent_id)
+                .map(|(_, props)| std::mem::take(props))
+                .unwrap_or_default()
         };
-
-        let mut root_props = HashMap::new();
-        root_props.insert("children-display".to_owned(), owned_str("submenu"));
         (
-            guard.revision,
-            (
-                MENU_ID_ROOT,
-                filter_props(root_props, &property_names),
-                children,
-            ),
+            revision,
+            menu.layout((parent_id, props), recursion_depth, &property_names),
         )
     }
 
@@ -632,13 +766,12 @@ impl DbusMenuIface {
         ids: Vec<i32>,
         property_names: Vec<String>,
     ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
-        let mut guard = match self.shared.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let entries = build_menu_entries(&mut guard);
-        entries
-            .into_iter()
+        let guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        build_menu_entries(&guard)
+            .entries()
             .filter(|(id, _)| ids.is_empty() || ids.contains(id))
             .map(|(id, props)| (id, filter_props(props, &property_names)))
             .collect()
@@ -658,22 +791,37 @@ impl DbusMenuIface {
             return Ok(());
         }
         authorize_plasma(conn, &header).await?;
-        if id != MENU_ID_QUIT && self.shared.lock().map_or(true, |g| g.state.read_only) {
+        let guard = self
+            .shared
+            .lock()
+            .map_err(|_| fdo::Error::Failed("tray unavailable".into()))?;
+        if id != MENU_ID_QUIT && guard.state.read_only {
             return Err(fdo::Error::AccessDenied("read-only session".into()));
         }
         let action = match id {
-            MENU_ID_EXIT_MODE => Some(TrayAction::ExitModeToMain),
             MENU_ID_TOGGLE_ENABLE => Some(TrayAction::ToggleEnable),
-            MENU_ID_RELOAD => Some(TrayAction::ReloadConfig),
             MENU_ID_RECOVER => Some(TrayAction::RecoverWindows),
             MENU_ID_QUIT => Some(TrayAction::Quit),
-            other => self
-                .shared
-                .lock()
-                .ok()
-                .and_then(|g| g.workspace_by_id.get(&other).cloned())
-                .map(TrayAction::SwitchWorkspace),
+            _ if !guard.state.enabled => None,
+            MENU_ID_EDIT_CONFIG => Some(TrayAction::EditConfig),
+            MENU_ID_OPEN_EDITOR => Some(TrayAction::OpenInEditor),
+            MENU_ID_EXIT_MODE
+                if guard
+                    .state
+                    .active_mode
+                    .as_deref()
+                    .is_some_and(|m| m != "main") =>
+            {
+                Some(TrayAction::ExitModeToMain)
+            }
+            MENU_ID_RELOAD => Some(TrayAction::ReloadConfig),
+            other => guard
+                .workspace_ids
+                .iter()
+                .find(|(_, id)| **id == other)
+                .map(|(ws, _)| TrayAction::SwitchWorkspace(ws.clone())),
         };
+        drop(guard);
         if let Some(action) = action {
             (self.event_sink)(PlatformEvent::TrayAction {
                 action,
@@ -725,7 +873,8 @@ impl SniTrayHandle {
                 ..TrayMenuState::default()
             },
             revision: 1,
-            workspace_by_id: HashMap::new(),
+            workspace_ids: HashMap::new(),
+            next_workspace_id: MENU_ID_WORKSPACE_BASE,
         }));
 
         let sni = StatusNotifierItemIface {
@@ -793,6 +942,7 @@ impl SniTrayHandle {
             };
             // Read-only is a session policy, not a mutable UI preference.
             next.read_only = guard.state.read_only;
+            guard.update_workspaces(&next.workspaces);
             guard.state = next;
             guard.revision = guard.revision.saturating_add(1);
             guard.revision

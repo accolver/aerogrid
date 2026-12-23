@@ -239,7 +239,7 @@ impl GnomeSharedState {
         });
         if let Some(state) = &self.cache.tray_state {
             let _ = tx.try_send(DaemonToGnomeBridge::UpdateTrayState {
-                state: state.clone(),
+                state: Box::new(state.clone()),
             });
         }
         self.replay_bindings();
@@ -961,7 +961,9 @@ impl PlatformBackend for GnomeBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.cache.tray_state = Some(state.clone());
         if let Some((_, sender)) = &g.outbound {
-            let _ = sender.try_send(DaemonToGnomeBridge::UpdateTrayState { state });
+            let _ = sender.try_send(DaemonToGnomeBridge::UpdateTrayState {
+                state: Box::new(state),
+            });
         }
     }
 
@@ -1296,7 +1298,7 @@ async fn write_gnome_commands(
     lease: &GnomeClientLease,
 ) {
     loop {
-        let (msg, probe) = tokio::select! {
+        let (mut msg, probe) = tokio::select! {
             msg = out_rx.recv() => match msg {
                 Some(Outbound::Wire(msg)) => (msg, None),
                 Some(Outbound::Bindings { token, mode, keymap, use_physical }) =>
@@ -1326,6 +1328,19 @@ async fn write_gnome_commands(
         let Ok(mut json) = serde_json::to_vec(&msg) else {
             break;
         };
+        // Preserve the legacy menu when optional counts would exceed Shell's line cap.
+        if json.len() > MAX_BRIDGE_FRAME_BYTES {
+            if let DaemonToGnomeBridge::UpdateTrayState { state } = &mut msg {
+                state.workspace_window_counts.clear();
+                let Ok(compact) = serde_json::to_vec(&msg) else {
+                    break;
+                };
+                if compact.len() > MAX_BRIDGE_FRAME_BYTES {
+                    continue;
+                }
+                json = compact;
+            }
+        }
         json.push(b'\n');
         if write_half.write_all(&json).await.is_err() {
             break;
