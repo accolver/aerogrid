@@ -485,6 +485,130 @@ async fn kwin_failed_rehide_retries_even_with_a_prior_wal_entry() {
     .unwrap();
 }
 
+// Reproduce #290's controlled fault: both journal renames succeed before
+// their coordinator deadlines, but neither acknowledgement arrives in time.
+struct LateAck {
+    disk: DiskWalWriter,
+    published: mpsc::Sender<std::sync::mpsc::SyncSender<()>>,
+    delay_through: u64,
+}
+
+impl WalWriter for LateAck {
+    fn write_wal(&self, doc: &aero_daemon::WalDocument) -> std::io::Result<()> {
+        self.disk.write_wal(doc)?;
+        if doc.payload.wal_seq <= self.delay_through {
+            let (release, resume) = std::sync::mpsc::sync_channel(0);
+            self.published
+                .try_send(release)
+                .map_err(std::io::Error::other)?;
+            resume.recv_timeout(LIMIT).map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+    fn prune_wal(&self, doc: &aero_daemon::WalDocument) -> std::io::Result<()> {
+        self.disk.prune_wal(doc)
+    }
+}
+
+#[tokio::test]
+async fn kwin_late_acks_need_one_final_fresh_authorization() {
+    for delay_through in [3, 4] {
+        tokio::time::timeout(LIMIT, late_ack_case(delay_through))
+            .await
+            .unwrap();
+    }
+}
+
+async fn late_ack_case(delay_through: u64) {
+    let bus = PrivateDbus::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state/recovery.json");
+    let (published, mut ready) = mpsc::channel(1);
+    let writer = LateAck {
+        disk: DiskWalWriter::new(path.clone()),
+        published,
+        delay_through,
+    };
+    let mut s = Session::with_wal(&bus, true, writer).await;
+    s.dispatch().await;
+    s.command(&["workspace", "2"]);
+    for seq in 2..=delay_through {
+        let mut plans = s.brain.take_pending_async_plans();
+        assert_eq!(plans.len(), 1, "expected fresh hide {seq}");
+        let packet = plans.pop().unwrap();
+        assert_eq!(packet.plan.wal_seq, seq);
+        assert_eq!(packet.plan.hides.len(), 2);
+        tokio::time::pause();
+        let task = tokio::spawn(s.coordinator.clone().execute_packet_async(packet));
+        let release = ready.recv().await.unwrap();
+        let saved = read_and_verify_wal(&path).unwrap().unwrap();
+        assert_eq!(saved.payload.wal_seq, seq);
+        assert_eq!(saved.payload.entries.len(), 2);
+        tokio::time::advance(
+            PlanCoordinatorConfig::default().wal_timeout + Duration::from_millis(1),
+        )
+        .await;
+        let failed = task.await.unwrap();
+        tokio::time::resume();
+        release.send(()).unwrap();
+        // A failed attempt may still offer focus, but never a hide.
+        s.next_poll().await;
+        assert!(matches!(
+            s.last.commands.as_slice(),
+            [KWinCommand::HideAndFocus { hides, .. }] if hides.is_empty()
+        ));
+        assert!(matches!(
+            failed.as_slice(),
+            [ApplyOutcome::WalFailed {
+                kind: aero_platform::backend::WalFailure::Deadline,
+                ..
+            }]
+        ));
+        for outcome in failed {
+            s.brain.push_platform_event(PlatformEvent::ApplyOutcome {
+                outcome,
+                at: s.clock.now(),
+            });
+        }
+        s.brain.drain_all(s.clock.now());
+        let delay = if seq == 2 { 100 } else { 500 };
+        s.brain.expire_deadlines(s.clock.advance_ms(delay - 1));
+        assert!(s.brain.take_pending_async_plans().is_empty());
+        s.brain.expire_deadlines(s.clock.advance_ms(1));
+    }
+    if delay_through == 4 {
+        s.brain.expire_deadlines(s.clock.advance_ms(5000));
+        assert!(s.brain.take_pending_async_plans().is_empty());
+        assert_eq!(
+            read_and_verify_wal(&path).unwrap().unwrap().payload.wal_seq,
+            4
+        );
+    } else {
+        let mut plans = s.brain.take_pending_async_plans();
+        assert_eq!(plans.len(), 1, "missing final fresh authorization");
+        let packet = plans.pop().unwrap();
+        assert_eq!(packet.plan.wal_seq, 4);
+        let generation = packet.plan.hides[0].tx_gen;
+        assert_eq!(s.coordinator.clone().execute_packet_async(packet).await, []);
+        s.next_poll().await;
+        let [KWinCommand::HideAndFocus { hides, .. }] = s.last.commands.as_slice() else {
+            panic!("expected final authorized hides: {:?}", s.last.commands);
+        };
+        let mut delivered: Vec<_> = hides
+            .iter()
+            .map(|h| (h.internal_id.as_str(), h.tx_gen))
+            .collect();
+        delivered.sort_unstable();
+        assert_eq!(delivered, [("silent", generation), ("witness", generation)]);
+        let doc = read_and_verify_wal(&path).unwrap().unwrap();
+        assert_eq!(doc.payload.wal_seq, 4);
+        assert_eq!(
+            doc.payload.entries,
+            s.coordinator.current_recovery_entries()
+        );
+    }
+}
+
 #[tokio::test]
 async fn kwin_exhausted_storage_retry_needs_a_new_hide_intent() {
     tokio::time::timeout(LIMIT, async {
