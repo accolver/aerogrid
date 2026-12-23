@@ -462,7 +462,7 @@ struct X11Retirement {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum X11Retry {
+enum StorageRetry {
     Scheduled(SimInstant),
     Dispatched,
     TimeoutScheduled(SimInstant),
@@ -470,7 +470,17 @@ enum X11Retry {
     Exhausted,
 }
 
-impl X11Retry {
+impl StorageRetry {
+    fn failed(previous: Option<&Self>, now: SimInstant, kind: WalFailure) -> Self {
+        match previous {
+            None => Self::Scheduled(now.plus_millis(100)),
+            Some(Self::Dispatched) if kind == WalFailure::Deadline => {
+                Self::TimeoutScheduled(now.plus_millis(500))
+            }
+            _ => Self::Exhausted,
+        }
+    }
+
     fn deadline(self) -> Option<SimInstant> {
         match self {
             Self::Scheduled(at) | Self::TimeoutScheduled(at) => Some(at),
@@ -652,9 +662,9 @@ pub struct DaemonBrain {
     pending_x11_hides: BTreeMap<PlatformWindowHandle, (u64, bool)>,
     x11_lifetimes: BTreeMap<PlatformWindowHandle, [u32; 4]>,
     x11_handoffs: X11Handoffs,
-    x11_wal_retries: BTreeMap<PlatformWindowHandle, X11Retry>,
-    /// `KWin` gets one automatic retry per continuous hide intent; `None` is spent.
-    kwin_wal_retries: BTreeMap<PlatformWindowHandle, Option<SimInstant>>,
+    x11_wal_retries: BTreeMap<PlatformWindowHandle, StorageRetry>,
+    /// Independent `KWin` budget for each continuous hide intent.
+    kwin_wal_retries: BTreeMap<PlatformWindowHandle, StorageRetry>,
     last_x11_wal_failure: Option<(u64, u64, WalFailure)>,
     pending_native_shows: BTreeMap<PlatformWindowHandle, (u64, u64)>,
     gnome_retries: GnomeHideRetries,
@@ -939,11 +949,11 @@ impl DaemonBrain {
                 && (self.gnome_retries.refresh_deadline.is_some()
                     || self.gnome_retries.deadlines.values().any(Option::is_some)))
             || self.unlock_prune_deadline.is_some()
-            || (!self.world.is_lock_frozen() && self.kwin_wal_retries.values().any(Option::is_some))
             || (!self.world.is_lock_frozen()
                 && self
-                    .x11_wal_retries
+                    .kwin_wal_retries
                     .values()
+                    .chain(self.x11_wal_retries.values())
                     .any(|r| r.deadline().is_some()))
     }
 
@@ -4230,18 +4240,14 @@ impl DaemonBrain {
                 || self
                     .kwin_wal_retries
                     .values()
-                    .flatten()
-                    .any(|&at| self.now >= at)
-                || self
-                    .x11_wal_retries
-                    .values()
+                    .chain(self.x11_wal_retries.values())
                     .filter_map(|r| r.deadline())
                     .any(|at| self.now >= at))
         {
             self.emit_layout_plan_inner(true);
-            for deadline in self.kwin_wal_retries.values_mut() {
-                if deadline.is_some_and(|at| self.now >= at) {
-                    *deadline = None;
+            for retry in self.kwin_wal_retries.values_mut() {
+                if retry.deadline().is_some_and(|at| self.now >= at) {
+                    *retry = StorageRetry::Exhausted;
                 }
             }
             // A no-longer-eligible window must not keep the idle sweep armed.
@@ -4250,26 +4256,19 @@ impl DaemonBrain {
         }
     }
 
-    fn record_kwin_hide_failure(&mut self, handle: PlatformWindowHandle) {
+    fn record_kwin_hide_failure(&mut self, handle: PlatformWindowHandle, kind: WalFailure) {
         if self.enabled && self.coordinator.kwin_receipts() {
             if self.coordinator.kwin_identity(handle).is_some() {
                 self.pending_native_shows.insert(handle, (0, 0));
             }
-            self.kwin_wal_retries
-                .entry(handle)
-                .or_insert_with(|| Some(self.now.plus_millis(100)));
+            let retry = StorageRetry::failed(self.kwin_wal_retries.get(&handle), self.now, kind);
+            self.kwin_wal_retries.insert(handle, retry);
         }
     }
 
     fn record_x11_hide_failure(&mut self, handle: PlatformWindowHandle, kind: WalFailure) {
         if self.pending_x11_hides.contains_key(&handle) && self.enabled {
-            let retry = match self.x11_wal_retries.get(&handle) {
-                None => X11Retry::Scheduled(self.now.plus_millis(100)),
-                Some(X11Retry::Dispatched) if kind == WalFailure::Deadline => {
-                    X11Retry::TimeoutScheduled(self.now.plus_millis(500))
-                }
-                _ => X11Retry::Exhausted,
-            };
+            let retry = StorageRetry::failed(self.x11_wal_retries.get(&handle), self.now, kind);
             self.x11_wal_retries.insert(handle, retry);
         }
     }
@@ -4337,7 +4336,7 @@ impl DaemonBrain {
                         // Only roll back handles not already superseded by a newer plan!
                         if self.handle_last_plan_id.get(&h).copied() == Some(plan_id) {
                             self.record_x11_hide_failure(h, kind);
-                            self.record_kwin_hide_failure(h);
+                            self.record_kwin_hide_failure(h, kind);
                             if self
                                 .pending_x11_hides
                                 .get(&h)
@@ -6412,7 +6411,7 @@ impl DaemonBrain {
         // Exhaustion stops automatic retries, not independently required plans.
         self.world.is_lock_frozen()
             || (timer
-                && (matches!(retry, X11Retry::Exhausted)
+                && (matches!(retry, StorageRetry::Exhausted)
                     || retry.deadline().is_some_and(|at| self.now < at)))
     }
 
@@ -6818,9 +6817,10 @@ impl DaemonBrain {
                 if self.x11_wal_retries.contains_key(&handle) {
                     continue;
                 }
-                if self.kwin_wal_retries.get(&handle).is_some_and(|deadline| {
+                if self.kwin_wal_retries.get(&handle).is_some_and(|retry| {
                     self.world.is_lock_frozen()
-                        || (!carry_kwin && (!retry_hide || deadline.is_none_or(|at| self.now < at)))
+                        || (!carry_kwin
+                            && (!retry_hide || retry.deadline().is_none_or(|at| self.now < at)))
                 }) {
                     continue;
                 }
@@ -7258,8 +7258,8 @@ impl DaemonBrain {
             }
             for op in &plan.hides {
                 self.pending_native_shows.remove(&op.handle);
-                if let Some(deadline) = self.kwin_wal_retries.get_mut(&op.handle) {
-                    *deadline = None;
+                if let Some(retry) = self.kwin_wal_retries.get_mut(&op.handle) {
+                    retry.dispatched();
                 }
             }
         }
