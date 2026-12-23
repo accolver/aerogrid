@@ -964,7 +964,7 @@ async fn lost_batch_reply_does_not_reconcile_a_drag_twice() {
             let log = events.lock().unwrap();
             assert!(
                 matches!(log.as_slice(), [
-                PlatformEvent::BridgeReconnected { live_windows, .. },
+                PlatformEvent::KWinFullRefresh { live_windows, .. },
                 PlatformEvent::UserDragStarted { handle, .. },
                 PlatformEvent::TrayAction { action: aero_platform::TrayAction::ExitModeToMain, .. },
                 PlatformEvent::UserDragEnded { handle:drop_handle, final_rect, .. }
@@ -984,7 +984,7 @@ async fn lost_batch_reply_does_not_reconcile_a_drag_twice() {
         assert!(push(5, json!([late])).await);
         assert!(matches!(&events.lock().unwrap()[4..], [
             PlatformEvent::UserDragStarted { .. },
-            PlatformEvent::BridgeReconnected { live_windows, .. }
+            PlatformEvent::KWinFullRefresh { live_windows, .. }
         ] if live_windows.len() == 1));
     })
     .await

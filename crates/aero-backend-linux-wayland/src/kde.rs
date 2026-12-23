@@ -1889,8 +1889,7 @@ fn reduce_kwin_event(
                     w.snapshot(g, &live_windows);
                 }
             }
-            out.push(PlatformEvent::BridgeReconnected {
-                gnome: None,
+            out.push(PlatformEvent::KWinFullRefresh {
                 monitors: mon_infos,
                 live_windows,
                 minimize_ownership_known: windows.iter().all(|w| w.hidden_by_aerogrid.is_some()),

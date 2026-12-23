@@ -634,6 +634,42 @@ async fn kwin_exhausted_storage_retry_needs_a_new_hide_intent() {
 }
 
 #[tokio::test]
+async fn kwin_same_stream_refresh_cannot_replenish_exhausted_retries() {
+    tokio::time::timeout(LIMIT, async {
+        let bus = PrivateDbus::start().await;
+        let mut s = Session::new(&bus, false).await;
+        s.dispatch().await;
+        s.command(&["workspace", "2"]);
+        let refresh =
+            json!([{"type":"FullSnapshot","monitors":[],"windows":[window("silent", 100)]}]);
+        s.fail_hide().await;
+        s.feedback(1, refresh.clone()).await;
+        assert!(!s.brain.is_window_hidden(s.handles[0]));
+        s.brain.expire_deadlines(s.clock.advance_ms(99));
+        s.fail_hide().await;
+        s.feedback(2, refresh).await;
+        s.brain.expire_deadlines(s.clock.advance_ms(5000));
+        s.enqueue().await;
+        assert!(!s.brain.is_window_hidden(s.handles[0]));
+        assert!(s.coordinator.current_recovery_entries().is_empty());
+        s.last = poll(
+            &s.proxy,
+            json!({"bridge_id":"replacement","batch_floor":0,
+            "monitors":[],"windows":[window("silent", 100)]}),
+        )
+        .await;
+        while let Ok(ev) = s.events.try_recv() {
+            s.brain.push_platform_event(ev);
+        }
+        s.brain.drain_all(s.clock.advance_ms(1));
+        s.enqueue().await;
+        s.check_hidden(true);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn kwin_successor_carries_a_queued_storage_retry() {
     tokio::time::timeout(LIMIT, async {
         let bus = PrivateDbus::start().await;

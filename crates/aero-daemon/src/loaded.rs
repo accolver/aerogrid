@@ -77,18 +77,17 @@ impl Actor {
     pub(crate) fn observe_intake(&mut self, event: &PlatformEvent) {
         #[cfg(target_os = "linux")]
         if self.store.kwin.is_some() {
-            if let PlatformEvent::BridgeReconnected {
-                gnome,
-                live_windows,
-                ..
-            } = event
+            if let PlatformEvent::BridgeReconnected { live_windows, .. }
+            | PlatformEvent::KWinFullRefresh { live_windows, .. } = event
             {
                 if let Some(releases) = &self.store.releases {
                     releases.snapshot(live_windows);
                 }
                 self.records.hellos += 1;
                 self.pending_hellos += 1;
-                if gnome.is_some() || self.records.hellos != 1 {
+                if !matches!(event, PlatformEvent::BridgeReconnected { gnome: None, .. })
+                    || self.records.hellos != 1
+                {
                     self.store.mark_invalid();
                 }
             }
