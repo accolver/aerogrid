@@ -6,27 +6,51 @@ asset for your platform is missing, wait for it or [build from source](README.md
 Save your work, back up your AeroSpace configuration and quit any other tiling
 manager before launching AeroGrid. It can move every eligible window.
 
+## Verify your download
+
+Download the installer for your platform plus `SHA256SUMS`, `SHA256SUMS.asc`
+and `AeroGrid-signing-key.asc` from the same release. The release key fingerprint is
+`507F 2EC0 7DA5 5B8F 95EE 5963 A174 E357 3E6D 06C3`.
+Check it against the [maintainer’s GitHub keys](https://github.com/accolver.gpg).
+With GnuPG installed, run these commands in the download folder.
+
+```sh
+gpg --show-keys --fingerprint AeroGrid-signing-key.asc
+# Continue only if the full fingerprint matches.
+gpg --import AeroGrid-signing-key.asc
+gpg --verify SHA256SUMS.asc SHA256SUMS
+```
+
+Require a good signature from that fingerprint. Then check the installer
+as described below. Stop if the signature or checksum fails.
+
 ## Mac · macOS 13 or newer
 
-1. Download **AeroGrid-0.2.0-universal.dmg**. Compare the output of
-   `shasum -a 256 AeroGrid-0.2.0-universal.dmg` with the published SHA-256.
+This universal build runs on Apple Silicon and Intel. It is ad-hoc signed
+and has no Apple Developer ID or Apple notarization. The GPG signature
+verifies the release manifest independently of macOS.
+
+1. Run `shasum -a 256 AeroGrid-0.2.0-universal.dmg` and compare the full
+   result with its entry in the verified manifest.
 2. Open the image, drag **AeroGrid** to **Applications**, then eject the image.
-3. Launch **AeroGrid** from Applications. In **System Settings → Privacy & Security → Accessibility**, drag the AeroGrid row into the list and turn it on.
-   If dragging fails, click **+**, press **⌘⇧G** and enter `/Applications/AeroGrid.app`.
-4. Reopen AeroGrid if prompted. Look for its menu bar icon. To check the connection in Terminal, run
+3. Launch **AeroGrid** from Applications. If macOS says it cannot verify
+   the developer and you trust the verified download, open **System Settings
+   → Privacy & Security**, scroll to **Security**, select **Open Anyway**
+   for AeroGrid and confirm. Stop if macOS reports malware or a damaged app.
+   See [Apple’s guidance](https://support.apple.com/en-us/102445).
+4. Under **Privacy & Security → Accessibility**, drag the AeroGrid row into
+   the list and enable it. Alternatively click **+**, press **⌘⇧G** and
+   enter `/Applications/AeroGrid.app`.
+5. Reopen AeroGrid if prompted. Check the menu bar icon or run
    `/Applications/AeroGrid.app/Contents/MacOS/aerospace list-monitors`.
 
-Use the CLI inside the installed app for recovery. If macOS blocks the download, stop and check the release signature. To roll
-back, quit AeroGrid, confirm your windows are visible and restore the previous
-app. Remove unused Accessibility entries.
+Use the bundled CLI for recovery. To roll back, quit AeroGrid, confirm your
+windows are visible and restore the previous app. Remove unused Accessibility entries.
 
 ## Linux · x86-64
 
-Download the package for your distribution plus `SHA256SUMS` and
-`SHA256SUMS.asc`. Verify the signing key fingerprint against the independently
-published project fingerprint. In the download directory, run
-`gpg --verify SHA256SUMS.asc SHA256SUMS` and `sha256sum --check --ignore-missing SHA256SUMS`.
-Proceed only if the signature is valid and your exact package reports **OK**.
+Run `sha256sum --check --ignore-missing SHA256SUMS` and confirm your
+exact package reports **OK** before installing.
 
 | Distribution | Install one package |
 |---|---|

@@ -1208,6 +1208,12 @@ minimize or reusing a newer lifetime's ownership.
 
 ## 11. Build, Signing, Packaging & Distribution Pipeline
 
+For the v0.2.0 GitHub prerelease only, distribute a universal ad-hoc signed
+Mac app in a DMG with a detached GPG signature over the cross-platform
+SHA-256 manifest. Disclose the absence of Developer ID and notarization.
+Keep Gatekeeper enabled and omit the Homebrew cask. The standard release
+pipeline below applies to general availability.
+
 | Platform | Architectures | Signing & Trust | Distribution Artifacts | Critical Packaging Invariants |
 |---|---|---|---|---|
 | **macOS** | `aarch64` + `x86_64` (`lipo` universal **before** signing) | Apple Developer ID Application + Hardened Runtime (**strictly inside-out `/usr/bin/codesign`** with reverse-DNS `--identifier io.aerospace-rs.{watchdog,cli}`, NEVER `--deep`, NO `app-sandbox = false` entitlement!) + `/usr/bin/ditto` zip + `/usr/bin/xcrun notarytool --keychain-profile` + `/usr/bin/xcrun stapler staple/validate` on **`.app` FIRST**, then `/usr/bin/hdiutil` `.dmg` → sign → notarize → staple `.dmg` | `AeroGrid.app` (staged locally as `AeroSpaceRS.app`, containing `AeroSpaceRS`, zero-AX `aerospaced-watchdog`, `aerospace` CLI) inside signed/stapled `.dmg`, Homebrew Cask (`uninstall quit: "io.aerospace-rs.daemon"`, state-only `zap` preserving `~/.aerospace.toml`, zero quarantine hacks) | `LSUIElement = YES`; expanded `otool -L` audit banning all 10 GUI/Audio/IOKit/SM frameworks from `aerospaced-watchdog` & `aerospace` CLI; Team ID Designated Requirement preserves TCC across upgrades; warn on `SMAppService` `RequiresApproval` or running outside `/Applications`. |
