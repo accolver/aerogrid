@@ -1,90 +1,63 @@
-# AeroGrid v0.3.0 release preparation
+# AeroGrid v0.3.0 prerelease preparation
 
-**Hold publication.** Full review applies because the candidate changes
-installation, command names and desktop integration since v0.2.0.
-The local application and package revision is `e881f6e`. This report is a
-separate documentation change. No tag, deployment or waiver is approved.
-The v0.2.0 signing exception was specific to that release.
+**Hold publication.** The candidate is pushed main at
+[223867b](https://github.com/accolver/aerogrid/commit/223867bfb398cf02952096ae866126ffd11d9ee3).
+Full review applies because names, desktop integration and installation
+changed since v0.2.0. No tag or publication approval is recorded for this
+version. The earlier signing and CI exceptions applied only to v0.2.0.
 
-See the [draft notes](../../../RELEASE_NOTES.md), [migration and rollback
-guide](../../../INSTALL.md) and [dependency review](deps.md).
+See the [release notes](../../../RELEASE_NOTES.md), [migration guide](../../../INSTALL.md),
+[dependency evidence](deps.md) and [failure investigation](debug-report.md).
 
-## Local evidence
+## Evidence for the pushed revision
 
 | Check | Result |
 | --- | --- |
-| `cargo xtask check` | Passed on e881f6e with a clean target directory. Reused binaries initially referred to an old worktree's fixture path. |
-| `cargo xtask security` | Built-in checks, Semgrep and Gitleaks passed. Three tools skipped locally as detailed in the dependency review. |
-| Linux compiler checks | Strict all-target, all-feature Clippy for the daemon and Wayland backend passed targeting aarch64-unknown-linux-gnu. |
-| Bridge checks | 163 Node tests, ESLint, shexli and cargo-machete passed in disposable Linux. |
-| Linux native suites | 49 Xvfb tests, 40 Wayland unit tests, 19 D-Bus integration tests, two additional Wayland backend checks and four editor tests passed with all features. |
-| Debian package on GNOME Shell 51 | All 19 headless GTK lifecycle checks passed with the extracted release binaries. Both windows returned to their original frames after SIGKILL. |
-| Parser smoke | All four existing libFuzzer binaries ran 1,000 iterations each in a scratch checkout. No coverage instrumentation or sanitizer claim. |
-| Desktop interaction | Xvfb selected the editor row using Zenity and confirmed GNOME Terminal waited for a child. Fixed a markup warning in the settings prompt. |
-| Review | Independent review found a missing-icon case. A failing regression test now passes with the metadata check. No high or critical findings. |
-| Mac package | Universal development DMG passed hdiutil verification, read-only mount, Applications link, strict signature and lipo checks for three binaries. Both native and Rosetta CLIs reported 0.3.0. Link audit found no direct ScreenCaptureKit or HIToolbox and no AppKit in the watchdog. |
-| Linux packages | Debian sid, Fedora 44 and Arch x86-64 passed offline build, dynamic link and file checks, installation, both version checks, two GNOME and KDE bridge installs with file comparison, and removal in disposable containers. All four candidate SHA-256 files verified locally. |
-| Linux preflight | Three release tests passed. The offline verifier accepted the local Git archive and a temporary checksum-pinned recipe. GitHub tag provenance remains outstanding in [#201](https://github.com/accolver/aerogrid/issues/201). |
+| [CI](https://github.com/accolver/aerogrid/actions/runs/51414061605) | Windows and MSRV passed. Ubuntu passed default features but hit a 50 ms WAL timeout with all features. [#330](https://github.com/accolver/aerogrid/issues/330) remains open despite 22 passing KWin checks and 20 focused repeats locally. Hosted macOS queued. |
+| [Desktop](https://github.com/accolver/aerogrid/actions/runs/51414061630) | GNOME, GNOME 48 and KDE passed. Optional refresh skipped. AppKit queued. [KWin 6.6](https://github.com/accolver/aerogrid/actions/runs/51414061620) and [GNOME 51](https://github.com/accolver/aerogrid/actions/runs/51414061653) passed. |
+| [Security](https://github.com/accolver/aerogrid/actions/runs/51414061645) | All seven jobs passed. Local Mac `cargo xtask check` and `cargo xtask security` passed with the external tool coverage detailed in deps.md. |
+| [Oracle](https://github.com/accolver/aerogrid/actions/runs/51414061766) | Queued. `cargo xtask diff-oracle --rust-only` passed 14 scenarios, four allowlist entries and the patch hash. Full local run against a35cf19 blocked by missing SwiftUIMacros in Command Line Tools. |
+| Mac package | Universal development DMG passed hdiutil verification and read-only mount. Checked Applications link, strict ad-hoc signatures, both slices and linked libraries for all three binaries. Native and Rosetta CLIs reported 0.3.0. No Developer ID identity or notarization. |
+| Mac regressions | Rosetta passed six backend and four daemon tests covering launch and Secure Input. Six unplug harness tests passed. Both Cocoa fixtures compiled. No live session or physical unplug test. |
+| [Linux packages](https://github.com/accolver/aerogrid/actions/runs/51414214631) | Debian, Fedora and Arch amd64 passed builds, checksums, offline fresh install, versions, files, two installs of each bridge, removal, replacement of v0.2.0 and rollback. Checked legacy file removal and config retention on upgrade. Verified the previous installers against their signed manifest. |
+| GNOME 51 | Extracted Debian binaries passed all 19 headless lifecycle checks, including restoration of both original frames after SIGKILL. |
+| Archive | Three Python release tests and an offline rehearsal with a local Git archive and temporary pinned recipe passed. Tag provenance remains open in [#201](https://github.com/accolver/aerogrid/issues/201). |
 
-## Hosted baseline
+## Local follow-up
 
-At 3e64c89, GitHub completed the GNOME 51, KWin 6.6 and security workflows.
-The [CI](https://github.com/accolver/aerogrid/actions/runs/51397295014),
-[desktop](https://github.com/accolver/aerogrid/actions/runs/51397294961) and
-[oracle](https://github.com/accolver/aerogrid/actions/runs/51397295264)
-workflows failed because no hosted Mac runner accepted those jobs.
-See [#324](https://github.com/accolver/aerogrid/issues/324) and the separate
-[checkout action warning](https://github.com/accolver/aerogrid/issues/328).
+The test-only clock correction (0b9695f) for [#331](https://github.com/accolver/aerogrid/issues/331)
+and a Clippy assertion cleanup (25f9e92) are outside the staged build.
+No shipped code changed. On Linux the all-feature workspace passed 702 tests
+with one existing compositor helper ignored (#191). After the assertion
+cleanup, strict Linux Clippy on l4_adversarial and all 231 tests in that
+target passed again. Independent review found no blockers.
+Local `cargo xtask check`, `cargo xtask security` and
+`cargo machete crates xtask fuzz` passed. Keep generated installers outside
+Git under `target/aerogrid-v0.3.0-223867b/staging/`. All four files passed
+`shasum -a 256 -c SHA256SUMS`. This local manifest is unsigned.
 
-## Follow-up on the local branch
+## Before publishing
 
-The preview packages above predate these fixes. Rebuild from an approved
-commit before testing distribution.
-
-- 67e62ce replaced child-side fork hooks with Darwin spawn attributes. The
-  atfork regression failed on the original launcher and passed after the
-  change. The four exec tests passed in 25 default and 25 all-feature runs
-  during a release build. No new daemon crash reports appeared.
-- c6d3bb2 passed three Secure Input tests for stale ownership, PID reuse
-  and unreaped children. Verify the physical HUD and menu in a disposable
-  session under [#320](https://github.com/accolver/aerogrid/issues/320).
-- 9616aca passed `cargo xtask check`, local security checks, an Apple Silicon
-  release build, actionlint and offline workflow review. Pedantic zizmor
-  reported 25 informational suggestions and zero low or higher findings.
-  Verify hosted checkout on Linux, macOS and Windows under
-  [#328](https://github.com/accolver/aerogrid/issues/328).
-
-## Before publication
-
-1. Confirm the local child-launch fix on the hosted macOS runner. The direct
-   and dispatcher tests failed on 9db6c11 despite 20 subsequent focused passes.
-   Crash reports show a Foundation abort during fork before either shell ran.
-   Track [#56](https://github.com/accolver/aerogrid/issues/56) and
-   [#196](https://github.com/accolver/aerogrid/issues/196).
-2. Verify physical GNOME and Plasma interaction, including mixed apps, empty
-   workspaces, editor confirmation and key focus on Bazzite
-   ([#327](https://github.com/accolver/aerogrid/issues/327),
-   [#325](https://github.com/accolver/aerogrid/issues/325),
-   [#326](https://github.com/accolver/aerogrid/issues/326),
-   [#310](https://github.com/accolver/aerogrid/issues/310)).
-   Complete [endurance](https://github.com/accolver/aerogrid/issues/33)
-   and [mixed-display recovery](https://github.com/accolver/aerogrid/issues/28).
-3. Require hosted CI, desktop, oracle and security results on the approved
-   revision. Local commits have no hosted results. Complete the
-   [release review](https://github.com/accolver/aerogrid/issues/37).
-4. Verify [Mac signing, notarization and upgrades](https://github.com/accolver/aerogrid/issues/25)
-   and [Linux desktop install and rollback](https://github.com/accolver/aerogrid/issues/34).
-   The local artifacts under `target/aerogrid-0.3.0-candidate/` are generated
-   previews. Keep them out of Git and release uploads.
-5. Obtain maintainer approval for the exact commit and tag. Rebuild from the
-   approved source, verify downloaded archive provenance and sign the checksum
-   manifest before publishing. Link the tagged installation guide in the GitHub release notes. Verify downloads and startup from a clean account.
+1. Require passing Ubuntu, macOS, AppKit and Swift oracle jobs for the
+   selected revision. Verify checkout and runner availability under
+   [#324](https://github.com/accolver/aerogrid/issues/324) and
+   [#328](https://github.com/accolver/aerogrid/issues/328).
+2. Complete [Mac distribution and upgrades](https://github.com/accolver/aerogrid/issues/25),
+   [native recovery](https://github.com/accolver/aerogrid/issues/26),
+   [Linux desktop rollback](https://github.com/accolver/aerogrid/issues/34)
+   and [independent release review](https://github.com/accolver/aerogrid/issues/37).
+   Resolve or explicitly defer physical interaction (#310, #325–327),
+   mixed displays (#28) and endurance (#24, #33) with the maintainer.
+3. Obtain approval for the exact commit and distribution method. Create
+   the signed tag, rebuild from verified tagged source, verify installer
+   provenance, sign the checksum manifest and update the tagged guide
+   link. Test clean downloads before announcing the prerelease.
 
 ## Rollback and monitoring
 
-The maintainer should check window restoration, workspace switching,
-service-mode exit and editor saves immediately after installation. If windows
-remain hidden or settings are lost, stop rollout. Restore windows with the
-current manager, stop its login item or service, disable its bridge, and restore
-the previous installer, corresponding bridge and backed-up config. Confirm a
-single manager is active and visible windows and shortcuts work before resuming.
+The maintainer should verify one active manager, workspace switching,
+service-mode exit, editor saves and window restoration after installation.
+If settings disappear or windows remain hidden, stop rollout. Complete
+recovery with the current manager before quitting it. Disable its service
+and bridge, then restore the previous package, bridge and saved config.
+Verify visible windows and working shortcuts before resuming.

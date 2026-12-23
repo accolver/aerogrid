@@ -26,9 +26,10 @@ The package examples refer to the unpublished v0.3.0 candidate.
 ## Verify a published download
 
 These steps apply once a release with a signed manifest is published.
-The local v0.3.0 previews have individual checksum files only. In the
-artifact directory, run `shasum -a 256 -c *.sha256` to check for accidental
-changes. Only use a local preview you built or obtained from a trusted source.
+Local v0.3.0 previews have unsigned checksums. Run `shasum -a 256 -c SHA256SUMS`
+in the staging folder or `shasum -a 256 -c *.sha256` beside the individual
+checksums to detect accidental changes. Only use a preview you built or
+obtained from a trusted source.
 
 Download the installer for your platform plus `SHA256SUMS`, `SHA256SUMS.asc`
 and `AeroGrid-signing-key.asc` from the same release. The release key fingerprint is

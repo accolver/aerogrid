@@ -1,17 +1,36 @@
 # AeroGrid v0.3.0 prerelease draft
 
-This candidate changes app, command and service names. Before upgrading,
-back up your config, quit the old manager, confirm your windows are visible
-and disable the old login item or desktop bridge. Follow the
-[upgrade and rollback guide](INSTALL.md#moving-from-v020).
+**Upgrading from v0.2.0?** Save your config, disable the old login item or
+service and desktop bridge, then quit the old manager. Confirm all windows
+are visible before replacing it. Keep the old installer for rollback.
+Follow the [migration guide for this build](https://github.com/accolver/aerogrid/blob/223867bfb398cf02952096ae866126ffd11d9ee3/INSTALL.md#moving-from-v020).
 
-- **Linux** — GNOME and Plasma group occupied workspaces first. GNOME resolves icons in Shell and shows counts for duplicate apps. Plasma provides an app submenu for mixed workspaces. Both desktops can edit layout settings and open a private draft in your editor.
-- **Wayland** — Changes address hidden windows after a desktop refresh and the Plasma service-mode popup. Physical Bazzite keyboard and focus testing remains open in [#310](https://github.com/accolver/aerogrid/issues/310).
-- **X11** — The standalone session now responds to lock and sleep events. It has no desktop panel.
-- **macOS** — Use AeroGrid.app and the bundled aerogrid command. Reapprove Accessibility if prompted.
+## What's changed
 
-The local universal Mac image uses an ad-hoc signature and lacks notarization.
-Linux packages target Debian sid, Fedora 44 and Arch on x86-64. Refresh
-your GNOME or KWin bridge after installation and sign in again. Physical
-multi-display recovery, long endurance runs and live upgrade and rollback
-checks are still pending. Keep your previous installer and config for rollback.
+- Use `AeroGrid.app`, `aerogrid`, `aerogrid-daemon` and `aerogrid.service`.
+  Update scripts and change `AEROSPACE_*` environment variables to
+  `AEROGRID_*`. Existing `~/.aerospace.toml` files still work when there's
+  no AeroGrid config. Startup leaves those files intact.
+- GNOME and Plasma show occupied workspaces first. GNOME groups duplicate
+  app icons with a count. Plasma has an app submenu for mixed workspaces.
+  Both can edit layout settings and open a private draft in your editor.
+- Wayland handles desktop refreshes during window hiding and overlapping
+  wake and lock events. Plasma's service-mode popup can open independently
+  of the script window. Standalone X11 now handles lock and sleep events.
+- macOS fixes a crash when launching commands and menu helpers. The Secure
+  Input warning explains when its owning app has exited and avoids repeated
+  alerts. Approve AeroGrid in Accessibility again if macOS prompts you.
+
+## Preview builds
+
+The universal Mac disk image supports Apple Silicon and Intel on macOS 13+.
+It is ad-hoc signed and lacks Apple notarization. Linux packages target
+Debian sid, Fedora 44 and Arch on x86-64. Refresh your GNOME or KWin bridge
+after installation and sign in again.
+
+Publication is on hold pending [Ubuntu recovery validation](https://github.com/accolver/aerogrid/issues/330)
+and [release checks](.spec-to-ship/features/v0.3.0/release.md).
+Physical Bazzite keyboard and focus tests, mixed displays, endurance runs
+and live desktop upgrades remain open. If a window stays hidden, stop the
+upgrade and finish recovery before switching versions. Restore the previous
+manager, matching bridge and saved config together.

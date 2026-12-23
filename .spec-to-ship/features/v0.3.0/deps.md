@@ -27,3 +27,12 @@ All 21 checkout steps pin the same verified v7.0.1 commit with Node 24.
 The GNOME workflow now installs ESLint 10.17.0 using npm ci with lifecycle
 scripts disabled. All 77 packages in the development-only lockfile have
 SHA-512 integrity entries. A clean install, npm audit and bridge lint passed.
+
+## Pushed candidate 223867b
+
+The Cargo lockfile matches e881f6e. The [hosted security run](https://github.com/accolver/aerogrid/actions/runs/51414061645)
+passed all seven jobs, including the dependency checks, Gitleaks, zizmor,
+Opengrep, Linux peer credentials and three CodeQL jobs. Local
+`cargo xtask security` passed built-in checks, Semgrep and Gitleaks.
+The hosted run covers the locally unavailable cargo-deny, cargo-audit and
+zizmor checks. Retain the Wayland maintenance follow-up in #329.
