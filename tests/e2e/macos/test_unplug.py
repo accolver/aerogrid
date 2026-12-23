@@ -1,7 +1,7 @@
 """Offline checks for the physical reconnect oracle using recorded Aqua frames."""
 import unittest
 
-from unplug import check_fitted_placement, completed_move, reachable
+from unplug import check_fitted_placement, completed_move, controls_preserved, reachable
 from multi import visible_width
 
 
@@ -23,6 +23,24 @@ class ReconnectTests(unittest.TestCase):
                        dict(minimized=True), dict(frame=start["frame"]),
                        dict(frame=[80, 90, 1200, 799]), dict(frame=[-1199, 950, 1200, 800])):
             self.assertFalse(completed_move(start, dict(after, **change), screens), change)
+
+    def test_visible_laptop_controls_must_not_move_on_reconnect(self):
+        primary = dict(id=7, frame=[0, 0, 1512, 982], area=[0, 41, 1512, 941],
+                       main=True, scale=2, rotation=0, index=1)
+        other = dict(primary, id=8, main=False)
+        screens = [other, dict(primary, index=2)]
+        controls = {10: [8, 49, 744, 925], 11: [760, 49, 744, 925]}
+        frames = {**controls, 12: [1520, 38, 1904, 1033]}
+        self.assertTrue(controls_preserved(primary, screens, controls, frames))
+        for handle in controls:
+            moved = {**frames, handle: [100, 49, 744, 925]}
+            self.assertTrue(reachable(moved[handle], screens, 32))
+            with self.assertRaisesRegex(AssertionError, "control frame changed"):
+                controls_preserved(primary, screens, controls, moved)
+        for change in (dict(area=[0, 22, 1512, 960]), dict(frame=[-1512, 0, 1512, 982]),
+                       dict(main=False), dict(scale=1), dict(rotation=180), dict(id=9)):
+            self.assertFalse(controls_preserved(primary, [dict(primary, **change)],
+                                                controls, frames))
 
     def test_reconnected_park_is_not_reachable(self):
         screens = [{"area": [0, 41, 1512, 941]}, {"area": [1512, 30, 2560, 1410]}]

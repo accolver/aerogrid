@@ -235,7 +235,10 @@ waits for the exact single-tile AppKit frame on the middle screen before
 hiding. A tall portrait display between shorter displays exposes a
 [reconnect regression](https://github.com/accolver/aerogrid/issues/8)
 that the ordinary fast transfer can miss. Keep the same recovery and
-visibility assertions for both timings.
+visibility assertions for both timings. The two primary-display controls
+must retain their exact pre-crash frames throughout the reconnect check.
+The one-second interval starts once the same primary returns with unchanged
+geometry, work area, scale and rotation. Display index changes are allowed.
 
 For the experimental oversized-tile recovery trial, add
 `AEROGRID_EXPERIMENTAL_MINIMIZE=1` to the disposable `--multi-unplug`

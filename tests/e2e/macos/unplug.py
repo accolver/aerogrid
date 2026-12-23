@@ -40,6 +40,17 @@ def completed_move(previous, current, screens):
             and reachable(frame, screens, current["titleBar"]))
 
 
+def controls_preserved(primary, live, controls, frames):
+    # AppKit may renumber displays during a reconnect. Compare frames only
+    # once the same primary and its coordinate space have returned.
+    keys = ("id", "main", "frame", "area", "rotation", "scale")
+    if not any(all(screen[k] == primary[k] for k in keys) for screen in live):
+        return False
+    for w, before in controls.items():
+        require(frames[w] == before, f"control frame changed after reconnect: {w} {before} → {frames[w]}")
+    return True
+
+
 def run(s):
     errors = []
     initial = topology(s, errors)
@@ -219,6 +230,9 @@ def run(s):
         s.observe("disconnected and stranded record identified", stable, excluded)
         before = s.frames.copy()
         screens = snapshot()
+        require(any(m["main"] and m["id"] == initial[0]["id"] for m in screens)
+                and all(s.records[w]["screen"] == initial[0]["id"] for w in (a, b)),
+                "expected both controls on the original primary")
         controls = {w: before[w] for w in before if visible(w, screens)}
         parked = entries()
         require(previous == (screens, before, parked), "unstable pre-crash evidence")
@@ -295,6 +309,8 @@ def run(s):
             wait("reconnected", lambda: len(read_topology()) == 3, s.children, 180)
 
     notify("Checking all windows")
+    primary = next(m for m in screens if m["id"] == initial[0]["id"])
+    fixed = {w: controls[w] for w in (a, b)}
     since = None
     previous_frames = s.frames.copy()
     first_failure = None
@@ -318,7 +334,7 @@ def run(s):
         if operator_move:
             require(s.frames[c] == controls[c],
                     f"operator frame changed after reconnect: {controls[c]} → {s.frames[c]}")
-        if missing or s.wal.exists():
+        if not controls_preserved(primary, live, fixed, s.frames) or missing or s.wal.exists():
             since = None
             return False
         if since is None:
