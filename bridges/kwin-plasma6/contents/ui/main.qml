@@ -262,6 +262,9 @@ Item {
     // popup grab, so PopupInputFilter routes keyboard events to this QWindow.
     Window {
         id: modalOverlay
+        // The script root Item has no visible window. Disable Qt Quick's
+        // implicit transient parenting so the popup can show independently.
+        transientParent: null
         title: root.modalOverlayTitle
         visible: false
         width: 180
