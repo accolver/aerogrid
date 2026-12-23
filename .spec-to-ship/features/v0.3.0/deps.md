@@ -15,3 +15,15 @@ skipped cargo-deny, cargo-audit and zizmor because those tools were unavailable
 locally. Require all three on the actual release revision. The successful
 [base security run](https://github.com/accolver/aerogrid/actions/runs/51397294936)
 covers 3e64c89 only.
+
+## Follow-up through 9616aca
+
+The Rust dependency graph is unchanged. In disposable Debian, cargo-machete,
+`cargo deny --locked check` and `cargo audit` passed. Audit reported three
+unmaintained D-Bus dependencies tracked in
+[#329](https://github.com/accolver/aerogrid/issues/329).
+
+All 21 checkout steps pin the same verified v7.0.1 commit with Node 24.
+The GNOME workflow now installs ESLint 10.17.0 using npm ci with lifecycle
+scripts disabled. All 77 packages in the development-only lockfile have
+SHA-512 integrity entries. A clean install, npm audit and bridge lint passed.
