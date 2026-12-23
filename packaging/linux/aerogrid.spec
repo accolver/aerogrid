@@ -1,5 +1,5 @@
 Name:           aerogrid
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Cross-platform Rust tiling window manager mimicking AeroSpace
 
@@ -11,6 +11,7 @@ BuildRequires:  cargo >= 1.85
 BuildRequires:  rust >= 1.85
 BuildRequires:  systemd-rpm-macros
 Recommends:     wireplumber
+Suggests:       zenity, gnome-terminal, kdialog, konsole
 
 %description
 AeroGrid is a cross-platform Rust tiling window manager implementing AeroSpace's

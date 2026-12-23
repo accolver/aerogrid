@@ -2,7 +2,7 @@
 
 **Using the published v0.2.0 prerelease?** Follow the [instructions for that download](https://github.com/accolver/aerogrid/blob/v0.2.0/INSTALL.md).
 The new names below apply to [builds from this source tree](README.md).
-The version numbers in the package examples are placeholders until the next release.
+The package examples refer to the unpublished v0.3.0 candidate.
 
 ## Moving from v0.2.0
 
@@ -47,7 +47,7 @@ This universal build runs on Apple Silicon and Intel. It is ad-hoc signed
 and has no Apple Developer ID or Apple notarization. The GPG signature
 verifies the release manifest independently of macOS.
 
-1. Run `shasum -a 256 AeroGrid-0.2.0-universal.dmg` and compare the full
+1. Run `shasum -a 256 AeroGrid-0.3.0-universal.dmg` and compare the full
    result with its entry in the verified manifest.
 2. Open the image, drag **AeroGrid** to **Applications**, then eject the image.
 3. Launch **AeroGrid** from Applications. If macOS says it cannot verify
@@ -71,15 +71,17 @@ exact package reports **OK** before installing.
 
 | Distribution | Install one package |
 |---|---|
-| Debian sid | `sudo apt install ./aerogrid_0.2.0-1_amd64.deb` |
-| Fedora 44 | `sudo dnf install ./aerogrid-0.2.0-1.x86_64.rpm` |
-| Arch | `sudo pacman -U ./aerogrid-0.2.0-1-x86_64.pkg.tar.zst` |
+| Debian sid | `sudo apt install ./aerogrid_0.3.0-1_amd64.deb` |
+| Fedora 44 | `sudo dnf install ./aerogrid-0.3.0-1.x86_64.rpm` |
+| Arch | `sudo pacman -U ./aerogrid-0.3.0-1-x86_64.pkg.tar.zst` |
 
 **Wayland** — As your normal user, run `aerogrid install-bridge gnome`
 for GNOME 46–51 or `aerogrid install-bridge kde` for Plasma 6. Log out
 and back in. Enable the AeroGrid bridge in GNOME Extensions or **System
 Settings → Window Management → KWin Scripts**. Run
 `systemctl --user start aerogrid.service` for this session.
+
+For menu-based settings, install Zenity on GNOME or KDialog on Plasma. Open in Editor also uses GNOME Terminal or Konsole respectively.
 
 **X11** — Select **AeroGrid (X11)** on the login screen for a standalone
 session. Have a terminal shortcut configured first. Keep your existing

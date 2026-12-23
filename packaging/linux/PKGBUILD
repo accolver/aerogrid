@@ -1,6 +1,6 @@
 # Maintainer: AeroGrid Contributors <https://github.com/accolver/aerogrid>
 pkgname=aerogrid
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Cross-platform Rust tiling window manager mimicking AeroSpace (X11 + GNOME/KDE Wayland)"
 arch=('x86_64' 'aarch64')
@@ -8,6 +8,10 @@ url="https://github.com/accolver/aerogrid"
 license=('MIT' 'Apache-2.0')
 depends=('gcc-libs' 'glibc')
 optdepends=(
+    'zenity: GNOME settings dialogs'
+    'gnome-terminal: GNOME external editor'
+    'kdialog: Plasma settings dialogs'
+    'konsole: Plasma external editor'
     'wireplumber: PipeWire volume control (wpctl)'
     'libpulse: PulseAudio volume control fallback (pactl)'
     'gnome-shell: GNOME 46-51 Wayland bridge support'

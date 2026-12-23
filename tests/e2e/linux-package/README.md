@@ -109,7 +109,7 @@ for rev in "${BASELINE:?select a post-rename baseline}" "$(git rev-parse HEAD)";
     mkdir "$src"
     git archive "$rev" | tar -x -C "$src"
     cp -r "$src/packaging/linux/debian" "$src/"
-    sed -i "1s/([^)]*)/(0.2.0-1~local$i+git$(git rev-parse --short "$rev"))/" "$src/debian/changelog"
+    sed -i "1s/([^)]*)/(0.3.0-1~local$i+git$(git rev-parse --short "$rev"))/" "$src/debian/changelog"
     (cd "$src" && dpkg-buildpackage -us -uc -b)
 done
 python3 -B tests/e2e/linux-package/lifecycle.py --deb-pair "$work"/aerogrid_*_amd64.deb

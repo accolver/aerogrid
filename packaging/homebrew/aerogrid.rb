@@ -1,5 +1,5 @@
 cask "aerogrid" do
-  version "0.2.0"
+  version "0.3.0"
   sha256 :no_check
 
   url "https://github.com/accolver/aerogrid/releases/download/v#{version}/AeroGrid-#{version}-universal.dmg"

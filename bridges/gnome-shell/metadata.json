@@ -3,6 +3,6 @@
   "name": "AeroGrid Bridge",
   "description": "Thin Wayland window-management bridge for the AeroGrid tiling window manager (aerogrid-daemon).",
   "shell-version": ["46", "47", "48", "49", "50", "51"],
-  "version": 1,
+  "version": 2,
   "url": "https://github.com/accolver/aerogrid"
 }
