@@ -525,6 +525,13 @@ pub enum PlatformEvent {
     KWinRetired {
         handle: PlatformWindowHandle,
     },
+    /// Same-stream `KWin` snapshot. Unlike a handshake this preserves retry budgets.
+    KWinFullRefresh {
+        monitors: Vec<MonitorInfo>,
+        live_windows: Vec<WindowCreationInfo>,
+        minimize_ownership_known: bool,
+        at: SimInstant,
+    },
     /// Atomic Wayland bridge reconnect/unlock snapshot (`TDD.md §6.2, §8.3`).
     ///
     /// Emitted when a GNOME or KDE compositor bridge connects/reconnects (e.g., after GNOME

@@ -2013,6 +2013,24 @@ impl DaemonBrain {
             PlatformEvent::ShutdownRequested => self.handle_shutdown_requested(),
             PlatformEvent::SessionLocked { at } => self.handle_session_locked(at),
             PlatformEvent::SessionUnlocked { at } => self.handle_session_unlocked(at),
+            PlatformEvent::KWinFullRefresh {
+                monitors,
+                live_windows,
+                minimize_ownership_known,
+                at,
+            } => {
+                self.handle_bridge_reconnected(
+                    None,
+                    true,
+                    monitors,
+                    live_windows,
+                    minimize_ownership_known,
+                    at,
+                );
+                if let Some(probe) = &mut self.loaded {
+                    probe.hello_reduced(false);
+                }
+            }
             PlatformEvent::BridgeReconnected {
                 gnome,
                 monitors,
@@ -2023,6 +2041,7 @@ impl DaemonBrain {
                 let has_gnome = gnome.is_some();
                 self.handle_bridge_reconnected(
                     gnome.as_deref(),
+                    false,
                     monitors,
                     live_windows,
                     minimize_ownership_known,
@@ -2496,6 +2515,7 @@ impl DaemonBrain {
     fn handle_bridge_reconnected(
         &mut self,
         gnome: Option<&aero_platform::backend::GnomeSnapshot>,
+        kwin_refresh: bool,
         monitors: Vec<MonitorInfo>,
         live_windows: Vec<WindowCreationInfo>,
         minimize_ownership_known: bool,
@@ -2505,6 +2525,8 @@ impl DaemonBrain {
         // Avoid an empty startup WAL write (including in read-only mode).
         let selective_prune =
             !self.read_only_daemon && gnome.is_some() && self.gnome_retries.epoch.is_some();
+        let same_stream =
+            gnome.is_some_and(|snapshot| self.gnome_retries.epoch == Some(snapshot.epoch));
         if self.async_gnome() {
             if gnome.is_some_and(|snapshot| {
                 self.gnome_retries
@@ -2563,9 +2585,46 @@ impl DaemonBrain {
         self.hidden_handles.clear();
         self.pending_x11_hides.clear();
         self.x11_wal_retries.clear();
-        self.kwin_wal_retries.clear();
         self.gnome_retries.pending.clear();
-        self.gnome_retries.deadlines.clear();
+        let prior = if kwin_refresh {
+            std::mem::take(&mut self.kwin_wal_retries)
+        } else if same_stream {
+            std::mem::take(&mut self.gnome_retries.deadlines)
+        } else {
+            self.kwin_wal_retries.clear();
+            self.gnome_retries.deadlines.clear();
+            BTreeMap::new()
+        };
+        let retries = if kwin_refresh {
+            &mut self.kwin_wal_retries
+        } else {
+            &mut self.gnome_retries.deadlines
+        };
+        for info in &live_windows {
+            let handle = info.handle;
+            let Some(&retry) = prior.get(&handle) else {
+                continue;
+            };
+            self.handle_last_plan_id.remove(&handle);
+            if info.is_minimized
+                || !self.world.window_by_handle(handle).is_some_and(|key| {
+                    let old = &self.world.windows()[key];
+                    old.pid == info.pid && old.process_start_time == info.process_start_time
+                })
+            {
+                continue;
+            }
+            // A refresh interrupts an outstanding attempt. Require fresh
+            // authorization without granting a new budget to the same intent.
+            retries.insert(
+                handle,
+                match retry {
+                    StorageRetry::Dispatched => StorageRetry::Scheduled(self.now),
+                    StorageRetry::FinalDispatched => StorageRetry::TimeoutScheduled(self.now),
+                    other => other,
+                },
+            );
+        }
         self.gnome_retries.restore.clear();
         self.unobserved_moves.clear();
         self.kwin_generation.clear();
@@ -2695,6 +2754,9 @@ impl DaemonBrain {
         }
         if !self.enabled && !self.pending_native_shows.is_empty() {
             self.emit_enable_off_unhide_plan();
+        } else if (same_stream || kwin_refresh) && self.enabled {
+            self.invalidate_unobserved_moves();
+            self.solve_layout(kwin_refresh, true);
         } else {
             self.resume_after_refresh();
         }
@@ -6292,6 +6354,10 @@ impl DaemonBrain {
     }
 
     fn emit_layout_plan_inner(&mut self, retry_hide: bool) {
+        self.solve_layout(retry_hide, false);
+    }
+
+    fn solve_layout(&mut self, retry_hide: bool, refreshing: bool) {
         if !self.enabled || (self.async_gnome() && self.gnome_retry_frozen()) {
             return;
         }
@@ -6312,7 +6378,7 @@ impl DaemonBrain {
         self.tx_gen = self.tx_gen.saturating_add(1);
         let tx_gen = self.tx_gen;
         self.reclaim_reversed_mac_shows(tx_gen);
-        let mut diff = self.collect_layout_diff(tx_gen, retry_hide);
+        let mut diff = self.collect_layout_diff(tx_gen, retry_hide, refreshing);
 
         let desired_focus = self
             .world
@@ -6599,7 +6665,12 @@ impl DaemonBrain {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn collect_layout_diff(&mut self, tx_gen: u64, retry_hide: bool) -> LayoutDiffBatch {
+    fn collect_layout_diff(
+        &mut self,
+        tx_gen: u64,
+        retry_hide: bool,
+        refreshing: bool,
+    ) -> LayoutDiffBatch {
         let hide_method = hide_method_for_profile(self.profile);
         let resume_shows =
             !self.gnome_retry_frozen() && std::mem::take(&mut self.gnome_retries.resume_shows);
@@ -6819,7 +6890,7 @@ impl DaemonBrain {
                                 .deadlines
                                 .get(&handle)
                                 .is_some_and(|retry| match retry {
-                                    StorageRetry::Scheduled(_) => false,
+                                    StorageRetry::Scheduled(at) => refreshing && self.now < *at,
                                     StorageRetry::TimeoutScheduled(at) => self.now < *at,
                                     _ => true,
                                 })))

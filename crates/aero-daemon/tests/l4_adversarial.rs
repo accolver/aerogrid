@@ -3510,7 +3510,6 @@ async fn gnome_two_late_publications_preserve_both_deadlines_without_bridge_prob
 }
 
 async fn gnome_deadline_trial(recover: bool) -> Result<(), Box<dyn std::error::Error>> {
-    use aero_daemon::{WalDocument, WalPayload, WalWriter};
     let tmp = tempfile::tempdir()?;
     let gate = Arc::new(late_wal::Gate {
         disk: aero_daemon::DiskWalWriter::new(tmp.path().join("state/recovery.json")),
@@ -3533,17 +3532,7 @@ async fn gnome_deadline_trial(recover: bool) -> Result<(), Box<dyn std::error::E
     h.run_ipc_sync(&["workspace", "2"]);
     // Preserve a known empty journal while both writes are stalled, as
     // observed in #249. The alternate trial publishes each write late.
-    let config = PlanCoordinatorConfig::default();
-    let empty = WalDocument::seal(WalPayload {
-        schema_version: aero_daemon::WAL_SCHEMA_VERSION,
-        daemon_pid: config.daemon_pid,
-        os_boot_id: config.os_boot_id,
-        wal_seq: 0,
-        updated_at_ms: 0,
-        monitors: vec![],
-        entries: vec![],
-    })?;
-    gate.disk.write_wal(&empty)?;
+    let empty = seed_empty_gnome_journal(&gate.disk)?;
     let mut held: Vec<std::sync::mpsc::SyncSender<()>> = Vec::new();
     let mut sequences = Vec::new();
     for attempt in 0..=2 {
@@ -3598,7 +3587,16 @@ async fn gnome_deadline_trial(recover: bool) -> Result<(), Box<dyn std::error::E
                 .push_platform_event(PlatformEvent::ApplyOutcome { outcome, at });
         }
         h.brain.drain_all(at);
-        h.brain.drain_all(h.clock.advance_ms(100));
+        if recover {
+            h.brain.drain_all(h.clock.advance_ms(100));
+        } else {
+            refresh_gnome_deadline_tiles(&mut h, 1);
+            assert!(
+                h.brain.take_pending_async_plans().is_empty(),
+                "same-stream refresh bypassed budget after attempt {attempt}"
+            );
+            h.brain.drain_all(h.clock.advance_ms(99));
+        }
     }
     h.brain.drain_all(h.clock.advance_ms(2000));
     assert!(h.brain.take_pending_async_plans().is_empty());
@@ -3607,7 +3605,50 @@ async fn gnome_deadline_trial(recover: bool) -> Result<(), Box<dyn std::error::E
         assert!(!h.backend.is_hidden(PlatformWindowHandle(id)));
     }
     check_gnome_deadlines(&h.run_ipc_sync(&["debug-windows"]).stdout, &sequences);
+    refresh_gnome_deadline_tiles(&mut h, 2);
+    let fresh = h.next_hide();
+    assert_eq!(fresh.plan.hides.len(), 2);
+    assert_eq!(h.execute(fresh).await, []);
     Ok(())
+}
+
+fn seed_empty_gnome_journal(
+    disk: &aero_daemon::DiskWalWriter,
+) -> Result<aero_daemon::WalDocument, Box<dyn std::error::Error>> {
+    use aero_daemon::{WalDocument, WalPayload, WalWriter};
+    let config = PlanCoordinatorConfig::default();
+    let empty = WalDocument::seal(WalPayload {
+        schema_version: aero_daemon::WAL_SCHEMA_VERSION,
+        daemon_pid: config.daemon_pid,
+        os_boot_id: config.os_boot_id,
+        wal_seq: 0,
+        updated_at_ms: 0,
+        monitors: vec![],
+        entries: vec![],
+    })?;
+    disk.write_wal(&empty)?;
+    Ok(empty)
+}
+
+fn refresh_gnome_deadline_tiles(h: &mut L4Harness, epoch: u64) {
+    h.backend.set_gnome_epoch(epoch);
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::BridgeReconnected {
+            gnome: Some(Box::new(aero_platform::backend::GnomeSnapshot {
+                epoch,
+                owned: std::collections::BTreeSet::new(),
+                ambiguous: std::collections::BTreeSet::new(),
+            })),
+            minimize_ownership_known: true,
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+            live_windows: vec![
+                test_window(10, 100, "private"),
+                test_window(20, 100, "private"),
+            ],
+            at,
+        });
+    h.brain.drain_all(at);
 }
 
 async fn advance_gnome_final_retry(
@@ -3644,19 +3685,34 @@ async fn advance_gnome_final_retry(
         assert!(!h.backend.is_hidden(PlatformWindowHandle(id)));
     }
     h.brain.drain_all(h.clock.advance_ms(1));
+    if unchanged.is_none() {
+        // Refresh after dispatch, before the coordinator starts the final try.
+        // The replacement must still count as the last permitted attempt.
+        let stale = h.next_hide();
+        refresh_gnome_deadline_tiles(h, 1);
+        assert_eq!(h.execute(stale).await, []);
+        for id in [10, 20] {
+            assert!(!h.backend.is_hidden(PlatformWindowHandle(id)));
+        }
+    }
     Ok(())
 }
 
 fn check_gnome_deadlines(trace: &str, sequences: &[u64]) {
     assert!(!trace.contains("private"));
     let rows: Vec<_> = trace.trim().lines().collect();
-    assert_eq!(rows.len(), sequences.len() * 2);
     let (lines, decisions) = rows.split_at(sequences.len());
-    assert!(
-        decisions
-            .iter()
-            .all(|line| line.starts_with("gnome_hide: ") && line.ends_with("decision=submitted"))
-    );
+    let mut expected = vec!["submitted"; sequences.len()];
+    if sequences.len() == 3 {
+        expected.insert(2, "superseded");
+    }
+    assert_eq!(decisions.len(), expected.len());
+    for (line, verdict) in decisions.iter().zip(expected) {
+        assert!(
+            line.starts_with("gnome_hide: ") && line.ends_with(&format!("decision={verdict}")),
+            "{line}"
+        );
+    }
     // The fresh solve was submitted after the first deadline. Simulated
     // retry intervals aren't wall-clock lower bounds on the measured gap.
     let offset = |line: &str, key: &str| {

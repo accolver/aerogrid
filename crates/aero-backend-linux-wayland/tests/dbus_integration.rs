@@ -2466,7 +2466,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     assert!(push(&refresh).await);
     assert!(events.lock().unwrap().iter().any(|e| matches!(
         e,
-        PlatformEvent::BridgeReconnected { live_windows, minimize_ownership_known: true, .. }
+        PlatformEvent::KWinFullRefresh { live_windows, minimize_ownership_known: true, .. }
             if live_windows.len() == 1 && live_windows[0].handle == live_handle
             && live_windows[0].is_minimized
     )));
