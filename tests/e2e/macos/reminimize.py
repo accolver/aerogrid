@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 
-from daily import Session, cancel, foreground, partition, require, wait
+from daily import Session, cancel, daemon_stopped, foreground, partition, require, wait
 from multi import topology
 
 
@@ -48,18 +48,13 @@ def run(s, monitor, mode):
 
         wait(message, changed, s.children, 150)
 
-    def stopped():
-        result = subprocess.run(["/bin/ps", "-p", str(daemon.pid), "-o", "state="],
-                                capture_output=True, text=True, check=True, timeout=2)
-        return result.stdout.strip().startswith("T")
-
     foreground()
     require(daemon.peer() == daemon.pid, "wrong daemon")
     if suspended:
         daemon.send(signal.SIGSTOP)
     try:
         if suspended:
-            wait("daemon suspended", stopped, s.children, 4)
+            wait("daemon suspended", lambda: daemon_stopped(daemon), s.children, 4)
         if mode != "manager":
             prompt("Restore the minimized fixture from the Dock now.", False)
             s.observe("user restored", lambda: not s.records[tile]["miniaturized"])
@@ -72,7 +67,7 @@ def run(s, monitor, mode):
             s.observe("same minimized window and journal record before crash", confirmed, [tile])
             require(json.loads(s.wal.read_bytes())["entries"] == json.loads(original)["entries"],
                     "journal record changed during suspension")
-            require(stopped(), "daemon resumed before crash")
+            require(daemon_stopped(daemon), "daemon resumed before crash")
         before = s.frames[control]
         if s.wal.exists():
             (s.work / "before-crash.json").write_bytes(s.wal.read_bytes())

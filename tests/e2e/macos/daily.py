@@ -48,6 +48,12 @@ def cancel(signum, frame):
     cancelled = True
 
 
+def daemon_stopped(daemon):
+    result = subprocess.run(["/bin/ps", "-p", str(daemon.pid), "-o", "state="],
+                            capture_output=True, text=True, check=True, timeout=2)
+    return result.stdout.strip().startswith("T")
+
+
 def foreground():
     if cancelled:
         raise InterruptedError("daily validation cancelled")

@@ -14,12 +14,14 @@ class ReconnectTests(unittest.TestCase):
         self.assertEqual(errors, ["reduced tile exposed before crash: [0, 182, 1200, 800]"])
 
     def test_operator_control_requires_released_move_of_the_same_reduced_tile(self):
-        screens = [{"area": [0, 41, 1512, 941]}]
-        start = dict(pid=11, id=12, frame=[0, 182, 1200, 800], moveCount=3)
+        screens = [dict(id=1, builtin=True, area=[0, 41, 1512, 941]),
+                   dict(id=2, builtin=False, area=[1512, 30, 1920, 1050])]
+        start = dict(screen=1, pid=11, id=12, frame=[0, 182, 1200, 800], moveCount=3)
         after = dict(start, frame=[80, 90, 1200, 800], moveCount=4,
                      minimized=False, mouseDown=False, titleBar=32)
         self.assertTrue(completed_move(start, after, screens))
-        for change in (dict(id=13), dict(pid=14), dict(mouseDown=True), dict(moveCount=3),
+        for change in (dict(screen=2), dict(screen=2, frame=[1600, 90, 1200, 800]),
+                       dict(frame=[1600, 90, 1200, 800]), dict(id=13), dict(pid=14), dict(mouseDown=True), dict(moveCount=3),
                        dict(minimized=True), dict(frame=start["frame"]),
                        dict(frame=[80, 90, 1200, 799]), dict(frame=[-1199, 950, 1200, 800])):
             self.assertFalse(completed_move(start, dict(after, **change), screens), change)

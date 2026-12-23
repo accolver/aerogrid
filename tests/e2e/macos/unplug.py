@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from daily import Session, cancel, foreground, partition, require, wait
+from daily import Session, cancel, daemon_stopped, foreground, partition, require, wait
 from multi import topology, valid_anchor, visible_width
 
 
@@ -37,7 +37,8 @@ def completed_move(previous, current, screens):
             and current["moveCount"] > previous["moveCount"] and not current["mouseDown"]
             and not current["minimized"] and previous["frame"][:2] != frame[:2]
             and previous["frame"][2:] == frame[2:]
-            and reachable(frame, screens, current["titleBar"]))
+            and any(d["builtin"] and d["id"] == current["screen"]
+                    and reachable(frame, [d], current["titleBar"]) for d in screens))
 
 
 def controls_preserved(primary, live, controls, frames):
@@ -186,6 +187,8 @@ def run(s):
         foreground()
         require(daemon.peer() == daemon.pid and read_topology() == screens
                 and entries() == parked, "session changed")
+        if operator_move:
+            require(daemon_stopped(daemon), "daemon resumed before crash")
         daemon.kill()
         require(daemon.wait(5) == -9, "wrong exit")
         s.children.remove(daemon)
@@ -277,7 +280,8 @@ def run(s):
             require(daemon.peer() == daemon.pid, "wrong daemon")
             daemon.send(signal.SIGSTOP)
             try:
-                notify(f"Drag the {before[c][2]} × {before[c][3]} window by its title bar, then release.")
+                wait("daemon suspended", lambda: daemon_stopped(daemon), s.children, 4)
+                notify(f"Drag the {before[c][2]} × {before[c][3]} window by its title bar. Release on the built-in display.")
                 wait("operator title-bar move", moved, s.children, 150)
                 notify("Checking recovery. Leave windows untouched.")
                 s.observe("user-moved tile before crash", lambda: snapshot() == screens
