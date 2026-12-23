@@ -578,6 +578,12 @@ def run(work, daemon, cli, fixture_cmd):
         from kwin_shortcut import private_owner
         wait("private virtual KWin owns KGlobalAccel", lambda: private_owner(work), [])
         config += "[mode.main.binding]\nctrl-alt-shift-9 = 'workspace 2'\n"
+        config += """[mode.service.binding]
+esc = 'mode main'
+f = ['layout floating tiling', 'mode main']
+[os.linux.kde]
+modal-overlay = true
+"""
     cfg.write_text(config)
     instrument = not mac and raw_measure == "1"
     if instrument and (budget != "loaded" or os.getenv("AEROGRID_GNOME_TRACE") != "0"):
@@ -775,6 +781,21 @@ def run(work, daemon, cli, fixture_cmd):
             from kwin_mid_show import interrupt
             interrupt(before, manager, fixture, wal, snapshot, query, wait, children)
             return
+        if shortcut:
+            # A modal ACK requires actual QWindow and key-item focus. Exercise
+            # re-entry, then let the shortcut scenario verify restored grabs.
+            for _ in range(2):
+                try:
+                    query("mode", "service")
+                except subprocess.CalledProcessError as exc:
+                    raise RuntimeError(exc.output) from exc
+                wait("KWin service popup focused",
+                     lambda: query("list-modes", "--current") == "service", children)
+                if query("list-windows", "--all", "--count") != "2":
+                    raise RuntimeError("KWin service popup changed managed window count")
+                query("mode", "main")
+                wait("KWin main mode restored",
+                     lambda: query("list-modes", "--current") == "main", children)
         events = work / "subscribe.jsonl"
         with events.open("w") as out:
             topics = ["focused-workspace-changed"]
