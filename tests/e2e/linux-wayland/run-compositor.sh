@@ -198,7 +198,7 @@ if [[ $# == 1 ]]; then
     export HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_DATA_HOME="$work/data"
     export XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/state"
     mkdir "$HOME" "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
-    unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS AEROSPACE_SOCKET WAYLAND_SOCKET
+    unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS AEROGRID_SOCKET WAYLAND_SOCKET
     unset XAUTHORITY SESSION_MANAGER XDG_SESSION_ID XDG_SEAT XDG_VTNR DBUS_SYSTEM_BUS_ADDRESS
     unset DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE AT_SPI_BUS_ADDRESS GNOME_DESKTOP_SESSION_ID
     export GSETTINGS_BACKEND=keyfile XDG_SESSION_TYPE=wayland
@@ -291,8 +291,8 @@ fi
 # Shell opens a system-bus connection even in headless mode. Route it to the
 # disposable bus, never to the host's login manager or power services.
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
-export AEROSPACE_SOCKET="$XDG_RUNTIME_DIR/aerospace-rs/s.sock"
-"$bin/aerospaced" --install-bridge "$1"
+export AEROGRID_SOCKET="$XDG_RUNTIME_DIR/aerogrid/s.sock"
+"$bin/aerogrid-daemon" --install-bridge "$1"
 if [[ $soak != 0 ]]; then
     ulimit -c 0
     exec 3> >(/usr/bin/python3 -B tests/e2e/wayland_soak.py "$XDG_RUNTIME_DIR/shell.log")
@@ -304,7 +304,7 @@ if [[ $1 == gnome ]]; then
 if [[ $collision == 1 ]]; then
     cc -Wall -Wextra -Werror -shared -fPIC tests/e2e/linux-wayland/gnome-collision.c -o "$root/collision.so"
 fi
-bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
+bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerogrid@aerogrid.io/extension.js"
 if [[ ${AEROGRID_GNOME_RESTORE_FAILURE:-0} == 1 ]]; then
     # Refuse one live window only in this disposable Shell. Log the actual UDS reply.
     sed -i '/^    _setMinimized(/,/^    }$/ {
@@ -369,7 +369,7 @@ else
 fi
 if [[ ${AEROGRID_MODAL:-0} != 1 && ${AEROGRID_GNOME_TRACE:-1} != 0 ]]; then
     # Only the private installed copies are instrumented.
-    bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js"
+    bridge="$XDG_DATA_HOME/gnome-shell/extensions/aerogrid@aerogrid.io/extension.js"
     cat tests/e2e/linux-wayland/rehide-trace.js >> "$bridge"
     grep -Fq 'Optional diagnostic flush' "$observer/extension.js"
     sed -i '/Optional diagnostic flush/r tests/e2e/linux-wayland/flush-rehide-trace.js' "$observer/extension.js"
@@ -385,7 +385,7 @@ if [[ ${AEROGRID_GESTURES:-0} == 1 || ${AEROGRID_MODAL:-0} == 1 ||
     observer_first=1
     gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test']"
 else
-    gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
+    gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerogrid@aerogrid.io']"
 fi
 gsettings set org.gnome.desktop.interface enable-animations false
 outputs=(--virtual-monitor "${width}x800")
@@ -423,11 +423,11 @@ else
 EOF
     cat > "$XDG_CONFIG_HOME/kwinrc" <<'EOF'
 [Plugins]
-aerospace-rsEnabled=true
+aerogridEnabled=true
 ag-observerEnabled=true
 EOF
     if [[ ${AEROGRID_KWIN_EXISTING:-0} == 1 ]]; then
-        sed -i 's/aerospace-rsEnabled=true/aerospace-rsEnabled=false/' "$XDG_CONFIG_HOME/kwinrc"
+        sed -i 's/aerogridEnabled=true/aerogridEnabled=false/' "$XDG_CONFIG_HOME/kwinrc"
     fi
     export QT_QUICK_BACKEND=software
     export QT_LOGGING_RULES='qml.debug=true;js.debug=true'
@@ -492,7 +492,7 @@ export WAYLAND_DISPLAY=aerogrid-test
 for ((i=0; i<200; i++)); do
     kill -0 "$shell_pid"
     if [[ $observer_first == 1 && -s $XDG_RUNTIME_DIR/frames.json && -z ${enabled:-} ]]; then
-        gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerospace-rs@aerospace-rs.io']"
+        gsettings set org.gnome.shell enabled-extensions "['observer@aerogrid.test', 'aerogrid@aerogrid.io']"
         enabled=1
     fi
     if [[ $1 == kde && -S $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ]] &&
@@ -500,8 +500,8 @@ for ((i=0; i<200; i++)); do
         exec_ready=1
         break
     elif [[ $1 == gnome && -s $XDG_RUNTIME_DIR/frames.json && -S $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ]] &&
-        gdbus introspect --session --dest org.gnome.Shell --object-path /org/aerospace_rs/GnomeBridge |
-            grep -q 'org.aerospace_rs.GnomeBridge'; then
+        gdbus introspect --session --dest org.gnome.Shell --object-path /org/aerogrid/GnomeBridge |
+            grep -q 'org.aerogrid.GnomeBridge'; then
         exec_ready=1
         break
     fi
@@ -524,5 +524,5 @@ if [[ ${AEROGRID_MODAL:-0} == 1 ]]; then
     /usr/bin/python3 -B tests/e2e/linux-wayland/modal.py "$shell_pid" "$bin"
     exit
 fi
-AEROGRID_SHELL_PID=$shell_pid /usr/bin/python3 -B tests/e2e/desktop.py "$XDG_RUNTIME_DIR" "$bin/aerospaced" "$bin/aerospace" \
+AEROGRID_SHELL_PID=$shell_pid /usr/bin/python3 -B tests/e2e/desktop.py "$XDG_RUNTIME_DIR" "$bin/aerogrid-daemon" "$bin/aerogrid" \
     /usr/bin/python3 "tests/e2e/linux-wayland/$fixture"

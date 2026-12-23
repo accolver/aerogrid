@@ -56,7 +56,7 @@ pub(super) fn verify(probe: Option<mpsc::Receiver<bool>>) {
 #[ignore = "v0.5.0 L5 #191: started by the disposable blocked-reload compositor fixture"]
 fn blocked_reload_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = serde_json::from_str(&std::env::var("AEROGRID_LOCK_PROBE_ARGS")?)?;
-    let socket = PathBuf::from(std::env::var("AEROSPACE_SOCKET")?);
+    let socket = PathBuf::from(std::env::var("AEROGRID_SOCKET")?);
     let _ = SOCKET.set(socket.clone());
     let status = super::run_args(&args);
     if status != 0 {

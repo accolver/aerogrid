@@ -4,7 +4,7 @@
 //!
 //! Hard invariants enforced here:
 //! - Executes strictly off-Brain and off-Main on a dedicated serial `Utility` GCD queue
-//!   (`io.aerospace-rs.login-item`).
+//!   (`io.aerogrid.login-item`).
 //! - Checks bundle state (`NSBundle::mainBundle()`) before calling `SMAppService`:
 //!   - Unbundled binaries (`cargo run`, bare Homebrew binary): `enabled == false` returns `Ok(false)`;
 //!     `enabled == true` returns an actionable `PlatformError::OsError`.
@@ -33,7 +33,7 @@ impl LoginItemManager {
     pub(crate) fn new() -> Self {
         let attr =
             DispatchQueueAttr::with_qos_class(DispatchQueueAttr::SERIAL, DispatchQoS::Utility, 0);
-        let queue = DispatchQueue::new("io.aerospace-rs.login-item", Some(&*attr));
+        let queue = DispatchQueue::new("io.aerogrid.login-item", Some(&*attr));
         Self { queue }
     }
 
@@ -85,7 +85,7 @@ pub(crate) fn set_login_item_sync(enabled: bool) -> Result<bool, PlatformError> 
             return Ok(false);
         }
         return Err(PlatformError::OsError(
-            "start-at-login requires running AeroGrid from an installed signed AeroSpaceRS.app bundle"
+            "start-at-login requires running AeroGrid from an installed signed AeroGrid.app bundle"
                 .to_owned(),
         ));
     };

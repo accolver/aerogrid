@@ -14,7 +14,7 @@ BUS = "org.freedesktop.DBus"
 BUS_PATH = "/org/freedesktop/DBus"
 SERVICES = ("org.kde.KWin", "org.kde.kglobalaccel")
 COMPONENT = "org.kde.kglobalaccel.Component"
-APP = "aerospace-rs"
+APP = "aerogrid"
 KEYS = {digit: [0x08000000 | ord(digit), 0, 0, 0] for digit in "21"}
 
 
@@ -25,7 +25,7 @@ def private_kwin(work, pid):
             or any(os.getenv("AEROGRID_" + key, "0") not in ("", "0") for key in
                    ("KWIN_SHORTCUT", "KWIN_PRIORITY", "KWIN_RELOAD", "GNOME_LOADED_CHORDS"))
             or os.getenv("XDG_CURRENT_DESKTOP") != "KDE"
-            or os.getenv("AEROSPACE_SOCKET") != str(work / "aerospace-rs/s.sock")
+            or os.getenv("AEROGRID_SOCKET") != str(work / "aerogrid/s.sock")
             or not (work / "aerogrid-test").is_socket() or (work / "aerogrid-test").is_symlink()):
         raise RuntimeError("expected isolated KWin loaded runner")
 

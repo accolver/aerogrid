@@ -21,7 +21,7 @@ new_key_type! {
     pub struct WindowKey;
 }
 
-/// Stable external window ID (`--window-id`, `AEROSPACE_WINDOW_ID`, `subscribe`).
+/// Stable external window ID (`--window-id`, `AEROGRID_WINDOW_ID`, `subscribe`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WindowId(pub u64);
 

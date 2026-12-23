@@ -65,7 +65,7 @@ async fn shutdown_on_private_bus(address: &str, scenario: Shutdown) {
     let ipc = state.join("s.sock");
     let wal = state.join("recovery.json");
     let before = seed_journal(&wal);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_aerospaced"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aerogrid-daemon"))
         .env_clear()
         .env("HOME", home)
         .env("XDG_RUNTIME_DIR", &state)
@@ -83,7 +83,7 @@ async fn shutdown_on_private_bus(address: &str, scenario: Shutdown) {
     let socket = if kde {
         ipc.clone()
     } else {
-        state.join("gnome-bridge.sock")
+        state.join("aerogrid-gnome.sock")
     };
     // Wait for the daemon's SIGTERM handler before requesting graceful exit.
     loop {

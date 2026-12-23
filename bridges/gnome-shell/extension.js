@@ -1,12 +1,12 @@
 // AeroGrid GNOME Shell 46-51 Wayland Bridge (`TDD.md §8.3`, `AGENTS.md §4`).
 //
 // Design laws strictly enforced here:
-// - Zero tree/layout/config logic: every command comes from `aerospaced` over local UDS NDJSON.
+// - Zero tree/layout/config logic: every command comes from `aerogrid-daemon` over local UDS NDJSON.
 // - Zero `Gio.DataInputStream.read_line*`: bounded 64 KiB `read_bytes_async` + 1 MiB cap (`R1-C3`).
 // - Zero `Main.wm._minimizeWindow` monkey-patching: uses `Main.wm.skipNextEffect(actor)`.
 // - Zero `global.context.get_backend()` calls: uses `getDefaultSeat(global, Clutter)` (`compat.js`).
 // - Synchronous `disable()` disconnecting ALL signals BEFORE restoring hidden windows (`R2-C1`).
-// - Exports `/org/aerospace_rs/GnomeBridge` (`RecoverWindows() -> u`) on GNOME Shell's own bus (`R2-C5`).
+// - Exports `/org/aerogrid/GnomeBridge` (`RecoverWindows() -> u`) on GNOME Shell's own bus (`R2-C5`).
 
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
@@ -40,10 +40,10 @@ Gio._promisify(Gio.SocketClient.prototype, 'connect_async', 'connect_finish');
 Gio._promisify(Gio.InputStream.prototype, 'read_bytes_async', 'read_bytes_finish');
 Gio._promisify(Gio.OutputStream.prototype, 'write_bytes_async', 'write_bytes_finish');
 
-const BRIDGE_DBUS_PATH = '/org/aerospace_rs/GnomeBridge';
+const BRIDGE_DBUS_PATH = '/org/aerogrid/GnomeBridge';
 const BRIDGE_DBUS_XML = `
 <node>
-  <interface name="org.aerospace_rs.GnomeBridge">
+  <interface name="org.aerogrid.GnomeBridge">
     <method name="RecoverWindows">
       <arg type="u" direction="out" name="restored"/>
     </method>
@@ -81,7 +81,7 @@ export default class AeroGridGnomeBridge extends Extension {
         this._virtualPointer = null;
 
         this._trackedWindows = new Map(); // windowId -> { win, signals, pending }
-        this._hiddenByAerospace = new Set(); // windowId
+        this._hiddenByAerogrid = new Set(); // windowId
         this._pendingMinimizeOps = new Map(); // windowId -> count
         this._firstFrameTimers = new Map(); // windowId -> sourceId
         this._firstFrameSignals = new Map(); // windowId -> { actor, ffId }
@@ -179,7 +179,7 @@ export default class AeroGridGnomeBridge extends Extension {
 
         // 6. Synchronously restore every window hidden by AeroGrid so screen lock never strands windows.
         for (const [winId, entry] of trackedSnapshot) {
-            if (this._hiddenByAerospace.has(winId) || entry.unresolvedHide) {
+            if (this._hiddenByAerogrid.has(winId) || entry.unresolvedHide) {
                 try {
                     // Last chance to undo an uninterrupted hide. Unminimize is
                     // idempotent; never suppress a future effect on an unknown state.
@@ -195,7 +195,7 @@ export default class AeroGridGnomeBridge extends Extension {
                 }
             }
         }
-        this._hiddenByAerospace.clear();
+        this._hiddenByAerogrid.clear();
         this._pendingMinimizeOps.clear();
 
         // 7. Close UDS socket.
@@ -250,7 +250,7 @@ export default class AeroGridGnomeBridge extends Extension {
         if (this._trackedWindows.get(winId) !== entry || entry.unresolvedHide !== evidence) return false;
         if (evidence) {
             delete entry.unresolvedHide;
-            if (minimized) this._hiddenByAerospace.add(winId);
+            if (minimized) this._hiddenByAerogrid.add(winId);
         }
         return true;
     }
@@ -258,11 +258,11 @@ export default class AeroGridGnomeBridge extends Extension {
     _restoreOwnedHide(winId, entry, recovery = null) {
         if (entry.readingMinimize) return false;
         const evidence = entry.unresolvedHide;
-        if (!evidence && !this._hiddenByAerospace.has(winId)) return true;
+        if (!evidence && !this._hiddenByAerogrid.has(winId)) return true;
         const { win } = entry;
         const minimized = win.minimized;
         if (!this._resolveHide(winId, entry, evidence, minimized)) return false;
-        const owned = () => this._trackedWindows.get(winId) === entry && this._hiddenByAerospace.has(winId);
+        const owned = () => this._trackedWindows.get(winId) === entry && this._hiddenByAerogrid.has(winId);
         if (minimized) {
             if (!owned()) return false;
             const actor = win.get_compositor_private?.();
@@ -275,7 +275,7 @@ export default class AeroGridGnomeBridge extends Extension {
             if (!owned()) return false;
             if (stillMinimized) return this._setMinimized(winId, entry, false, recovery);
         }
-        this._hiddenByAerospace.delete(winId);
+        this._hiddenByAerogrid.delete(winId);
         return true;
     }
 
@@ -294,7 +294,7 @@ export default class AeroGridGnomeBridge extends Extension {
         this._clearAllAccelerators();
         const summary = { restored: 0, failed: 0 };
         // Restoring one window can synchronously release or replace another.
-        const owners = Array.from(this._hiddenByAerospace, id => [id, this._trackedWindows.get(id)]);
+        const owners = Array.from(this._hiddenByAerogrid, id => [id, this._trackedWindows.get(id)]);
         for (const [id, entry] of this._trackedWindows) {
             if (entry.unresolvedHide) owners.push([id, entry]);
         }
@@ -308,9 +308,9 @@ export default class AeroGridGnomeBridge extends Extension {
                 // Continue the batch. Only remaining live ownership is a failure.
             }
         }
-        for (const id of this._hiddenByAerospace) {
+        for (const id of this._hiddenByAerogrid) {
             if (this._trackedWindows.has(id)) summary.failed++;
-            else this._hiddenByAerospace.delete(id);
+            else this._hiddenByAerogrid.delete(id);
         }
         for (const entry of this._trackedWindows.values()) {
             if (entry.unresolvedHide) summary.failed++;
@@ -334,7 +334,7 @@ export default class AeroGridGnomeBridge extends Extension {
             read_only: false,
             workspaces: ['1'],
         });
-        Main.panel.addToStatusArea('aerospace-rs', this._indicator);
+        Main.panel.addToStatusArea('aerogrid', this._indicator);
     }
 
     _rebuildTrayMenu(state) {
@@ -539,7 +539,7 @@ export default class AeroGridGnomeBridge extends Extension {
             const rect = win.get_frame_rect();
             return rect.width > 0 && rect.height > 0;
         };
-        const minimized = () => win.minimized || this._hiddenByAerospace.has(winId);
+        const minimized = () => win.minimized || this._hiddenByAerogrid.has(winId);
         let settled = false;
         let publishing = false;
         const admit = () => {
@@ -689,7 +689,7 @@ export default class AeroGridGnomeBridge extends Extension {
             }
             this._trackedWindows.delete(winId);
         }
-        this._hiddenByAerospace.delete(winId);
+        this._hiddenByAerogrid.delete(winId);
         this._pendingMinimizeOps.delete(winId);
         this._send({ type: 'WindowDestroyed', window_id: winId });
     }
@@ -743,11 +743,11 @@ export default class AeroGridGnomeBridge extends Extension {
                     // Keep recovery evidence on this registration only. No
                     // WindowHidden or restore authority until a read confirms it.
                     entry.unresolvedHide = attempt;
-                    this._hiddenByAerospace.delete(winId);
+                    this._hiddenByAerogrid.delete(winId);
                 } else if (target && applied) {
-                    this._hiddenByAerospace.add(winId);
+                    this._hiddenByAerogrid.add(winId);
                 } else if (target || minimized === false || attempt.observed) {
-                    const owned = this._hiddenByAerospace.delete(winId);
+                    const owned = this._hiddenByAerogrid.delete(winId);
                     if (owned && applied && recovery) recovery.restored++;
                 }
             }
@@ -764,7 +764,7 @@ export default class AeroGridGnomeBridge extends Extension {
         const attempt = entry.minimizeAttempt;
         const revoke = () => {
             if (attempt) attempt.interrupted = true;
-            this._hiddenByAerospace.delete(winId);
+            this._hiddenByAerogrid.delete(winId);
             this._pendingMinimizeOps.delete(winId);
         };
         // A property read can dispatch more notifications. Classify the newest
@@ -803,7 +803,7 @@ export default class AeroGridGnomeBridge extends Extension {
             revoke();
         }
         const pending = this._pendingMinimizeOps.get(winId) || 0;
-        if (pending > 0 && minimized !== this._hiddenByAerospace.has(winId)) {
+        if (pending > 0 && minimized !== this._hiddenByAerogrid.has(winId)) {
             // A lost echo must not swallow a later transition in the opposite direction.
             this._pendingMinimizeOps.delete(winId);
         } else if (pending > 0) {
@@ -814,11 +814,11 @@ export default class AeroGridGnomeBridge extends Extension {
             }
             return;
         }
-        if (this._hiddenByAerospace.has(winId)) {
+        if (this._hiddenByAerogrid.has(winId)) {
             if (!minimized) {
                 // External activation (e.g. clicking an icon in Dash/Overview) un-minimized a
                 // window on an inactive workspace (`R1-H2`).
-                this._hiddenByAerospace.delete(winId);
+                this._hiddenByAerogrid.delete(winId);
                 this._send({ type: 'ExternalActivateWindowRequested', window_id: winId });
             }
             return;
@@ -835,28 +835,28 @@ export default class AeroGridGnomeBridge extends Extension {
     _resolveSocketPath() {
         const runtimeDir = GLib.getenv('XDG_RUNTIME_DIR');
         if (runtimeDir && runtimeDir.startsWith('/')) {
-            return GLib.build_filenamev([runtimeDir, 'aerospace-rs', 'gnome-bridge.sock']);
+            return GLib.build_filenamev([runtimeDir, 'aerogrid', 'aerogrid-gnome.sock']);
         }
         // Match Rust daemon's exact fallback chain (`TDD.md §8.3`, `R1-M3`):
         // `$XDG_RUNTIME_DIR` -> `/run/user/<uid>` (if accessible) -> `$XDG_STATE_HOME` -> `$HOME/.local/state`.
         try {
             const runUser = GLib.get_user_runtime_dir();
             if (runUser && runUser.startsWith('/run/user/') && GLib.file_test(runUser, GLib.FileTest.IS_DIR)) {
-                return GLib.build_filenamev([runUser, 'aerospace-rs', 'gnome-bridge.sock']);
+                return GLib.build_filenamev([runUser, 'aerogrid', 'aerogrid-gnome.sock']);
             }
         } catch {
             // Fall through to XDG_STATE_HOME.
         }
         const stateHome = GLib.getenv('XDG_STATE_HOME');
         if (stateHome && stateHome.startsWith('/')) {
-            return GLib.build_filenamev([stateHome, 'aerospace-rs', 'gnome-bridge.sock']);
+            return GLib.build_filenamev([stateHome, 'aerogrid', 'aerogrid-gnome.sock']);
         }
         return GLib.build_filenamev([
             GLib.get_home_dir(),
             '.local',
             'state',
-            'aerospace-rs',
-            'gnome-bridge.sock',
+            'aerogrid',
+            'aerogrid-gnome.sock',
         ]);
     }
 
@@ -920,7 +920,7 @@ export default class AeroGridGnomeBridge extends Extension {
             const snapshot = extractGnomeWindowSnapshot(entry.win, Meta, minimized ?? true);
             if (this._trackedWindows.get(winId) !== entry) continue;
             if (minimized !== null) this._resolveHide(winId, entry, evidence, minimized);
-            snapshot.hidden_by_aerospace = this._hiddenByAerospace.has(winId);
+            snapshot.hidden_by_aerogrid = this._hiddenByAerogrid.has(winId);
             windows.push(snapshot);
         }
         const monitors = extractGnomeMonitors(global, Main.layoutManager);
@@ -998,10 +998,10 @@ export default class AeroGridGnomeBridge extends Extension {
         if (this._destroyed || this._connection) {
             return;
         }
-        // Arm 3s auto-restore timer so a crashed `aerospaced` NEVER strands hidden windows (`TDD.md §8.3`).
+        // Arm 3s auto-restore timer so a crashed `aerogrid-daemon` NEVER strands hidden windows (`TDD.md §8.3`).
         if (
             this._disconnectRestoreTimer === 0 &&
-            (this._hiddenByAerospace.size > 0 || this._modalActive || this._grabbedActions.size > 0 ||
+            (this._hiddenByAerogrid.size > 0 || this._modalActive || this._grabbedActions.size > 0 ||
                 Array.from(this._trackedWindows.values()).some(entry => entry.unresolvedHide))
         ) {
             this._disconnectRestoreTimer = GLib.timeout_add(
@@ -1257,7 +1257,7 @@ export default class AeroGridGnomeBridge extends Extension {
                 if (minimized === null || !current()) continue;
             }
             // A native minimize can race effect setup even if its signal was lost.
-            if (minimized && !this._hiddenByAerospace.has(winId)) {
+            if (minimized && !this._hiddenByAerogrid.has(winId)) {
                 this._send({ type: 'WindowStateChanged', window_id: winId, is_minimized: true });
                 continue;
             }

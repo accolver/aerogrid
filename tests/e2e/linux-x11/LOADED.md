@@ -4,7 +4,7 @@ From the workspace root on Linux with Python 3, Xvfb (XTEST, default evdev
 keymap), `dbus-run-session` and readable `/proc`:
 
 ```sh
-cargo build --locked --release --bin aerospaced --bin aerospace --example x11-load-client
+cargo build --locked --release --bin aerogrid-daemon --bin aerogrid --example x11-load-client
 dbus-run-session -- python3 -B tests/e2e/linux-x11/loaded.py
 # Separate instrumented run for Brain and Stage B p99 and XTEST dispatch p95:
 AEROGRID_MEASURE_LOADED=1 dbus-run-session -- python3 -B tests/e2e/linux-x11/loaded.py
@@ -127,9 +127,9 @@ this sampling cannot rule out other contention.
 | p95 in ms, 100 fresh processes per cell | Workspace only | Interleaved controls | Workspace only |
 | --- | ---: | ---: | ---: |
 | `/usr/bin/true` | — | 0.489 | — |
-| `aerospace --version` (no IPC) | — | 1.164 | — |
-| `aerospace list-modes --current` | — | 1.231 | — |
-| `aerospace workspace 2/1` | 1.378 | 1.242 | 1.438 |
+| `aerogrid --version` (no IPC) | — | 1.164 | — |
+| `aerogrid list-modes --current` | — | 1.231 | — |
+| `aerogrid workspace 2/1` | 1.378 | 1.242 | 1.438 |
 | Workspace child runnable wait | 0.000 | 0.011 | 0.003 |
 
 No workspace process exceeded 5 ms in those 300 switches. The no-IPC

@@ -3,8 +3,8 @@
 use std::process::Command;
 
 #[test]
-fn aerospaced_binary_handles_help_version_and_invalid_flags() {
-    let bin = env!("CARGO_BIN_EXE_aerospaced");
+fn aerogrid_daemon_binary_handles_help_version_and_invalid_flags() {
+    let bin = env!("CARGO_BIN_EXE_aerogrid-daemon");
 
     for flag in ["-h", "--help"] {
         let res = Command::new(bin).arg(flag).output();
@@ -12,7 +12,7 @@ fn aerospaced_binary_handles_help_version_and_invalid_flags() {
         if let Ok(out) = res {
             assert_eq!(out.status.code(), Some(0));
             let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(stdout.contains("aerospaced "));
+            assert!(stdout.contains("aerogrid-daemon "));
         }
     }
 
@@ -22,7 +22,7 @@ fn aerospaced_binary_handles_help_version_and_invalid_flags() {
         if let Ok(out) = res {
             assert_eq!(out.status.code(), Some(0));
             let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(stdout.contains("aerospaced "));
+            assert!(stdout.contains("aerogrid-daemon "));
         }
     }
 
@@ -38,7 +38,7 @@ fn aerospaced_binary_handles_help_version_and_invalid_flags() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
-async fn aerospaced_auto_discovers_default_config_and_rejects_ambiguous_configs() {
+async fn aerogrid_daemon_auto_discovers_default_config_and_rejects_ambiguous_configs() {
     use std::path::Path;
     use std::process::{Child, Stdio};
     use std::time::{Duration, Instant};
@@ -91,19 +91,22 @@ async fn aerospaced_auto_discovers_default_config_and_rejects_ambiguous_configs(
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("mock aerospaced never became ready at {}", sock.display());
+        panic!(
+            "mock aerogrid-daemon never became ready at {}",
+            sock.display()
+        );
     }
 
-    let bin = env!("CARGO_BIN_EXE_aerospaced");
+    let bin = env!("CARGO_BIN_EXE_aerogrid-daemon");
     let Ok(tmp) = tempfile::tempdir() else {
         panic!("tempdir failed");
     };
     let home = tmp.path().join("home");
     let xdg = tmp.path().join("xdg");
-    assert!(std::fs::create_dir_all(xdg.join("aerospace")).is_ok());
+    assert!(std::fs::create_dir_all(xdg.join("aerogrid")).is_ok());
     assert!(std::fs::create_dir_all(&home).is_ok());
 
-    // Case 1: Start with NO user config (`DefaultEmbedded`), then dynamically create `~/.aerospace.toml`
+    // Case 1: Start with NO user config (`DefaultEmbedded`), then dynamically create `~/.aerogrid.toml`
     // -> `reload-config` MUST discover it, watch it, reject later ambiguity, and fall back on delete (`H3`)!
     let sock1 = tmp.path().join("run1").join("s.sock");
     let wal1 = tmp.path().join("wal1").join("recovery.json");
@@ -143,8 +146,8 @@ async fn aerospaced_auto_discovers_default_config_and_rejects_ambiguous_configs(
         default_ws.stdout
     );
 
-    // Create `~/.aerospace.toml` after startup and reload!
-    let dotfile = home.join(".aerospace.toml");
+    // Create `~/.aerogrid.toml` after startup and reload!
+    let dotfile = home.join(".aerogrid.toml");
     assert!(
         std::fs::write(
             &dotfile,
@@ -169,7 +172,7 @@ async fn aerospaced_auto_discovers_default_config_and_rejects_ambiguous_configs(
     );
 
     // Introduce ambiguity at runtime -> `reload-config` MUST fail with exit 2 on stdout and keep old config!
-    let xdg_cfg = xdg.join("aerospace").join("aerospace.toml");
+    let xdg_cfg = xdg.join("aerogrid").join("aerogrid.toml");
     assert!(std::fs::write(&xdg_cfg, "config-version = 2\n").is_ok());
     let runtime_ambig = ipc(&sock1, &["reload-config"]).await;
     assert_eq!(runtime_ambig.exit_code, 2);
@@ -189,7 +192,7 @@ async fn aerospaced_auto_discovers_default_config_and_rejects_ambiguous_configs(
     );
     drop(g1);
 
-    // Case 2: `$HOME/.aerospace.toml` exists at startup -> auto-discovered, watched, and queryable via dotted keys!
+    // Case 2: `$HOME/.aerogrid.toml` exists at startup -> auto-discovered, watched, and queryable via dotted keys!
     assert!(
         std::fs::write(
             &dotfile,
@@ -228,7 +231,7 @@ async fn aerospaced_auto_discovers_default_config_and_rejects_ambiguous_configs(
         "reload-config; mode main"
     );
     // Verify auto-discovered config is actively watched when `auto-reload-config = true`!
-    let dot_tmp = home.join(".aerospace.toml.new");
+    let dot_tmp = home.join(".aerogrid.toml.new");
     assert!(
         std::fs::write(
             &dot_tmp,
@@ -252,11 +255,11 @@ async fn aerospaced_auto_discovers_default_config_and_rejects_ambiguous_configs(
     }
     assert!(
         saw_auto,
-        "auto-discovered ~/.aerospace.toml must be watched when auto-reload-config = true"
+        "auto-discovered ~/.aerogrid.toml must be watched when auto-reload-config = true"
     );
     drop(g2);
 
-    // Case 3: Both `$HOME/.aerospace.toml` and `$XDG_CONFIG_HOME/aerospace/aerospace.toml` exist -> fatal exit 2!
+    // Case 3: Both `$HOME/.aerogrid.toml` and `$XDG_CONFIG_HOME/aerogrid/aerogrid.toml` exist -> fatal exit 2!
     assert!(std::fs::write(&xdg_cfg, "config-version = 2\n").is_ok());
     let sock3 = tmp.path().join("run3").join("s.sock");
     let wal3 = tmp.path().join("wal3").join("recovery.json");
@@ -276,8 +279,8 @@ async fn aerospaced_auto_discovers_default_config_and_rejects_ambiguous_configs(
     let stderr = String::from_utf8_lossy(&ambig.stderr);
     assert!(
         stderr.contains("Ambiguous config error")
-            && stderr.contains(".aerospace.toml")
-            && stderr.contains("aerospace.toml"),
+            && stderr.contains(".aerogrid.toml")
+            && stderr.contains("aerogrid.toml"),
         "expected ambiguity diagnostic listing both files, got: {stderr}"
     );
 }
@@ -315,14 +318,14 @@ fn run_recover_only_cmd(
 
 #[cfg(unix)]
 #[test]
-fn aerospaced_recover_only_enforces_lock_authority_0600_status_and_watchdog_handoff() {
+fn aerogrid_daemon_recover_only_enforces_lock_authority_0600_status_and_watchdog_handoff() {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use aero_daemon::{WAL_SCHEMA_VERSION, WalDocument, WalPayload};
     use aero_ipc::unix_sec::{SocketLockAttempt, try_acquire_socket_lock};
 
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_aerospaced"));
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_aerogrid-daemon"));
     let Ok(tmp) = tempfile::tempdir() else {
         panic!("tempdir failed");
     };
@@ -405,14 +408,14 @@ fn aerospaced_recover_only_enforces_lock_authority_0600_status_and_watchdog_hand
 
 #[cfg(unix)]
 #[test]
-fn aerospaced_watchdog_and_cli_recover_windows_handoff_end_to_end() {
+fn aerogrid_daemon_watchdog_and_cli_recover_windows_handoff_end_to_end() {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::Stdio;
 
     use aero_daemon::{WAL_SCHEMA_VERSION, WalDocument, WalPayload};
 
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_aerospaced"));
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_aerogrid-daemon"));
     let Ok(tmp) = tempfile::tempdir() else {
         panic!("tempdir failed");
     };
@@ -433,11 +436,11 @@ fn aerospaced_watchdog_and_cli_recover_windows_handoff_end_to_end() {
     })
     .unwrap_or_else(|e| panic!("seal WAL failed: {e}"));
 
-    // 1. Real sibling `aerospaced-watchdog` <-> real `aerospaced` crash-recovery handoff (`C2`, `M6`):
+    // 1. Real sibling `aerogrid-watchdog` <-> real `aerogrid-daemon` crash-recovery handoff (`C2`, `M6`):
     //    Write WAL with live `daemon_pid == std::process::id()` (simulating macOS zombie / SMP race),
-    //    drop watchdog stdin pipe -> real `aerospaced-watchdog` acquires `s.lock`, spawns sibling
-    //    `aerospaced --recover-only --watchdog-holds-lock`, verifies & consumes WAL cleanly!
-    let sibling_watchdog = bin.with_file_name("aerospaced-watchdog");
+    //    drop watchdog stdin pipe -> real `aerogrid-watchdog` acquires `s.lock`, spawns sibling
+    //    `aerogrid-daemon --recover-only --watchdog-holds-lock`, verifies & consumes WAL cleanly!
+    let sibling_watchdog = bin.with_file_name("aerogrid-watchdog");
     if sibling_watchdog.is_file() {
         assert!(
             std::fs::write(&wal_path, serde_json::to_vec(&live_doc).unwrap_or_default()).is_ok()
@@ -463,13 +466,13 @@ fn aerospaced_watchdog_and_cli_recover_windows_handoff_end_to_end() {
         );
         assert!(
             !wal_path.exists(),
-            "real watchdog -> real aerospaced MUST recover & consume WAL even when daemon_pid is still exiting/zombie"
+            "real watchdog -> real aerogrid-daemon MUST recover & consume WAL even when daemon_pid is still exiting/zombie"
         );
     }
 
-    // 2. Real sibling `aerospace recover-windows` CLI end-to-end (`M6`):
+    // 2. Real sibling `aerogrid recover-windows` CLI end-to-end (`M6`):
     //    Verifies `0600` status-file roundtrip AND automatic temp status-file cleanup!
-    let sibling_cli = bin.with_file_name("aerospace");
+    let sibling_cli = bin.with_file_name("aerogrid");
     if sibling_cli.is_file() {
         verify_cli_recover_windows_handoff(&sibling_cli, tmp.path());
     }
@@ -494,10 +497,10 @@ fn verify_cli_recover_windows_handoff(sibling_cli: &std::path::Path, tmp_root: &
     }
 
     #[cfg(target_os = "macos")]
-    if std::path::Path::new("/Applications/AeroSpaceRS.app/Contents/Info.plist").is_file() {
+    if std::path::Path::new("/Applications/AeroGrid.app/Contents/Info.plist").is_file() {
         eprintln!(
-            "NOTE: skipping CLI `aerospace recover-windows` smoke sub-check because \
-             /Applications/AeroSpaceRS.app is installed (would launch installed app via \
+            "NOTE: skipping CLI `aerogrid recover-windows` smoke sub-check because \
+             /Applications/AeroGrid.app is installed (would launch installed app via \
              LaunchServices against the real user WAL)"
         );
         return;
@@ -511,7 +514,7 @@ fn verify_cli_recover_windows_handoff(sibling_cli: &std::path::Path, tmp_root: &
     let mut cmd = Command::new(sibling_cli);
     cmd.env("HOME", &cli_home)
         .env("XDG_STATE_HOME", &cli_state)
-        .env_remove("AEROSPACE_SOCKET");
+        .env_remove("AEROGRID_SOCKET");
 
     #[cfg(target_os = "macos")]
     let status_dir = {
@@ -529,7 +532,7 @@ fn verify_cli_recover_windows_handoff(sibling_cli: &std::path::Path, tmp_root: &
             std::fs::set_permissions(&cli_runtime, std::fs::Permissions::from_mode(0o700)).is_ok()
         );
         cmd.env("XDG_RUNTIME_DIR", &cli_runtime);
-        cli_runtime.join("aerospace-rs")
+        cli_runtime.join("aerogrid")
     };
 
     let _cleanup_guard = EmptyDirCleanupGuard {
@@ -542,11 +545,11 @@ fn verify_cli_recover_windows_handoff(sibling_cli: &std::path::Path, tmp_root: &
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap_or_else(|e| panic!("spawn real aerospace recover-windows failed: {e}"));
+        .unwrap_or_else(|e| panic!("spawn real aerogrid recover-windows failed: {e}"));
     let child_pid = child.id();
     let cli_out = child
         .wait_with_output()
-        .unwrap_or_else(|e| panic!("wait real aerospace recover-windows failed: {e}"));
+        .unwrap_or_else(|e| panic!("wait real aerogrid recover-windows failed: {e}"));
     assert_eq!(
         cli_out.status.code(),
         Some(0),
@@ -584,7 +587,7 @@ fn verify_cli_recover_windows_handoff(sibling_cli: &std::path::Path, tmp_root: &
 #[cfg(target_os = "linux")]
 #[test]
 #[allow(clippy::too_many_lines)]
-fn aerospaced_wayland_cli_install_bridge_autodetect_and_fifo_sink_on_tokio() {
+fn aerogrid_daemon_wayland_cli_install_bridge_autodetect_and_fifo_sink_on_tokio() {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -601,7 +604,7 @@ fn aerospaced_wayland_cli_install_bridge_autodetect_and_fifo_sink_on_tokio() {
         BackendCapabilities, CoordSpace, MonitorInfo, PlatformEvent, Rect, SimInstant,
     };
 
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_aerospaced"));
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_aerogrid-daemon"));
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
     let data_home = tmp.path().join("share");
     assert!(std::fs::create_dir_all(&data_home).is_ok());

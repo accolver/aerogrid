@@ -1,8 +1,0 @@
-[Desktop Entry]
-Name=AeroGrid (X11)
-Comment=Cross-platform tiling window manager mimicking AeroSpace (X11 standalone session)
-Exec=aerospaced --backend x11
-TryExec=aerospaced
-Type=Application
-DesktopNames=AeroGrid;AeroSpace;
-Keywords=tiling;wm;windowmanager;aerospace;aerogrid;

@@ -1493,7 +1493,7 @@ impl X11Worker {
             }
             X11Command::QueryPointer { token } => self.handle_query_pointer(token),
             X11Command::SetLoginItem { token, enabled } => {
-                // Standalone X11 uses `/usr/share/xsessions/aerospace.desktop` (`TDD.md §8.1`).
+                // Standalone X11 uses `/usr/share/xsessions/aerogrid.desktop` (`TDD.md §8.1`).
                 self.emit(PlatformEvent::RpcResult {
                     token,
                     result: Ok(RpcPayload::LoginItemUpdated { enabled }),

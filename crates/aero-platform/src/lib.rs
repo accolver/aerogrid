@@ -1,6 +1,6 @@
 #![forbid(unsafe_code, clippy::disallowed_methods, clippy::disallowed_types)]
 
-//! Pure platform-boundary contracts for `aerospace-rs` (TDD.md §2, §6.1).
+//! Pure platform-boundary contracts for `aerogrid` (TDD.md §2, §6.1).
 //!
 //! Contains zero OS FFI, zero syscalls, and zero wall-clock reads.
 

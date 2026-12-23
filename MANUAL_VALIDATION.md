@@ -12,7 +12,7 @@ Keep a second login or SSH connection available to collect evidence.
 1. Follow the [Aqua setup](tests/e2e/macos/README.md). Use three extended
    screens with the primary on the left, removable 1× panel in the middle
    and 2× panel on the right. Stage the release bundle once, grant it
-   Accessibility and set `AEROSPACE_E2E_APP_DIR` to its containing folder.
+   Accessibility and set `AEROGRID_E2E_APP_DIR` to its containing folder.
    Run over SSH as the foreground user. Save console output per trial.
 2. Run `AEROGRID_DISPOSABLE_AQUA=1 bash tests/e2e/macos/run_e2e.sh --multi`
    as the connected baseline. Resolve any setup failure before continuing.
@@ -43,7 +43,7 @@ Keep a second login or SSH connection available to collect evidence.
 Test X11, GNOME and Plasma separately. Use two extended monitors at different
 scales where supported. Put one visible editor and one hidden browser on the
 removable screen, and a visible control on the primary. Capture native frames
-and `aerospace list-windows --all` before and after each action.
+and `aerogrid list-windows --all` before and after each action.
 
 1. Disconnect, switch workspaces, reconnect, then change the primary and
    repeat. Confirm focus, reachable title bars, no duplication and correct
@@ -64,7 +64,7 @@ and Firefox. Record browser version and native vs custom title bar.
 - Drag an empty title-bar region normally onto the other tile: swap, no float.
 - Hold Alt (Option on Mac) before pressing, begin moving, release the modifier
   first, then drop. Require free movement, sibling reflow and persistent
-  floating geometry. Repeat across screens and return with `aerospace layout tiling`.
+  floating geometry. Repeat across screens and return with `aerogrid layout tiling`.
 - Try click-only, resize, and compositor cancellation where supported: no
   detachment. Disable the GNOME bridge mid-move and verify the next move works.
 - Drag a **tab** into the other browser's tab strip. Record browser acceptance

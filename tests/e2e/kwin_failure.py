@@ -32,7 +32,7 @@ def kwin_id(value):
 
 def script_status(work):
     """Query only the private runner's KWin, even if the well-known name changes."""
-    status = {"ag-observer": "unavailable", "aerospace-rs": "unavailable"}
+    status = {"ag-observer": "unavailable", "aerogrid": "unavailable"}
     address = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
     if (not address or not work.match("/tmp/aerogrid-test.*/run")
             or str(work) != os.environ.get("XDG_RUNTIME_DIR")

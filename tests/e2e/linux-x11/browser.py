@@ -529,7 +529,7 @@ def cli_output(cli, sock, deadline, *args):
         return left
 
     remaining()
-    child = sp.Popen([cli, *args], env=dict(os.environ, AEROSPACE_SOCKET=str(sock)),
+    child = sp.Popen([cli, *args], env=dict(os.environ, AEROGRID_SOCKET=str(sock)),
                      stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL)
     try:
         data = bytearray()
@@ -730,7 +730,7 @@ def verify_caption_trace(events, held_count, move, tiles, press, control_bounds,
 
 def exercise(stack, args, home, x, *, fixture=None):
     managed_caption = fixture is None and args.caption_swap
-    cfg = home / ".aerospace.toml"
+    cfg = home / ".aerogrid.toml"
     cfg.write_text("""config-version = 2
 [mode.main.binding]
 alt-1 = 'workspace 1'
@@ -1419,7 +1419,7 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("daemon", type=Path)
     parser.add_argument("--diagnostic-cli", type=Path,
-                        help="matching aerospace binary for bounded workspace failure traces")
+                        help="matching aerogrid binary for bounded workspace failure traces")
     parser.add_argument("--require-renderer-sandbox", action="store_true",
                         help="require Chromium renderer isolation in a private PID namespace")
     scenario = parser.add_mutually_exclusive_group()

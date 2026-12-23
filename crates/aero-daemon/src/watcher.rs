@@ -247,7 +247,7 @@ mod tests {
         let Ok(tmp) = tempfile::tempdir() else {
             panic!("failed to create tempdir");
         };
-        let cfg_path = tmp.path().join("aerospace.toml");
+        let cfg_path = tmp.path().join("aerogrid.toml");
         assert!(fs::write(&cfg_path, "config-version = 2\n").is_ok());
 
         let hits = Arc::new(AtomicUsize::new(0));
@@ -259,7 +259,7 @@ mod tests {
         };
 
         // Simulate Vim/VSCode atomic save via temp file + rename.
-        let tmp_save = tmp.path().join(".aerospace.toml.swp.new");
+        let tmp_save = tmp.path().join(".aerogrid.toml.swp.new");
         assert!(fs::write(&tmp_save, "config-version = 2\naccordion-padding = 20\n").is_ok());
         assert!(fs::rename(&tmp_save, &cfg_path).is_ok());
 
@@ -287,10 +287,10 @@ mod tests {
         assert!(fs::create_dir_all(&home).is_ok());
         assert!(fs::create_dir_all(&dotfiles).is_ok());
 
-        // Case A: Symlink across two directories (`home/.aerospace.toml -> dotfiles/config.toml`).
+        // Case A: Symlink across two directories (`home/.aerogrid.toml -> dotfiles/config.toml`).
         let target = dotfiles.join("config.toml");
         assert!(fs::write(&target, "config-version = 2\n").is_ok());
-        let link = home.join(".aerospace.toml");
+        let link = home.join(".aerogrid.toml");
         assert!(symlink(&target, &link).is_ok());
 
         let Ok((targets, dirs)) = collect_watch_plan(&link) else {
@@ -305,11 +305,11 @@ mod tests {
         assert!(event_matches_any_target(&ok_link_ev, &targets));
         assert!(event_matches_any_target(&ok_target_ev, &targets));
 
-        // Swapped directories (`home/config.toml` or `dotfiles/.aerospace.toml`) MUST NOT match!
+        // Swapped directories (`home/config.toml` or `dotfiles/.aerogrid.toml`) MUST NOT match!
         let wrong_dir_1 =
             Event::new(EventKind::Modify(ModifyKind::Any)).add_path(home.join("config.toml"));
         let wrong_dir_2 = Event::new(EventKind::Modify(ModifyKind::Any))
-            .add_path(dotfiles.join(".aerospace.toml"));
+            .add_path(dotfiles.join(".aerogrid.toml"));
         assert!(
             !event_matches_any_target(&wrong_dir_1, &targets),
             "symlink target filename in link parent dir must not trigger reload"

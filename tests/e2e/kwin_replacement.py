@@ -25,7 +25,7 @@ def instrument():
         path.write_text(text.replace(anchor, replacement))
 
     # Both instances load the same source. Only the second starts with mapped clients.
-    bridge = "aerospace-rs"
+    bridge = "aerogrid"
     inject(bridge, "id: root\n", """id: root
     property bool replacement: false
     property bool holding: false
@@ -55,7 +55,7 @@ def instrument():
         path: "/org/freedesktop/DBus"
         dbusInterface: "org.freedesktop.DBus"
         method: "NameHasOwner"
-        arguments: ["org.aerospace_rs.KWinBridge"]
+        arguments: ["org.aerogrid.KWinBridge"]
         onFailed: () => root.trace("probe-error")
         onFinished: (args) => {
             if (!args || args.length !== 1 || typeof args[0] !== "boolean") {

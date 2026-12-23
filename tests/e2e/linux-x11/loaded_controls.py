@@ -54,7 +54,7 @@ def timed(argv, env):
         text = output.read(1024).strip()
         if argv[-1] == "--current" and text != b"main":
             raise RuntimeError(f"unexpected mode: {text!r}")
-        if argv[-1] == "--version" and not text.startswith(b"aerospace CLI client version:"):
+        if argv[-1] == "--version" and not text.startswith(b"aerogrid CLI client version:"):
             raise RuntimeError(f"unexpected version: {text!r}")
         return dict(start=start, spawned=spawned, ready=ready, reaped=reaped,
                     cpu=cpu, wait=wait, slices=slices, parent_wait=parent_wait)

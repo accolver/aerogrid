@@ -721,7 +721,7 @@ class RemapDiagnostics(unittest.TestCase):
         default = Path(__file__).resolve().parents[3] / "target/debug"
         binaries = Path(os.environ.get("AEROGRID_REMAP_BIN_DIR", default)).absolute()
         expect_timings = os.environ.get("AEROGRID_REMAP_REQUIRE_TIMINGS") == "1"
-        binary = binaries / "aerospaced"
+        binary = binaries / "aerogrid-daemon"
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             stack.callback(os.chdir, Path.cwd())
             stack.callback(os.environ.update, os.environ.copy())
@@ -831,7 +831,7 @@ class RemapDiagnostics(unittest.TestCase):
             self.assertFalse(report["wal"]["B"]["identity"])
 
             output = io.StringIO()
-            diagnostic = (binaries / "aerospace", home / "run/s.sock")
+            diagnostic = (binaries / "aerogrid", home / "run/s.sock")
             with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "^timeout: remap A$"):
                 browser.wait_for_workspace("remap A", lambda: a.get_attributes().map_state == X.IsViewable,
                                            wal, daemon, targets, diagnostic=diagnostic, timeout=0.1)

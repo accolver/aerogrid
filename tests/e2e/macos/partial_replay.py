@@ -104,7 +104,7 @@ def trial(s):
     def inactive():
         foreground()
         return subprocess.run(["pgrep", "-u", str(os.getuid()), "-ix",
-                               "AeroSpaceRS|aerospaced-watchdog"],
+                               "AeroGridDaemon|aerogrid-watchdog"],
                               stdout=subprocess.DEVNULL, timeout=2).returncode == 1
 
     foreground()
@@ -136,7 +136,7 @@ def trial(s):
         status = s.work / f"{name}.json"
         require(copy.read_bytes() == raw and not status.exists(), "wrong replay input")
         subprocess.run(["/usr/bin/open", "-g", "-n", "-W", s.binary.parents[1], "--args",
-                        "--recover-only", "--socket", os.environ["AEROSPACE_SOCKET"],
+                        "--recover-only", "--socket", os.environ["AEROGRID_SOCKET"],
                         "--wal-path", copy, "--status-file", status], timeout=15, check=True)
         wait(name, lambda: status.exists() and inactive(), s.children, 5)
         report = json.loads(status.read_bytes())

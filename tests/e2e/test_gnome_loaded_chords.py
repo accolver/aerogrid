@@ -45,7 +45,7 @@ def make_env(root, shell_pid=4242, **overrides):
         "WAYLAND_DISPLAY": "aerogrid-test",
         "DBUS_SESSION_BUS_ADDRESS": "unix:abstract=/tmp/dbus-private",
         "DBUS_SYSTEM_BUS_ADDRESS": "unix:abstract=/tmp/dbus-private",
-        "AEROSPACE_SOCKET": str(root / "run/aerospace-rs/s.sock"),
+        "AEROGRID_SOCKET": str(root / "run/aerogrid/s.sock"),
     }
     env.update(overrides)
     return env
@@ -599,7 +599,7 @@ class ChordSettlingAndTeardownTests(unittest.TestCase):
             redirect_stdout(out),
         ):
             wayland_budgets.measure(
-                work, self.manager, self.clients, "aerospace", fake_query,
+                work, self.manager, self.clients, "aerogrid", fake_query,
                 before, False, checkpoints, chords=self.pinned, shell_pid=4242,
                 dbus_owner=lambda: "(uint32 4242,)",
             )

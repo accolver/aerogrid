@@ -16,7 +16,7 @@ def capture(stream, path):
     log = path.open("wb", buffering=0)
     try:
         while line := stream.readline(65536):
-            if ((b"aerospace-rs/contents/ui/main.qml:" in line and b"Error:" in line)
+            if ((b"aerogrid/contents/ui/main.qml:" in line and b"Error:" in line)
                     or b"JS ERROR:" in line):
                 with path.with_suffix(".error").open("wb") as error:
                     error.write(line)

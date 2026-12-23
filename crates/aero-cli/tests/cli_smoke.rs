@@ -3,15 +3,15 @@
 use std::process::Command;
 
 #[test]
-fn aerospace_binary_exits_with_upstream_codes() {
-    let bin = env!("CARGO_BIN_EXE_aerospace");
+fn aerogrid_binary_exits_with_upstream_codes() {
+    let bin = env!("CARGO_BIN_EXE_aerogrid");
 
     let no_args = Command::new(bin).output();
     assert!(no_args.is_ok());
     if let Ok(out) = no_args {
         assert_eq!(out.status.code(), Some(2));
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("USAGE: aerospace"));
+        assert!(stderr.contains("USAGE: aerogrid"));
     }
 
     let help = Command::new(bin).arg("--help").output();
@@ -19,7 +19,7 @@ fn aerospace_binary_exits_with_upstream_codes() {
     if let Ok(out) = help {
         assert_eq!(out.status.code(), Some(0));
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("USAGE: aerospace"));
+        assert!(stdout.contains("USAGE: aerogrid"));
     }
 
     let ok_true = Command::new(bin).arg("true").output();
@@ -39,6 +39,6 @@ fn aerospace_binary_exits_with_upstream_codes() {
     if let Ok(out) = version {
         assert_eq!(out.status.code(), Some(0));
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("aerospace CLI client version:"));
+        assert!(stdout.contains("aerogrid CLI client version:"));
     }
 }

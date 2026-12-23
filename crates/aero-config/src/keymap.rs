@@ -574,7 +574,7 @@ pub struct CompiledBinding {
     pub ansi_physical_key: KeyCode,
     pub description_with_key_code: String,
     pub description_with_key_notation: String,
-    /// Canonical upstream `Shell<Command>.shellOfCommandsDescription` rendered by `aerospace config`.
+    /// Canonical upstream `Shell<Command>.shellOfCommandsDescription` rendered by `aerogrid config`.
     #[serde(default)]
     pub commands_description: String,
     pub commands: Shell<CmdArgs>,

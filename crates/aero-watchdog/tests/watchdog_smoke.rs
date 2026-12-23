@@ -15,7 +15,7 @@ fn setup_watchdog_fixture() -> WatchdogTestFixture {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
-    let watchdog_bin = PathBuf::from(env!("CARGO_BIN_EXE_aerospaced-watchdog"));
+    let watchdog_bin = PathBuf::from(env!("CARGO_BIN_EXE_aerogrid-watchdog"));
     let Ok(tmp) = tempfile::tempdir() else {
         panic!("tempdir failed");
     };
@@ -25,12 +25,12 @@ fn setup_watchdog_fixture() -> WatchdogTestFixture {
     let sock_path = sock_dir.join("s.sock");
     let wal_path = tmp.path().join("recovery.json");
 
-    // Place a copy of `aerospaced-watchdog` inside a private bin directory alongside a sibling
-    // `aerospaced` executable (real compiled workspace `aerospaced` when present in `target/debug`,
-    // verifying `canonicalize(current_exe()) -> sibling aerospaced` with zero `--recover-bin` flag!).
+    // Place a copy of `aerogrid-watchdog` inside a private bin directory alongside a sibling
+    // `aerogrid-daemon` executable (real compiled workspace `aerogrid-daemon` when present in `target/debug`,
+    // verifying `canonicalize(current_exe()) -> sibling aerogrid-daemon` with zero `--recover-bin` flag!).
     let bin_dir = tmp.path().join("bin");
     assert!(std::fs::create_dir_all(&bin_dir).is_ok());
-    let copied_watchdog = bin_dir.join("aerospaced-watchdog");
+    let copied_watchdog = bin_dir.join("aerogrid-watchdog");
     if let Err(err) = std::fs::copy(&watchdog_bin, &copied_watchdog) {
         panic!(
             "failed to copy watchdog from {} to {}: {err}",
@@ -40,11 +40,11 @@ fn setup_watchdog_fixture() -> WatchdogTestFixture {
     }
     let marker_path = tmp.path().join("recovered.args");
 
-    let real_aerospaced = watchdog_bin.with_file_name("aerospaced");
-    let using_real_daemon = real_aerospaced.is_file();
-    let sibling_daemon = bin_dir.join("aerospaced");
+    let real_aerogrid_daemon = watchdog_bin.with_file_name("aerogrid-daemon");
+    let using_real_daemon = real_aerogrid_daemon.is_file();
+    let sibling_daemon = bin_dir.join("aerogrid-daemon");
     if using_real_daemon {
-        assert!(symlink(&real_aerospaced, &sibling_daemon).is_ok());
+        assert!(symlink(&real_aerogrid_daemon, &sibling_daemon).is_ok());
     } else {
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 0\n",
@@ -71,7 +71,8 @@ fn setup_watchdog_fixture() -> WatchdogTestFixture {
 
 #[cfg(unix)]
 #[test]
-fn aerospaced_watchdog_enforces_clean_sentinel_live_lock_standdown_and_real_sibling_recovery() {
+fn aerogrid_daemon_watchdog_enforces_clean_sentinel_live_lock_standdown_and_real_sibling_recovery()
+{
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -168,7 +169,7 @@ fn aerospaced_watchdog_enforces_clean_sentinel_live_lock_standdown_and_real_sibl
     );
     if !fx.using_real_daemon {
         let recorded = std::fs::read_to_string(&fx.marker_path)
-            .unwrap_or_else(|e| panic!("watchdog did not invoke sibling aerospaced: {e}"));
+            .unwrap_or_else(|e| panic!("watchdog did not invoke sibling aerogrid-daemon: {e}"));
         assert!(recorded.contains("--recover-only"), "args: {recorded}");
         assert!(
             recorded.contains("--watchdog-holds-lock"),

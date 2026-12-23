@@ -1,7 +1,7 @@
 //! Linux KDE Plasma 6 `KWin` [`PlatformBackend`] (`TDD.md §8.3`, `R1-C1`, `R2-C3`, `R2-C5`).
 //!
 //! Hard invariants enforced here:
-//! - `#[zbus::interface(name = "org.aerospace_rs.KWinBridge")]` methods take strictly `&self`
+//! - `#[zbus::interface(name = "org.aerogrid.KWinBridge")]` methods take strictly `&self`
 //!   (NEVER `&mut self` across `.await`!) with short-lived `std::sync::Mutex` + instant oneshot
 //!   supersession + 12 s heartbeat (`< 25 s` `KWin` `DBusCall` timeout, `R2-C3`).
 //! - Pure string-signature D-Bus RPCs (`PollCommands(s)->s`, `PushEventBatch(s)->b`, `R1-C1`).
@@ -40,7 +40,7 @@ use crate::gnome::WaylandEventSink;
 use crate::kde_capabilities;
 use crate::keymap::{encode_kde_binding, mode_needs_modal_grab};
 use crate::kglobalaccel::{
-    KGLOBALACCEL_BUS_NAME, cleanup_aerospace_shortcuts, register_mode_shortcuts, spawn_listener,
+    KGLOBALACCEL_BUS_NAME, cleanup_aerogrid_shortcuts, register_mode_shortcuts, spawn_listener,
 };
 use crate::lock_watcher::{LockStateEmitter, spawn_lock_watchers};
 use crate::protocol::{
@@ -60,10 +60,10 @@ mod wal_trace;
 #[doc(hidden)]
 pub use wal_trace::{KwinDelivery, KwinWalTrace};
 
-/// Well-known D-Bus name owned by `aerospaced` for the KDE Plasma 6 `KWin` bridge.
-pub const KWIN_BRIDGE_BUS_NAME: &str = "org.aerospace_rs.KWinBridge";
-/// Object path exported for `org.aerospace_rs.KWinBridge`.
-pub const KWIN_BRIDGE_OBJECT_PATH: &str = "/org/aerospace_rs/KWinBridge";
+/// Well-known D-Bus name owned by `aerogrid-daemon` for the KDE Plasma 6 `KWin` bridge.
+pub const KWIN_BRIDGE_BUS_NAME: &str = "org.aerogrid.KWinBridge";
+/// Object path exported for `org.aerogrid.KWinBridge`.
+pub const KWIN_BRIDGE_OBJECT_PATH: &str = "/org/aerogrid/KWinBridge";
 /// Long-poll heartbeat ceiling (`12 s` strictly `< 25 s` `KWin` `DBusCall` timeout, `AGENTS.md §4`).
 pub const KWIN_POLL_HEARTBEAT: Duration = Duration::from_secs(12);
 /// Bounded queued command cap between Brain and `KWin` bridge (`AGENTS.md §5.2`).
@@ -378,7 +378,7 @@ struct KWinBridgeIface {
     poll_heartbeat: Duration,
 }
 
-#[interface(name = "org.aerospace_rs.KWinBridge")]
+#[interface(name = "org.aerogrid.KWinBridge")]
 impl KWinBridgeIface {
     /// Long-poll RPC taking strictly `&self` (`R2-C3` — never `&mut self` across `.await`!)
     /// and pure `s -> s` JSON signature (`R1-C1`), with `last_ack_seq` replay buffer and
@@ -547,7 +547,7 @@ impl KWinBridgeIface {
                         live_windows,
                         minimize_ownership_known: windows_wire
                             .iter()
-                            .all(|w| w.hidden_by_aerospace.is_some()),
+                            .all(|w| w.hidden_by_aerogrid.is_some()),
                         at: (self.clock_now)(),
                     });
                     // Replay cached runtime config + active bindings on reconnect (`R2-C1`, `R1-C4`).
@@ -778,7 +778,7 @@ impl KWinBridgeIface {
                         map.clear();
                     }
                 }
-                let _ = cleanup_aerospace_shortcuts(&conn, &service).await;
+                let _ = cleanup_aerogrid_shortcuts(&conn, &service).await;
             });
         }
 
@@ -794,10 +794,7 @@ impl KWinBridgeIface {
 /// hide/show transitions are instantaneous without animating down and back up.
 const KWIN_MINIMIZE_EFFECTS: [&str; 2] = ["kwin4_effect_squash", "magiclamp"];
 
-async fn suppress_kwin_minimize_effects(
-    conn: &Connection,
-    kwin_bus_name: &str,
-) -> Vec<String> {
+async fn suppress_kwin_minimize_effects(conn: &Connection, kwin_bus_name: &str) -> Vec<String> {
     let Ok(proxy) = Proxy::new(conn, kwin_bus_name, "/Effects", "org.kde.kwin.Effects").await
     else {
         return Vec::new();
@@ -826,11 +823,7 @@ async fn suppress_kwin_minimize_effects(
     unloaded
 }
 
-async fn restore_kwin_minimize_effects(
-    conn: &Connection,
-    kwin_bus_name: &str,
-    effects: &[String],
-) {
+async fn restore_kwin_minimize_effects(conn: &Connection, kwin_bus_name: &str, effects: &[String]) {
     if effects.is_empty() {
         return;
     }
@@ -883,7 +876,7 @@ impl std::fmt::Debug for KdeBackend {
 }
 
 impl KdeBackend {
-    /// Exports `org.aerospace_rs.KWinBridge`, starts the `StatusNotifierItem` + `dbusmenu` tray,
+    /// Exports `org.aerogrid.KWinBridge`, starts the `StatusNotifierItem` + `dbusmenu` tray,
     /// spawns `KGlobalAccel` and lock-screen listeners, and returns the ready [`KdeBackend`].
     pub async fn start(
         cfg: KdeBackendConfig,
@@ -1649,7 +1642,7 @@ impl PlatformBackend for KdeBackend {
         let cleanup = self.runtime.spawn(async move {
             let _ = tokio::time::timeout_at(deadline.into(), async {
                 let _guard = kga_lock.lock().await;
-                let _ = cleanup_aerospace_shortcuts(&conn, &kga_service).await;
+                let _ = cleanup_aerogrid_shortcuts(&conn, &kga_service).await;
                 restore_kwin_minimize_effects(&conn, &kwin_service, &effects_to_restore).await;
             })
             .await;
@@ -1681,7 +1674,7 @@ impl PlatformBackend for KdeBackend {
     }
 }
 
-/// One-shot daemon-less KDE Plasma 6 recovery (`aerospace recover-windows`, `R2-C5`, `R1-H4`):
+/// One-shot daemon-less KDE Plasma 6 recovery (`aerogrid recover-windows`, `R2-C5`, `R1-H4`):
 /// 1. Writes a unique `0600` `O_EXCL | O_NOFOLLOW` synchronous `workspace.windowList()` recovery
 ///    script inside `state_dir` covering BOTH tiled and managed floating dialogs.
 /// 2. Loads it via `org.kde.KWin /Scripting loadScript(path, unique_name) -> i32`, executes
@@ -1704,7 +1697,7 @@ pub async fn recover_kde_via_kwin_scripting(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let pid = std::process::id();
-    let script_name = format!("aerospace-rs-recover-{pid}-{nanos}");
+    let script_name = format!("aerogrid-recover-{pid}-{nanos}");
     let filename = format!("{script_name}.js");
     // Broad filter recovers BOTH normal tiled windows AND managed floating dialogs hidden by
     // `main.qml` (`minimized && skipTaskbar && skipSwitcher && skipPager`, `R1-H4`).
@@ -1761,7 +1754,7 @@ pub async fn recover_kde_via_kwin_scripting(
         .await;
     run_res.map_err(|err| format!("KWin Script.run failed for '{obj_path}': {err}"))?;
 
-    let cleaned_shortcuts = cleanup_aerospace_shortcuts(conn, kglobalaccel_bus_name).await?;
+    let cleaned_shortcuts = cleanup_aerogrid_shortcuts(conn, kglobalaccel_bus_name).await?;
     Ok((u32::try_from(script_id).unwrap_or(0), cleaned_shortcuts))
 }
 
@@ -1879,7 +1872,7 @@ fn reduce_kwin_event(
                 gnome: None,
                 monitors: mon_infos,
                 live_windows,
-                minimize_ownership_known: windows.iter().all(|w| w.hidden_by_aerospace.is_some()),
+                minimize_ownership_known: windows.iter().all(|w| w.hidden_by_aerogrid.is_some()),
                 at: now,
             });
         }

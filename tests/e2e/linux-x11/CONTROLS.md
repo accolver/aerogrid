@@ -17,8 +17,8 @@ eight-turn block pairs both directions with each condition (50 per cell):
 
 - `solo`: same instrumentation, no concurrent process.
 - `/usr/bin/true`: minimal executable startup and exit.
-- `aerospace --version`: the same binary without daemon traffic.
-- `aerospace list-modes --current`: read-only IPC to the same loaded daemon.
+- `aerogrid --version`: the same binary without daemon traffic.
+- `aerogrid list-modes --current`: read-only IPC to the same loaded daemon.
   This can compete with the switch itself.
 
 Compare individual paired samples, including near misses, in both directions.

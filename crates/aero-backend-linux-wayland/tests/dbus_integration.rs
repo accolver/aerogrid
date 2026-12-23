@@ -24,7 +24,7 @@ use aero_backend_linux_wayland::kde::{
 };
 use aero_backend_linux_wayland::keymap::KGLOBALACCEL_FLAGS_SET_PRESENT_NO_AUTOLOADING;
 use aero_backend_linux_wayland::kglobalaccel::{
-    KGLOBALACCEL_COMPONENT, KGLOBALACCEL_PATH, KGlobalAccelKeySeqList, cleanup_aerospace_shortcuts,
+    KGLOBALACCEL_COMPONENT, KGLOBALACCEL_PATH, KGlobalAccelKeySeqList, cleanup_aerogrid_shortcuts,
     register_mode_shortcuts, spawn_kglobalaccel_listener,
 };
 use aero_backend_linux_wayland::lock_watcher::{LockSource, LockStateEmitter, spawn_lock_watchers};
@@ -344,7 +344,7 @@ struct MockGnomeRecovery {
     restored: u32,
 }
 
-#[interface(name = "org.aerospace_rs.GnomeBridge")]
+#[interface(name = "org.aerogrid.GnomeBridge")]
 impl MockGnomeRecovery {
     fn fence_and_recover_windows(&self, daemon_pid: u32) -> u32 {
         assert_eq!(daemon_pid, std::process::id());
@@ -529,7 +529,7 @@ async fn gnome_restore_unfenced_count_is_only_for_standalone_recovery() {
     struct Legacy {
         restored: u32,
     }
-    #[interface(name = "org.aerospace_rs.GnomeBridge")]
+    #[interface(name = "org.aerogrid.GnomeBridge")]
     impl Legacy {
         fn recover_windows(&self) -> u32 {
             self.restored
@@ -803,16 +803,16 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
 
     // Verify socket permissions are strictly 0600 (`R2-C2`).
     let sock_mode = std::fs::metadata(backend.socket_path())
-        .expect("stat gnome-bridge.sock")
+        .expect("stat aerogrid-gnome.sock")
         .permissions()
         .mode()
         & 0o777;
-    assert_eq!(sock_mode, 0o600, "gnome-bridge.sock MUST be 0600");
+    assert_eq!(sock_mode, 0o600, "aerogrid-gnome.sock MUST be 0600");
 
     // Connect as the same PID that owns `shell_bus_name`.
     let stream = UnixStream::connect(backend.socket_path())
         .await
-        .expect("connect to gnome-bridge.sock");
+        .expect("connect to aerogrid-gnome.sock");
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
@@ -842,7 +842,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 allows_resize: true,
                 is_fullscreen: false,
                 is_minimized: true,
-                hidden_by_aerospace: Some(true),
+                hidden_by_aerogrid: Some(true),
                 is_xwayland: false,
                 wm_role: None,
                 is_above: false,
@@ -869,7 +869,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
                 allows_resize: true,
                 is_fullscreen: false,
                 is_minimized: true,
-                hidden_by_aerospace: Some(false),
+                hidden_by_aerogrid: Some(false),
                 is_xwayland: true,
                 wm_role: None,
                 is_above: false,
@@ -1167,7 +1167,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     {
         *is_reconnect = false;
         windows.truncate(1);
-        windows[0].hidden_by_aerospace = Some(false);
+        windows[0].hidden_by_aerogrid = Some(false);
         monitors[0].work_area = work_area;
     }
     let mut line = serde_json::to_vec(&refresh).unwrap();
@@ -1195,7 +1195,7 @@ async fn gnome_bridge_uds_pid_auth_reconnect_dispatch_and_dbus_recovery() {
     ));
 
     // Negative cross-PID auth test (`R1-H8`): spawn a real subprocess (distinct PID != shell PID)
-    // trying to connect to `gnome-bridge.sock`; daemon MUST reject & close before accepting Hello!
+    // trying to connect to `aerogrid-gnome.sock`; daemon MUST reject & close before accepting Hello!
     let sock_for_child = backend.socket_path().to_string_lossy().into_owned();
     let probe = tokio::task::spawn_blocking(move || {
         Command::new("python3")
@@ -1223,7 +1223,7 @@ except (BrokenPipeError, ConnectionResetError):
     .expect("join python3 probe task");
     assert!(
         probe.success(),
-        "unauthorized different-PID peer MUST be rejected on gnome-bridge.sock (`R1-H8`)"
+        "unauthorized different-PID peer MUST be rejected on aerogrid-gnome.sock (`R1-H8`)"
     );
 
     // Replace an active reader, reuse ID 1 and close the old socket late.
@@ -1450,7 +1450,7 @@ except (BrokenPipeError, ConnectionResetError):
     })
     .await;
 
-    // Direct D-Bus `recover_gnome_via_dbus` invokes `/org/aerospace_rs/GnomeBridge.RecoverWindows()`.
+    // Direct D-Bus `recover_gnome_via_dbus` invokes `/org/aerogrid/GnomeBridge.RecoverWindows()`.
     let restored = recover_gnome_via_dbus(&daemon_conn, shell_bus_name)
         .await
         .expect("recover_gnome_via_dbus");
@@ -2102,7 +2102,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     kga_conn
         .object_server()
         .at(
-            "/component/aerospace_rs",
+            "/component/aerogrid",
             MockKGlobalAccelComponent {
                 state: Arc::clone(&recover_kga_state),
             },
@@ -2135,7 +2135,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
         &kwin_conn,
         bridge_bus_name,
         KWIN_BRIDGE_OBJECT_PATH,
-        "org.aerospace_rs.KWinBridge",
+        "org.aerogrid.KWinBridge",
     )
     .await
     .unwrap();
@@ -2173,7 +2173,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
                 resizeable: true,
                 full_screen: false,
                 minimized: true,
-                hidden_by_aerospace: Some(true),
+                hidden_by_aerogrid: Some(true),
                 is_xwayland: false,
                 activities: Vec::new(),
                 current_activity: None,
@@ -2209,7 +2209,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
                 resizeable: true,
                 full_screen: false,
                 minimized: true,
-                hidden_by_aerospace: Some(true),
+                hidden_by_aerogrid: Some(true),
                 is_xwayland: false,
                 activities: Vec::new(),
                 current_activity: None,
@@ -2350,7 +2350,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
                 "--print-reply",
                 &dest_flag,
                 KWIN_BRIDGE_OBJECT_PATH,
-                "org.aerospace_rs.KWinBridge.PollCommands",
+                "org.aerogrid.KWinBridge.PollCommands",
                 "string:{\"bridge_id\":\"evil\"}",
             ])
             .output()
@@ -2434,7 +2434,7 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
     )));
 
     let mut windows = init_req.windows.clone().unwrap();
-    windows[0].hidden_by_aerospace = Some(false);
+    windows[0].hidden_by_aerogrid = Some(false);
     let refresh = KWinEventBatchRequest {
         events: vec![KWinBridgeEvent::FullSnapshot {
             monitors: vec![sample_monitor()],
@@ -2600,7 +2600,7 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
     srv_conn
         .object_server()
         .at(
-            "/component/aerospace_rs",
+            "/component/aerogrid",
             MockKGlobalAccelComponent {
                 state: Arc::clone(&kga_state),
             },
@@ -2696,7 +2696,7 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
     spoofer_conn
         .object_server()
         .at(
-            "/component/aerospace_rs",
+            "/component/aerogrid",
             MockKGlobalAccelComponent {
                 state: Arc::new(Mutex::new(MockKgaState::default())),
             },
@@ -2705,7 +2705,7 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
         .unwrap();
     let spoof_iface = spoofer_conn
         .object_server()
-        .interface::<_, MockKGlobalAccelComponent>("/component/aerospace_rs")
+        .interface::<_, MockKGlobalAccelComponent>("/component/aerogrid")
         .await
         .unwrap();
     MockKGlobalAccelComponent::global_shortcut_pressed(
@@ -2724,7 +2724,7 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
 
     let iface_ref = srv_conn
         .object_server()
-        .interface::<_, MockKGlobalAccelComponent>("/component/aerospace_rs")
+        .interface::<_, MockKGlobalAccelComponent>("/component/aerogrid")
         .await
         .unwrap();
     MockKGlobalAccelComponent::global_shortcut_pressed(
@@ -2742,7 +2742,7 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
     listener.abort();
 
     // 4. 3-step cleanup unregisters remaining active action and calls `cleanUp()` (`R1-C2`).
-    let removed = cleanup_aerospace_shortcuts(&client_conn, service)
+    let removed = cleanup_aerogrid_shortcuts(&client_conn, service)
         .await
         .expect("cleanup");
     assert_eq!(removed, 1);

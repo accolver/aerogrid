@@ -9,7 +9,7 @@ use aero_platform::{TrayMenuState, VolumeOp};
 
 /// Strict bundle-ID allowlist permitted for scoped `/usr/bin/tccutil reset Accessibility` (`C2`).
 pub const ALLOWED_TCC_RESET_BUNDLE_IDS: &[&str] =
-    &["io.aerospace-rs.daemon", "io.aerospace-rs.daemon.debug"];
+    &["io.aerogrid.daemon", "io.aerogrid.daemon.debug"];
 
 /// Computed `CoreAudio` target transition and HUD display values.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -285,11 +285,10 @@ mod tests {
     #[test]
     fn tcc_reset_bundle_allowlist_and_tray_title_formatting() {
         assert!(
-            validate_tcc_reset_bundle("io.aerospace-rs.daemon", "/Applications/AeroSpaceRS.app")
-                .is_ok()
+            validate_tcc_reset_bundle("io.aerogrid.daemon", "/Applications/AeroGrid.app").is_ok()
         );
         assert!(
-            validate_tcc_reset_bundle("io.aerospace-rs.daemon.debug", "/Users/dev/AeroSpaceRS.app")
+            validate_tcc_reset_bundle("io.aerogrid.daemon.debug", "/Users/dev/AeroGrid.app")
                 .is_ok()
         );
         assert!(
@@ -297,13 +296,10 @@ mod tests {
                 .is_err()
         );
         assert!(
-            validate_tcc_reset_bundle("io.aerospace-rs.daemon", "/usr/local/bin/aerospaced")
+            validate_tcc_reset_bundle("io.aerogrid.daemon", "/usr/local/bin/aerogrid-daemon")
                 .is_err()
         );
-        assert!(
-            validate_tcc_reset_bundle("io.aerospace-rs.daemon", "relative/AeroSpaceRS.app")
-                .is_err()
-        );
+        assert!(validate_tcc_reset_bundle("io.aerogrid.daemon", "relative/AeroGrid.app").is_err());
 
         let st = TrayMenuState {
             enabled: true,

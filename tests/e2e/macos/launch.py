@@ -17,7 +17,7 @@ class AquaDaemon:
         self.args = [str(Path(args[0]).resolve(strict=True)), *args[1:]]
         self.returncode = None
         self.events = select.kqueue()
-        self.socket = os.environ["AEROSPACE_SOCKET"]
+        self.socket = os.environ["AEROGRID_SOCKET"]
         app = Path(self.args[0]).parents[2]
         log = work / "daemon.log"
         extra = []

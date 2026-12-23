@@ -14,7 +14,7 @@ Recommends:     wireplumber
 
 %description
 AeroGrid is a cross-platform Rust tiling window manager implementing AeroSpace's
-tree model, CLI, and ~/.aerospace.toml across macOS, Linux (X11, GNOME 46-51
+tree model, CLI, and ~/.aerogrid.toml across macOS, Linux (X11, GNOME 46-51
 Wayland, KDE Plasma 6 Wayland), and Windows.
 
 %prep
@@ -22,27 +22,27 @@ Wayland, KDE Plasma 6 Wayland), and Windows.
 
 %build
 # Use `--offline` when building in network-isolated Mock/Koji chroots with a vendored tarball.
-cargo build --locked --release --bin aerospace --bin aerospaced
+cargo build --locked --release --bin aerogrid --bin aerogrid-daemon
 
 %install
-install -Dm755 target/release/aerospace %{buildroot}%{_bindir}/aerospace
-install -Dm755 target/release/aerospaced %{buildroot}%{_bindir}/aerospaced
-install -Dm644 packaging/linux/aerospace.desktop %{buildroot}%{_datadir}/xsessions/aerospace.desktop
-install -Dm644 packaging/linux/aerospace-rs.service %{buildroot}%{_userunitdir}/aerospace-rs.service
+install -Dm755 target/release/aerogrid %{buildroot}%{_bindir}/aerogrid
+install -Dm755 target/release/aerogrid-daemon %{buildroot}%{_bindir}/aerogrid-daemon
+install -Dm644 packaging/linux/aerogrid.desktop %{buildroot}%{_datadir}/xsessions/aerogrid.desktop
+install -Dm644 packaging/linux/aerogrid.service %{buildroot}%{_userunitdir}/aerogrid.service
 
-install -Dm644 bridges/gnome-shell/metadata.json %{buildroot}%{_datadir}/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/metadata.json
-install -Dm644 bridges/gnome-shell/compat.js %{buildroot}%{_datadir}/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/compat.js
-install -Dm644 bridges/gnome-shell/protocol.js %{buildroot}%{_datadir}/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/protocol.js
-install -Dm644 bridges/gnome-shell/extension.js %{buildroot}%{_datadir}/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/extension.js
+install -Dm644 bridges/gnome-shell/metadata.json %{buildroot}%{_datadir}/gnome-shell/extensions/aerogrid@aerogrid.io/metadata.json
+install -Dm644 bridges/gnome-shell/compat.js %{buildroot}%{_datadir}/gnome-shell/extensions/aerogrid@aerogrid.io/compat.js
+install -Dm644 bridges/gnome-shell/protocol.js %{buildroot}%{_datadir}/gnome-shell/extensions/aerogrid@aerogrid.io/protocol.js
+install -Dm644 bridges/gnome-shell/extension.js %{buildroot}%{_datadir}/gnome-shell/extensions/aerogrid@aerogrid.io/extension.js
 
-install -Dm644 bridges/kwin-plasma6/metadata.json %{buildroot}%{_datadir}/kwin/scripts/aerospace-rs/metadata.json
-install -Dm644 bridges/kwin-plasma6/contents/ui/main.qml %{buildroot}%{_datadir}/kwin/scripts/aerospace-rs/contents/ui/main.qml
+install -Dm644 bridges/kwin-plasma6/metadata.json %{buildroot}%{_datadir}/kwin/scripts/aerogrid/metadata.json
+install -Dm644 bridges/kwin-plasma6/contents/ui/main.qml %{buildroot}%{_datadir}/kwin/scripts/aerogrid/contents/ui/main.qml
 
 %files
 %doc README.md TDD.md
-%{_bindir}/aerospace
-%{_bindir}/aerospaced
-%{_datadir}/xsessions/aerospace.desktop
-%{_userunitdir}/aerospace-rs.service
-%{_datadir}/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/
-%{_datadir}/kwin/scripts/aerospace-rs/
+%{_bindir}/aerogrid
+%{_bindir}/aerogrid-daemon
+%{_datadir}/xsessions/aerogrid.desktop
+%{_userunitdir}/aerogrid.service
+%{_datadir}/gnome-shell/extensions/aerogrid@aerogrid.io/
+%{_datadir}/kwin/scripts/aerogrid/

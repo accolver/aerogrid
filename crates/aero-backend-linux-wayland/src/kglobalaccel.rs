@@ -31,7 +31,7 @@ use crate::keymap::{KGLOBALACCEL_FLAGS_SET_PRESENT_NO_AUTOLOADING, encode_kde_bi
 pub type KGlobalAccelKeySeqList = Vec<(Vec<i32>,)>;
 
 /// Well-known `KGlobalAccel` component identifier owned by `AeroGrid`.
-pub const KGLOBALACCEL_COMPONENT: &str = "aerospace-rs";
+pub const KGLOBALACCEL_COMPONENT: &str = "aerogrid";
 /// Friendly component name displayed in KDE System Settings -> Shortcuts.
 pub const KGLOBALACCEL_FRIENDLY_COMPONENT: &str = "AeroGrid";
 /// Default D-Bus service name for `kglobalacceld` (parameterized in tests).
@@ -49,10 +49,10 @@ pub struct KGlobalAccelApplyReport {
 }
 
 /// Runs the mandatory 3-step serialized cleanup against `org.kde.kglobalaccel` (`R1-C2`):
-/// 1. `getComponent("aerospace-rs") -> ObjectPath`
+/// 1. `getComponent("aerogrid") -> ObjectPath`
 /// 2. `Component.shortcutNames() -> Vec<String>`
-/// 3. Serialized 1-at-a-time `unregister("aerospace-rs", name)` followed by `Component.cleanUp()`.
-pub async fn cleanup_aerospace_shortcuts(
+/// 3. Serialized 1-at-a-time `unregister("aerogrid", name)` followed by `Component.cleanUp()`.
+pub async fn cleanup_aerogrid_shortcuts(
     conn: &Connection,
     service_name: &str,
 ) -> Result<usize, String> {
@@ -96,7 +96,7 @@ pub async fn cleanup_aerospace_shortcuts(
     Ok(removed)
 }
 
-/// Replaces all active `aerospace-rs` shortcuts in `KGlobalAccel` with `bindings`.
+/// Replaces all active `aerogrid` shortcuts in `KGlobalAccel` with `bindings`.
 ///
 /// Cleans up prior actions first, then calls `doRegister` + `setShortcutKeys` (`0x6`, 4-int padded
 /// `[combo, 0, 0, 0]`) for each binding and inspects returned `Vec<Vec<i32>>` (`a(ai)`) for
@@ -115,7 +115,7 @@ pub async fn register_mode_shortcuts(
     let owner = conn
         .unique_name()
         .ok_or("KGlobalAccel registration requires a session bus unique name")?;
-    let _ = cleanup_aerospace_shortcuts(conn, service_name).await;
+    let _ = cleanup_aerogrid_shortcuts(conn, service_name).await;
 
     let mut report = KGlobalAccelApplyReport::default();
     if bindings.is_empty() {

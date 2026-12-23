@@ -6,7 +6,7 @@
 //! - Runs strictly off-Brain: `try_dispatch` is `< 1 µs` non-blocking, blocking `is_dir()` +
 //!   `spawn()` run strictly inside `tokio::task::spawn_blocking` (never stalling async Tokio
 //!   worker threads shared with `DaemonBrain` or `IpcServer`, `H4`).
-//! - Dynamic workspace context (`AEROSPACE_FOCUSED_WORKSPACE`, `AEROSPACE_PREV_WORKSPACE`) is
+//! - Dynamic workspace context (`AEROGRID_FOCUSED_WORKSPACE`, `AEROGRID_PREV_WORKSPACE`) is
 //!   passed strictly via `.env(...)`, NEVER interpolated into shell command strings (`AGENTS.md §4`).
 //! - Uses `env_clear()` + `envs(&job.env)` so `[exec] inherit-env-vars = false` and macOS Homebrew
 //!   `PATH` overrides are honored verbatim without leaking daemon secrets or stale `PWD` (`L2`).
@@ -44,7 +44,7 @@ pub enum PendingExecJob {
         env: BTreeMap<String, String>,
     },
     /// `exec-on-workspace-change = [program, arg1, ...]` executed directly as argv (zero shell
-    /// wrapper), carrying `AEROSPACE_FOCUSED_WORKSPACE` & `AEROSPACE_PREV_WORKSPACE` in `env`.
+    /// wrapper), carrying `AEROGRID_FOCUSED_WORKSPACE` & `AEROGRID_PREV_WORKSPACE` in `env`.
     DirectArgv {
         program: String,
         args: Vec<String>,
@@ -330,10 +330,10 @@ mod tests {
         env.insert("PWD".to_owned(), "/stale/wrong/cwd".to_owned());
         env.insert("AERO_TEST_CUSTOM".to_owned(), "hello-exec".to_owned());
         env.insert(
-            "AEROSPACE_FOCUSED_WORKSPACE".to_owned(),
+            "AEROGRID_FOCUSED_WORKSPACE".to_owned(),
             format!("$(touch {})", pwn_file.display()),
         );
-        env.insert("AEROSPACE_PREV_WORKSPACE".to_owned(), "1".to_owned());
+        env.insert("AEROGRID_PREV_WORKSPACE".to_owned(), "1".to_owned());
         env.insert(
             "AERO_OUT_FILE".to_owned(),
             out_file.to_string_lossy().into_owned(),
@@ -343,7 +343,7 @@ mod tests {
             program: "/bin/sh".to_owned(),
             args: vec![
                 "-c".to_owned(),
-                "printf '%s|%s|%s|%s' \"$AERO_TEST_CUSTOM\" \"$AEROSPACE_PREV_WORKSPACE\" \"$AEROSPACE_FOCUSED_WORKSPACE\" \"$(pwd -P)\" > \"$AERO_OUT_FILE\""
+                "printf '%s|%s|%s|%s' \"$AERO_TEST_CUSTOM\" \"$AEROGRID_PREV_WORKSPACE\" \"$AEROGRID_FOCUSED_WORKSPACE\" \"$(pwd -P)\" > \"$AERO_OUT_FILE\""
                     .to_owned(),
             ],
             env,

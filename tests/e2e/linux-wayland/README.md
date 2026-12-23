@@ -8,8 +8,8 @@ This directory provides reproducible headless verification for `aero-backend-lin
    ```
    Exercises real `zbus` Session D-Bus connections:
    - Bounded `<= 1 s` compositor auto-detection (`org.gnome.Shell` / `org.kde.KWin`).
-   - GNOME UDS bridge (`gnome-bridge.sock` `0700`/`0600` + `peer_cred` + fresh `GetConnectionUnixProcessID` PID auth + `Hello` -> `BridgeReconnected` + `ShowAndMove` / `HideAndFocus` + `org.gnome.Shell` `/org/aerospace_rs/GnomeBridge` `RecoverWindows()`).
-   - KDE `org.aerospace_rs.KWinBridge` (`PollCommands(s)->s` + `PushEventBatch(s)->b` + `&self` concurrent supersession + D-Bus PID rejection of unauthorized callers + `recover_kde_via_kwin_scripting`).
+   - GNOME UDS bridge (`aerogrid-gnome.sock` `0700`/`0600` + `peer_cred` + fresh `GetConnectionUnixProcessID` PID auth + `Hello` -> `BridgeReconnected` + `ShowAndMove` / `HideAndFocus` + `org.gnome.Shell` `/org/aerogrid/GnomeBridge` `RecoverWindows()`).
+   - KDE `org.aerogrid.KWinBridge` (`PollCommands(s)->s` + `PushEventBatch(s)->b` + `&self` concurrent supersession + D-Bus PID rejection of unauthorized callers + `recover_kde_via_kwin_scripting`).
    - KDE `org.kde.kglobalaccel` registrar asserting 4-int `[combo, 0, 0, 0]` arrays, flag `0x6`, bare-key refusal, conflict warning detection, and 3-step `getComponent -> shortcutNames -> serialized unregister -> cleanUp`.
    - Direct pure-`zbus` `org.kde.StatusNotifierItem` (`IconPixmap` big-endian ARGB32, `NameOwnerChanged` watcher re-registration) + `com.canonical.dbusmenu` (`GetLayout` + `Event("clicked")` -> `TrayAction`).
    - Session `org.gnome.ScreenSaver` & `org.freedesktop.ScreenSaver` `ActiveChanged(bool)` lock watcher deduplication.
@@ -22,7 +22,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
 
 3. **Live GNOME Shell** (Ubuntu 24.04 and Debian 13 in `.github/workflows/desktop.yml`):
    ```bash
-   cargo build --locked --bin aerospaced --bin aerospace
+   cargo build --locked --bin aerogrid-daemon --bin aerogrid
    bash tests/e2e/linux-wayland/run-compositor.sh gnome
    # Private Clutter keyboard: Alt+S, bridge reload, bare H, Escape, Alt+S, Escape.
    AEROGRID_MODAL=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -69,7 +69,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
 
    **Interrupt a show before native dispatch ([#35](https://github.com/accolver/aerogrid/issues/35)):**
    ```bash
-   cargo build --release --locked --bin aerospaced --bin aerospace
+   cargo build --release --locked --bin aerogrid-daemon --bin aerogrid
    AEROGRID_MID_SHOW=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
    ```
    Move one GTK window to workspace 2 and keep its sibling visible. On
@@ -213,7 +213,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
    directory to retain the live trace on success.
 
    To compare temporary-file creation in the observer directory (`0`) and
-   `$XDG_STATE_HOME/aerospace-rs` (`1`) on the same filesystem, use one
+   `$XDG_STATE_HOME/aerogrid` (`1`) on the same filesystem, use one
    debug build for both private Qt sessions:
 
    ```bash
@@ -274,7 +274,7 @@ This directory provides reproducible headless verification for `aero-backend-lin
 
 4. **Live KWin Plasma 6** (Debian 13, virtual framebuffer):
    ```bash
-   cargo build --locked --bin aerospaced --bin aerospace
+   cargo build --locked --bin aerogrid-daemon --bin aerogrid
    bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_TOOLKIT=qt bash tests/e2e/linux-wayland/run-compositor.sh kde
    AEROGRID_KWIN_EXISTING=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
@@ -428,12 +428,12 @@ This directory provides reproducible headless verification for `aero-backend-lin
    be verified. Each diagnostic D-Bus request has the same limits as the CLI.
 
    To exercise this failure path in a disposable runner copy, disable
-   `ag-observerEnabled` alongside `aerospace-rsEnabled` in the first
+   `ag-observerEnabled` alongside `aerogridEnabled` in the first
    `toggle(False)` config write. Run the private Qt command above. Require
    the unload timeout, both scripts reported `false` and no newer tick.
    As a separate control, leave the observer enabled but stop its QML
    timer on the first report with both clients minimized. Require the
-   same timeout with `ag-observer: true` and `aerospace-rs: false`.
+   same timeout with `ag-observer: true` and `aerogrid: false`.
    Neither injected failure counts as a lifecycle pass.
 
 5. **Protocol suite in a container (`Containerfile`)**:

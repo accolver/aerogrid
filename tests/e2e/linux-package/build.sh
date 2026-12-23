@@ -18,7 +18,7 @@ case "$1" in
         validate_package
         dpkg-deb -R "${package[0]}" "$root"
         # --no-enable guards enablement with a previous-installation check.
-        grep -Eq 'deb-systemd-helper --user debian-installed .*aerospace-rs\.service' \
+        grep -Eq 'deb-systemd-helper --user debian-installed .*aerogrid\.service' \
             "$root/DEBIAN/postinst"
         ;;
     fedora)
@@ -50,22 +50,22 @@ check_file() {
     echo "Verified /usr/$1"
 }
 
-for bin in aerospace aerospaced; do
+for bin in aerogrid aerogrid-daemon; do
     check_file "bin/$bin" 755
     dynamic=$(readelf -d "$root/usr/bin/$bin")
     [[ $dynamic == *NEEDED* && $dynamic != *libxcb* && $dynamic != *libxkbcommon* ]]
 done
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$src/Cargo.toml")
 [[ -n $version ]]
-[[ $("$root/usr/bin/aerospace" --version) == "aerospace CLI client version: $version" ]]
-[[ $("$root/usr/bin/aerospaced" --version) == "aerospaced $version" ]]
-check_file share/xsessions/aerospace.desktop 644 packaging/linux/aerospace.desktop
-check_file lib/systemd/user/aerospace-rs.service 644 packaging/linux/aerospace-rs.service
+[[ $("$root/usr/bin/aerogrid" --version) == "aerogrid CLI client version: $version" ]]
+[[ $("$root/usr/bin/aerogrid-daemon" --version) == "aerogrid-daemon $version" ]]
+check_file share/xsessions/aerogrid.desktop 644 packaging/linux/aerogrid.desktop
+check_file lib/systemd/user/aerogrid.service 644 packaging/linux/aerogrid.service
 for file in metadata.json compat.js protocol.js extension.js; do
-    check_file "share/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/$file" 644 "bridges/gnome-shell/$file"
+    check_file "share/gnome-shell/extensions/aerogrid@aerogrid.io/$file" 644 "bridges/gnome-shell/$file"
 done
 for file in metadata.json contents/ui/main.qml; do
-    check_file "share/kwin/scripts/aerospace-rs/$file" 644 "bridges/kwin-plasma6/$file"
+    check_file "share/kwin/scripts/aerogrid/$file" 644 "bridges/kwin-plasma6/$file"
 done
 
 # Keep binary output separate from build logs, only after all checks pass.

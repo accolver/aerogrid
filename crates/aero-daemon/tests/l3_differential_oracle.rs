@@ -193,7 +193,7 @@ fn seed_scenario_windows(
                 handle,
                 pid: 100,
                 process_start_time: 1000,
-                app_id: "io.aerospace-rs.oracle".to_owned(),
+                app_id: "io.aerogrid.oracle".to_owned(),
                 app_name: "OracleApp".to_owned(),
                 title,
                 frame,

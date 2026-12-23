@@ -436,7 +436,7 @@ pub enum MacosNativeWindowState {
     HiddenApp,
 }
 
-/// Policy corresponding to `automatically-unhide-macos-hidden-apps` in `aerospace.toml`.
+/// Policy corresponding to `automatically-unhide-macos-hidden-apps` in `aerogrid.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MacosHiddenAppPolicy {
     /// Park windows of hidden macOS apps in the hidden-apps shim container (`false`).

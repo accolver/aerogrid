@@ -2189,7 +2189,7 @@ fn parse_eval(args: &[String]) -> ParsedCmd<CmdArgs> {
         }
     }
     let Some(shell_expr) = expr else {
-        return ParsedCmd::fail("Argument '<aerospace-shell-expr>' is mandatory");
+        return ParsedCmd::fail("Argument '<aerogrid-shell-expr>' is mandatory");
     };
     ParsedCmd::Cmd(CmdArgs::Eval {
         use_stdin,

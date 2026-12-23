@@ -65,7 +65,7 @@ function heldBridge(wm = {}, gio = {}) {
     bridge._pendingMinimizeOps = new Map();
     bridge._globalSignals = [];
     bridge._grabbedActions = new Map([[7, { bindingId: 88 }]]);
-    bridge._hiddenByAerospace = new Set();
+    bridge._hiddenByAerogrid = new Set();
     bridge._reconnectAttempt = 0;
     bridge._disconnectRestoreTimer = 0;
     const retries = [];
@@ -124,7 +124,7 @@ test('enable during mapping and offline readiness preserve established and minim
     actors.push(mapping.actor, established.actor, minimized.actor);
     bridge._adoptExistingWindows();
     established.frame.width = 0;
-    bridge._hiddenByAerospace.add(3);
+    bridge._hiddenByAerogrid.add(3);
     const ids = reconnect => Array.from(bridge._snapshot(reconnect).windows, w => w.window_id);
     assert.deepEqual(ids(true), [2, 3]);
     assert.deepEqual(ids(false), [2, 3]);
@@ -200,9 +200,9 @@ test('minimize admits a pending client and zero geometry cannot withdraw ownersh
     const frames = await drain();
     assert.deepEqual(frames.map(f => f.type), ['WindowCreated']);
     assert.equal(frames[0].window.is_minimized, true);
-    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerospace, false);
-    bridge._hiddenByAerospace.add(1);
-    assert.equal(bridge._snapshot(true).windows[0].hidden_by_aerospace, true);
+    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerogrid, false);
+    bridge._hiddenByAerogrid.add(1);
+    assert.equal(bridge._snapshot(true).windows[0].hidden_by_aerogrid, true);
 });
 
 test('unmanaged, replaced and disabled callbacks cannot admit or cancel another lifetime', async () => {
@@ -279,7 +279,7 @@ for (const phase of ['hide', 'restore']) {
         bridge._handleDaemonMessage({ type: 'HideAndFocus', hides: [{ window_id: 1, tx_gen: 7 }] });
         for (const token of [8, 9]) bridge._handleDaemonMessage({ type: 'RestoreAll', token });
         assert.equal(win.minimized, true);
-        assert.equal(bridge._hiddenByAerospace.size, 0);
+        assert.equal(bridge._hiddenByAerogrid.size, 0);
         assert.equal(bridge._pendingMinimizeOps.size, 0);
         const frames = await drain();
         assert.deepEqual(frames.filter(f => f.type === 'WindowHidden'), phase === 'hide' ? [] :
@@ -331,7 +331,7 @@ function unreadableHide(bridge, id, failures = 1, accepted = true) {
 test('silent hide with unreadable result is recovered without a speculative acknowledgement', async () => {
     const { bridge, drain } = heldBridge();
     const { win } = unreadableHide(bridge, 1);
-    assert.equal(bridge._hiddenByAerospace.size, 0);
+    assert.equal(bridge._hiddenByAerogrid.size, 0);
     assert.equal(bridge._pendingMinimizeOps.size, 0);
     bridge._handleDaemonMessage({ type: 'RestoreAll', token: 8 });
     assert.equal(win.minimized, false);
@@ -381,7 +381,7 @@ test('reconnect resolves silent hides from the sampled state without replaying t
     const { bridge, drain } = heldBridge();
     unreadableHide(bridge, 1);
     unreadableHide(bridge, 2, 1, false);
-    assert.deepEqual(Array.from(bridge._snapshot(true).windows, w => w.hidden_by_aerospace), [true, false]);
+    assert.deepEqual(Array.from(bridge._snapshot(true).windows, w => w.hidden_by_aerogrid), [true, false]);
     bridge._handleDaemonMessage({ type: 'HideAndFocus', hides: [{ window_id: 1, tx_gen: 8 }] });
     assert.deepEqual(await drain(), [{ type: 'WindowHidden', window_id: 1, tx_gen: 8 }]);
 });
@@ -390,7 +390,7 @@ test('unreadable user restore after reconnect revokes ownership before a new min
     const { bridge, drain } = heldBridge();
     const user = unreadableHide(bridge, 1);
     const sibling = unreadableHide(bridge, 2);
-    assert.deepEqual(Array.from(bridge._snapshot(true).windows, w => w.hidden_by_aerospace), [true, true]);
+    assert.deepEqual(Array.from(bridge._snapshot(true).windows, w => w.hidden_by_aerogrid), [true, true]);
     sibling.callbacks['notify::minimized'](); // Known duplicate retains restore authority.
     user.failNextRead();
     let signalError;
@@ -463,7 +463,7 @@ for (const phase of ['hide', 'restore']) {
 test('nested readable duplicates preserve a reconnect-confirmed hide', async () => {
     const { bridge, drain } = heldBridge();
     const { win, callbacks } = unreadableHide(bridge, 1);
-    assert.equal(bridge._snapshot(true).windows[0].hidden_by_aerospace, true);
+    assert.equal(bridge._snapshot(true).windows[0].hidden_by_aerogrid, true);
     const property = Object.getOwnPropertyDescriptor(win, 'minimized');
     Object.defineProperty(win, 'minimized', { get() {
         Object.defineProperty(win, 'minimized', property);
@@ -518,7 +518,7 @@ test('an unreadable reversal invalidates an observed hide despite an unreadable 
 test('a notification read cannot release a replacement registration or consume its echo', async () => {
     const { bridge, drain } = heldBridge();
     const { win, callbacks } = notifyingWindow(bridge, 1);
-    bridge._hiddenByAerospace.add(1);
+    bridge._hiddenByAerogrid.add(1);
     Object.defineProperty(win, 'minimized', { get() {
         callbacks.unmanaged();
         const replacement = notifyingWindow(bridge, 1);
@@ -527,7 +527,7 @@ test('a notification read cannot release a replacement registration or consume i
         return false;
     } });
     callbacks['notify::minimized']();
-    assert.equal(bridge._hiddenByAerospace.has(1), true);
+    assert.equal(bridge._hiddenByAerogrid.has(1), true);
     assert.equal(bridge._pendingMinimizeOps.get(1), 1);
     assert.deepEqual(await drain(), [
         { type: 'WindowDestroyed', window_id: 1 },
@@ -540,7 +540,7 @@ test('an unreadable hide cannot block reconnect or a later sibling in a retry ba
     const first = unreadableHide(bridge, 1, Infinity);
     notifyingWindow(bridge, 2);
     const snapshot = bridge._snapshot(true);
-    assert.deepEqual(Array.from(snapshot.windows, w => [w.window_id, w.is_minimized, w.hidden_by_aerospace]),
+    assert.deepEqual(Array.from(snapshot.windows, w => [w.window_id, w.is_minimized, w.hidden_by_aerogrid]),
         [[1, true, false], [2, false, false]]);
     bridge._handleDaemonMessage({ type: 'HideAndFocus',
         hides: [1, 2].map(window_id => ({ window_id, tx_gen: 9 })),
@@ -619,7 +619,7 @@ test('hide batch skips later replacements while still hiding unchanged siblings'
         focus: { window_id: 4, focus_gen: 11 } });
     assert.equal(replacement.minimized, false);
     assert.equal(third.win.minimized, true);
-    assert.deepEqual([...bridge._hiddenByAerospace], [1, 3]);
+    assert.deepEqual([...bridge._hiddenByAerogrid], [1, 3]);
     const frames = await drain();
     assert.deepEqual(frames.filter(f => f.type === 'WindowHidden').map(f => f.window_id), [1, 3]);
     assert.equal(frames.some(f => f.type === 'FocusApplied'), false);
@@ -679,7 +679,7 @@ test('hide only claims and acknowledges the registration that survived minimize'
                 if (id === 2) bridge._trackedWindows.set(id, { win });
                 if (id === 3) {
                     bridge._trackedWindows.set(id, { win: { minimized: true } });
-                    bridge._hiddenByAerospace.add(id);
+                    bridge._hiddenByAerogrid.add(id);
                     bridge._incPendingMinimize(id);
                 }
             },
@@ -693,7 +693,7 @@ test('hide only claims and acknowledges the registration that survived minimize'
         { type: 'WindowDestroyed', window_id: 3 },
         { type: 'WindowHidden', window_id: 4, tx_gen: 9 },
     ]);
-    assert.deepEqual([...bridge._hiddenByAerospace], [3, 4]);
+    assert.deepEqual([...bridge._hiddenByAerogrid], [3, 4]);
     assert.deepEqual([...bridge._pendingMinimizeOps], [[3, 1]]);
 });
 
@@ -737,7 +737,7 @@ test('hide skips pending replacements and reports a native minimize during effec
         { type: 'WindowDestroyed', window_id: 1 },
         { type: 'WindowStateChanged', window_id: 2, is_minimized: true },
     ]);
-    assert.equal(bridge._hiddenByAerospace.size, 0);
+    assert.equal(bridge._hiddenByAerogrid.size, 0);
     assert.equal(bridge._pendingMinimizeOps.size, 0);
     pending.callbacks['first-frame']();
     assert.equal((await drain()).at(-1).window.window_id, 1);
@@ -755,24 +755,24 @@ test('a delayed workspace hide, show and focus cannot claim a native minimize', 
     bridge._trackedWindows.set(42, { win });
     const op = { window_id: 42, tx_gen: 1, unhide: true, is_native_fullscreen: true };
     bridge._cmdHideAndFocus([op], op);
-    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerospace, false);
+    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerogrid, false);
     bridge._cmdShowAndMove([op]);
     assert.equal(win.minimized, true);
     win.unminimize();
     bridge._cmdHideAndFocus([op], null);
     bridge._cmdHideAndFocus([op], null);
-    assert.equal(bridge._snapshot(true).windows[0].hidden_by_aerospace, true);
+    assert.equal(bridge._snapshot(true).windows[0].hidden_by_aerogrid, true);
     const unminimize = win.unminimize;
     win.unminimize = () => {};
     bridge._cmdShowAndMove([op]);
-    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerospace, true);
+    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerogrid, true);
     assert.equal(bridge._pendingMinimizeOps.size, 0);
     win.unminimize = unminimize;
     bridge._cmdShowAndMove([op]);
     assert.equal(win.minimized, false);
     win.minimize = () => {};
     bridge._cmdHideAndFocus([op], null);
-    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerospace, false);
+    assert.equal(bridge._snapshot(false).windows[0].hidden_by_aerogrid, false);
     assert.equal(bridge._pendingMinimizeOps.size, 0);
 });
 
@@ -803,13 +803,13 @@ test('a transient Mutter move failure does not retire a tracked window', async (
 test('failed unminimize retains recovery ownership; missing entries report destruction', async () => {
     const { bridge, drain } = heldBridge();
     bridge._pendingMinimizeOps = new Map();
-    bridge._hiddenByAerospace.add(42);
+    bridge._hiddenByAerogrid.add(42);
     bridge._trackedWindows.set(42, {
         win: { minimized: true, unminimize() { throw new Error('transient unminimize'); } },
     });
     bridge._cmdShowAndMove([{ window_id: 42, tx_gen: 1 }, { window_id: 43, tx_gen: 2 }]);
     bridge._cmdHideAndFocus([{ window_id: 44, tx_gen: 3 }], null);
-    assert.ok(bridge._hiddenByAerospace.has(42));
+    assert.ok(bridge._hiddenByAerogrid.has(42));
     assert.equal(bridge._pendingMinimizeOps.size, 0);
     const { win } = bridge._trackedWindows.get(42);
     win.unminimize = () => { win.minimized = false; };
@@ -829,7 +829,7 @@ test('RestoreAll reports only confirmed transitions and retries unresolved live 
     function owned(id, unminimize) {
         const win = { id, minimized: true, unminimize };
         bridge._trackedWindows.set(id, { win, signals: [] });
-        bridge._hiddenByAerospace.add(id);
+        bridge._hiddenByAerogrid.add(id);
         return win;
     }
     function show() {
@@ -848,13 +848,13 @@ test('RestoreAll reports only confirmed transitions and retries unresolved live 
     });
     owned(5, show);
     bridge._handleDaemonMessage({ type: 'RestoreAll', token: 70 });
-    assert.deepEqual([...bridge._hiddenByAerospace], [1, 2]);
+    assert.deepEqual([...bridge._hiddenByAerogrid], [1, 2]);
     assert.equal(bridge._pendingMinimizeOps.size, 0);
     failed.unminimize = show;
     refused.unminimize = show;
     bridge._handleDaemonMessage({ type: 'RestoreAll', token: 71 });
     bridge._handleDaemonMessage({ type: 'RestoreAll', token: 72 });
-    assert.equal(bridge._hiddenByAerospace.size, 0);
+    assert.equal(bridge._hiddenByAerogrid.size, 0);
     assert.deepEqual((await drain()).filter(m => m.type === 'RestoreSummary'), [
         { type: 'RestoreSummary', token: 70, restored: 2, failed: 2 },
         { type: 'RestoreSummary', token: 71, restored: 2, failed: 0 },
@@ -866,7 +866,7 @@ test('D-Bus retry releases already visible ownership without claiming a restore'
     const { bridge } = heldBridge();
     bridge._setupDbusRecovery();
     bridge._pendingMinimizeOps = new Map();
-    bridge._hiddenByAerospace = new Set([1, 2, 3, 4]);
+    bridge._hiddenByAerogrid = new Set([1, 2, 3, 4]);
     bridge._trackedWindows.set(1, { win: {
         minimized: true,
         get_compositor_private() { this.minimized = false; },
@@ -875,7 +875,7 @@ test('D-Bus retry releases already visible ownership without claiming a restore'
     const refused = { minimized: true, unminimize() {} };
     bridge._trackedWindows.set(3, { win: refused });
     assert.throws(() => bridge._dbusExport.RecoverWindows(), /1 owned hides unresolved/);
-    assert.deepEqual([...bridge._hiddenByAerospace], [3]);
+    assert.deepEqual([...bridge._hiddenByAerogrid], [3]);
     refused.unminimize = () => { refused.minimized = false; };
     assert.equal(bridge._dbusExport.RecoverWindows(), 1);
     assert.equal(bridge._dbusExport.RecoverWindows(), 0);
@@ -886,7 +886,7 @@ test('recovery skips reentrantly released and replaced snapshot entries', async 
     bridge._pendingMinimizeOps = new Map();
     const native = { minimized: true };
     const replacement = { minimized: true, unminimize() { this.minimized = false; } };
-    bridge._hiddenByAerospace = new Set([1, 2, 3]);
+    bridge._hiddenByAerogrid = new Set([1, 2, 3]);
     bridge._trackedWindows.set(1, { win: {
         minimized: true,
         unminimize() {
@@ -915,7 +915,7 @@ test('recovery skips reentrantly released and replaced snapshot entries', async 
 test('unminimize notifying before throwing cannot undo a later user minimize', async () => {
     const { bridge, drain } = heldBridge();
     bridge._pendingMinimizeOps = new Map();
-    bridge._hiddenByAerospace.add(42);
+    bridge._hiddenByAerogrid.add(42);
     const win = {
         minimized: true,
         unminimize() {
@@ -1231,7 +1231,7 @@ for (const queuedRestore of [false, true]) {
         await loop;
         assert.equal(hides, 0);
         assert.equal(win.minimized, false);
-        assert.equal(bridge._hiddenByAerospace.size, 0);
+        assert.equal(bridge._hiddenByAerogrid.size, 0);
         assert.deepEqual(retries, [500]);
     });
 }
@@ -1266,7 +1266,7 @@ test('D-Bus cannot certify a partially dispatched command', async () => {
     finish(null);
     await loop;
     assert.equal(win.minimized, false);
-    assert.equal(bridge._hiddenByAerospace.size, 0);
+    assert.equal(bridge._hiddenByAerogrid.size, 0);
 });
 
 test('recovery retires a pending Gio connect and protects disconnected successor ownership', async () => {
@@ -1313,7 +1313,7 @@ test('recovery retires a pending Gio connect and protects disconnected successor
         },
     };
     bridge._trackedWindows.set(1, { win });
-    bridge._hiddenByAerospace.add(1);
+    bridge._hiddenByAerogrid.add(1);
     assert.throws(() => bridge._dbusExport.FenceAndRecoverWindows(42), /different daemon/);
     assert.equal(win.minimized, true);
     assert.equal(bridge._dbusExport.FenceAndRecoverWindows(43), 1);

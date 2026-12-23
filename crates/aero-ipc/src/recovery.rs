@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_RECOVERY_STATUS_BYTES: usize = 64 * 1024;
 
 /// Structured crash-recovery outcome written atomically (`0600`) to `--status-file` by
-/// `aerospaced --recover-only` and consumed by `aerospace recover-windows` (`TDD.md §10.2`).
+/// `aerogrid-daemon --recover-only` and consumed by `aerogrid recover-windows` (`TDD.md §10.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryStatusReport {
     pub ok: bool,
@@ -88,9 +88,9 @@ impl RecoveryStatusReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryLaunchTarget {
     /// Launch via `/usr/bin/open -g -n -W <bundle> --args --recover-only ...` so `LaunchServices`
-    /// spawns a self-responsible `AeroSpaceRS.app` satisfying `TCC.db` (`TDD.md §10.2`).
+    /// spawns a self-responsible `AeroGrid.app` satisfying `TCC.db` (`TDD.md §10.2`).
     MacOsAppBundle(PathBuf),
-    /// Direct binary execution (`aerospaced --recover-only ...`) on Linux/Windows or unbundled dev.
+    /// Direct binary execution (`aerogrid-daemon --recover-only ...`) on Linux/Windows or unbundled dev.
     DaemonBinary(PathBuf),
 }
 
@@ -139,10 +139,10 @@ pub fn resolve_enclosing_app_bundle_with(
 
 /// Resolves the macOS recovery launch target (`TDD.md §10.2` Layer 4):
 /// 1. Enclosing `.app` bundle of `canonicalize(exe_path)` (handles Homebrew Cask symlinks)
-/// 2. `/Applications/AeroSpaceRS.app`
-/// 3. `<home>/Applications/AeroSpaceRS.app`
-/// 4. Sibling `aerospaced` binary (unbundled dev builds)
-/// 5. Fallback `aerospaced` on `PATH`
+/// 2. `/Applications/AeroGrid.app`
+/// 3. `<home>/Applications/AeroGrid.app`
+/// 4. Sibling `aerogrid-daemon` binary (unbundled dev builds)
+/// 5. Fallback `aerogrid-daemon` on `PATH`
 #[must_use]
 pub fn resolve_macos_recovery_launch_with(
     canonical_exe_path: Option<&Path>,
@@ -155,26 +155,26 @@ pub fn resolve_macos_recovery_launch_with(
         }
     }
 
-    let system_app = PathBuf::from("/Applications/AeroSpaceRS.app");
+    let system_app = PathBuf::from("/Applications/AeroGrid.app");
     if is_regular_file(&system_app.join("Contents").join("Info.plist")) {
         return RecoveryLaunchTarget::MacOsAppBundle(system_app);
     }
 
     if let Some(home) = home_dir.filter(|p| is_posix_absolute(p)) {
-        let user_app = home.join("Applications").join("AeroSpaceRS.app");
+        let user_app = home.join("Applications").join("AeroGrid.app");
         if is_regular_file(&user_app.join("Contents").join("Info.plist")) {
             return RecoveryLaunchTarget::MacOsAppBundle(user_app);
         }
     }
 
     if let Some(exe) = canonical_exe_path {
-        let sibling = exe.with_file_name("aerospaced");
+        let sibling = exe.with_file_name("aerogrid-daemon");
         if is_regular_file(&sibling) {
             return RecoveryLaunchTarget::DaemonBinary(sibling);
         }
     }
 
-    RecoveryLaunchTarget::DaemonBinary(PathBuf::from("aerospaced"))
+    RecoveryLaunchTarget::DaemonBinary(PathBuf::from("aerogrid-daemon"))
 }
 
 /// Resolves the live recovery launch target for the current OS (`TDD.md §10.2`).
@@ -196,9 +196,9 @@ pub fn resolve_cli_recovery_launch(
     {
         let _ = home_dir;
         let bin_name = if cfg!(windows) {
-            "aerospaced.exe"
+            "aerogrid-daemon.exe"
         } else {
-            "aerospaced"
+            "aerogrid-daemon"
         };
         if let Some(exe) = canonical_exe.as_deref() {
             let sibling = exe.with_file_name(bin_name);
@@ -259,25 +259,25 @@ mod tests {
 
     #[test]
     fn enclosing_app_bundle_validates_case_insensitive_apfs_stem_and_info_plist() {
-        let valid = Path::new("/Applications/AeroSpaceRS.app/Contents/MacOS/aerospaced-watchdog");
+        let valid = Path::new("/Applications/AeroGrid.app/Contents/MacOS/aerogrid-watchdog");
         assert_eq!(
             resolve_enclosing_app_bundle_with(valid, |p| {
-                p == Path::new("/Applications/AeroSpaceRS.app/Contents/Info.plist")
+                p == Path::new("/Applications/AeroGrid.app/Contents/Info.plist")
             }),
-            Some(PathBuf::from("/Applications/AeroSpaceRS.app"))
+            Some(PathBuf::from("/Applications/AeroGrid.app"))
         );
 
         // Case-insensitive APFS `.APP` extension succeeds when Info.plist exists.
-        let apfs_ci = Path::new("/Users/dev/AeroSpaceRS.APP/Contents/MacOS/aerospace");
+        let apfs_ci = Path::new("/Users/dev/AeroGrid.APP/Contents/MacOS/aerogrid");
         assert_eq!(
             resolve_enclosing_app_bundle_with(apfs_ci, |_| true),
-            Some(PathBuf::from("/Users/dev/AeroSpaceRS.APP"))
+            Some(PathBuf::from("/Users/dev/AeroGrid.APP"))
         );
 
         // Degenerate `.app` empty stem, missing Info.plist, and relative paths MUST be rejected!
         assert_eq!(
             resolve_enclosing_app_bundle_with(
-                Path::new("/tmp/.app/Contents/MacOS/aerospace"),
+                Path::new("/tmp/.app/Contents/MacOS/aerogrid"),
                 |_| true
             ),
             None
@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(resolve_enclosing_app_bundle_with(valid, |_| false), None);
         assert_eq!(
             resolve_enclosing_app_bundle_with(
-                Path::new("AeroSpaceRS.app/Contents/MacOS/aerospace"),
+                Path::new("AeroGrid.app/Contents/MacOS/aerogrid"),
                 |_| true
             ),
             None
@@ -294,48 +294,50 @@ mod tests {
 
     #[test]
     fn macos_recovery_launch_follows_exact_precedence_chain() {
-        let dev_exe = Path::new("/Users/dev/target/debug/aerospace");
+        let dev_exe = Path::new("/Users/dev/target/debug/aerogrid");
         let home = Path::new("/Users/dev");
 
         // 1. Enclosing bundle beats /Applications and ~/Applications.
-        let bundled_exe = Path::new("/opt/Custom.app/Contents/MacOS/aerospace");
+        let bundled_exe = Path::new("/opt/Custom.app/Contents/MacOS/aerogrid");
         assert_eq!(
             resolve_macos_recovery_launch_with(Some(bundled_exe), Some(home), |_| true),
             RecoveryLaunchTarget::MacOsAppBundle(PathBuf::from("/opt/Custom.app"))
         );
 
-        // 2. /Applications/AeroSpaceRS.app beats ~/Applications and sibling.
+        // 2. /Applications/AeroGrid.app beats ~/Applications and sibling.
         assert_eq!(
             resolve_macos_recovery_launch_with(Some(dev_exe), Some(home), |p| {
-                p == Path::new("/Applications/AeroSpaceRS.app/Contents/Info.plist")
-                    || p == Path::new("/Users/dev/target/debug/aerospaced")
+                p == Path::new("/Applications/AeroGrid.app/Contents/Info.plist")
+                    || p == Path::new("/Users/dev/target/debug/aerogrid-daemon")
             }),
-            RecoveryLaunchTarget::MacOsAppBundle(PathBuf::from("/Applications/AeroSpaceRS.app"))
+            RecoveryLaunchTarget::MacOsAppBundle(PathBuf::from("/Applications/AeroGrid.app"))
         );
 
-        // 3. ~/Applications/AeroSpaceRS.app beats sibling.
+        // 3. ~/Applications/AeroGrid.app beats sibling.
         assert_eq!(
             resolve_macos_recovery_launch_with(Some(dev_exe), Some(home), |p| {
-                p == Path::new("/Users/dev/Applications/AeroSpaceRS.app/Contents/Info.plist")
-                    || p == Path::new("/Users/dev/target/debug/aerospaced")
+                p == Path::new("/Users/dev/Applications/AeroGrid.app/Contents/Info.plist")
+                    || p == Path::new("/Users/dev/target/debug/aerogrid-daemon")
             }),
             RecoveryLaunchTarget::MacOsAppBundle(PathBuf::from(
-                "/Users/dev/Applications/AeroSpaceRS.app"
+                "/Users/dev/Applications/AeroGrid.app"
             ))
         );
 
-        // 4. Sibling aerospaced in unbundled dev build.
+        // 4. Sibling aerogrid-daemon in unbundled dev build.
         assert_eq!(
             resolve_macos_recovery_launch_with(Some(dev_exe), Some(home), |p| {
-                p == Path::new("/Users/dev/target/debug/aerospaced")
+                p == Path::new("/Users/dev/target/debug/aerogrid-daemon")
             }),
-            RecoveryLaunchTarget::DaemonBinary(PathBuf::from("/Users/dev/target/debug/aerospaced"))
+            RecoveryLaunchTarget::DaemonBinary(PathBuf::from(
+                "/Users/dev/target/debug/aerogrid-daemon"
+            ))
         );
 
-        // 5. Fallback to PATH aerospaced.
+        // 5. Fallback to PATH aerogrid-daemon.
         assert_eq!(
             resolve_macos_recovery_launch_with(Some(dev_exe), Some(home), |_| false),
-            RecoveryLaunchTarget::DaemonBinary(PathBuf::from("aerospaced"))
+            RecoveryLaunchTarget::DaemonBinary(PathBuf::from("aerogrid-daemon"))
         );
     }
 }

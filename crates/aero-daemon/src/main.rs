@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `aerospaced` daemon binary entrypoint (`TDD.md §5.2, §6.2, §8.1, §10.2`).
+//! `aerogrid-daemon` daemon binary entrypoint (`TDD.md §5.2, §6.2, §8.1, §10.2`).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode as StdExitCode;
@@ -84,7 +84,7 @@ fn parse_install_bridge_value(val: &str) -> Result<InstallBridgeFlag, String> {
 #[allow(clippy::too_many_lines)]
 fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliFlags, String> {
     let mut flags = DaemonCliFlags::default();
-    if let Ok(env_backend) = std::env::var("AEROSPACE_BACKEND") {
+    if let Ok(env_backend) = std::env::var("AEROGRID_BACKEND") {
         if !env_backend.is_empty() {
             flags.backend = parse_backend_value(&env_backend)?;
         }
@@ -199,8 +199,8 @@ fn run_args(args: &[String]) -> u8 {
     };
     if flags.help {
         println!(
-            "aerospaced {} (IPC v{PROTOCOL_VERSION_V2})\n\
-             USAGE: aerospaced [--backend auto|macos|x11|gnome|kde|mock] [--config-path <path>] [--socket <path>] \
+            "aerogrid-daemon {} (IPC v{PROTOCOL_VERSION_V2})\n\
+             USAGE: aerogrid-daemon [--backend auto|macos|x11|gnome|kde|mock] [--config-path <path>] [--socket <path>] \
              [--wal-path <path>] [--status-file <path>] [--display <d>] [--replace] [--force] [--read-only] \
              [--mock-backend] [--recover-only] [--install-bridge auto|gnome|kde] [--resolve-conflicts] [--dry-run] \
              [--watchdog] [--no-watchdog] [--no-ax-prompt] [--compat-tmp-socket]",
@@ -209,7 +209,7 @@ fn run_args(args: &[String]) -> u8 {
         return 0;
     }
     if flags.version {
-        println!("aerospaced {}", env!("CARGO_PKG_VERSION"));
+        println!("aerogrid-daemon {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
     if let Some(target) = flags.install_bridge {
@@ -488,7 +488,7 @@ fn check_and_acquire_recovery_lock(
     if let Some(ref sock_path) = sock {
         if std::os::unix::net::UnixStream::connect(sock_path).is_ok() {
             return RecoveryLockGuardResult::Refuse(format!(
-                "refusing recover-only while aerospaced IPC socket '{}' is live (pass --force to override)",
+                "refusing recover-only while aerogrid-daemon IPC socket '{}' is live (pass --force to override)",
                 sock_path.display()
             ));
         }
@@ -500,14 +500,14 @@ fn check_and_acquire_recovery_lock(
             Ok(SocketLockAttempt::Acquired(guard)) => RecoveryLockGuardResult::Proceed(Some(guard)),
             Ok(SocketLockAttempt::DirectoryMissing) => RecoveryLockGuardResult::Proceed(None),
             Ok(SocketLockAttempt::HeldByAnotherProcess) => RecoveryLockGuardResult::Refuse(
-                "refusing recover-only while another aerospaced or watchdog instance holds s.lock \
+                "refusing recover-only while another aerogrid-daemon or watchdog instance holds s.lock \
                  (pass --force to override)"
                     .to_owned(),
             ),
             Err(_) => {
                 if wal_daemon_pid != std::process::id() && is_unix_pid_alive(wal_daemon_pid) {
                     RecoveryLockGuardResult::Refuse(format!(
-                        "refusing recover-only while aerospaced PID {wal_daemon_pid} appears alive \
+                        "refusing recover-only while aerogrid-daemon PID {wal_daemon_pid} appears alive \
                          (pass --force to override)"
                     ))
                 } else {
@@ -522,7 +522,7 @@ fn check_and_acquire_recovery_lock(
         && is_unix_pid_alive(wal_daemon_pid)
     {
         return RecoveryLockGuardResult::Refuse(format!(
-            "refusing recover-only while aerospaced PID {wal_daemon_pid} appears alive \
+            "refusing recover-only while aerogrid-daemon PID {wal_daemon_pid} appears alive \
              (pass --force to override)"
         ));
     }
@@ -1125,6 +1125,14 @@ fn resolve_socket_and_wal(flags: &DaemonCliFlags) -> Result<(PathBuf, PathBuf), 
             }
         },
     };
+    if flags.wal_path.is_none() {
+        if let Err(err) = aero_daemon::wal::check_legacy_recovery() {
+            eprintln!(
+                "ERROR: cannot start AeroGrid. Finish recovery with the previous version first ({err})."
+            );
+            return Err(2);
+        }
+    }
     let wal_path = match &flags.wal_path {
         Some(p) => p.clone(),
         None => match resolve_default_wal_path() {
@@ -1213,7 +1221,7 @@ impl WatchdogChild {
         if let Some(d) = display {
             cmd.arg("--display").arg(d);
         }
-        // Separate process group (`setpgid(0, 0)`) makes watchdog immune to `killall aerospaced`!
+        // Separate process group (`setpgid(0, 0)`) makes watchdog immune to `killall aerogrid-daemon`!
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1337,7 +1345,7 @@ fn build_x11_startup_config(
 
 /// Binds `IpcServer` with a bounded retry when `s.lock` is held temporarily by:
 /// - our own Layer-2 `--watchdog` finishing crash recovery (`s.sock` unreachable, 3 s timeout), or
-/// - an outgoing `aerospaced` instance shutting down after `SelectionClear` during `--replace`
+/// - an outgoing `aerogrid-daemon` instance shutting down after `SelectionClear` during `--replace`
 ///   (`allow_replace_wait == true`, 5 s timeout, retrying even while `s.sock` is closing, `v0.4.0 C5`).
 #[cfg(unix)]
 async fn bind_ipc_server_with_watchdog_retry(
@@ -1586,8 +1594,8 @@ async fn run_wayland_daemon_async(
         }
     };
     tokio::pin!(termination);
-    // Acquire `s.lock` via `IpcServer::bind` STRICTLY BEFORE binding `gnome-bridge.sock` or
-    // claiming `org.aerospace_rs.KWinBridge` (`R2-C2`).
+    // Acquire `s.lock` via `IpcServer::bind` STRICTLY BEFORE binding `aerogrid-gnome.sock` or
+    // claiming `org.aerogrid.KWinBridge` (`R2-C2`).
     session.unserved =
         match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub), false).await {
             Ok(s) => Some(s),
@@ -1889,10 +1897,10 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
 
     let (server, watchdog, x11_start) = if flags.replace {
         // Bind-first `--replace` (`v0.4.0 H4`):
-        // - If `IpcServer::bind` succeeds immediately, no live `aerospaced` holds `s.lock` (e.g.,
+        // - If `IpcServer::bind` succeeds immediately, no live `aerogrid-daemon` holds `s.lock` (e.g.,
         //   replacing i3/openbox or post-crash recovery), so run the WAL sweep strictly BEFORE
         //   selecting `SubstructureRedirect`.
-        // - If `AddrInUse`, another `aerospaced` holds `s.lock`; acquire `WM_S{screen}` FIRST so
+        // - If `AddrInUse`, another `aerogrid-daemon` holds `s.lock`; acquire `WM_S{screen}` FIRST so
         //   Instance A yields on `SelectionClear`, wait up to 5 s for `s.lock`, then reconcile any
         //   leftover WAL through our live WM connection (bypassing `SubstructureRedirect`).
         // - Any other bind error (`PermissionDenied`, symlink `O_NOFOLLOW`, etc.) fails fast BEFORE
@@ -2319,10 +2327,10 @@ impl MacOsWatchdogChild {
                 return None;
             }
         };
-        // Canonicalize symlinked installs (e.g. Homebrew `/opt/homebrew/bin/aerospaced`, `L2`).
+        // Canonicalize symlinked installs (e.g. Homebrew `/opt/homebrew/bin/aerogrid-daemon`, `L2`).
         let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
         let parent_dir = exe.parent()?;
-        let watchdog_bin = parent_dir.join("aerospaced-watchdog");
+        let watchdog_bin = parent_dir.join("aerogrid-watchdog");
         if !watchdog_bin.is_file() {
             eprintln!(
                 "WARN: Layer-2 watchdog disabled (sibling binary '{}' not found)",

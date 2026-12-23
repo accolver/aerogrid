@@ -25,6 +25,8 @@ AeroGrid automatically arranges your windows into clean, non-overlapping tiles a
 
 ## Installation
 
+For published v0.2.0 downloads use the [prerelease instructions](https://github.com/accolver/aerogrid/blob/v0.2.0/INSTALL.md). The commands below use the renamed tools in this checkout. See the [upgrade guide](INSTALL.md) before switching.
+
 ### macOS
 
 Download the latest universal `.dmg` from [GitHub Releases](https://github.com/accolver/aerogrid/releases), or install via Homebrew:
@@ -40,24 +42,26 @@ On first launch, AeroGrid guides you through granting macOS Accessibility permis
 Install via [Homebrew on Linux](https://brew.sh) (great for Bazzite and Fedora Atomic):
 
 ```bash
-brew install --formula packaging/homebrew/aerogrid-linux.rb
+brew install --formula packaging/homebrew/linux/aerogrid.rb
 ```
 
-Then install the compositor bridge for your desktop (KDE Plasma 6 or GNOME) and start the background service:
+Run `aerogrid install-bridge kde` for Plasma 6 or `aerogrid install-bridge gnome` for GNOME. Log out and back in, then enable AeroGrid Bridge in your desktop settings.
+
+Link and start the Homebrew user service.
 
 ```bash
-aerospace install-bridge auto
-systemctl --user enable --now aerospace-rs.service
+mkdir -p ~/.config/systemd/user
+ln -sf "$(brew --prefix aerogrid)/share/systemd/user/aerogrid.service" ~/.config/systemd/user/aerogrid.service
+systemctl --user daemon-reload
+systemctl --user enable --now aerogrid.service
 ```
-
-> **Note:** On KDE Plasma 6 / GNOME Wayland, log out and back in once after installing the bridge so your compositor loads it.
 
 ### Build from Source (macOS & Linux)
 
 ```bash
 git clone https://github.com/accolver/aerogrid.git
 cd aerogrid
-cargo build --release --bin aerospaced --bin aerospace
+cargo build --release --bin aerogrid-daemon --bin aerogrid
 ```
 
 ---
@@ -75,9 +79,11 @@ cargo build --release --bin aerospaced --bin aerospace
 | Toggle floating / tiling | `Alt + Shift + ;` then `F` |
 | Reload config | `Alt + Shift + ;` then `Esc` |
 
-Customize any shortcut, gap, or per-app rule in `~/.aerospace.toml` (see the [full default config](./crates/aero-config/default-config.toml)).
+Customize any shortcut, gap, or per-app rule in `~/.aerogrid.toml` (see the [full default config](./crates/aero-config/default-config.toml)).
 
 ---
+
+AeroGrid reads your existing `~/.aerospace.toml` when no AeroGrid config exists.
 
 ## Documentation
 

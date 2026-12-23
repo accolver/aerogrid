@@ -41,7 +41,7 @@ jobs:
         with:
           shared-key: desktop-ubuntu-24.04
           save-if: false
-      - run: cargo build --locked --bin aerospaced --bin aerospace
+      - run: cargo build --locked --bin aerogrid-daemon --bin aerogrid
       - name: Build Ubuntu 26.10 fixture
         run: |
           docker build --build-arg FIXTURE_UID="$(id -u)" -t aerogrid-gnome51 - \
@@ -60,8 +60,8 @@ jobs:
               -e AEROGRID_GESTURES="$gestures" \
               -v "$diagnostics:/diagnostics" \
               -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
-              -v "$PWD/target/debug/aerospaced:/workspace/target/debug/aerospaced:ro" \
-              -v "$PWD/target/debug/aerospace:/workspace/target/debug/aerospace:ro" \
+              -v "$PWD/target/debug/aerogrid-daemon:/workspace/target/debug/aerogrid-daemon:ro" \
+              -v "$PWD/target/debug/aerogrid:/workspace/target/debug/aerogrid:ro" \
               aerogrid-gnome51 || status=1
             # Stage only regular reports after the container exits. Never
             # give the artifact uploader the container-writable directory.

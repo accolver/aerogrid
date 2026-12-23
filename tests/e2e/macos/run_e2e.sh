@@ -6,11 +6,11 @@ if [[ $(uname -s) != Darwin || ${AEROGRID_DISPOSABLE_AQUA:-} != 1 ]]; then
     exit 2
 fi
 cd "$(dirname "$0")/../../.."
-out="${AEROSPACE_E2E_APP_DIR:-$PWD/target/debug}"
-app="$out/AeroSpaceRS.app"
+out="${AEROGRID_E2E_APP_DIR:-$PWD/target/debug}"
+app="$out/AeroGrid.app"
 bin="$app/Contents/MacOS"
 # Rebuilding ad-hoc signed binaries can invalidate TCC grants. Stage before granting.
-for target in "$bin/aerospaced-watchdog" "$bin/aerospace" "$app"; do
+for target in "$bin/aerogrid-watchdog" "$bin/aerogrid" "$app"; do
     codesign --verify --strict --verbose=2 "$target"
 done
 umask 077
@@ -25,8 +25,8 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$work/run"
-export AEROSPACE_SOCKET="$work/run/s.sock"
-if (( $(printf %s "$AEROSPACE_SOCKET" | wc -c) > 103 )); then
+export AEROGRID_SOCKET="$work/run/s.sock"
+if (( $(printf %s "$AEROGRID_SOCKET" | wc -c) > 103 )); then
     echo "Darwin socket path exceeds 103 bytes" >&2
     exit 2
 fi
@@ -67,6 +67,6 @@ elif (( $# )); then
     echo 'Usage: run_e2e.sh [--multi|--multi-unplug|--daily|--stress|--refused-restore|--stalled-unhide|--lifecycle|--partial-replay]' >&2
     exit 2
 fi
-python3 tests/e2e/desktop.py "$work" "$bin/AeroSpaceRS" "$bin/aerospace" \
+python3 tests/e2e/desktop.py "$work" "$bin/AeroGridDaemon" "$bin/aerogrid" \
     "$work/AeroGridFixture.app/Contents/MacOS/AeroGridFixture" "$work/frames.json" \
     2>&1 | tee "$work/test.log"

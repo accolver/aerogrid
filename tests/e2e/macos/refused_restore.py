@@ -67,7 +67,7 @@ def trial(s):
     baseline = control_counts()
     require(baseline[0] > parked_moves, "control did not report unhide")
     watchdog = subprocess.check_output(
-        ["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"], timeout=3, text=True)
+        ["pgrep", "-P", str(manager.pid), "-f", "/aerogrid-watchdog"], timeout=3, text=True)
     require(len(watchdog.split()) == 1 and manager.peer() == manager.pid, "wrong manager or watchdog")
     journal = s.wal.read_bytes()
     require(retained(journal), "target changed before crash")
@@ -79,7 +79,7 @@ def trial(s):
     Path(str(s.reports[fixture]) + ".exited").touch(exist_ok=False)
     s.children.remove(manager)
     wait("watchdog recovery finished", lambda: subprocess.run(
-        ["pgrep", "-u", str(os.getuid()), "-ix", "AeroSpaceRS|aerospaced-watchdog"],
+        ["pgrep", "-u", str(os.getuid()), "-ix", "AeroGridDaemon|aerogrid-watchdog"],
         stdout=subprocess.DEVNULL, timeout=2).returncode == 1, s.children, 15)
 
     def unchanged():
@@ -94,7 +94,7 @@ def trial(s):
         foreground()
         status = s.work / f"{name}.json"
         subprocess.run(["/usr/bin/open", "-g", "-n", "-W", s.binary.parents[1], "--args",
-                        "--recover-only", "--socket", os.environ["AEROSPACE_SOCKET"],
+                        "--recover-only", "--socket", os.environ["AEROGRID_SOCKET"],
                         "--wal-path", s.wal, "--status-file", status], timeout=15, check=True)
         report = json.loads(status.read_text())
         require(report["wal_seq"] == snapshot["wal_seq"]

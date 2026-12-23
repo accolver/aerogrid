@@ -40,8 +40,8 @@ h = 'mode second'
 [mode.second.binding]
 j = 'mode main'
 """)
-    daemon = subprocess.Popen([binaries / "aerospaced", "--backend", "gnome", "--config-path", cfg,
-                               "--socket", os.environ["AEROSPACE_SOCKET"], "--wal-path", work / "recovery.json"])
+    daemon = subprocess.Popen([binaries / "aerogrid-daemon", "--backend", "gnome", "--config-path", cfg,
+                               "--socket", os.environ["AEROGRID_SOCKET"], "--wal-path", work / "recovery.json"])
     serial = 0
     seen = set()
 
@@ -65,7 +65,7 @@ j = 'mode main'
                     or state["grabbed"] != bool(depth) or state["focused"] != bool(depth)
                     or (state["grab"] in seen | {0} if depth else state["grab"] != 0)):
                 return None
-            if output(binaries / "aerospace", "list-modes", "--current") == mode:
+            if output(binaries / "aerogrid", "list-modes", "--current") == mode:
                 return state
 
         actual = wait(label, matches, [daemon])
@@ -76,13 +76,13 @@ j = 'mode main'
         check_shell()
         extensions = ["observer@aerogrid.test"]
         if enabled:
-            extensions.append("aerospace-rs@aerospace-rs.io")
+            extensions.append("aerogrid@aerogrid.io")
         output("gsettings", "set", "org.gnome.shell", "enabled-extensions", str(extensions))
 
         def exported():
             xml = output("gdbus", "introspect", "--session", "--dest", "org.gnome.Shell",
-                         "--object-path", "/org/aerospace_rs/GnomeBridge")
-            return ("org.aerospace_rs.GnomeBridge" in xml) == enabled
+                         "--object-path", "/org/aerogrid/GnomeBridge")
+            return ("org.aerogrid.GnomeBridge" in xml) == enabled
 
         wait(f"bridge exported={enabled}", exported, [daemon])
 

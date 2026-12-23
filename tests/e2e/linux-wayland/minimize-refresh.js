@@ -8,7 +8,7 @@ if (msg.type === 'WindowHidden' && this._visibleBeforeHide) {
 if (msg.type === 'WindowStateChanged' && msg.is_minimized !== undefined) {
     console.log(`AG-DROP-MINIMIZE:${msg.window_id}:${msg.is_minimized}`);
     msg = this._snapshot(false);
-} else if (msg.type === 'WindowHidden' && this._hiddenByAerospace.size === 2) {
+} else if (msg.type === 'WindowHidden' && this._hiddenByAerogrid.size === 2) {
     if (this._hiddenRefreshGen === undefined) {
         this._hiddenRefreshGen = msg.tx_gen;
         this._send(this._snapshot(false));

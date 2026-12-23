@@ -48,7 +48,7 @@ def private_owner(work):
 def registered(work):
     owner = private_owner(work)
     root = "org.kde.KGlobalAccel."
-    reply = call(owner, "/kglobalaccel", root + "getComponent", "aerospace-rs")
+    reply = call(owner, "/kglobalaccel", root + "getComponent", "aerogrid")
     path, = re.fullmatch(r"\(objectpath '(/component/\w+)',\)", reply).groups()
     names = call(owner, path, "org.kde.kglobalaccel.Component.shortcutNames", "default")
     match = re.fullmatch(r"\(\['(_k_session:[0-9a-fA-F]{32}:\d+\.\d+:mode-main-id-\d+)'\],\)", names)
@@ -56,7 +56,7 @@ def registered(work):
         return None
     action = match[1]
     keys = call(owner, "/kglobalaccel", root + "shortcutKeys",
-                str(["aerospace-rs", action, "AeroGrid", "AeroGrid [main] ctrl-alt-shift-9"]))
+                str(["aerogrid", action, "AeroGrid", "AeroGrid [main] ctrl-alt-shift-9"]))
     # Replay publishes the action via doRegister before setShortcutKeys.
     if keys == "(@a(ai) [],)":
         return None
@@ -93,7 +93,7 @@ def crash_recovery(work, manager, args, wait, children, connected, query, snapsh
         if private_owner(work) != owner:
             raise RuntimeError("private KGlobalAccel owner changed")
         return call(owner, "/kglobalaccel", "org.kde.KGlobalAccel.shortcutKeys",
-                    str(["aerospace-rs", action, "AeroGrid", "AeroGrid [main] ctrl-alt-shift-9"])) == "(@a(ai) [],)"
+                    str(["aerogrid", action, "AeroGrid", "AeroGrid [main] ctrl-alt-shift-9"])) == "(@a(ai) [],)"
 
     wait("SIGKILL released Ctrl+Alt+Shift+9 before restart", released, children, 12)
     originals = {w["id"]: (w["frame"], w["flags"]) for w in before["windows"]}

@@ -14,7 +14,7 @@ def instrument():
             or os.environ["XDG_CURRENT_DESKTOP"] != "KDE"):
         raise RuntimeError("requires the private KWin runner")
     scripts = work.parent / "data/kwin/scripts"
-    bridge = scripts / "aerospace-rs/contents/ui/main.qml"
+    bridge = scripts / "aerogrid/contents/ui/main.qml"
     observer = scripts / "ag-observer/contents/ui/main.qml"
 
     def inject(path, anchor, code):

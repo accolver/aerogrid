@@ -67,8 +67,8 @@ jobs:
       - name: Build and stage as runner
         run: |
           git rev-parse HEAD
-          cargo build --locked --bin aerospaced --bin aerospace
-          install -m 755 target/debug/aerospaced target/debug/aerospace /srv/trixie/test/
+          cargo build --locked --bin aerogrid-daemon --bin aerogrid
+          install -m 755 target/debug/aerogrid-daemon target/debug/aerogrid /srv/trixie/test/
           install -m 644 tests/e2e/linux-x11/browser.py /srv/trixie/test/
       - name: Require sandboxed adoption and both native merge lifecycles
         shell: bash
@@ -82,10 +82,10 @@ jobs:
               --pid --ipc --net --mount-proc --root=/srv/trixie \
               --setgid=50001 --setuid=50001 -- /usr/bin/tini -- \
               /usr/bin/python3 -Bu /test/browser.py chromium \
-              /usr/lib/chromium/chromium /test/aerospaced --require-renderer-sandbox "$@"
+              /usr/lib/chromium/chromium /test/aerogrid-daemon --require-renderer-sandbox "$@"
           }
           failed=0
           run_browser --adoption-only || failed=1
-          run_browser --merge-source multi --diagnostic-cli /test/aerospace || failed=1
-          run_browser --merge-source single --diagnostic-cli /test/aerospace || failed=1
+          run_browser --merge-source multi --diagnostic-cli /test/aerogrid || failed=1
+          run_browser --merge-source single --diagnostic-cli /test/aerogrid || failed=1
           exit "$failed"

@@ -163,7 +163,7 @@ def recovery(s, displays, leave_visible=False):
     (s.work / "parked.json").write_bytes(evidence)
     print("PARKED", json.dumps({"frames": s.frames, "entries": json.loads(evidence)["entries"]}),
           flush=True)
-    subprocess.run(["pgrep", "-P", str(daemon.pid), "-f", "/aerospaced-watchdog"],
+    subprocess.run(["pgrep", "-P", str(daemon.pid), "-f", "/aerogrid-watchdog"],
                    check=True, timeout=2)
     foreground()
     require(daemon.peer() == daemon.pid, "daemon identity changed")

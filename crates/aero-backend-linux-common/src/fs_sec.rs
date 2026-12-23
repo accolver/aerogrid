@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn single_filename_validation_rejects_traversal_and_separators() {
-        assert!(validate_single_filename("gnome-bridge.sock").is_ok());
+        assert!(validate_single_filename("aerogrid-gnome.sock").is_ok());
         assert!(validate_single_filename("").is_err());
         assert!(validate_single_filename("..").is_err());
         assert!(validate_single_filename("a/b").is_err());

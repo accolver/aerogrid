@@ -27,25 +27,25 @@ build() {
     cd "${srcdir}/${pkgname}-${pkgver}"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
-    cargo build --frozen --release --bin aerospace --bin aerospaced
+    cargo build --frozen --release --bin aerogrid --bin aerogrid-daemon
 }
 
 package() {
     cd "${srcdir}/${pkgname}-${pkgver}"
-    install -Dm755 target/release/aerospace "${pkgdir}/usr/bin/aerospace"
-    install -Dm755 target/release/aerospaced "${pkgdir}/usr/bin/aerospaced"
-    install -Dm644 packaging/linux/aerospace.desktop "${pkgdir}/usr/share/xsessions/aerospace.desktop"
-    install -Dm644 packaging/linux/aerospace-rs.service "${pkgdir}/usr/lib/systemd/user/aerospace-rs.service"
+    install -Dm755 target/release/aerogrid "${pkgdir}/usr/bin/aerogrid"
+    install -Dm755 target/release/aerogrid-daemon "${pkgdir}/usr/bin/aerogrid-daemon"
+    install -Dm644 packaging/linux/aerogrid.desktop "${pkgdir}/usr/share/xsessions/aerogrid.desktop"
+    install -Dm644 packaging/linux/aerogrid.service "${pkgdir}/usr/lib/systemd/user/aerogrid.service"
 
     # GNOME Shell 46-51 Wayland bridge
-    local gnome_dir="${pkgdir}/usr/share/gnome-shell/extensions/aerospace-rs@aerospace-rs.io"
+    local gnome_dir="${pkgdir}/usr/share/gnome-shell/extensions/aerogrid@aerogrid.io"
     install -Dm644 bridges/gnome-shell/metadata.json "${gnome_dir}/metadata.json"
     install -Dm644 bridges/gnome-shell/compat.js "${gnome_dir}/compat.js"
     install -Dm644 bridges/gnome-shell/protocol.js "${gnome_dir}/protocol.js"
     install -Dm644 bridges/gnome-shell/extension.js "${gnome_dir}/extension.js"
 
     # KDE Plasma 6 KWin Wayland bridge
-    local kwin_dir="${pkgdir}/usr/share/kwin/scripts/aerospace-rs"
+    local kwin_dir="${pkgdir}/usr/share/kwin/scripts/aerogrid"
     install -Dm644 bridges/kwin-plasma6/metadata.json "${kwin_dir}/metadata.json"
     install -Dm644 bridges/kwin-plasma6/contents/ui/main.qml "${kwin_dir}/contents/ui/main.qml"
 

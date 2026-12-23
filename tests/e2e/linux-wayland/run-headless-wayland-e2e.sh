@@ -23,11 +23,11 @@ fi
 
 if command -v shexli >/dev/null 2>&1; then
     echo "==> Running GNOME shexli on bridges/gnome-shell"
-    cargo build --locked --bin aerospaced
+    cargo build --locked --bin aerogrid-daemon
     staging=$(mktemp -d)
     trap 'rm -rf "$staging"' EXIT
-    HOME="$staging" XDG_DATA_HOME="$staging/data" target/debug/aerospaced --install-bridge gnome
-    shexli "$staging/data/gnome-shell/extensions/aerospace-rs@aerospace-rs.io"
+    HOME="$staging" XDG_DATA_HOME="$staging/data" target/debug/aerogrid-daemon --install-bridge gnome
+    shexli "$staging/data/gnome-shell/extensions/aerogrid@aerogrid.io"
 else
     echo "==> shexli not installed; skipped"
 fi
@@ -45,10 +45,10 @@ fi
 echo "==> Running live dbus-run-session Wayland integration tests"
 dbus-run-session -- cargo test -p aero-backend-linux-wayland --test dbus_integration -- --nocapture
 
-echo "==> Verifying zero forbidden dynamic library links on aerospaced"
-cargo build --locked --bin aerospaced
-if readelf -d target/debug/aerospaced | grep -E 'NEEDED.*(libxcb|libxkbcommon|libdbus-1|libpulse|libwayland-client)'; then
-    echo "ERROR: aerospaced unexpectedly links a forbidden C windowing/D-Bus/audio library!" >&2
+echo "==> Verifying zero forbidden dynamic library links on aerogrid-daemon"
+cargo build --locked --bin aerogrid-daemon
+if readelf -d target/debug/aerogrid-daemon | grep -E 'NEEDED.*(libxcb|libxkbcommon|libdbus-1|libpulse|libwayland-client)'; then
+    echo "ERROR: aerogrid-daemon unexpectedly links a forbidden C windowing/D-Bus/audio library!" >&2
     exit 1
 fi
 echo "==> Linux Wayland headless E2E suite PASSED"

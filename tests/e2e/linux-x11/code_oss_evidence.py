@@ -17,7 +17,7 @@ import code_oss
 
 class EditorEvidence(unittest.TestCase):
     def test_missing_switch_then_stale_journal(self):
-        binary = Path(__file__).resolve().parents[3] / "target/debug/aerospaced"
+        binary = Path(__file__).resolve().parents[3] / "target/debug/aerogrid-daemon"
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             stack.callback(os.chdir, Path.cwd())
             stack.callback(os.environ.update, os.environ.copy())
@@ -31,7 +31,7 @@ class EditorEvidence(unittest.TestCase):
                            "alt-shift-2 = 'move-node-to-workspace 2'\nalt-2 = 'workspace 2'\n")
             wal = home / "state/recovery.json"
             sock = home / "run/s.sock"
-            cli = binary.with_name("aerospace")
+            cli = binary.with_name("aerogrid")
             wm = browser.start(stack, binary, "--backend", "x11", "--display",
                                os.environ["DISPLAY"], "--config-path", cfg, "--socket",
                                sock, "--wal-path", wal, env=code_oss.daemon_env(cli))

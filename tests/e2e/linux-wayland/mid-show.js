@@ -11,7 +11,7 @@
             if (show && msg.type === 'FrameApplied' && msg.window_id === hide.window_id &&
                 msg.tx_gen === show && this._connection === stream &&
                 !this._trackedWindows.get(msg.window_id).win.minimized &&
-                !this._hiddenByAerospace.has(msg.window_id))
+                !this._hiddenByAerogrid.has(msg.window_id))
                 shownUs ??= GLib.get_monotonic_time();
             return send.call(this, msg);
         };
@@ -21,7 +21,7 @@
             disconnect.call(this, conn);
             if (original && !this._connection) {
                 offlineUs = GLib.get_monotonic_time();
-                cleanDisconnect = !this._hiddenByAerospace.size && !this._modalActive &&
+                cleanDisconnect = !this._hiddenByAerogrid.size && !this._modalActive &&
                     !this._grabbedActions.size && !this._disconnectRestoreTimer;
             }
         };
@@ -31,7 +31,7 @@
             return;
         if (msg.type === 'ShowAndMove' && hide) {
             const op = msg.ops.find(o => o.window_id === hide.window_id && o.unhide);
-            if (op && this._connection === stream && this._hiddenByAerospace.has(op.window_id)) {
+            if (op && this._connection === stream && this._hiddenByAerogrid.has(op.window_id)) {
                 show ??= op.tx_gen;
                 if (!prune)
                     return;
@@ -55,7 +55,7 @@
                     ? this._timerResult : this._timerResult?.restored ?? null,
                 timerFailed: typeof this._timerResult === 'number'
                     ? 0 : this._timerResult?.failed ?? null,
-                owned: [...this._hiddenByAerospace],
+                owned: [...this._hiddenByAerogrid],
             });
         }
     };

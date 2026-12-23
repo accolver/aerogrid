@@ -3,7 +3,7 @@
 //! macOS `CoreAudio` / `AudioToolbox` `volume [--no-gui]` controller (`TDD.md §7.3.4`, `H1`).
 //!
 //! Hard invariants enforced here:
-//! - Runs strictly off-Brain and off-Main on a dedicated serial GCD queue (`io.aerospace-rs.volume`)
+//! - Runs strictly off-Brain and off-Main on a dedicated serial GCD queue (`io.aerogrid.volume`)
 //!   with an atomic backlog cap (`MAX_PENDING_VOLUME_OPS = 8`) rejecting excess requests with
 //!   `PlatformError::Timeout` so rapid key-repeat can never wedge the daemon or audio HAL.
 //! - Resolves volume channels in strict Apple fallback order:
@@ -59,7 +59,7 @@ impl std::fmt::Debug for CoreAudioVolumeController {
 impl CoreAudioVolumeController {
     #[must_use]
     pub(crate) fn new(on_show_hud: VolumeHudNotifyFn) -> Self {
-        let queue = DispatchQueue::new("io.aerospace-rs.volume", DispatchQueueAttr::SERIAL);
+        let queue = DispatchQueue::new("io.aerogrid.volume", DispatchQueueAttr::SERIAL);
         Self {
             queue,
             in_flight: Arc::new(AtomicUsize::new(0)),

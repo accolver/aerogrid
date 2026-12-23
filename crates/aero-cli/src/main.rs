@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Thin `< 5 ms` synchronous CLI client (`aerospace`).
+//! Thin `< 5 ms` synchronous CLI client (`aerogrid`).
 //!
 //! Strictly depends ONLY on `aero-cli-args` and `aero-ipc` (zero Tokio, zero OS-windowing,
 //! zero D-Bus crates — enforced mechanically by `cargo xtask verify-deps`).
@@ -16,22 +16,19 @@ use aero_ipc::{ClientRequest, MAX_REQUEST_FRAME_BYTES, MAX_STDIN_LINES, PROTOCOL
 fn dispatch(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         None => {
-            eprintln!("USAGE: aerospace [-h|--help] [-v|--version] <subcommand> [<args>...]");
+            eprintln!("USAGE: aerogrid [-h|--help] [-v|--version] <subcommand> [<args>...]");
             ExitCode::Error.as_i32()
         }
         Some("-h" | "--help") if args.len() == 1 => {
             println!(
-                "aerospace {} (IPC protocol v{PROTOCOL_VERSION_V2})\n\
-                 USAGE: aerospace [-h|--help] [-v|--version] <subcommand> [<args>...]",
+                "aerogrid {} (IPC protocol v{PROTOCOL_VERSION_V2})\n\
+                 USAGE: aerogrid [-h|--help] [-v|--version] <subcommand> [<args>...]",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::Success.as_i32()
         }
         Some("-v" | "--version") if args.len() == 1 => {
-            println!(
-                "aerospace CLI client version: {}",
-                env!("CARGO_PKG_VERSION")
-            );
+            println!("aerogrid CLI client version: {}", env!("CARGO_PKG_VERSION"));
             ExitCode::Success.as_i32()
         }
         // Matches upstream `_main.swift`: `true` and `false` short-circuit locally without IPC.
@@ -79,7 +76,7 @@ fn dispatch_command(args: &[String]) -> i32 {
             return ExitCode::Error.as_i32();
         }
     };
-    let workspace = std::env::var("AEROSPACE_WORKSPACE")
+    let workspace = std::env::var("AEROGRID_WORKSPACE")
         .ok()
         .filter(|v| !v.is_empty());
 
@@ -88,7 +85,7 @@ fn dispatch_command(args: &[String]) -> i32 {
 }
 
 fn read_env_window_id() -> Result<Option<u64>, String> {
-    let Ok(raw) = std::env::var("AEROSPACE_WINDOW_ID") else {
+    let Ok(raw) = std::env::var("AEROGRID_WINDOW_ID") else {
         return Ok(None);
     };
     if raw.is_empty() {
@@ -96,7 +93,7 @@ fn read_env_window_id() -> Result<Option<u64>, String> {
     }
     raw.parse::<u64>()
         .map(Some)
-        .map_err(|_| format!("Invalid <window-id> '{raw}' specified in AEROSPACE_WINDOW_ID"))
+        .map_err(|_| format!("Invalid <window-id> '{raw}' specified in AEROGRID_WINDOW_ID"))
 }
 
 fn collect_stdin(cmd: &CmdArgs) -> Result<String, String> {
@@ -151,13 +148,13 @@ fn run_local_install_bridge(target: aero_cli_args::BridgeTarget, resolve_conflic
         .and_then(|p| p.parent())
         .map(|dir| {
             dir.join(if cfg!(windows) {
-                "aerospaced.exe"
+                "aerogrid-daemon.exe"
             } else {
-                "aerospaced"
+                "aerogrid-daemon"
             })
         })
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| std::path::PathBuf::from("aerospaced"));
+        .unwrap_or_else(|| std::path::PathBuf::from("aerogrid-daemon"));
 
     let mut cmd = Command::new(&daemon_bin);
     cmd.args(["--install-bridge", target_str]);
@@ -415,7 +412,7 @@ fn send_over_ipc(cmd: &CmdArgs, request: &ClientRequest) -> i32 {
     let sibling_token_present = socket_path
         .parent()
         .is_some_and(|dir| dir.join("session.token").exists());
-    let env_require_token = std::env::var("AEROSPACE_REQUIRE_SESSION_TOKEN")
+    let env_require_token = std::env::var("AEROGRID_REQUIRE_SESSION_TOKEN")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut client_cfg = IpcClientConfig::new(socket_path);
     client_cfg.require_session_token = sibling_token_present || env_require_token;
@@ -429,7 +426,7 @@ fn send_over_ipc(cmd: &CmdArgs, request: &ClientRequest) -> i32 {
         });
         return match res {
             Ok(()) => ExitCode::Success.as_i32(),
-            // Piping `aerospace subscribe ... | head -n 1` closes stdout cleanly with BrokenPipe.
+            // Piping `aerogrid subscribe ... | head -n 1` closes stdout cleanly with BrokenPipe.
             Err(IpcClientError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe => {
                 ExitCode::Success.as_i32()
             }
@@ -465,7 +462,7 @@ fn send_over_ipc(cmd: &CmdArgs, request: &ClientRequest) -> i32 {
 
 #[cfg(not(unix))]
 fn send_over_ipc(_cmd: &CmdArgs, _request: &ClientRequest) -> i32 {
-    if let Ok(override_path) = std::env::var("AEROSPACE_SOCKET") {
+    if let Ok(override_path) = std::env::var("AEROGRID_SOCKET") {
         if !override_path.is_empty() {
             if let Err(err) = aero_ipc::validate_windows_pipe_path(&override_path) {
                 eprintln!("ERROR: {err}");

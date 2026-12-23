@@ -103,13 +103,13 @@ pub fn send_sigterm(pid: u32) -> io::Result<()> {
     }
 }
 
-/// Resolves a hardened private per-user state directory (strictly ignoring `AEROSPACE_SOCKET`,
+/// Resolves a hardened private per-user state directory (strictly ignoring `AEROGRID_SOCKET`,
 /// `/tmp`, and `$TMPDIR` — `TDD.md §5.2, §10.2`, `AGENTS.md §4`).
 pub fn resolve_private_state_dir() -> io::Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let pw_home = resolve_passwd_home_dir(current_euid())?;
-        Ok(pw_home.join(".local").join("state").join("aerospace-rs"))
+        Ok(pw_home.join(".local").join("state").join("aerogrid"))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -117,18 +117,18 @@ pub fn resolve_private_state_dir() -> io::Result<PathBuf> {
         if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
             let p = PathBuf::from(&xdg_runtime);
             if !xdg_runtime.is_empty() && p.is_absolute() {
-                return Ok(p.join("aerospace-rs"));
+                return Ok(p.join("aerogrid"));
             }
         }
         let run_user = PathBuf::from(format!("/run/user/{euid}"));
         if is_owned_0700_dir(&run_user, euid) {
-            return Ok(run_user.join("aerospace-rs"));
+            return Ok(run_user.join("aerogrid"));
         }
         let state_base = match std::env::var_os("XDG_STATE_HOME") {
             Some(v) if !v.is_empty() && Path::new(&v).is_absolute() => PathBuf::from(v),
             _ => home_dir_path()?.join(".local").join("state"),
         };
-        Ok(state_base.join("aerospace-rs"))
+        Ok(state_base.join("aerogrid"))
     }
 }
 
@@ -214,7 +214,7 @@ fn query_peer_uid(_fd: RawFd) -> io::Result<u32> {
 ///
 /// Never uses `/tmp` or macOS `$TMPDIR` (`_CS_DARWIN_USER_TEMP_DIR`).
 pub fn resolve_default_socket_path() -> io::Result<PathBuf> {
-    if let Ok(override_path) = std::env::var("AEROSPACE_SOCKET") {
+    if let Ok(override_path) = std::env::var("AEROGRID_SOCKET") {
         if !override_path.is_empty() {
             return Ok(PathBuf::from(override_path));
         }
@@ -236,14 +236,14 @@ fn resolve_linux_default_socket_path() -> io::Result<PathBuf> {
     if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
         if !xdg_runtime.is_empty() {
             return Ok(PathBuf::from(xdg_runtime)
-                .join("aerospace-rs")
-                .join("aerospace.sock"));
+                .join("aerogrid")
+                .join("aerogrid.sock"));
         }
     }
 
     let run_user = PathBuf::from(format!("/run/user/{euid}"));
     if is_owned_0700_dir(&run_user, euid) {
-        return Ok(run_user.join("aerospace-rs").join("aerospace.sock"));
+        return Ok(run_user.join("aerogrid").join("aerogrid.sock"));
     }
 
     let state_base = if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME") {
@@ -255,7 +255,7 @@ fn resolve_linux_default_socket_path() -> io::Result<PathBuf> {
     } else {
         home_dir_path()?.join(".local").join("state")
     };
-    Ok(state_base.join("aerospace-rs").join("aerospace.sock"))
+    Ok(state_base.join("aerogrid").join("aerogrid.sock"))
 }
 
 #[cfg(target_os = "macos")]
@@ -265,13 +265,13 @@ fn resolve_macos_default_socket_path() -> io::Result<PathBuf> {
     let primary = pw_home
         .join(".local")
         .join("state")
-        .join("aerospace-rs")
+        .join("aerogrid")
         .join("s.sock");
     if primary.as_os_str().as_bytes().len() <= MAX_SUN_PATH_BYTES {
         return Ok(primary);
     }
     let cache_dir = darwin_user_cache_dir()?;
-    Ok(cache_dir.join("aero-rs").join("s.sock"))
+    Ok(cache_dir.join("aerogrid").join("s.sock"))
 }
 
 /// Resolves the current effective user's home directory directly from the OS passwd database via
@@ -506,7 +506,7 @@ impl HardenedSocketDir {
             let err = io::Error::last_os_error();
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
-                format!("another aerospaced instance holds s.lock: {err}"),
+                format!("another aerogrid-daemon instance holds s.lock: {err}"),
             ));
         }
 

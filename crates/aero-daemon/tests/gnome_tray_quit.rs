@@ -104,7 +104,7 @@ async fn quit(scenario: Scenario) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
     let socket = home.join("state/s.sock");
-    let bridge = home.join("state/gnome-bridge.sock");
+    let bridge = home.join("state/aerogrid-gnome.sock");
     let wal = home.join("recovery.json");
     let config = home.join("config.toml");
     std::fs::write(&config, "config-version = 2\n")?;
@@ -112,7 +112,7 @@ async fn quit(scenario: Scenario) -> Result<()> {
     std::fs::write(&wal, &original)?;
 
     let (mut bus, _shell, address) = private_shell().await?;
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_aerospaced"))
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_aerogrid-daemon"))
         .env_clear()
         .env("HOME", home)
         .env("XDG_RUNTIME_DIR", home)
@@ -208,7 +208,7 @@ async fn gnome_signal_during_session_bus_startup_releases_socket() -> Result<()>
     let bus = tokio::net::UnixListener::bind(&bus_path)?;
     let config = home.join("config.toml");
     std::fs::write(&config, "config-version = 2\n")?;
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_aerospaced"))
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_aerogrid-daemon"))
         .env_clear()
         .env("HOME", home)
         .env("XDG_RUNTIME_DIR", home)

@@ -44,7 +44,7 @@ for service_name in SERVICES:
     assert watched.signals.failed, "transient owner loss queued instead of latched"
 
 press = monitor()
-path = "/component/aerospace_rs"
+path = "/component/aerogrid"
 action = "mode-main-id-2"
 press.signals.expected = owner.get_unique_name(), path, COMPONENT, "globalShortcutPressed", APP, action
 for i in range(2):

@@ -2,7 +2,7 @@
 if (msg.type === 'UpdateRuntimeConfig') {
     if (this._wmActive && this._disableRefreshSent) {
         this._secondDisable = true;
-    } else if (!this._wmActive && this._hiddenByAerospace.size === 2) {
+    } else if (!this._wmActive && this._hiddenByAerogrid.size === 2) {
         if (!this._disableRefreshSent) {
             // #108: a same-stream refresh while disable is in progress.
             this._disableRefreshSent = true;

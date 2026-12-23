@@ -4,7 +4,7 @@
 //! L5 Real-OS Linux X11 E2E Harness (`Xvfb + RANDR + XTEST`) & Dynamic-Link Audit
 //! (`TDD.md §8.1–§8.2, §10.2, §12.1 L5`, `AGENTS.md §2.2–§2.4`).
 //!
-//! Spawns real `Xvfb`, real `xrandr --setmonitor` dual virtual monitors, real `aerospaced`
+//! Spawns real `Xvfb`, real `xrandr --setmonitor` dual virtual monitors, real `aerogrid-daemon`
 //! processes (with Layer-2 `--watchdog`), real `x11rb` client windows, and real `XTEST`
 //! keystrokes — zero mocks, zero `std::thread::sleep`.
 
@@ -171,7 +171,7 @@ async fn wait_for_socket(sock: &Path) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!(
-        "aerospaced IPC socket '{}' never became ready",
+        "aerogrid-daemon IPC socket '{}' never became ready",
         sock.display()
     );
 }
@@ -190,7 +190,7 @@ fn ipc_cmd(sock: &Path, args: &[&str]) -> aero_ipc::ServerAnswer {
     }
 }
 
-fn spawn_aerospaced(
+fn spawn_aerogrid_daemon(
     display: &str,
     sock: &Path,
     wal: &Path,
@@ -219,13 +219,13 @@ fn spawn_with_stderr(
     cmd.args(extra_args).stderr(stderr);
     let child = match cmd.spawn() {
         Ok(c) => c,
-        Err(err) => panic!("failed to spawn aerospaced: {err}"),
+        Err(err) => panic!("failed to spawn aerogrid-daemon: {err}"),
     };
     ChildGuard { child }
 }
 
 fn daemon_command(display: &str, sock: &Path, wal: &Path, cfg: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aerospaced"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aerogrid-daemon"));
     cmd.args([
         "--backend",
         "x11",
@@ -589,7 +589,7 @@ where
 }
 
 fn write_test_config(dir: &Path) -> PathBuf {
-    let cfg = dir.join("aerospace.toml");
+    let cfg = dir.join("aerogrid.toml");
     let toml = r"
 config-version = 2
 [mode.main.binding]
@@ -619,7 +619,7 @@ async fn l5_x11_dual_monitor_struts_tiling_gtk_extents_xtest_hotkeys_and_synthet
     let wal = tmp.path().join("state").join("recovery.json");
     let cfg = write_test_config(tmp.path());
 
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
     wait_for_socket(&sock).await;
 
     let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
@@ -1010,7 +1010,7 @@ async fn unresolved_journal(replace: bool) {
     // The outgoing worker knows no hidden clients. Publish a real, sealed
     // late entry only after startup so it is absent from the actor snapshot.
     let mut outgoing = if replace {
-        let daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+        let daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
         wait_for_socket(&sock).await;
         Some(daemon)
     } else {
@@ -1093,7 +1093,7 @@ async fn queued_map_requests(backlog: u32) {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let (conn, screen) =
         RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
@@ -1187,7 +1187,7 @@ async fn live_identity(case: &str) {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_ewmh_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let (conn, screen) =
         RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
@@ -1248,7 +1248,7 @@ async fn live_identity(case: &str) {
                     == Some(false))
                 .await
             );
-            let next = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--replace"]);
+            let next = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--replace"]);
             assert!(poll_until(timeout, || daemon.try_wait().is_some()).await);
             daemon = next;
             wait_for_socket(&sock).await;
@@ -1328,7 +1328,7 @@ async fn x11_malformed_marker_never_authorizes_a_hide() {
         )
         .is_ok_and(|c| c.check().is_ok())
     );
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let managed = create("Eligible");
     let timeout = Duration::from_secs(3);
@@ -1387,7 +1387,7 @@ async fn replay_adopted_lifetime(recycle: bool) {
         );
     }
     assert_eq!(read_map_state(&conn, win), MapState::VIEWABLE);
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
     wait_for_socket(&sock).await;
     let timeout = Duration::from_secs(3);
     assert!(poll_until(timeout, || read_geom(&conn, win) == (0, 0, 1920, 1080)).await);
@@ -1483,7 +1483,7 @@ async fn replay_adopted_lifetime(recycle: bool) {
         );
         assert_eq!(observed_visibility(&conn, &atoms, win), Some(true));
         assert_eq!(read_geom(&conn, win), (0, 0, 1920, 1080));
-        let mut restarted = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+        let mut restarted = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
         wait_for_socket(&sock).await;
         assert!(matches!(wal.try_exists(), Ok(false)));
         assert!(
@@ -1595,7 +1595,7 @@ async fn x11_populated_gap_reload_and_invalid_config_rollback() {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let (conn, screen) =
         RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
@@ -1672,7 +1672,7 @@ async fn first_write_collision() {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_test_config(tmp.path());
-    let daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let (conn, screen) =
         RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
@@ -1794,7 +1794,7 @@ async fn x11_crash_after_failed_prune_preserves_adopted_client() {
         wins.iter()
             .all(|&w| read_map_state(&conn, w) == MapState::VIEWABLE)
     );
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let visible = || {
         wins.iter()
@@ -1878,7 +1878,7 @@ async fn x11_crash_before_remap_preserves_control() {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let (conn, screen) =
         RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
@@ -2011,7 +2011,7 @@ async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let Ok((conn, screen)) = RustConnection::connect(Some(&xvfb.display)) else {
         panic!("connect failed");
@@ -2143,8 +2143,8 @@ async fn l5_x11_sigkill_watchdog_crash_recovery_and_icccm_replace_yield() {
     let wal1 = tmp.path().join("state1").join("recovery.json");
     let cfg = write_test_config(tmp.path());
 
-    // 1. Spawn real aerospaced WITH Layer-2 `--watchdog` enabled!
-    let mut daemon1 = spawn_aerospaced(&xvfb.display, &sock1, &wal1, &cfg, &[]);
+    // 1. Spawn real aerogrid-daemon WITH Layer-2 `--watchdog` enabled!
+    let mut daemon1 = spawn_aerogrid_daemon(&xvfb.display, &sock1, &wal1, &cfg, &[]);
     wait_for_socket(&sock1).await;
 
     let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
@@ -2182,7 +2182,7 @@ async fn l5_x11_sigkill_watchdog_crash_recovery_and_icccm_replace_yield() {
         .await
     );
 
-    // SIGKILL (`kill -9`) aerospaced! Layer-2 `--watchdog` MUST detect EOF + acquire s.lock +
+    // SIGKILL (`kill -9`) aerogrid-daemon! Layer-2 `--watchdog` MUST detect EOF + acquire s.lock +
     // verify BLAKE3 WAL + remap CrashTarget back to VIEWABLE + NormalState + remove consumed WAL!
     daemon1.kill_sigkill();
     assert!(
@@ -2200,7 +2200,8 @@ async fn l5_x11_sigkill_watchdog_crash_recovery_and_icccm_replace_yield() {
     //    Instance A yields on SelectionClear (remapping `win`) and Instance B takes over WM_S0!
     let sock_a = tmp.path().join("run_a").join("s.sock");
     let wal_a = tmp.path().join("state_a").join("recovery.json");
-    let mut daemon_a = spawn_aerospaced(&xvfb.display, &sock_a, &wal_a, &cfg, &["--no-watchdog"]);
+    let mut daemon_a =
+        spawn_aerogrid_daemon(&xvfb.display, &sock_a, &wal_a, &cfg, &["--no-watchdog"]);
     wait_for_socket(&sock_a).await;
     assert_eq!(ipc_cmd(&sock_a, &["workspace", "2"]).exit_code, 0);
     assert!(
@@ -2212,7 +2213,7 @@ async fn l5_x11_sigkill_watchdog_crash_recovery_and_icccm_replace_yield() {
 
     let sock_b = tmp.path().join("run_b").join("s.sock");
     let wal_b = tmp.path().join("state_b").join("recovery.json");
-    let mut daemon_b = spawn_aerospaced(
+    let mut daemon_b = spawn_aerogrid_daemon(
         &xvfb.display,
         &sock_b,
         &wal_b,
@@ -2245,7 +2246,7 @@ async fn l5_x11_sigkill_watchdog_crash_recovery_and_icccm_replace_yield() {
 }
 
 fn write_ffm_test_config(dir: &Path, enabled: bool) -> PathBuf {
-    let cfg = dir.join("aerospace-ffm.toml");
+    let cfg = dir.join("aerogrid-ffm.toml");
     let toml = format!(
         r"
 config-version = 2
@@ -2273,7 +2274,7 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
     // The XTEST motion preceding Button1 must not focus the target by itself.
     let cfg = write_ffm_test_config(tmp.path(), false);
 
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
     wait_for_socket(&sock).await;
 
     let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
@@ -2611,9 +2612,9 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
         pair_evidence(&conn, &sock, &wal, win_a, win_b)
     );
 
-    // Spawning a duplicate aerospaced pointing at the live socket + WAL MUST fail exit 2
+    // Spawning a duplicate aerogrid-daemon pointing at the live socket + WAL MUST fail exit 2
     // WITHOUT disturbing Daemon #1's hidden windows!
-    let dup_out = Command::new(env!("CARGO_BIN_EXE_aerospaced"))
+    let dup_out = Command::new(env!("CARGO_BIN_EXE_aerogrid-daemon"))
         .args([
             "--backend",
             "x11",
@@ -2660,7 +2661,7 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
 
 #[test]
 fn l5_linux_binary_has_zero_libxcb_and_libxkbcommon_dynamic_links() {
-    let bin = env!("CARGO_BIN_EXE_aerospaced");
+    let bin = env!("CARGO_BIN_EXE_aerogrid-daemon");
     let output = match Command::new("readelf").args(["-d", bin]).output() {
         Ok(o) => o,
         Err(err) => panic!("failed to invoke readelf -d on '{bin}': {err}"),
@@ -2670,7 +2671,7 @@ fn l5_linux_binary_has_zero_libxcb_and_libxkbcommon_dynamic_links() {
     for forbidden in ["libxcb", "libxkbcommon"] {
         assert!(
             !stdout.contains(forbidden),
-            "aerospaced binary MUST NOT dynamically link '{forbidden}' (TDD.md §8.1, AGENTS.md §4):\n{stdout}"
+            "aerogrid-daemon binary MUST NOT dynamically link '{forbidden}' (TDD.md §8.1, AGENTS.md §4):\n{stdout}"
         );
     }
 }
@@ -2749,7 +2750,7 @@ fn send_root_client_message(
 }
 
 fn write_ewmh_test_config(dir: &Path) -> PathBuf {
-    let cfg = dir.join("aerospace-ewmh.toml");
+    let cfg = dir.join("aerogrid-ewmh.toml");
     let toml = r"
 config-version = 2
 persistent-workspaces = ['1', '2', '3']
@@ -2773,7 +2774,7 @@ async fn l5_x11_ewmh_desktops_workarea_pagers_fullscreen_and_minimize_lifecycle(
     let wal = tmp.path().join("state").join("recovery.json");
     let cfg = write_ewmh_test_config(tmp.path());
 
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
     wait_for_socket(&sock).await;
 
     let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
@@ -3095,7 +3096,7 @@ async fn l5_x11_dual_monitor_deletes_net_workarea() {
     let wal = tmp.path().join("state").join("recovery.json");
     let cfg = write_ewmh_test_config(tmp.path());
 
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
     wait_for_socket(&sock).await;
 
     let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
@@ -3175,7 +3176,7 @@ async fn chrome_unspecified_button_swap() {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_ewmh_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
     wait_for_socket(&sock).await;
     let Ok((conn, screen)) = RustConnection::connect(Some(&xvfb.display)) else {
         panic!("connect failed");
@@ -3307,7 +3308,7 @@ async fn explicit_button_move_resize() {
     let wal = tmp.path().join("state").join("recovery.json");
     let cfg = write_ewmh_test_config(tmp.path());
 
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
     wait_for_socket(&sock).await;
 
     let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
@@ -3621,7 +3622,7 @@ async fn same_socket_replace(crash: bool, pidless: bool) {
     let wal = tmp.path().join("state").join("recovery.json");
     let cfg = write_ewmh_test_config(tmp.path());
 
-    let mut daemon_a = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon_a = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
 
     let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {
@@ -3740,7 +3741,7 @@ async fn same_socket_replace(crash: bool, pidless: bool) {
         ));
     }
     // Spawn Instance B with `--replace` pointing at the EXACT SAME `--socket` and `--wal-path` (`C5`)!
-    let mut daemon_b = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--replace"]);
+    let mut daemon_b = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--replace"]);
     let replacement = if crash {
         assert!(poll_until(Duration::from_secs(3), || owner().is_some_and(|w| w != old)).await);
         let new_owner = owner()
@@ -3833,7 +3834,7 @@ async fn l5_x11_live_use_physical_preset_reload() {
     };
     let sock = tmp.path().join("run").join("s.sock");
     let wal = tmp.path().join("state").join("recovery.json");
-    let cfg = tmp.path().join("aerospace-preset.toml");
+    let cfg = tmp.path().join("aerogrid-preset.toml");
     let initial_toml = r"
 config-version = 2
 [key-mapping]
@@ -3845,7 +3846,7 @@ alt-s = 'workspace 2'
 ";
     assert!(std::fs::write(&cfg, initial_toml).is_ok());
 
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
     wait_for_socket(&sock).await;
 
     let Ok((conn, screen_num)) = RustConnection::connect(Some(&xvfb.display)) else {

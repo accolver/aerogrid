@@ -532,10 +532,10 @@ def run(work, daemon, cli, fixture_cmd):
                 or os.getenv("XDG_STATE_HOME") != str(state) or state.resolve() != state
                 or state.stat().st_dev != work.stat().st_dev):
             raise RuntimeError("expected the private Qt state directory on the runtime filesystem")
-        wal = state / "aerospace-rs" / "recovery.json"
+        wal = state / "aerogrid" / "recovery.json"
     report = work / "frames.json"
-    socket = os.environ["AEROSPACE_SOCKET"]
-    cfg = work / "aerospace.toml"
+    socket = os.environ["AEROGRID_SOCKET"]
+    cfg = work / "aerogrid.toml"
 
     def query(*args):
         return subprocess.check_output(
@@ -642,7 +642,7 @@ def run(work, daemon, cli, fixture_cmd):
             if kde:
                 lines = (work / "shell.log").read_text(errors="replace").splitlines()
                 for line in lines:
-                    if "aerospace-rs/contents/ui/main.qml:" in line and "Error:" in line:
+                    if "aerogrid/contents/ui/main.qml:" in line and "Error:" in line:
                         raise RuntimeError(f"KWin bridge exception: {line}")
                 data = json.loads(next(line.split("AG-FRAMES:", 1)[1] for line in reversed(lines)
                                        if "AG-FRAMES:" in line))
@@ -661,9 +661,9 @@ def run(work, daemon, cli, fixture_cmd):
             initial = wait("both windows mapped before loading KWin bridge", snapshot, children)
             config = Path(os.environ["XDG_CONFIG_HOME"]) / "kwinrc"
             settings = config.read_text()
-            if "aerospace-rsEnabled=false" not in settings or tiled(initial["windows"], initial["area"]):
+            if "aerogridEnabled=false" not in settings or tiled(initial["windows"], initial["area"]):
                 raise RuntimeError("expected an inactive KWin bridge")
-            config.write_text(settings.replace("aerospace-rsEnabled=false", "aerospace-rsEnabled=true"))
+            config.write_text(settings.replace("aerogridEnabled=false", "aerogridEnabled=true"))
             subprocess.run(["gdbus", "call", "--session", "--dest", "org.kde.KWin",
                             "--object-path", "/KWin", "--method", "org.kde.KWin.reconfigure"],
                            check=True, timeout=5)
@@ -1058,7 +1058,7 @@ def run(work, daemon, cli, fixture_cmd):
                 raise RuntimeError("missing or incomplete GNOME WAL open diagnostics")
             print("GNOME WAL open diagnostics", *rows, sep="\n", flush=True)
         if mac:
-            subprocess.run(["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"],
+            subprocess.run(["pgrep", "-P", str(manager.pid), "-f", "/aerogrid-watchdog"],
                            check=True, timeout=3)
         close(subscriber)
         children.remove(subscriber)
@@ -1135,7 +1135,7 @@ def run(work, daemon, cli, fixture_cmd):
                 raise RuntimeError("GNOME tray Quit did not stop the daemon cleanly")
             children.remove(manager)
             sock = Path(socket)
-            if wal.exists() or sock.exists() or sock.with_name("gnome-bridge.sock").exists():
+            if wal.exists() or sock.exists() or sock.with_name("aerogrid-gnome.sock").exists():
                 raise RuntimeError("GNOME tray Quit left a journal or socket behind")
             # Require native restoration before the 3s disconnect fallback.
             wait("GNOME tray Quit restored both hidden tiles", lambda: visible(False), children,
@@ -1220,16 +1220,16 @@ def run(work, daemon, cli, fixture_cmd):
 def set_bridge(enabled, children):
     extensions = ["observer@aerogrid.test"]
     if enabled:
-        extensions.append("aerospace-rs@aerospace-rs.io")
+        extensions.append("aerogrid@aerogrid.io")
     subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions",
                     str(extensions)], timeout=5, check=True)
 
     def exported():
         xml = subprocess.check_output([
             "gdbus", "introspect", "--session", "--dest", "org.gnome.Shell",
-            "--object-path", "/org/aerospace_rs/GnomeBridge",
+            "--object-path", "/org/aerogrid/GnomeBridge",
         ], text=True, timeout=5)
-        return ("org.aerospace_rs.GnomeBridge" in xml) == enabled
+        return ("org.aerogrid.GnomeBridge" in xml) == enabled
 
     wait(f"GNOME bridge exported={enabled}", exported, children)
 

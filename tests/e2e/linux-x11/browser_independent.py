@@ -31,7 +31,7 @@ class StaticDesktop:
         check.map()
         for w in (check, self.root):
             w.change_property(atom("_NET_SUPPORTING_WM_CHECK"), Xatom.WINDOW, 32, [check.id])
-        check.change_property(atom("_NET_WM_NAME"), atom("UTF8_STRING"), 8, b"AeroSpaceRS")
+        check.change_property(atom("_NET_WM_NAME"), atom("UTF8_STRING"), 8, b"AeroGridDaemon")
         hints = ["_NET_SUPPORTING_WM_CHECK", "_NET_WM_MOVERESIZE", "_NET_ACTIVE_WINDOW",
                  "_NET_CLIENT_LIST", "_NET_CLIENT_LIST_STACKING", "_GTK_FRAME_EXTENTS",
                  "_NET_WORKAREA", "_NET_WM_NAME", "_NET_SUPPORTED"]

@@ -1,10 +1,27 @@
-# Install AeroGrid v0.2.0
+# Install AeroGrid
 
-This prerelease is in preparation. Once published, choose **v0.2.0** on
-[GitHub Releases](https://github.com/accolver/aerogrid/releases). If the
-asset for your platform is missing, wait for it or [build from source](README.md).
-Save your work, back up your AeroSpace configuration and quit any other tiling
-manager before launching AeroGrid. It can move every eligible window.
+**Using the published v0.2.0 prerelease?** Follow the [instructions for that download](https://github.com/accolver/aerogrid/blob/v0.2.0/INSTALL.md).
+The new names below apply to [builds from this source tree](README.md).
+The version numbers in the package examples are placeholders until the next release.
+
+## Moving from v0.2.0
+
+1. Save work, back up your config and disable the old login item. On Wayland,
+   run `systemctl --user disable --now aerospace-rs.service` if you used it.
+   Disable the old GNOME extension (`aerospace-rs@aerospace-rs.io`) or KWin
+   script (`aerospace-rs`). Log out of an old standalone X11 session.
+2. Quit the old manager and check that all windows have returned. If recovery
+   is pending, finish it with the old build before replacing it. Keep the
+   recovery file intact. Never run both managers or both bridges together.
+3. Install the new build. On macOS, approve AeroGrid again in Accessibility
+   and re-enable launch at login if desired. On Linux, follow the bridge
+   instructions below and run `systemctl --user daemon-reload` before starting
+   the new unit. Bazzite users with Linuxbrew should follow the [Linuxbrew formula](packaging/homebrew/linux/aerogrid.rb)'s
+   caveats to link `aerogrid.service` first.
+4. Use `aerogrid` for CLI commands. Update scripts, explicit executable paths
+   and `AEROSPACE_*` settings to `AEROGRID_*`. Existing `~/.aerospace.toml`
+   and XDG configs remain readable when no AeroGrid config exists. New files
+   default to `~/.aerogrid.toml`. Startup does not rewrite your files.
 
 ## Verify your download
 
@@ -42,7 +59,7 @@ verifies the release manifest independently of macOS.
    the list and enable it. Alternatively click **+**, press **⌘⇧G** and
    enter `/Applications/AeroGrid.app`.
 5. Reopen AeroGrid if prompted. Check the menu bar icon or run
-   `/Applications/AeroGrid.app/Contents/MacOS/aerospace list-monitors`.
+   `/Applications/AeroGrid.app/Contents/MacOS/aerogrid list-monitors`.
 
 Use the bundled CLI for recovery. To roll back, quit AeroGrid, confirm your
 windows are visible and restore the previous app. Remove unused Accessibility entries.
@@ -58,17 +75,17 @@ exact package reports **OK** before installing.
 | Fedora 44 | `sudo dnf install ./aerogrid-0.2.0-1.x86_64.rpm` |
 | Arch | `sudo pacman -U ./aerogrid-0.2.0-1-x86_64.pkg.tar.zst` |
 
-**Wayland** — As your normal user, run `aerospace install-bridge gnome`
-for GNOME 46–51 or `aerospace install-bridge kde` for Plasma 6. Log out
+**Wayland** — As your normal user, run `aerogrid install-bridge gnome`
+for GNOME 46–51 or `aerogrid install-bridge kde` for Plasma 6. Log out
 and back in. Enable the AeroGrid bridge in GNOME Extensions or **System
 Settings → Window Management → KWin Scripts**. Run
-`systemctl --user start aerospace-rs.service` for this session.
+`systemctl --user start aerogrid.service` for this session.
 
 **X11** — Select **AeroGrid (X11)** on the login screen for a standalone
 session. Have a terminal shortcut configured first. Keep your existing
 desktop session available as a fallback.
 
-Run `aerospace list-monitors` from the active session. To roll back on
+Run `aerogrid list-monitors` from the active session. To roll back on
 Wayland, stop the service, disable the bridge, reinstall the previous package
 and [refresh its bridge](tests/e2e/linux-package/README.md#operator-notes).
 On X11, log out and select your previous desktop.

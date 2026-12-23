@@ -12,7 +12,7 @@ import x11_wal
 
 class Diagnostic(unittest.TestCase):
     def test_only_the_named_daemon_fixture_can_be_ignored(self):
-        daemon = ('     Running unittests src/main.rs (target/debug/build/aero-daemon/abc123/out/aerospaced-abc123)\n'
+        daemon = ('     Running unittests src/main.rs (target/debug/build/aero-daemon/abc123/out/aerogrid_daemon-abc123)\n'
                   'running 6 tests\n'
                   'test runtime_lock_test::blocked_reload_daemon ... ignored, v0.5.0 L5 #191: '
                   'started by the disposable blocked-reload compositor fixture\n'
@@ -26,7 +26,7 @@ class Diagnostic(unittest.TestCase):
                         daemon.replace('5 passed; 0 failed; 1 ignored', '6 passed; 0 failed; 0 ignored'),
                         daemon.replace(launcher, launcher + 'test other ... ignored\n')):
             self.assertIsNone(x11_wal.x11_summary(invalid + x11, True))
-        for invalid in (daemon.replace('aerospaced-', 'other-'), daemon.replace('6 tests', '5 tests'),
+        for invalid in (daemon.replace('aerogrid_daemon-', 'other-'), daemon.replace('6 tests', '5 tests'),
                         daemon.replace('blocked_reload_daemon', 'other'), daemon.replace('1 ignored', '2 ignored'),
                         daemon.replace('0 filtered', '1 filtered'), daemon + daemon):
             self.assertIsNone(x11_wal.x11_summary(invalid + x11, True))

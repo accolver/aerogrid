@@ -647,7 +647,7 @@ pub(crate) fn ax_fetch_title(win: &AXUIElement) -> AxCallResult<Option<String>> 
     }
 }
 
-/// Formats sanitized diagnostic attributes for `aerospace debug-windows`.
+/// Formats sanitized diagnostic attributes for `aerogrid debug-windows`.
 pub(crate) fn ax_dump_debug_info(win: &AXUIElement, pid: u32, wid: u32) -> AxCallResult<String> {
     let started = Instant::now();
     let subrole = ax_copy_string_attr(win, "AXSubrole").value.ok();

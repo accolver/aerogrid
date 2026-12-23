@@ -59,7 +59,7 @@ def run(s, monitor, suspended):
         before = s.frames[control]
         if s.wal.exists():
             (s.work / "before-crash.json").write_bytes(s.wal.read_bytes())
-        subprocess.run(["pgrep", "-P", str(daemon.pid), "-f", "/aerospaced-watchdog"],
+        subprocess.run(["pgrep", "-P", str(daemon.pid), "-f", "/aerogrid-watchdog"],
                        check=True, timeout=2)
         foreground()
         require(daemon.peer() == daemon.pid, "daemon changed")
@@ -71,7 +71,7 @@ def run(s, monitor, suspended):
             daemon.send(signal.SIGCONT)
 
     wait("recovery exited", lambda: subprocess.run(
-        ["pgrep", "-u", str(os.getuid()), "-ix", "AeroSpaceRS|aerospaced-watchdog"],
+        ["pgrep", "-u", str(os.getuid()), "-ix", "AeroGridDaemon|aerogrid-watchdog"],
         stdout=subprocess.DEVNULL, timeout=2).returncode == 1, s.children, 15)
     s.observe("user minimize preserved", lambda: s.records[tile]["miniaturized"]
               and s.frames[control] == before and not s.wal.exists(), [tile])

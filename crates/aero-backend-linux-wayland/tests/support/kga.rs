@@ -22,7 +22,7 @@ impl MockKGlobalAccelRoot {
     #[zbus(name = "getComponent")]
     fn get_component(&self, component: &str) -> ObjectPath<'static> {
         assert_eq!(component, KGLOBALACCEL_COMPONENT);
-        ObjectPath::from_static_str_unchecked("/component/aerospace_rs")
+        ObjectPath::from_static_str_unchecked("/component/aerogrid")
     }
 
     #[zbus(name = "doRegister")]
@@ -114,10 +114,7 @@ pub(super) async fn serve_kglobalaccel(
         .await
         .unwrap();
     kga.object_server()
-        .at(
-            "/component/aerospace_rs",
-            MockKGlobalAccelComponent { state },
-        )
+        .at("/component/aerogrid", MockKGlobalAccelComponent { state })
         .await
         .unwrap();
     kga.request_name("org.kde.kglobalaccel").await.unwrap();

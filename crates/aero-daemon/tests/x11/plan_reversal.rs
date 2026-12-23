@@ -88,7 +88,7 @@ async fn minimize_dock_reclassification_cannot_bypass_ownership() {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let (conn, screen) =
         RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
@@ -128,7 +128,7 @@ async fn minimize_quarantine_blocks_client_mutations() {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let (conn, screen) =
         RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
@@ -196,7 +196,7 @@ async fn withdrawn_deferred_initial_map_stays_unmapped() {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let (conn, screen) =
         RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
@@ -248,7 +248,7 @@ async fn minimize_repeat_fullscreen_and_disabled_remap() {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let (conn, screen) =
         RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
@@ -340,7 +340,7 @@ async fn minimize_crash(rpc: bool) {
     let saved = tmp.path().join("saved");
     let wal = state.join("recovery.json");
     let cfg = write_test_config(tmp.path());
-    let spawn = || spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    let spawn = || spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
     let mut daemon = spawn();
     wait_for_socket(&sock).await;
     let (conn, screen) =
@@ -622,7 +622,7 @@ async fn rejected_click_and_drag_release_pointer() {
     let sock = tmp.path().join("run/s.sock");
     let wal = tmp.path().join("state/recovery.json");
     let cfg = write_test_config(tmp.path());
-    let mut daemon = spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[]);
+    let mut daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[]);
     wait_for_socket(&sock).await;
     let (conn, screen) =
         RustConnection::connect(Some(&xvfb.display)).unwrap_or_else(|e| panic!("{e}"));
@@ -1061,7 +1061,7 @@ async fn run_reversal(next: Successor, delayed: bool) {
         delayed_publication::start(tmp.path(), &xvfb.display, &sock, &wal)
     } else {
         let cfg = write_test_config(tmp.path());
-        spawn_aerospaced(&xvfb.display, &sock, &wal, &cfg, &[])
+        spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &[])
     };
     wait_for_socket(&sock).await;
     let (conn, screen) =

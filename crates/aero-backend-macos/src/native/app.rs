@@ -1073,7 +1073,7 @@ where
     });
 
     // 5. Hand live handle to `aero-daemon` BEFORE `ignore_termination_signals_for_gcd()` so the
-    //    sibling `aerospaced-watchdog` spawns via Apple's `posix_spawn` fast path with `SIG_DFL` (`M6`).
+    //    sibling `aerogrid-watchdog` spawns via Apple's `posix_spawn` fast path with `SIG_DFL` (`M6`).
     let live_handle = MacOsLiveHandle {
         engine: Arc::clone(&engine),
         initial_monitors,

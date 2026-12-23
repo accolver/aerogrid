@@ -68,7 +68,7 @@
         if (id !== null) {
             const win = bridge._trackedWindows?.get(id)?.win;
             event.minimized = win ? Boolean(win.minimized) : null;
-            event.owned = bridge._hiddenByAerospace?.has(id) === true;
+            event.owned = bridge._hiddenByAerogrid?.has(id) === true;
             event.pending = number(bridge._pendingMinimizeOps?.get(id) ?? 0);
         }
         if (op.unhide !== undefined)
@@ -134,7 +134,7 @@
                 if (bridge._connection)
                     record(bridge, 'close');
             } else {
-                record(bridge, 'disable' + suffix, {}, {count: number(bridge._hiddenByAerospace?.size)});
+                record(bridge, 'disable' + suffix, {}, {count: number(bridge._hiddenByAerogrid?.size)});
             }
         } catch {
             trace.errors++;

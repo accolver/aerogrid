@@ -30,7 +30,7 @@ test('Qt adoption separates requests, synchronous geometry and immediate replies
     };
     Object.assign(bridge, {
         _connection: {}, _trackedWindows: new Map([[17, {win}]]),
-        _hiddenByAerospace: new Set(), _pendingMinimizeOps: new Map(), _writeQueue: [],
+        _hiddenByAerogrid: new Set(), _pendingMinimizeOps: new Map(), _writeQueue: [],
         _pinWindowToWorkspace0() {}, _rebuildTrayMenu() {},
     });
     bridge._handleDaemonMessage({type: 'UpdateTrayState', state: {
@@ -134,7 +134,7 @@ test('GNOME re-hide evidence survives refresh, renewal, pressure and I/O errors'
     };
     Object.assign(bridge, {
         _connection: {}, _trackedWindows: new Map([[17, {win}]]),
-        _hiddenByAerospace: new Set(), _pendingMinimizeOps: new Map(),
+        _hiddenByAerogrid: new Set(), _pendingMinimizeOps: new Map(),
         _writeQueue: [], _rebuildTrayMenu() {},
     });
     bridge._send({type: 'Hello', is_reconnect: true});

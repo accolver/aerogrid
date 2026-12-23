@@ -76,7 +76,7 @@ impl<'de> Deserialize<'de> for ExitCode {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let code = i32::deserialize(deserializer)?;
         Self::try_from(code)
-            .map_err(|bad| de::Error::custom(format!("invalid AeroSpace exit code: {bad}")))
+            .map_err(|bad| de::Error::custom(format!("invalid AeroGrid exit code: {bad}")))
     }
 }
 

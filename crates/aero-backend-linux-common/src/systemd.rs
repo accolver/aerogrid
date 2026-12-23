@@ -9,7 +9,7 @@ use aero_platform::PlatformError;
 use crate::volume::run_bounded_command;
 
 /// Canonical `systemd --user` service unit name (`TDD.md §11`).
-pub const SYSTEMD_UNIT_NAME: &str = "aerospace-rs.service";
+pub const SYSTEMD_UNIT_NAME: &str = "aerogrid.service";
 /// Bounded timeout for `systemctl --user` commands (`3.0 s`, `TDD.md §8.3`).
 pub const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -37,7 +37,7 @@ pub fn escape_systemd_exec_arg(arg: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Renders the canonical `aerospace-rs.service` `systemd --user` unit file (`TDD.md §11`).
+/// Renders the canonical `aerogrid.service` `systemd --user` unit file (`TDD.md §11`).
 ///
 /// Strictly places `StartLimitIntervalSec=60s` and `StartLimitBurst=3` inside `[Unit]` (systemd
 /// silently ignores those directives inside `[Service]`, `R2-H9`).
@@ -304,9 +304,9 @@ mod tests {
 
     #[test]
     fn systemd_unit_rendering_escapes_percent_and_spaces_and_passes_validation() {
-        let rendered = render_systemd_user_unit(Path::new("/opt/My Apps/100%/aerospaced"))
+        let rendered = render_systemd_user_unit(Path::new("/opt/My Apps/100%/aerogrid-daemon"))
             .expect("valid absolute path");
-        assert!(rendered.contains("ExecStart=\"/opt/My Apps/100%%/aerospaced\""));
+        assert!(rendered.contains("ExecStart=\"/opt/My Apps/100%%/aerogrid-daemon\""));
         validate_systemd_unit_text(&rendered).expect("rendered unit must pass validation");
     }
 
@@ -315,7 +315,7 @@ mod tests {
         let bad = "[Unit]\n\
                    Description=Bad\n\
                    [Service]\n\
-                   ExecStart=/usr/bin/aerospaced\n\
+                   ExecStart=/usr/bin/aerogrid-daemon\n\
                    StartLimitIntervalSec=60s\n\
                    StartLimitBurst=3\n\
                    [Install]\n\
@@ -330,10 +330,12 @@ mod tests {
         assert!(escape_systemd_exec_arg("/bin/foo\tbar").is_err());
         assert!(escape_systemd_exec_arg("/bin/foo\x1bbar").is_err());
         assert_eq!(
-            escape_systemd_exec_arg("/opt/$HOME/100%/aerospaced").expect("escape"),
-            "\"/opt/$$HOME/100%%/aerospaced\""
+            escape_systemd_exec_arg("/opt/$HOME/100%/aerogrid-daemon").expect("escape"),
+            "\"/opt/$$HOME/100%%/aerogrid-daemon\""
         );
-        assert!(render_systemd_user_unit(Path::new("relative/aerospaced")).is_err());
-        assert!(render_systemd_user_unit(Path::new("C:\\Program Files\\aerospaced.exe")).is_err());
+        assert!(render_systemd_user_unit(Path::new("relative/aerogrid-daemon")).is_err());
+        assert!(
+            render_systemd_user_unit(Path::new("C:\\Program Files\\aerogrid-daemon.exe")).is_err()
+        );
     }
 }

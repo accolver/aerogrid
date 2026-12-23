@@ -84,7 +84,7 @@ def exercise(stack, binary, daemon, cli=None):
         stack.callback(stop, child)
         return child
 
-    cfg = home / ".aerospace.toml"
+    cfg = home / ".aerogrid.toml"
     cfg.write_text("""config-version = 2
 [mode.main.binding]
 alt-h = 'focus left'

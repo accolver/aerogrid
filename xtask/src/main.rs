@@ -258,7 +258,7 @@ fn print_usage() {
          Commands:\n  \
            verify-deps                          Verify crate DAG, pure-crate isolation, forbid attrs, clippy bans, and // SAFETY: comments\n  \
            security [--strict-tools]            Run built-in SAST (Rust, bridges, workflows, secrets), cargo-deny, and installed SAST scanners\n  \
-           bundle-macos [options]               Stage AeroSpaceRS.app, audit otool -L, inside-out codesign, optional lipo/notarize/dmg/cask\n  \
+           bundle-macos [options]               Stage AeroGrid.app, audit otool -L, inside-out codesign, optional lipo/notarize/dmg/cask\n  \
            diff-oracle [--rust-only] [options]  Verify upstream a35cf19 patch SHA-256 and run L3 differential oracle\n  \
            check                                Run fmt, clippy (default + all features), verify-deps, built-in SAST, workspace tests, and doc tests"
     );
@@ -978,7 +978,7 @@ fn extract_forbid_args(attr_tokens: &[Token], out: &mut BTreeSet<String>) {
 }
 
 fn verify_linux_systemd_unit(workspace_root: &Path) -> Vec<String> {
-    let unit_path = workspace_root.join("packaging/linux/aerospace-rs.service");
+    let unit_path = workspace_root.join("packaging/linux/aerogrid.service");
     match fs::read_to_string(&unit_path) {
         Ok(content) => validate_systemd_user_unit(&content)
             .into_iter()
@@ -991,7 +991,7 @@ fn verify_linux_systemd_unit(workspace_root: &Path) -> Vec<String> {
     }
 }
 
-/// Validates `packaging/linux/aerospace-rs.service` places `StartLimitIntervalSec` and
+/// Validates `packaging/linux/aerogrid.service` places `StartLimitIntervalSec` and
 /// `StartLimitBurst` strictly inside `[Unit]` (never `[Service]`, `v0.5.0 R2-H9`).
 fn validate_systemd_user_unit(content: &str) -> Vec<String> {
     let mut errors = Vec::new();
@@ -1060,7 +1060,7 @@ fn validate_systemd_user_unit(content: &str) -> Vec<String> {
 }
 
 fn verify_linux_desktop_entry(workspace_root: &Path) -> Vec<String> {
-    let desktop_path = workspace_root.join("packaging/linux/aerospace.desktop");
+    let desktop_path = workspace_root.join("packaging/linux/aerogrid.desktop");
     match fs::read_to_string(&desktop_path) {
         Ok(content) => validate_xdg_desktop_entry(&content)
             .into_iter()
@@ -1144,16 +1144,16 @@ fn validate_xdg_desktop_entry(content: &str) -> Vec<String> {
         errors.push("missing or empty required key 'Name'".to_owned());
     }
     match keys.get("Exec").map(String::as_str) {
-        Some(exec) if exec.starts_with("aerospaced ") && exec.contains("--backend x11") => {}
+        Some(exec) if exec.starts_with("aerogrid-daemon ") && exec.contains("--backend x11") => {}
         Some(other) => errors.push(format!(
-            "Exec must launch 'aerospaced --backend x11' (got '{other}')"
+            "Exec must launch 'aerogrid-daemon --backend x11' (got '{other}')"
         )),
         None => errors.push("missing required key 'Exec'".to_owned()),
     }
     match keys.get("TryExec").map(String::as_str) {
-        Some("aerospaced") => {}
-        Some(other) => errors.push(format!("TryExec must be 'aerospaced' (got '{other}')")),
-        None => errors.push("missing required key 'TryExec=aerospaced'".to_owned()),
+        Some("aerogrid-daemon") => {}
+        Some(other) => errors.push(format!("TryExec must be 'aerogrid-daemon' (got '{other}')")),
+        None => errors.push("missing required key 'TryExec=aerogrid-daemon'".to_owned()),
     }
     for list_key in ["DesktopNames", "Keywords"] {
         if let Some(val) = keys.get(list_key) {
@@ -1921,10 +1921,10 @@ pub fn ok_multiline_attr_and_raw_ident() {
         assert_eq!(
             verify_linux_desktop_entry(workspace_root),
             Vec::<String>::new(),
-            "live packaging/linux/aerospace.desktop must satisfy XDG Desktop Entry Spec v1.5"
+            "live packaging/linux/aerogrid.desktop must satisfy XDG Desktop Entry Spec v1.5"
         );
 
-        let bad = "[Other]\nFoo=Bar\n[Desktop Entry]\nName=AeroGrid\nType=XSession\nExec=aerospace\nDesktopNames=;;\nEncoding=UTF-8\n";
+        let bad = "[Other]\nFoo=Bar\n[Desktop Entry]\nName=AeroGrid\nType=XSession\nExec=aerogrid\nDesktopNames=;;\nEncoding=UTF-8\n";
         let errs = validate_xdg_desktop_entry(bad);
         assert!(
             errs.iter()

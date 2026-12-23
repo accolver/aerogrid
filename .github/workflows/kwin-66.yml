@@ -54,7 +54,7 @@ jobs:
         with:
           shared-key: desktop-ubuntu-24.04
           save-if: false
-      - run: cargo build --locked --bin aerospaced --bin aerospace
+      - run: cargo build --locked --bin aerogrid-daemon --bin aerogrid
       - name: Build the compositor image without sending the checkout
         run: docker build -t aerogrid-kwin-66 - < tests/e2e/linux-wayland/Containerfile.kwin-66
       - name: Check native adoption, layout, script replacement and SIGKILL recovery
@@ -67,8 +67,8 @@ jobs:
             --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
             -e AEROGRID_KWIN_EXISTING \
             -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
-            -v "$PWD/target/debug/aerospaced:/workspace/target/debug/aerospaced:ro" \
-            -v "$PWD/target/debug/aerospace:/workspace/target/debug/aerospace:ro" \
+            -v "$PWD/target/debug/aerogrid-daemon:/workspace/target/debug/aerogrid-daemon:ro" \
+            -v "$PWD/target/debug/aerogrid:/workspace/target/debug/aerogrid:ro" \
             aerogrid-kwin-66 | tee "$log"
           grep -Fxq 'PASS: two native IDs adopted and tiled with 8px gaps' "$log"
           test "$(grep -Fxc 'PASS: replacement automatically re-hid both clients with fresh WAL' "$log")" -eq 2

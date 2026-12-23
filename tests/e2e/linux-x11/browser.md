@@ -8,17 +8,17 @@ blank HTML fixtures and browser new tabs. Use the default horizontal
 tab strip at 1×; the drag coordinates target the second horizontal tab.
 
 ```sh
-cargo build --locked --bin aerospaced --bin aerospace
+cargo build --locked --bin aerogrid-daemon --bin aerogrid
 python3 -B tests/e2e/linux-x11/browser_properties.py
-python3 tests/e2e/linux-x11/browser.py firefox /usr/lib/firefox-esr/firefox-esr target/debug/aerospaced
-python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --adoption-only
-python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced
-python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source multi
-python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --caption-swap
-python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source direct
-python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source early-held
-python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source late-press
-python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerospaced --merge-source direct-short
+python3 tests/e2e/linux-x11/browser.py firefox /usr/lib/firefox-esr/firefox-esr target/debug/aerogrid-daemon
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerogrid-daemon --adoption-only
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerogrid-daemon
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerogrid-daemon --merge-source multi
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerogrid-daemon --caption-swap
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerogrid-daemon --merge-source direct
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerogrid-daemon --merge-source early-held
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerogrid-daemon --merge-source late-press
+python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerogrid-daemon --merge-source direct-short
 ```
 
 ## Hosted smoke (#85)
@@ -77,7 +77,7 @@ At `0457252`, [managed Chrome](https://github.com/accolver/aerogrid/actions/runs
 returned focus to full-screen-sized A, but B remained viewable despite being
 the sole marked journal entry. Publication alone does not prove hide dispatch.
 
-Pass `--diagnostic-cli target/debug/aerospace` to a managed merge or caption-swap run to
+Pass `--diagnostic-cli target/debug/aerogrid` to a managed merge or caption-swap run to
 request WAL timings from the fixture daemon and collect evidence **only on
 workspace failure**. After the snapshot, the CLI uses the private socket to
 match internal IDs to native XIDs and query the intended hide first (B, A,
@@ -92,8 +92,8 @@ setting `AEROGRID_REMAP_REQUIRE_TIMINGS=1` for the #215 control only:
 
 ```sh
 AEROGRID_REMAP_BIN_DIR="$BIN" python3 -B tests/e2e/linux-x11/browser_properties.py RemapDiagnostics
-python3 tests/e2e/linux-x11/browser.py chromium "$BROWSER" "$BIN/aerospaced" \
-  --diagnostic-cli "$BIN/aerospace" --merge-source single
+python3 tests/e2e/linux-x11/browser.py chromium "$BROWSER" "$BIN/aerogrid-daemon" \
+  --diagnostic-cli "$BIN/aerogrid" --merge-source single
 ```
 
 Repeat with `multi` and record both revisions and browser version. The
@@ -461,7 +461,7 @@ probe early-held
 probe direct-short
 ```
 
-The fixture publishes the same `AeroSpaceRS` check-window name for Chrome's
+The fixture publishes the same `AeroGridDaemon` check-window name for Chrome's
 frame policy, minimal EWMH hints (including `_NET_WM_MOVERESIZE`), normal
 `WM_STATE` and separate test lifetime markers. It never selects
 `SubstructureRedirect`, grabs input or implements a move. It explicitly sets

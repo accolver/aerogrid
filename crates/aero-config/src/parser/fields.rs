@@ -196,7 +196,7 @@ pub(super) fn parse_shell_of_commands(
 }
 
 /// Parses a TOML string or array of shell command strings in a single pass, returning BOTH the
-/// typed AST and the canonical upstream `shellOfCommandsDescription` rendered by `aerospace config`
+/// typed AST and the canonical upstream `shellOfCommandsDescription` rendered by `aerogrid config`
 /// (`ConfigCommand.swift`, `parseCmdArgs.swift:53-60`).
 pub(super) fn parse_shell_of_commands_with_description(
     node: TomlNode<'_>,
@@ -981,7 +981,7 @@ fn interpolate_env(raw: &str, env: &BTreeMap<String, String>) -> Result<String, 
                     out.push_str(v);
                 } else {
                     errs.push(format!(
-                        "Env variable '{var}' isn't presented in AeroSpace.app env vars, or not available for interpolation (because it's mutated)"
+                        "Env variable '{var}' isn't presented in AeroGrid.app env vars, or not available for interpolation (because it's mutated)"
                     ));
                 }
             }

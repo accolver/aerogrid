@@ -88,7 +88,7 @@ const BANNED_RUST_IDENTIFIERS: &[(&str, &str)] = &[
     ),
     (
         "_CS_DARWIN_USER_TEMP_DIR",
-        "banned macOS temp path (72h dirhelper purge; use ~/.local/state/aerospace-rs or _CS_DARWIN_USER_CACHE_DIR; AGENTS.md §4)",
+        "banned macOS temp path (72h dirhelper purge; use ~/.local/state/aerogrid or _CS_DARWIN_USER_CACHE_DIR; AGENTS.md §4)",
     ),
 ];
 
@@ -2027,13 +2027,13 @@ fn scan_kwin_metadata_json(rel_path: &Path, content: &str) -> Vec<SastFinding> {
         .get("KPlugin")
         .and_then(|kp| kp.get("Id"))
         .and_then(serde_json::Value::as_str)
-        != Some("aerospace-rs")
+        != Some("aerogrid")
     {
         findings.push(SastFinding {
             rule_id: "sast.bridge.kwin-metadata",
             path: rel_path.to_path_buf(),
             line: 1,
-            message: "bridges/kwin-plasma6/metadata.json must set `KPlugin.Id: \"aerospace-rs\"`"
+            message: "bridges/kwin-plasma6/metadata.json must set `KPlugin.Id: \"aerogrid\"`"
                 .to_owned(),
         });
     }
@@ -3075,7 +3075,7 @@ pub fn safe_and_audited() {
     // SAST-ALLOW(shell-exec):
     let _ = std::process::Command::new("sh");
     // Valid SAST-ALLOW across multiline attribute MUST succeed
-    // SAST-ALLOW(shell-exec): explicit audited exec-and-forget wrapper passing AEROSPACE_* env vars
+    // SAST-ALLOW(shell-exec): explicit audited exec-and-forget wrapper passing AEROGRID_* env vars
     #[cfg(
         unix
     )]
@@ -3162,8 +3162,7 @@ pub fn takes_fn_ptr(_cb: extern "C" fn([u8; 4])) {
 
     #[test]
     fn bridge_sast_catches_unicode_json_indirect_eval_bare_function_and_ignores_comments() {
-        let escaped_meta =
-            r#"{"uuid":"aerospace-rs","session-modes":["user","unlock\u002ddialog"]}"#;
+        let escaped_meta = r#"{"uuid":"aerogrid","session-modes":["user","unlock\u002ddialog"]}"#;
         let meta_findings =
             scan_bridge_source(Path::new("bridges/gnome-shell/metadata.json"), escaped_meta);
         assert_eq!(meta_findings.len(), 1, "got: {meta_findings:?}");
@@ -3279,18 +3278,18 @@ pub fn bad_fd_ops(p: *const libc::c_char, fd: i32) {
         let bad_open = r#"
 use std::process::Command;
 pub fn bad_launch() {
-    let _ = Command::new("open").arg("/Applications/AeroSpaceRS.app");
-    let _ = Command::new("/usr/bin/open").args(["-g", "-a", "AeroSpaceRS"]);
+    let _ = Command::new("open").arg("/Applications/AeroGrid.app");
+    let _ = Command::new("/usr/bin/open").args(["-g", "-a", "AeroGridDaemon"]);
     // Two-statement idiom with `-a`, `-b`, and combined short flag `-ga` MUST all be caught (`H6`)!
     let mut c1 = Command::new("/usr/bin/open");
-    c1.args(["-g", "-a", "AeroSpaceRS"]);
+    c1.args(["-g", "-a", "AeroGridDaemon"]);
     let mut c2 = std::process::Command::new("/usr/bin/open");
-    c2.arg("-b").arg("io.aerospace-rs.daemon");
+    c2.arg("-b").arg("io.aerogrid.daemon");
     let mut c3 = Command::new("/usr/bin/open");
-    c3.arg("-gna").arg("AeroSpaceRS");
+    c3.arg("-gna").arg("AeroGridDaemon");
     // Good canonical launch (including `-a` strictly AFTER `--args`) must NOT trigger:
     let mut good = Command::new("/usr/bin/open");
-    good.args(["-g", "-n", "-W"]).arg("/Applications/AeroSpaceRS.app").args(["--args", "--recover-only", "-a"]);
+    good.args(["-g", "-n", "-W"]).arg("/Applications/AeroGrid.app").args(["--args", "--recover-only", "-a"]);
 }
 "#;
         let open_findings = scan_rust_source(Path::new("crates/aero-cli/src/main.rs"), bad_open);
@@ -3333,11 +3332,11 @@ pub fn bad_state() -> std::path::PathBuf {
         let bad_rust = r#"
 use std::process::Command;
 pub fn bad_sign() {
-    let _ = Command::new("/usr/bin/codesign").args(["--force", "--deep", "--sign", "-", "AeroSpaceRS.app"]);
+    let _ = Command::new("/usr/bin/codesign").args(["--force", "--deep", "--sign", "-", "AeroGrid.app"]);
     let mut c = Command::new("codesign");
-    c.arg("--deep").arg("AeroSpaceRS.app");
+    c.arg("--deep").arg("AeroGrid.app");
     // Good inside-out signing must NOT trigger:
-    let _ = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "AeroSpaceRS.app"]);
+    let _ = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "AeroGrid.app"]);
 }
 "#;
         let rust_ids: Vec<&str> =
@@ -3361,13 +3360,13 @@ jobs:
   sign:
     runs-on: macos-15
     steps:
-      - run: /usr/bin/codesign --force --deep --sign - AeroSpaceRS.app
+      - run: /usr/bin/codesign --force --deep --sign - AeroGrid.app
       - run: |
-          "/usr/bin/codesign" --force "--deep" --sign - AeroSpaceRS.app
+          "/usr/bin/codesign" --force "--deep" --sign - AeroGrid.app
           codesign --force \
             --deep \
-            --sign - AeroSpaceRS.app
-          /usr/bin/codesign --force --sign - AeroSpaceRS.app
+            --sign - AeroGrid.app
+          /usr/bin/codesign --force --sign - AeroGrid.app
 "#;
         let wf_ids: Vec<&str> = scan_workflow_source(Path::new(".github/workflows/ci.yml"), bad_wf)
             .into_iter()

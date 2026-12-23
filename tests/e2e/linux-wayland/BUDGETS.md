@@ -6,7 +6,7 @@ the repository root, one compositor at a time. Record the revision, host
 load, kernel and compositor version with the output.
 
 ```sh
-cargo build --locked --release --bin aerospaced --bin aerospace
+cargo build --locked --release --bin aerogrid-daemon --bin aerogrid
 AEROGRID_BUDGETS=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
 AEROGRID_BUDGETS=1 bash tests/e2e/linux-wayland/run-compositor.sh kde
 AEROGRID_BUDGETS=loaded bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -80,12 +80,12 @@ run. Do not combine this selector with other scenarios.
 ```sh
 dbus-run-session -- /usr/bin/python3 -B tests/e2e/linux-wayland/kwin-service-bus.py
 git rev-parse HEAD
-sha256sum target/release/aerospaced target/release/aerospace
+sha256sum target/release/aerogrid-daemon target/release/aerogrid
 AEROGRID_BUDGETS=loaded AEROGRID_KWIN_LOADED_SERVICE=1 AEROGRID_MEASURE_LOADED=0 \
   bash tests/e2e/linux-wayland/run-compositor.sh kde
 AEROGRID_BUDGETS=loaded AEROGRID_KWIN_LOADED_SERVICE=1 AEROGRID_MEASURE_LOADED=1 \
   bash tests/e2e/linux-wayland/run-compositor.sh kde
-sha256sum target/release/aerospaced target/release/aerospace
+sha256sum target/release/aerogrid-daemon target/release/aerogrid
 ```
 
 The runner verifies the private KWin and KGlobalAccel owners and both Alt
@@ -141,7 +141,7 @@ software rendering and GTK 3. Preserve failures alongside reruns.
   visibility, journal ownership and performance thresholds.
 
 After two warmup pairs, the runner measures 100 alternating pairs of fresh
-`aerospace workspace 2` and `workspace 1` processes. Every switch requires
+`aerogrid workspace 2` and `workspace 1` processes. Every switch requires
 the original native IDs, PID, visibility, KWin flags, restored frames and
 focus, logical workspace, and a same-daemon journal with exactly the original
 `(handle, PID)` pairs on hide (two or 50, new generation) or no entries on show

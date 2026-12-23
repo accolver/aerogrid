@@ -2,7 +2,7 @@
 
 Run only through the disposable compositor harness. In addition to the
 occupied-output dependencies, install `gir1.2-gtklayershell-0.1` and
-`dbus-monitor`. Build `aerospaced` and `aerospace` in `target/debug`.
+`dbus-monitor`. Build `aerogrid-daemon` and `aerogrid` in `target/debug`.
 
 ```bash
 AEROGRID_KWIN_OCCUPIED=equal AEROGRID_KWIN_DELTA=18 AEROGRID_KWIN_DRAW=1 \

@@ -567,7 +567,7 @@ impl LinuxAuxWorker {
                                         })
                                 }
                                 None => Err(PlatformError::OsError(
-                                    "cannot resolve aerospaced executable path for systemd unit"
+                                    "cannot resolve aerogrid-daemon executable path for systemd unit"
                                         .to_owned(),
                                 )),
                             };

@@ -104,7 +104,7 @@ async fn quit(read_only: bool, failed: bool) -> Result<()> {
     panel.request_name("org.kde.plasmashell").await?;
     let kwin = zbus::connection::Builder::address(address)?.build().await?;
     kwin.request_name("org.kde.KWin").await?;
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_aerospaced"))
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_aerogrid-daemon"))
         .env_clear()
         .env("HOME", home)
         .env("XDG_RUNTIME_DIR", home)

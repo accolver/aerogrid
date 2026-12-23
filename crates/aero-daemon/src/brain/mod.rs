@@ -1522,7 +1522,7 @@ impl DaemonBrain {
             self.push_ipc_reply(
                 request_id,
                 ServerAnswer::fail(
-                    "AeroSpace is disabled (run 'aerospace enable on' to re-enable)",
+                    "AeroGrid is disabled (run 'aerogrid enable on' to re-enable)",
                     &self.server_version_and_hash,
                 ),
             );
@@ -1827,7 +1827,7 @@ impl DaemonBrain {
         }
         if !self.enabled || self.shutdown_requested {
             return ServerAnswer::fail(
-                "AeroSpace is disabled (run 'aerospace enable on' to re-enable)",
+                "AeroGrid is disabled (run 'aerogrid enable on' to re-enable)",
                 &self.server_version_and_hash,
             );
         }
@@ -7406,14 +7406,16 @@ impl DaemonBrain {
                 if let Some((program, args)) = self.config.exec_on_workspace_change.split_first() {
                     if !program.is_empty() {
                         let mut env = self.config.exec.resolved_env.clone();
-                        env.insert(
-                            "AEROSPACE_FOCUSED_WORKSPACE".to_owned(),
-                            cur_ws.as_str().to_owned(),
-                        );
-                        env.insert(
-                            "AEROSPACE_PREV_WORKSPACE".to_owned(),
-                            prev.as_str().to_owned(),
-                        );
+                        for prefix in ["AEROGRID", "AEROSPACE"] {
+                            env.insert(
+                                format!("{prefix}_FOCUSED_WORKSPACE"),
+                                cur_ws.as_str().to_owned(),
+                            );
+                            env.insert(
+                                format!("{prefix}_PREV_WORKSPACE"),
+                                prev.as_str().to_owned(),
+                            );
+                        }
                         self.enqueue_exec_job(PendingExecJob::DirectArgv {
                             program: program.clone(),
                             args: args.to_vec(),

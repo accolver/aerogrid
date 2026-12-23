@@ -41,7 +41,7 @@ impl Document {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .ok_or("No home directory")?;
-            let file = home.join(".aerospace.toml");
+            let file = home.join(".aerogrid.toml");
             (file.clone(), file)
         };
         Ok(Self {
@@ -355,7 +355,7 @@ mod tests {
                 ])
                 .status())?;
             assert!(status.success());
-            assert!(dir.path().join(".aerospace.toml").exists());
+            assert!(dir.path().join(".aerogrid.toml").exists());
             return Ok(());
         }
         let doc = Document::open(None, false, false)?;

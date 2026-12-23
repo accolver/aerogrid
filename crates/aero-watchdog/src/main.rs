@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Dedicated Layer-2 crash-recovery pipe monitor (`aerospaced-watchdog`, `TDD.md §10.2`, `C1`, `C4`).
+//! Dedicated Layer-2 crash-recovery pipe monitor (`aerogrid-watchdog`, `TDD.md §10.2`, `C1`, `C4`).
 //!
 //! Strictly minimal: depends ONLY on `aero-ipc` (default features) — **zero Tokio, zero `AppKit`,
 //! zero AX, zero `notify`, zero OS-windowing crates**. Bundled inside
-//! `AeroSpaceRS.app/Contents/MacOS/aerospaced-watchdog` so `killall AeroSpaceRS` cannot kill it,
+//! `AeroGrid.app/Contents/MacOS/aerogrid-watchdog` so `killall AeroGridDaemon` cannot kill it,
 //! and on unexpected parent death (`SIGKILL` / abort) it holds `s.lock` while invoking:
 //! - macOS bundled: `/usr/bin/open -g -n -W <canonical_bundle> --args --recover-only [--wal-path <p>]`
-//! - macOS unbundled dev / Linux: `<sibling aerospaced> --recover-only [--wal-path <p>] [--display <d>]`
+//! - macOS unbundled dev / Linux: `<sibling aerogrid-daemon> --recover-only [--wal-path <p>] [--display <d>]`
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -89,15 +89,15 @@ fn run_args(args: &[String]) -> u8 {
     };
     if flags.help {
         println!(
-            "aerospaced-watchdog {}\n\
-             USAGE: aerospaced-watchdog [--socket <path>] [--wal-path <path>] \
+            "aerogrid-watchdog {}\n\
+             USAGE: aerogrid-watchdog [--socket <path>] [--wal-path <path>] \
              [--parent-pid <pid>] [--display <d>]",
             env!("CARGO_PKG_VERSION")
         );
         return 0;
     }
     if flags.version {
-        println!("aerospaced-watchdog {}", env!("CARGO_PKG_VERSION"));
+        println!("aerogrid-watchdog {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
     run_watchdog(&flags)
@@ -162,7 +162,7 @@ fn run_watchdog(flags: &WatchdogFlags) -> u8 {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("ERROR: aerospaced-watchdog failed to launch recovery: {err}");
+            eprintln!("ERROR: aerogrid-watchdog failed to launch recovery: {err}");
             return 2;
         }
     };
@@ -190,16 +190,16 @@ fn build_recovery_command(flags: &WatchdogFlags, holds_lock: bool) -> std::proce
         }
     }
 
-    // Resolve sibling `aerospaced` via `canonicalize(current_exe())` first so symlinked installs
+    // Resolve sibling `aerogrid-daemon` via `canonicalize(current_exe())` first so symlinked installs
     // find the matching daemon binary (`LOW`).
     let daemon_bin = std::env::current_exe()
         .ok()
         .and_then(|exe| {
             let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
-            let sibling = canonical.with_file_name("aerospaced");
+            let sibling = canonical.with_file_name("aerogrid-daemon");
             sibling.is_file().then_some(sibling)
         })
-        .unwrap_or_else(|| PathBuf::from("aerospaced"));
+        .unwrap_or_else(|| PathBuf::from("aerogrid-daemon"));
 
     let mut cmd = Command::new(daemon_bin);
     append_recover_args(&mut cmd, flags, holds_lock);
@@ -259,7 +259,7 @@ fn run_watchdog(flags: &WatchdogFlags) -> u8 {
         &flags.parent_pid,
     );
     eprintln!(
-        "ERROR: aerospaced-watchdog is a Unix crash-recovery helper (Windows uses aerospaced.exe --watchdog)"
+        "ERROR: aerogrid-watchdog is a Unix crash-recovery helper (Windows uses aerogrid-daemon.exe --watchdog)"
     );
     2
 }

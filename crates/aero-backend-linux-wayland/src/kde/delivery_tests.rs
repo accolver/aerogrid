@@ -308,7 +308,7 @@ async fn live_shortcut_wins_over_snapshot_before_cache_admission() {
     };
     let iface = registrar
         .object_server()
-        .interface::<_, kga::MockKGlobalAccelComponent>("/component/aerospace_rs")
+        .interface::<_, kga::MockKGlobalAccelComponent>("/component/aerogrid")
         .await
         .unwrap();
     for action in [&old, &new] {
@@ -514,8 +514,8 @@ async fn service_freeze_during_resolved_ingress_cannot_pass() {
             tokio::select! {
                 () = delivered.notified() => break,
                 result = proxy.connection().emit_signal(
-                    None::<&str>, "/component/aerospace_rs", "org.kde.kglobalaccel.Component",
-                    "globalShortcutPressed", &("aerospace-rs", "mode-main-id-2", 0_i64)
+                    None::<&str>, "/component/aerogrid", "org.kde.kglobalaccel.Component",
+                    "globalShortcutPressed", &("aerogrid", "mode-main-id-2", 0_i64)
                 ) => result.unwrap(),
             }
         }

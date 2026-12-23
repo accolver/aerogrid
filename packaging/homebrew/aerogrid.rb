@@ -10,14 +10,14 @@ cask "aerogrid" do
   depends_on macos: ">= :ventura"
 
   app "AeroGrid.app"
-  binary "#{appdir}/AeroGrid.app/Contents/MacOS/aerospace"
+  binary "#{appdir}/AeroGrid.app/Contents/MacOS/aerogrid"
 
-  uninstall quit: "io.aerospace-rs.daemon"
+  uninstall quit: "io.aerogrid.daemon"
 
-  # Strictly state/cache paths only; never delete ~/.aerospace.toml or ~/.config/aerospace/.
+  # Strictly state/cache paths only; never delete ~/.aerogrid.toml or ~/.config/aerogrid/.
   zap trash: [
-    "~/Library/Application Support/io.aerospace-rs",
-    "~/Library/Caches/io.aerospace-rs.daemon",
-    "~/.local/state/aerospace-rs",
+    "~/Library/Application Support/io.aerogrid",
+    "~/Library/Caches/io.aerogrid.daemon",
+    "~/.local/state/aerogrid",
   ]
 end

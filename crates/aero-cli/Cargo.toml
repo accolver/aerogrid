@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [[bin]]
-name = "aerospace"
+name = "aerogrid"
 path = "src/main.rs"
 
 [dependencies]

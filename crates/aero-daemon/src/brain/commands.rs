@@ -58,7 +58,7 @@ impl DaemonBrain {
             return CmdStepOutcome::Finished {
                 exit_code: ExitCode::Error.as_i32(),
                 stdout: String::new(),
-                stderr: "AeroSpace is disabled".to_owned(),
+                stderr: "AeroGrid is disabled".to_owned(),
             };
         }
 
@@ -1609,7 +1609,7 @@ impl DaemonBrain {
             return fail_outcome("Command 'reload-config' is forbidden in --read-only mode");
         }
         if !self.enabled {
-            return fail_outcome("AeroSpace is disabled (run 'aerospace enable on' to re-enable)");
+            return fail_outcome("AeroGrid is disabled (run 'aerogrid enable on' to re-enable)");
         }
         if !self.sync_plan_execution {
             let token = self.alloc_cmd_token();
@@ -1810,7 +1810,7 @@ impl DaemonBrain {
     }
 
     /// Unified strict target resolver matching upstream `cmdResolveTargetOrReportError.swift:10-37`
-    /// (`--window-id` -> `--workspace` -> `AEROSPACE_WINDOW_ID` -> `AEROSPACE_WORKSPACE` -> `global_focus`).
+    /// (`--window-id` -> `--workspace` -> `AEROGRID_WINDOW_ID` -> `AEROGRID_WORKSPACE` -> `global_focus`).
     /// Never silently falls back to `global_focus` when an explicit/env window or workspace ID is stale (`H3`, `H4`).
     fn resolve_live_focus(
         &self,
@@ -1848,10 +1848,7 @@ impl DaemonBrain {
         }
         if let Some(id) = tx.anchor_window {
             let wk = self.world.window_by_id(id).ok_or_else(|| {
-                format!(
-                    "Invalid window-id {} specified in AEROSPACE_WINDOW_ID",
-                    id.0
-                )
+                format!("Invalid window-id {} specified in AEROGRID_WINDOW_ID", id.0)
             })?;
             if self.world.windows()[wk].is_pending_close() {
                 return Err(format!("Window {} is pending close", id.0));
@@ -1867,7 +1864,7 @@ impl DaemonBrain {
         }
         if let Some(ref ws_name) = tx.anchor_workspace {
             let &ws = self.world.workspace_by_name().get(ws_name).ok_or_else(|| {
-                format!("Invalid workspace '{ws_name}' specified in AEROSPACE_WORKSPACE")
+                format!("Invalid workspace '{ws_name}' specified in AEROGRID_WORKSPACE")
             })?;
             return Ok(ResolvedLiveFocus {
                 workspace: ws,
@@ -1917,10 +1914,7 @@ impl DaemonBrain {
         }
         if let Some(id) = tx.anchor_window {
             let wk = self.world.window_by_id(id).ok_or_else(|| {
-                format!(
-                    "Invalid window-id {} specified in AEROSPACE_WINDOW_ID",
-                    id.0
-                )
+                format!("Invalid window-id {} specified in AEROGRID_WINDOW_ID", id.0)
             })?;
             if self.world.windows()[wk].is_pending_close() {
                 return Err(format!("Window {} is pending close", id.0));

@@ -7,7 +7,7 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/aerospaced
+ExecStart=@BINDIR@/aerogrid-daemon
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=5s

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Real `aerospace` CLI binary <-> real loopback UDS `IpcServer` end-to-end integration tests
+//! Real `aerogrid` CLI binary <-> real loopback UDS `IpcServer` end-to-end integration tests
 //! (`TDD.md §5.1–§5.2`; `AGENTS.md §2.4` — exercises the real compiled binary over OS sockets).
 
 #![cfg(unix)]
@@ -85,17 +85,17 @@ async fn cli_binary_roundtrips_over_uds_with_token_env_vars_and_exit_codes() {
         let _ = server.serve(Arc::new(CliTestService), shutdown_rx).await;
     });
 
-    let bin = env!("CARGO_BIN_EXE_aerospace");
+    let bin = env!("CARGO_BIN_EXE_aerogrid");
 
-    // 1. Valid CLI command with AEROSPACE_SOCKET + AEROSPACE_WINDOW_ID + AEROSPACE_WORKSPACE
+    // 1. Valid CLI command with AEROGRID_SOCKET + AEROGRID_WINDOW_ID + AEROGRID_WORKSPACE
     //    auto-loads sibling `session.token` and receives exit 0 + stdout!
     let sock_1 = sock_path.clone();
     let out1 = tokio::task::spawn_blocking(move || {
         Command::new(bin)
             .args(["list-windows", "--all"])
-            .env("AEROSPACE_SOCKET", &sock_1)
-            .env("AEROSPACE_WINDOW_ID", "77")
-            .env("AEROSPACE_WORKSPACE", "dev")
+            .env("AEROGRID_SOCKET", &sock_1)
+            .env("AEROGRID_WINDOW_ID", "77")
+            .env("AEROGRID_WORKSPACE", "dev")
             .output()
     })
     .await;
@@ -113,7 +113,7 @@ async fn cli_binary_roundtrips_over_uds_with_token_env_vars_and_exit_codes() {
     let out2 = tokio::task::spawn_blocking(move || {
         Command::new(bin)
             .args(["test", "%{workspace}", "=", "nope"])
-            .env("AEROSPACE_SOCKET", &sock_2)
+            .env("AEROGRID_SOCKET", &sock_2)
             .output()
     })
     .await;
@@ -127,7 +127,7 @@ async fn cli_binary_roundtrips_over_uds_with_token_env_vars_and_exit_codes() {
     let out3 = tokio::task::spawn_blocking(move || {
         Command::new(bin)
             .args(["list-exec-env-vars"])
-            .env("AEROSPACE_SOCKET", &sock_3)
+            .env("AEROGRID_SOCKET", &sock_3)
             .output()
     })
     .await;
@@ -156,14 +156,14 @@ async fn cli_binary_enforces_piped_stdin_flag_and_forwards_stdin_over_uds() {
     let join = tokio::spawn(async move {
         let _ = server.serve(Arc::new(CliTestService), shutdown_rx).await;
     });
-    let bin = env!("CARGO_BIN_EXE_aerospace");
+    let bin = env!("CARGO_BIN_EXE_aerogrid");
 
     // Piped stdin without `--stdin` on `workspace next` MUST fail locally with exit `2`.
     let sock_4 = sock_path.clone();
     let out4 = tokio::task::spawn_blocking(move || {
         let Ok(mut child) = Command::new(bin)
             .args(["workspace", "next"])
-            .env("AEROSPACE_SOCKET", &sock_4)
+            .env("AEROGRID_SOCKET", &sock_4)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -188,7 +188,7 @@ async fn cli_binary_enforces_piped_stdin_flag_and_forwards_stdin_over_uds() {
     let out5 = tokio::task::spawn_blocking(move || {
         let Ok(mut child) = Command::new(bin)
             .args(["workspace", "--stdin", "next"])
-            .env("AEROSPACE_SOCKET", &sock_5)
+            .env("AEROGRID_SOCKET", &sock_5)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

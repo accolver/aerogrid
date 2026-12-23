@@ -14,7 +14,7 @@ def stress(s):
     events = s.work / "subscribe.jsonl"
     foreground()
     with events.open("w") as out:
-        subscriber = subprocess.Popen([s.binary / "aerospace", "subscribe",
+        subscriber = subprocess.Popen([s.binary / "aerogrid", "subscribe",
                                        "focused-workspace-changed"], stdout=out)
     s.children.append(subscriber)
     expected = [("1", "1")]

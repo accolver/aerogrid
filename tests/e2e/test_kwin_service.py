@@ -66,7 +66,7 @@ class Registration(unittest.TestCase):
                 registration([a, b], keys.get)
 
     def test_no_release_grace(self):
-        pinned = ("/component/aerospace_rs", {})
+        pinned = ("/component/aerogrid", {})
         for path in (None, pinned[0]):
             check_free(path, [], [True, True], pinned)
         for args in [(pinned[0], [], [True, False]), (pinned[0], ["stale"], [True, True]),
@@ -75,7 +75,7 @@ class Registration(unittest.TestCase):
                 check_free(*args, pinned)
 
     def test_delivery_is_single_and_owner_loss_sticky(self):
-        expected = (":1.2", "/component/aerospace_rs", COMPONENT, "globalShortcutPressed", APP, "action")
+        expected = (":1.2", "/component/aerogrid", COMPONENT, "globalShortcutPressed", APP, "action")
         press = (*expected[:4], "(ssx)", (*expected[4:], 0))
         observed = Signals()
         observed.expected = expected

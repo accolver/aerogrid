@@ -16,7 +16,7 @@ dependency isolation and built-in SAST passed. The test summaries totalled
 
 | Control | Local result and boundary |
 | --- | --- |
-| Peer identity and socket override | `aero-ipc` client and server call `verify_peer_uid` (`unix_sec.rs`, Linux `SO_PEERCRED`). `cli_ipc_e2e` exercises a valid `AEROSPACE_SOCKET` override. Same-UID round trips do not demonstrate different-UID rejection. |
+| Peer identity and socket override | `aero-ipc` client and server call `verify_peer_uid` (`unix_sec.rs`, Linux `SO_PEERCRED`). `cli_ipc_e2e` exercises a valid `AEROGRID_SOCKET` override. Same-UID round trips do not demonstrate different-UID rejection. |
 | Token and socket permissions | `uds_integration::hardened_socket_permissions_flock_and_v2_roundtrip` checks `0700` directory, `0600` socket and token, exclusive binding, v2 sibling-token loading, wrong-token rejection, v1 refusal and incompatible `--compat-tmp-socket`. |
 | Read-only commands | `l4_adversarial::read_only_forbids_secrets_and_shutdown_restores_hidden_windows` exercises the Linux X11 Brain with simulated windows. Environment listing, binding, callback, eval and workspace changes return 2. Both `exec` and `exec.env-vars` are redacted; window listing and binding-key queries succeed. This is sampled policy coverage, not a full CLI-to-daemon allowlist sweep. |
 | WAL permissions | `disk_wal_atomic_roundtrip_and_blake3_tamper_detection` checks effective UID ownership and `0700` directory / `0600` published `recovery.json`, verified round-trip and checksum failure. Companion disk tests reject a `0755` directory and symlink read and preserve files on exclusive-create failure. These tests do not establish restoration after desktop crashes. |

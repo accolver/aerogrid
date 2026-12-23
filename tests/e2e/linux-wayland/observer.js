@@ -363,7 +363,7 @@ export default class Observer extends Extension {
             if (GLib.getenv('AEROGRID_GNOME_TRAY_QUIT') === '1') {
                 const request = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'tray-quit']);
                 if (GLib.file_test(request, GLib.FileTest.EXISTS)) {
-                    const items = Main.panel.statusArea['aerospace-rs']?.menu._getMenuItems() ?? [];
+                    const items = Main.panel.statusArea['aerogrid']?.menu._getMenuItems() ?? [];
                     const quit = items.find(item => item.label?.text === 'Quit AeroGrid');
                     if (quit) {
                         GLib.unlink(request);
@@ -418,7 +418,7 @@ export default class Observer extends Extension {
             if (GLib.getenv('AEROGRID_GNOME_WAL_COLLISION') === '1') {
                 let collision = null;
                 let timeout = null;
-                const items = Main.panel.statusArea['aerospace-rs']?.menu._getMenuItems() ?? [];
+                const items = Main.panel.statusArea['aerogrid']?.menu._getMenuItems() ?? [];
                 for (const item of items) {
                     const match = item.label?.text?.match(
                         /^WAL Warning: WAL commit failed \(plan=\d+, wal_seq=(\d+)\): .*\(os error 17\)/);

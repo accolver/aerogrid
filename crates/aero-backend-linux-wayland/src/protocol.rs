@@ -1,4 +1,4 @@
-//! Wire protocol types for GNOME Shell UDS NDJSON and KDE Plasma 6 `org.aerospace_rs.KWinBridge`
+//! Wire protocol types for GNOME Shell UDS NDJSON and KDE Plasma 6 `org.aerogrid.KWinBridge`
 //! D-Bus JSON envelopes (`TDD.md §8.3`, `R1-C1`, `R1-C3`).
 
 use serde::{Deserialize, Serialize};
@@ -79,7 +79,7 @@ pub struct GnomeWindowWire {
     #[serde(default)]
     pub is_minimized: bool,
     #[serde(default)]
-    pub hidden_by_aerospace: Option<bool>,
+    pub hidden_by_aerogrid: Option<bool>,
     #[serde(default)]
     pub is_xwayland: bool,
     #[serde(default)]
@@ -102,7 +102,7 @@ const fn default_true() -> bool {
     true
 }
 
-/// Messages sent from `bridges/gnome-shell/extension.js` to `aerospaced`.
+/// Messages sent from `bridges/gnome-shell/extension.js` to `aerogrid-daemon`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum GnomeBridgeToDaemon {
@@ -286,7 +286,7 @@ pub struct GnomeFocusWire {
     pub raise: bool,
 }
 
-/// Commands sent from `aerospaced` to `bridges/gnome-shell/extension.js`.
+/// Commands sent from `aerogrid-daemon` to `bridges/gnome-shell/extension.js`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DaemonToGnomeBridge {
@@ -404,7 +404,7 @@ pub struct KWinWindowWire {
     #[serde(default)]
     pub minimized: bool,
     #[serde(default)]
-    pub hidden_by_aerospace: Option<bool>,
+    pub hidden_by_aerogrid: Option<bool>,
     #[serde(default)]
     pub is_xwayland: bool,
     #[serde(default)]
@@ -436,7 +436,7 @@ fn batch_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D
     Ok(Some(n))
 }
 
-/// Request JSON passed to `org.aerospace_rs.KWinBridge.PollCommands(s request_json) -> s`.
+/// Request JSON passed to `org.aerogrid.KWinBridge.PollCommands(s request_json) -> s`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KWinPollRequest {
     #[serde(
@@ -456,7 +456,7 @@ pub struct KWinPollRequest {
     pub windows: Option<Vec<KWinWindowWire>>,
 }
 
-/// Response JSON returned by `org.aerospace_rs.KWinBridge.PollCommands(s) -> s`.
+/// Response JSON returned by `org.aerogrid.KWinBridge.PollCommands(s) -> s`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KWinPollResponse {
     pub daemon_epoch: u64,
@@ -468,7 +468,7 @@ pub struct KWinPollResponse {
     pub commands: Vec<KWinCommand>,
 }
 
-/// Request JSON passed to `org.aerospace_rs.KWinBridge.PushEventBatch(s batch_json) -> b`.
+/// Request JSON passed to `org.aerogrid.KWinBridge.PushEventBatch(s batch_json) -> b`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KWinEventBatchRequest {
     #[serde(
@@ -490,7 +490,7 @@ pub struct KWinTitleEntryWire {
     pub title: Option<String>,
 }
 
-/// Events batched from `bridges/kwin-plasma6/contents/ui/main.qml` into `aerospaced`.
+/// Events batched from `bridges/kwin-plasma6/contents/ui/main.qml` into `aerogrid-daemon`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum KWinBridgeEvent {
@@ -649,7 +649,7 @@ pub struct KWinModalBindingWire {
     pub repeatable: bool,
 }
 
-/// Commands dispatched from `aerospaced` to `bridges/kwin-plasma6/contents/ui/main.qml`.
+/// Commands dispatched from `aerogrid-daemon` to `bridges/kwin-plasma6/contents/ui/main.qml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum KWinCommand {

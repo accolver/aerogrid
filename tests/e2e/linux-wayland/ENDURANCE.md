@@ -8,7 +8,7 @@ The runner sets up a private home, XDG directories, bus and software-rendered
 headless display. Never invoke its internal `--private-session` step directly.
 
 ```bash
-cargo build --locked --release --bin aerospaced --bin aerospace
+cargo build --locked --release --bin aerogrid-daemon --bin aerogrid
 python3 -B -m unittest discover -s tests/e2e -p 'test_wayland_soak.py'
 AEROGRID_WAYLAND_SOAK_SECONDS=6 bash tests/e2e/linux-wayland/run-compositor.sh gnome
 AEROGRID_WAYLAND_SOAK_SECONDS=6 bash tests/e2e/linux-wayland/run-compositor.sh kde

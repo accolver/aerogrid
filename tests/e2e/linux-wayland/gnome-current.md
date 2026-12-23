@@ -10,7 +10,7 @@ run prints the installed Shell and Mutter packages and requires Shell 51.x.
 From the repository root on x86-64 Linux, as a non-root Docker user:
 
 ```bash
-cargo build --locked --bin aerospaced --bin aerospace
+cargo build --locked --bin aerogrid-daemon --bin aerogrid
 docker build --build-arg FIXTURE_UID="$(id -u)" -t aerogrid-gnome51 - \
   < tests/e2e/linux-wayland/Containerfile.gnome-current
 ```
@@ -24,8 +24,8 @@ docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
   -e AEROGRID_GESTURES="$gestures" \
   -v "$diagnostics:/diagnostics" \
   -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
-  -v "$PWD/target/debug/aerospaced:/workspace/target/debug/aerospaced:ro" \
-  -v "$PWD/target/debug/aerospace:/workspace/target/debug/aerospace:ro" \
+  -v "$PWD/target/debug/aerogrid-daemon:/workspace/target/debug/aerogrid-daemon:ro" \
+  -v "$PWD/target/debug/aerogrid:/workspace/target/debug/aerogrid:ro" \
   aerogrid-gnome51
 ```
 

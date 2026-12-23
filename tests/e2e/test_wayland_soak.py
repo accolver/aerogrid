@@ -20,7 +20,7 @@ class EnduranceEvidence(unittest.TestCase):
 
     def test_log_rotation_preserves_exception_and_last_complete_frame(self):
         log = self.work / "shell.log"
-        error = b"aerospace-rs/contents/ui/main.qml: TypeError: failed\n"
+        error = b"aerogrid/contents/ui/main.qml: TypeError: failed\n"
         samples = b"qml: AG-FRAMES:{\"seq\":12}\n" * 90000
         capture(io.BytesIO(error + samples + b'AG-FRAMES:{"seq":13}\nAG-FRAMES:{'), log)
         self.assertLessEqual(log.stat().st_size, 1024 * 1024)

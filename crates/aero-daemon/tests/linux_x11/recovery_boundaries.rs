@@ -207,7 +207,7 @@ async fn watchdog_waits_for_redirect_release_or_retains_wal() {
     // Run a real watchdog with immediate pipe EOF. No selection owner: only
     // the root's combined event mask reveals the surviving redirect.
     let watchdog = |display: &str| ChildGuard {
-        child: Command::new(env!("CARGO_BIN_EXE_aerospaced"))
+        child: Command::new(env!("CARGO_BIN_EXE_aerogrid-daemon"))
             .args(["--watchdog", "--display", display, "--socket"])
             .arg(&f.sock)
             .arg("--wal-path")
@@ -313,7 +313,7 @@ impl Fixture {
     }
 
     fn start(&self, display: &str, args: &[&str]) -> ChildGuard {
-        spawn_aerospaced(display, &self.sock, &self.wal, &self.cfg, args)
+        spawn_aerogrid_daemon(display, &self.sock, &self.wal, &self.cfg, args)
     }
 
     fn token(&self, win: Window) -> Option<Vec<u32>> {

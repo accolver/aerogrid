@@ -2,13 +2,13 @@
 //!
 //! Precedence:
 //! 1. Explicit `--config-path <path>` (always selected; caller fails fatally if unreadable).
-//! 2. Standard candidate probe:
+//! 2. Probe `AeroGrid` locations first, falling back to the legacy `AeroSpace` pair:
 //!    - Unix (macOS & Linux):
-//!      - `$HOME/.aerospace.toml` (falling back to `getpwuid_r` when `HOME` is unset/empty)
-//!      - `${XDG_CONFIG_HOME:-$HOME/.config}/aerospace/aerospace.toml` (relative `XDG_CONFIG_HOME` ignored per XDG spec)
+//!      - `$HOME/.aerogrid.toml` (falling back to `getpwuid_r` when `HOME` is unset/empty)
+//!      - `${XDG_CONFIG_HOME:-$HOME/.config}/aerogrid/aerogrid.toml` (relative `XDG_CONFIG_HOME` ignored per XDG spec)
 //!    - Windows:
-//!      - `%USERPROFILE%\.aerospace.toml`
-//!      - `%APPDATA%\aerospace\aerospace.toml`
+//!      - `%USERPROFILE%\.aerogrid.toml`
+//!      - `%APPDATA%\aerogrid\aerogrid.toml`
 //!    - 0 existing regular files (following valid symlinks) -> [`ConfigDiscovery::DefaultEmbedded`]
 //!    - 1 existing file -> [`ConfigDiscovery::File`]
 //!    - >= 2 existing files -> [`ConfigDiscovery::Ambiguous`] (fatal error listing all candidates)
@@ -97,24 +97,12 @@ pub fn discover_config_file(
         return ConfigDiscovery::File(path.to_path_buf());
     }
 
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
-    let non_empty_home = home.filter(|p| !p.as_os_str().is_empty());
-    let valid_xdg = xdg_config_home.filter(|p| !p.as_os_str().is_empty() && p.is_absolute());
-
-    if let Some(h) = non_empty_home {
-        candidates.push(h.join(".aerospace.toml"));
-    }
-    let xdg_base = valid_xdg
+    let home = home.filter(|p| !p.as_os_str().is_empty());
+    let base = xdg_config_home
+        .filter(|p| p.is_absolute())
         .map(Path::to_path_buf)
-        .or_else(|| non_empty_home.map(|h| h.join(".config")));
-    if let Some(base) = xdg_base {
-        let xdg_cfg = base.join("aerospace").join("aerospace.toml");
-        if !candidates.contains(&xdg_cfg) {
-            candidates.push(xdg_cfg);
-        }
-    }
-
-    select_existing_candidates(candidates)
+        .or_else(|| home.map(|h| h.join(".config")));
+    discover_standard(home, base.as_deref())
 }
 
 /// Discovers the Windows configuration file from explicit CLI flag plus injected `USERPROFILE`
@@ -131,29 +119,37 @@ pub fn discover_config_file_windows(
         return ConfigDiscovery::File(path.to_path_buf());
     }
 
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
-    let non_empty_profile = userprofile.filter(|p| !p.as_os_str().is_empty());
-    let valid_appdata = appdata.filter(|p| !p.as_os_str().is_empty() && p.is_absolute());
-
-    if let Some(up) = non_empty_profile {
-        candidates.push(up.join(".aerospace.toml"));
-    }
-    if let Some(ad) = valid_appdata {
-        let appdata_cfg = ad.join("aerospace").join("aerospace.toml");
-        if !candidates.contains(&appdata_cfg) {
-            candidates.push(appdata_cfg);
-        }
-    }
-
-    select_existing_candidates(candidates)
+    discover_standard(
+        userprofile.filter(|p| !p.as_os_str().is_empty()),
+        appdata.filter(|p| p.is_absolute()),
+    )
 }
 
-fn select_existing_candidates(candidates: Vec<PathBuf>) -> ConfigDiscovery {
-    let existing: Vec<PathBuf> = candidates
-        .into_iter()
-        .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.is_file()))
-        .collect();
+fn discover_standard(home: Option<&Path>, base: Option<&Path>) -> ConfigDiscovery {
+    for name in ["aerogrid", "aerospace"] {
+        let candidates = [
+            home.map(|p| p.join(format!(".{name}.toml"))),
+            base.map(|p| p.join(name).join(format!("{name}.toml"))),
+        ];
+        let existing: Vec<_> = candidates
+            .into_iter()
+            .flatten()
+            .filter(|path| {
+                match fs::metadata(path) {
+                    Ok(meta) => meta.is_file(),
+                    // Surface permission failures when reading the selected file.
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                }
+            })
+            .collect();
+        if !existing.is_empty() {
+            return select_existing_candidates(existing);
+        }
+    }
+    ConfigDiscovery::DefaultEmbedded
+}
 
+fn select_existing_candidates(existing: Vec<PathBuf>) -> ConfigDiscovery {
     match existing.len() {
         0 => ConfigDiscovery::DefaultEmbedded,
         1 => ConfigDiscovery::File(existing.into_iter().next().unwrap_or_default()),
@@ -209,6 +205,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aerogrid_config_wins_without_modifying_existing_dotfiles() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let legacy = home.join(".aerospace.toml");
+        fs::write(&legacy, "legacy")?;
+        for discover in [discover_config_file, discover_config_file_windows] {
+            let root = tempfile::tempdir()?;
+            let native = root.path().join("aerogrid/aerogrid.toml");
+            let dot = home.join(".aerogrid.toml");
+            let probe = || discover(None, Some(home), Some(root.path()));
+            assert_eq!(probe(), ConfigDiscovery::File(legacy.clone()));
+            fs::create_dir(root.path().join("aerogrid"))?;
+            fs::write(&native, "new")?;
+            assert_eq!(probe(), ConfigDiscovery::File(native.clone()));
+            fs::write(&dot, "")?;
+            assert_eq!(
+                probe(),
+                ConfigDiscovery::Ambiguous(vec![dot.clone(), native])
+            );
+            assert_eq!(
+                discover(Some(&legacy), Some(home), Some(root.path())),
+                ConfigDiscovery::File(legacy.clone())
+            );
+            fs::remove_file(dot)?;
+        }
+        assert_eq!(fs::read_to_string(legacy)?, "legacy");
+        Ok(())
+    }
+
+    #[test]
     fn discovery_returns_default_when_no_config_or_missing_env() {
         let Ok(tmp) = tempfile::tempdir() else {
             panic!("tempdir failed");
@@ -234,23 +260,20 @@ mod tests {
         };
         let home = tmp.path().join("home");
         let xdg = tmp.path().join("xdg");
-        let dotfile = home.join(".aerospace.toml");
-        let default_xdg_cfg = home
-            .join(".config")
-            .join("aerospace")
-            .join("aerospace.toml");
-        let custom_xdg_cfg = xdg.join("aerospace").join("aerospace.toml");
-        assert!(fs::create_dir_all(home.join(".config").join("aerospace")).is_ok());
-        assert!(fs::create_dir_all(xdg.join("aerospace")).is_ok());
+        let dotfile = home.join(".aerogrid.toml");
+        let default_xdg_cfg = home.join(".config").join("aerogrid").join("aerogrid.toml");
+        let custom_xdg_cfg = xdg.join("aerogrid").join("aerogrid.toml");
+        assert!(fs::create_dir_all(home.join(".config").join("aerogrid")).is_ok());
+        assert!(fs::create_dir_all(xdg.join("aerogrid")).is_ok());
 
-        // 1. Only `~/.aerospace.toml` exists.
+        // 1. Only `~/.aerogrid.toml` exists.
         assert!(fs::write(&dotfile, "config-version = 2\n").is_ok());
         assert_eq!(
             discover_config_file(None, Some(&home), None),
             ConfigDiscovery::File(dotfile.clone())
         );
 
-        // 2. Both `~/.aerospace.toml` and `~/.config/aerospace/aerospace.toml` exist -> Ambiguous!
+        // 2. Both `~/.aerogrid.toml` and `~/.config/aerogrid/aerogrid.toml` exist -> Ambiguous!
         assert!(fs::write(&default_xdg_cfg, "config-version = 2\n").is_ok());
         assert_eq!(
             discover_config_file(None, Some(&home), None),
@@ -289,11 +312,8 @@ mod tests {
             panic!("tempdir failed");
         };
         let home = tmp.path().join("home");
-        let default_xdg_cfg = home
-            .join(".config")
-            .join("aerospace")
-            .join("aerospace.toml");
-        assert!(fs::create_dir_all(home.join(".config").join("aerospace")).is_ok());
+        let default_xdg_cfg = home.join(".config").join("aerogrid").join("aerogrid.toml");
+        assert!(fs::create_dir_all(home.join(".config").join("aerogrid")).is_ok());
         assert!(fs::write(&default_xdg_cfg, "config-version = 2\n").is_ok());
 
         // Relative XDG_CONFIG_HOME must be ignored per XDG spec, falling back to `$HOME/.config`.
@@ -302,9 +322,9 @@ mod tests {
             ConfigDiscovery::File(default_xdg_cfg)
         );
 
-        // A directory placed at `~/.aerospace.toml` must NOT count as a config file.
+        // A directory placed at `~/.aerogrid.toml` must NOT count as a config file.
         let home2 = tmp.path().join("home2");
-        assert!(fs::create_dir_all(home2.join(".aerospace.toml")).is_ok());
+        assert!(fs::create_dir_all(home2.join(".aerogrid.toml")).is_ok());
         assert_eq!(
             discover_config_file(None, Some(&home2), None),
             ConfigDiscovery::DefaultEmbedded
@@ -318,17 +338,17 @@ mod tests {
         };
         let profile = tmp.path().join("Users").join("dev");
         let appdata = tmp.path().join("AppData").join("Roaming");
-        let dotfile = profile.join(".aerospace.toml");
-        let appdata_cfg = appdata.join("aerospace").join("aerospace.toml");
+        let dotfile = profile.join(".aerogrid.toml");
+        let appdata_cfg = appdata.join("aerogrid").join("aerogrid.toml");
         assert!(fs::create_dir_all(&profile).is_ok());
-        assert!(fs::create_dir_all(appdata.join("aerospace")).is_ok());
+        assert!(fs::create_dir_all(appdata.join("aerogrid")).is_ok());
 
         assert_eq!(
             discover_config_file_windows(None, Some(&profile), Some(&appdata)),
             ConfigDiscovery::DefaultEmbedded
         );
 
-        // `%APPDATA%\aerospace\aerospace.toml` alone.
+        // `%APPDATA%\aerogrid\aerogrid.toml` alone.
         assert!(fs::write(&appdata_cfg, "config-version = 2\n").is_ok());
         assert_eq!(
             discover_config_file_windows(None, Some(&profile), Some(&appdata)),
@@ -341,7 +361,7 @@ mod tests {
             ConfigDiscovery::DefaultEmbedded
         );
 
-        // Both `%USERPROFILE%\.aerospace.toml` and `%APPDATA%\aerospace\aerospace.toml` -> Ambiguous!
+        // Both `%USERPROFILE%\.aerogrid.toml` and `%APPDATA%\aerogrid\aerogrid.toml` -> Ambiguous!
         assert!(fs::write(&dotfile, "config-version = 2\n").is_ok());
         assert_eq!(
             discover_config_file_windows(None, Some(&profile), Some(&appdata)),
@@ -369,9 +389,9 @@ mod tests {
         assert!(fs::create_dir_all(&home).is_ok());
         assert!(fs::create_dir_all(&dotfiles).is_ok());
 
-        let target = dotfiles.join("aerospace.toml");
+        let target = dotfiles.join("aerogrid.toml");
         assert!(fs::write(&target, "config-version = 2\n").is_ok());
-        let link = home.join(".aerospace.toml");
+        let link = home.join(".aerogrid.toml");
         assert!(symlink(&target, &link).is_ok());
         assert_eq!(
             discover_config_file(None, Some(&home), None),

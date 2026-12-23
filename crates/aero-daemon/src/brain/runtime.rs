@@ -101,7 +101,7 @@ impl KwinDebug {
                 .is_some_and(|v| v.load(Ordering::Acquire))
             {
                 return ServerAnswer::fail(
-                    "AeroSpace is disabled (run 'aerospace enable on' to re-enable)",
+                    "AeroGrid is disabled (run 'aerogrid enable on' to re-enable)",
                     &self.version,
                 );
             }
@@ -906,7 +906,7 @@ fn sim_now(started: Instant) -> SimInstant {
     SimInstant(us)
 }
 
-/// Self-acknowledging headless [`PlatformBackend`] used by `aerospaced --mock-backend` so real
+/// Self-acknowledging headless [`PlatformBackend`] used by `aerogrid-daemon --mock-backend` so real
 /// CLI commands over Unix domain sockets (including `mode`, `close`, `volume`, `debug-windows`,
 /// `move-mouse`) complete end-to-end without OS GUI APIs.
 #[derive(Debug)]

@@ -71,7 +71,7 @@ exit "$status"
 def session():
     args = ["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges"]
-    for path in ("tests/e2e", "target/debug/aerospaced", "target/debug/aerospace"):
+    for path in ("tests/e2e", "target/debug/aerogrid-daemon", "target/debug/aerogrid"):
         args.extend(["-v", f"{Path(__file__).resolve().parents[2] / path}:/workspace/{path}:ro"])
     return subprocess.run([*args, "aerogrid-gnome48", "bash", "-ec", SESSION],
                           stdout=subprocess.PIPE, check=False)

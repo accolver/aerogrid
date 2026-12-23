@@ -1,4 +1,4 @@
-//! Embedded GNOME Shell & KDE Plasma 6 compositor bridge installer (`aerospace install-bridge`,
+//! Embedded GNOME Shell & KDE Plasma 6 compositor bridge installer (`aerogrid install-bridge`,
 //! `TDD.md §8.3, §11`, `R2-H7`).
 //!
 //! Embeds bridge sources directly via `include_str!` so installed binaries never depend on an
@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static INSTALL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Canonical GNOME Shell extension UUID (`bridges/gnome-shell/metadata.json`).
-pub const GNOME_EXTENSION_UUID: &str = "aerospace-rs@aerospace-rs.io";
+pub const GNOME_EXTENSION_UUID: &str = "aerogrid@aerogrid.io";
 /// Canonical KDE Plasma 6 `KWin` script plugin ID (`bridges/kwin-plasma6/metadata.json`).
-pub const KDE_SCRIPT_ID: &str = "aerospace-rs";
+pub const KDE_SCRIPT_ID: &str = "aerogrid";
 
 const GNOME_METADATA_JSON: &str = include_str!("../../../bridges/gnome-shell/metadata.json");
 const GNOME_COMPAT_JS: &str = include_str!("../../../bridges/gnome-shell/compat.js");
@@ -25,7 +25,7 @@ const GNOME_EXTENSION_JS: &str = include_str!("../../../bridges/gnome-shell/exte
 const KDE_METADATA_JSON: &str = include_str!("../../../bridges/kwin-plasma6/metadata.json");
 const KDE_MAIN_QML: &str = include_str!("../../../bridges/kwin-plasma6/contents/ui/main.qml");
 
-/// Target bridge requested via `aerospace install-bridge <gnome|kde|auto>`.
+/// Target bridge requested via `aerogrid install-bridge <gnome|kde|auto>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallBridgeTarget {
     Auto,
@@ -59,7 +59,7 @@ pub fn resolve_xdg_data_home() -> Result<PathBuf, String> {
 }
 
 /// Installs the embedded GNOME Shell 46-51 extension into
-/// `<data_home>/gnome-shell/extensions/aerospace-rs@aerospace-rs.io/`.
+/// `<data_home>/gnome-shell/extensions/aerogrid@aerogrid.io/`.
 pub fn install_gnome_bridge(
     data_home: &Path,
     resolve_conflicts: bool,
@@ -97,7 +97,7 @@ pub fn install_gnome_bridge(
 }
 
 /// Installs the embedded KDE Plasma 6 `KWin` `declarativescript` into
-/// `<data_home>/kwin/scripts/aerospace-rs/`.
+/// `<data_home>/kwin/scripts/aerogrid/`.
 pub fn install_kde_bridge(
     data_home: &Path,
     resolve_conflicts: bool,
@@ -111,7 +111,7 @@ pub fn install_kde_bridge(
     ];
     let written = write_bridge_tree(data_home, &root_components, &files, dry_run)?;
     let mut notes = vec![
-        "Enable with: kwriteconfig6 --file kwinrc --group Plugins --key aerospace-rsEnabled true && gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.reconfigure (or qdbus6 org.kde.KWin /KWin reconfigure; on Plasma 6.8+, log out and back in if KWin does not activate the new script immediately)."
+        "Enable with: kwriteconfig6 --file kwinrc --group Plugins --key aerogridEnabled true && gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.reconfigure (or qdbus6 org.kde.KWin /KWin reconfigure; on Plasma 6.8+, log out and back in if KWin does not activate the new script immediately)."
             .to_owned(),
     ];
     if resolve_conflicts {
@@ -187,16 +187,16 @@ fn resolve_state_backup_dir(fallback_base: &Path) -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
         let p = PathBuf::from(xdg);
         if p.is_absolute() {
-            return p.join("aerospace-rs");
+            return p.join("aerogrid");
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
         let p = PathBuf::from(home);
         if p.is_absolute() {
-            return p.join(".local").join("state").join("aerospace-rs");
+            return p.join(".local").join("state").join("aerogrid");
         }
     }
-    fallback_base.join("aerospace-rs-backups")
+    fallback_base.join("aerogrid-backups")
 }
 
 fn collect_conflict_snapshot_body(target: InstallBridgeTarget) -> String {

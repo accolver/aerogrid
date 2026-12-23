@@ -104,19 +104,19 @@ jobs:
           shared-key: desktop-ubuntu-24.04
           save-if: false
       - id: build
-        run: cargo build --locked --bin aerospaced --bin aerospace
+        run: cargo build --locked --bin aerogrid-daemon --bin aerogrid
       - name: Direct first-gesture merge required
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source direct --diagnostic-cli target/debug/aerospace
+            /opt/google/chrome/chrome target/debug/aerogrid-daemon --merge-source direct --diagnostic-cli target/debug/aerogrid
       - name: Early-held first-gesture merge required
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source early-held --diagnostic-cli target/debug/aerospace
+            /opt/google/chrome/chrome target/debug/aerogrid-daemon --merge-source early-held --diagnostic-cli target/debug/aerogrid
 
   chrome:
     if: github.event_name != 'workflow_dispatch' || !inputs.suite || inputs.suite == 'chrome'
@@ -144,18 +144,18 @@ jobs:
           shared-key: desktop-ubuntu-24.04
           save-if: false
       - id: build
-        run: cargo build --locked --bin aerospaced --bin aerospace
+        run: cargo build --locked --bin aerogrid-daemon --bin aerogrid
       - name: Cold browser adoption, rendering and clean exit
         timeout-minutes: 2
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --adoption-only
+            /opt/google/chrome/chrome target/debug/aerogrid-daemon --adoption-only
       - name: Multi-tab source merge and browser lifecycle
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source multi --diagnostic-cli target/debug/aerospace
+            /opt/google/chrome/chrome target/debug/aerogrid-daemon --merge-source multi --diagnostic-cli target/debug/aerogrid
       - name: Single-tab source merge and browser lifecycle
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
@@ -163,25 +163,25 @@ jobs:
         # Use the browser executable directly so the UI PID belongs to the harness.
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --diagnostic-cli target/debug/aerospace
+            /opt/google/chrome/chrome target/debug/aerogrid-daemon --diagnostic-cli target/debug/aerogrid
       - name: Settled caption must move and swap the end tiles
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --caption-swap --diagnostic-cli target/debug/aerospace
+            /opt/google/chrome/chrome target/debug/aerogrid-daemon --caption-swap --diagnostic-cli target/debug/aerogrid
       - name: Late press immediately before matched drag motion
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source late-press --diagnostic-cli target/debug/aerospace
+            /opt/google/chrome/chrome target/debug/aerogrid-daemon --merge-source late-press --diagnostic-cli target/debug/aerogrid
       - name: Direct drag with quarter-duration animations in browser A
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           /usr/bin/python3 -Bu tests/e2e/linux-x11/browser.py chromium \
-            /opt/google/chrome/chrome target/debug/aerospaced --merge-source direct-short --diagnostic-cli target/debug/aerospace
+            /opt/google/chrome/chrome target/debug/aerogrid-daemon --merge-source direct-short --diagnostic-cli target/debug/aerogrid
       - name: Verify X11 property snapshots and merge timing
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 1

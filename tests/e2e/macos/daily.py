@@ -75,7 +75,7 @@ def partition(area, columns, rows, gap=8):
 class Session:
     def __init__(self, work, binary, fixture):
         self.work, self.binary, self.fixture = work, binary, fixture
-        self.cfg = work / "aerospace.toml"
+        self.cfg = work / "aerogrid.toml"
         self.wal = work / "recovery.json"
         self.children = []
         self.reports = {}
@@ -86,7 +86,7 @@ class Session:
 
     def cli(self, *args, status=0):
         foreground()
-        p = subprocess.run([self.binary / "aerospace", *map(str, args)],
+        p = subprocess.run([self.binary / "aerogrid", *map(str, args)],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
         require(p.returncode == status, f"{args} exited {p.returncode}: {p.stderr.strip()}")
         return p.stdout.strip()
@@ -95,15 +95,15 @@ class Session:
         foreground()
         subprocess.run([self.fixture, "--empty-desktop"], check=True, timeout=5)
         rivals = subprocess.run(["pgrep", "-u", str(os.getuid()), "-ix",
-                                 "AeroSpace|AeroSpaceRS|aerospaced|aerospaced-watchdog|"
+                                 "AeroSpace|AeroSpaceRS|aerospaced|aerospaced-watchdog|AeroGridDaemon|aerogrid-daemon|aerogrid-watchdog|"
                                  "Amethyst|yabai|AeroGridFixture"], timeout=3)
         require(rivals.returncode == 1, "competing manager or stale test process")
         self.cfg.write_text(CONFIG)
         sock = self.work / "s.sock"
-        os.environ["AEROSPACE_SOCKET"] = str(sock)
+        os.environ["AEROGRID_SOCKET"] = str(sock)
         require(len(os.fsencode(sock)) <= 103, "Darwin socket path too long")
         foreground()
-        daemon = AquaDaemon([self.binary / "AeroSpaceRS", "--config-path", self.cfg,
+        daemon = AquaDaemon([self.binary / "AeroGridDaemon", "--config-path", self.cfg,
                              "--socket", sock, "--wal-path", self.wal, "--backend", "macos",
                              "--no-ax-prompt"], self.work)
         self.children.append(daemon)
@@ -493,7 +493,7 @@ class Session:
         require(not failures, f"unclean shutdown: {failures}")
         foreground()
         wait("clean shutdown", lambda: not self.wal.exists() and subprocess.run(
-            ["pgrep", "-u", str(os.getuid()), "-ix", "AeroSpaceRS|aerospaced-watchdog|AeroGridFixture"],
+            ["pgrep", "-u", str(os.getuid()), "-ix", "AeroGridDaemon|aerogrid-watchdog|AeroGridFixture"],
             stdout=subprocess.DEVNULL, timeout=2).returncode == 1, [], 12)
 
 

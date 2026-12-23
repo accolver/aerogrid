@@ -23,7 +23,7 @@ use crate::{
 
 #[derive(Debug, Error)]
 pub enum IpcClientError {
-    #[error("failed to connect to aerospaced socket '{path}': {source}")]
+    #[error("failed to connect to aerogrid-daemon socket '{path}': {source}")]
     Connect { path: PathBuf, source: io::Error },
     #[error("peer authentication failed: {0}")]
     PeerAuth(io::Error),

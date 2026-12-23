@@ -642,7 +642,7 @@ async fn kwin_reconnect_retires_the_offer_but_not_the_journal() {
         let frame = json!({"type":"FrameApplied","internal_id":"silent",
             "tx_gen":show.tx_gen,"observed_rect":show.target_rect,"restored_hide":hide});
         let mut owned = window("silent", 100);
-        owned["hidden_by_aerospace"] = json!(true);
+        owned["hidden_by_aerogrid"] = json!(true);
         owned["minimized"] = json!(true);
         s.last = poll(
             &s.proxy,

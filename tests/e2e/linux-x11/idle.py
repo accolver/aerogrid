@@ -55,7 +55,7 @@ def ready(daemon, env, cli):
             continue
     else:
         raise RuntimeError("private X11 daemon did not become ready")
-    if query("config", "--config-path") != str(Path(env["HOME"]) / ".aerospace.toml"):
+    if query("config", "--config-path") != str(Path(env["HOME"]) / ".aerogrid.toml"):
         raise RuntimeError("unexpected configuration source")
     return query
 
@@ -98,8 +98,8 @@ def run(home, benchmark=measure, *, probe=None):
     binaries = Path(__file__).resolve().parents[3] / "target/release"
     env = dict(PATH="/usr/bin:/bin", HOME=str(home), XDG_RUNTIME_DIR=str(home),
                DBUS_SESSION_BUS_ADDRESS=os.environ["DBUS_SESSION_BUS_ADDRESS"],
-               AEROSPACE_SOCKET=str(home / "run/s.sock"))
-    (home / ".aerospace.toml").write_text(
+               AEROGRID_SOCKET=str(home / "run/s.sock"))
+    (home / ".aerogrid.toml").write_text(
         "config-version = 2\n[mode.main.binding]\nalt-1='workspace 1'\n"
         "alt-2='workspace 2'\ncmd-h=[]\n")
     with subprocess.Popen(["Xvfb", "-displayfd", "1", "-screen", "0",
@@ -110,12 +110,12 @@ def run(home, benchmark=measure, *, probe=None):
             if not number.isdigit():
                 raise RuntimeError("private Xvfb failed")
             env["DISPLAY"] = ":" + number
-            with subprocess.Popen([binaries / "aerospaced", "--backend", "x11",
-                                   "--socket", env["AEROSPACE_SOCKET"], "--wal-path",
+            with subprocess.Popen([binaries / "aerogrid-daemon", "--backend", "x11",
+                                   "--socket", env["AEROGRID_SOCKET"], "--wal-path",
                                    home / "state/recovery.json"],
                                   env=dict(env, **probe.env) if probe else env) as daemon:
                 try:
-                    benchmark(daemon, env, binaries / "aerospace")
+                    benchmark(daemon, env, binaries / "aerogrid")
                 finally:
                     try:
                         daemon.terminate()

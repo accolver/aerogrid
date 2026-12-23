@@ -57,7 +57,7 @@ class GestureFailure(unittest.TestCase):
         self.assertEqual(report["native"]["seq"], 58)
 
     def test_state_journal_ignores_runtime_decoy(self):
-        wal = self.work / "state" / "aerospace-rs" / "recovery.json"
+        wal = self.work / "state" / "aerogrid" / "recovery.json"
         wal.parent.mkdir(parents=True)
         for path, seq in ((wal, 3), (self.work / "recovery.json", 99)):
             path.write_text(json.dumps(dict(wal_seq=seq, daemon_pid=43, entries=[])))
@@ -130,7 +130,7 @@ esac
                 [sys.executable, "-B", desktop.__file__, work, work / "daemon", work / "cli",
                  work / "missing-fixture"], timeout=5, capture_output=True, text=True,
                 env=dict(XDG_CONFIG_HOME=root + "/config", GSETTINGS_BACKEND="keyfile",
-                         WAYLAND_DISPLAY="aerogrid-test", AEROSPACE_SOCKET=root + "/s.sock",
+                         WAYLAND_DISPLAY="aerogrid-test", AEROGRID_SOCKET=root + "/s.sock",
                          AEROGRID_BUDGETS="loaded"))
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Budget checkpoints capture unavailable: IsADirectoryError", result.stderr)

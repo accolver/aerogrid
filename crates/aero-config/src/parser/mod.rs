@@ -1002,7 +1002,7 @@ fn run_post_overlay_checks(
                     None,
                     Some(profile),
                     format!(
-                        "Restart AeroSpace to change it from {running} to {}",
+                        "Restart AeroGrid to change it from {running} to {}",
                         cfg.experimental_native_tabs
                     ),
                 );

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=AeroGrid (X11)
+Comment=AeroGrid tiling window manager (X11 standalone session)
+Exec=aerogrid-daemon --backend x11
+TryExec=aerogrid-daemon
+Type=Application
+DesktopNames=AeroGrid;
+Keywords=tiling;wm;windowmanager;aerogrid;

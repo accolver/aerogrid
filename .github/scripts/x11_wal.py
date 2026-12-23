@@ -49,7 +49,7 @@ PASS = re.compile(
 )
 LOCK_FIXTURE = ('test runtime_lock_test::blocked_reload_daemon ... ignored, v0.5.0 L5 #191: '
                 'started by the disposable blocked-reload compositor fixture')
-DAEMON = re.compile(r'unittests src/main\.rs \((?:[^()]+/)?aerospaced-[0-9a-f]+\)')
+DAEMON = re.compile(r'unittests src/main\.rs \((?:[^()]+/)?aerogrid_daemon-[0-9a-f]+\)')
 
 
 def evidence(output):

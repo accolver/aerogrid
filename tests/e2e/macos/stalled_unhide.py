@@ -22,7 +22,7 @@ def damaged_copies(s, raw):
         copy.write_bytes(damaged)
         # Verification must fail before acquiring the live daemon's socket lock.
         subprocess.run(["/usr/bin/open", "-g", "-n", s.binary.parents[1], "--args",
-                        "--recover-only", "--socket", os.environ["AEROSPACE_SOCKET"],
+                        "--recover-only", "--socket", os.environ["AEROGRID_SOCKET"],
                         "--wal-path", copy, "--status-file", status], check=True, timeout=5)
         wait(f"{name} recovery status", status.exists, s.children, 5)
         report = json.loads(status.read_bytes())
@@ -97,7 +97,7 @@ def trial(s):
                 "return did not commit")
         journal = wait("only stopped pair remains journaled", returned, s.children, 5)
         watchdog = subprocess.check_output(
-            ["pgrep", "-P", str(manager.pid), "-f", "/aerospaced-watchdog"], timeout=3)
+            ["pgrep", "-P", str(manager.pid), "-f", "/aerogrid-watchdog"], timeout=3)
         fresh = wait("fresh control frames before crash", returned, s.children, 2)
         require(len(watchdog.split()) == 1 and manager.peer() == manager.pid and stopped()
                 and fresh == journal == s.wal.read_bytes(), "lost pre-crash evidence")

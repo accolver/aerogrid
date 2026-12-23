@@ -231,14 +231,14 @@ fn create_mapped_wm_check_window(
         win,
         atoms._NET_WM_NAME,
         atoms.UTF8_STRING,
-        b"AeroSpaceRS",
+        b"AeroGridDaemon",
     )?;
     conn.change_property8(
         PropMode::REPLACE,
         win,
         atoms.WM_CLASS,
         AtomEnum::STRING,
-        b"aerospaced\0AeroSpaceRS\0",
+        b"aerogrid-daemon\0AeroGridDaemon\0",
     )?;
     // Map `wm_check_win` so `SetInputFocus(..., wm_check_win, ts)` NEVER fails with `BadMatch`!
     conn.map_window(win)?.check()?;

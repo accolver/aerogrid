@@ -98,13 +98,21 @@ pub fn compute_payload_blake3_hex(payload: &WalPayload) -> Result<String, WalErr
 /// Rejects empty or relative `HOME` / `XDG_STATE_HOME` values and falls back to `getpwuid_r` on
 /// Unix when `HOME` is unset/empty/relative (`M2`).
 pub fn resolve_default_wal_path() -> io::Result<PathBuf> {
+    wal_path_for(false)
+}
+
+fn wal_path_for(legacy: bool) -> io::Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let home = resolve_unix_wal_home()?;
         Ok(home
             .join("Library")
             .join("Application Support")
-            .join("io.aerospace-rs")
+            .join(if legacy {
+                "io.aerospace-rs"
+            } else {
+                "io.aerogrid"
+            })
             .join("recovery.json"))
     }
     #[cfg(target_os = "windows")]
@@ -118,7 +126,7 @@ pub fn resolve_default_wal_path() -> io::Result<PathBuf> {
                 )
             })?;
         Ok(PathBuf::from(local_app_data)
-            .join("AeroSpaceRS")
+            .join(if legacy { "AeroSpaceRS" } else { "AeroGrid" })
             .join("recovery.json"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -127,7 +135,9 @@ pub fn resolve_default_wal_path() -> io::Result<PathBuf> {
             Some(v) if !v.is_empty() && Path::new(&v).is_absolute() => PathBuf::from(v),
             _ => resolve_unix_wal_home()?.join(".local").join("state"),
         };
-        Ok(state_base.join("aerospace-rs").join("recovery.json"))
+        Ok(state_base
+            .join(if legacy { "aerospace-rs" } else { "aerogrid" })
+            .join("recovery.json"))
     }
 }
 
@@ -198,6 +208,21 @@ pub fn read_and_verify_wal(path: &Path) -> Result<Option<WalDocument>, WalError>
     let doc: WalDocument = serde_json::from_slice(&bytes)?;
     doc.verify()?;
     Ok(Some(doc))
+}
+
+/// The old version owns its own lock. Detect unfinished recovery without modifying its state.
+pub fn check_legacy_recovery() -> Result<(), WalError> {
+    let path = wal_path_for(true)?;
+    check_legacy_journal(&path)
+}
+
+fn check_legacy_journal(path: &Path) -> Result<(), WalError> {
+    if read_and_verify_wal(path)?.is_some_and(|doc| !doc.payload.entries.is_empty()) {
+        return Err(
+            io::Error::other(format!("pending window recovery at {}", path.display())).into(),
+        );
+    }
+    Ok(())
 }
 
 /// Safely removes `recovery.json` after clean shutdown or verified recovery (refuses symlinks,
@@ -846,6 +871,30 @@ pub(crate) mod tests {
                 taskbar_removed: false,
             }],
         }
+    }
+
+    #[test]
+    fn upgrade_requires_clean_legacy_journal_and_preserves_bytes() -> Result<(), WalError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("recovery.json");
+        check_legacy_journal(&path)?;
+        let mut payload = sample_payload(1);
+        let bytes = serde_json::to_vec(&WalDocument::seal(payload.clone())?)?;
+        for input in [b"broken".as_slice(), bytes.as_slice()] {
+            fs::write(&path, input)?;
+            assert!(check_legacy_journal(&path).is_err());
+            assert_eq!(fs::read(&path)?, input);
+        }
+        payload.entries.clear();
+        fs::write(&path, serde_json::to_vec(&WalDocument::seal(payload)?)?)?;
+        check_legacy_journal(&path)?;
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&path, &link)?;
+            assert!(check_legacy_journal(&link).is_err());
+        }
+        Ok(())
     }
 
     #[test]

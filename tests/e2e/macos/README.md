@@ -14,9 +14,9 @@ scenario needs an Accessibility-authorized Aqua session.
    the layout. The daemon manages all eligible windows even with isolated IPC.
    Install Python 3, Rust and Xcode Command Line Tools.
 2. **Accessibility Permission (TCC):**
-   - Stage the bundle once (`cargo xtask bundle-macos`), then grant Accessibility trust to `AeroSpaceRS.app` in **System Settings → Privacy & Security → Accessibility**.
+   - Stage the bundle once (`cargo xtask bundle-macos`), then grant Accessibility trust to `AeroGrid.app` in **System Settings → Privacy & Security → Accessibility**.
 3. Leave that bundle in place until the test finishes. Re-signing it can
-   invalidate the Accessibility grant. Set `AEROSPACE_E2E_APP_DIR` to the
+   invalidate the Accessibility grant. Set `AEROGRID_E2E_APP_DIR` to the
    containing directory if using an already signed build.
 
 ## Running
@@ -81,8 +81,8 @@ and test a browser download on a clean account with Gatekeeper enabled.
 On a macOS release host with Developer ID certificate and `xcrun notarytool store-credentials` keychain profile configured:
 
 ```bash
-cargo build --locked --release --target aarch64-apple-darwin --bin aerospaced --bin aerospaced-watchdog --bin aerospace
-cargo build --locked --release --target x86_64-apple-darwin  --bin aerospaced --bin aerospaced-watchdog --bin aerospace
+cargo build --locked --release --target aarch64-apple-darwin --bin aerogrid-daemon --bin aerogrid-watchdog --bin aerogrid
+cargo build --locked --release --target x86_64-apple-darwin  --bin aerogrid-daemon --bin aerogrid-watchdog --bin aerogrid
 
 cargo xtask bundle-macos \
   --release \
@@ -334,7 +334,7 @@ unrelated windows. From the repo root use a new short work path.
 ```sh
 work=$(mktemp -d)
 AEROGRID_DISPOSABLE_AQUA=1 python3 -Bu tests/e2e/macos/titlebar.py "$work" \
-  "$stage/AeroSpaceRS.app/Contents/MacOS" \
+  "$stage/AeroGrid.app/Contents/MacOS" \
   "$stage/AeroGridFixture.app/Contents/MacOS/AeroGridFixture"
 ```
 

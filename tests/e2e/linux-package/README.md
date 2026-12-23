@@ -51,8 +51,15 @@ commits, no tags. The candidate builds above do not invoke the release gate.
 
 ## Local Debian lifecycle
 
+The harness expects both builds to use the same executable and bridge names.
+For current builds, set `BASELINE` to an earlier **post-rename** commit that
+differs in both bridge implementations. For the historical comparison against
+`33406f5`, run the [v0.2.0 instructions and harness](https://github.com/accolver/aerogrid/blob/v0.2.0/tests/e2e/linux-package/README.md)
+from that tag in a separate checkout. For migration across the rename see
+[INSTALL.md](../../../INSTALL.md).
+
 Run from the repository root on Debian as a **non-root** user. Requires the
-Rust workspace toolchain, Git history including `33406f5`, make, Python 3,
+Rust workspace toolchain, Git history including the chosen baseline, make, Python 3,
 dpkg-dev, binutils, Xvfb and dbus-daemon. Use trusted source trees only:
 the binaries execute as your user, not in a chroot.
 
@@ -62,7 +69,7 @@ unset CARGO_TARGET_DIR
 mkdir -p target
 baseline=$(mktemp -d "$PWD/target/baseline.XXXXXXXX")
 trap 'rm -rf -- "$baseline"' EXIT
-git archive 33406f5409b117104cee1cfff56dc705327899c7 | tar -x -C "$baseline"
+git archive "${BASELINE:?select a post-rename baseline}" | tar -x -C "$baseline"
 make -C "$baseline" -f packaging/linux/debian/rules override_dh_auto_build
 make -f packaging/linux/debian/rules override_dh_auto_build
 python3 tests/e2e/linux-package/lifecycle.py "$baseline"
@@ -96,13 +103,13 @@ unset CARGO_TARGET_DIR
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 i=0
-for rev in 66e5a0bba9276a8cd951abc14d19f3b0fbac2e42 35586c91abc8c43335c6b0a0d7a36421c39b969d; do
+for rev in "${BASELINE:?select a post-rename baseline}" "$(git rev-parse HEAD)"; do
     i=$((i+1))
     src=$work/$i
     mkdir "$src"
     git archive "$rev" | tar -x -C "$src"
     cp -r "$src/packaging/linux/debian" "$src/"
-    sed -i "1s/0.5.0-1/0.5.0-1~local$i+git${rev:0:7}/" "$src/debian/changelog"
+    sed -i "1s/([^)]*)/(0.2.0-1~local$i+git$(git rev-parse --short "$rev"))/" "$src/debian/changelog"
     (cd "$src" && dpkg-buildpackage -us -uc -b)
 done
 python3 -B tests/e2e/linux-package/lifecycle.py --deb-pair "$work"/aerogrid_*_amd64.deb
@@ -134,16 +141,16 @@ repository revisions, not historical releases, apt resolution or live login.
 
 For each Wayland upgrade or rollback:
 
-1. Save your work. Logging out closes your Wayland clients. Stop `aerospaced`
+1. Save your work. Logging out closes your Wayland clients. Stop `aerogrid-daemon`
    normally and confirm hidden windows have returned. If you configured
    automatic startup, pause it until the bridge is ready.
 2. Disable the AeroGrid extension in GNOME or the KWin script in Plasma,
    then change the package version.
-3. As the desktop user, run `aerospace install-bridge gnome` or
-   `aerospace install-bridge kde` with the **newly installed** CLI. A copy
+3. As the desktop user, run `aerogrid install-bridge gnome` or
+   `aerogrid install-bridge kde` with the **newly installed** CLI. A copy
    in `$XDG_DATA_HOME` (normally `~/.local/share`) can shadow `/usr/share`.
 4. Log out and start a fresh Wayland session. Enable the bridge, start
-   `aerospaced` and restore your previous startup preference.
+   `aerogrid-daemon` and restore your previous startup preference.
 
 An in-session toggle can leave old code running. In [private upgrade and
 rollback tests](https://github.com/accolver/aerogrid/issues/34#issuecomment-7885722848),
@@ -151,9 +158,9 @@ GNOME 48.7 retained its extension object and KWin 6.3.6 retained the original
 compiled QML even though the installed files matched and focus worked.
 Fresh compositor sessions loaded the requested revisions.
 
-- `dpkg` does not own `~/.aerospace.toml` or the per-user bridge directories
-  `gnome-shell/extensions/aerospace-rs@aerospace-rs.io` and
-  `kwin/scripts/aerospace-rs`. Purging the package leaves them in place.
+- `dpkg` does not own `~/.aerogrid.toml` or the per-user bridge directories
+  `gnome-shell/extensions/aerogrid@aerogrid.io` and
+  `kwin/scripts/aerogrid`. Purging the package leaves them in place.
   For full removal disable the bridges in the corresponding desktop and
   remove only those user copies after saving local edits.
 

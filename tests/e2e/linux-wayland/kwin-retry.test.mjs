@@ -164,7 +164,7 @@ const scope = `_k_session:${'a'.repeat(32)}`;
 const orphanA = `${scope}:1.43:mode-main-id-1`;
 const orphanB = `${scope}:1.43:mode-main-id-2`;
 const replacement = `${scope}:1.44:mode-main-id-1`;
-const cleanupReplies = [['/component/aerospace_rs'], [[orphanA, orphanB]], [false], [true], [true]];
+const cleanupReplies = [['/component/aerogrid'], [[orphanA, orphanB]], [false], [true], [true]];
 
 function cleanupFixture() {
     const {root, context, pollCall} = fixture();
@@ -213,7 +213,7 @@ test('KWin delayed component reply survives failed snapshot polls before action 
     root.startKGlobalAccelCleanup();
     failedPoll();
     failedPoll();
-    reply(['/component/aerospace_rs']);
+    reply(['/component/aerogrid']);
     assert.deepEqual(calls.map(([id]) => id), ['cleanupGetCompCall', 'cleanupNamesCall']);
 });
 
@@ -228,9 +228,9 @@ test('KWin delayed shortcut cleanup survives repeated failed reconnect snapshots
         assert.equal(calls.length, Math.min(i + 2, 5), 'failed polls cannot retire cleanup');
     }
     assert.deepEqual(calls, [
-        ['cleanupGetCompCall', 'aerospace-rs'], ['cleanupNamesCall', 'default'],
-        ['cleanupOwnerCall', ':1.43'], ['cleanupUnregCall', 'aerospace-rs', orphanA],
-        ['cleanupUnregCall', 'aerospace-rs', orphanB],
+        ['cleanupGetCompCall', 'aerogrid'], ['cleanupNamesCall', 'default'],
+        ['cleanupOwnerCall', ':1.43'], ['cleanupUnregCall', 'aerogrid', orphanA],
+        ['cleanupUnregCall', 'aerogrid', orphanB],
     ]);
     assert.equal(root.cleanupRun, null);
 });
@@ -273,7 +273,7 @@ test('KWin reconnect then disconnect drains the original callback before a fresh
             assert.equal(calls.length, stage + 1);
             reply(replies[stage], signal);
             assert.equal(calls.length, stage + 2, 'drain starts only the queued fresh cleanup');
-            assert.deepEqual(calls[stage + 1], ['cleanupGetCompCall', 'aerospace-rs']);
+            assert.deepEqual(calls[stage + 1], ['cleanupGetCompCall', 'aerogrid']);
         }
     }
 });
@@ -319,7 +319,7 @@ test('KWin only unregisters known dead owners, even after a lost replacement pol
         reply([false]);
         reply([true]);
         assert.deepEqual(calls.slice(2), [['cleanupOwnerCall', ':1.44'], ['cleanupOwnerCall', ':1.43'],
-            ['cleanupUnregCall', 'aerospace-rs', orphanA]]);
+            ['cleanupUnregCall', 'aerogrid', orphanA]]);
         assert.equal(retry.running, true, 'retry independent of window recovery budget');
         root.startPoll();
         retry.fire();
@@ -328,7 +328,7 @@ test('KWin only unregisters known dead owners, even after a lost replacement pol
         reply(cleanupReplies[0]);
         reply([[replacement]]);
         reply([false]);
-        assert.deepEqual(calls.at(-1), ['cleanupUnregCall', 'aerospace-rs', replacement]);
+        assert.deepEqual(calls.at(-1), ['cleanupUnregCall', 'aerogrid', replacement]);
     }
 });
 
@@ -342,7 +342,7 @@ test('KWin releases dead-owner actions for empty and multiline mode names', () =
     assert.deepEqual(calls.at(-1), ['cleanupOwnerCall', ':1.43']);
     reply([false]);
     for (const name of names) {
-        assert.deepEqual(calls.at(-1), ['cleanupUnregCall', 'aerospace-rs', name]);
+        assert.deepEqual(calls.at(-1), ['cleanupUnregCall', 'aerogrid', name]);
         reply([true]);
     }
     assert.equal(calls.length, names.length + 3);
@@ -361,7 +361,7 @@ test('KWin discovers late orphans after an empty pass and cannot target a reused
     reply([[orphanA]]);
     reply([false]);
     const newAction = orphanA.replace('a'.repeat(32), 'b'.repeat(32));
-    assert.deepEqual(calls.at(-1), ['cleanupUnregCall', 'aerospace-rs', orphanA]);
+    assert.deepEqual(calls.at(-1), ['cleanupUnregCall', 'aerogrid', orphanA]);
     assert.ok(!calls.flat().includes(newAction));
 });
 

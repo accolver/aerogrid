@@ -46,7 +46,7 @@ Item {
     property var preModalWindow: null
     property var modalOverlayWindow: null
     property double pendingModalToken: 0
-    readonly property string modalOverlayTitle: "__aerospace_rs_modal_overlay__"
+    readonly property string modalOverlayTitle: "__aerogrid_modal_overlay__"
 
     // Serialized orphan-only KGlobalAccel cleanup state (`R1-C2`, `R1-M6`)
     property var cleanupRun: null
@@ -57,9 +57,9 @@ Item {
 
     KWin.DBusCall {
         id: pollCall
-        service: "org.aerospace_rs.KWinBridge"
-        path: "/org/aerospace_rs/KWinBridge"
-        dbusInterface: "org.aerospace_rs.KWinBridge"
+        service: "org.aerogrid.KWinBridge"
+        path: "/org/aerogrid/KWinBridge"
+        dbusInterface: "org.aerogrid.KWinBridge"
         method: "PollCommands"
 
         onFinished: (replyArgs) => {
@@ -107,9 +107,9 @@ Item {
 
     KWin.DBusCall {
         id: pushCall
-        service: "org.aerospace_rs.KWinBridge"
-        path: "/org/aerospace_rs/KWinBridge"
-        dbusInterface: "org.aerospace_rs.KWinBridge"
+        service: "org.aerogrid.KWinBridge"
+        path: "/org/aerogrid/KWinBridge"
+        dbusInterface: "org.aerogrid.KWinBridge"
         method: "PushEventBatch"
 
         onFinished: (replyArgs) => {
@@ -595,7 +595,7 @@ Item {
             resizeable: Boolean(win.resizeable),
             full_screen: Boolean(win.fullScreen),
             minimized: Boolean(win.minimized),
-            hidden_by_aerospace: Boolean(root.hiddenSavedFlags[id]),
+            hidden_by_aerogrid: Boolean(root.hiddenSavedFlags[id]),
             is_xwayland: isXwayland,
             activities: activities,
             current_activity: curAct,
@@ -1076,7 +1076,7 @@ Item {
         if (root.pollInFlight) return;
         run.pending = true;
         if (run.step === "component") {
-            cleanupGetCompCall.arguments = ["aerospace-rs"];
+            cleanupGetCompCall.arguments = ["aerogrid"];
             cleanupGetCompCall.call();
         } else if (run.step === "names") {
             cleanupNamesCall.path = run.path;
@@ -1084,7 +1084,7 @@ Item {
             cleanupNamesCall.call();
         } else if (run.names.length) {
             run.step = "unregister";
-            cleanupUnregCall.arguments = ["aerospace-rs", run.names.shift()];
+            cleanupUnregCall.arguments = ["aerogrid", run.names.shift()];
             cleanupUnregCall.call();
         } else {
             run.step = "owner";

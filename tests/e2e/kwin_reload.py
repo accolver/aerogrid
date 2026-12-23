@@ -61,7 +61,7 @@ def script_toggle(work, wait, children):
 
     def loaded():
         result = call("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.isScriptLoaded",
-                      "aerospace-rs")
+                      "aerogrid")
         return {"(true,)": True, "(false,)": False}[result]
 
     def toggle(enabled):
@@ -70,7 +70,7 @@ def script_toggle(work, wait, children):
         if owner != f"(uint32 {int(os.environ['AEROGRID_SHELL_PID'])},)":
             raise RuntimeError("KWin bus owner is not the private compositor")
         settings = config.read_text()
-        key = "aerospace-rsEnabled="
+        key = "aerogridEnabled="
         old = key + str(not enabled).lower()
         if settings.splitlines().count(old) != 1 or loaded() == enabled:
             raise RuntimeError("unexpected KWin script state")

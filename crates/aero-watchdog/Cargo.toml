@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [[bin]]
-name = "aerospaced-watchdog"
+name = "aerogrid-watchdog"
 path = "src/main.rs"
 
 [target.'cfg(unix)'.dependencies]

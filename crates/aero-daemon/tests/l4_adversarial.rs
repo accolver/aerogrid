@@ -9648,7 +9648,7 @@ async fn reload_config_routes_parse_errors_to_stdout_and_warnings_to_stderr() {
     let Ok(tmp) = tempfile::tempdir() else {
         panic!("tempdir failed");
     };
-    let cfg_path = tmp.path().join("aerospace.toml");
+    let cfg_path = tmp.path().join("aerogrid.toml");
     // Unknown key produces an upstream error (stdout); `config-version = 1` produces a warning (stderr).
     let broken_toml = "config-version = 1\nunknown-bogus-key = 123\n";
     assert!(std::fs::write(&cfg_path, broken_toml).is_ok());
@@ -9880,7 +9880,7 @@ async fn config_watcher_drop_exits_cleanly() {
     let Ok(tmp) = tempfile::tempdir() else {
         panic!("tempdir failed");
     };
-    let cfg_path = tmp.path().join("aerospace.toml");
+    let cfg_path = tmp.path().join("aerogrid.toml");
     assert!(std::fs::write(&cfg_path, "config-version = 2\n").is_ok());
     let Ok(handle) = spawn_config_watcher(&cfg_path, std::time::Duration::from_millis(50), || {})
     else {
@@ -10079,7 +10079,7 @@ async fn runtime_reload_config_dynamically_starts_and_stops_auto_reload_watcher(
     };
     let sock_path = tmp.path().join("run").join("s.sock");
     let wal_path = tmp.path().join("state").join("recovery.json");
-    let cfg_path = tmp.path().join("aerospace.toml");
+    let cfg_path = tmp.path().join("aerogrid.toml");
 
     // Start with `auto-reload-config = false`.
     let initial_toml = "config-version = 2\nauto-reload-config = false\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.service.binding]\nesc = ['reload-config', 'mode main']\n";
@@ -10147,7 +10147,7 @@ async fn runtime_reload_config_dynamically_starts_and_stops_auto_reload_watcher(
         )
     };
     let atomic_write = |content: &str, suffix: &str| {
-        let tmp_file = tmp.path().join(format!(".aerospace.toml.{suffix}"));
+        let tmp_file = tmp.path().join(format!(".aerogrid.toml.{suffix}"));
         assert!(std::fs::write(&tmp_file, content).is_ok());
         assert!(std::fs::rename(&tmp_file, &cfg_path).is_ok());
     };
@@ -10373,9 +10373,9 @@ async fn read_only_daemon_never_starts_watcher_and_symlink_retarget_recreates_wa
     assert!(std::fs::create_dir_all(&dir_a).is_ok());
     assert!(std::fs::create_dir_all(&dir_b).is_ok());
     assert!(std::fs::create_dir_all(&home).is_ok());
-    let target_a = dir_a.join("aerospace.toml");
-    let target_b = dir_b.join("aerospace.toml");
-    let link = home.join(".aerospace.toml");
+    let target_a = dir_a.join("aerogrid.toml");
+    let target_b = dir_b.join("aerogrid.toml");
+    let link = home.join(".aerogrid.toml");
     let toml_a = "config-version = 2\nauto-reload-config = true\n[mode.main.binding]\nalt-1 = 'workspace 1'\n[mode.gen_a.binding]\nesc = 'mode main'\n";
     assert!(std::fs::write(&target_a, toml_a).is_ok());
     assert!(symlink(&target_a, &link).is_ok());
@@ -10424,7 +10424,7 @@ async fn read_only_daemon_never_starts_watcher_and_symlink_retarget_recreates_wa
     let handle_ipc = Arc::new(handle.clone());
     let srv = tokio::spawn(async move { server.serve(handle_ipc, shut_rx).await });
 
-    // Atomically retarget symlink `home/.aerospace.toml` -> `gen_b/aerospace.toml` and reload!
+    // Atomically retarget symlink `home/.aerogrid.toml` -> `gen_b/aerogrid.toml` and reload!
     assert!(
         std::fs::write(
             &target_b,
@@ -10432,7 +10432,7 @@ async fn read_only_daemon_never_starts_watcher_and_symlink_retarget_recreates_wa
         )
         .is_ok()
     );
-    let tmp_link = home.join(".aerospace.toml.new");
+    let tmp_link = home.join(".aerogrid.toml.new");
     assert!(symlink(&target_b, &tmp_link).is_ok());
     assert!(std::fs::rename(&tmp_link, &link).is_ok());
     let reload = send_ipc_async(sock.clone(), vec!["reload-config".to_owned()]).await;
@@ -10444,9 +10444,9 @@ async fn read_only_daemon_never_starts_watcher_and_symlink_retarget_recreates_wa
             .contains("gen_b_v1")
     );
 
-    // Now edit `gen_b/aerospace.toml` directly (WITHOUT touching `home/.aerospace.toml`)!
+    // Now edit `gen_b/aerogrid.toml` directly (WITHOUT touching `home/.aerogrid.toml`)!
     // The recreated watcher MUST be watching `gen_b`!
-    let target_b_tmp = dir_b.join(".aerospace.toml.tmp");
+    let target_b_tmp = dir_b.join(".aerogrid.toml.tmp");
     assert!(
         std::fs::write(
             &target_b_tmp,
@@ -11551,7 +11551,7 @@ async fn exec_and_forget_workspace_change_and_after_startup_run_real_processes_a
 config-version = 2
 persistent-workspaces = ['1', '2']
 after-startup-command = ['exec-and-forget printf "%s|%s\n" "$CUSTOM_EXEC_VAR" "${{CARGO_MANIFEST_DIR:-none}}" >> "$STARTUP_OUT"']
-exec-on-workspace-change = ['/bin/sh', '-c', 'printf "%s|%s|%s\n" "$CUSTOM_EXEC_VAR" "$AEROSPACE_PREV_WORKSPACE" "$AEROSPACE_FOCUSED_WORKSPACE" >> "$WS_OUT"']
+exec-on-workspace-change = ['/bin/sh', '-c', 'printf "%s|%s|%s|%s|%s\n" "$CUSTOM_EXEC_VAR" "$AEROGRID_PREV_WORKSPACE" "$AEROGRID_FOCUSED_WORKSPACE" "$AEROSPACE_PREV_WORKSPACE" "$AEROSPACE_FOCUSED_WORKSPACE" >> "$WS_OUT"']
 
 [exec]
 inherit-env-vars = false
@@ -11644,7 +11644,7 @@ alt-r = 'exec-and-forget printf pwn > "$RO_OUT"'
         "aerogrid-ok|none\n"
     );
 
-    // 2. Switching workspace fires `exec-on-workspace-change` with resolved_env + AEROSPACE_* vars.
+    // 2. Switching workspace fires `exec-on-workspace-change` with resolved_env + AEROGRID_* vars.
     let ws_ans = aero_ipc::server::IpcServiceHandler::handle_rpc(
         &handle,
         ClientRequest::new(
@@ -11658,7 +11658,7 @@ alt-r = 'exec-and-forget printf pwn > "$RO_OUT"'
     )
     .await;
     assert_eq!(ws_ans.exit_code, 0);
-    assert_eq!(wait_for_file(ws_out.clone()).await, "aerogrid-ok|1|2\n");
+    assert_eq!(wait_for_file(ws_out.clone()).await, "aerogrid-ok|1|2|1|2\n");
 
     // 2b. `enable off` MUST suppress `exec-on-workspace-change` (`M5`).
     let off_ans = aero_ipc::server::IpcServiceHandler::handle_rpc(
@@ -11689,7 +11689,7 @@ alt-r = 'exec-and-forget printf pwn > "$RO_OUT"'
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         std::fs::read_to_string(&ws_out).unwrap_or_default(),
-        "aerogrid-ok|1|2\n",
+        "aerogrid-ok|1|2|1|2\n",
         "enable off MUST block exec-on-workspace-change (`M5`)"
     );
     let on_ans = aero_ipc::server::IpcServiceHandler::handle_rpc(
@@ -14602,18 +14602,18 @@ persistent-workspaces = ['1', '2', '3']
     );
     let _ = backend.dispatches();
 
-    // `H3`: Stale `AEROSPACE_WINDOW_ID` on `close` MUST fail (exit 2) and MUST NOT close W1!
+    // `H3`: Stale `AEROGRID_WINDOW_ID` on `close` MUST fail (exit 2) and MUST NOT close W1!
     let stale_close = run(3, &["close"], Some(999_999), None, &mut brain, &clock);
     assert_eq!(
         stale_close.exit_code, 2,
-        "stale AEROSPACE_WINDOW_ID must fail cleanly"
+        "stale AEROGRID_WINDOW_ID must fail cleanly"
     );
     assert!(
         backend
             .dispatches()
             .into_iter()
             .all(|d| !matches!(d, MockDispatch::CloseWindow { .. })),
-        "stale AEROSPACE_WINDOW_ID MUST NOT dispatch CloseWindow on global_focus (`H3`)"
+        "stale AEROGRID_WINDOW_ID MUST NOT dispatch CloseWindow on global_focus (`H3`)"
     );
 
     // `H4`: `layout --workspace 2 v_tiles` MUST mutate workspace 2 and leave workspace 1 untouched!
@@ -14655,8 +14655,8 @@ persistent-workspaces = ['1', '2', '3']
         "workspace 2 orientation must update to Vertical (`H4`)"
     );
 
-    // `H4`: `test %{workspace} = 2` and `echo -- %{workspace}` under anchored `AEROSPACE_WINDOW_ID=wid2`
-    // and under `AEROSPACE_WORKSPACE=2` MUST resolve Workspace 2, not global_focus Workspace 1!
+    // `H4`: `test %{workspace} = 2` and `echo -- %{workspace}` under anchored `AEROGRID_WINDOW_ID=wid2`
+    // and under `AEROGRID_WORKSPACE=2` MUST resolve Workspace 2, not global_focus Workspace 1!
     let test_by_win = run(
         5,
         &["test", "%{workspace}", "=", "2"],
@@ -14667,7 +14667,7 @@ persistent-workspaces = ['1', '2', '3']
     );
     assert_eq!(
         test_by_win.exit_code, 0,
-        "test with AEROSPACE_WINDOW_ID=wid2 must see workspace 2"
+        "test with AEROGRID_WINDOW_ID=wid2 must see workspace 2"
     );
     let echo_by_ws = run(
         6,
@@ -14681,7 +14681,7 @@ persistent-workspaces = ['1', '2', '3']
     assert_eq!(
         echo_by_ws.stdout.trim(),
         "2",
-        "echo with AEROSPACE_WORKSPACE=2 must print 2 (`H4`)"
+        "echo with AEROGRID_WORKSPACE=2 must print 2 (`H4`)"
     );
 
     // `M5`: `eval "echo -- 9 8 | workspace next"` without `--stdin` MUST ignore stdin and advance
@@ -16232,7 +16232,7 @@ fn l4_wayland_bg_set_bindings_error_falls_back_to_main_and_preserves_login_item_
         PlanCoordinatorConfig::default(),
     ));
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-    let cfg_path = tmp.path().join("aerospace.toml");
+    let cfg_path = tmp.path().join("aerogrid.toml");
     let toml_text = r"
 config-version = 2
 [mode.main.binding]

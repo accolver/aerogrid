@@ -331,7 +331,7 @@ impl StatusNotifierItemIface {
 
     #[zbus(property)]
     fn id(&self) -> &'static str {
-        "aerospace-rs"
+        "aerogrid"
     }
 
     #[zbus(property)]
@@ -493,7 +493,10 @@ fn build_menu_entries(guard: &mut SharedTrayData) -> Vec<(i32, HashMap<String, O
             if mode != "main" {
                 items.push((
                     MENU_ID_EXIT_MODE,
-                    make_menu_item_props(&format!("Exit '{mode}' mode -> main"), !guard.state.read_only),
+                    make_menu_item_props(
+                        &format!("Exit '{mode}' mode -> main"),
+                        !guard.state.read_only,
+                    ),
                 ));
                 items.push((MENU_ID_SEP_MODE, make_separator_props()));
             }

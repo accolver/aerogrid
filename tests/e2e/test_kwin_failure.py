@@ -189,7 +189,7 @@ esac
                 timeout=5, capture_output=True, text=True,
                 env=dict(XDG_CURRENT_DESKTOP="KDE", XDG_CONFIG_HOME=root + "/config",
                          GSETTINGS_BACKEND="keyfile", WAYLAND_DISPLAY="aerogrid-test",
-                         AEROSPACE_SOCKET=root + "/s.sock", AEROGRID_BUDGETS="loaded"))
+                         AEROGRID_SOCKET=root + "/s.sock", AEROGRID_BUDGETS="loaded"))
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Budget checkpoints capture unavailable: IsADirectoryError", result.stderr)
             self.assertIn("missing-fixture", result.stderr.splitlines()[-1])
@@ -303,7 +303,7 @@ esac
             self.assertTrue(window["minimized"])
             self.assertEqual(window["flags"], [True] * 3)
         self.assertEqual(report["scripts_after_failure"],
-                         {"ag-observer": "unavailable", "aerospace-rs": "unavailable"})
+                         {"ag-observer": "unavailable", "aerogrid": "unavailable"})
 
     def test_completed_reload_does_not_probe_scripts_on_later_failures(self):
         save_kwin_failure(self.work, self.work / "missing-cli", 193, 42,

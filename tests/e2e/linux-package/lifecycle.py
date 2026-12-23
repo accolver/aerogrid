@@ -16,19 +16,19 @@ from contextlib import contextmanager
 
 CURRENT = Path(__file__).resolve().parents[3]
 BRIDGES = {
-    Path("gnome-shell/extensions/aerospace-rs@aerospace-rs.io") / name:
+    Path("gnome-shell/extensions/aerogrid@aerogrid.io") / name:
     Path("bridges/gnome-shell") / name
     for name in ("metadata.json", "extension.js", "compat.js", "protocol.js")
 }
 BRIDGES.update({
-    Path("kwin/scripts/aerospace-rs") / name: Path("bridges/kwin-plasma6") / name
+    Path("kwin/scripts/aerogrid") / name: Path("bridges/kwin-plasma6") / name
     for name in ("metadata.json", "contents/ui/main.qml")
 })
 PAYLOAD = {
-    Path("bin/aerospace"): Path("target/release/aerospace"),
-    Path("bin/aerospaced"): Path("target/release/aerospaced"),
-    Path("lib/systemd/user/aerospace-rs.service"): Path("packaging/linux/aerospace-rs.service"),
-    Path("share/xsessions/aerospace.desktop"): Path("packaging/linux/aerospace.desktop"),
+    Path("bin/aerogrid"): Path("target/release/aerogrid"),
+    Path("bin/aerogrid-daemon"): Path("target/release/aerogrid-daemon"),
+    Path("lib/systemd/user/aerogrid.service"): Path("packaging/linux/aerogrid.service"),
+    Path("share/xsessions/aerogrid.desktop"): Path("packaging/linux/aerogrid.desktop"),
     **{Path("share") / name: src for name, src in BRIDGES.items()},
 }
 CONFIG = b"""config-version = 2
@@ -66,8 +66,8 @@ def package(source, work, version):
     run("make", "-f", "debian/rules", "override_dh_auto_install", cwd=build)
     stage = build / "debian/aerogrid"
     (stage / "DEBIAN").mkdir()
-    run("dpkg-shlibdeps", "debian/aerogrid/usr/bin/aerospace",
-        "debian/aerogrid/usr/bin/aerospaced", cwd=build)
+    run("dpkg-shlibdeps", "debian/aerogrid/usr/bin/aerogrid",
+        "debian/aerogrid/usr/bin/aerogrid-daemon", cwd=build)
     run("dpkg-gencontrol", "-Pdebian/aerogrid", "-Vmisc:Depends=", cwd=build)
     deb = build / "aerogrid.deb"
     run("dpkg-deb", "--root-owner-group", "-Zgzip", "--build", stage, deb)
@@ -119,15 +119,15 @@ def xauthority(path):
 
 
 def session(usr, home, source):
-    cli = usr / "bin/aerospace"
+    cli = usr / "bin/aerogrid"
     print(run(cli, "--version"), flush=True)
     for _ in range(2):
         for target in ("gnome", "kde"):
             run(cli, "install-bridge", target)
         verify_bridges(home, source)
 
-    with process(usr / "bin/aerospaced", "--backend", "x11",
-                 "--socket", os.environ["AEROSPACE_SOCKET"]) as daemon:
+    with process(usr / "bin/aerogrid-daemon", "--backend", "x11",
+                 "--socket", os.environ["AEROGRID_SOCKET"]) as daemon:
         deadline = time.monotonic() + 10
         while True:
             check(daemon.poll() is None, "daemon exited before IPC readiness")
@@ -136,14 +136,14 @@ def session(usr, home, source):
             if result.returncode == 0:
                 break
             check(time.monotonic() < deadline, result.stderr)
-        check(result.stdout.strip() == str(home / ".aerospace.toml"), result.stdout)
+        check(result.stdout.strip() == str(home / ".aerogrid.toml"), result.stdout)
         run(cli, "reload-config")
         for mode, key, expected in (("main", "cmd-h", "main"),
                                     ("main", "alt-shift-s", "service"),
                                     ("service", "esc", "main")):
             run(cli, "trigger-binding", "--mode", mode, key)
             check(run(cli, "list-modes", "--current") == expected, key)
-    with Path(os.environ["AEROSPACE_SOCKET"]).with_name("s.lock").open() as lock:
+    with Path(os.environ["AEROGRID_SOCKET"]).with_name("s.lock").open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
@@ -151,8 +151,8 @@ def verify_bridges(home, source):
     data = home / ".local/share"
     installed = {
         path.relative_to(data)
-        for tree in ("gnome-shell/extensions/aerospace-rs@aerospace-rs.io",
-                     "kwin/scripts/aerospace-rs")
+        for tree in ("gnome-shell/extensions/aerogrid@aerogrid.io",
+                     "kwin/scripts/aerogrid")
         for path in (data / tree).rglob("*")
         if path.is_symlink() or not path.is_dir()
     }
@@ -235,7 +235,7 @@ def lifecycle(work, old, debs=()):
     os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", HOME=str(home),
                       XDG_RUNTIME_DIR=str(runtime), XDG_STATE_HOME=str(home / ".local/state"),
                       DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/no-system-bus",
-                      AEROSPACE_SOCKET=str(runtime / "s.sock"), LC_ALL="C", TMPDIR=str(work))
+                      AEROGRID_SOCKET=str(runtime / "s.sock"), LC_ALL="C", TMPDIR=str(work))
     if debs:
         prepare(root)
         dpkg = [proot, "-0", "-r", root, "-b", "/dev/null", "-w", "/", "/usr/bin/dpkg"]
@@ -249,14 +249,14 @@ def lifecycle(work, old, debs=()):
             check((old / src).read_bytes() != (current / src).read_bytes(), src)
     before, after = versions
     initial = set(usr.rglob("*"))
-    state = root / "var/lib/systemd/deb-systemd-user-helper-enabled/aerospace-rs.service.dsh-also"
-    link = root / "etc/systemd/user/graphical-session.target.wants/aerospace-rs.service"
+    state = root / "var/lib/systemd/deb-systemd-user-helper-enabled/aerogrid.service.dsh-also"
+    link = root / "etc/systemd/user/graphical-session.target.wants/aerogrid.service"
     expected_state = f"/{link.relative_to(root)}\n"
 
     def remove(profile, previous):
         transaction(dpkg, "--remove", "aerogrid")
         check(not any(p.is_file() or p.is_symlink() for p in set(usr.rglob("*")) - initial), usr)
-        check((profile / ".aerospace.toml").read_bytes() == CONFIG, profile)
+        check((profile / ".aerogrid.toml").read_bytes() == CONFIG, profile)
         verify_bridges(profile, previous)
         if debs:
             check(run(*query, "aerogrid") == f"deinstall ok config-files {before}", before)
@@ -278,8 +278,8 @@ def lifecycle(work, old, debs=()):
         for profile, sequence, action in cases:
             profile.mkdir(mode=0o700, exist_ok=True)
             os.environ.update(HOME=str(profile), XDG_STATE_HOME=str(profile / ".local/state"),
-                              AEROSPACE_SOCKET=str(runtime / profile.name / "s.sock"))
-            config = profile / ".aerospace.toml"
+                              AEROGRID_SOCKET=str(runtime / profile.name / "s.sock"))
+            config = profile / ".aerogrid.toml"
             config.write_bytes(CONFIG)
             previous = None
             for version in sequence:
@@ -319,12 +319,12 @@ def verify_payload(usr, source):
         mode = 0o755 if name.parts[0] == "bin" else 0o644
         check(path.lstat().st_mode == 0o100000 | mode, path)
         check(path.read_bytes() == (source / src).read_bytes(), path)
-    links = run("readelf", "-d", usr / "bin/aerospaced")
+    links = run("readelf", "-d", usr / "bin/aerogrid-daemon")
     check("libxcb" not in links and "libxkbcommon" not in links, links)
-    unit = (usr / "lib/systemd/user/aerospace-rs.service").read_text().splitlines()
-    desktop = (usr / "share/xsessions/aerospace.desktop").read_text().splitlines()
-    check("ExecStart=/usr/bin/aerospaced" in unit, unit)
-    check("Exec=aerospaced --backend x11" in desktop, desktop)
+    unit = (usr / "lib/systemd/user/aerogrid.service").read_text().splitlines()
+    desktop = (usr / "share/xsessions/aerogrid.desktop").read_text().splitlines()
+    check("ExecStart=/usr/bin/aerogrid-daemon" in unit, unit)
+    check("Exec=aerogrid-daemon --backend x11" in desktop, desktop)
 
 
 def interrupt(signum, _frame):

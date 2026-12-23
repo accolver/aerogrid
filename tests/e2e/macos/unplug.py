@@ -148,7 +148,7 @@ def run(s):
         (s.work / "minimized.json").write_bytes(s.wal.read_bytes())
 
     def crash(parked, screens):
-        subprocess.run(["pgrep", "-P", str(daemon.pid), "-f", "/aerospaced-watchdog"],
+        subprocess.run(["pgrep", "-P", str(daemon.pid), "-f", "/aerogrid-watchdog"],
                        check=True, timeout=2)
         foreground()
         require(daemon.peer() == daemon.pid and read_topology() == screens
@@ -159,7 +159,7 @@ def run(s):
 
     def wait_for_exit():
         wait("recovery exited", lambda: subprocess.run(
-            ["pgrep", "-u", str(os.getuid()), "-ix", "AeroSpaceRS|aerospaced-watchdog"],
+            ["pgrep", "-u", str(os.getuid()), "-ix", "AeroGridDaemon|aerogrid-watchdog"],
             stdout=subprocess.DEVNULL, timeout=2).returncode == 1, s.children, 12)
 
     if fitted and os.environ.get("AEROGRID_CONNECTED_CRASH") == "1":

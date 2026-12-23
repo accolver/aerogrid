@@ -11,7 +11,7 @@ name = "aero_daemon"
 path = "src/lib.rs"
 
 [[bin]]
-name = "aerospaced"
+name = "aerogrid-daemon"
 path = "src/main.rs"
 
 [[example]]

@@ -225,7 +225,7 @@ impl Desktop {
             "config-version = 2\n[mode.main.binding]\nalt-2 = 'workspace 2'\n",
         )
         .unwrap();
-        let daemon = Command::new(env!("CARGO_BIN_EXE_aerospaced"))
+        let daemon = Command::new(env!("CARGO_BIN_EXE_aerogrid-daemon"))
             .env("DBUS_SESSION_BUS_ADDRESS", session)
             .env("DBUS_SYSTEM_BUS_ADDRESS", system)
             .arg("--no-watchdog")

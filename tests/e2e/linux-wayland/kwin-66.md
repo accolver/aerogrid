@@ -41,15 +41,15 @@ From the repository root on Linux x86-64 with Docker:
 
 ```bash
 set -eu
-cargo build --locked --bin aerospaced --bin aerospace
+cargo build --locked --bin aerogrid-daemon --bin aerogrid
 docker build -t aerogrid-kwin-66 - < tests/e2e/linux-wayland/Containerfile.kwin-66
 for mode in 0 1; do
     docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
         --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
         -e AEROGRID_KWIN_EXISTING="$mode" \
         -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
-        -v "$PWD/target/debug/aerospaced:/workspace/target/debug/aerospaced:ro" \
-        -v "$PWD/target/debug/aerospace:/workspace/target/debug/aerospace:ro" \
+        -v "$PWD/target/debug/aerogrid-daemon:/workspace/target/debug/aerogrid-daemon:ro" \
+        -v "$PWD/target/debug/aerogrid:/workspace/target/debug/aerogrid:ro" \
         aerogrid-kwin-66
 done
 ```

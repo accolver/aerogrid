@@ -276,59 +276,59 @@ impl CmdKind {
     /// Concise single-line usage help text returned for `<subcommand> --help` (exit `0`).
     pub const fn help_text(self) -> &'static str {
         match self {
-            Self::BalanceSizes => "USAGE: aerospace balance-sizes [--workspace <workspace>]",
+            Self::BalanceSizes => "USAGE: aerogrid balance-sizes [--workspace <workspace>]",
             Self::Close => {
-                "USAGE: aerospace close [--quit-if-last-window] [--window-id <window-id>]"
+                "USAGE: aerogrid close [--quit-if-last-window] [--window-id <window-id>]"
             }
             Self::CloseAllWindowsButCurrent => {
-                "USAGE: aerospace close-all-windows-but-current [--quit-if-last-window]"
+                "USAGE: aerogrid close-all-windows-but-current [--quit-if-last-window]"
             }
             Self::Config => {
-                "USAGE: aerospace config (--get <name> [--json] [--keys] | --major-keys | --all-keys | --config-path)"
+                "USAGE: aerogrid config (--get <name> [--json] [--keys] | --major-keys | --all-keys | --config-path)"
             }
-            Self::DebugWindows => "USAGE: aerospace debug-windows [--window-id <window-id>]",
+            Self::DebugWindows => "USAGE: aerogrid debug-windows [--window-id <window-id>]",
             Self::Echo => {
-                "USAGE: aerospace echo [--stderr] [--window-id <window-id>] -- <string>..."
+                "USAGE: aerogrid echo [--stderr] [--window-id <window-id>] -- <string>..."
             }
-            Self::Enable => "USAGE: aerospace enable [--fail-if-noop] (on|off|toggle)",
-            Self::Eval => "USAGE: aerospace eval [--stdin] [--] <aerospace-shell-expr>",
+            Self::Enable => "USAGE: aerogrid enable [--fail-if-noop] (on|off|toggle)",
+            Self::Eval => "USAGE: aerogrid eval [--stdin] [--] <aerogrid-shell-expr>",
             Self::ExecAndForget => "USAGE: exec-and-forget <shell-command> (config-only)",
-            Self::False => "USAGE: aerospace false",
+            Self::False => "USAGE: aerogrid false",
             Self::FlattenWorkspaceTree => {
-                "USAGE: aerospace flatten-workspace-tree [--workspace <workspace>]"
+                "USAGE: aerogrid flatten-workspace-tree [--workspace <workspace>]"
             }
             Self::Focus => {
-                "USAGE: aerospace focus [--ignore-floating] [--boundaries <boundary>] [--boundaries-action <action>] [--wrap-around] [--fail-if-fullscreen] [--fail-if-macos-native-fullscreen] (left|down|up|right|dfs-next|dfs-prev | --window-id <id> | --dfs-index <index>)"
+                "USAGE: aerogrid focus [--ignore-floating] [--boundaries <boundary>] [--boundaries-action <action>] [--wrap-around] [--fail-if-fullscreen] [--fail-if-macos-native-fullscreen] (left|down|up|right|dfs-next|dfs-prev | --window-id <id> | --dfs-index <index>)"
             }
-            Self::FocusBackAndForth => "USAGE: aerospace focus-back-and-forth",
+            Self::FocusBackAndForth => "USAGE: aerogrid focus-back-and-forth",
             Self::FocusMonitor => {
-                "USAGE: aerospace focus-monitor [--wrap-around] [--] (left|down|up|right|next|prev|<monitor-pattern>...)"
+                "USAGE: aerogrid focus-monitor [--wrap-around] [--] (left|down|up|right|next|prev|<monitor-pattern>...)"
             }
             Self::Fullscreen => {
-                "USAGE: aerospace fullscreen [--no-outer-gaps] [--fail-if-noop] [--window-id <window-id>] [on|off]"
+                "USAGE: aerogrid fullscreen [--no-outer-gaps] [--fail-if-noop] [--window-id <window-id>] [on|off]"
             }
             Self::InstallBridge => {
-                "USAGE: aerospace install-bridge [--resolve-conflicts] (gnome|kde)"
+                "USAGE: aerogrid install-bridge [--resolve-conflicts] (gnome|kde)"
             }
             Self::JoinWith => {
-                "USAGE: aerospace join-with [--window-id <window-id>] (left|down|up|right)"
+                "USAGE: aerogrid join-with [--window-id <window-id>] (left|down|up|right)"
             }
             Self::Layout => {
-                "USAGE: aerospace layout [--window-id <id> | --workspace <ws>] [--root] [--fail-if-noop] [--for-next-detected-window] <layout>..."
+                "USAGE: aerogrid layout [--window-id <id> | --workspace <ws>] [--root] [--fail-if-noop] [--for-next-detected-window] <layout>..."
             }
             Self::ListApps => {
-                "USAGE: aerospace list-apps [--macos-native-hidden [no]] [--format <fmt> | --count] [--json]"
+                "USAGE: aerogrid list-apps [--macos-native-hidden [no]] [--format <fmt> | --count] [--json]"
             }
-            Self::ListExecEnvVars => "USAGE: aerospace list-exec-env-vars",
-            Self::ListModes => "USAGE: aerospace list-modes [--current | --count] [--json]",
+            Self::ListExecEnvVars => "USAGE: aerogrid list-exec-env-vars",
+            Self::ListModes => "USAGE: aerogrid list-modes [--current | --count] [--json]",
             Self::ListMonitors => {
-                "USAGE: aerospace list-monitors [--focused [no]] [--mouse [no]] [--format <fmt> | --count] [--json]"
+                "USAGE: aerogrid list-monitors [--focused [no]] [--mouse [no]] [--format <fmt> | --count] [--json]"
             }
             Self::ListWindows => {
-                "USAGE: aerospace list-windows (--all | --focused | --monitor <m>... | --workspace <ws>...) [--pid <pid>] [--app-bundle-id|--app-id <id>] [--format <fmt> | --count] [--json]"
+                "USAGE: aerogrid list-windows (--all | --focused | --monitor <m>... | --workspace <ws>...) [--pid <pid>] [--app-bundle-id|--app-id <id>] [--format <fmt> | --count] [--json]"
             }
             Self::ListWorkspaces => {
-                "USAGE: aerospace list-workspaces (--all | --focused | --monitor <m>...) [--visible [no]] [--empty [no]] [--format <fmt> | --count] [--json]"
+                "USAGE: aerogrid list-workspaces (--all | --focused | --monitor <m>...) [--visible [no]] [--empty [no]] [--format <fmt> | --count] [--json]"
             }
             other => other.help_text_secondary(),
         }
@@ -337,62 +337,60 @@ impl CmdKind {
     const fn help_text_secondary(self) -> &'static str {
         match self {
             Self::MacosNativeFullscreen => {
-                "USAGE: aerospace macos-native-fullscreen [--fail-if-noop] [--window-id <window-id>] [on|off]"
+                "USAGE: aerogrid macos-native-fullscreen [--fail-if-noop] [--window-id <window-id>] [on|off]"
             }
             Self::MacosNativeMinimize => {
-                "USAGE: aerospace macos-native-minimize [--window-id <window-id>]"
+                "USAGE: aerogrid macos-native-minimize [--window-id <window-id>]"
             }
-            Self::Mode => "USAGE: aerospace mode [--] <binding-mode>",
+            Self::Mode => "USAGE: aerogrid mode [--] <binding-mode>",
             Self::Move => {
-                "USAGE: aerospace move [--window-id <id>] [--boundaries <boundary>] [--boundaries-action <action>] [--fail-if-fullscreen] [--fail-if-macos-native-fullscreen] (left|down|up|right)"
+                "USAGE: aerogrid move [--window-id <id>] [--boundaries <boundary>] [--boundaries-action <action>] [--fail-if-fullscreen] [--fail-if-macos-native-fullscreen] (left|down|up|right)"
             }
             Self::MoveMouse => {
-                "USAGE: aerospace move-mouse [--fail-if-noop] (monitor-lazy-center|monitor-force-center|window-lazy-center|window-force-center)"
+                "USAGE: aerogrid move-mouse [--fail-if-noop] (monitor-lazy-center|monitor-force-center|window-lazy-center|window-force-center)"
             }
             Self::MoveNodeToMonitor => {
-                "USAGE: aerospace move-node-to-monitor [--wrap-around] [--window-id <id>] [--focus-follows-window] [--fail-if-noop] [--] (left|down|up|right|next|prev|<monitor-pattern>...)"
+                "USAGE: aerogrid move-node-to-monitor [--wrap-around] [--window-id <id>] [--focus-follows-window] [--fail-if-noop] [--] (left|down|up|right|next|prev|<monitor-pattern>...)"
             }
             Self::MoveNodeToWorkspace => {
-                "USAGE: aerospace move-node-to-workspace [--wrap-around] [--fail-if-noop] [--window-id <id>] [--focus-follows-window] [--stdin|--no-stdin] [--] (<workspace>|next|prev)"
+                "USAGE: aerogrid move-node-to-workspace [--wrap-around] [--fail-if-noop] [--window-id <id>] [--focus-follows-window] [--stdin|--no-stdin] [--] (<workspace>|next|prev)"
             }
             Self::MoveWorkspaceToMonitor => {
-                "USAGE: aerospace move-workspace-to-monitor [--wrap-around] [--workspace <ws>] [--] (left|down|up|right|next|prev|<monitor-pattern>...)"
+                "USAGE: aerogrid move-workspace-to-monitor [--wrap-around] [--workspace <ws>] [--] (left|down|up|right|next|prev|<monitor-pattern>...)"
             }
-            Self::RecoverWindows => "USAGE: aerospace recover-windows",
+            Self::RecoverWindows => "USAGE: aerogrid recover-windows",
             Self::ReloadConfig => {
-                "USAGE: aerospace reload-config [--no-gui] [--dry-run] [--warnings-as-errors]"
+                "USAGE: aerogrid reload-config [--no-gui] [--dry-run] [--warnings-as-errors]"
             }
             Self::Resize => {
-                "USAGE: aerospace resize [--window-id <window-id>] (smart|smart-opposite|width|height) [+|-]<number>"
+                "USAGE: aerogrid resize [--window-id <window-id>] (smart|smart-opposite|width|height) [+|-]<number>"
             }
             Self::RunCallback => {
-                "USAGE: aerospace run-callback [--for-every-window | --window-id <id>] (on-window-detected|on-focus-changed|on-focused-monitor-changed)"
+                "USAGE: aerogrid run-callback [--for-every-window | --window-id <id>] (on-window-detected|on-focus-changed|on-focused-monitor-changed)"
             }
             Self::Split => {
-                "USAGE: aerospace split [--window-id <window-id>] (horizontal|vertical|opposite)"
+                "USAGE: aerogrid split [--window-id <window-id>] (horizontal|vertical|opposite)"
             }
-            Self::Subscribe => {
-                "USAGE: aerospace subscribe [--no-send-initial] (--all | <event>...)"
-            }
+            Self::Subscribe => "USAGE: aerogrid subscribe [--no-send-initial] (--all | <event>...)",
             Self::SummonWorkspace => {
-                "USAGE: aerospace summon-workspace [--fail-if-noop] [--] <workspace>"
+                "USAGE: aerogrid summon-workspace [--fail-if-noop] [--] <workspace>"
             }
             Self::Swap => {
-                "USAGE: aerospace swap [--swap-focus] [--wrap-around] [--window-id <id>] (left|down|up|right|dfs-next|dfs-prev)"
+                "USAGE: aerogrid swap [--swap-focus] [--wrap-around] [--window-id <id>] (left|down|up|right|dfs-next|dfs-prev)"
             }
-            Self::Test => "USAGE: aerospace test <lhs> (=|~=) <rhs>",
-            Self::TestNot => "USAGE: aerospace test-not <lhs> (=|~=) <rhs>",
+            Self::Test => "USAGE: aerogrid test <lhs> (=|~=) <rhs>",
+            Self::TestNot => "USAGE: aerogrid test-not <lhs> (=|~=) <rhs>",
             Self::TriggerBinding => {
-                "USAGE: aerospace trigger-binding --mode <mode-id> [--] <binding>"
+                "USAGE: aerogrid trigger-binding --mode <mode-id> [--] <binding>"
             }
-            Self::True => "USAGE: aerospace true",
+            Self::True => "USAGE: aerogrid true",
             Self::Volume => {
-                "USAGE: aerospace volume [--no-gui] (up|down|mute-toggle|mute-on|mute-off|set <0..=100>)"
+                "USAGE: aerogrid volume [--no-gui] (up|down|mute-toggle|mute-on|mute-off|set <0..=100>)"
             }
             Self::Workspace => {
-                "USAGE: aerospace workspace [--auto-back-and-forth] [--wrap-around] [--fail-if-noop] [--stdin|--no-stdin] [--] (<workspace>|next|prev)"
+                "USAGE: aerogrid workspace [--auto-back-and-forth] [--wrap-around] [--fail-if-noop] [--stdin|--no-stdin] [--] (<workspace>|next|prev)"
             }
-            Self::WorkspaceBackAndForth => "USAGE: aerospace workspace-back-and-forth",
+            Self::WorkspaceBackAndForth => "USAGE: aerogrid workspace-back-and-forth",
             _ => "",
         }
     }

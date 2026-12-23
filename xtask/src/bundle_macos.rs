@@ -4,10 +4,10 @@
 //!
 //! Pipeline order (`TDD.md §10.2, §11`, `AGENTS.md §4`, Review #1 `C7`):
 //! 1. Optional universal binary merge via `/usr/bin/lipo -create` + `-info` (STRICTLY BEFORE signing)
-//! 2. Stage `AeroSpaceRS.app` (`Contents/Info.plist`, `AeroSpaceRS`, `aerospaced-watchdog`, `aerospace`)
+//! 2. Stage `AeroGrid.app` (`Contents/Info.plist`, `AeroGridDaemon`, `aerogrid-watchdog`, `aerogrid`)
 //! 3. Audit Mach-O linkage via `/usr/bin/otool -L` (zero `ScreenCaptureKit`/`HIToolbox` on daemon;
-//!    zero of 10 GUI/AX/Audio/IOKit/SM frameworks on `aerospaced-watchdog` & `aerospace`)
-//! 4. Sign strictly **inside-out** (`aerospaced-watchdog` -> `aerospace` -> `AeroSpaceRS.app`) via
+//!    zero of 10 GUI/AX/Audio/IOKit/SM frameworks on `aerogrid-watchdog` & `aerogrid`)
+//! 4. Sign strictly **inside-out** (`aerogrid-watchdog` -> `aerogrid` -> `AeroGrid.app`) via
 //!    `/usr/bin/codesign` (NEVER `--deep`, zero `app-sandbox=false` entitlement, explicit helper
 //!    `--identifier`, `--options runtime --timestamp` for Developer ID) + `--verify --strict`
 //! 5. Optional `.app`-first notarization (`ditto` zip in RAII tempdir -> `xcrun notarytool submit
@@ -32,12 +32,12 @@ pub enum MacOsBinaryRole {
     Cli,
 }
 
-/// Frameworks strictly banned from `AeroSpaceRS` main daemon linkage (`AGENTS.md §4`).
+/// Frameworks strictly banned from `AeroGridDaemon` main daemon linkage (`AGENTS.md §4`).
 #[cfg(any(target_os = "macos", test))]
 pub const BANNED_DAEMON_FRAMEWORKS: &[&str] =
     &["ScreenCaptureKit.framework", "HIToolbox.framework"];
 
-/// 10 Apple frameworks strictly banned from `aerospaced-watchdog` and `aerospace` CLI (`TDD.md §11`).
+/// 10 Apple frameworks strictly banned from `aerogrid-watchdog` and `aerogrid` CLI (`TDD.md §11`).
 #[cfg(any(target_os = "macos", test))]
 pub const BANNED_HELPER_FRAMEWORKS: &[&str] = &[
     "AppKit.framework",
@@ -80,7 +80,7 @@ impl Default for BundleMacOsOptions {
             release: false,
             mode: BundleExecutionMode::BuildAndStage,
             out_dir: None,
-            identity: env::var("AEROSPACE_CODESIGN_IDENTITY").unwrap_or_else(|_| "-".to_owned()),
+            identity: env::var("AEROGRID_CODESIGN_IDENTITY").unwrap_or_else(|_| "-".to_owned()),
             version: None,
             universal: None,
             notarize_profile: None,
@@ -246,11 +246,11 @@ fn resolve_bundle_bin_dir(
             "build",
             "--locked",
             "--bin",
-            "aerospaced",
+            "aerogrid-daemon",
             "--bin",
-            "aerospaced-watchdog",
+            "aerogrid-watchdog",
             "--bin",
-            "aerospace",
+            "aerogrid",
         ];
         if opts.release {
             build_args.push("--release");
@@ -296,13 +296,13 @@ pub fn run_bundle_macos(args: &[String]) -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| default_bin_dir.clone());
     let version = opts.version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"));
-    let bundle_path = out_dir.join("AeroSpaceRS.app");
+    let bundle_path = out_dir.join("AeroGrid.app");
     let dmg_path = out_dir.join(dmg_filename(version, opts.universal.is_some()));
 
     if opts.mode == BundleExecutionMode::DryRun {
         let plan = build_release_pipeline_plan(&opts, &out_dir, &bundle_path, &dmg_path);
         println!(
-            "bundle-macos (--dry-run): {} planned step(s) for AeroSpaceRS.app v{version}",
+            "bundle-macos (--dry-run): {} planned step(s) for AeroGrid.app v{version}",
             plan.len()
         );
         for (i, step) in plan.iter().enumerate() {
@@ -401,7 +401,7 @@ pub fn dmg_filename(version: &str, universal: bool) -> String {
 /// Order invariants enforced:
 /// - `lipo` runs strictly BEFORE `codesign` (never `lipo` after signing).
 /// - `otool -L` runs BEFORE `codesign`.
-/// - Inside-out `codesign` signs `aerospaced-watchdog` -> `aerospace` -> `AeroSpaceRS.app`.
+/// - Inside-out `codesign` signs `aerogrid-watchdog` -> `aerogrid` -> `AeroGrid.app`.
 /// - `.app` notarization & stapling completes strictly BEFORE `.dmg` creation & `.dmg` notarization.
 #[must_use]
 pub fn build_release_pipeline_plan(
@@ -419,7 +419,7 @@ pub fn build_release_pipeline_plan(
         ));
     }
     let macos_dir = bundle_path.join("Contents").join("MacOS");
-    for bin in ["AeroSpaceRS", "aerospaced-watchdog", "aerospace"] {
+    for bin in ["AeroGridDaemon", "aerogrid-watchdog", "aerogrid"] {
         steps.push(PlannedStep {
             label: "otool-audit",
             program: "/usr/bin/otool".to_owned(),
@@ -446,7 +446,7 @@ pub fn build_release_pipeline_plan(
         });
     }
     if let Some(ref profile) = opts.notarize_profile {
-        let zip_placeholder = out_dir.join(".notary-stage").join("AeroSpaceRS.app.zip");
+        let zip_placeholder = out_dir.join(".notary-stage").join("AeroGrid.app.zip");
         steps.extend(app_notarize_and_staple_steps(
             bundle_path,
             &zip_placeholder,
@@ -469,7 +469,7 @@ pub fn build_release_pipeline_plan(
 #[must_use]
 pub fn universal_lipo_steps(arm_dir: &Path, x64_dir: &Path, out_dir: &Path) -> Vec<PlannedStep> {
     let mut steps = Vec::with_capacity(6);
-    for bin in ["aerospaced", "aerospaced-watchdog", "aerospace"] {
+    for bin in ["aerogrid-daemon", "aerogrid-watchdog", "aerogrid"] {
         let arm_bin = arm_dir.join(bin).to_string_lossy().into_owned();
         let x64_bin = x64_dir.join(bin).to_string_lossy().into_owned();
         let out_bin = out_dir.join(bin).to_string_lossy().into_owned();
@@ -617,8 +617,8 @@ pub fn audit_otool_linkage(role: MacOsBinaryRole, otool_output: &str) -> Result<
         MacOsBinaryRole::Watchdog | MacOsBinaryRole::Cli => BANNED_HELPER_FRAMEWORKS,
     };
     let mut violations = Vec::new();
-    // Skip any binary/slice header line ending with `:` (e.g. `AeroSpaceRS:` or
-    // `AeroSpaceRS (architecture x86_64):`) and inspect all linked dylib/framework load commands.
+    // Skip any binary/slice header line ending with `:` (e.g. `AeroGridDaemon:` or
+    // `AeroGridDaemon (architecture x86_64):`) and inspect all linked dylib/framework load commands.
     for line in otool_output.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.ends_with(':') {
@@ -643,12 +643,15 @@ pub fn audit_otool_linkage(role: MacOsBinaryRole, otool_output: &str) -> Result<
 fn audit_staged_bundle_otool(bundle_path: &Path) -> Result<(), String> {
     let macos_dir = bundle_path.join("Contents").join("MacOS");
     let checks = [
-        (MacOsBinaryRole::MainDaemon, macos_dir.join("AeroSpaceRS")),
+        (
+            MacOsBinaryRole::MainDaemon,
+            macos_dir.join("AeroGridDaemon"),
+        ),
         (
             MacOsBinaryRole::Watchdog,
-            macos_dir.join("aerospaced-watchdog"),
+            macos_dir.join("aerogrid-watchdog"),
         ),
-        (MacOsBinaryRole::Cli, macos_dir.join("aerospace")),
+        (MacOsBinaryRole::Cli, macos_dir.join("aerogrid")),
     ];
     let mut all_violations = Vec::new();
     for (role, path) in checks {
@@ -672,7 +675,7 @@ fn audit_staged_bundle_otool(bundle_path: &Path) -> Result<(), String> {
 fn notarize_and_staple_app_bundle(bundle_path: &Path, profile: &str) -> Result<(), String> {
     let tmp = tempfile::tempdir()
         .map_err(|err| format!("failed to create notarization tempdir: {err}"))?;
-    let zip_path = tmp.path().join("AeroSpaceRS.app.zip");
+    let zip_path = tmp.path().join("AeroGrid.app.zip");
     for step in app_notarize_and_staple_steps(bundle_path, &zip_path, profile) {
         let refs: Vec<&str> = step.args.iter().map(String::as_str).collect();
         run_cmd(&step.program, &refs)?;
@@ -721,15 +724,15 @@ pub fn render_homebrew_cask(version: &str, sha256_token: &str, universal: bool) 
   depends_on macos: ">= :ventura"
 
   app "AeroGrid.app"
-  binary "#{{appdir}}/AeroGrid.app/Contents/MacOS/aerospace"
+  binary "#{{appdir}}/AeroGrid.app/Contents/MacOS/aerogrid"
 
-  uninstall quit: "io.aerospace-rs.daemon"
+  uninstall quit: "io.aerogrid.daemon"
 
-  # Strictly state/cache paths only; never delete ~/.aerospace.toml or ~/.config/aerospace/.
+  # Strictly state/cache paths only; never delete ~/.aerogrid.toml or ~/.config/aerogrid/.
   zap trash: [
-    "~/Library/Application Support/io.aerospace-rs",
-    "~/Library/Caches/io.aerospace-rs.daemon",
-    "~/.local/state/aerospace-rs",
+    "~/Library/Application Support/io.aerogrid",
+    "~/Library/Caches/io.aerogrid.daemon",
+    "~/.local/state/aerogrid",
   ]
 end
 "##
@@ -739,13 +742,13 @@ end
 /// Validates Homebrew Cask invariants (`TDD.md §11`, Review #1 `H5`):
 /// - Requires `depends_on macos: ">= :ventura"`, `app "AeroGrid.app"`, `uninstall quit:`.
 /// - Forbids quarantine bypass hacks (`xattr`, `com.apple.quarantine`).
-/// - Forbids deleting user config files (`~/.aerospace.toml`, `~/.config/aerospace`) in `zap trash:`.
+/// - Forbids deleting user config files (`~/.aerogrid.toml`, `~/.config/aerogrid`) in `zap trash:`.
 pub fn validate_homebrew_cask(cask: &str) -> Result<(), String> {
     for required in [
         "depends_on macos: \">= :ventura\"",
         "app \"AeroGrid.app\"",
-        "binary \"#{appdir}/AeroGrid.app/Contents/MacOS/aerospace\"",
-        "uninstall quit: \"io.aerospace-rs.daemon\"",
+        "binary \"#{appdir}/AeroGrid.app/Contents/MacOS/aerogrid\"",
+        "uninstall quit: \"io.aerogrid.daemon\"",
     ] {
         if !cask.contains(required) {
             return Err(format!(
@@ -767,7 +770,15 @@ pub fn validate_homebrew_cask(cask: &str) -> Result<(), String> {
             if trimmed.starts_with('#') {
                 continue;
             }
-            if trimmed.contains(".aerospace.toml") || trimmed.contains(".config/aerospace") {
+            if [
+                ".aerogrid.toml",
+                ".config/aerogrid",
+                ".aerospace.toml",
+                ".config/aerospace",
+            ]
+            .iter()
+            .any(|name| trimmed.contains(name))
+            {
                 return Err(format!(
                     "Homebrew Cask `zap trash:` must NEVER delete user config files: {trimmed}"
                 ));
@@ -777,13 +788,13 @@ pub fn validate_homebrew_cask(cask: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Renders `Contents/Info.plist` for `AeroSpaceRS.app` (`TDD.md §11`).
+/// Renders `Contents/Info.plist` for `AeroGrid.app` (`TDD.md §11`).
 #[must_use]
 pub fn render_info_plist(version: &str, release: bool) -> String {
     let bundle_id = if release {
-        "io.aerospace-rs.daemon"
+        "io.aerogrid.daemon"
     } else {
-        "io.aerospace-rs.daemon.debug"
+        "io.aerogrid.daemon.debug"
     };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -795,7 +806,7 @@ pub fn render_info_plist(version: &str, release: bool) -> String {
     <key>CFBundleDisplayName</key>
     <string>AeroGrid</string>
     <key>CFBundleExecutable</key>
-    <string>AeroSpaceRS</string>
+    <string>AeroGridDaemon</string>
     <key>CFBundleIdentifier</key>
     <string>{bundle_id}</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -823,18 +834,18 @@ pub fn render_info_plist(version: &str, release: bool) -> String {
 /// Returns the strictly inside-out `/usr/bin/codesign` argument sequences (`AGENTS.md §4`, `TDD.md §11`).
 ///
 /// Order:
-/// 1. `Contents/MacOS/aerospaced-watchdog` (`--identifier io.aerospace-rs.watchdog`)
-/// 2. `Contents/MacOS/aerospace` (`--identifier io.aerospace-rs.cli`)
-/// 3. `AeroSpaceRS.app` (enclosing bundle & `CFBundleExecutable` seal — no `app-sandbox=false` entitlement)
+/// 1. `Contents/MacOS/aerogrid-watchdog` (`--identifier io.aerogrid.watchdog`)
+/// 2. `Contents/MacOS/aerogrid` (`--identifier io.aerogrid.cli`)
+/// 3. `AeroGrid.app` (enclosing bundle & `CFBundleExecutable` seal — no `app-sandbox=false` entitlement)
 #[must_use]
 pub fn inside_out_codesign_invocations(bundle_path: &Path, identity: &str) -> Vec<Vec<String>> {
     let macos_dir = bundle_path.join("Contents").join("MacOS");
     let targets: [(PathBuf, Option<&str>); 3] = [
         (
-            macos_dir.join("aerospaced-watchdog"),
-            Some("io.aerospace-rs.watchdog"),
+            macos_dir.join("aerogrid-watchdog"),
+            Some("io.aerogrid.watchdog"),
         ),
-        (macos_dir.join("aerospace"), Some("io.aerospace-rs.cli")),
+        (macos_dir.join("aerogrid"), Some("io.aerogrid.cli")),
         (bundle_path.to_path_buf(), None),
     ];
     targets
@@ -867,8 +878,8 @@ pub fn inside_out_codesign_invocations(bundle_path: &Path, identity: &str) -> Ve
 pub fn inside_out_codesign_verify_invocations(bundle_path: &Path) -> Vec<Vec<String>> {
     let macos_dir = bundle_path.join("Contents").join("MacOS");
     let targets = [
-        macos_dir.join("aerospaced-watchdog"),
-        macos_dir.join("aerospace"),
+        macos_dir.join("aerogrid-watchdog"),
+        macos_dir.join("aerogrid"),
         bundle_path.to_path_buf(),
     ];
     targets
@@ -885,14 +896,14 @@ pub fn inside_out_codesign_verify_invocations(bundle_path: &Path) -> Vec<Vec<Str
         .collect()
 }
 
-/// Stages `AeroSpaceRS.app` into `out_dir` from compiled binaries in `bin_dir`.
+/// Stages `AeroGrid.app` into `out_dir` from compiled binaries in `bin_dir`.
 pub fn stage_macos_app_bundle(
     bin_dir: &Path,
     out_dir: &Path,
     version: &str,
     release: bool,
 ) -> Result<PathBuf, String> {
-    let bundle_path = out_dir.join("AeroSpaceRS.app");
+    let bundle_path = out_dir.join("AeroGrid.app");
     let contents_dir = bundle_path.join("Contents");
     let macos_dir = contents_dir.join("MacOS");
 
@@ -916,9 +927,9 @@ pub fn stage_macos_app_bundle(
         .map_err(|err| format!("failed to write '{}': {err}", plist_path.display()))?;
 
     let copies = [
-        ("aerospaced", "AeroSpaceRS"),
-        ("aerospaced-watchdog", "aerospaced-watchdog"),
-        ("aerospace", "aerospace"),
+        ("aerogrid-daemon", "AeroGridDaemon"),
+        ("aerogrid-watchdog", "aerogrid-watchdog"),
+        ("aerogrid", "aerogrid"),
     ];
     for (src_name, dst_name) in copies {
         let src = bin_dir.join(src_name);
@@ -970,7 +981,7 @@ mod tests {
 
     #[test]
     fn inside_out_codesign_never_uses_deep_sets_helper_ids_and_signs_before_bundle() {
-        let bundle = Path::new("/tmp/AeroSpaceRS.app");
+        let bundle = Path::new("/tmp/AeroGrid.app");
         let invocations = inside_out_codesign_invocations(bundle, "-");
         assert_eq!(invocations.len(), 3);
         for args in &invocations {
@@ -983,15 +994,15 @@ mod tests {
                 "must NOT attach app-sandbox=false entitlements: {args:?}"
             );
         }
-        assert!(invocations[0].contains(&"io.aerospace-rs.watchdog".to_owned()));
+        assert!(invocations[0].contains(&"io.aerogrid.watchdog".to_owned()));
         assert_eq!(
             invocations[0].last().map(Path::new),
-            Some(bundle.join("Contents/MacOS/aerospaced-watchdog").as_path())
+            Some(bundle.join("Contents/MacOS/aerogrid-watchdog").as_path())
         );
-        assert!(invocations[1].contains(&"io.aerospace-rs.cli".to_owned()));
+        assert!(invocations[1].contains(&"io.aerogrid.cli".to_owned()));
         assert_eq!(
             invocations[1].last().map(Path::new),
-            Some(bundle.join("Contents/MacOS/aerospace").as_path())
+            Some(bundle.join("Contents/MacOS/aerogrid").as_path())
         );
         assert!(!invocations[2].contains(&"--identifier".to_owned()));
         assert_eq!(invocations[2].last().map(Path::new), Some(bundle));
@@ -1030,7 +1041,7 @@ mod tests {
         let plan = build_release_pipeline_plan(
             &opts,
             Path::new("/stage/out"),
-            Path::new("/stage/out/AeroSpaceRS.app"),
+            Path::new("/stage/out/AeroGrid.app"),
             Path::new("/stage/out/AeroGrid-0.3.0-universal.dmg"),
         );
         let labels: Vec<&str> = plan.iter().map(|s| s.label).collect();
@@ -1075,7 +1086,7 @@ mod tests {
     #[test]
     fn otool_linkage_audit_enforces_all_10_helper_bans_and_daemon_bans() {
         let clean_daemon = "\
-AeroSpaceRS:
+AeroGridDaemon:
 \t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0)
 \t/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0)
 \t/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio (compatibility version 1.0.0)
@@ -1087,7 +1098,7 @@ AeroSpaceRS:
         assert!(audit_otool_linkage(MacOsBinaryRole::MainDaemon, clean_daemon).is_ok());
 
         let bad_daemon = "\
-AeroSpaceRS:
+AeroGridDaemon:
 \t/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit
 \t/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox
 ";
@@ -1097,7 +1108,7 @@ AeroSpaceRS:
         assert_eq!(err.len(), 2, "got {err:?}");
 
         let clean_helper = "\
-aerospaced-watchdog:
+aerogrid-watchdog:
 \t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0)
 \t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
 ";
@@ -1119,10 +1130,10 @@ aerospaced-watchdog:
 
         // Universal fat Mach-O (`otool -arch all -L`): clean arm64 slice + poisoned x86_64 slice MUST FAIL (`#7`)!
         let fat_poisoned = "\
-AeroSpaceRS (architecture arm64):
+AeroGridDaemon (architecture arm64):
 \t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0)
 \t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
-AeroSpaceRS (architecture x86_64):
+AeroGridDaemon (architecture x86_64):
 \t/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit (compatibility version 1.0.0)
 \t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
 ";
@@ -1152,7 +1163,7 @@ AeroSpaceRS (architecture x86_64):
             "committed packaging/homebrew/aerogrid.rb failed validation"
         );
 
-        let bad_zap = format!("{generated}\n  zap trash: [\n    \"~/.aerospace.toml\",\n  ]\n");
+        let bad_zap = format!("{generated}\n  zap trash: [\n    \"~/.aerogrid.toml\",\n  ]\n");
         assert!(validate_homebrew_cask(&bad_zap).is_err());
 
         let bad_quarantine =
@@ -1170,7 +1181,7 @@ AeroSpaceRS (architecture x86_64):
         let bin_dir = tmp.path().join("bins");
         let out_dir = tmp.path().join("out");
         assert!(fs::create_dir_all(&bin_dir).is_ok());
-        for bin in ["aerospaced", "aerospaced-watchdog", "aerospace"] {
+        for bin in ["aerogrid-daemon", "aerogrid-watchdog", "aerogrid"] {
             assert!(fs::write(bin_dir.join(bin), b"fake-macho").is_ok());
         }
 
@@ -1179,19 +1190,19 @@ AeroSpaceRS (architecture x86_64):
         let Ok(bundle) = staged else {
             return;
         };
-        assert!(bundle.join("Contents/MacOS/AeroSpaceRS").is_file());
-        assert!(bundle.join("Contents/MacOS/aerospaced-watchdog").is_file());
-        assert!(bundle.join("Contents/MacOS/aerospace").is_file());
+        assert!(bundle.join("Contents/MacOS/AeroGridDaemon").is_file());
+        assert!(bundle.join("Contents/MacOS/aerogrid-watchdog").is_file());
+        assert!(bundle.join("Contents/MacOS/aerogrid").is_file());
 
         let plist = fs::read_to_string(bundle.join("Contents/Info.plist"));
         assert!(plist.is_ok());
         let plist = plist.unwrap_or_default();
-        assert!(plist.contains("<string>AeroSpaceRS</string>"));
-        assert!(plist.contains("<string>io.aerospace-rs.daemon.debug</string>"));
+        assert!(plist.contains("<string>AeroGridDaemon</string>"));
+        assert!(plist.contains("<string>io.aerogrid.daemon.debug</string>"));
         assert!(plist.contains("<key>LSUIElement</key>\n    <true/>"));
 
         let rel_plist = render_info_plist("0.3.0", true);
-        assert!(rel_plist.contains("<string>io.aerospace-rs.daemon</string>"));
+        assert!(rel_plist.contains("<string>io.aerogrid.daemon</string>"));
     }
 
     #[test]

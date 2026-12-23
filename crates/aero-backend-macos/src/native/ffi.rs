@@ -6,7 +6,7 @@
 //! 1. `_AXUIElementGetWindow` (`ApplicationServices.framework`)
 //! 2. 9 Carbon event-hotkey functions linked strictly via `Carbon.framework` (never private subframeworks)
 //! 3. `libSystem` `proc_pidinfo(PROC_PIDTBSDINFO)` for zombie-aware anti-PID-recycling start time,
-//!    plus GCD signal-mask helpers and safe `aerospaced-watchdog` child spawning (`C4`).
+//!    plus GCD signal-mask helpers and safe `aerogrid-watchdog` child spawning (`C4`).
 
 use std::ffi::c_void;
 use std::io;
@@ -159,7 +159,7 @@ pub(super) fn process_definitely_gone(pid: u32) -> bool {
 /// Ignores default `SIGTERM`/`SIGINT` dispositions process-wide so GCD `DISPATCH_SOURCE_TYPE_SIGNAL`
 /// reliably receives termination signals on the Main Queue without POSIX signal-handler UB (`C4`).
 ///
-/// Any spawned child processes (e.g., `aerospaced-watchdog`, `exec-and-forget`) MUST reset
+/// Any spawned child processes (e.g., `aerogrid-watchdog`, `exec-and-forget`) MUST reset
 /// `SIGTERM`/`SIGINT` back to `SIG_DFL` in `pre_exec` so they do not inherit `SIG_IGN`.
 pub(crate) fn ignore_termination_signals_for_gcd() {
     // SAFETY: Setting `SIG_IGN` for `SIGTERM`/`SIGINT` is async-signal-safe and required by Apple's
@@ -194,9 +194,9 @@ pub fn configure_child_default_signals(cmd: &mut Command) {
     }
 }
 
-/// Spawns sibling `aerospaced-watchdog` in its own process group (`process_group(0)` via Apple's
+/// Spawns sibling `aerogrid-watchdog` in its own process group (`process_group(0)` via Apple's
 /// `posix_spawn` fast path, avoiding `fork()` after `AppKit`/Tokio initialization, `M6`), immune
-/// to `killall AeroSpaceRS` with an inherited `CLOEXEC` stdin pipe (`C4`, `H5`).
+/// to `killall AeroGridDaemon` with an inherited `CLOEXEC` stdin pipe (`C4`, `H5`).
 ///
 /// Must be called BEFORE `ignore_termination_signals_for_gcd()` so the watchdog naturally inherits
 /// default `SIGTERM`/`SIGINT` dispositions without needing `pre_exec` (`M6`).

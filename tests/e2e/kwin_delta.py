@@ -16,8 +16,8 @@ def start_panel(work, children, wait):
 def traced_fixture(work, children, fixture_cmd):
     with (work / "bus").open("w") as bus, (work / "gtk").open("w") as trace:
         children.append(subprocess.Popen([
-            "dbus-monitor", "--session", "interface='org.aerospace_rs.KWinBridge'",
-            "type='method_return',sender='org.aerospace_rs.KWinBridge'"], stdout=bus))
+            "dbus-monitor", "--session", "interface='org.aerogrid.KWinBridge'",
+            "type='method_return',sender='org.aerogrid.KWinBridge'"], stdout=bus))
         if os.environ.get("AEROGRID_KWIN_DRAW") == "1":
             fixture_cmd = [*fixture_cmd, "--draw-migrant"]
         return subprocess.Popen(fixture_cmd, stderr=trace, env=dict(os.environ, WAYLAND_DEBUG="client"))

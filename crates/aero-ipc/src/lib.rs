@@ -31,7 +31,7 @@ use thiserror::Error;
 
 /// Upstream `AeroSpace` `SOCKET_PROTOCOL_VERSION = 1` wire parity.
 pub const PROTOCOL_VERSION_V1: u32 = 1;
-/// Hardened `aerospace-rs` v2 protocol (session tokens, structured `data`, extended events).
+/// Hardened `aerogrid` v2 protocol (session tokens, structured `data`, extended events).
 pub const PROTOCOL_VERSION_V2: u32 = 2;
 /// Protocol handshake rejection sentinel returned when `v1` is rejected under `require-session-token`.
 pub const PROTOCOL_VERSION_REJECTED: u32 = 0;
@@ -72,7 +72,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Validates a Windows `AEROSPACE_SOCKET` override against SMB/Net-NTLMv2 UNC exfiltration
+/// Validates a Windows `AEROGRID_SOCKET` override against SMB/Net-NTLMv2 UNC exfiltration
 /// (`TDD.md §5.2`, `AGENTS.md §4`).
 ///
 /// Strictly requires the `\\.\pipe\` prefix, a non-empty pipe name, and forbids `..` traversal
@@ -80,11 +80,11 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub fn validate_windows_pipe_path(path: &str) -> Result<(), String> {
     let Some(pipe_name) = path.strip_prefix(r"\\.\pipe\") else {
         return Err(format!(
-            "AEROSPACE_SOCKET on Windows must strictly start with `\\\\.\\pipe\\`, got '{path}'"
+            "AEROGRID_SOCKET on Windows must strictly start with `\\\\.\\pipe\\`, got '{path}'"
         ));
     };
     if pipe_name.is_empty() {
-        return Err("AEROSPACE_SOCKET pipe name must not be empty".to_owned());
+        return Err("AEROGRID_SOCKET pipe name must not be empty".to_owned());
     }
     if pipe_name.contains("..")
         || pipe_name.contains('\0')
@@ -93,7 +93,7 @@ pub fn validate_windows_pipe_path(path: &str) -> Result<(), String> {
         || pipe_name.chars().any(char::is_control)
     {
         return Err(format!(
-            "AEROSPACE_SOCKET contains forbidden traversal or separator characters: '{path}'"
+            "AEROGRID_SOCKET contains forbidden traversal or separator characters: '{path}'"
         ));
     }
     Ok(())
@@ -595,7 +595,7 @@ mod tests {
         );
 
         // Windows UNC / Net-NTLMv2 guard (`TDD.md §5.2`, `AGENTS.md §4`)
-        assert!(validate_windows_pipe_path(r"\\.\pipe\aerospace-rs-s1").is_ok());
+        assert!(validate_windows_pipe_path(r"\\.\pipe\aerogrid-s1").is_ok());
         assert!(validate_windows_pipe_path(r"\\127.0.0.1\pipe\evil").is_err());
         assert!(validate_windows_pipe_path(r"\\evil.host\share\pipe").is_err());
         assert!(validate_windows_pipe_path(r"\\.\pipe\..\evil").is_err());

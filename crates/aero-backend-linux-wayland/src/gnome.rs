@@ -1,12 +1,12 @@
 //! Linux GNOME Shell 46-51 Wayland [`PlatformBackend`] (`TDD.md §8.3`, `R2-C1`, `R2-C2`, `R2-C5`).
 //!
-//! - Binds `gnome-bridge.sock` via `aero_backend_linux_common::fs_sec::linux` (`0700` dir, `0600`
+//! - Binds `aerogrid-gnome.sock` via `aero_backend_linux_common::fs_sec::linux` (`0700` dir, `0600`
 //!   socket, `O_NOFOLLOW`) strictly AFTER `IpcServer::bind` holds `s.lock` (never touches `s.lock`).
 //! - Authenticates every connecting bridge via `UnixStream::peer_cred()` + fresh
 //!   `org.freedesktop.DBus.GetConnectionUnixProcessID("org.gnome.Shell")` (zero `/proc/<pid>/exe`).
 //! - Never emits `WindowDestroyed` on bridge EOF (`R2-C1`); on `Hello`, emits
 //!   `PlatformEvent::BridgeReconnected` and replays cached bindings, tray state, and runtime config.
-//! - Supports `--recover-only` via direct `org.gnome.Shell` `/org/aerospace_rs/GnomeBridge`
+//! - Supports `--recover-only` via direct `org.gnome.Shell` `/org/aerogrid/GnomeBridge`
 //!   `RecoverWindows() -> u32` (`R2-C5`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,11 +51,11 @@ use crate::reconciler::{
 };
 
 /// Default filename for the GNOME Shell bridge UDS inside the private `0700` state directory.
-pub const GNOME_BRIDGE_SOCKET_FILENAME: &str = "gnome-bridge.sock";
+pub const GNOME_BRIDGE_SOCKET_FILENAME: &str = "aerogrid-gnome.sock";
 /// D-Bus object path exported by `bridges/gnome-shell/extension.js` on GNOME Shell's own bus.
-pub const GNOME_RECOVERY_DBUS_PATH: &str = "/org/aerospace_rs/GnomeBridge";
+pub const GNOME_RECOVERY_DBUS_PATH: &str = "/org/aerogrid/GnomeBridge";
 /// D-Bus interface exported by `bridges/gnome-shell/extension.js`.
-pub const GNOME_RECOVERY_DBUS_IFACE: &str = "org.aerospace_rs.GnomeBridge";
+pub const GNOME_RECOVERY_DBUS_IFACE: &str = "org.aerogrid.GnomeBridge";
 /// Bounded outbound command queue to the connected GNOME extension (`AGENTS.md §5.2`).
 const MAX_OUTBOUND_BRIDGE_MSGS: usize = 256;
 
@@ -68,9 +68,9 @@ pub type WaylandEventSink = Arc<dyn Fn(PlatformEvent) + Send + Sync>;
 /// Startup configuration for [`GnomeBackend`].
 #[derive(Debug, Clone)]
 pub struct GnomeBackendConfig {
-    /// Verified private `0700` state directory (typically `$XDG_RUNTIME_DIR/aerospace-rs`).
+    /// Verified private `0700` state directory (typically `$XDG_RUNTIME_DIR/aerogrid`).
     pub state_dir: PathBuf,
-    /// Socket filename inside `state_dir` (default: `"gnome-bridge.sock"`).
+    /// Socket filename inside `state_dir` (default: `"aerogrid-gnome.sock"`).
     pub socket_filename: String,
     /// D-Bus well-known name whose PID must match `peer_cred().pid()` (default `"org.gnome.Shell"`).
     pub expected_shell_bus_name: String,
@@ -101,7 +101,7 @@ impl GnomeBackendConfig {
     }
 }
 
-/// RAII guard owning the private directory FD and unlinking ONLY `gnome-bridge.sock` on drop
+/// RAII guard owning the private directory FD and unlinking ONLY `aerogrid-gnome.sock` on drop
 /// (`R2-C2` — never locks or unlinks `s.lock`!).
 struct BridgeSocketGuard {
     dir_fd: OwnedFd,
@@ -338,7 +338,7 @@ impl std::fmt::Debug for GnomeBackend {
 }
 
 impl GnomeBackend {
-    /// Binds `gnome-bridge.sock` (`0700`/`0600`, `O_NOFOLLOW`), spawns the accept loop and lock
+    /// Binds `aerogrid-gnome.sock` (`0700`/`0600`, `O_NOFOLLOW`), spawns the accept loop and lock
     /// watchers on the active Tokio runtime, and returns the ready [`GnomeBackend`].
     pub fn start(
         cfg: GnomeBackendConfig,
@@ -1064,7 +1064,7 @@ impl PlatformBackend for GnomeBackend {
     }
 }
 
-/// Calls `org.aerospace_rs.GnomeBridge.RecoverWindows() -> u32` exported directly on GNOME Shell's
+/// Calls `org.aerogrid.GnomeBridge.RecoverWindows() -> u32` exported directly on GNOME Shell's
 /// own Session D-Bus connection (`R2-C5`, `R1-H5`).
 pub async fn recover_gnome_via_dbus(conn: &Connection, bus_name: &str) -> Result<u32, String> {
     let proxy = Proxy::new(
@@ -1503,12 +1503,12 @@ fn handle_gnome_incoming_msg(
             for w in &windows {
                 let handle = PlatformWindowHandle(w.window_id);
                 if !seen.insert(handle)
-                    || w.hidden_by_aerospace.is_none()
-                    || (!w.is_minimized && w.hidden_by_aerospace == Some(true))
+                    || w.hidden_by_aerogrid.is_none()
+                    || (!w.is_minimized && w.hidden_by_aerogrid == Some(true))
                 {
                     snapshot.ambiguous.insert(handle);
                     snapshot.owned.remove(&handle);
-                } else if w.is_minimized && w.hidden_by_aerospace == Some(true) {
+                } else if w.is_minimized && w.hidden_by_aerogrid == Some(true) {
                     snapshot.owned.insert(handle);
                 }
             }
@@ -1548,7 +1548,7 @@ fn handle_gnome_incoming_msg(
                 gnome: Some(Box::new(snapshot)),
                 monitors: mon_infos,
                 live_windows,
-                minimize_ownership_known: windows.iter().all(|w| w.hidden_by_aerospace.is_some()),
+                minimize_ownership_known: windows.iter().all(|w| w.hidden_by_aerogrid.is_some()),
                 at: now,
             });
         }

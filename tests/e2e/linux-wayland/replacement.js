@@ -13,15 +13,15 @@
         enable.call(this);
         // Shell can reuse the extension object. Compare actual ownership sets.
         if (state.disabled)
-            state.fresh = retired !== this._hiddenByAerospace && !this._hiddenByAerospace.size;
+            state.fresh = retired !== this._hiddenByAerogrid && !this._hiddenByAerogrid.size;
     };
     proto.disable = function () {
-        retired = this._hiddenByAerospace;
+        retired = this._hiddenByAerogrid;
         const win = this._trackedWindows.get(state.id)?.win;
         const parked = this === owner && this._connection === stream &&
-            win?.minimized && this._hiddenByAerospace.has(state.id);
+            win?.minimized && this._hiddenByAerogrid.has(state.id);
         disable.call(this);
-        state.disabled = parked && !win.minimized && !this._hiddenByAerospace.size &&
+        state.disabled = parked && !win.minimized && !this._hiddenByAerogrid.size &&
             !this._disconnectRestoreTimer && !this._connection && this._destroyed &&
             state.restores === 1;
     };
@@ -49,13 +49,13 @@
             if (state.disabled) {
                 const target = msg.windows.find(w => w.window_id === state.id);
                 state.visibleHello = msg.is_reconnect && target?.is_minimized === false &&
-                    target.hidden_by_aerospace === false;
+                    target.hidden_by_aerogrid === false;
             }
         }
         if (msg.type === 'WindowHidden' && this === owner && this._connection === stream &&
             msg.window_id === state.id && msg.window_id === op.window_id &&
             msg.tx_gen === op.tx_gen && this._trackedWindows.get(state.id)?.win.minimized &&
-            this._hiddenByAerospace.has(state.id)) {
+            this._hiddenByAerogrid.has(state.id)) {
             if (state.disabled && state.visibleHello && state.stream > state.firstStream &&
                 msg.tx_gen > state.firstHide) {
                 state.withheld++;
@@ -69,7 +69,7 @@
     global.aeroGridMidShow = () => owner && ({
         ...state, connected: owner._connection === stream,
         disconnected: !owner._connection && !owner._destroyed,
-        owned: [...owner._hiddenByAerospace],
+        owned: [...owner._hiddenByAerogrid],
         armed: Boolean(owner._disconnectRestoreTimer),
         armedUs: owner._armedUs ?? null, firedUs: owner._firedUs ?? null,
         timerRestored: owner._timerResult?.restored ?? owner._timerResult ?? null,
