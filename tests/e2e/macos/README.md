@@ -62,6 +62,20 @@ foreground throughout the run.
    clearing the journal. On failure the printed directory retains the reports,
    log and any surviving WAL for diagnosis.
 
+## v0.2.0 prerelease
+
+Build the two targets with the cargo build commands below. For the approved
+ad-hoc release, use a fresh output folder and omit notarization and cask generation.
+
+```bash
+cargo xtask bundle-macos --release --universal target/aarch64-apple-darwin/release target/x86_64-apple-darwin/release --dmg --out-dir target/preview
+hdiutil verify target/preview/AeroGrid-0.2.0-universal.dmg
+```
+
+Verify both architectures and signatures inside the mounted image. Follow
+the [release checklist](../../../.spec-to-ship/features/v0.2.0/release.md)
+and test a browser download on a clean account with Gatekeeper enabled.
+
 ## Release Packaging (Universal + Notarization + DMG + Homebrew Cask)
 
 On a macOS release host with Developer ID certificate and `xcrun notarytool store-credentials` keychain profile configured:
@@ -72,12 +86,11 @@ cargo build --locked --release --target x86_64-apple-darwin  --bin aerospaced --
 
 cargo xtask bundle-macos \
   --release \
-  --version 0.3.0 \
   --universal target/aarch64-apple-darwin/release target/x86_64-apple-darwin/release \
   --identity "Developer ID Application: <Org> (<TeamID>)" \
   --notarize "<keychain-profile>" \
   --dmg \
-  --cask-out packaging/homebrew/aerogrid.rb
+  --cask-out target/release/aerogrid.rb
 ```
 
 ## Everyday workspace and layout checks

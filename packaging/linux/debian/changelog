@@ -1,4 +1,4 @@
-aerogrid (0.5.0-1) UNRELEASED; urgency=medium
+aerogrid (0.2.0-1) unstable; urgency=medium
 
   * Initial Linux package with the X11 session and GNOME and KWin bridges.
 

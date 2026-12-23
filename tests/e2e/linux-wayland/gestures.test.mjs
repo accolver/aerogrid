@@ -42,18 +42,26 @@ test('Mutter latches MOD1 at move start only and pairs each drop once', () => {
     assert.deepEqual(frames.filter(f => f.type === 'UserDragEnded').map(f => f.final_rect.x), [10,20,30,40,50]);
 });
 
+function loadKWinFunctions(context, names) {
+    const qml = readFileSync(new URL('../../../bridges/kwin-plasma6/contents/ui/main.qml', import.meta.url), 'utf8');
+    for (const name of ['isModalOverlayWindow', 'isInternalOverlay', 'trackWindow', ...names]) {
+        const fn = qml.match(new RegExp(`^    function ${name}\\([^)]*\\) \\{[\\s\\S]*?^    \\}`, 'm'));
+        assert.ok(fn, name);
+        context.root[name] = runInNewContext(`(${fn[0]})`, context);
+    }
+}
+
 test('KWin pairs across windows without inferring modifiers', () => {
-    const track = source('kwin-plasma6/contents/ui/main.qml', '    function trackWindow(', '    function pinWindowToDesktop0(');
     const frames = [];
     const root = { trackedWindows: {}, windowSignals: {}, lifetime: { live: true },
         gestureSerial: 0, queueEvent: f => frames.push(f), roundRect: r => r };
-    const trackWindow = runInNewContext(`(${track})`, { root });
+    loadKWinFunctions({root}, []);
     for (const internalId of ['a', 'b']) {
         const win = { internalId, frameGeometry: { x: 12 } };
         for (const name of ['frameGeometryChanged', 'captionChanged', 'fullScreenChanged', 'minimizedChanged', 'interactiveMoveResizeStarted', 'interactiveMoveResizeFinished']) {
             win[name] = { connect(fn) { this.emit = fn; } };
         }
-        trackWindow(win, false);
+        root.trackWindow(win, false);
         win.interactiveMoveResizeStarted.emit();
         win.interactiveMoveResizeFinished.emit();
         win.interactiveMoveResizeFinished.emit();
@@ -68,12 +76,8 @@ test('KWin retires only its own listeners and ignores queued calls after retirem
     const root = {trackedWindows: {}, windowSignals: {}, lifetime: {live: true},
         hiddenSavedFlags: {}, queueEvent: f => frames.push(f)};
     const context = {root, monitorDebounceTimer: {restart() { frames.push('dock'); }}};
-    for (const [name, next] of [['disconnectWindow', 'pulsePending'], ['pulsePending', 'trackWindow'],
-        ['trackWindow', 'pinWindowToDesktop0'],
-        ['recoveryFence', 'releaseHide'], ['pendingRepairs', 'outstandingRestores'],
-        ['retryFlagRepairs', 'restoreAllHiddenSync']]) {
-        root[name] = runInNewContext(`(${source(file, `    function ${name}(`, `    function ${next}(`)})`, context);
-    }
+    loadKWinFunctions(context, ['disconnectWindow', 'pulsePending', 'recoveryFence',
+        'pendingRepairs', 'retryFlagRepairs']);
     const other = () => {};
     const win = {internalId: 'a', caption: 'one'};
     const names = ['frameGeometryChanged', 'captionChanged', 'fullScreenChanged', 'minimizedChanged',

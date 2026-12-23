@@ -689,7 +689,7 @@ fn build_and_finalize_dmg(
 ) -> Result<(), String> {
     let tmp = tempfile::tempdir()
         .map_err(|err| format!("failed to create dmg staging tempdir: {err}"))?;
-    let stage_app = tmp.path().join("AeroSpaceRS.app");
+    let stage_app = tmp.path().join("AeroGrid.app");
     let src_str = stapled_bundle.to_string_lossy().into_owned();
     let dst_str = stage_app.to_string_lossy().into_owned();
     // Use `/usr/bin/ditto` so code signature extended attributes & stapled ticket survive intact!
@@ -720,8 +720,8 @@ pub fn render_homebrew_cask(version: &str, sha256_token: &str, universal: bool) 
 
   depends_on macos: ">= :ventura"
 
-  app "AeroSpaceRS.app"
-  binary "#{{appdir}}/AeroSpaceRS.app/Contents/MacOS/aerospace"
+  app "AeroGrid.app"
+  binary "#{{appdir}}/AeroGrid.app/Contents/MacOS/aerospace"
 
   uninstall quit: "io.aerospace-rs.daemon"
 
@@ -737,14 +737,14 @@ end
 }
 
 /// Validates Homebrew Cask invariants (`TDD.md §11`, Review #1 `H5`):
-/// - Requires `depends_on macos: ">= :ventura"`, `app "AeroSpaceRS.app"`, `uninstall quit:`.
+/// - Requires `depends_on macos: ">= :ventura"`, `app "AeroGrid.app"`, `uninstall quit:`.
 /// - Forbids quarantine bypass hacks (`xattr`, `com.apple.quarantine`).
 /// - Forbids deleting user config files (`~/.aerospace.toml`, `~/.config/aerospace`) in `zap trash:`.
 pub fn validate_homebrew_cask(cask: &str) -> Result<(), String> {
     for required in [
         "depends_on macos: \">= :ventura\"",
-        "app \"AeroSpaceRS.app\"",
-        "binary \"#{appdir}/AeroSpaceRS.app/Contents/MacOS/aerospace\"",
+        "app \"AeroGrid.app\"",
+        "binary \"#{appdir}/AeroGrid.app/Contents/MacOS/aerospace\"",
         "uninstall quit: \"io.aerospace-rs.daemon\"",
     ] {
         if !cask.contains(required) {
@@ -801,7 +801,7 @@ pub fn render_info_plist(version: &str, release: bool) -> String {
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>AeroSpaceRS</string>
+    <string>AeroGrid</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -1142,6 +1142,11 @@ AeroSpaceRS (architecture x86_64):
         );
 
         let committed = include_str!("../../packaging/homebrew/aerogrid.rb");
+        assert_eq!(
+            committed.trim(),
+            render_homebrew_cask(env!("CARGO_PKG_VERSION"), ":no_check", true).trim()
+        );
+        assert!(generated.contains("app \"AeroGrid.app\""));
         assert!(
             validate_homebrew_cask(committed).is_ok(),
             "committed packaging/homebrew/aerogrid.rb failed validation"

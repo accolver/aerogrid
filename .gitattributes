@@ -1,2 +1,5 @@
 # The differential oracle verifies the exact patch bytes on every OS.
 tests/differential/upstream-a35cf19.patch text eol=lf
+
+# Keep the checked-in cask identical to the generated template on Windows.
+packaging/homebrew/aerogrid.rb text eol=lf

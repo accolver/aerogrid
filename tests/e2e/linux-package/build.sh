@@ -2,31 +2,41 @@
 # Run in the offline package container, beside the vendored source snapshot.
 set -euo pipefail
 [[ $EUID != 0 && $CARGO_NET_OFFLINE == true ]]
-src=$PWD/aerogrid-0.5.0
+src=$PWD/aerogrid-0.2.0
 recipe=$src/packaging/linux
 root=$PWD/extracted
 mkdir "$root"
+validate_package() {
+    [[ ${#package[@]} == 1 && -f ${package[0]} && -s ${package[0]} && ! -L ${package[0]} ]]
+}
+
 case "$1" in
     debian)
         cp -r "$recipe/debian" "$src/"
         (cd "$src" && dpkg-buildpackage -us -uc -b)
-        dpkg-deb -R aerogrid_0.5.0-1_amd64.deb "$root"
+        package=(aerogrid_0.2.0-1_amd64.deb)
+        validate_package
+        dpkg-deb -R "${package[0]}" "$root"
         # --no-enable guards enablement with a previous-installation check.
         grep -Eq 'deb-systemd-helper --user debian-installed .*aerospace-rs\.service' \
             "$root/DEBIAN/postinst"
         ;;
     fedora)
         mkdir -p rpmbuild/SOURCES
-        mv source.tar.gz rpmbuild/SOURCES/v0.5.0.tar.gz
+        mv source.tar.gz rpmbuild/SOURCES/v0.2.0.tar.gz
         rpmbuild --define "_topdir $PWD/rpmbuild" -bb "$recipe/aerogrid.spec"
-        rpm2cpio rpmbuild/RPMS/x86_64/aerogrid-0.5.0-*.x86_64.rpm |
+        package=(rpmbuild/RPMS/x86_64/aerogrid-0.2.0-*.x86_64.rpm)
+        validate_package
+        rpm2cpio "${package[0]}" |
             (cd "$root" && cpio -id --no-absolute-filenames)
         ;;
     arch)
         cp "$recipe/PKGBUILD" .
-        mv source.tar.gz aerogrid-0.5.0.tar.gz
+        mv source.tar.gz aerogrid-0.2.0.tar.gz
         makepkg --noconfirm
-        bsdtar -xf aerogrid-0.5.0-1-x86_64.pkg.tar.* -C "$root"
+        package=(aerogrid-0.2.0-1-x86_64.pkg.tar.zst)
+        validate_package
+        bsdtar -xf "${package[0]}" -C "$root"
         ;;
     *) exit 2 ;;
 esac
@@ -57,3 +67,8 @@ done
 for file in metadata.json contents/ui/main.qml; do
     check_file "share/kwin/scripts/aerospace-rs/$file" 644 "bridges/kwin-plasma6/$file"
 done
+
+# Keep binary output separate from build logs, only after all checks pass.
+if [[ ${2:-} == --export ]]; then
+    cat "${package[0]}" >&3
+fi

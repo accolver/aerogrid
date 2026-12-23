@@ -31,17 +31,36 @@ jobs:
         run: |
           sandbox=(docker run --rm -i --user builder --workdir /home/builder
                    --cap-drop ALL --security-opt no-new-privileges --pids-limit 512)
-          git archive --prefix=aerogrid-0.5.0/ HEAD |
+          git archive --prefix=aerogrid-0.2.0/ HEAD |
             "${sandbox[@]}" package-tools bash -eu -c '
               tar -xf -
-              cd aerogrid-0.5.0
+              cd aerogrid-0.2.0
               cargo vendor --locked vendor >> .cargo/config.toml
               cd ..
-              tar -czf - aerogrid-0.5.0
+              tar -czf - aerogrid-0.2.0
             ' > "$RUNNER_TEMP/source.tar.gz"
+          case "$DISTRO" in
+            debian) package=aerogrid_0.2.0-1_amd64.deb ;;
+            fedora) package=aerogrid-0.2.0-1.x86_64.rpm ;;
+            arch) package=aerogrid-0.2.0-1-x86_64.pkg.tar.zst ;;
+            *) exit 2 ;;
+          esac
+          mkdir "$RUNNER_TEMP/packages"
           "${sandbox[@]}" --network none -e CARGO_NET_OFFLINE=true package-tools \
             bash -eu -c '
+              exec 3>&1 1>&2
               cat > source.tar.gz
               tar -xzf source.tar.gz
-              bash aerogrid-0.5.0/tests/e2e/linux-package/build.sh "$1"
-            ' bash "$DISTRO" < "$RUNNER_TEMP/source.tar.gz"
+              bash aerogrid-0.2.0/tests/e2e/linux-package/build.sh "$1" --export
+            ' bash "$DISTRO" < "$RUNNER_TEMP/source.tar.gz" > "$RUNNER_TEMP/packages/$package"
+          cd "$RUNNER_TEMP/packages"
+          test -s "$package"
+          sha256sum "$package" > "$package.sha256"
+      - name: Retain inspected candidates for manual review
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aerogrid-${{ matrix.distro }}-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error
+          retention-days: 7
