@@ -41,7 +41,7 @@ use objc2_foundation::{
 mod grid;
 
 use crate::audio_math::{tray_label, validate_tcc_reset_bundle};
-use crate::native::ffi::configure_child_default_signals;
+use crate::native::spawn::tray_status;
 
 /// Callback invoked when the user confirms `"Reset Accessibility Permission..."` (`C2`):
 /// receives the allowlisted `bundle_id` so shutdown runs clean 6-step restore FIRST and executes
@@ -336,8 +336,7 @@ impl TrayMenuTarget {
                         })
                         .arg(details.config_path.unwrap_or_default())
                         .stdin(std::process::Stdio::null());
-                    configure_child_default_signals(&mut cmd);
-                    cmd.status()
+                    tray_status(&cmd)
                 });
                 done.store(false, Ordering::Release);
                 match result {
@@ -640,8 +639,7 @@ pub(crate) fn run_post_restore_tcc_reset(bundle_id: &str) {
     }
     let mut cmd = Command::new("/usr/bin/tccutil");
     cmd.args(["reset", "Accessibility", bundle_id]);
-    configure_child_default_signals(&mut cmd);
-    match cmd.status() {
+    match tray_status(&cmd) {
         Ok(status) if status.success() => {
             eprintln!("INFO: reset Accessibility permission for '{bundle_id}'");
         }

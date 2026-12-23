@@ -14,7 +14,7 @@
 //!   `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` on Windows) with `kill_on_drop(false)` so
 //!   daemon exit/restart never kills launched user terminals/GUI apps (`C2`, `H4`).
 //! - On macOS, resets `SIGTERM`/`SIGINT` back to `SIG_DFL` and unblocks the signal mask via
-//!   `aero_backend_macos::native::configure_child_default_signals` (`C1`, `H4`).
+//!   `aero_backend_macos::native::spawn::spawn_exec` (`C1`, `H4`).
 //! - Uses event-driven `JoinSet` awaiting `child.wait().await` (`SIGCHLD` / Windows wait handle)
 //!   capped at `MAX_TRACKED_CHILDREN` for **0 Hz idle wakeups** (`< 0.1%` idle CPU budget, `M5`).
 
@@ -23,7 +23,11 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Stdio;
 
-use tokio::process::{Child, Command};
+#[cfg(target_os = "macos")]
+use aero_backend_macos::native::spawn::ExecChild as Child;
+#[cfg(not(target_os = "macos"))]
+use tokio::process::Child;
+use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -156,8 +160,8 @@ async fn run_exec_worker(
                                 }
                             });
                         } else {
-                            // `kill_on_drop(false)` keeps the user process alive while Tokio's
-                            // orphan reaper collects its exit status (`C2`).
+                            // `kill_on_drop(false)` keeps the user process alive while the platform
+                            // reaper collects its exit status (`C2`).
                             drop(child);
                         }
                     }
@@ -264,7 +268,7 @@ fn spawn_argv(
     }
     #[cfg(target_os = "macos")]
     {
-        aero_backend_macos::native::configure_child_default_signals(cmd.as_std_mut());
+        aero_backend_macos::native::spawn::spawn_exec(cmd.as_std())
     }
     #[cfg(windows)]
     {
@@ -272,6 +276,7 @@ fn spawn_argv(
         cmd.creation_flags(0x0000_0200 | 0x0800_0000);
     }
 
+    #[cfg(not(target_os = "macos"))]
     cmd.spawn()
 }
 

@@ -13,6 +13,7 @@ const MAX_SECRET_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
 const REQUIRED_SEMGREP_RULE_IDS: &[&str] = &[
+    "aerospace.rust.macos-fork",
     "aerospace.rust.journal-path-log",
     "aerospace.rust.command-shell-injection",
     "aerospace.rust.banned-windows-apis",
@@ -620,6 +621,23 @@ fn check_rust_security_patterns(
     findings: &mut Vec<SastFinding>,
 ) {
     let in_prod_code = ctx.is_prod_file && !ctx.is_in_test_code(idx);
+
+    if in_prod_code
+        && (ctx.rel_path.starts_with("crates/aero-backend-macos/src")
+            || ctx.rel_path.starts_with("crates/aero-daemon/src"))
+        && tok.kind == TokenKind::Ident
+        && matches!(tok.text.as_str(), "fork" | "pre_exec" | "before_exec")
+        && ctx.tokens.get(idx + 1).is_some_and(|next| next.text == "(")
+    {
+        findings.push(SastFinding {
+            rule_id: "sast.rust.macos-fork",
+            path: ctx.rel_path.to_path_buf(),
+            line: tok.line,
+            message:
+                "Use spawn attributes instead of fork hooks after Cocoa initialization (#56, #196)"
+                    .to_owned(),
+        });
+    }
 
     if ctx.forbids_tmpdir
         && in_prod_code
@@ -3245,6 +3263,27 @@ jobs:
             REQUIRED_SEMGREP_RULE_IDS.len() - 1,
             "got: {findings:?}"
         );
+    }
+
+    #[test]
+    fn macos_launch_rejects_child_side_fork_hooks() {
+        for path in [
+            "crates/aero-backend-macos/src/native/tray.rs",
+            "crates/aero-daemon/src/exec.rs",
+        ] {
+            let source = "fn launch() { unsafe { cmd.pre_exec(|| Ok(())); libc::fork(); } }";
+            assert_eq!(
+                scan_rust_source(Path::new(path), source)
+                    .iter()
+                    .filter(|f| f.rule_id == "sast.rust.macos-fork")
+                    .count(),
+                2
+            );
+            assert_eq!(
+                scan_rust_source(Path::new(path), "fn launch() { spawn_exec(&cmd); }").len(),
+                0
+            );
+        }
     }
 
     #[test]

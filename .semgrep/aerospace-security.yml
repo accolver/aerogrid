@@ -1,4 +1,16 @@
 rules:
+  - id: aerospace.rust.macos-fork
+    languages: [rust]
+    severity: ERROR
+    message: Child-side hooks can crash libSystem after Cocoa initialization. Use spawn attributes.
+    paths:
+      include: ["crates/aero-backend-macos/src/**", "crates/aero-daemon/src/**"]
+    pattern-either:
+      - pattern: $CMD.pre_exec(...)
+      - pattern: $CMD.before_exec(...)
+      - pattern: libc::fork()
+      - pattern: fork()
+
   - id: aerospace.rust.journal-path-log
     languages: [rust]
     severity: ERROR

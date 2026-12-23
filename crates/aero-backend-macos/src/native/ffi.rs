@@ -160,37 +160,13 @@ pub(super) fn process_definitely_gone(pid: u32) -> bool {
 /// reliably receives termination signals on the Main Queue without POSIX signal-handler UB (`C4`).
 ///
 /// Any spawned child processes (e.g., `aerogrid-watchdog`, `exec-and-forget`) MUST reset
-/// `SIGTERM`/`SIGINT` back to `SIG_DFL` in `pre_exec` so they do not inherit `SIG_IGN`.
+/// `SIGTERM`/`SIGINT` back to `SIG_DFL` at launch so they do not inherit `SIG_IGN`.
 pub(crate) fn ignore_termination_signals_for_gcd() {
     // SAFETY: Setting `SIG_IGN` for `SIGTERM`/`SIGINT` is async-signal-safe and required by Apple's
     // `dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL)` documentation.
     unsafe {
         let _ = libc::signal(libc::SIGTERM, libc::SIG_IGN);
         let _ = libc::signal(libc::SIGINT, libc::SIG_IGN);
-    }
-}
-
-/// Resets `SIGTERM` and `SIGINT` dispositions back to `SIG_DFL` and unblocks the signal mask in
-/// the spawned child (`C1`, `H4`).
-///
-/// Required for every child spawned after `ignore_termination_signals_for_gcd()` (such as
-/// `exec-and-forget` and `exec-on-workspace-change` processes) because POSIX preserves both
-/// `SIG_IGN` and blocked signal masks across `exec`, which would otherwise break `Ctrl+C` and
-/// `kill` in user terminals and scripts.
-pub fn configure_child_default_signals(cmd: &mut Command) {
-    // SAFETY: The `pre_exec` closure runs after `fork()` and strictly invokes async-signal-safe
-    // `libc::signal(..., SIG_DFL)`, `libc::sigemptyset`, and `libc::sigprocmask` with zero heap
-    // allocations, locks, Objective-C, or panics.
-    unsafe {
-        cmd.pre_exec(|| {
-            let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
-            let _ = libc::signal(libc::SIGINT, libc::SIG_DFL);
-            let mut empty = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
-            if libc::sigemptyset(empty.as_mut_ptr()) == 0 {
-                let _ = libc::sigprocmask(libc::SIG_SETMASK, empty.as_ptr(), std::ptr::null_mut());
-            }
-            Ok(())
-        });
     }
 }
 
@@ -224,47 +200,61 @@ pub fn spawn_macos_watchdog_child(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::os::unix::process::ExitStatusExt;
-
+mod fork_regression {
+    use super::super::spawn::{spawn_exec, tray_status};
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FORKED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn record_fork() {
+        let _ = std::panic::catch_unwind(|| FORKED.store(true, Ordering::SeqCst));
+    }
 
     #[test]
-    fn configure_child_default_signals_restores_sigterm_and_sigint_from_sig_ign_and_blocked_mask() {
-        for (sig, cmd_str) in [
+    fn launch_avoids_atfork_handlers() -> io::Result<()> {
+        const MARKER: &str = "AEROGRID_ATFORK_TEST";
+        if std::env::var_os(MARKER).is_none() {
+            let status = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "native::ffi::fork_regression::launch_avoids_atfork_handlers",
+                ])
+                .env(MARKER, "1")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        // SAFETY: Test subprocess only. Static parent callback never unwinds or borrows data.
+        let rc = unsafe { libc::pthread_atfork(None, Some(record_fork), None) };
+        assert_eq!(rc, 0);
+        let cmd = Command::new("/usr/bin/true");
+        let _child = spawn_exec(&cmd)?;
+        assert!(tray_status(&cmd)?.success());
+        // SAFETY: Only the isolated subprocess changes its own signal state. No callbacks.
+        unsafe {
+            let mut mask = 0;
+            for sig in [libc::SIGTERM, libc::SIGINT] {
+                assert_ne!(libc::signal(sig, libc::SIG_IGN), libc::SIG_ERR);
+                assert_eq!(libc::sigaddset(&raw mut mask, sig), 0);
+            }
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, &raw const mask, std::ptr::null_mut()),
+                0
+            );
+        }
+        for (sig, script) in [
             (libc::SIGTERM, "kill -TERM $$"),
             (libc::SIGINT, "kill -INT $$"),
         ] {
-            let mut cmd = Command::new(Path::new("/bin/sh"));
-            cmd.arg("-c").arg(cmd_str);
-            // First poison BOTH `SIG_IGN` AND the blocked signal mask strictly inside the child
-            // process (without mutating the test runner's own signal state), then run
-            // `configure_child_default_signals` so deleting its body guaranteed fails this test (`H3`).
-            // SAFETY: Async-signal-safe `libc::signal`/`sigemptyset`/`sigaddset`/`sigprocmask` only.
-            unsafe {
-                cmd.pre_exec(|| {
-                    let _ = libc::signal(libc::SIGTERM, libc::SIG_IGN);
-                    let _ = libc::signal(libc::SIGINT, libc::SIG_IGN);
-                    let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
-                    if libc::sigemptyset(mask.as_mut_ptr()) == 0 {
-                        let _ = libc::sigaddset(mask.as_mut_ptr(), libc::SIGTERM);
-                        let _ = libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT);
-                        let _ =
-                            libc::sigprocmask(libc::SIG_BLOCK, mask.as_ptr(), std::ptr::null_mut());
-                    }
-                    Ok(())
-                });
-            }
-            configure_child_default_signals(&mut cmd);
-            let status = match cmd.status() {
-                Ok(s) => s,
-                Err(err) => panic!("failed to run /bin/sh child signal test: {err}"),
-            };
-            assert_eq!(
-                status.signal(),
-                Some(sig),
-                "child MUST terminate by signal {sig} even after prior SIG_IGN + SIG_BLOCK"
-            );
+            let mut shell = Command::new(Path::new("/bin/sh"));
+            shell.args(["-c", script]);
+            assert_eq!(tray_status(&shell)?.signal(), Some(sig));
         }
+        assert!(
+            !FORKED.load(Ordering::SeqCst),
+            "launch entered fork handlers"
+        );
+        Ok(())
     }
 }
