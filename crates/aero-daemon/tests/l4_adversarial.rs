@@ -7877,7 +7877,7 @@ mod gnome_probe_backpressure {
                     probes.push(token);
                 }
                 msg @ Command::UpdateTrayState { .. } if trays > 0 => {
-                    assert!(serde_json::to_vec(&msg)? == frame[..frame.len() - 1]);
+                    assert_eq!(serde_json::to_vec(&msg)?, frame[..frame.len() - 1]);
                     trays -= 1;
                 }
                 Command::QueryPointer { token: 11 } if normal == 0 && trays == 0 => normal += 1,
