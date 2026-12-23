@@ -111,6 +111,19 @@ unsafe extern "C" {
 /// process does not exist, is a zombie (`SZOMB`), or cannot be queried (`TDD.md §7.1`, `H6`).
 #[must_use]
 pub fn process_start_time_us(pid: u32) -> Option<u64> {
+    match process_identity(pid)? {
+        ProcessIdentity::Zombie => None,
+        ProcessIdentity::Live(start) => Some(start),
+    }
+}
+
+pub(super) enum ProcessIdentity {
+    Zombie,
+    Live(u64),
+}
+
+/// An inaccessible process is unknown, distinct from a confirmed zombie.
+pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
     let pid_i32 = libc::pid_t::try_from(pid).ok()?;
     if pid_i32 <= 0 {
         return None;
@@ -123,7 +136,7 @@ pub fn process_start_time_us(pid: u32) -> Option<u64> {
         libc::proc_pidinfo(
             pid_i32,
             libc::PROC_PIDTBSDINFO,
-            0,
+            1, // Include unreaped zombies. Zero omits them even while kill(pid, 0) succeeds.
             info.as_mut_ptr().cast::<libc::c_void>(),
             expected_size,
         )
@@ -134,13 +147,13 @@ pub fn process_start_time_us(pid: u32) -> Option<u64> {
     // SAFETY: `proc_pidinfo` returned `>= size_of::<libc::proc_bsdinfo>()`, initializing `info`.
     let info = unsafe { info.assume_init() };
     if info.pbi_status == libc::SZOMB {
-        return None;
+        return Some(ProcessIdentity::Zombie);
     }
     let start_us = info
         .pbi_start_tvsec
         .saturating_mul(1_000_000)
         .saturating_add(info.pbi_start_tvusec);
-    (start_us != 0).then_some(start_us)
+    (start_us != 0).then_some(ProcessIdentity::Live(start_us))
 }
 
 pub(super) fn process_definitely_gone(pid: u32) -> bool {

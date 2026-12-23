@@ -9,7 +9,7 @@
 //! - Probes `IsSecureEventInputEnabled()` strictly on the Main Thread, debounced `>= 250 ms`,
 //!   driven only by `NSWorkspaceDidActivateApplicationNotification`, `AXFocusedWindowChanged`,
 //!   `LeftMouseUp`, and an active-only `1.5 s` timer (0 Hz when Secure Input is off or locked).
-//! - Queries `IOKit` `IOConsoleUsers` ONLY on `false -> true` transition (or exited culprit PID)
+//! - Queries `IOKit` `IOConsoleUsers` on activation and active timer ticks
 //!   with an RAII [`OwnedIoObject`] calling `IOObjectRelease` unconditionally in `Drop` (`C5`).
 //! - Filters `IOConsoleUsers` for the active console Fast User Switching session
 //!   (`kCGSSessionOnConsoleKey == true && kCGSSessionUserIDKey == geteuid()`).
@@ -40,6 +40,8 @@ pub(crate) const SECURE_INPUT_ACTIVE_POLL: Duration = Duration::from_millis(1500
 pub(crate) struct SecureInputCulprit {
     pub pid: Option<u32>,
     pub display_name: String,
+    pub exited: bool,
+    start_time: Option<u64>,
 }
 
 /// RAII wrapper guaranteeing `IOObjectRelease` runs on every exit path (`C5`).
@@ -139,6 +141,13 @@ impl SecureInputTracker {
         self.last_probe_at = Some(now);
 
         let enabled = CarbonHotkeyManager::is_secure_input_enabled();
+        if enabled && self.active && !force {
+            return SecureInputUpdate::Unchanged;
+        }
+        self.observe(enabled, query_secure_input_pid_from_iokit)
+    }
+
+    fn observe(&mut self, enabled: bool, owner: impl FnOnce() -> Option<u32>) -> SecureInputUpdate {
         if !enabled {
             if self.active {
                 self.active = false;
@@ -148,21 +157,20 @@ impl SecureInputTracker {
             return SecureInputUpdate::Unchanged;
         }
 
-        let need_culprit_refresh = !self.active
-            || self
-                .culprit
-                .as_ref()
-                .and_then(|c| c.pid)
-                .is_some_and(super::ffi::process_definitely_gone);
-
-        self.active = true;
-        if need_culprit_refresh {
-            let culprit = resolve_secure_input_culprit();
-            self.culprit = Some(culprit.clone());
-            SecureInputUpdate::Activated(culprit)
-        } else {
-            SecureInputUpdate::Unchanged
+        // A transiently missing IOKit sample cannot establish a new identity.
+        let reported = owner().or_else(|| self.culprit.as_ref().and_then(|c| c.pid));
+        let previous = self.culprit.as_ref().filter(|c| c.pid == reported);
+        // Do not blame a new process that inherited a stale PID during the same episode.
+        if previous.is_some_and(|c| c.exited) {
+            return SecureInputUpdate::Unchanged;
         }
+        let culprit = resolve_secure_input_culprit(reported, previous);
+        if previous == Some(&culprit) {
+            return SecureInputUpdate::Unchanged;
+        }
+        self.active = true;
+        self.culprit = Some(culprit.clone());
+        SecureInputUpdate::Activated(culprit)
     }
 }
 
@@ -273,18 +281,106 @@ fn resolve_process_name(pid: u32) -> Option<String> {
     None
 }
 
-fn resolve_secure_input_culprit() -> SecureInputCulprit {
-    match query_secure_input_pid_from_iokit() {
-        Some(pid) => {
-            let name = resolve_process_name(pid).unwrap_or_else(|| format!("PID {pid}"));
-            SecureInputCulprit {
-                pid: Some(pid),
-                display_name: name,
-            }
+fn resolve_secure_input_culprit(
+    pid: Option<u32>,
+    previous: Option<&SecureInputCulprit>,
+) -> SecureInputCulprit {
+    use super::ffi::ProcessIdentity;
+    let prior = previous.and_then(|owner| owner.start_time);
+    let (start_time, exited) = match pid.and_then(super::ffi::process_identity) {
+        Some(ProcessIdentity::Zombie) => (None, true),
+        Some(ProcessIdentity::Live(start)) => (Some(start), prior.is_some_and(|old| old != start)),
+        None => (None, pid.is_some_and(super::ffi::process_definitely_gone)),
+    };
+    let display_name = if exited {
+        "app exited, save work and log out".to_owned()
+    } else if let Some(id) = pid {
+        resolve_process_name(id).unwrap_or_else(|| format!("PID {id}"))
+    } else {
+        "unknown app".to_owned()
+    };
+    SecureInputCulprit {
+        pid,
+        display_name,
+        exited,
+        start_time: start_time.or(prior),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn pid_reuse_after_missing_sample_keeps_the_exited_warning() {
+        let mut tracker = SecureInputTracker::default();
+        let pid = std::process::id();
+        let _ = tracker.observe(true, || Some(pid));
+        if let Some(owner) = tracker.culprit.as_mut() {
+            owner.start_time = Some(1);
         }
-        None => SecureInputCulprit {
-            pid: None,
-            display_name: "unknown app".to_owned(),
-        },
+        assert!(matches!(
+            tracker.observe(true, || None),
+            SecureInputUpdate::Activated(owner) if owner.exited
+        ));
+        assert_eq!(
+            tracker.observe(true, || Some(pid)),
+            SecureInputUpdate::Unchanged
+        );
+    }
+
+    #[test]
+    fn zombie_owner_does_not_appear_live() -> std::io::Result<()> {
+        let mut child = Command::new("/usr/bin/true").spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut owner = resolve_secure_input_culprit(Some(child.id()), None);
+        while !owner.exited && Instant::now() < deadline {
+            std::thread::yield_now();
+            owner = resolve_secure_input_culprit(Some(child.id()), None);
+        }
+        assert!(child.wait()?.success());
+        assert!(owner.exited);
+        Ok(())
+    }
+
+    #[test]
+    fn exited_owner_is_actionable_and_only_carbon_clears_warning() -> std::io::Result<()> {
+        let mut tracker = SecureInputTracker::default();
+        let mut child = Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        let reported = child.id();
+        assert!(
+            matches!(tracker.observe(true,||Some(reported)), SecureInputUpdate::Activated(ref c) if !c.exited)
+        );
+        assert_eq!(
+            tracker.observe(true, || Some(reported)),
+            SecureInputUpdate::Unchanged
+        );
+        drop(child.stdin.take());
+        assert!(child.wait()?.success());
+        let stale = tracker.observe(true, || Some(reported));
+        assert!(
+            matches!(stale,SecureInputUpdate::Activated(ref owner) if owner.display_name.contains("exited") && owner.display_name.contains("log out")),
+            "{stale:?}"
+        );
+        assert_eq!(tracker.observe(true, || None), SecureInputUpdate::Unchanged);
+        assert_eq!(
+            tracker.observe(true, || Some(reported)),
+            SecureInputUpdate::Unchanged
+        );
+        assert!(
+            matches!(tracker.observe(true,||Some(std::process::id())), SecureInputUpdate::Activated(owner) if owner.pid == Some(std::process::id()))
+        );
+        assert_eq!(
+            tracker.observe(false, || panic!("must not query owner")),
+            SecureInputUpdate::Deactivated
+        );
+        assert_eq!(
+            tracker.observe(false, || None),
+            SecureInputUpdate::Unchanged
+        );
+        Ok(())
     }
 }

@@ -285,10 +285,14 @@ impl MacOsHudManager {
         let hud = self
             .secure_input_hud
             .get_or_insert_with(|| HudWindow::create(mtm, 420.0, 48.0, NSStatusWindowLevel));
-        let text = format!(
-            "Hotkeys paused — Secure Input active ({})",
-            culprit.display_name
-        );
+        let text = if culprit.exited {
+            "Secure Input — App exited. Save work and log out.".to_owned()
+        } else {
+            format!(
+                "Hotkeys paused — Secure Input active ({})",
+                culprit.display_name
+            )
+        };
         hud.show_text(mtm, &text, focused_monitor_id, true);
     }
 
