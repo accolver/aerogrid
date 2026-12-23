@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/desktop.yml'
+      - '.github/bridge-tools/**'
       - 'bridges/**'
       - 'crates/**'
       - 'tests/e2e/**'
@@ -35,7 +36,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check recorded reconnect geometry
@@ -68,7 +69,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
@@ -89,7 +90,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/bridge-tools"
           source "$RUNNER_TEMP/bridge-tools/bin/activate"
           pip install 'https://codeload.github.com/GNOME/extensions-web/zip/6eb6c127bccf02dfb61f3593bc4a8340de113d03#subdirectory=shexli'
-          npm install --prefix "$RUNNER_TEMP/bridge-tools" --ignore-scripts --no-audit --no-fund eslint@9.39.5
+          cp .github/bridge-tools/package{,-lock}.json "$RUNNER_TEMP/bridge-tools/"
+          (cd "$RUNNER_TEMP/bridge-tools" && npm ci --ignore-scripts --no-audit --no-fund)
           export PATH="$RUNNER_TEMP/bridge-tools/node_modules/.bin:$PATH"
           bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh
       - name: Replay GNOME gesture failure diagnostics
@@ -159,7 +161,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
