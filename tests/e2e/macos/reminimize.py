@@ -10,7 +10,8 @@ from daily import Session, cancel, foreground, partition, require, wait
 from multi import topology
 
 
-def run(s, monitor, suspended):
+def run(s, monitor, mode):
+    suspended = mode != "live"
     errors = []
     screens = topology(s, errors)
     require(not errors and monitor in (2, 3), "expected external monitor 2 or 3")
@@ -32,7 +33,8 @@ def run(s, monitor, suspended):
                 and s.records[tile]["miniaturized"] and s.records[tile]["frame"] == target)
 
     s.observe("confirmed manager minimize", confirmed, [tile])
-    (s.work / "confirmed.json").write_bytes(s.wal.read_bytes())
+    original = s.wal.read_bytes()
+    (s.work / "confirmed.json").write_bytes(original)
 
     def prompt(message, expected):
         (s.work / "prompt").write_text(message)
@@ -46,16 +48,31 @@ def run(s, monitor, suspended):
 
         wait(message, changed, s.children, 150)
 
+    def stopped():
+        result = subprocess.run(["/bin/ps", "-p", str(daemon.pid), "-o", "state="],
+                                capture_output=True, text=True, check=True, timeout=2)
+        return result.stdout.strip().startswith("T")
+
     foreground()
     require(daemon.peer() == daemon.pid, "wrong daemon")
     if suspended:
         daemon.send(signal.SIGSTOP)
     try:
-        prompt("Restore the minimized fixture from the Dock now.", False)
-        s.observe("user restored", lambda: not s.records[tile]["miniaturized"])
-        prompt("Click the yellow minimize button on the restored window.", True)
+        if suspended:
+            wait("daemon suspended", stopped, s.children, 4)
+        if mode != "manager":
+            prompt("Restore the minimized fixture from the Dock now.", False)
+            s.observe("user restored", lambda: not s.records[tile]["miniaturized"])
+            prompt("Click the yellow minimize button on the restored window.", True)
+            s.observe("user minimized", lambda: s.records[tile]["miniaturized"], [tile])
         (s.work / "prompt").write_text("Checking recovery. Leave windows untouched.")
-        s.observe("user minimized", lambda: s.records[tile]["miniaturized"], [tile])
+        if suspended:
+            # Compare the two histories only when the original manager record
+            # and the pre-crash native window state still agree.
+            s.observe("same minimized window and journal record before crash", confirmed, [tile])
+            require(json.loads(s.wal.read_bytes())["entries"] == json.loads(original)["entries"],
+                    "journal record changed during suspension")
+            require(stopped(), "daemon resumed before crash")
         before = s.frames[control]
         if s.wal.exists():
             (s.work / "before-crash.json").write_bytes(s.wal.read_bytes())
@@ -73,6 +90,10 @@ def run(s, monitor, suspended):
     wait("recovery exited", lambda: subprocess.run(
         ["pgrep", "-u", str(os.getuid()), "-ix", "AeroGridDaemon|aerogrid-watchdog"],
         stdout=subprocess.DEVNULL, timeout=2).returncode == 1, s.children, 15)
+    if mode == "manager":
+        s.observe("manager minimize reversed", lambda: s.frames[tile] == target
+                  and s.frames[control] == before and not s.wal.exists())
+        return
     s.observe("user minimize preserved", lambda: s.records[tile]["miniaturized"]
               and s.frames[control] == before and not s.wal.exists(), [tile])
 
@@ -81,11 +102,12 @@ if __name__ == "__main__":
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, cancel)
     require(os.environ.get("AEROGRID_EXPERIMENTAL_MINIMIZE") == "1", "experiment required")
-    require(sys.argv[5:] in (["live"], ["suspended"]), "choose live or suspended")
+    require(sys.argv[5:] in (["manager"], ["live"], ["suspended"]),
+            "choose manager, live or suspended")
     session = Session(*(Path(arg).resolve() for arg in sys.argv[1:4]))
     try:
         (session.work / "prompt").write_text("Preparing. Leave cables connected.")
         session.start()
-        run(session, int(sys.argv[4]), sys.argv[5] == "suspended")
+        run(session, int(sys.argv[4]), sys.argv[5])
     finally:
         session.shutdown()

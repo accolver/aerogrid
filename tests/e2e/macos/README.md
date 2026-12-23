@@ -275,19 +275,24 @@ directory and compare BEFORE, RESTORED and the final frames.
 
 Use the same disposable three-screen setup, authorized bundle and multi
 fixture as the cable test. Keep all cables attached. Choose the monitor
-number of the oversized tile. Run once with `live`, then with `suspended`
-and a fresh private work directory.
+number of the oversized tile. Run `manager`, `live` and `suspended` on
+the same monitor, using a fresh private work directory for each run.
 
 ```sh
 WORK=$(mktemp -d "$HOME/ag-remin.XXXXXX")
 AEROGRID_DISPOSABLE_AQUA=1 AEROGRID_EXPERIMENTAL_MINIMIZE=1 \
   python3 -Bu tests/e2e/macos/reminimize.py "$WORK" \
-  "$APP/Contents/MacOS" "$FIXTURE" 2 live
+  "$APP/Contents/MacOS" "$FIXTURE" 2 manager
 ```
 
 Set `APP` to the signed app bundle and `FIXTURE` to the multi fixture
-executable. Follow the other window's prompts. Restore the minimized
-window from the Dock and wait for the yellow-button prompt before
+executable. In the `manager` control, leave the minimized tile untouched.
+The test suspends the daemon and requires recovery to restore the tile
+to its exact original frame, preserve the visible sibling and clear the
+journal. This catches a recovery path that simply skips all minimized
+windows. For `live` and `suspended`, follow the other window's prompts.
+Restore the minimized window from the Dock and wait for the yellow-button
+prompt before
 minimizing it again. The suspended variant stops only the private daemon
 after confirming the journal entry. Both runs require the same window
 to stay minimized after SIGKILL, the visible control to stay unchanged
