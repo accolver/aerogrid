@@ -3505,6 +3505,12 @@ async fn gnome_warp_during_wal_requires_fresh_hide_authorization()
 #[tokio::test(start_paused = true)]
 async fn gnome_two_late_publications_preserve_both_deadlines_without_bridge_probes()
 -> Result<(), Box<dyn std::error::Error>> {
+    gnome_deadline_trial(true).await?;
+    gnome_deadline_trial(false).await
+}
+
+async fn gnome_deadline_trial(recover: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use aero_daemon::{WalDocument, WalPayload, WalWriter};
     let tmp = tempfile::tempdir()?;
     let gate = Arc::new(late_wal::Gate {
         disk: aero_daemon::DiskWalWriter::new(tmp.path().join("state/recovery.json")),
@@ -3525,10 +3531,45 @@ async fn gnome_two_late_publications_preserve_both_deadlines_without_bridge_prob
     h.spawn_window(20, 100, "private");
     assert_eq!(h.run_ipc_sync(&["debug-windows"]).stdout, "");
     h.run_ipc_sync(&["workspace", "2"]);
+    // Preserve a known empty journal while both writes are stalled, as
+    // observed in #249. The alternate trial publishes each write late.
+    let config = PlanCoordinatorConfig::default();
+    let empty = WalDocument::seal(WalPayload {
+        schema_version: aero_daemon::WAL_SCHEMA_VERSION,
+        daemon_pid: config.daemon_pid,
+        os_boot_id: config.os_boot_id,
+        wal_seq: 0,
+        updated_at_ms: 0,
+        monitors: vec![],
+        entries: vec![],
+    })?;
+    gate.disk.write_wal(&empty)?;
+    let mut held: Vec<std::sync::mpsc::SyncSender<()>> = Vec::new();
     let mut sequences = Vec::new();
-    for _ in 0..2 {
+    for attempt in 0..=2 {
+        if attempt == 2 {
+            advance_gnome_final_retry(&mut h, &sequences, &gate.disk, recover.then_some(&empty))
+                .await?;
+        }
         let packet = h.next_hide();
-        sequences.push(packet.plan.wal_seq);
+        let seq = packet.plan.wal_seq;
+        assert!(sequences.last().is_none_or(|&prior| prior < seq));
+        sequences.push(seq);
+        if attempt == 2 && recover {
+            assert_eq!(h.execute(packet).await, []);
+            for tx in held {
+                tx.send(())?;
+                gate.finished.notified().await;
+            }
+            let journal =
+                aero_daemon::read_and_verify_wal(gate.disk.path())?.ok_or("missing journal")?;
+            assert_eq!(journal.payload.wal_seq, seq);
+            assert_eq!(journal.payload.entries.len(), 2);
+            for id in [10, 20] {
+                assert!(h.backend.is_hidden(PlatformWindowHandle(id)));
+            }
+            return Ok(());
+        }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         *gate.release.lock().map_err(|_| "gate")? = Some(rx);
         let task = tokio::spawn(h.coordinator.clone().execute_packet_async(packet));
@@ -3545,8 +3586,12 @@ async fn gnome_two_late_publications_preserve_both_deadlines_without_bridge_prob
                 ..
             }]
         ));
-        tx.send(())?;
-        gate.finished.notified().await;
+        if recover {
+            held.push(tx);
+        } else {
+            tx.send(())?;
+            gate.finished.notified().await;
+        }
         let at = h.clock.advance_ms(1);
         for outcome in outcomes {
             h.brain
@@ -3561,11 +3606,52 @@ async fn gnome_two_late_publications_preserve_both_deadlines_without_bridge_prob
     for id in [10, 20] {
         assert!(!h.backend.is_hidden(PlatformWindowHandle(id)));
     }
+    check_gnome_deadlines(&h.run_ipc_sync(&["debug-windows"]).stdout, &sequences);
+    Ok(())
+}
+
+async fn advance_gnome_final_retry(
+    h: &mut L4Harness,
+    sequences: &[u64],
+    disk: &aero_daemon::DiskWalWriter,
+    unchanged: Option<&aero_daemon::WalDocument>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // 100 ms have passed since the second missed deadline. Neither
+    // an unrelated plan nor the next 399 ms may spend the final try.
+    assert!(h.brain.has_pending_deadlines());
+    assert!(h.brain.take_pending_async_plans().is_empty());
+    assert_eq!(h.coordinator.current_recovery_entries(), []);
     let trace = h.run_ipc_sync(&["debug-windows"]).stdout;
+    if let Some(empty) = unchanged {
+        assert_eq!(
+            aero_daemon::read_and_verify_wal(disk.path())?.as_ref(),
+            Some(empty)
+        );
+    } else {
+        check_gnome_deadlines(&trace, sequences);
+    }
+    h.run_ipc_sync(&["move-mouse", "monitor-force-center"]);
+    let mut plans = h.brain.take_pending_async_plans();
+    assert_eq!(plans.len(), 1);
+    let warp = plans.pop().ok_or("no warp")?;
+    assert!(warp.plan.warp_pointer.is_some());
+    assert_eq!(warp.plan.hides, []);
+    assert_eq!(h.execute(warp).await, []);
+    // Each IPC command above advanced SimClock by 1 ms.
+    h.brain.drain_all(h.clock.advance_ms(397));
+    assert!(h.brain.take_pending_async_plans().is_empty());
+    for id in [10, 20] {
+        assert!(!h.backend.is_hidden(PlatformWindowHandle(id)));
+    }
+    h.brain.drain_all(h.clock.advance_ms(1));
+    Ok(())
+}
+
+fn check_gnome_deadlines(trace: &str, sequences: &[u64]) {
     assert!(!trace.contains("private"));
     let rows: Vec<_> = trace.trim().lines().collect();
-    assert_eq!(rows.len(), 4);
-    let (lines, decisions) = rows.split_at(2);
+    assert_eq!(rows.len(), sequences.len() * 2);
+    let (lines, decisions) = rows.split_at(sequences.len());
     assert!(
         decisions
             .iter()
@@ -3599,7 +3685,6 @@ async fn gnome_two_late_publications_preserve_both_deadlines_without_bridge_prob
         assert!(line.contains("renamed=Some((") && line.contains(", true))"));
         assert!(line.ends_with("\"deadline\")) hide_dispatch=None"));
     }
-    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

@@ -561,8 +561,8 @@ struct GnomeHideRetries {
     /// Independent of storage failures: even a spent retry can be superseded
     /// before Stage B. Only an interrupted packet needs a standalone solve.
     pending: BTreeMap<PlatformWindowHandle, PendingGnomeHide>,
-    /// One automatic retry per uninterrupted intent. None means spent.
-    deadlines: BTreeMap<PlatformWindowHandle, Option<SimInstant>>,
+    /// One normal retry per intent and a delayed final try only on missed WAL ACK.
+    deadlines: BTreeMap<PlatformWindowHandle, StorageRetry>,
     /// Geometry settlement alone cannot prove an unhide ran.
     restore: BTreeMap<PlatformWindowHandle, u64>,
     /// A lifecycle fence also cancels Stage A of an unstarted mixed packet.
@@ -947,7 +947,11 @@ impl DaemonBrain {
             || self.world.has_pending_transitions()
             || (!self.gnome_retry_frozen()
                 && (self.gnome_retries.refresh_deadline.is_some()
-                    || self.gnome_retries.deadlines.values().any(Option::is_some)))
+                    || self
+                        .gnome_retries
+                        .deadlines
+                        .values()
+                        .any(|r| r.deadline().is_some())))
             || self.unlock_prune_deadline.is_some()
             || (!self.world.is_lock_frozen()
                 && self
@@ -1659,16 +1663,15 @@ impl DaemonBrain {
                 .gnome_retries
                 .deadlines
                 .values()
-                .flatten()
-                .any(|&at| self.now >= at)
+                .any(|r| r.deadline().is_some_and(|at| self.now >= at))
         {
             // Eligible GNOME retries already contribute a hide to the diff.
             // A blocked retry alone must not renew unrelated pending hides.
             self.emit_layout_plan_inner(false);
             // Spend even if a pending native transition prevented dispatch.
-            for deadline in self.gnome_retries.deadlines.values_mut() {
-                if deadline.is_some_and(|at| self.now >= at) {
-                    *deadline = None;
+            for retry in self.gnome_retries.deadlines.values_mut() {
+                if retry.deadline().is_some_and(|at| self.now >= at) {
+                    *retry = StorageRetry::Exhausted;
                 }
             }
         }
@@ -4345,7 +4348,7 @@ impl DaemonBrain {
                                 // An earlier Stage B may already have reached the worker.
                                 continue;
                             }
-                            if self.keep_prior_hide(h) {
+                            if self.keep_prior_hide(h, Some(kind)) {
                                 continue;
                             }
                             release |= self.mac_parks.remove(&h).is_some_and(|p| p.held);
@@ -4413,7 +4416,7 @@ impl DaemonBrain {
                     self.gnome_retries.pending.get(&handle),
                     Some(PendingGnomeHide::InFlight(_))
                 )
-                && !self.keep_prior_hide(handle)
+                && !self.keep_prior_hide(handle, None)
             {
                 self.hidden_handles.remove(&handle);
                 self.geometry_fsm.remove_handle(handle);
@@ -4422,14 +4425,23 @@ impl DaemonBrain {
     }
 
     /// A failed hide does not discharge previous ownership.
-    fn keep_prior_hide(&mut self, handle: PlatformWindowHandle) -> bool {
+    fn keep_prior_hide(
+        &mut self,
+        handle: PlatformWindowHandle,
+        failure: Option<WalFailure>,
+    ) -> bool {
         if self.async_gnome() {
             self.gnome_retries.pending.remove(&handle);
             if self.enabled {
-                self.gnome_retries
-                    .deadlines
-                    .entry(handle)
-                    .or_insert_with(|| Some(self.now.saturating_add_us(100_000)));
+                let retries = &mut self.gnome_retries.deadlines;
+                let next = match failure {
+                    Some(kind) => StorageRetry::failed(retries.get(&handle), self.now, kind),
+                    // A rejected Stage B shares the first retry budget, but
+                    // cannot prove a missed WAL acknowledgement.
+                    None if retries.contains_key(&handle) => StorageRetry::Exhausted,
+                    None => StorageRetry::Scheduled(self.now.plus_millis(100)),
+                };
+                retries.insert(handle, next);
             }
             return self.tracks_gnome_hide(handle);
         }
@@ -6780,7 +6792,11 @@ impl DaemonBrain {
                     || self.coordinator.kwin_receipts()
                     || self.gnome_retries.pending.contains_key(&handle)
                     || (self.async_gnome()
-                        && matches!(self.gnome_retries.deadlines.get(&handle), Some(Some(_)))))
+                        && self
+                            .gnome_retries
+                            .deadlines
+                            .get(&handle)
+                            .is_some_and(|retry| retry.deadline().is_some())))
                 && !win.is_pending_native_transition()
             {
                 let already_hidden = self.hidden_handles.contains(&handle);
@@ -6797,8 +6813,16 @@ impl DaemonBrain {
                 }
                 if self.async_gnome()
                     && (self.gnome_retry_frozen()
-                        || (self.gnome_retries.deadlines.get(&handle) == Some(&None)
-                            && !self.gnome_retries.pending.contains_key(&handle)))
+                        || (!self.gnome_retries.pending.contains_key(&handle)
+                            && self
+                                .gnome_retries
+                                .deadlines
+                                .get(&handle)
+                                .is_some_and(|retry| match retry {
+                                    StorageRetry::Scheduled(_) => false,
+                                    StorageRetry::TimeoutScheduled(at) => self.now < *at,
+                                    _ => true,
+                                })))
                 {
                     continue;
                 }
@@ -7382,8 +7406,8 @@ impl DaemonBrain {
                         .pending
                         .insert(h, PendingGnomeHide::InFlight(op.tx_gen));
                 }
-                if let Some(deadline) = self.gnome_retries.deadlines.get_mut(&h) {
-                    *deadline = None;
+                if let Some(retry) = self.gnome_retries.deadlines.get_mut(&h) {
+                    retry.dispatched();
                 }
                 self.handle_last_plan_id.insert(h, plan.plan_id);
             }
