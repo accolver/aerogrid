@@ -1516,7 +1516,7 @@ async fn run_until_shutdown(
 fn wayland_event_sink(
     sink: std::sync::Arc<aero_daemon::FifoPlatformEventSink>,
     quit: std::sync::Arc<tokio::sync::Notify>,
-    editor: Option<kde_config::Editor>,
+    editor: Option<wayland_config::Editor>,
 ) -> aero_backend_linux_wayland::gnome::WaylandEventSink {
     use aero_platform::{PlatformEvent, TrayAction};
     std::sync::Arc::new(move |ev| {
@@ -1649,8 +1649,8 @@ async fn run_wayland_daemon_async(
     // Tokio worker threads, which panics & `SIGABRT`s on the first causal event, `R2-C1`)!
     let deferred_sink = aero_daemon::FifoPlatformEventSink::new();
     let quit = Arc::new(tokio::sync::Notify::new());
-    let editor = (profile == TargetProfile::LinuxKde && !flags.read_only)
-        .then(|| kde_config::Editor::new(flags.config_path.clone(), clock_origin));
+    let editor = (!flags.read_only)
+        .then(|| wayland_config::Editor::new(flags.config_path.clone(), clock_origin, profile));
     let event_sink = wayland_event_sink(Arc::clone(&deferred_sink), Arc::clone(&quit), editor);
 
     let loaded = aero_daemon::LoadedProbe::from_env(profile);
@@ -2679,10 +2679,10 @@ const fn default_host_profile() -> aero_config::TargetProfile {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod config_file;
-#[cfg(target_os = "linux")]
-mod kde_config;
 #[cfg(target_os = "macos")]
 mod mac_config;
+#[cfg(target_os = "linux")]
+mod wayland_config;
 
 fn main() -> StdExitCode {
     #[cfg(target_os = "macos")]

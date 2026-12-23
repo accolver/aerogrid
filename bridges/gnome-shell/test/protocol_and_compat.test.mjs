@@ -22,7 +22,7 @@ import {
 
 // Run the actual extension with a deterministic Gio write scheduler. Only the
 // compositor and transport boundary are supplied here; no session bus or display.
-function heldBridge(wm = {}, gio = {}, PopupMenu = {}) {
+function heldBridge(wm = {}, gio = {}, PopupMenu = {}, toolkit = {}) {
     const timers = new Map();
     let sourceId = 0;
     const actors = [];
@@ -51,7 +51,7 @@ function heldBridge(wm = {}, gio = {}, PopupMenu = {}) {
             Config: { PACKAGE_VERSION: '46' },
             global: { get_pointer: () => [1, 2, 8], get_current_time: () => 1,
                 get_window_actors: () => actors }, Main: { layoutManager, wm },
-            Meta: { GrabOp: { MOVING: 1 } }, Clutter: { ModifierType: { MOD1_MASK: 8 } },
+            Meta: { GrabOp: { MOVING: 1 } }, Clutter: { ModifierType: { MOD1_MASK: 8 } }, ...toolkit,
         });
     const bridge = new Bridge();
     const signals = {};
@@ -1370,5 +1370,60 @@ test('GNOME tray groups workspace counts and retains legacy state and mode escap
         { type: 'TrayAction', action: 'SwitchWorkspace', workspace: 'E' },
         { type: 'TrayAction', action: 'SwitchWorkspace', workspace: '1' },
         { type: 'TrayAction', action: 'ExitModeToMain' },
+    ]);
+});
+
+test('Shell groups local icons and falls back on stale IDs, with guarded editor actions', async () => {
+    class Item {
+        children = [];
+        constructor(label) { this.label = label; }
+        setSensitive(value) { this.sensitive = value; }
+        connect(_signal, fn) { this.activate = fn; }
+        add_child(child) { this.children.push(child); }
+    }
+    const { bridge, drain } = heldBridge({}, {}, {
+        PopupMenuItem: Item, PopupSeparatorMenuItem: Item,
+    }, {
+        Clutter: { ActorAlign: { END: 2, CENTER: 3 } },
+        Shell: { WindowTracker: { get_default: () => ({ get_window_app: win => win.app }) } },
+        St: { BoxLayout: Item, Label: class { constructor({ text }) { this.text = text; } } },
+    });
+    const app = name => ({
+        is_window_backed: () => false, get_icon: () => ({}), get_name: () => name, create_icon_texture: size => ({ size }),
+    });
+    const chrome = app('Chrome');
+    for (const [id, current] of [[1, chrome], [2, chrome], [3, app('Sublime Text')]])
+        bridge._trackedWindows.set(id, { win: { app: current } });
+    let rows;
+    bridge._indicator = { menu: { removeAll() { rows = []; }, addMenuItem(row) { rows.push(row); } } };
+    bridge._panelLabel = { set_text() {} };
+    const draw = extra => bridge._rebuildTrayMenu({
+        workspaces: ['E'], workspace_window_counts: [3], workspace_window_ids: [[1, 2, 3]],
+        enabled: true, config_editor: true, ...extra,
+    });
+    draw({});
+    assert.equal(rows[0].label, '  E');
+    assert.deepEqual(rows[0].children[0].children.map(x => x.text || x.accessible_name),
+        ['Chrome', '2', 'Sublime Text']);
+    const edit = () => rows.find(item => item.label === 'Edit Config');
+    edit().activate();
+    rows.find(item => item.label === 'Open in Editor').activate();
+    for (const state of [{ read_only: true }, { enabled: false }]) {
+        draw(state);
+        assert.equal(edit().sensitive, false);
+        edit().activate();
+    }
+    chrome.get_icon = () => null;
+    draw({});
+    assert.equal(rows[0].label, '  E    3 windows');
+    chrome.get_icon = () => ({});
+    for (const ids of [null, [[1, 1, 3]], [[1, 2, 4]], [[1, 2]], [[1, 2, 3], []]]) {
+        draw({ workspace_window_ids: ids, config_editor: false });
+        assert.equal(rows[0].label, '  E    3 windows');
+        assert.equal(edit(), undefined);
+    }
+    assert.deepEqual(await drain(), [
+        { type: 'TrayAction', action: 'EditConfig' },
+        { type: 'TrayAction', action: 'OpenInEditor' },
     ]);
 });

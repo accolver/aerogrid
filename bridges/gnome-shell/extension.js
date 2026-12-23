@@ -337,6 +337,37 @@ export default class AeroGridGnomeBridge extends Extension {
         Main.panel.addToStatusArea('aerogrid', this._indicator);
     }
 
+    _workspaceApps(ids, count) {
+        if (!Array.isArray(ids) || ids.length !== count || new Set(ids).size !== count)
+            return null;
+        try {
+            const tracker = Shell.WindowTracker.get_default();
+            const apps = new Map();
+            for (const id of ids) {
+                const entry = Number.isSafeInteger(id) && this._trackedWindows.get(id);
+                const app = entry && tracker.get_window_app(entry.win);
+                if (!app || app.is_window_backed() || !app.get_icon()) return null;
+                apps.set(app, (apps.get(app) || 0) + 1);
+                if (apps.size > 6) return null;
+            }
+            const row = new St.BoxLayout({
+                x_expand: true, x_align: Clutter.ActorAlign.END,
+                y_align: Clutter.ActorAlign.CENTER, style: 'spacing: 6px;',
+            });
+            for (const [app, total] of apps) {
+                const icon = app.create_icon_texture(18);
+                if (!icon) return null;
+                icon.accessible_name = app.get_name();
+                row.add_child(icon);
+                if (total > 1) row.add_child(new St.Label({ text: String(total) }));
+            }
+            return row;
+        } catch {
+            // A window can close while its last snapshot is still in flight.
+            return null;
+        }
+    }
+
     _rebuildTrayMenu(state) {
         if (!this._indicator) {
             return;
@@ -376,13 +407,17 @@ export default class AeroGridGnomeBridge extends Extension {
         // Older daemons send just names. A partial snapshot must not mislabel a workspace.
         const grouped = Array.isArray(counts) && counts.length === workspaces.length &&
             counts.every(count => Number.isSafeInteger(count) && count >= 0);
+        const ids = state.workspace_window_ids;
+        const aligned = grouped && Array.isArray(ids) && ids.length === workspaces.length;
         let empty = null;
         for (const [index, name] of workspaces.entries()) {
             const count = grouped ? counts[index] : null;
-            const suffix = count ? `    ${count} window${count === 1 ? '' : 's'}` : '';
+            const apps = aligned && count && this._workspaceApps(ids[index], count);
+            const suffix = count && !apps ? `    ${count} window${count === 1 ? '' : 's'}` : '';
             const item = new PopupMenu.PopupMenuItem(
                 `${name === ws ? '• ' : '  '}${name}${suffix}`
             );
+            if (apps) item.add_child(apps);
             item.setSensitive(interactive);
             item.connect('activate', () =>
                 this._send({ type: 'TrayAction', action: 'SwitchWorkspace', workspace: name })
@@ -408,6 +443,16 @@ export default class AeroGridGnomeBridge extends Extension {
         );
         this._indicator.menu.addMenuItem(toggleItem);
 
+        if (state.config_editor === true) {
+            for (const [label, action] of [['Edit Config', 'EditConfig'], ['Open in Editor', 'OpenInEditor']]) {
+                const item = new PopupMenu.PopupMenuItem(label);
+                item.setSensitive(interactive);
+                item.connect('activate', () => {
+                    if (interactive) this._send({ type: 'TrayAction', action });
+                });
+                this._indicator.menu.addMenuItem(item);
+            }
+        }
         const reloadItem = new PopupMenu.PopupMenuItem('Reload Config');
         reloadItem.setSensitive(interactive);
         reloadItem.connect('activate', () =>

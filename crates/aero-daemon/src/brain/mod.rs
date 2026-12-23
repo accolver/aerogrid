@@ -1314,10 +1314,12 @@ impl DaemonBrain {
         } else {
             aero_platform::backend::MacTrayDetails::default()
         };
-        // GNOME gets aggregate counts only. Its workspace names remain sorted.
+        // Shell already owns these handles. Keep the app metadata local.
         let mut workspace_window_counts = Vec::new();
+        let mut workspace_window_ids = Vec::new();
         if self.profile == TargetProfile::LinuxGnome {
             workspace_window_counts.resize(workspaces.len(), 0);
+            workspace_window_ids.resize_with(workspaces.len(), Vec::new);
             for (key, win) in self.world.windows() {
                 if !win.is_alive() {
                     continue;
@@ -1326,12 +1328,17 @@ impl DaemonBrain {
                     let name = self.world.workspaces()[ws].name.as_str();
                     if let Ok(i) = workspaces.binary_search_by(|s| s.as_str().cmp(name)) {
                         workspace_window_counts[i] += 1;
+                        if let Some(handle) = win.platform_handle() {
+                            workspace_window_ids[i].push(handle.0);
+                        }
                     }
                 }
             }
         }
         let next = TrayMenuState {
             workspace_window_counts,
+            workspace_window_ids,
+            config_editor: self.profile == TargetProfile::LinuxGnome,
             mac,
             visible_workspaces,
             active_workspace,

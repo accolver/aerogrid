@@ -17484,7 +17484,7 @@ fn mac_service_float_release_only_drag_is_remembered() {
 }
 
 #[test]
-fn gnome_tray_reports_only_aggregate_counts_in_workspace_order() {
+fn gnome_tray_reports_counts_and_shell_handles_in_workspace_order() {
     let mut h = L4Harness::new(
         "config-version = 2\npersistent-workspaces = ['1','E','Z']",
         TargetProfile::LinuxGnome,
@@ -17501,6 +17501,10 @@ fn gnome_tray_reports_only_aggregate_counts_in_workspace_order() {
     let state = read(&h);
     assert_eq!(state.workspaces, ["1", "E", "Z"]);
     assert_eq!(state.workspace_window_counts, [0, 2, 0]);
+    assert!(state.config_editor);
+    assert_eq!(state.workspace_window_ids, [vec![], vec![1, 2], vec![]]);
+    let json = serde_json::to_string(&state).unwrap_or_else(|e| panic!("serialize tray: {e}"));
+    assert!(!json.contains("Private title") && !json.contains("pid"));
     assert_eq!(state.mac, aero_platform::backend::MacTrayDetails::default());
     assert_eq!(
         h.run_ipc_sync(&["move-node-to-workspace", "--window-id", "2", "Z"])
@@ -17508,6 +17512,7 @@ fn gnome_tray_reports_only_aggregate_counts_in_workspace_order() {
         0
     );
     assert_eq!(read(&h).workspace_window_counts, [0, 1, 1]);
+    assert_eq!(read(&h).workspace_window_ids, [vec![], vec![1], vec![2]]);
 }
 
 #[test]

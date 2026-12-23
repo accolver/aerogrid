@@ -222,6 +222,11 @@ pub struct TrayMenuState {
     /// GNOME only. One live window count per workspace, in the same order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_window_counts: Vec<usize>,
+    /// Shell resolves its own window handles to app icons locally.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_window_ids: Vec<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_editor: bool,
     /// (monitor ID, visible workspace name) in the same spatial order as list-monitors.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visible_workspaces: Vec<(String, String)>,
@@ -959,7 +964,7 @@ pub mod mock {
             op: NativeWindowStateOp,
         },
         RuntimeConfigChanged(RuntimeBackendConfig),
-        TrayStateUpdated(TrayMenuState),
+        TrayStateUpdated(Box<TrayMenuState>),
         EwmhDesktopsSynced(WorkspaceDesktopSnapshot),
         RestoreBlocking {
             entry_count: usize,
@@ -1327,7 +1332,9 @@ pub mod mock {
         fn update_tray_state(&self, state: TrayMenuState) {
             if let Ok(mut guard) = self.state.lock() {
                 guard.last_tray_state = Some(state.clone());
-                guard.dispatches.push(MockDispatch::TrayStateUpdated(state));
+                guard
+                    .dispatches
+                    .push(MockDispatch::TrayStateUpdated(Box::new(state)));
             }
         }
 

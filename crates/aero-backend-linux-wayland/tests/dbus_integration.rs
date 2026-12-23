@@ -1607,6 +1607,58 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
         read_command(&mut replacement).await,
         DaemonToGnomeBridge::RequestFullRefresh { epoch: 999 }
     ));
+    // Use the real stream and ReloadConfig as a barrier for denied requests.
+    for (enabled, read_only, allowed) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut state = tray("E");
+        state.enabled = enabled;
+        state.read_only = read_only;
+        state.config_editor = true;
+        state.workspace_window_ids = vec![vec![5, 6]];
+        backend.update_tray_state(state.clone());
+        assert!(
+            matches!(read_command(&mut replacement).await, DaemonToGnomeBridge::UpdateTrayState {state: received} if *received == state)
+        );
+        for (action, workspace) in [
+            ("EditConfig", Some("E")),
+            ("EditConfig", None),
+            ("OpenInEditor", None),
+            ("ReloadConfig", None),
+        ] {
+            let frame =
+                serde_json::json!({"type":"TrayAction","action":action,"workspace":workspace});
+            replacement
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        if allowed {
+            for expected in [TrayAction::EditConfig, TrayAction::OpenInEditor] {
+                assert!(
+                    matches!(next().await,PlatformEvent::TrayAction{action,..} if action==expected)
+                );
+            }
+        }
+        assert!(matches!(
+            next().await,
+            PlatformEvent::TrayAction {
+                action: TrayAction::ReloadConfig,
+                ..
+            }
+        ));
+    }
+    let mut large = tray("E");
+    large.workspace_window_ids = vec![vec![u64::MAX; 55_000]];
+    backend.update_tray_state(large);
+    let DaemonToGnomeBridge::UpdateTrayState { state } = read_command(&mut replacement).await
+    else {
+        panic!("expected counts only")
+    };
+    assert_eq!(state.workspace_window_counts, [2]);
+    assert_eq!(state.workspace_window_ids, [] as [Vec<u64>; 0]);
     // A legacy snapshot at the line cap still fits when optional counts are omitted.
     let mut full = tray("large");
     full.workspace_window_counts.clear();

@@ -58,9 +58,9 @@ systemctl --user enable --now aerogrid.service
 
 ### Linux workspace menus and settings
 
-Both Wayland menus put occupied workspaces first and collect empty ones under **Empty Workspaces**. GNOME shows window totals. Plasma shows app names and counts alongside the workspace. When several apps share one workspace, open **Applications on …** for individual icons.
+Both Wayland menus put occupied workspaces first and collect empty ones under **Empty Workspaces**. GNOME groups windows by app icon and shows a count for repeated apps. It falls back to a window total when an icon is unavailable or more than six apps share a workspace. Plasma shows app names and counts alongside the workspace. When several apps share one workspace, open **Applications on …** for individual icons.
 
-On Plasma, **Edit Config** uses KDialog to change the layout, split orientation, accordion padding and automatic reload. Choose **Save & Reload** to apply your changes. **Open in Editor** runs the daemon’s `$EDITOR` (default `vi`) in Konsole on a private copy. Save the draft, close the editor and confirm to apply it. If validation fails or somebody has edited the original, the dialog shows the retained draft’s path. These actions require KDialog and external editing also requires Konsole.
+On GNOME and Plasma, **Edit Config** lets you change the layout, split orientation, accordion padding and automatic reload. Choose **Save & Reload** to apply your changes. **Open in Editor** runs the daemon’s `$EDITOR` (default `vi`) on a private copy. Save the draft, close the editor and confirm to apply it. If validation fails or somebody has edited the original, the dialog shows the retained draft’s path. Install Zenity on GNOME or KDialog on Plasma for the dialogs. External editing also needs GNOME Terminal or Konsole respectively.
 
 ### Build from Source (macOS & Linux)
 

@@ -194,6 +194,7 @@ struct ForegroundBindings {
 
 #[derive(Default)]
 struct GnomeSharedState {
+    read_only: bool,
     ready: bool,
     outbound: Option<(u64, GnomeSender)>,
     cache: BridgeReconnectCache,
@@ -381,6 +382,7 @@ impl GnomeBackend {
         }
 
         let shared = Arc::new(Mutex::new(GnomeSharedState {
+            read_only: cfg.read_only,
             cache: initial_cache,
             configure_tracker: AsyncConfigureTracker::new(),
             max_scale_ceil: 1,
@@ -1328,17 +1330,28 @@ async fn write_gnome_commands(
         let Ok(mut json) = serde_json::to_vec(&msg) else {
             break;
         };
-        // Preserve the legacy menu when optional counts would exceed Shell's line cap.
-        if json.len() > MAX_BRIDGE_FRAME_BYTES {
-            if let DaemonToGnomeBridge::UpdateTrayState { state } = &mut msg {
-                state.workspace_window_counts.clear();
-                let Ok(compact) = serde_json::to_vec(&msg) else {
+        // Preserve counts first, then the legacy flat menu at the line cap.
+        if json.len() > MAX_BRIDGE_FRAME_BYTES
+            && matches!(msg, DaemonToGnomeBridge::UpdateTrayState { .. })
+        {
+            for compact in [false, true] {
+                if let DaemonToGnomeBridge::UpdateTrayState { state } = &mut msg {
+                    state.workspace_window_ids.clear();
+                    if compact {
+                        state.workspace_window_counts.clear();
+                        state.config_editor = false;
+                    }
+                }
+                let Ok(bytes) = serde_json::to_vec(&msg) else {
                     break;
                 };
-                if compact.len() > MAX_BRIDGE_FRAME_BYTES {
-                    continue;
+                json = bytes;
+                if json.len() <= MAX_BRIDGE_FRAME_BYTES {
+                    break;
                 }
-                json = compact;
+            }
+            if json.len() > MAX_BRIDGE_FRAME_BYTES {
+                continue;
             }
         }
         json.push(b'\n');
@@ -1726,7 +1739,31 @@ fn handle_gnome_incoming_msg(
             });
         }
         GnomeBridgeToDaemon::TrayAction { action, workspace } => {
-            if let Some(parsed) = parse_wire_tray_action(&action, workspace) {
+            let parsed = match action.as_str() {
+                "EditConfig" | "OpenInEditor" => {
+                    let Ok(g) = shared.lock() else { return };
+                    if workspace.is_some()
+                        || g.read_only
+                        || !g.ready
+                        || !g.cache.runtime_config.wm_active
+                        || g.outbound.as_ref().is_none_or(|(id, _)| *id != epoch)
+                        || !g
+                            .cache
+                            .tray_state
+                            .as_ref()
+                            .is_some_and(|s| s.config_editor && s.enabled && !s.read_only)
+                    {
+                        return;
+                    }
+                    Some(if action == "EditConfig" {
+                        aero_platform::TrayAction::EditConfig
+                    } else {
+                        aero_platform::TrayAction::OpenInEditor
+                    })
+                }
+                _ => parse_wire_tray_action(&action, workspace),
+            };
+            if let Some(parsed) = parsed {
                 (sink)(PlatformEvent::TrayAction {
                     action: parsed,
                     at: now,
