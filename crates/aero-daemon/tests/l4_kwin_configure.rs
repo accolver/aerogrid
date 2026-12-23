@@ -512,14 +512,14 @@ impl WalWriter for LateAck {
 
 #[tokio::test]
 async fn kwin_late_acks_need_one_final_fresh_authorization() {
-    for delay_through in [3, 4] {
-        tokio::time::timeout(LIMIT, late_ack_case(delay_through))
+    for (delay_through, refresh) in [(3, false), (4, false), (3, true)] {
+        tokio::time::timeout(LIMIT, late_ack_case(delay_through, refresh))
             .await
             .unwrap();
     }
 }
 
-async fn late_ack_case(delay_through: u64) {
+async fn late_ack_case(delay_through: u64, refresh: bool) {
     let bus = PrivateDbus::start().await;
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("state/recovery.json");
@@ -576,7 +576,9 @@ async fn late_ack_case(delay_through: u64) {
         assert!(s.brain.take_pending_async_plans().is_empty());
         s.brain.expire_deadlines(s.clock.advance_ms(1));
     }
-    if delay_through == 4 {
+    if refresh {
+        check_refreshed_final_retry(&mut s, &path).await;
+    } else if delay_through == 4 {
         s.brain.expire_deadlines(s.clock.advance_ms(5000));
         assert!(s.brain.take_pending_async_plans().is_empty());
         assert_eq!(
@@ -607,6 +609,45 @@ async fn late_ack_case(delay_through: u64) {
             s.coordinator.current_recovery_entries()
         );
     }
+}
+
+async fn check_refreshed_final_retry(s: &mut Session<LateAck>, path: &std::path::Path) {
+    // Hold the final retry packet outside the queue while a
+    // same-session refresh fences it. Only its replacement may hide.
+    let mut queued = s.brain.take_pending_async_plans();
+    assert_eq!(queued.len(), 1);
+    let stale = queued.pop().unwrap();
+    let prior = stale.plan.hides[0].tx_gen;
+    s.feedback(
+        1,
+        json!([{"type":"FullSnapshot","monitors":[],
+            "windows":[window("silent", 100), window("witness", 200)]}]),
+    )
+    .await;
+    assert_eq!(s.coordinator.clone().execute_packet_async(stale).await, []);
+    s.next_poll().await;
+    let current = s.hide_generation();
+    assert!(current > prior);
+    let delivered: usize = s
+        .last
+        .commands
+        .iter()
+        .map(|cmd| match cmd {
+            KWinCommand::HideAndFocus { hides, .. } => {
+                assert!(hides.iter().all(|h| h.tx_gen == current));
+                hides.len()
+            }
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(delivered, 2);
+    let doc = read_and_verify_wal(path).unwrap().unwrap();
+    assert!(doc.payload.wal_seq > 4);
+    assert_eq!(doc.payload.entries.len(), 2);
+    assert_eq!(
+        doc.payload.entries,
+        s.coordinator.current_recovery_entries()
+    );
 }
 
 #[tokio::test]
@@ -651,7 +692,7 @@ async fn kwin_same_stream_refresh_cannot_replenish_exhausted_retries() {
         s.brain.expire_deadlines(s.clock.advance_ms(5000));
         s.enqueue().await;
         assert!(!s.brain.is_window_hidden(s.handles[0]));
-        assert!(s.coordinator.current_recovery_entries().is_empty());
+        assert_eq!(s.coordinator.current_recovery_entries(), []);
         s.last = poll(
             &s.proxy,
             json!({"bridge_id":"replacement","batch_floor":0,
