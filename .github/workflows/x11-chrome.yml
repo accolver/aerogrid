@@ -20,6 +20,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   chrome-independent:
     if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'chrome-independent' || inputs.suite == 'chrome-cold-independent')
@@ -95,6 +99,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: desktop-ubuntu-24.04
+          save-if: false
       - id: build
         run: cargo build --locked --bin aerospaced --bin aerospace
       - name: Direct first-gesture merge required
@@ -131,6 +139,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: desktop-ubuntu-24.04
+          save-if: false
       - id: build
         run: cargo build --locked --bin aerospaced --bin aerospace
       - name: Cold browser adoption, rendering and clean exit

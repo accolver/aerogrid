@@ -1,6 +1,7 @@
 name: Desktop validation
 on:
   push:
+    branches: [main]
     paths:
       - '.github/workflows/desktop.yml'
       - 'bridges/**'
@@ -8,6 +9,9 @@ on:
       - 'tests/e2e/**'
       - 'Cargo.*'
   pull_request:
+    paths-ignore:
+      - '*.md'
+      - '.spec-to-ship/**'
   workflow_dispatch:
     inputs:
       diagnostic:
@@ -18,6 +22,10 @@ on:
           - normal
           - gnome48-refresh
 permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   appkit:
@@ -40,6 +48,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Verify native WindowServer discovery and withdrawal
         run: |
           cargo build --locked -p aero-backend-macos --example observe_fixture
@@ -66,6 +75,10 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # GNOME also builds release binaries. GNOME 48 seeds the debug-only cache.
+          shared-key: ${{ matrix.desktop == 'gnome' && 'gnome-release-ubuntu-24.04' || 'desktop-ubuntu-24.04' }}
+          save-if: ${{ matrix.desktop != 'kde' }}
       - name: Install GNOME Shell, software renderer and GTK
         if: matrix.desktop == 'gnome'
         run: bash .github/scripts/install-ubuntu-packages.sh gnome-shell dbus-daemon libgl1-mesa-dri python3-gi gir1.2-gtk-3.0 python3-pyqt6 qt6-wayland
@@ -152,6 +165,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: desktop-ubuntu-24.04
+          save-if: false
       - run: python3 -B tests/e2e/test_gnome48_refresh.py
       - run: cargo build --locked --bin aerospaced --bin aerospace
       - name: Repeat the GTK refresh and recovery sequence in fresh containers

@@ -1,6 +1,7 @@
 name: GNOME 51 validation
 on:
   push:
+    branches: [main]
     paths:
       - '.github/workflows/gnome-current.yml'
       - '.cargo/**'
@@ -19,6 +20,10 @@ on:
   workflow_dispatch:
 permissions: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   gnome51:
     runs-on: ubuntu-24.04
@@ -33,6 +38,9 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: desktop-ubuntu-24.04
+          save-if: false
       - run: cargo build --locked --bin aerospaced --bin aerospace
       - name: Build Ubuntu 26.10 fixture
         run: |

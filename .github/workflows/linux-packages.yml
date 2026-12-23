@@ -8,6 +8,10 @@ on:
       - 'tests/e2e/linux-package/**'
 permissions: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   packages:
     runs-on: ubuntu-24.04

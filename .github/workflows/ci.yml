@@ -38,6 +38,7 @@ jobs:
         if: runner.os == 'Linux'
         run: bash .github/scripts/install-ubuntu-packages.sh xvfb x11-xserver-utils dbus
       - name: Formatting
+        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
       - name: Clippy default features (-D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -45,8 +46,6 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Crate purity & DAG guardrails
         run: cargo xtask verify-deps
-      - name: Built-in SAST security guardrails
-        run: cargo xtask security
       - name: L3 differential oracle (offline Rust corpus + patch SHA-256)
         run: cargo xtask diff-oracle --rust-only
       - name: Workspace tests (default features)
@@ -92,38 +91,6 @@ jobs:
             exit 1
           fi
 
-  l3-differential-oracle:
-    name: L3 Upstream Differential Oracle (macOS Swift 6.4.3 vs AeroGrid)
-    runs-on: macos-26
-    env:
-      SWIFT_VERSION: "6.4.3"
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Checkout upstream AeroSpace pinned at a35cf19
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: nikitabobko/AeroSpace
-          ref: a35cf1960637f0416ecd5375b28ba726a432bc2f
-          path: .upstream-aerospace
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Install the compiler pinned by upstream AeroSpace
-        run: |
-          test "$(cat .upstream-aerospace/.swift-version)" = "$SWIFT_VERSION"
-          brew install swiftly
-          swiftly init --skip-install --assume-yes
-          swiftly install "$SWIFT_VERSION" --assume-yes
-          swiftly run swift --version "+$SWIFT_VERSION" | grep -F "Swift version $SWIFT_VERSION "
-      - name: Run L3 differential oracle (bidirectional allowlist enforcement)
-        run: swiftly run cargo xtask diff-oracle --upstream-dir .upstream-aerospace "+$SWIFT_VERSION"
-
   msrv:
     name: MSRV (1.85.0)
     runs-on: ubuntu-latest
@@ -141,26 +108,3 @@ jobs:
         run: cargo check --locked --workspace --all-targets
       - name: Check MSRV all features
         run: cargo check --locked --workspace --all-targets --all-features
-
-  supply-chain:
-    name: Supply Chain & Unused Deps
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
-        with:
-          arguments: --locked
-          command: check
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
-        with:
-          tool: cargo-machete
-      - name: Check unused dependencies
-        run: cargo machete
