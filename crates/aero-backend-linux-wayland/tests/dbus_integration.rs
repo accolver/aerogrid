@@ -3281,3 +3281,120 @@ async fn lock_watcher_receives_screensaver_signals_and_deduplicates_across_inter
         t.abort();
     }
 }
+
+// #30. Simulate the synchronous GNOME refresh hook waiting on its shared
+// state while the screen saver locks immediately after the machine wakes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn wake_cannot_publish_a_stale_unlock_after_relock() {
+    const CHILD: &str = "AEROGRID_LOCK_ORDER_CHILD";
+    let limit = Duration::from_secs(5);
+    if std::env::var_os(CHILD).is_none() {
+        let bus = PrivateDbus::start().await;
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "wake_cannot_publish_a_stale_unlock_after_relock",
+                "--nocapture",
+            ])
+            .env(CHILD, &bus.address)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &bus.address)
+            .kill_on_drop(true);
+        let status = tokio::time::timeout(limit * 3, child.status())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let private = std::env::var(CHILD).unwrap();
+    assert!(private.starts_with("unix:path=") && private.ends_with("/session-bus.sock"));
+    assert_eq!(std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap(), private);
+    let session = PrivateDbus::start().await;
+    let saver = session.connect().await;
+    let login = zbus::Connection::system().await.unwrap();
+    login.request_name("org.freedesktop.login1").await.unwrap();
+    let (release, resume) = std::sync::mpsc::sync_channel(1);
+    let resume = Mutex::new(resume);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let parked = Arc::clone(&entered);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let trace = Arc::clone(&seen);
+    let emitter = LockStateEmitter::new(
+        Arc::new(move |event| {
+            trace
+                .lock()
+                .unwrap()
+                .push(matches!(event, PlatformEvent::SessionLocked { .. }));
+        }),
+        Arc::new(|| SimInstant(20)),
+        Some(Arc::new(move || {
+            tokio::task::block_in_place(|| {
+                parked.notify_one();
+                resume.lock().unwrap().recv_timeout(limit * 2).unwrap();
+            });
+        })),
+    );
+    let tasks = spawn_lock_watchers(session.connect().await, emitter.clone(), true);
+    subscribed_to(&login, "PrepareForSleep").await;
+    subscribed_to(&saver, "org.freedesktop.ScreenSaver").await;
+    for sleeping in [true, false] {
+        login
+            .emit_signal(
+                None::<&str>,
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "PrepareForSleep",
+                &(sleeping,),
+            )
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(limit, entered.notified())
+        .await
+        .unwrap();
+    saver
+        .emit_signal(
+            None::<&str>,
+            "/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+            "ActiveChanged",
+            &(true,),
+        )
+        .await
+        .unwrap();
+    // If independently scheduled, force the competing delivery before
+    // releasing the hook. One task can only process it after the hook.
+    if tasks.len() > 1 {
+        wait_until(limit, || seen.lock().unwrap().len() == 2).await;
+    }
+    release.send(()).unwrap();
+    wait_until(limit, || seen.lock().unwrap().len() == 3).await;
+    assert!(emitter.is_locked());
+    assert_eq!(*seen.lock().unwrap(), [true, false, true]);
+    for task in tasks {
+        task.abort();
+    }
+}
+
+async fn subscribed_to(conn: &zbus::Connection, source: &str) {
+    let stats = Proxy::new(
+        conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.Debug.Stats",
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rules: std::collections::HashMap<String, Vec<String>> =
+                stats.call("GetAllMatchRules", &()).await.unwrap();
+            if rules.values().flatten().any(|rule| rule.contains(source)) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
