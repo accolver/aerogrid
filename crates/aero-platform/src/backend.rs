@@ -662,6 +662,14 @@ pub enum PlatformEvent {
         mode: String,
         at: SimInstant,
     },
+    /// Popup ordinals are scoped to the acknowledged `KWin` registration.
+    #[serde(skip)]
+    KdeModalHotkeyPressed {
+        binding_id: u32,
+        registration: CommandToken,
+        mode: String,
+        at: SimInstant,
+    },
     /// In-process only. A repeat is never an IPC command or an unlock signal.
     #[serde(skip)]
     HotkeyRepeat {

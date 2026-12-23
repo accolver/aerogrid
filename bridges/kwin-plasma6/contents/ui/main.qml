@@ -44,7 +44,8 @@ Item {
     property var hiddenSavedFlags: ({})     // internalId -> { skipTaskbar, skipSwitcher, skipPager }
     property var modalBindings: []
     property var preModalWindow: null
-    property var modalOverlayWindow: null
+    property var modalSession: null
+    property double modalGeneration: 0
     property double pendingModalToken: 0
     readonly property string modalOverlayTitle: "__aerogrid_modal_overlay__"
 
@@ -87,6 +88,7 @@ Item {
             if (envelope.superseded) {
                 if (root.cleanupRun) root.pumpCleanup();
                 root.connected = false;
+                if (root.modalSession) root.closeModalOverlay();
                 reconnectTimer.start();
                 return;
             }
@@ -250,24 +252,14 @@ Item {
         interval: 500
         repeat: false
         onTriggered: {
-            if (root.pendingModalToken !== 0) {
-                const tok = root.pendingModalToken;
-                root.pendingModalToken = 0;
-                root.closeModalOverlay();
-                root.queueEvent({
-                    type: "ModalAck",
-                    token: tok,
-                    ok: false,
-                    error: "KDE modal overlay failed to acquire keyboard focus within 500ms"
-                });
+            if (root.modalSession && !root.modalSession.captured) {
+                root.dismissModalOverlay();
             }
         }
     }
 
-    // Opt-in frameless modal key-capture overlay (`[os.linux.kde] modal-overlay = true`, `R1-H8`).
-    // Render as a real compact OSD pill (not a 1x1 near-transparent window) and omit
-    // `Qt.BypassWindowManagerHint` so KWin 6.8+ Wayland manages and activates it for keyboard
-    // focus; `isInternalOverlay()` + `modalOverlayTitle` keep it out of tracked windows.
+    // KWin's InternalWindow rejects normal activation. Qt.Popup requests a
+    // popup grab, so PopupInputFilter routes keyboard events to this QWindow.
     Window {
         id: modalOverlay
         title: root.modalOverlayTitle
@@ -277,21 +269,24 @@ Item {
         x: 0
         y: 0
         opacity: 0.92
-        flags: Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+        flags: Qt.Popup | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
         color: "#1e242b"
 
         onActiveChanged: {
-            if (visible && active && root.pendingModalToken !== 0) {
-                root.ackModalOverlayFocus();
-            } else if (visible && !active && root.pendingModalToken === 0) {
-                if (!root.modalOverlayWindow || KWin.Workspace.activeWindow !== root.modalOverlayWindow) {
-                    root.closeModalOverlay();
-                    root.queueEvent({ type: "TrayAction", action: "ExitModeToMain" });
-                }
-            }
+            if (active) root.ackModalOverlayFocus();
+            else if (root.modalSession && root.modalSession.captured) root.dismissModalOverlay();
+        }
+        onVisibleChanged: {
+            // KWin closes the popup on outside clicks and native focus changes.
+            if (!visible) root.dismissModalOverlay();
         }
 
         Item {
+            id: modalKeys
+            onActiveFocusChanged: {
+                if (activeFocus) root.ackModalOverlayFocus();
+                else if (root.modalSession && root.modalSession.captured) root.dismissModalOverlay();
+            }
             anchors.fill: parent
             focus: true
 
@@ -305,6 +300,8 @@ Item {
             }
 
             Keys.onPressed: (event) => {
+                if (!root.modalSession || !root.modalSession.captured || !modalOverlay.visible ||
+                        !modalOverlay.active || !modalKeys.activeFocus) return;
                 const isRepeat = Boolean(event.isAutoRepeat);
                 const mods = event.modifiers;
                 const wantShift = Boolean(mods & Qt.ShiftModifier);
@@ -332,8 +329,7 @@ Item {
                     }
                 }
                 if (event.key === Qt.Key_Escape) {
-                    root.closeModalOverlay();
-                    root.queueEvent({ type: "TrayAction", action: "ExitModeToMain" });
+                    root.dismissModalOverlay();
                     event.accepted = true;
                 }
             }
@@ -361,9 +357,6 @@ Item {
         }
 
         function onWindowRemoved(win) {
-            if (win && win === root.modalOverlayWindow) {
-                root.modalOverlayWindow = null;
-            }
             if (!win || !win.internalId || root.isInternalOverlay(win)) {
                 return;
             }
@@ -383,15 +376,7 @@ Item {
 
         function onWindowActivated(win) {
             if (win && root.isInternalOverlay(win)) {
-                if (root.isModalOverlayWindow(win)) {
-                    root.modalOverlayWindow = win;
-                    root.ackModalOverlayFocus();
-                }
                 return;
-            }
-            if (modalOverlay.visible && root.pendingModalToken === 0) {
-                root.closeModalOverlay();
-                root.queueEvent({ type: "TrayAction", action: "ExitModeToMain" });
             }
             root.queueEvent({
                 type: "WindowFocused",
@@ -639,7 +624,9 @@ Item {
     }
 
     function isModalOverlayWindow(win) {
-        return Boolean(win && win.caption && String(win.caption) === root.modalOverlayTitle);
+        // Plasma 6.8 may expose neither internalWindow nor a caption on map.
+        return Boolean(win && win.popupWindow && (String(win.resourceClass) === "kwin_wayland"
+            || String(win.caption) === root.modalOverlayTitle));
     }
 
     function isInternalOverlay(win) {
@@ -666,12 +653,7 @@ Item {
         }
         if (root.isInternalOverlay(win)) {
             if (root.isModalOverlayWindow(win)) {
-                root.modalOverlayWindow = win;
                 root.hideOverlayChrome(win);
-                if (modalOverlay.visible && !win.deleted) {
-                    root.activateModalOverlayWindow();
-                    Qt.callLater(root.activateModalOverlayWindow);
-                }
             }
             return;
         }
@@ -1095,11 +1077,24 @@ Item {
     }
 
     function ackModalOverlayFocus() {
-        if (modalOverlay.visible && root.pendingModalToken !== 0) {
-            modalFocusTimer.stop();
-            const tok = root.pendingModalToken;
-            root.pendingModalToken = 0;
-            root.queueEvent({ type: "ModalAck", token: tok, ok: true });
+        const session = root.modalSession;
+        if (!session || session.captured || !modalOverlay.visible || !modalOverlay.active ||
+                !modalKeys.activeFocus || !root.lifetime.live) return;
+        session.captured = true;
+        modalFocusTimer.stop();
+        const tok = root.pendingModalToken;
+        root.pendingModalToken = 0;
+        if (tok) root.queueEvent({ type: "ModalAck", token: tok, ok: true });
+    }
+
+    function dismissModalOverlay() {
+        if (!root.modalSession) return;
+        // A replay has no pending RPC. Loss of its grab must also restore main.
+        const needsExit = !root.pendingModalToken;
+        const sameSession = root.recoveryFence();
+        root.closeModalOverlay();
+        if (needsExit && sameSession() && !root.modalSession) {
+            root.queueEvent({ type: "TrayAction", action: "ExitModeToMain" });
         }
     }
 
@@ -1128,46 +1123,31 @@ Item {
         }
     }
 
-    function activateModalOverlayWindow() {
-        if (!modalOverlay.visible) {
-            return;
-        }
-        modalOverlay.raise();
-        modalOverlay.requestActivate();
-        if (root.modalOverlayWindow && !root.modalOverlayWindow.deleted) {
-            root.hideOverlayChrome(root.modalOverlayWindow);
-            KWin.Workspace.activeWindow = root.modalOverlayWindow;
-        }
-        if (modalOverlay.active || (root.modalOverlayWindow && !root.modalOverlayWindow.deleted
-                && KWin.Workspace.activeWindow === root.modalOverlayWindow)) {
-            root.ackModalOverlayFocus();
-        }
-    }
-
     function openModalOverlay(token, bindings) {
         const active = KWin.Workspace.activeWindow;
-        if (!root.isInternalOverlay(active)) {
-            root.preModalWindow = active;
-        }
+        root.modalGeneration++;
+        const session = { captured: false };
+        root.modalSession = session;
+        root.preModalWindow = root.isInternalOverlay(active) ? null : active;
         root.modalBindings = Array.isArray(bindings) ? bindings : [];
         root.pendingModalToken = token;
         root.positionModalOverlay();
+        modalFocusTimer.restart();
         modalOverlay.visible = true;
-        root.activateModalOverlayWindow();
-        if (root.pendingModalToken !== 0) {
-            modalFocusTimer.restart();
-            Qt.callLater(root.activateModalOverlayWindow);
-        }
+        if (root.modalSession === session) root.ackModalOverlayFocus();
     }
 
     function closeModalOverlay() {
         const sameSession = root.recoveryFence();
+        // Hiding synchronously emits focus and visibility signals.
+        root.modalSession = null;
+        const generation = root.modalGeneration;
         const prev = root.preModalWindow;
         root.preModalWindow = null;
         root.modalBindings = [];
         modalFocusTimer.stop();
         // Never leak `pendingModalToken` if closed before focus arrives (`R1-M4`).
-        if (root.pendingModalToken !== 0) {
+        if (root.pendingModalToken) {
             const tok = root.pendingModalToken;
             root.pendingModalToken = 0;
             root.queueEvent({
@@ -1181,7 +1161,8 @@ Item {
         modalOverlay.visible = false;
         if (prev && sameSession() && root.lifetime.live && !modalOverlay.visible) {
             Qt.callLater(() => {
-                if (sameSession() && !modalOverlay.visible && !prev.deleted && !prev.minimized) {
+                if (sameSession() && generation === root.modalGeneration && !modalOverlay.visible &&
+                        !KWin.Workspace.activeWindow && !prev.deleted && !prev.minimized) {
                     KWin.Workspace.activeWindow = prev;
                 }
             });
@@ -1191,6 +1172,7 @@ Item {
     function pollFailed() {
         root.pollInFlight = false;
         root.connected = false;
+        if (root.modalSession) root.closeModalOverlay();
         if (!disconnectRestoreTimer.running && !(root.recoveryAttempts >= 3)) {
             disconnectRestoreTimer.start();
         }
@@ -1246,7 +1228,9 @@ Item {
 
     function affectsGrab(ev) {
         return ev.type === "UserDragStarted" || ev.type === "UserDragEnded" ||
-            ev.type === "WindowDestroyed";
+            ev.type === "WindowDestroyed" || ev.type === "ModalAck" ||
+            ev.type === "HotkeyTriggered" ||
+            (ev.type === "TrayAction" && ev.action === "ExitModeToMain");
     }
 
     function queueEvent(ev) {

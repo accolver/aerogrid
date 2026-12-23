@@ -173,7 +173,8 @@ struct KWinBridgeState {
     handles: KWinHandleBijection,
     cache: BridgeReconnectCache,
     pending_rpcs: BTreeMap<u64, (CommandToken, Option<String>)>,
-    pending_modal_bindings: BTreeMap<u64, (String, Arc<CompiledKeymap>, u64)>,
+    pending_modal_bindings: Option<(CommandToken, Arc<CompiledKeymap>, u64)>,
+    active_modal_token: Option<CommandToken>,
     modal_clear_gen: Option<u64>,
     pending_restore: BTreeMap<u64, PendingRestore>,
     last_hide: BTreeMap<PlatformWindowHandle, u64>,
@@ -211,6 +212,17 @@ impl KWinBridgeState {
         } else {
             base
         }
+    }
+
+    fn enter_modal_overlay(&mut self, token: u64, keymap: &CompiledKeymap) {
+        let physical = self.cache.runtime_config.use_physical_preset;
+        let bindings: Vec<KWinModalBindingWire> = keymap
+            .bindings
+            .iter()
+            .filter_map(|b| encode_kde_binding(b, physical, true).ok())
+            .map(|enc| enc.to_modal_wire())
+            .collect();
+        self.push_command(KWinCommand::EnterModalOverlay { token, bindings });
     }
 
     fn push_command(&mut self, cmd: KWinCommand) {
@@ -407,6 +419,7 @@ impl KWinBridgeIface {
         }
         let publication = self.publication.lock().await;
 
+        let mut lost_modal_grab = false;
         let (
             immediate_env,
             reconnect_event,
@@ -450,7 +463,8 @@ impl KWinBridgeIface {
             let mut ack_seq = req.last_ack_seq.min(g.offered_through_seq);
 
             if snapshot {
-                if g.active_bridge_id.is_some() {
+                let reconnect = g.active_bridge_id.is_some();
+                if reconnect {
                     g.fault(service::AUTHORITY);
                 }
                 if g.active_bridge_id.as_ref() != Some(&req.bridge_id) {
@@ -491,7 +505,8 @@ impl KWinBridgeIface {
                 ack_seq = g.next_seq;
                 stale = g.pending_rpcs.values().map(|(tok, _)| *tok).collect();
                 g.pending_rpcs.clear();
-                g.pending_modal_bindings.clear();
+                g.pending_modal_bindings = None;
+                g.active_modal_token = None;
                 g.modal_clear_gen = None;
 
                 if req.monitors.is_some() || req.windows.is_some() {
@@ -558,19 +573,13 @@ impl KWinBridgeIface {
                     });
                     if let Some((mode, keymap)) = g.cache.active_bindings.clone() {
                         let needs_modal = mode_needs_modal_grab(&mode, &keymap.bindings);
-                        if needs_modal && rc.kde_modal_overlay {
-                            let modal_bindings: Vec<KWinModalBindingWire> = keymap
-                                .bindings
-                                .iter()
-                                .filter_map(|b| {
-                                    encode_kde_binding(b, rc.use_physical_preset, true).ok()
-                                })
-                                .map(|enc| enc.to_modal_wire())
-                                .collect();
-                            g.push_command(KWinCommand::EnterModalOverlay {
-                                token: 0,
-                                bindings: modal_bindings,
-                            });
+                        if reconnect && needs_modal {
+                            // Snapshot capture closed the popup. Never grab bare keys
+                            // again without a new request, even if the exit batch was lost.
+                            g.cache.active_bindings = None;
+                            lost_modal_grab = true;
+                        } else if needs_modal && rc.kde_modal_overlay {
+                            g.enter_modal_overlay(0, &keymap);
                         } else {
                             // Reserve before unlocking so terminal restore fences
                             // even a replay not yet handed to the executor.
@@ -624,6 +633,12 @@ impl KWinBridgeIface {
             (self.event_sink)(PlatformEvent::RpcResult {
                 token: tok,
                 result: Err(PlatformError::BridgeDisconnected),
+                at: (self.clock_now)(),
+            });
+        }
+        if lost_modal_grab {
+            (self.event_sink)(PlatformEvent::TrayAction {
+                action: aero_platform::TrayAction::ExitModeToMain,
                 at: (self.clock_now)(),
             });
         }
@@ -790,7 +805,7 @@ impl KWinBridgeIface {
     }
 }
 
-/// KWin minimize effects suppressed while AeroGrid manages workspaces so window
+/// `KWin` minimize effects suppressed while `AeroGrid` manages workspaces so window
 /// hide/show transitions are instantaneous without animating down and back up.
 const KWIN_MINIMIZE_EFFECTS: [&str; 2] = ["kwin4_effect_squash", "magiclamp"];
 
@@ -985,7 +1000,8 @@ impl KdeBackend {
             handles: KWinHandleBijection::new(),
             cache: initial_cache,
             pending_rpcs: BTreeMap::new(),
-            pending_modal_bindings: BTreeMap::new(),
+            pending_modal_bindings: None,
+            active_modal_token: None,
             modal_clear_gen: None,
             pending_restore: BTreeMap::new(),
             last_hide: BTreeMap::new(),
@@ -1170,6 +1186,7 @@ impl KdeBackend {
 
     fn close_bindings(&self, g: &mut KWinBridgeState) {
         g.bindings_closed = true;
+        g.active_modal_token = None;
         g.cache.active_bindings = None;
         g.cache.runtime_config.wm_active = false;
         self.kga_gen.fetch_add(1, Ordering::AcqRel);
@@ -1348,7 +1365,7 @@ impl PlatformBackend for KdeBackend {
         #[cfg(test)]
         self.binding_gate.before_lock();
         let needs_modal = mode_needs_modal_grab(mode, &keymap.bindings);
-        let (my_gen, use_physical, modal) = {
+        let (my_gen, use_physical, modal, superseded) = {
             let mut g = match self.state.lock() {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
@@ -1366,28 +1383,32 @@ impl PlatformBackend for KdeBackend {
             // Neither may reserve a newer generation against the previous mode.
             let generation = self.kga_gen.fetch_add(1, Ordering::AcqRel) + 1;
             let use_physical = g.cache.runtime_config.use_physical_preset;
+            // Only the newest registration may become the reconnect keymap.
+            // Retire the old RPC even when its popup ACK was lost entirely.
+            g.active_modal_token = None;
+            let superseded = g
+                .pending_modal_bindings
+                .take()
+                .and_then(|(old, _, _)| g.pending_rpcs.remove(&old.0));
             let modal = needs_modal && g.cache.runtime_config.kde_modal_overlay;
             if modal {
-                let bindings = keymap
-                    .bindings
-                    .iter()
-                    .filter_map(|b| encode_kde_binding(b, use_physical, true).ok())
-                    .map(|enc| enc.to_modal_wire())
-                    .collect();
                 g.pending_rpcs
                     .insert(token.0, (token, Some(mode.to_owned())));
-                g.pending_modal_bindings
-                    .insert(token.0, (mode.to_owned(), Arc::clone(&keymap), generation));
-                g.push_command(KWinCommand::EnterModalOverlay {
-                    token: token.0,
-                    bindings,
-                });
+                g.pending_modal_bindings = Some((token, Arc::clone(&keymap), generation));
+                g.enter_modal_overlay(token.0, &keymap);
             } else {
                 g.cache.active_bindings = Some((mode.to_owned(), Arc::clone(&keymap)));
                 g.push_command(KWinCommand::ExitModalOverlay);
             }
-            (generation, use_physical, modal)
+            (generation, use_physical, modal, superseded)
         };
+        if let Some((old, _)) = superseded {
+            (self.event_sink)(PlatformEvent::RpcResult {
+                token: old,
+                result: Err(PlatformError::OsError("Mode command superseded".into())),
+                at: (self.clock_now)(),
+            });
+        }
         if modal {
             return;
         }
@@ -2025,14 +2046,25 @@ fn reduce_kwin_event(
         }
         KWinBridgeEvent::HotkeyTriggered { binding_id } => {
             g.fault(service::BATCH);
-            out.push(PlatformEvent::HotkeyTriggered {
-                binding_id,
-                at: now,
-            });
+            // QML serializes ACK before keys, even across retries. A new
+            // registration or snapshot disarms this stream before any replay.
+            if let (Some(registration), Some((mode, keymap))) =
+                (g.active_modal_token, &g.cache.active_bindings)
+            {
+                if keymap.bindings.iter().any(|b| b.id == binding_id) {
+                    out.push(PlatformEvent::KdeModalHotkeyPressed {
+                        binding_id,
+                        registration,
+                        mode: mode.clone(),
+                        at: now,
+                    });
+                }
+            }
         }
         KWinBridgeEvent::TrayAction { action, .. } => {
             // Only the modal overlay's escape hatch belongs to KWin.
             if action == "ExitModeToMain" {
+                g.active_modal_token = None;
                 out.push(PlatformEvent::TrayAction {
                     action: aero_platform::TrayAction::ExitModeToMain,
                     at: now,
@@ -2040,15 +2072,21 @@ fn reduce_kwin_event(
             }
         }
         KWinBridgeEvent::ModalAck { token, ok, error } => {
-            let pending_modal = g.pending_modal_bindings.remove(&token);
-            if let Some((cmd_tok, mode_opt)) = g.pending_rpcs.remove(&token) {
+            if g.bindings_closed {
+                return;
+            }
+            let Some((_, keymap, clear_gen)) =
+                g.pending_modal_bindings.take_if(|(t, _, _)| t.0 == token)
+            else {
+                return;
+            };
+            if let Some((cmd_tok, Some(mode))) = g.pending_rpcs.remove(&token) {
                 let result = if ok {
-                    if let Some((mode, keymap, clear_gen)) = pending_modal {
-                        g.cache.active_bindings = Some((mode, keymap));
-                        g.modal_clear_gen = Some(clear_gen);
-                    }
+                    g.cache.active_bindings = Some((mode.clone(), keymap));
+                    g.active_modal_token = Some(cmd_tok);
+                    g.modal_clear_gen = Some(clear_gen);
                     Ok(RpcPayload::BindingsApplied {
-                        mode: mode_opt.unwrap_or_default(),
+                        mode,
                         warnings: Vec::new(),
                     })
                 } else {

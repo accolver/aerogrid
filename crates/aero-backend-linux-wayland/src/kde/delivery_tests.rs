@@ -871,7 +871,7 @@ async fn batch_sequence_fences_reconnect_and_downgrade() {
         let first = poll(proxy.clone(), snapshot("first")).await;
         let send = async |id: &str, seq: Option<u64>| {
             let mut raw = json!({"bridge_id":id, "daemon_epoch":first.daemon_epoch,
-                "events":[{"type":"HotkeyTriggered","binding_id":37}]});
+                "events":[{"type":"TrayAction","action":"ExitModeToMain"}]});
             if let Some(n) = seq {
                 raw["batch_seq"] = json!(n);
             }
@@ -916,7 +916,13 @@ async fn batch_sequence_fences_reconnect_and_downgrade() {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|ev| matches!(ev, PlatformEvent::HotkeyTriggered { binding_id: 37, .. }))
+                .filter(|ev| matches!(
+                    ev,
+                    PlatformEvent::TrayAction {
+                        action: aero_platform::TrayAction::ExitModeToMain,
+                        ..
+                    }
+                ))
                 .count(),
             4
         );
@@ -949,7 +955,7 @@ async fn lost_batch_reply_does_not_reconcile_a_drag_twice() {
         let begin = json!({"type":"UserDragStarted","internal_id":"a","gesture_id":1});
         let end =
             json!({"type":"UserDragEnded","internal_id":"a","gesture_id":1,"final_rect":rect});
-        let batch = json!([snapshot, begin, {"type":"HotkeyTriggered","binding_id":37}]);
+        let batch = json!([snapshot, begin, {"type":"TrayAction","action":"ExitModeToMain"}]);
         events.lock().unwrap().clear();
         assert!(push(1, batch.clone()).await);
         assert!(push(1, batch.clone()).await);
@@ -960,7 +966,7 @@ async fn lost_batch_reply_does_not_reconcile_a_drag_twice() {
                 matches!(log.as_slice(), [
                 PlatformEvent::BridgeReconnected { live_windows, .. },
                 PlatformEvent::UserDragStarted { handle, .. },
-                PlatformEvent::HotkeyTriggered { binding_id:37, .. },
+                PlatformEvent::TrayAction { action: aero_platform::TrayAction::ExitModeToMain, .. },
                 PlatformEvent::UserDragEnded { handle:drop_handle, final_rect, .. }
             ] if live_windows.len() == 1 && live_windows[0].handle == *handle
                 && handle == drop_handle && *final_rect == rect),
@@ -1252,4 +1258,101 @@ async fn replacement_waits_for_entire_event_batch_at_sink() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn late_modal_ack_cannot_replace_main_on_reconnect() {
+    check_modal_reconnect(true).await;
+}
+
+#[tokio::test]
+async fn modal_reconnect_exits_a_lost_popup_grab() {
+    check_modal_reconnect(false).await;
+}
+
+async fn check_modal_reconnect(supersede: bool) {
+    use aero_platform::PhysicalKey;
+    let bus = PrivateDbus::start().await;
+    let state = Arc::new(Mutex::new(kga::MockKgaState::default()));
+    let _registrar = kga::serve_kglobalaccel(&bus, state.clone()).await;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let log = events.clone();
+    let (backend, proxy) = start(&bus, Arc::new(move |ev| log.lock().unwrap().push(ev))).await;
+    let first = poll(proxy.clone(), snapshot("first")).await;
+    let mut service = shortcut("service", 1, "f", PhysicalKey::F);
+    let binding = &mut Arc::make_mut(&mut service).bindings[0];
+    binding.modifiers = aero_platform::KeyModifiers::empty();
+    binding.raw_notation = "f".into();
+    backend.set_active_bindings_async(CommandToken(2), "service", service);
+    let offered = poll(
+        proxy.clone(),
+        KWinPollRequest {
+            bridge_id: "first".into(),
+            daemon_epoch: first.daemon_epoch,
+            last_ack_seq: first.seq,
+            monitors: None,
+            windows: None,
+            batch_floor: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        offered.commands.as_slice(),
+        [KWinCommand::EnterModalOverlay { token: 2, .. }]
+    ));
+    if supersede {
+        backend.set_active_bindings_async(
+            CommandToken(3),
+            "main",
+            shortcut("main", 1, "h", PhysicalKey::H),
+        );
+    }
+    let ack = json!({"bridge_id":"first","daemon_epoch":first.daemon_epoch,
+        "events":[{"type":"ModalAck","token":2,"ok":true},
+                  {"type":"HotkeyTriggered","binding_id":1}]});
+    assert!(
+        proxy
+            .call::<_, _, bool>("PushEventBatch", &(ack.to_string(),))
+            .await
+            .unwrap()
+    );
+    let replay = poll(proxy, snapshot("next")).await;
+    assert!(
+        !replay
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, KWinCommand::EnterModalOverlay { .. }))
+    );
+    let log = events.lock().unwrap();
+    let presses = log
+        .iter()
+        .filter(|ev| matches!(ev, PlatformEvent::KdeModalHotkeyPressed { .. }))
+        .count();
+    assert_eq!(presses, usize::from(!supersede));
+    if !supersede {
+        assert!(log.windows(2).any(|pair| matches!(pair, [
+            PlatformEvent::RpcResult { token: CommandToken(2), result: Ok(_), .. },
+            PlatformEvent::KdeModalHotkeyPressed { binding_id: 1, registration: CommandToken(2), mode, .. }
+        ] if mode == "service")));
+    }
+    assert!(
+        !log.iter()
+            .any(|ev| matches!(ev, PlatformEvent::HotkeyTriggered { .. })),
+        "A popup ordinal cannot safely run against the currently active mode"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|ev| matches!(
+                ev,
+                PlatformEvent::TrayAction {
+                    action: aero_platform::TrayAction::ExitModeToMain,
+                    ..
+                }
+            ))
+            .count(),
+        usize::from(!supersede)
+    );
+    assert!(log.iter().any(|ev| matches!(ev, PlatformEvent::RpcResult {
+        token: CommandToken(2), result, ..
+    } if result.is_err() == supersede)));
 }

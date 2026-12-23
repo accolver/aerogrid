@@ -17369,3 +17369,215 @@ fn mac_tray_groups_occupied_before_empty_and_counts_apps() {
     assert_eq!(state.mac.by_workspace["Z"][0].pid, 222);
     assert!(!state.mac.by_workspace.contains_key("1"));
 }
+
+const KDE_MODAL_CONFIG: &str = "config-version = 2
+[mode.main.binding]
+alt-s = 'mode service'
+[mode.service.binding]
+esc = 'mode main'
+[mode.modified.binding]
+alt-j = 'mode main'";
+
+fn kde_registration(h: &L4Harness, target: &str) -> CommandToken {
+    h.backend
+        .dispatches()
+        .into_iter()
+        .rev()
+        .find_map(|d| match d {
+            MockDispatch::SetActiveBindings { token, mode, .. } if mode == target => Some(token),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing registration for {target}"))
+}
+
+#[test]
+fn kde_modal_deadline_or_escape_fences_late_success_and_reasserts_main() {
+    for escape in [false, true] {
+        let mut h = L4Harness::new(KDE_MODAL_CONFIG, TargetProfile::LinuxKde, false);
+        let id = h.send_ipc(&["mode", "service"]);
+        let token = kde_registration(&h, "service");
+        let at = h.clock.advance_ms(if escape { 1 } else { 1500 });
+        if escape {
+            h.brain.push_platform_event(PlatformEvent::TrayAction {
+                action: aero_platform::TrayAction::ExitModeToMain,
+                at,
+            });
+        } else {
+            h.brain.expire_deadlines(at);
+        }
+        h.brain.push_platform_event(PlatformEvent::RpcResult {
+            token,
+            result: Ok(RpcPayload::BindingsApplied {
+                mode: "service".into(),
+                warnings: vec![],
+            }),
+            at,
+        });
+        h.brain.drain_all(at);
+        assert_eq!(h.brain.active_mode(), Some("main"));
+        assert!(
+            h.brain
+                .take_completed_ipc()
+                .iter()
+                .any(|r| r.request_id == id && r.answer.exit_code == 2)
+        );
+        assert!(h.backend.dispatches().iter().any(|d| matches!(d,
+            MockDispatch::SetActiveBindings { token: replacement, mode, .. } if mode == "main" && replacement.0 > token.0)));
+    }
+}
+
+#[test]
+fn kde_failed_exit_does_not_reopen_or_strand_service() {
+    for target in ["modified", "main"] {
+        for timeout in [false, true] {
+            let mut h = L4Harness::new(KDE_MODAL_CONFIG, TargetProfile::LinuxKde, false);
+            let service = h.send_ipc(&["mode", "service"]);
+            let token = kde_registration(&h, "service");
+            h.brain.push_platform_event(PlatformEvent::RpcResult {
+                token,
+                result: Ok(RpcPayload::BindingsApplied {
+                    mode: "service".into(),
+                    warnings: vec![],
+                }),
+                at: h.clock.now(),
+            });
+            h.brain.drain_all(h.clock.now());
+            assert!(
+                h.brain
+                    .take_completed_ipc()
+                    .iter()
+                    .any(|r| r.request_id == service && r.answer.exit_code == 0)
+            );
+            assert_eq!(h.brain.active_mode(), Some("service"));
+            let exit_request = h.send_ipc(&["mode", target]);
+            let exit_token = kde_registration(&h, target);
+            if timeout {
+                h.brain.expire_deadlines(h.clock.advance_ms(1500));
+            } else {
+                h.brain.push_platform_event(PlatformEvent::RpcResult {
+                    token: exit_token,
+                    result: Err(PlatformError::BridgeDisconnected),
+                    at: h.clock.now(),
+                });
+                h.brain.drain_all(h.clock.now());
+            }
+            assert!(
+                h.brain
+                    .take_completed_ipc()
+                    .iter()
+                    .any(|r| r.request_id == exit_request && r.answer.exit_code == 2)
+            );
+            assert_eq!(h.brain.active_mode(), Some("main"));
+            assert!(kde_registration(&h, "main").0 > exit_token.0);
+            assert_eq!(kde_registration(&h, "service"), token);
+        }
+    }
+}
+
+fn kde_workspace(h: &L4Harness) -> &str {
+    let world = h.brain.world();
+    world.workspaces()[world.global_focus().workspace]
+        .name
+        .as_str()
+}
+
+#[test]
+fn kde_popup_press_waits_for_ack_and_cannot_cross_registration() {
+    let mut h = L4Harness::new(
+        "config-version = 2\n[mode.main.binding]\nalt-s = 'workspace 2'\n[mode.service.binding]\nf = 'workspace 3'\n",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    let press = |registration: CommandToken, at| PlatformEvent::KdeModalHotkeyPressed {
+        binding_id: 1,
+        registration,
+        mode: "service".into(),
+        at,
+    };
+    let mut previous = None;
+    for _ in 0..2 {
+        let request = h.send_ipc(&["mode", "service"]);
+        let token = kde_registration(&h, "service");
+        let at = h.clock.advance_ms(1);
+        h.brain.push_platform_event(PlatformEvent::RpcResult {
+            token,
+            result: Ok(RpcPayload::BindingsApplied {
+                mode: "service".into(),
+                warnings: vec![],
+            }),
+            at,
+        });
+        h.brain
+            .push_platform_event(press(previous.unwrap_or(token), at));
+        h.brain.drain_all(at);
+        assert!(
+            h.brain
+                .take_completed_ipc()
+                .iter()
+                .any(|r| r.request_id == request && r.answer.exit_code == 0)
+        );
+        assert_eq!(
+            kde_workspace(&h),
+            if previous.is_some() { "1" } else { "3" }
+        );
+        assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+        h.brain.push_platform_event(PlatformEvent::TrayAction {
+            action: aero_platform::TrayAction::ExitModeToMain,
+            at,
+        });
+        h.brain.push_platform_event(press(token, at));
+        h.brain.drain_all(at);
+        assert_eq!(h.brain.active_mode(), Some("main"));
+        assert_eq!(kde_workspace(&h), "1");
+        previous = Some(token);
+    }
+}
+
+#[test]
+fn kde_modal_chord_rejects_delayed_global_shortcut_with_same_ordinal() {
+    let mut h = L4Harness::new(
+        "config-version = 2\n[mode.main.binding]\nalt-s = 'workspace 2'\n[mode.service.binding]\nalt-shift-j = 'workspace 3'\nf = 'workspace 4'\n",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    let request = h.send_ipc(&["mode", "service"]);
+    let registration = kde_registration(&h, "service");
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::RpcResult {
+        token: registration,
+        result: Ok(RpcPayload::BindingsApplied {
+            mode: "service".into(),
+            warnings: vec![],
+        }),
+        at,
+    });
+    h.brain.drain_all(at);
+    assert!(
+        h.brain
+            .take_completed_ipc()
+            .iter()
+            .any(|r| r.request_id == request && r.answer.exit_code == 0)
+    );
+    assert_eq!(h.brain.active_mode(), Some("service"));
+    let global = PlatformEvent::HotkeyTriggered { binding_id: 1, at };
+    h.brain.push_platform_event(global.clone());
+    h.brain.drain_all(at);
+    assert_eq!(kde_workspace(&h), "1");
+    h.brain
+        .push_platform_event(PlatformEvent::KdeModalHotkeyPressed {
+            binding_id: 1,
+            registration,
+            mode: "service".into(),
+            at,
+        });
+    h.brain.drain_all(at);
+    assert_eq!(kde_workspace(&h), "3");
+    h.brain.push_platform_event(PlatformEvent::TrayAction {
+        action: aero_platform::TrayAction::ExitModeToMain,
+        at,
+    });
+    h.brain.drain_all(at);
+    h.brain.push_platform_event(global);
+    h.brain.drain_all(at);
+    assert_eq!(kde_workspace(&h), "2");
+}

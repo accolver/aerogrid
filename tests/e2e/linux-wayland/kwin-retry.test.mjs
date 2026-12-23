@@ -2707,3 +2707,117 @@ test('KWin permission loss, fullscreen, manipulation, user minimize, sibling rep
         }, `${mode} leaked P marker`);
     }
 });
+
+// Run the actual popup callbacks. Model only the compositor focus and visibility edges.
+function popupFixture() {
+    const workspace = {activeWindow: {internalId: 'app'}};
+    const Qt = {ShiftModifier: 0x02000000, AltModifier: 0x08000000, Key_Escape: 0x01000000,
+        callLater(fn) { fn(); }};
+    const events = [];
+    const root = {lifetime: {live: true}, connected: true, pendingModalToken: 0,
+        modalOverlayEnabled: true, modalOverlayTitle: '__aerogrid_modal_overlay__'};
+    const timer = {restart() { this.running = true; }, stop() { this.running = false; }};
+    const overlay = {visible: false, active: false, raise() {}, requestActivate() {}};
+    const input = {activeFocus: false};
+    const context = {root, KWin: {Workspace: workspace}, Qt, modalKeys: input,
+        modalOverlay: overlay, modalFocusTimer: timer};
+    for (const [, name, body] of qml.matchAll(/^    function (\w+)(\([^\n]*\) \{[\s\S]*?^    \})/gm)) {
+        root[name] = runInNewContext(`(function ${body})`, context);
+    }
+    root.queueEvent = event => events.push(structuredClone(event));
+    const block = qml.split('id: modalOverlay\n')[1].split('\n    }')[0];
+    const pressed = runInNewContext('(' + block.split('Keys.onPressed: ')[1].split('\n            }')[0] + '\n})', context);
+    const press = (key, modifiers = 0, isAutoRepeat = false) => pressed({key, modifiers, isAutoRepeat});
+    const bindings = [70, 82, Qt.Key_Escape, 72, 74, 75, 76].map((qt_key, id) =>
+        ({qt_key, id: id + 1, shift: id >= 3, alt: id >= 3}));
+    const open = (token = 1, keys = bindings) => root.executeCommand({type: 'EnterModalOverlay', token, bindings: keys});
+    function focus() {
+        overlay.active = true;
+        root.ackModalOverlayFocus();
+        input.activeFocus = true;
+        root.ackModalOverlayFocus();
+    }
+    const timeout = runInNewContext('(() => {' + qml.split('id: modalFocusTimer')[1]
+        .split('onTriggered: {')[1].split('\n        }')[0] + '\n})', context);
+    return {root, workspace, events, overlay, input, timer, press, open, focus, timeout, block, Qt};
+}
+
+test('KWin popup grab gates service keys on actual input focus, including shifted chords', () => {
+    const {events, press, open, focus, block, Qt} = popupFixture();
+    open();
+    press(70);
+    assert.deepEqual(events, []);
+    assert.match(block, /flags: Qt\.Popup /);
+    focus();
+    press(70);
+    press(70, 0, true);
+    press(82);
+    press(Qt.Key_Escape);
+    for (const key of [72, 74, 75, 76]) {
+        press(key);
+        press(key, Qt.ShiftModifier | Qt.AltModifier);
+    }
+    assert.deepEqual(events, [{type: 'ModalAck', token: 1, ok: true},
+        ...[1, 2, 3, 4, 5, 6, 7].map(binding_id => ({type: 'HotkeyTriggered', binding_id}))]);
+});
+
+test('KWin popup reports a single failure before focus, a single exit after focus or replay loss', () => {
+    for (const [token, focused] of [[1, false], [1, true], [0, false], [0, true]]) {
+        const {root, open, focus, events, overlay, timer, timeout} = popupFixture();
+        open(token);
+        assert.equal(timer.running, true);
+        if (focused) focus();
+        if (focused) {
+            overlay.visible = false;
+            root.dismissModalOverlay();
+        } else timeout();
+        root.dismissModalOverlay();
+        assert.equal(overlay.visible, false);
+        assert.equal(timer.running, false);
+        if (token && !focused) {
+            assert.equal(events.length, 1);
+            assert.equal(events[0].type, 'ModalAck');
+            assert.equal(events[0].ok, false);
+        } else {
+            assert.deepEqual(events, [...(token ? [{type: 'ModalAck', token, ok: true}] : []),
+                {type: 'TrayAction', action: 'ExitModeToMain'}]);
+        }
+    }
+});
+
+test('KWin popup handles unbound Escape and synchronous hide without a second exit', () => {
+    for (const escape of [false, true]) {
+        const {root, open, focus, events, overlay, press, Qt} = popupFixture();
+        open(2, []);
+        focus();
+        let visible = true;
+        Object.defineProperty(overlay, 'visible', {get() { return visible; }, set(value) {
+            visible = value;
+            assert.equal(value, false);
+            root.dismissModalOverlay();
+        }});
+        if (escape) press(Qt.Key_Escape);
+        else root.executeCommand({type: 'ExitModalOverlay'});
+        assert.deepEqual(events, [{type: 'ModalAck', token: 2, ok: true},
+            ...(escape ? [{type: 'TrayAction', action: 'ExitModeToMain'}] : [])]);
+    }
+});
+
+test('KWin popup stays unmanaged even when untitled and without internalWindow', () => {
+    const {root} = popupFixture();
+    assert.equal(root.isInternalOverlay({resourceClass: 'kwin_wayland', popupWindow: true, caption: ''}), true);
+    assert.equal(root.isInternalOverlay({resourceClass: 'editor', caption: root.modalOverlayTitle}), false);
+    assert.equal(root.isInternalOverlay({resourceClass: 'editor', caption: ''}), false);
+});
+
+test('a rejected popup acknowledgement or exit requests a snapshot to restore main', () => {
+    for (const event of [{type: 'ModalAck', token: 9, ok: true},
+        {type: 'TrayAction', action: 'ExitModeToMain'}, {type: 'HotkeyTriggered', binding_id: 2}]) {
+        const {root, pollCall} = fixture();
+        root.pendingEvents = [event];
+        root.flushEvents();
+        root.onFinished([false]);
+        root.startPoll();
+        assert.deepEqual(JSON.parse(pollCall.arguments[0]).windows, []);
+    }
+});

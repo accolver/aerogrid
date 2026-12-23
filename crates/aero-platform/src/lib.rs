@@ -421,6 +421,36 @@ pub enum PhysicalKey {
     KeypadPlus,
 }
 
+impl PhysicalKey {
+    /// Function keys can be registered without modifiers on Plasma.
+    #[must_use]
+    pub const fn is_function_key(self) -> bool {
+        matches!(
+            self,
+            Self::F1
+                | Self::F2
+                | Self::F3
+                | Self::F4
+                | Self::F5
+                | Self::F6
+                | Self::F7
+                | Self::F8
+                | Self::F9
+                | Self::F10
+                | Self::F11
+                | Self::F12
+                | Self::F13
+                | Self::F14
+                | Self::F15
+                | Self::F16
+                | Self::F17
+                | Self::F18
+                | Self::F19
+                | Self::F20
+        )
+    }
+}
+
 /// Dual-representation keybinding eliminating cross-OS Dvorak/Colemak double-remapping (TDD.md §4.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledBinding {
@@ -437,6 +467,16 @@ pub struct CompiledBinding {
 pub struct CompiledKeymap {
     pub mode: String,
     pub bindings: Vec<CompiledBinding>,
+}
+
+/// True iff `mode != "main"` and the mode contains any modifierless non-Function single-key binding
+/// that requires GNOME `Main.pushModal` or the KDE modal overlay.
+#[must_use]
+pub fn mode_needs_modal_grab(mode: &str, bindings: &[CompiledBinding]) -> bool {
+    mode != "main"
+        && bindings
+            .iter()
+            .any(|b| b.modifiers.is_empty() && !b.ansi_physical_key.is_function_key())
 }
 
 /// Normalized platform errors surfaced to the Brain and CLI (TDD.md §6.1).

@@ -1467,6 +1467,11 @@ impl DaemonBrain {
                 );
             }
             PlatformEvent::HotkeyTriggered { binding_id, at } => {
+                // KGlobalAccel teardown can trail popup admission. The popup
+                // owns all chords in this mode, including modified ones.
+                if self.kde_modal_active() {
+                    return;
+                }
                 self.advance_now(at);
                 self.auto_unlock_on_live_activity();
                 self.enqueue_hotkey_binding(binding_id, false, at);
@@ -1889,6 +1894,39 @@ impl DaemonBrain {
         }
     }
 
+    fn kde_modal_active(&self) -> bool {
+        self.profile == TargetProfile::LinuxKde
+            && self.config.linux.kde.modal_overlay
+            && self.active_mode.as_deref().is_some_and(|active| {
+                active != "main"
+                    && self.config.keymaps.iter().any(|map| {
+                        map.mode == active
+                            && aero_platform::mode_needs_modal_grab(active, &map.bindings)
+                    })
+            })
+    }
+
+    fn reduce_registered_hotkey(
+        &mut self,
+        binding_id: u32,
+        registration: Option<CommandToken>,
+        mode: &str,
+        at: SimInstant,
+    ) {
+        // Carbon and KWin presses follow queued BindingsApplied replies.
+        // Never resolve a stale ordinal against the next registration.
+        if self.enabled
+            && !self.read_only_daemon
+            && !self.shutdown_requested
+            && registration == self.latest_bindings_token
+            && self.active_mode.as_deref() == Some(mode)
+        {
+            self.advance_now(at);
+            self.auto_unlock_on_live_activity();
+            self.enqueue_hotkey_binding(binding_id, false, at);
+        }
+    }
+
     fn enqueue_hotkey_binding(&mut self, binding_id: u32, repeating: bool, at: SimInstant) {
         if !self.enabled || self.read_only_daemon {
             return;
@@ -2197,18 +2235,15 @@ impl DaemonBrain {
                 mode,
                 at,
             } => {
-                // Reduce behind queued BindingsApplied replies before resolving
-                // the ordinal. A stale press isn't evidence of live activity.
-                if self.enabled
-                    && !self.read_only_daemon
-                    && !self.shutdown_requested
-                    && registration == self.latest_bindings_token
-                    && self.active_mode.as_ref() == Some(&mode)
-                {
-                    self.advance_now(at);
-                    self.auto_unlock_on_live_activity();
-                    self.enqueue_hotkey_binding(binding_id, false, at);
-                }
+                self.reduce_registered_hotkey(binding_id, registration, &mode, at);
+            }
+            PlatformEvent::KdeModalHotkeyPressed {
+                binding_id,
+                registration,
+                mode,
+                at,
+            } => {
+                self.reduce_registered_hotkey(binding_id, Some(registration), &mode, at);
             }
             PlatformEvent::HotkeyRepeat {
                 binding_id,
@@ -4080,7 +4115,7 @@ impl DaemonBrain {
         let already_main = self.active_mode.as_deref() == Some("main");
         // A pending grab may already be active in Shell while Brain still
         // reports main. Reassert main once, without a duplicate mode event.
-        let pending_modal = self.profile == TargetProfile::LinuxGnome
+        let pending_modal = matches!(self.profile, TargetProfile::LinuxGnome | TargetProfile::LinuxKde)
             && self.active_tx.as_ref().and_then(|tx| tx.suspended.as_ref()).is_some_and(|rpc| {
                 self.latest_bindings_token == Some(rpc.token)
                     && matches!(&rpc.kind, PendingRpcKind::SetActiveMode { target_mode } if target_mode != "main")
@@ -5537,21 +5572,31 @@ impl DaemonBrain {
         }
     }
 
-    fn finish_carbon_registration(
+    fn finish_native_registration(
         &mut self,
         token: CommandToken,
+        target_mode: &str,
         result: Result<RpcPayload, PlatformError>,
     ) -> Result<RpcPayload, PlatformError> {
         if self.latest_bindings_token != Some(token) {
             // A tray escape may already have installed a newer keymap.
             return Err(PlatformError::OsError("Mode command superseded".into()));
         }
-        if matches!(result, Err(PlatformError::Timeout))
+        if self.profile == TargetProfile::LinuxKde
+            && result.is_err()
+            && !self.shutdown_requested
+            && (self.kde_modal_active()
+                || (target_mode == "main" && self.active_mode.as_deref() != Some("main")))
+        {
+            // KWin may have closed the popup. Reassert main once and preserve the
+            // original command error instead of reopening a bare-key grab.
+            self.urgent_exit_mode_to_main();
+        } else if matches!(result, Err(PlatformError::Timeout))
             && self.enabled
             && !self.read_only_daemon
             && !self.shutdown_requested
         {
-            // A timeout cannot cancel an AppKit block. Queue the committed
+            // A timeout cannot cancel an AppKit block or KWin popup. Queue the committed
             // mode behind it and invalidate both earlier registrations.
             if let Some(mode) = self.active_mode.clone() {
                 self.reassert_bindings(&mode);
@@ -5639,10 +5684,16 @@ impl DaemonBrain {
         }
 
         let mut result = result;
-        if self.profile == TargetProfile::MacOs
-            && matches!(rpc.kind, PendingRpcKind::SetActiveMode { .. })
+        if let (
+            TargetProfile::MacOs | TargetProfile::LinuxKde,
+            PendingRpcKind::SetActiveMode { target_mode },
+        ) = (self.profile, &rpc.kind)
         {
-            result = self.finish_carbon_registration(token, result);
+            // A queued KWin ACK can arrive before the deadline sweep.
+            if self.profile == TargetProfile::LinuxKde && self.now >= rpc.deadline {
+                result = Err(PlatformError::Timeout);
+            }
+            result = self.finish_native_registration(token, target_mode, result);
         }
         if let (TargetProfile::LinuxGnome, PendingRpcKind::SetActiveMode { target_mode }) =
             (self.profile, &rpc.kind)

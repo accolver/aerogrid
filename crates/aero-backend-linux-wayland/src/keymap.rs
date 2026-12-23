@@ -8,6 +8,7 @@
 //!   `[combo, 0, 0, 0]` with flag `0x6` (`SetPresent | NoAutoloading`, prevents Bug #524700 `SIGABRT`),
 //!   and strict bare non-Function key refusal when `!allow_bare_single_key` (`R1-H6`).
 
+pub use aero_platform::mode_needs_modal_grab;
 use aero_platform::{CompiledBinding, KeyModifiers, PhysicalKey};
 
 use crate::protocol::{GnomeBindingWire, KWinModalBindingWire};
@@ -101,7 +102,7 @@ pub fn encode_kde_binding(
     allow_bare_single_key: bool,
 ) -> Result<KdeEncodedBinding, String> {
     let key = resolve_effective_key(binding, use_physical_preset);
-    if binding.modifiers.is_empty() && !is_function_key(key) && !allow_bare_single_key {
+    if binding.modifiers.is_empty() && !key.is_function_key() && !allow_bare_single_key {
         return Err(format!(
             "KDE KGlobalAccel refuses bare key '{}' without modifiers (enable [os.linux.kde] modal-overlay = true for modal single-key bindings)",
             binding.raw_notation
@@ -147,16 +148,6 @@ pub fn encode_kde_binding(
     })
 }
 
-/// True iff `mode != "main"` and the mode contains any modifierless non-Function single-key binding
-/// that requires GNOME `Main.pushModal` or KDE opt-in modal overlay.
-#[must_use]
-pub fn mode_needs_modal_grab(mode: &str, bindings: &[CompiledBinding]) -> bool {
-    mode != "main"
-        && bindings
-            .iter()
-            .any(|b| b.modifiers.is_empty() && !is_function_key(b.ansi_physical_key))
-}
-
 #[must_use]
 pub fn resolve_effective_key(binding: &CompiledBinding, use_physical_preset: bool) -> PhysicalKey {
     if use_physical_preset {
@@ -164,32 +155,6 @@ pub fn resolve_effective_key(binding: &CompiledBinding, use_physical_preset: boo
     } else {
         parse_logical_key_name(&binding.logical_key.0).unwrap_or(binding.ansi_physical_key)
     }
-}
-
-const fn is_function_key(key: PhysicalKey) -> bool {
-    matches!(
-        key,
-        PhysicalKey::F1
-            | PhysicalKey::F2
-            | PhysicalKey::F3
-            | PhysicalKey::F4
-            | PhysicalKey::F5
-            | PhysicalKey::F6
-            | PhysicalKey::F7
-            | PhysicalKey::F8
-            | PhysicalKey::F9
-            | PhysicalKey::F10
-            | PhysicalKey::F11
-            | PhysicalKey::F12
-            | PhysicalKey::F13
-            | PhysicalKey::F14
-            | PhysicalKey::F15
-            | PhysicalKey::F16
-            | PhysicalKey::F17
-            | PhysicalKey::F18
-            | PhysicalKey::F19
-            | PhysicalKey::F20
-    )
 }
 
 /// Parses upstream `AeroSpace` logical key notation (lowercase) into canonical [`PhysicalKey`].
