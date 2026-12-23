@@ -47,6 +47,53 @@ pub enum OptimalHideCorner {
     BottomRight,
 }
 
+/// Edge where the macOS Dock is pinned when autohide is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DockEdge {
+    Left,
+    Right,
+    Bottom,
+}
+
+/// Expands a display's `appkit_visible_frame` back to `appkit_frame` along `autohide_dock_edge`.
+///
+/// When macOS Dock autohide is enabled, Mission Control temporarily reveals the Dock and shrinks
+/// `NSScreen.visibleFrame` on that edge. Expanding only that edge preserves the top menu bar/notch
+/// and avoids leaving a Dock-sized gap after Mission Control closes.
+pub fn expand_autohide_dock_inset(
+    display: &mut RawMacOsDisplay,
+    autohide_dock_edge: Option<DockEdge>,
+) {
+    let Some(edge) = autohide_dock_edge else {
+        return;
+    };
+    let frame = display.appkit_frame;
+    let vis = &mut display.appkit_visible_frame;
+    match edge {
+        DockEdge::Left => {
+            if vis.x > frame.x {
+                let vis_right = (vis.x + vis.width.max(0.0)).min(frame.x + frame.width.max(0.0));
+                vis.x = frame.x;
+                vis.width = (vis_right - frame.x).max(0.0);
+            }
+        }
+        DockEdge::Right => {
+            let frame_right = frame.x + frame.width.max(0.0);
+            let vis_right = vis.x + vis.width.max(0.0);
+            if vis_right < frame_right {
+                vis.width = (frame_right - vis.x).max(0.0);
+            }
+        }
+        DockEdge::Bottom => {
+            if vis.y > frame.y {
+                let vis_top = (vis.y + vis.height.max(0.0)).min(frame.y + frame.height.max(0.0));
+                vis.y = frame.y;
+                vis.height = (vis_top - frame.y).max(0.0);
+            }
+        }
+    }
+}
+
 /// Result of [`compute_optimal_hide_corner`] including multi-monitor warning metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OptimalHideCornerResult {
@@ -739,5 +786,62 @@ mod tests {
         assert_eq!(monitors[0].rect, Rect::new(0, 0, 1600, 1000));
         assert_eq!(monitors[0].work_area, Rect::new(0, 38, 1600, 962));
         assert!(monitors[0].work_area.bottom() <= monitors[0].rect.bottom());
+    }
+
+    #[test]
+    fn autohide_dock_inset_expands_only_dock_edge_and_preserves_menu_bar() {
+        let mut left = RawMacOsDisplay {
+            cg_display_id: 1,
+            name: "Built-in".to_owned(),
+            appkit_frame: AppKitRect::new(0.0, 0.0, 1512.0, 982.0),
+            // Left Dock temporarily revealed during Mission Control (50pt wide), 38pt menu bar.
+            appkit_visible_frame: AppKitRect::new(50.0, 0.0, 1462.0, 944.0),
+            backing_scale_factor: 2.0,
+        };
+        expand_autohide_dock_inset(&mut left, Some(DockEdge::Left));
+        assert_eq!(
+            left.appkit_visible_frame,
+            AppKitRect::new(0.0, 0.0, 1512.0, 944.0)
+        );
+
+        let mut right = RawMacOsDisplay {
+            cg_display_id: 2,
+            name: "External".to_owned(),
+            appkit_frame: AppKitRect::new(1512.0, 0.0, 1920.0, 1080.0),
+            appkit_visible_frame: AppKitRect::new(1512.0, 0.0, 1870.0, 1055.0),
+            backing_scale_factor: 2.0,
+        };
+        expand_autohide_dock_inset(&mut right, Some(DockEdge::Right));
+        assert_eq!(
+            right.appkit_visible_frame,
+            AppKitRect::new(1512.0, 0.0, 1920.0, 1055.0)
+        );
+
+        let mut bottom = RawMacOsDisplay {
+            cg_display_id: 3,
+            name: "Primary".to_owned(),
+            appkit_frame: AppKitRect::new(0.0, 0.0, 1440.0, 900.0),
+            appkit_visible_frame: AppKitRect::new(0.0, 60.0, 1440.0, 815.0),
+            backing_scale_factor: 2.0,
+        };
+        expand_autohide_dock_inset(&mut bottom, Some(DockEdge::Bottom));
+        assert_eq!(
+            bottom.appkit_visible_frame,
+            AppKitRect::new(0.0, 0.0, 1440.0, 875.0)
+        );
+
+        // When autohide is disabled (`None`), visibleFrame is left untouched.
+        let mut pinned = RawMacOsDisplay {
+            cg_display_id: 4,
+            name: "Pinned".to_owned(),
+            appkit_frame: AppKitRect::new(0.0, 0.0, 1512.0, 982.0),
+            appkit_visible_frame: AppKitRect::new(50.0, 0.0, 1462.0, 944.0),
+            backing_scale_factor: 2.0,
+        };
+        expand_autohide_dock_inset(&mut pinned, None);
+        assert_eq!(
+            pinned.appkit_visible_frame,
+            AppKitRect::new(50.0, 0.0, 1462.0, 944.0)
+        );
     }
 }

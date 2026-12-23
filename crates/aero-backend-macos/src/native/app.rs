@@ -45,7 +45,9 @@ use objc2_foundation::{
     NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSString, ns_string,
 };
 
-use crate::corner::{AppKitRect, RawMacOsDisplay, normalize_macos_monitors};
+use crate::corner::{
+    AppKitRect, DockEdge, RawMacOsDisplay, expand_autohide_dock_inset, normalize_macos_monitors,
+};
 use crate::engine::{HotkeyReplaceDoneCb, MacOsEngine, MacOsEngineConfig, MacOsEventSink};
 use crate::keymap::{CarbonHotkeySpec, OSSTATUS_EVENT_INTERNAL_ERR};
 use crate::native::audio::CoreAudioVolumeController;
@@ -555,6 +557,41 @@ fn resize_park_display(mtm: MainThreadMarker) -> u32 {
     found
 }
 
+/// Returns the Dock edge when macOS Dock autohide is enabled so transient Mission Control Dock
+/// reveals do not shrink `work_area`. Leaves side edges untouched when Stage Manager is active.
+fn autohide_dock_edge() -> Option<DockEdge> {
+    use objc2_foundation::NSUserDefaults;
+
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let dock = defaults.persistentDomainForName(ns_string!("com.apple.dock"))?;
+    let autohide = dock
+        .objectForKey(ns_string!("autohide"))
+        .and_then(|obj| obj.downcast::<NSNumber>().ok())
+        .is_some_and(|n| n.boolValue());
+    if !autohide {
+        return None;
+    }
+    let edge = dock
+        .objectForKey(ns_string!("orientation"))
+        .and_then(|obj| obj.downcast::<NSString>().ok())
+        .map_or(DockEdge::Bottom, |s| match s.to_string().as_str() {
+            "left" => DockEdge::Left,
+            "right" => DockEdge::Right,
+            _ => DockEdge::Bottom,
+        });
+    if matches!(edge, DockEdge::Left | DockEdge::Right) {
+        let stage_manager_enabled = defaults
+            .persistentDomainForName(ns_string!("com.apple.WindowManager"))
+            .and_then(|wm| wm.objectForKey(ns_string!("GloballyEnabled")))
+            .and_then(|obj| obj.downcast::<NSNumber>().ok())
+            .is_some_and(|n| n.boolValue());
+        if stage_manager_enabled {
+            return None;
+        }
+    }
+    Some(edge)
+}
+
 /// Enumerates all live displays strictly via `NSScreen::screens(mtm)` (NEVER `NSScreen::mainScreen`,
 /// `AGENTS.md §4`).
 #[must_use]
@@ -563,6 +600,7 @@ pub fn enumerate_nsscreens(mtm: MainThreadMarker) -> Vec<RawMacOsDisplay> {
     let count = screens.count();
     let mut out = Vec::with_capacity(count);
     let key = ns_string!("NSScreenNumber");
+    let dock_edge = autohide_dock_edge();
     for idx in 0..count {
         let screen = screens.objectAtIndex(idx);
         let frame = screen.frame();
@@ -577,7 +615,7 @@ pub fn enumerate_nsscreens(mtm: MainThreadMarker) -> Vec<RawMacOsDisplay> {
                 || u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX),
                 |num| num.unsignedIntValue(),
             );
-        out.push(RawMacOsDisplay {
+        let mut display = RawMacOsDisplay {
             cg_display_id,
             name,
             appkit_frame: AppKitRect {
@@ -593,7 +631,9 @@ pub fn enumerate_nsscreens(mtm: MainThreadMarker) -> Vec<RawMacOsDisplay> {
                 height: vis.size.height,
             },
             backing_scale_factor,
-        });
+        };
+        expand_autohide_dock_inset(&mut display, dock_edge);
+        out.push(display);
     }
     out
 }
