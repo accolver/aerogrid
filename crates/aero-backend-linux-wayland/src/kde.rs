@@ -98,7 +98,7 @@ impl KdeBackendConfig {
             include_system_lock_bus: true,
             initial_keymap,
             use_physical_preset: false,
-            kde_modal_overlay: false,
+            kde_modal_overlay: true,
             read_only: false,
             clock_origin: None,
             wal_trace: None,
@@ -790,6 +790,63 @@ impl KWinBridgeIface {
     }
 }
 
+/// KWin minimize effects suppressed while AeroGrid manages workspaces so window
+/// hide/show transitions are instantaneous without animating down and back up.
+const KWIN_MINIMIZE_EFFECTS: [&str; 2] = ["kwin4_effect_squash", "magiclamp"];
+
+async fn suppress_kwin_minimize_effects(
+    conn: &Connection,
+    kwin_bus_name: &str,
+) -> Vec<String> {
+    let Ok(proxy) = Proxy::new(conn, kwin_bus_name, "/Effects", "org.kde.kwin.Effects").await
+    else {
+        return Vec::new();
+    };
+    let mut unloaded = Vec::new();
+    for effect in KWIN_MINIMIZE_EFFECTS {
+        let loaded = tokio::time::timeout(
+            Duration::from_millis(250),
+            proxy.call::<_, _, bool>("isEffectLoaded", &(effect,)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+        if loaded
+            && tokio::time::timeout(
+                Duration::from_millis(250),
+                proxy.call::<_, _, ()>("unloadEffect", &(effect,)),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok())
+        {
+            unloaded.push(effect.to_owned());
+        }
+    }
+    unloaded
+}
+
+async fn restore_kwin_minimize_effects(
+    conn: &Connection,
+    kwin_bus_name: &str,
+    effects: &[String],
+) {
+    if effects.is_empty() {
+        return;
+    }
+    let Ok(proxy) = Proxy::new(conn, kwin_bus_name, "/Effects", "org.kde.kwin.Effects").await
+    else {
+        return;
+    };
+    for effect in effects {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            proxy.call::<_, _, bool>("loadEffect", &(effect.as_str(),)),
+        )
+        .await;
+    }
+}
+
 /// Live KDE Plasma 6 `KWin` [`PlatformBackend`].
 pub struct KdeBackend {
     #[cfg(test)]
@@ -803,6 +860,7 @@ pub struct KdeBackend {
     kga_lock: Arc<AsyncMutex<()>>,
     kga_gen: Arc<AtomicU64>,
     modal_overlay_enabled: Arc<AtomicBool>,
+    suppressed_kwin_effects: Arc<Mutex<Vec<String>>>,
     next_internal_token: AtomicU64,
     event_sink: WaylandEventSink,
     clock_now: Arc<dyn Fn() -> SimInstant + Send + Sync>,
@@ -1079,6 +1137,21 @@ impl KdeBackend {
             cfg.include_system_lock_bus,
         ));
 
+        let suppressed_kwin_effects = Arc::new(Mutex::new(Vec::new()));
+        if !cfg.read_only {
+            let conn = dbus_conn.clone();
+            let kwin_bus = cfg.kwin_bus_name.clone();
+            let effects_slot = Arc::clone(&suppressed_kwin_effects);
+            tasks.push(tokio::spawn(async move {
+                let unloaded = suppress_kwin_minimize_effects(&conn, &kwin_bus).await;
+                if !unloaded.is_empty() {
+                    if let Ok(mut guard) = effects_slot.lock() {
+                        *guard = unloaded;
+                    }
+                }
+            }));
+        }
+
         Ok(Arc::new(Self {
             #[cfg(test)]
             binding_gate: delivery_tests::BindingGate::default(),
@@ -1091,6 +1164,7 @@ impl KdeBackend {
             kga_lock,
             kga_gen,
             modal_overlay_enabled: Arc::new(AtomicBool::new(cfg.kde_modal_overlay)),
+            suppressed_kwin_effects,
             next_internal_token: AtomicU64::new(2_000_000),
             event_sink,
             clock_now,
@@ -1560,15 +1634,23 @@ impl PlatformBackend for KdeBackend {
             );
         }
 
-        // Also run 3-step `KGlobalAccel` cleanup on shutdown (`R1-C2`).
+        // Also run 3-step `KGlobalAccel` cleanup on shutdown (`R1-C2`) and restore
+        // any KWin minimize effects we suppressed at startup.
         let conn = self.dbus_conn.clone();
         let kga_service = self.kglobalaccel_bus_name.clone();
+        let kwin_service = self.kwin_bus_name.clone();
+        let effects_to_restore = self
+            .suppressed_kwin_effects
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
         let (kga_tx, kga_rx) = std_mpsc::sync_channel(1);
         let kga_lock = Arc::clone(&self.kga_lock);
         let cleanup = self.runtime.spawn(async move {
             let _ = tokio::time::timeout_at(deadline.into(), async {
                 let _guard = kga_lock.lock().await;
                 let _ = cleanup_aerospace_shortcuts(&conn, &kga_service).await;
+                restore_kwin_minimize_effects(&conn, &kwin_service, &effects_to_restore).await;
             })
             .await;
             let _ = kga_tx.send(());

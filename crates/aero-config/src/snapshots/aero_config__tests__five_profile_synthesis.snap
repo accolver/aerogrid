@@ -33,7 +33,7 @@ expression: summary
     "inner_horizontal": {
       "Constant": 8
     },
-    "kde_modal_overlay": false,
+    "kde_modal_overlay": true,
     "outer_top": {
       "Constant": 28
     },
@@ -107,7 +107,7 @@ expression: summary
     "inner_horizontal": {
       "Constant": 8
     },
-    "kde_modal_overlay": false,
+    "kde_modal_overlay": true,
     "outer_top": {
       "Constant": 28
     },
@@ -144,7 +144,7 @@ expression: summary
     "inner_horizontal": {
       "Constant": 8
     },
-    "kde_modal_overlay": false,
+    "kde_modal_overlay": true,
     "outer_top": {
       "Constant": 10
     },
@@ -183,7 +183,7 @@ expression: summary
     "inner_horizontal": {
       "Constant": 8
     },
-    "kde_modal_overlay": false,
+    "kde_modal_overlay": true,
     "outer_top": {
       "Constant": 10
     },

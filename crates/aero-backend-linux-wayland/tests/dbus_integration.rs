@@ -2944,8 +2944,8 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
         .await
         .unwrap();
     assert_eq!(root_node.0, 0);
-    // WALWarning + ExitMode + 2 workspaces + Toggle + Reload + Recover + Quit = 8 items (`R1-M6`)
-    assert_eq!(root_node.2.len(), 8);
+    // ExitMode + sep + WALWarning + sep + Workspace header + 2 workspaces + sep + Enabled + Reload + Recover + sep + Quit = 13 items (`R1-M6`)
+    assert_eq!(root_node.2.len(), 13);
 
     // `GetGroupProperties` MUST return real item properties (`R1-M6`)!
     let group_props: Vec<(

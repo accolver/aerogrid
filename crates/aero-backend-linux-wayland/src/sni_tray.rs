@@ -69,6 +69,11 @@ const MENU_ID_RECOVER: i32 = 4;
 const MENU_ID_QUIT: i32 = 5;
 const MENU_ID_WAL_WARNING: i32 = 6;
 const MENU_ID_LOGIN_WARNING: i32 = 7;
+const MENU_ID_WORKSPACE_HEADER: i32 = 8;
+const MENU_ID_SEP_MODE: i32 = 10;
+const MENU_ID_SEP_WARNINGS: i32 = 11;
+const MENU_ID_SEP_WORKSPACES: i32 = 12;
+const MENU_ID_SEP_QUIT: i32 = 13;
 const MENU_ID_WORKSPACE_BASE: i32 = 100;
 
 /// Canonical `com.canonical.dbusmenu` layout node tuple `(id, props, children)`.
@@ -443,6 +448,27 @@ fn make_menu_item_props(label: &str, enabled: bool) -> HashMap<String, OwnedValu
     props
 }
 
+fn make_checkable_item_props(
+    label: &str,
+    enabled: bool,
+    checked: bool,
+) -> HashMap<String, OwnedValue> {
+    let mut props = make_menu_item_props(label, enabled);
+    props.insert("toggle-type".to_owned(), owned_str("checkmark"));
+    props.insert(
+        "toggle-state".to_owned(),
+        OwnedValue::from(if checked { 1i32 } else { 0i32 }),
+    );
+    props
+}
+
+fn make_separator_props() -> HashMap<String, OwnedValue> {
+    let mut props: HashMap<String, OwnedValue> = HashMap::new();
+    props.insert("type".to_owned(), owned_str("separator"));
+    props.insert("visible".to_owned(), OwnedValue::from(true));
+    props
+}
+
 fn filter_props(
     props: HashMap<String, OwnedValue>,
     property_names: &[String],
@@ -459,62 +485,79 @@ fn filter_props(
 fn build_menu_entries(guard: &mut SharedTrayData) -> Vec<(i32, HashMap<String, OwnedValue>)> {
     guard.workspace_by_id.clear();
     let mut items: Vec<(i32, HashMap<String, OwnedValue>)> = Vec::new();
+    let interactive = guard.state.enabled && !guard.state.read_only;
 
-    if let Some(warn) = guard.state.wal_warning.as_deref() {
-        items.push((
-            MENU_ID_WAL_WARNING,
-            make_menu_item_props(&format!("WAL Warning: {warn}"), false),
-        ));
-    }
-    if let Some(warn) = guard.state.login_item_warning.as_deref() {
-        items.push((
-            MENU_ID_LOGIN_WARNING,
-            make_menu_item_props(&format!("Autostart Warning: {warn}"), false),
-        ));
-    }
-    if let Some(mode) = guard.state.active_mode.as_deref() {
-        if mode != "main" {
-            items.push((
-                MENU_ID_EXIT_MODE,
-                make_menu_item_props(&format!("Exit '{mode}' -> main"), true),
-            ));
-        }
-    }
-    let workspaces = guard.state.workspaces.clone();
-    let active_ws = guard.state.active_workspace.clone();
-    for (idx, ws) in workspaces.into_iter().enumerate() {
-        let item_id = MENU_ID_WORKSPACE_BASE + i32::try_from(idx).unwrap_or(0);
-        let label = if ws == active_ws {
-            format!("• {ws}")
-        } else {
-            format!("  {ws}")
-        };
-        guard.workspace_by_id.insert(item_id, ws);
-        items.push((item_id, make_menu_item_props(&label, true)));
-    }
-
-    let toggle_label = if guard.state.enabled {
-        "Disable AeroGrid"
-    } else {
-        "Enable AeroGrid"
-    };
-    items.push((
-        MENU_ID_TOGGLE_ENABLE,
-        make_menu_item_props(toggle_label, true),
-    ));
-    items.push((MENU_ID_RELOAD, make_menu_item_props("Reload Config", true)));
-    items.push((
-        MENU_ID_RECOVER,
-        make_menu_item_props("Recover Windows", true),
-    ));
-    items.push((MENU_ID_QUIT, make_menu_item_props("Quit AeroGrid", true)));
-    if guard.state.read_only {
-        for (id, props) in &mut items {
-            if *id != MENU_ID_QUIT {
-                props.insert("enabled".into(), OwnedValue::from(false));
+    // 1. Prominent top escape hatch when in a non-main binding mode (mirrors macOS tray).
+    if guard.state.enabled {
+        if let Some(mode) = guard.state.active_mode.as_deref() {
+            if mode != "main" {
+                items.push((
+                    MENU_ID_EXIT_MODE,
+                    make_menu_item_props(&format!("Exit '{mode}' mode -> main"), !guard.state.read_only),
+                ));
+                items.push((MENU_ID_SEP_MODE, make_separator_props()));
             }
         }
     }
+
+    // 2. Active health warnings (read-only informational rows).
+    let mut any_warning = false;
+    if let Some(warn) = guard.state.wal_warning.as_deref() {
+        items.push((
+            MENU_ID_WAL_WARNING,
+            make_menu_item_props(&format!("WAL warning: {warn}"), false),
+        ));
+        any_warning = true;
+    }
+    if let Some(warn) = guard.state.login_item_warning.as_deref() {
+        items.push((MENU_ID_LOGIN_WARNING, make_menu_item_props(warn, false)));
+        any_warning = true;
+    }
+    if any_warning {
+        items.push((MENU_ID_SEP_WARNINGS, make_separator_props()));
+    }
+
+    // 3. Workspaces list with active header and native checkmark (mirrors macOS tray).
+    let active_ws = if guard.state.active_workspace.is_empty() {
+        "1".to_owned()
+    } else {
+        guard.state.active_workspace.clone()
+    };
+    items.push((
+        MENU_ID_WORKSPACE_HEADER,
+        make_menu_item_props(&format!("Workspace: {active_ws}"), false),
+    ));
+    let workspaces = guard.state.workspaces.clone();
+    for (idx, ws) in workspaces.into_iter().enumerate() {
+        let item_id = MENU_ID_WORKSPACE_BASE + i32::try_from(idx).unwrap_or(0);
+        let is_cur = ws == active_ws;
+        let label = format!("  {ws}");
+        guard.workspace_by_id.insert(item_id, ws);
+        items.push((
+            item_id,
+            make_checkable_item_props(&label, interactive, is_cur),
+        ));
+    }
+
+    items.push((MENU_ID_SEP_WORKSPACES, make_separator_props()));
+
+    // 4. Operational controls (mirrors macOS tray).
+    items.push((
+        MENU_ID_TOGGLE_ENABLE,
+        make_checkable_item_props("Enabled", !guard.state.read_only, guard.state.enabled),
+    ));
+    items.push((
+        MENU_ID_RELOAD,
+        make_menu_item_props("Reload Config", interactive),
+    ));
+    items.push((
+        MENU_ID_RECOVER,
+        make_menu_item_props("Recover Windows", !guard.state.read_only),
+    ));
+
+    items.push((MENU_ID_SEP_QUIT, make_separator_props()));
+
+    items.push((MENU_ID_QUIT, make_menu_item_props("Quit AeroGrid", true)));
     items
 }
 

@@ -401,9 +401,22 @@ pub struct FocusFollowsMouseConfig {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KdeConfig {
+    #[serde(default = "default_true")]
     pub modal_overlay: bool,
+}
+
+impl Default for KdeConfig {
+    fn default() -> Self {
+        Self {
+            modal_overlay: true,
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
