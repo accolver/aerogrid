@@ -23,7 +23,12 @@ The package examples refer to the unpublished v0.3.0 candidate.
    and XDG configs remain readable when no AeroGrid config exists. New files
    default to `~/.aerogrid.toml`. Startup does not rewrite your files.
 
-## Verify your download
+## Verify a published download
+
+These steps apply once a release with a signed manifest is published.
+The local v0.3.0 previews have individual checksum files only. In the
+artifact directory, run `shasum -a 256 -c *.sha256` to check for accidental
+changes. Only use a local preview you built or obtained from a trusted source.
 
 Download the installer for your platform plus `SHA256SUMS`, `SHA256SUMS.asc`
 and `AeroGrid-signing-key.asc` from the same release. The release key fingerprint is
@@ -43,15 +48,15 @@ as described below. Stop if the signature or checksum fails.
 
 ## Mac · macOS 13 or newer
 
-This universal build runs on Apple Silicon and Intel. It is ad-hoc signed
-and has no Apple Developer ID or Apple notarization. The GPG signature
-verifies the release manifest independently of macOS.
+The local universal preview runs on Apple Silicon and Intel. It uses an
+ad-hoc signature and lacks Apple notarization. No v0.3.0 Homebrew cask
+or signed download is available yet.
 
 1. Run `shasum -a 256 AeroGrid-0.3.0-universal.dmg` and compare the full
-   result with its entry in the verified manifest.
+   result with the local build checksum or the verified release manifest.
 2. Open the image, drag **AeroGrid** to **Applications**, then eject the image.
 3. Launch **AeroGrid** from Applications. If macOS says it cannot verify
-   the developer and you trust the verified download, open **System Settings
+   the developer and you trust the build, open **System Settings
    → Privacy & Security**, scroll to **Security**, select **Open Anyway**
    for AeroGrid and confirm. Stop if macOS reports malware or a damaged app.
    See [Apple’s guidance](https://support.apple.com/en-us/102445).
@@ -66,7 +71,7 @@ windows are visible and restore the previous app. Remove unused Accessibility en
 
 ## Linux · x86-64
 
-Run `sha256sum --check --ignore-missing SHA256SUMS` and confirm your
+For a published release, run `sha256sum --check --ignore-missing SHA256SUMS` and confirm your
 exact package reports **OK** before installing.
 
 | Distribution | Install one package |

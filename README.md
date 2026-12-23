@@ -29,17 +29,13 @@ For published v0.2.0 downloads use the [prerelease instructions](https://github.
 
 ### macOS
 
-Download the latest universal `.dmg` from [GitHub Releases](https://github.com/accolver/aerogrid/releases), or install via Homebrew:
-
-```bash
-brew install --cask packaging/homebrew/aerogrid.rb
-```
+The v0.3.0 universal DMG is a local development preview. The Homebrew cask template points to a future release. To try the current checkout, use the source build instructions below.
 
 On first launch, AeroGrid guides you through granting macOS Accessibility permission and appears in your menu bar.
 
 ### Linux (KDE Plasma 6 / Bazzite / Fedora / GNOME)
 
-Install via [Homebrew on Linux](https://brew.sh) (great for Bazzite and Fedora Atomic):
+On Bazzite and Fedora Atomic, [Homebrew on Linux](https://brew.sh) can install AeroGrid in user space. The formula builds the latest remote `main` branch. Run this from a checkout of the repository.
 
 ```bash
 brew install --formula packaging/homebrew/linux/aerogrid.rb
