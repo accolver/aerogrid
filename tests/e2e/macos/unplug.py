@@ -23,12 +23,34 @@ def reachable(frame, displays, title):
     return False
 
 
+def check_fitted_placement(frame, is_visible, exact_park, errors):
+    if is_visible:
+        # Preserve it as a control through SIGKILL, then fail after reconnect.
+        errors.append(f"reduced tile exposed before crash: {frame}")
+    else:
+        require(exact_park, "reduced tile moved to an unexpected anchor")
+
+
+def completed_move(previous, current, screens):
+    frame = current["frame"]
+    return (current["id"] == previous["id"] and current["pid"] == previous["pid"]
+            and current["moveCount"] > previous["moveCount"] and not current["mouseDown"]
+            and not current["minimized"] and previous["frame"][:2] != frame[:2]
+            and previous["frame"][2:] == frame[2:]
+            and reachable(frame, screens, current["titleBar"]))
+
+
 def run(s):
     errors = []
     initial = topology(s, errors)
     require(not errors, str(errors))
     require(initial[0]["main"] and not initial[1]["main"], "main must be leftmost")
     fitted = os.environ.get("AEROGRID_EXPERIMENTAL_RESIZE_PARK") == "1"
+    operator_move = os.environ.get("AEROGRID_OPERATOR_MOVE") == "1"
+    if operator_move:
+        require(fitted and os.environ.get("AEROGRID_RETURN_ONLY") != "1"
+                and os.environ.get("AEROGRID_CONNECTED_CRASH") != "1",
+                "operator move requires a physical resize-park unplug trial")
     number = int(os.environ.get("AEROGRID_UNPLUG_MONITOR", "2"))
     require(number in (2, 3), "choose an external monitor")
     source = initial[number - 1]
@@ -223,9 +245,38 @@ def run(s):
                     dict(zip(("x", "y", "width", "height"), original)), "lost original frame")
             print("FITTED AT CRASH", "visible control" if c in controls else "parked",
                   before[c], flush=True)
-            if c not in controls:
-                require(fitted_hide(), "reduced tile moved to an unexpected anchor")
-        crash(parked, screens)
+            if not operator_move:
+                check_fitted_placement(before[c], c in controls, fitted_hide(), errors)
+        if operator_move:
+            require(c in controls and parked[c]["hide_method"] == "CornerPark"
+                    and parked[c]["parked_size"] == dict(zip(("width", "height"), before[c][2:])),
+                    "operator control requires an exposed reduced tile with live ownership")
+            start = s.records[c]
+            report = next(path for proc, path in s.reports.items() if proc.pid == start["pid"])
+
+            def moved():
+                foreground()
+                return any(w["id"] == c and completed_move(start, w, screens)
+                           for w in json.loads(report.read_bytes())["windows"])
+
+            foreground()
+            require(daemon.peer() == daemon.pid, "wrong daemon")
+            daemon.send(signal.SIGSTOP)
+            try:
+                notify(f"Drag the {before[c][2]} × {before[c][3]} window by its title bar, then release.")
+                wait("operator title-bar move", moved, s.children, 150)
+                notify("Checking recovery. Leave windows untouched.")
+                s.observe("user-moved tile before crash", lambda: snapshot() == screens
+                          and completed_move(start, s.records[c], screens)
+                          and all(s.frames[w] == before[w] for w in before if w != c))
+                controls[c] = s.frames[c]
+                print("OPERATOR MOVED", c, controls[c], flush=True)
+                crash(parked, screens)
+            finally:
+                if daemon.poll() is None:
+                    daemon.send(signal.SIGCONT)
+        else:
+            crash(parked, screens)
         s.observe("recovered while disconnected", lambda: snapshot() == screens and not s.wal.exists()
                   and all(visible(w, screens) for w in s.ids)
                   and all(s.frames[w] == frame for w, frame in controls.items()))
@@ -264,6 +315,9 @@ def run(s):
             first_failure = {"inaccessible": missing, "displays": live}
             (s.work / "first-inaccessible.json").write_text(json.dumps(first_failure))
             print("FIRST INACCESSIBLE", first_failure, flush=True)
+        if operator_move:
+            require(s.frames[c] == controls[c],
+                    f"operator frame changed after reconnect: {controls[c]} → {s.frames[c]}")
         if missing or s.wal.exists():
             since = None
             return False

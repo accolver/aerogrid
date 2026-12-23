@@ -318,9 +318,23 @@ the full original frame. The last two kill it during a physical unplug,
 then wait for all recovery processes to exit before reconnecting.
 Inspect the recorded temporary size, original restore rectangle and exact
 one-column anchor. A tile already brought onscreen by AppKit during
-unplug becomes a visible control. Report that separately from a tile
-restored by the watchdog. Require every window to remain reachable after
-reconnect. Overlap is possible when recovering to a smaller work area.
+unplug becomes a visible control for recovery. Both physical trials fail
+after reconnect if the reduced tile was exposed before SIGKILL, even when
+the watchdog successfully restored the sibling. Require every window to
+remain reachable after reconnect. Overlap is possible when recovering to
+a smaller work area.
+
+For a separate [#59](https://github.com/accolver/aerogrid/issues/59)
+operator control, repeat each orientation with the same exports and
+`AEROGRID_OPERATOR_MOVE=1 bash tests/e2e/macos/run_e2e.sh --multi-unplug`.
+This requires an already exposed reduced tile and a stranded sibling.
+When prompted, drag the reduced tile by its title bar to a different
+visible position on the built-in screen and release within 150 seconds.
+Avoid the screen edges. The test suspends only the private daemon,
+requires a native move event and an unchanged journal, then kills the
+daemon and checks the exact user-selected frame through recovery and
+reconnect. A pass covers recovery of operator-moved windows only.
+It does not prove that the live daemon kept a workspace hidden.
 
 Keep the same build available until all trial journals are cleared. An
 older reader cannot authenticate a journal containing `parked_size`.
