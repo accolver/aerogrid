@@ -35,18 +35,18 @@ jobs:
         run: |
           sandbox=(docker run --rm -i --user builder --workdir /home/builder
                    --cap-drop ALL --security-opt no-new-privileges --pids-limit 512)
-          git archive --prefix=aerogrid-0.3.0/ HEAD |
+          git archive --prefix=aerogrid-0.3.1/ HEAD |
             "${sandbox[@]}" package-tools bash -eu -c '
               tar -xf -
-              cd aerogrid-0.3.0
+              cd aerogrid-0.3.1
               cargo vendor --locked vendor >> .cargo/config.toml
               cd ..
-              tar -czf - aerogrid-0.3.0
+              tar -czf - aerogrid-0.3.1
             ' > "$RUNNER_TEMP/source.tar.gz"
           case "$DISTRO" in
-            debian) package=aerogrid_0.3.0-1_amd64.deb ;;
-            fedora) package=aerogrid-0.3.0-1.x86_64.rpm ;;
-            arch) package=aerogrid-0.3.0-1-x86_64.pkg.tar.zst ;;
+            debian) package=aerogrid_0.3.1-1_amd64.deb ;;
+            fedora) package=aerogrid-0.3.1-1.x86_64.rpm ;;
+            arch) package=aerogrid-0.3.1-1-x86_64.pkg.tar.zst ;;
             *) exit 2 ;;
           esac
           mkdir "$RUNNER_TEMP/packages"
@@ -55,7 +55,7 @@ jobs:
               exec 3>&1 1>&2
               cat > source.tar.gz
               tar -xzf source.tar.gz
-              bash aerogrid-0.3.0/tests/e2e/linux-package/build.sh "$1" --export
+              bash aerogrid-0.3.1/tests/e2e/linux-package/build.sh "$1" --export
             ' bash "$DISTRO" < "$RUNNER_TEMP/source.tar.gz" > "$RUNNER_TEMP/packages/$package"
           cd "$RUNNER_TEMP/packages"
           test -s "$package"

@@ -1,3 +1,9 @@
+aerogrid (0.3.1-1) unstable; urgency=medium
+
+  * Add configurable new-window-placement defaulting to the focused container.
+
+ -- AeroGrid Contributors <accolver@users.noreply.github.com>  Wed, 23 Dec 2026 20:50:00 +0000
+
 aerogrid (0.3.0-1) unstable; urgency=medium
 
   * Ship the renamed commands, desktop bridges and Wayland settings menus.

@@ -1,6 +1,6 @@
 # Maintainer: AeroGrid Contributors <https://github.com/accolver/aerogrid>
 pkgname=aerogrid
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="Cross-platform Rust tiling window manager mimicking AeroSpace (X11 + GNOME/KDE Wayland)"
 arch=('x86_64' 'aarch64')

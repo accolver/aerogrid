@@ -2,7 +2,7 @@
 # Run in the offline package container, beside the vendored source snapshot.
 set -euo pipefail
 [[ $EUID != 0 && $CARGO_NET_OFFLINE == true ]]
-src=$PWD/aerogrid-0.3.0
+src=$PWD/aerogrid-0.3.1
 recipe=$src/packaging/linux
 root=$PWD/extracted
 mkdir "$root"
@@ -14,7 +14,7 @@ case "$1" in
     debian)
         cp -r "$recipe/debian" "$src/"
         (cd "$src" && dpkg-buildpackage -us -uc -b)
-        package=(aerogrid_0.3.0-1_amd64.deb)
+        package=(aerogrid_0.3.1-1_amd64.deb)
         validate_package
         dpkg-deb -R "${package[0]}" "$root"
         # --no-enable guards enablement with a previous-installation check.
@@ -23,18 +23,18 @@ case "$1" in
         ;;
     fedora)
         mkdir -p rpmbuild/SOURCES
-        mv source.tar.gz rpmbuild/SOURCES/v0.3.0.tar.gz
+        mv source.tar.gz rpmbuild/SOURCES/v0.3.1.tar.gz
         rpmbuild --define "_topdir $PWD/rpmbuild" -bb "$recipe/aerogrid.spec"
-        package=(rpmbuild/RPMS/x86_64/aerogrid-0.3.0-*.x86_64.rpm)
+        package=(rpmbuild/RPMS/x86_64/aerogrid-0.3.1-*.x86_64.rpm)
         validate_package
         rpm2cpio "${package[0]}" |
             (cd "$root" && cpio -id --no-absolute-filenames)
         ;;
     arch)
         cp "$recipe/PKGBUILD" .
-        mv source.tar.gz aerogrid-0.3.0.tar.gz
+        mv source.tar.gz aerogrid-0.3.1.tar.gz
         makepkg --noconfirm
-        package=(aerogrid-0.3.0-1-x86_64.pkg.tar.zst)
+        package=(aerogrid-0.3.1-1-x86_64.pkg.tar.zst)
         validate_package
         bsdtar -xf "${package[0]}" -C "$root"
         ;;

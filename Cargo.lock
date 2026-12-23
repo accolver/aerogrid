@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aero-backend-linux-common"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aero-platform",
  "rustix",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "aero-backend-linux-wayland"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aero-backend-linux-common",
  "aero-classify",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "aero-backend-linux-x11"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aero-backend-linux-common",
  "aero-classify",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "aero-backend-macos"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aero-classify",
  "aero-platform",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "aero-classify"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "aero-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aero-cli-args",
  "aero-ipc",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "aero-cli-args"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "insta",
  "serde",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "aero-config"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aero-cli-args",
  "aero-platform",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "aero-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aero-cli-args",
  "aero-config",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "aero-daemon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aero-backend-linux-wayland",
  "aero-backend-linux-x11",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "aero-ipc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aero-cli-args",
  "getrandom 0.4.4",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "aero-platform"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bitflags",
  "serde",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "aero-watchdog"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aero-ipc",
  "tempfile",
@@ -1521,7 +1521,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
