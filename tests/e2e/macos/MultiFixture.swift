@@ -2,7 +2,15 @@ import AppKit
 
 // Report actual AppKit windows and display geometry without querying AeroGrid.
 @main @MainActor
-final class MultiFixture: NSObject, NSApplicationDelegate {
+final class MultiFixture: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var moveCounts = [Int: Int]()
+
+    func windowWillMove(_ notification: Notification) {
+        if let window = notification.object as? NSWindow {
+            moveCounts[window.windowNumber, default: 0] += 1
+        }
+    }
+
     private var windows = [NSWindow]()
     private var seq = 0
     private var labels = [NSTextField]()
@@ -50,6 +58,7 @@ final class MultiFixture: NSObject, NSApplicationDelegate {
                 window.contentView?.addSubview(label)
                 labels.append(label)
             }
+            window.delegate = self
             windows.append(window)
             window.makeKeyAndOrderFront(nil)
         }
@@ -88,6 +97,8 @@ final class MultiFixture: NSObject, NSApplicationDelegate {
             ["pid": ProcessInfo.processInfo.processIdentifier, "id": w.windowNumber,
              "screen": w.screen.map(id) ?? 0, "frame": rect(w.frame),
              "miniaturized": w.isMiniaturized, "key": w.isKeyWindow && NSApp.isActive, "minimized": w.isMiniaturized || !w.isVisible,
+             "moveCount": moveCounts[w.windowNumber, default: 0],
+             "mouseDown": NSEvent.pressedMouseButtons & 1 != 0,
              "titleBar": Int((w.frame.height - w.contentLayoutRect.height).rounded())]
         }
         if !labels.isEmpty, let message = try? String(contentsOf: prompt, encoding: .utf8) {
