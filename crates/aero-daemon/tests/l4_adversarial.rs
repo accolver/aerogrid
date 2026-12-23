@@ -12920,7 +12920,7 @@ esc = 'mode main'
             focus_follows_mouse: true,
             use_physical_preset: false,
             wm_active: true,
-            kde_modal_overlay: false,
+            kde_modal_overlay: true,
         })
     );
     let _ = brain.enqueue_after_startup_command();
