@@ -28,9 +28,9 @@ use crate::parser::toml_util::{
 };
 use crate::schema::{
     ConfigVersion, DefaultRootLayoutConfig, DefaultRootOrientationConfig, ExecConfig,
-    FocusFollowsMouseConfig, IpcConfig, KdeConfig, LinuxConfig, ParseConfigResult, ParseOptions,
-    SourceSpan, SynthesizedConfig, TargetProfile, WindowDetectedCallback, WindowDetectedMatcher,
-    WindowsConfig,
+    FocusFollowsMouseConfig, IpcConfig, KdeConfig, LinuxConfig, NewWindowPlacementConfig,
+    ParseConfigResult, ParseOptions, SourceSpan, SynthesizedConfig, TargetProfile,
+    WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
 };
 
 const ROOT_KEYS: &[&str] = &[
@@ -45,6 +45,7 @@ const ROOT_KEYS: &[&str] = &[
     "enable-normalization-opposite-orientation-for-nested-containers",
     "default-root-container-layout",
     "default-root-container-orientation",
+    "new-window-placement",
     "accordion-padding",
     "start-at-login",
     "auto-reload-config",
@@ -75,6 +76,7 @@ const OVERLAY_COMMON_KEYS: &[&str] = &[
     "enable-normalization-opposite-orientation-for-nested-containers",
     "default-root-container-layout",
     "default-root-container-orientation",
+    "new-window-placement",
     "accordion-padding",
     "start-at-login",
     "auto-reload-config",
@@ -131,6 +133,7 @@ struct RawLayerPatch {
     enable_normalization_opposite_orientation_for_nested_containers: Option<bool>,
     default_root_container_layout: Option<DefaultRootLayoutConfig>,
     default_root_container_orientation: Option<DefaultRootOrientationConfig>,
+    new_window_placement: Option<NewWindowPlacementConfig>,
     accordion_padding: Option<i32>,
     start_at_login: Option<bool>,
     auto_reload_config: Option<bool>,
@@ -465,6 +468,9 @@ fn parse_common_field(
         }
         "default-root-container-orientation" => {
             patch.default_root_container_orientation = parse_orientation(val, bt, ctx);
+        }
+        "new-window-placement" => {
+            patch.new_window_placement = fields::parse_new_window_placement(val, bt, ctx);
         }
         "accordion-padding" => patch.accordion_padding = parse_i32(val, bt, ctx),
         "start-at-login" => patch.start_at_login = parse_bool(val, bt, ctx),
@@ -822,6 +828,9 @@ fn apply_scalar_and_table_fields(
     }
     if let Some(v) = layer.default_root_container_orientation {
         cfg.default_root_container_orientation = v;
+    }
+    if let Some(v) = layer.new_window_placement {
+        cfg.new_window_placement = v;
     }
     if let Some(v) = layer.accordion_padding {
         cfg.accordion_padding = v;

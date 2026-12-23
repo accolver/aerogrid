@@ -2884,6 +2884,37 @@ impl DaemonBrain {
         self.handle_window_created_inner(info, at, true);
     }
 
+    /// Selects the tiling parent for a newly created window on `target_ws`.
+    /// When `new-window-placement = 'focused'` (the default), prefers the
+    /// currently focused tiling window's parent container so new windows join
+    /// the active group (e.g. a nested accordion or tile split), falling back
+    /// to `root` when nothing tiled is focused on `target_ws`. When set to
+    /// `'root'`, always inserts at the workspace root.
+    fn new_window_tiling_parent(
+        &self,
+        target_ws: WorkspaceKey,
+        root: aero_core::ContainerKey,
+    ) -> aero_core::ContainerKey {
+        if matches!(
+            self.config.new_window_placement,
+            aero_config::NewWindowPlacementConfig::Root
+        ) {
+            return root;
+        }
+        let Some(focused_wk) = self.world.global_focus().window else {
+            return root;
+        };
+        if self.world.window_workspace(focused_wk) != Some(target_ws) {
+            return root;
+        }
+        match self.world.windows()[focused_wk].placement() {
+            WindowPlacement::Tiling { parent } => {
+                self.world.resolve_alive_container(parent).unwrap_or(root)
+            }
+            _ => root,
+        }
+    }
+
     fn handle_window_created_inner(
         &mut self,
         info: WindowCreationInfo,
@@ -2949,7 +2980,9 @@ impl DaemonBrain {
                 WindowDecision::Float => WindowPlacement::Floating {
                     workspace: target_ws,
                 },
-                WindowDecision::Tile => WindowPlacement::Tiling { parent: root },
+                WindowDecision::Tile => WindowPlacement::Tiling {
+                    parent: self.new_window_tiling_parent(target_ws, root),
+                },
                 WindowDecision::Fullscreen => WindowPlacement::NativeFullscreen {
                     workspace: target_ws,
                     restore_to,

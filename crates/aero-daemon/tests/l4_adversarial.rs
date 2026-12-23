@@ -17770,3 +17770,116 @@ fn kde_modal_chord_rejects_delayed_global_shortcut_with_same_ordinal() {
     h.brain.drain_all(at);
     assert_eq!(kde_workspace(&h), "2");
 }
+
+#[test]
+fn new_window_joins_focused_nested_container_and_falls_back_to_root() {
+    let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
+    let _left = h.spawn_window(10, 100, "Antigravity");
+    let id_brave1 = h.spawn_window(20, 200, "Brave");
+    let id_brave2 = h.spawn_window(21, 200, "Brave");
+
+    // Group brave2 under brave1 in a nested accordion (mirrors top-level split:
+    // left = Antigravity, right = nested accordion of Brave windows).
+    assert_eq!(h.run_ipc_sync(&["join-with", "left"]).exit_code, 0);
+    assert_eq!(h.run_ipc_sync(&["layout", "h_accordion"]).exit_code, 0);
+
+    let ws = h.brain.world().global_focus().workspace;
+    let root = h.brain.world().workspaces()[ws].root_tiling();
+    let wk_brave2 = h
+        .brain
+        .world()
+        .window_by_id(id_brave2)
+        .unwrap_or_else(|| panic!("expected brave2 window"));
+    let aero_core::WindowPlacement::Tiling { parent: nested } =
+        h.brain.world().windows()[wk_brave2].placement()
+    else {
+        panic!("expected brave2 to be tiled in a nested container");
+    };
+    assert_ne!(
+        nested, root,
+        "setup must place brave2 inside a nested container"
+    );
+    assert_eq!(h.brain.world().containers()[root].children().len(), 2);
+
+    // Focus the nested Brave window and open a new Brave window (Cmd+N).
+    assert_eq!(
+        h.run_ipc_sync(&["focus", "--window-id", &id_brave1.0.to_string()])
+            .exit_code,
+        0
+    );
+    let id_brave3 = h.spawn_window(22, 200, "Brave");
+
+    let wk_brave3 = h
+        .brain
+        .world()
+        .window_by_id(id_brave3)
+        .unwrap_or_else(|| panic!("expected brave3 window"));
+    assert_eq!(
+        h.brain.world().windows()[wk_brave3].placement(),
+        aero_core::WindowPlacement::Tiling { parent: nested },
+        "new tiled window must join the focused nested accordion container"
+    );
+    assert_eq!(
+        h.brain.world().containers()[root].children().len(),
+        2,
+        "top-level root must keep its 2 children instead of adding a 3rd column"
+    );
+    h.brain.world().assert_invariants(true, true);
+
+    // Floating focus falls back to the workspace root for a new tiled window.
+    let id_float = h.spawn_window(30, 300, "Float");
+    assert_eq!(
+        h.run_ipc_sync(&["focus", "--window-id", &id_float.0.to_string()])
+            .exit_code,
+        0
+    );
+    assert_eq!(h.run_ipc_sync(&["layout", "floating"]).exit_code, 0);
+    let id_after_float = h.spawn_window(40, 400, "AfterFloat");
+    let wk_after_float = h
+        .brain
+        .world()
+        .window_by_id(id_after_float)
+        .unwrap_or_else(|| panic!("expected after-float window"));
+    assert_eq!(
+        h.brain.world().windows()[wk_after_float].placement(),
+        aero_core::WindowPlacement::Tiling { parent: root },
+        "new tiled window must fall back to root when a floating window is focused"
+    );
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
+fn new_window_placement_root_always_inserts_at_workspace_root() {
+    let mut h = L4Harness::new(
+        "config-version = 2\nnew-window-placement = 'root'\n",
+        TargetProfile::MacOs,
+        false,
+    );
+    let _left = h.spawn_window(10, 100, "Antigravity");
+    let id_brave1 = h.spawn_window(20, 200, "Brave");
+    let _id_brave2 = h.spawn_window(21, 200, "Brave");
+
+    assert_eq!(h.run_ipc_sync(&["join-with", "left"]).exit_code, 0);
+    assert_eq!(h.run_ipc_sync(&["layout", "h_accordion"]).exit_code, 0);
+
+    let ws = h.brain.world().global_focus().workspace;
+    let root = h.brain.world().workspaces()[ws].root_tiling();
+    assert_eq!(
+        h.run_ipc_sync(&["focus", "--window-id", &id_brave1.0.to_string()])
+            .exit_code,
+        0
+    );
+    let id_brave3 = h.spawn_window(22, 200, "Brave");
+    let wk_brave3 = h
+        .brain
+        .world()
+        .window_by_id(id_brave3)
+        .unwrap_or_else(|| panic!("expected brave3 window"));
+    assert_eq!(
+        h.brain.world().windows()[wk_brave3].placement(),
+        aero_core::WindowPlacement::Tiling { parent: root },
+        "new-window-placement = 'root' must insert at the workspace root even when nested"
+    );
+    assert_eq!(h.brain.world().containers()[root].children().len(), 3);
+    h.brain.world().assert_invariants(true, true);
+}

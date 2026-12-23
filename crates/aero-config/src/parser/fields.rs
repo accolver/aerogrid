@@ -15,9 +15,9 @@ use crate::parser::toml_util::{
 };
 use crate::schema::{
     DefaultRootLayoutConfig, DefaultRootOrientationConfig, DynamicConfigValue,
-    FocusFollowsMouseConfig, GapsConfig, IpcConfig, LegacyWindowMatcher, PerMonitorValue, TargetOs,
-    TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
-    WindowsHideStrategy, WindowsHotkeyBackend, compile_case_insensitive_regex,
+    FocusFollowsMouseConfig, GapsConfig, IpcConfig, LegacyWindowMatcher, NewWindowPlacementConfig,
+    PerMonitorValue, TargetOs, TargetProfile, WindowDetectedCallback, WindowDetectedMatcher,
+    WindowsConfig, WindowsHideStrategy, WindowsHotkeyBackend, compile_case_insensitive_regex,
 };
 
 /// Context shared across field parsing calls for one scope (`base` or an `[os.*]` overlay).
@@ -367,6 +367,29 @@ pub(super) fn parse_orientation(
                 ctx.lines.span_for_range(node.span()),
                 ctx.profile,
                 format!("Can't parse default container orientation '{other}'"),
+            );
+            None
+        }
+    }
+}
+
+pub(super) fn parse_new_window_placement(
+    node: TomlNode<'_>,
+    backtrace: &str,
+    ctx: &mut FieldParseCtx<'_>,
+) -> Option<NewWindowPlacementConfig> {
+    let raw = parse_string(node, backtrace, ctx)?;
+    match raw {
+        "focused" => Some(NewWindowPlacementConfig::Focused),
+        "root" => Some(NewWindowPlacementConfig::Root),
+        other => {
+            ctx.sink.error(
+                backtrace,
+                ctx.lines.span_for_range(node.span()),
+                ctx.profile,
+                format!(
+                    "Can't parse new-window-placement '{other}' (expected 'focused' or 'root')"
+                ),
             );
             None
         }

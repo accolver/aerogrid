@@ -226,6 +226,13 @@ pub enum DefaultRootOrientationConfig {
     Auto,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NewWindowPlacementConfig {
+    #[default]
+    Focused,
+    Root,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerMonitorValue<T> {
     pub monitor: MonitorDescription,
@@ -471,6 +478,7 @@ pub struct SynthesizedConfig {
     pub enable_normalization_opposite_orientation_for_nested_containers: bool,
     pub default_root_container_layout: DefaultRootLayoutConfig,
     pub default_root_container_orientation: DefaultRootOrientationConfig,
+    pub new_window_placement: NewWindowPlacementConfig,
     pub accordion_padding: i32,
     pub start_at_login: bool,
     pub auto_reload_config: bool,
@@ -504,6 +512,7 @@ impl Default for SynthesizedConfig {
             enable_normalization_opposite_orientation_for_nested_containers: true,
             default_root_container_layout: DefaultRootLayoutConfig::Tiles,
             default_root_container_orientation: DefaultRootOrientationConfig::Auto,
+            new_window_placement: NewWindowPlacementConfig::Focused,
             accordion_padding: 30,
             start_at_login: false,
             auto_reload_config: false,

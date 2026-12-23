@@ -16,9 +16,9 @@ pub use schema::{
     CONFIG_REGEX_SIZE_LIMIT_BYTES, ConfigDiagnostic, ConfigVersion, DefaultRootLayoutConfig,
     DefaultRootOrientationConfig, DiagnosticSeverity, DynamicConfigValue, ExecConfig,
     FocusFollowsMouseConfig, GapsConfig, IpcConfig, KdeConfig, LegacyWindowMatcher, LinuxConfig,
-    ParseConfigResult, ParseOptions, PerMonitorValue, SourceSpan, SynthesizedConfig, TargetOs,
-    TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
-    WindowsHideStrategy, WindowsHotkeyBackend, compile_case_insensitive_regex,
+    NewWindowPlacementConfig, ParseConfigResult, ParseOptions, PerMonitorValue, SourceSpan,
+    SynthesizedConfig, TargetOs, TargetProfile, WindowDetectedCallback, WindowDetectedMatcher,
+    WindowsConfig, WindowsHideStrategy, WindowsHotkeyBackend, compile_case_insensitive_regex,
     resolve_monitor_description,
 };
 
@@ -981,5 +981,41 @@ esc = 'mode main'
         stress.push_str(" = 1\n");
         let stress_res = parse_config_str(&stress, &mac_opts());
         assert_eq!(stress_res.errors.len(), 2001);
+    }
+
+    #[test]
+    fn new_window_placement_defaults_to_focused_and_supports_root_override() {
+        let default_res = parse_config_str("config-version = 2\n", &mac_opts());
+        assert_eq!(default_res.errors, [] as [ConfigDiagnostic; 0]);
+        assert_eq!(
+            default_res.active_config().new_window_placement,
+            NewWindowPlacementConfig::Focused
+        );
+
+        let root_res = parse_config_str(
+            "config-version = 2\nnew-window-placement = 'root'\n",
+            &mac_opts(),
+        );
+        assert_eq!(root_res.errors, [] as [ConfigDiagnostic; 0]);
+        assert_eq!(
+            root_res.active_config().new_window_placement,
+            NewWindowPlacementConfig::Root
+        );
+
+        let overlay_res = parse_config_str(
+            "config-version = 2\n[os.macos]\nnew-window-placement = 'root'\n",
+            &mac_opts(),
+        );
+        assert_eq!(overlay_res.errors, [] as [ConfigDiagnostic; 0]);
+        assert_eq!(
+            overlay_res.active_config().new_window_placement,
+            NewWindowPlacementConfig::Root
+        );
+
+        let invalid_res = parse_config_str(
+            "config-version = 2\nnew-window-placement = 'nope'\n",
+            &mac_opts(),
+        );
+        assert_eq!(invalid_res.errors.len(), 1);
     }
 }
