@@ -152,22 +152,25 @@ pub fn spawn_lock_watchers(
     emitter: LockStateEmitter,
     include_system_bus: bool,
 ) -> Vec<JoinHandle<()>> {
-    let mut handles = Vec::new();
-
-    let session_emitter = emitter.clone();
-    handles.push(tokio::spawn(async move {
-        let _ = watch_session_screensaver(session_conn, session_emitter).await;
-    }));
-
-    if include_system_bus {
-        handles.push(tokio::spawn(async move {
-            if let Ok(sys_conn) = Connection::system().await {
-                let _ = watch_login1_system_bus(sys_conn, emitter).await;
+    // As on X11, keep mask changes, the synchronous unlock hook and event
+    // delivery in one task. Otherwise a lock on one bus can overtake an
+    // unlock stalled in the hook on the other. A disconnected or absent
+    // bus must not cancel the remaining watcher.
+    vec![tokio::spawn(async move {
+        let session = emitter.clone();
+        tokio::join!(
+            async move {
+                let _ = watch_session_screensaver(session_conn, session).await;
+            },
+            async move {
+                if include_system_bus {
+                    if let Ok(conn) = Connection::system().await {
+                        let _ = watch_login1_system_bus(conn, emitter).await;
+                    }
+                }
             }
-        }));
-    }
-
-    handles
+        );
+    })]
 }
 
 // We already have an active unfiltered stream. Waiting for an AddMatch
