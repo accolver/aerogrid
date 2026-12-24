@@ -1665,4 +1665,288 @@ mod tests {
         assert_eq!(world.global_focus().workspace, dw1);
         world.assert_invariants(true, true);
     }
+
+    #[test]
+    fn primary_gets_workspace_1_and_all_blank_workspaces_on_startup_and_bootstrap_handoff() {
+        let ws = |s: &str| LogicalWorkspaceName::parse(s).unwrap_or_else(|_| unreachable!());
+        let persistent: Vec<LogicalWorkspaceName> =
+            ["1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B"]
+                .into_iter()
+                .map(ws)
+                .collect();
+        let make_mon = |id: &str, x: i32, w: i32, h: i32, primary: bool| MonitorInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            is_primary: primary,
+            rect: Rect::new(x, 0, w, h),
+            work_area: Rect::new(x, 0, w, h),
+            coord_space: CoordSpace::Logical,
+            scale_factor: 1.0,
+            tiling_height_inset: 0,
+            appkit_screen_index: None,
+        };
+
+        // 1. 3 monitors with primary in the middle: preserves monitor_order, primary gets 1 + 4..B.
+        let world = WorldState::new(
+            vec![
+                make_mon("sec-a", 0, 1440, 2560, false),
+                make_mon("pri", 1440, 3440, 1440, true),
+                make_mon("sec-b", 4880, 1920, 1080, false),
+            ],
+            CoreSettings {
+                persistent_workspaces: persistent.clone(),
+                ..CoreSettings::default()
+            },
+        );
+        let (sa, pri, sb) = (
+            world.monitor_order()[0],
+            world.monitor_order()[1],
+            world.monitor_order()[2],
+        );
+        assert_eq!(world.monitors()[sa].info.id, "sec-a");
+        assert_eq!(world.monitors()[pri].info.id, "pri");
+        assert_eq!(world.monitors()[sb].info.id, "sec-b");
+        assert_eq!(
+            world.workspaces()[world.monitors()[pri].visible_workspace].name,
+            ws("1")
+        );
+        assert_eq!(
+            world.workspaces()[world.monitors()[sa].visible_workspace].name,
+            ws("2")
+        );
+        assert_eq!(
+            world.workspaces()[world.monitors()[sb].visible_workspace].name,
+            ws("3")
+        );
+        assert_eq!(
+            world.global_focus().workspace,
+            world.monitors()[pri].visible_workspace
+        );
+        for extra in ["4", "5", "6", "7", "8", "9", "A", "B"] {
+            let wk = world
+                .workspace_by_name()
+                .get(&ws(extra))
+                .copied()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                world.workspaces()[wk].monitor,
+                pri,
+                "blank ws {extra} should be on pri"
+            );
+        }
+        world.assert_invariants(true, true);
+
+        // 2. Wayland bootstrap handoff: [bootstrap] -> [DP-2 (sec), DP-3 (pri)].
+        let mut boot = WorldState::new(
+            vec![make_mon("wayland-bootstrap-0", 0, 1920, 1080, true)],
+            CoreSettings {
+                persistent_workspaces: persistent,
+                ..CoreSettings::default()
+            },
+        );
+        boot.sync_monitors(vec![
+            make_mon("DP-2", 3440, 1440, 2560, false),
+            make_mon("DP-3", 0, 3440, 1440, true),
+        ]);
+        let (dp2, dp3) = (boot.monitor_order()[0], boot.monitor_order()[1]);
+        assert_eq!(boot.monitors()[dp2].info.id, "DP-2");
+        assert_eq!(boot.monitors()[dp3].info.id, "DP-3");
+        assert_eq!(
+            boot.workspaces()[boot.monitors()[dp3].visible_workspace].name,
+            ws("1")
+        );
+        assert_eq!(
+            boot.workspaces()[boot.monitors()[dp2].visible_workspace].name,
+            ws("2")
+        );
+        assert_eq!(
+            boot.global_focus().workspace,
+            boot.monitors()[dp3].visible_workspace
+        );
+        for extra in ["3", "4", "5", "6", "7", "8", "9", "A", "B"] {
+            let wk = boot
+                .workspace_by_name()
+                .get(&ws(extra))
+                .copied()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                boot.workspaces()[wk].monitor,
+                dp3,
+                "blank ws {extra} should be on DP-3"
+            );
+        }
+        assert!(!boot.workspace_by_name().contains_key(&ws("10")));
+        boot.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn force_assigned_persistent_gets_target_orientation_and_reload_places_new_persistent_on_primary()
+     {
+        let ws = |s: &str| LogicalWorkspaceName::parse(s).unwrap_or_else(|_| unreachable!());
+        let mut force_assigned = std::collections::BTreeMap::new();
+        force_assigned.insert(ws("ops"), 0);
+        let mut world = WorldState::new(
+            vec![
+                MonitorInfo {
+                    id: "portrait-sec".to_owned(),
+                    name: "portrait-sec".to_owned(),
+                    is_primary: false,
+                    rect: Rect::new(0, 0, 1080, 1920),
+                    work_area: Rect::new(0, 0, 1080, 1920),
+                    coord_space: CoordSpace::Logical,
+                    scale_factor: 1.0,
+                    tiling_height_inset: 0,
+                    appkit_screen_index: None,
+                },
+                MonitorInfo {
+                    id: "landscape-pri".to_owned(),
+                    name: "landscape-pri".to_owned(),
+                    is_primary: true,
+                    rect: Rect::new(1080, 0, 2560, 1440),
+                    work_area: Rect::new(1080, 0, 2560, 1440),
+                    coord_space: CoordSpace::Logical,
+                    scale_factor: 1.0,
+                    tiling_height_inset: 0,
+                    appkit_screen_index: None,
+                },
+            ],
+            CoreSettings {
+                default_root_orientation: DefaultRootOrientation::Auto,
+                persistent_workspaces: vec![ws("ops")],
+                force_assigned_workspaces: force_assigned,
+                ..CoreSettings::default()
+            },
+        );
+        let (sec, pri) = (world.monitor_order()[0], world.monitor_order()[1]);
+        let ops = world
+            .workspace_by_name()
+            .get(&ws("ops"))
+            .copied()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(world.workspaces()[ops].monitor, sec);
+        assert_eq!(
+            world.containers()[world.workspaces()[ops].root_tiling()].orientation,
+            Orientation::Vertical
+        );
+
+        // Reload while focused on secondary: newly added persistent workspace lands on primary.
+        assert!(world.focus_workspace(ops));
+        world.settings.persistent_workspaces.push(ws("newp"));
+        world.gc_and_sync_workspaces();
+        let newp = world
+            .workspace_by_name()
+            .get(&ws("newp"))
+            .copied()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(world.workspaces()[newp].monitor, pri);
+        assert_eq!(world.workspaces()[ops].monitor, sec);
+        world.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn bootstrap_handoff_with_forced_secondary_and_startup_forced_edge_cases() {
+        let ws = |s: &str| LogicalWorkspaceName::parse(s).unwrap_or_else(|_| unreachable!());
+        let make_mon = |id: &str, x: i32, primary: bool| MonitorInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            is_primary: primary,
+            rect: Rect::new(x, 0, 1920, 1080),
+            work_area: Rect::new(x, 0, 1920, 1080),
+            coord_space: CoordSpace::Logical,
+            scale_factor: 1.0,
+            tiling_height_inset: 0,
+            appkit_screen_index: None,
+        };
+        let persistent: Vec<LogicalWorkspaceName> =
+            ["1", "2", "3", "4", "5"].into_iter().map(ws).collect();
+
+        // Bootstrap handoff with "F" forced to DP-2 (idx 0): DP-2 must still swap placeholder to "2".
+        let mut force_f = std::collections::BTreeMap::new();
+        force_f.insert(ws("F"), 0);
+        let mut boot = WorldState::new(
+            vec![make_mon("wayland-bootstrap-0", 0, true)],
+            CoreSettings {
+                persistent_workspaces: persistent.clone(),
+                force_assigned_workspaces: force_f,
+                ..CoreSettings::default()
+            },
+        );
+        boot.sync_monitors(vec![
+            make_mon("DP-2", 0, false),
+            make_mon("DP-3", 1920, true),
+        ]);
+        let (dp2, dp3) = (boot.monitor_order()[0], boot.monitor_order()[1]);
+        assert_eq!(
+            boot.workspaces()[boot.monitors()[dp2].visible_workspace].name,
+            ws("2")
+        );
+        assert_eq!(
+            boot.workspaces()[boot.monitors()[dp3].visible_workspace].name,
+            ws("1")
+        );
+        assert!(!boot.workspace_by_name().contains_key(&ws("6")));
+        boot.assert_invariants(true, true);
+
+        // "1" pinned to secondary (idx 0): sec gets "1", pri gets "2" + blank "3".."5".
+        let mut force_one = std::collections::BTreeMap::new();
+        force_one.insert(ws("1"), 0);
+        let w_one = WorldState::new(
+            vec![make_mon("sec", 0, false), make_mon("pri", 1920, true)],
+            CoreSettings {
+                persistent_workspaces: persistent.clone(),
+                force_assigned_workspaces: force_one,
+                ..CoreSettings::default()
+            },
+        );
+        let (sec, pri) = (w_one.monitor_order()[0], w_one.monitor_order()[1]);
+        assert_eq!(
+            w_one.workspaces()[w_one.monitors()[sec].visible_workspace].name,
+            ws("1")
+        );
+        assert_eq!(
+            w_one.workspaces()[w_one.monitors()[pri].visible_workspace].name,
+            ws("2")
+        );
+        assert_eq!(w_one.monitors()[sec].workspaces.len(), 1);
+        w_one.assert_invariants(true, true);
+
+        // Out-of-range forced index 5 resolves to primary: no spurious "3" created.
+        let mut force_oor = std::collections::BTreeMap::new();
+        force_oor.insert(ws("1"), 5);
+        let w_oor = WorldState::new(
+            vec![make_mon("pri", 0, true), make_mon("sec", 1920, false)],
+            CoreSettings {
+                persistent_workspaces: vec![ws("1"), ws("2")],
+                force_assigned_workspaces: force_oor,
+                ..CoreSettings::default()
+            },
+        );
+        assert_eq!(w_oor.workspace_by_name().len(), 2);
+        assert!(w_oor.workspace_by_name().contains_key(&ws("1")));
+        assert!(w_oor.workspace_by_name().contains_key(&ws("2")));
+        w_oor.assert_invariants(true, true);
+
+        // Duplicate is_primary=true picks first primary; zero monitors synthesizes virtual primary.
+        let dup = WorldState::new(
+            vec![make_mon("p1", 0, true), make_mon("p2", 1920, true)],
+            CoreSettings {
+                persistent_workspaces: persistent,
+                ..CoreSettings::default()
+            },
+        );
+        let (p1, p2) = (dup.monitor_order()[0], dup.monitor_order()[1]);
+        assert_eq!(
+            dup.workspaces()[dup.monitors()[p1].visible_workspace].name,
+            ws("1")
+        );
+        assert_eq!(
+            dup.workspaces()[dup.monitors()[p2].visible_workspace].name,
+            ws("2")
+        );
+        dup.assert_invariants(true, true);
+
+        let zero = WorldState::new(Vec::new(), CoreSettings::default());
+        assert_eq!(zero.monitor_order().len(), 1);
+        zero.assert_invariants(true, true);
+    }
 }
