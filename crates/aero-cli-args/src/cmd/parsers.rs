@@ -6,11 +6,10 @@ use crate::LogicalWorkspaceName;
 use crate::cmd::{
     BridgeTarget, CallbackKind, CardinalOrDfsArg, CmdArgs, CmdKind, ConfigQueryMode, DfsNextPrev,
     DirectionArg, FocusBoundariesActionArg, FocusBoundariesArg, FocusTargetArg, GapsTargetArg,
-    InfixOperator,
-    LayoutDescription, ListFormatSpec, MonitorDescription, MonitorIdFilter, MonitorTargetArg,
-    MouseTarget, MoveBoundariesActionArg, NextPrev, ParsedCmd, ResizeDimensionArg, ResizeUnitsArg,
-    ServerEventType, SplitArg, ToggleArg, VolumeAction, WorkspaceFilter, WorkspaceTarget,
-    default_format_for,
+    InfixOperator, LayoutDescription, ListFormatSpec, MonitorDescription, MonitorIdFilter,
+    MonitorTargetArg, MouseTarget, MoveBoundariesActionArg, NextPrev, ParsedCmd,
+    ResizeDimensionArg, ResizeUnitsArg, ServerEventType, SplitArg, ToggleArg, VolumeAction,
+    WorkspaceFilter, WorkspaceTarget, default_format_for,
 };
 use crate::format::{
     AeroObjKind, InterToken, InterVar, parse_format_tokens, parse_single_format_var,

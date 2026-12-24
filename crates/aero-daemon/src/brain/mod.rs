@@ -663,7 +663,8 @@ impl RuntimeGaps {
     }
 
     fn apply_gap_config(self, g: &mut aero_core::GapConfig) {
-        self.inner_horizontal.apply_if_active(&mut g.inner_horizontal);
+        self.inner_horizontal
+            .apply_if_active(&mut g.inner_horizontal);
         self.inner_vertical.apply_if_active(&mut g.inner_vertical);
         self.outer_left.apply_if_active(&mut g.outer_left);
         self.outer_right.apply_if_active(&mut g.outer_right);
@@ -7192,7 +7193,8 @@ impl DaemonBrain {
                 }) {
                     continue;
                 }
-                let restore_rect = prior.map_or_else(|| win.safe_restore_rect(), |p| p.op.restore_rect);
+                let restore_rect =
+                    prior.map_or_else(|| win.safe_restore_rect(), |p| p.op.restore_rect);
                 let oversized = self.profile == TargetProfile::MacOs
                     && matches!(win.placement(), WindowPlacement::Tiling { .. })
                     && self.last_dispatched_rects.contains_key(&handle)
@@ -8178,7 +8180,11 @@ mod runtime_gaps_tests {
                 ..ParseOptions::default()
             },
         );
-        assert!(parsed.allow_reload_config(), "config failed: {:?}", parsed.errors);
+        assert!(
+            parsed.allow_reload_config(),
+            "config failed: {:?}",
+            parsed.errors
+        );
         let backend = Arc::new(MockPlatformBackend::new(
             BackendCapabilities::DYNAMIC_HOTKEY_RELOAD,
         ));
@@ -8371,12 +8377,27 @@ bottom = 10
         assert_eq!(og.world.settings.gaps.outer_right, 256);
         assert_eq!(og.world.settings.gaps.outer_top, 256);
         assert_eq!(og.world.settings.gaps.outer_bottom, 25);
-        assert_eq!(run_shell_exit(&mut og, &format!("gaps outer {}", u32::MAX)), 0);
+        assert_eq!(
+            run_shell_exit(&mut og, &format!("gaps outer {}", u32::MAX)),
+            0
+        );
         og.handle_monitor_topology_changed(4, vec![m_out]);
-        assert_eq!(og.world.settings.gaps.outer_left, aero_core::MAX_RUNTIME_GAP_PX);
-        assert_eq!(og.world.settings.gaps.outer_right, aero_core::MAX_RUNTIME_GAP_PX);
-        assert_eq!(og.world.settings.gaps.outer_top, aero_core::MAX_RUNTIME_GAP_PX);
-        assert_eq!(og.world.settings.gaps.outer_bottom, aero_core::MAX_RUNTIME_GAP_PX);
+        assert_eq!(
+            og.world.settings.gaps.outer_left,
+            aero_core::MAX_RUNTIME_GAP_PX
+        );
+        assert_eq!(
+            og.world.settings.gaps.outer_right,
+            aero_core::MAX_RUNTIME_GAP_PX
+        );
+        assert_eq!(
+            og.world.settings.gaps.outer_top,
+            aero_core::MAX_RUNTIME_GAP_PX
+        );
+        assert_eq!(
+            og.world.settings.gaps.outer_bottom,
+            aero_core::MAX_RUNTIME_GAP_PX
+        );
     }
 
     fn seed_clamped_tile_pair(brain: &mut DaemonBrain) -> PlatformWindowHandle {
@@ -8399,16 +8420,18 @@ bottom = 10
                 false,
             );
         }
-        let _ = brain.geometry_fsm.prepare_set_frame(crate::echo::SetFrameRequest {
-            handle: h1,
-            tx_gen: 1,
-            req_rect: Rect::new(0, 0, 500, 600),
-            prev_rect: None,
-            cross_dpi: false,
-            async_configure: false,
-            tolerance: 2,
-            now: SimInstant(0),
-        });
+        let _ = brain
+            .geometry_fsm
+            .prepare_set_frame(crate::echo::SetFrameRequest {
+                handle: h1,
+                tx_gen: 1,
+                req_rect: Rect::new(0, 0, 500, 600),
+                prev_rect: None,
+                cross_dpi: false,
+                async_configure: false,
+                tolerance: 2,
+                now: SimInstant(0),
+            });
         for t in 1..=2 {
             let _ = brain.geometry_fsm.on_apply_outcome(
                 &ApplyOutcome::Clamped {
@@ -8429,7 +8452,9 @@ bottom = 10
                 },
             );
         }
-        brain.last_dispatched_rects.insert(h1, Rect::new(0, 0, 500, 600));
+        brain
+            .last_dispatched_rects
+            .insert(h1, Rect::new(0, 0, 500, 600));
         brain.unobserved_moves.insert(PlatformWindowHandle(77));
         h1
     }
@@ -8460,7 +8485,10 @@ ctrl-alt-shift-0 = 'gaps inner +0'
         // Normal brain: Set(u32::MAX) clamps to 256 and clears clamped state on affected tiles.
         let mut brain = make_brain(toml, vec![m1], false, Some(cfg_path));
         let h1 = seed_clamped_tile_pair(&mut brain);
-        assert_eq!(run_shell_exit(&mut brain, &format!("gaps inner {}", u32::MAX)), 0);
+        assert_eq!(
+            run_shell_exit(&mut brain, &format!("gaps inner {}", u32::MAX)),
+            0
+        );
         assert_eq!(
             brain.world.settings.gaps.inner_horizontal,
             aero_core::MAX_RUNTIME_GAP_PX
@@ -8469,12 +8497,10 @@ ctrl-alt-shift-0 = 'gaps inner +0'
             brain.geometry_fsm.state(h1),
             Some(crate::echo::GeometryState::Idle { .. })
         ));
-        assert!(
-            brain
-                .world
-                .window_by_handle(h1)
-                .is_some_and(|wk| matches!(brain.world.windows()[wk].manageability, Manageability::Managed))
-        );
+        assert!(brain.world.window_by_handle(h1).is_some_and(|wk| matches!(
+            brain.world.windows()[wk].manageability,
+            Manageability::Managed
+        )));
         assert!(!brain.last_dispatched_rects.contains_key(&h1));
         assert!(!brain.unobserved_moves.contains(&PlatformWindowHandle(77)));
 

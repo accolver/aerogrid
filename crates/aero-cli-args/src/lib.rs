@@ -16,12 +16,12 @@ use thiserror::Error;
 pub use cmd::{
     BridgeTarget, CallbackKind, CardinalOrDfsArg, CmdArgs, CmdKind, ConfigQueryMode, DfsNextPrev,
     DirectionArg, FocusBoundariesActionArg, FocusBoundariesArg, FocusTargetArg, GapsTargetArg,
-    InfixOperator,
-    LayoutDescription, ListFormatSpec, MonitorDescription, MonitorIdFilter, MonitorTargetArg,
-    MouseTarget, MoveBoundariesActionArg, NextPrev, ParsedCmd, ResizeDimensionArg, ResizeUnitsArg,
-    ServerEventType, SplitArg, ToggleArg, VolumeAction, WorkspaceFilter, WorkspaceTarget,
-    default_format_for, describe_shell_command_str, join_shell_args, parse_cmd_args,
-    parse_monitor_description, parse_shell_commands, parse_shell_commands_with_description,
+    InfixOperator, LayoutDescription, ListFormatSpec, MonitorDescription, MonitorIdFilter,
+    MonitorTargetArg, MouseTarget, MoveBoundariesActionArg, NextPrev, ParsedCmd,
+    ResizeDimensionArg, ResizeUnitsArg, ServerEventType, SplitArg, ToggleArg, VolumeAction,
+    WorkspaceFilter, WorkspaceTarget, default_format_for, describe_shell_command_str,
+    join_shell_args, parse_cmd_args, parse_monitor_description, parse_shell_commands,
+    parse_shell_commands_with_description,
 };
 pub use format::{
     AeroObjKind, AppFormatVar, FormatError, FormatVar, InterToken, InterVar, MonitorFormatVar,

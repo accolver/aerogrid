@@ -1419,15 +1419,7 @@ mod tests {
     #[test]
     fn cmd_gaps_all_and_outer_preserve_fullscreen_and_floating_rects_when_collapsed() {
         let mut world = WorldState::new(
-            vec![test_monitor(
-                "m1",
-                0,
-                400,
-                400,
-                CoordSpace::Logical,
-                1.0,
-                0,
-            )],
+            vec![test_monitor("m1", 0, 400, 400, CoordSpace::Logical, 1.0, 0)],
             CoreSettings::default(),
         );
         let ws = world.global_focus().workspace;
@@ -1472,7 +1464,10 @@ mod tests {
         assert_eq!(world.windows()[w_tile].last_restore_rect, tile_restore);
         assert_eq!(world.windows()[w_tile].safe_restore_rect(), tile_restore);
         assert_eq!(world.windows()[w_float].floating_rect, float_restore);
-        assert_eq!(world.windows()[w_float].safe_restore_rect(), Rect::new(40, 40, 200, 150));
+        assert_eq!(
+            world.windows()[w_float].safe_restore_rect(),
+            Rect::new(40, 40, 200, 150)
+        );
         assert_eq!(
             world.windows()[w_float].last_restore_rect,
             Rect::new(40, 40, 200, 150)
