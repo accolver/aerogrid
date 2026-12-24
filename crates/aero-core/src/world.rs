@@ -2418,6 +2418,7 @@ impl WorldState {
     ///
     /// Adopts orphaned workspaces onto newly added monitors (preventing spurious empty stub
     /// workspaces when leaving 0-display fallback) and re-applies `force_assigned_workspaces`.
+    #[allow(clippy::too_many_lines)]
     pub fn sync_monitors(&mut self, new_monitors: Vec<MonitorInfo>) {
         let desired: Vec<(MonitorInfo, bool)> = if new_monitors.is_empty() {
             vec![(synthetic_fallback_monitor_info(), true)]
@@ -2531,29 +2532,29 @@ impl WorldState {
             {
                 continue;
             }
-            if let Some((better_ws, better_name)) = self.find_empty_invisible_stub(Some(cur_ws)) {
-                if better_name < cur_name {
-                    self.move_invisible_workspace_to_monitor(better_ws, mk);
-                    if let Some(mon) = self.monitors.get_mut(mk) {
-                        mon.visible_workspace = better_ws;
-                        mon.workspaces.retain(|&w| w != cur_ws);
-                        mon.workspace_mru.retain(|&w| w != cur_ws);
-                        if mon.prev_visible_workspace == Some(cur_ws) {
-                            mon.prev_visible_workspace = None;
-                        }
-                        apply_mru_insert_vec(
-                            &mut mon.workspace_mru,
-                            better_ws,
-                            MruPolicy::PromoteToFront,
-                        );
+            if let Some((better_ws, better_name)) = self.find_empty_invisible_stub(Some(cur_ws))
+                && better_name < cur_name
+            {
+                self.move_invisible_workspace_to_monitor(better_ws, mk);
+                if let Some(mon) = self.monitors.get_mut(mk) {
+                    mon.visible_workspace = better_ws;
+                    mon.workspaces.retain(|&w| w != cur_ws);
+                    mon.workspace_mru.retain(|&w| w != cur_ws);
+                    if mon.prev_visible_workspace == Some(cur_ws) {
+                        mon.prev_visible_workspace = None;
                     }
-                    if self.prev_focused_workspace == Some(cur_ws) {
-                        self.prev_focused_workspace = None;
-                    }
-                    let _ = self.workspace_by_name.remove(&cur_name);
-                    if let Some(ws_node) = self.workspaces.remove(cur_ws) {
-                        let _ = self.containers.remove(ws_node.root_tiling);
-                    }
+                    apply_mru_insert_vec(
+                        &mut mon.workspace_mru,
+                        better_ws,
+                        MruPolicy::PromoteToFront,
+                    );
+                }
+                if self.prev_focused_workspace == Some(cur_ws) {
+                    self.prev_focused_workspace = None;
+                }
+                let _ = self.workspace_by_name.remove(&cur_name);
+                if let Some(ws_node) = self.workspaces.remove(cur_ws) {
+                    let _ = self.containers.remove(ws_node.root_tiling);
                 }
             }
         }

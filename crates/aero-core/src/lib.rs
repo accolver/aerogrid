@@ -1667,6 +1667,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn primary_gets_workspace_1_and_all_blank_workspaces_on_startup_and_bootstrap_handoff() {
         let ws = |s: &str| LogicalWorkspaceName::parse(s).unwrap_or_else(|_| unreachable!());
         let persistent: Vec<LogicalWorkspaceName> =
