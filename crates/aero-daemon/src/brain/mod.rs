@@ -1964,12 +1964,103 @@ impl DaemonBrain {
         }
     }
 
+    fn shell_has_enable_resume(shell: &Shell<CmdArgs>) -> bool {
+        match shell {
+            Shell::Empty => false,
+            Shell::Cmd(cmd) => matches!(
+                cmd,
+                CmdArgs::Enable {
+                    target_state: aero_cli_args::ToggleArg::On | aero_cli_args::ToggleArg::Toggle,
+                    ..
+                }
+            ),
+            Shell::Pipe(items) | Shell::And(items) | Shell::Or(items) | Shell::Seq(items) => {
+                items.iter().any(Self::shell_has_enable_resume)
+            }
+        }
+    }
+
+    fn disabled_resume_mode(&self) -> Option<&str> {
+        if let Some(main) = self.config.modes.get("main")
+            && main
+                .bindings
+                .values()
+                .any(|b| Self::shell_has_enable_resume(&b.commands))
+        {
+            return Some("main");
+        }
+        self.config
+            .modes
+            .iter()
+            .find(|(_, cfg)| {
+                cfg.bindings
+                    .values()
+                    .any(|b| Self::shell_has_enable_resume(&b.commands))
+            })
+            .map(|(name, _)| name.as_str())
+    }
+
+    fn disabled_resume_keymap(&self) -> (String, Arc<aero_platform::CompiledKeymap>) {
+        let Some(mode_name) = self.disabled_resume_mode() else {
+            return (
+                String::new(),
+                Arc::new(aero_platform::CompiledKeymap::default()),
+            );
+        };
+        let Some(mode_cfg) = self.config.modes.get(mode_name) else {
+            return (
+                String::new(),
+                Arc::new(aero_platform::CompiledKeymap::default()),
+            );
+        };
+        let Some(keymap) = self.config.keymaps.iter().find(|km| km.mode == mode_name) else {
+            return (
+                String::new(),
+                Arc::new(aero_platform::CompiledKeymap::default()),
+            );
+        };
+        let bindings: Vec<_> = keymap
+            .bindings
+            .iter()
+            .filter(|binding| {
+                binding
+                    .id
+                    .checked_sub(1)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .and_then(|idx| mode_cfg.bindings.values().nth(idx))
+                    .is_some_and(|b| Self::shell_has_enable_resume(&b.commands))
+            })
+            .cloned()
+            .collect();
+        if bindings.is_empty() {
+            return (
+                String::new(),
+                Arc::new(aero_platform::CompiledKeymap::default()),
+            );
+        }
+        (
+            "disabled".to_owned(),
+            Arc::new(aero_platform::CompiledKeymap {
+                mode: "disabled".to_owned(),
+                bindings,
+            }),
+        )
+    }
+
     fn enqueue_hotkey_binding(&mut self, binding_id: u32, repeating: bool, at: SimInstant) {
-        if !self.enabled || self.read_only_daemon {
+        if self.read_only_daemon {
             return;
         }
-        let Some(mode_name) = self.active_mode.clone() else {
-            return;
+        let mode_name = if self.enabled {
+            let Some(mode_name) = self.active_mode.clone() else {
+                return;
+            };
+            mode_name
+        } else {
+            let Some(mode_name) = self.disabled_resume_mode() else {
+                return;
+            };
+            mode_name.to_owned()
         };
         let Some(mode_cfg) = self.config.modes.get(&mode_name) else {
             return;
@@ -1989,6 +2080,9 @@ impl DaemonBrain {
         else {
             return;
         };
+        if !self.enabled && !Self::shell_has_enable_resume(&shell) {
+            return;
+        }
         if repeating && !aero_config::keymap::is_relative_resize(&shell) {
             return;
         }
@@ -4292,19 +4386,17 @@ impl DaemonBrain {
             self.abort_active_user_drag();
             self.set_enabled(false);
             self.active_mode = None;
+            let (disabled_mode, disabled_keymap) = self.disabled_resume_keymap();
             let tok = self.alloc_cmd_token();
             self.pending_bg_rpc_tokens.insert(
                 tok,
                 BgRpcKind::SetBindings {
-                    mode: String::new(),
+                    mode: disabled_mode.clone(),
                     fallback_to_main: false,
                 },
             );
-            self.backend.set_active_bindings_async(
-                tok,
-                "",
-                Arc::new(aero_platform::CompiledKeymap::default()),
-            );
+            self.backend
+                .set_active_bindings_async(tok, &disabled_mode, disabled_keymap);
             // Supersede the tentative grab before cancellation so restoring it
             // cannot consume the last available ungrab slot.
             if self.profile == TargetProfile::LinuxGnome {

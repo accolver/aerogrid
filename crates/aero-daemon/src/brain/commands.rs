@@ -1578,25 +1578,20 @@ impl DaemonBrain {
             // 2. Emit non-blocking Stage A unhide plan so `PlanCoordinator` unhides off-Brain
             //    and prunes `recovery.json` (never blocking Brain 1500ms or leaving stale WAL!);
             self.emit_enable_off_unhide_plan();
-            // 3. Ungrab OS hotkeys & emit `ModeChanged { mode: None }`!
+            // 3. Ungrab non-resume OS hotkeys & emit `ModeChanged { mode: None }`!
             self.active_mode = None;
+            let (disabled_mode, disabled_keymap) = self.disabled_resume_keymap();
             let tok = self.alloc_cmd_token();
             self.latest_bindings_token = Some(tok);
             self.pending_bg_rpc_tokens.insert(
                 tok,
                 super::BgRpcKind::SetBindings {
-                    mode: String::new(),
+                    mode: disabled_mode.clone(),
                     fallback_to_main: false,
                 },
             );
-            self.backend.set_active_bindings_async(
-                tok,
-                "",
-                Arc::new(aero_platform::CompiledKeymap {
-                    mode: String::new(),
-                    bindings: Vec::new(),
-                }),
-            );
+            self.backend
+                .set_active_bindings_async(tok, &disabled_mode, disabled_keymap);
             self.hub
                 .publish(&aero_ipc::ServerEvent::ModeChanged { mode: None });
             self.sync_tray_state();
