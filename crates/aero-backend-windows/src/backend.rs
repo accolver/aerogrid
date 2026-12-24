@@ -12,27 +12,30 @@
 //!   `SetWindowCompositionAttribute`, `CreateProcessWithTokenW`, or `CreateProcessAsUserW`.
 //! - Zero undocumented COM vtable dispatch in `dispatch_hide_and_focus`.
 
+use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use aero_classify::WindowDecision;
-use aero_classify::win32::classify_win32_window_full;
+use aero_classify::win32::{Win32Classification, classify_win32_window_full};
 use aero_platform::{
-    BackendCapabilities, CommandToken, CompiledKeymap, FocusOp, NativeWindowStateOp,
-    PlatformBackend, PlatformEvent, PlatformWindowHandle, Point, RecoveryEntry, Rect,
-    RestoreSummary, RpcPayload, RuntimeBackendConfig, TrayMenuState, VolumeOp, WindowCreationInfo,
-    WindowHideOp, WindowShowMoveOp,
+    ApplyOutcome, BackendCapabilities, CommandToken, CompiledKeymap, FocusOp, NativeWindowStateOp,
+    PlatformBackend, PlatformError, PlatformEvent, PlatformWindowHandle, Point, RecoveryEntry,
+    Rect, RestoreSummary, RpcPayload, RuntimeBackendConfig, TrayMenuState, VolumeOp,
+    WindowCreationInfo, WindowHideOp, WindowShowMoveOp,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 #[link(name = "kernel32")]
 // SAFETY: Matches the exact Windows `kernel32.dll` `GetModuleHandleW` ABI signature.
@@ -40,21 +43,28 @@ unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> *mut core::ffi::c_void;
 }
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsIconic,
-    IsWindow, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_POWERBROADCAST,
-    WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
+use crate::geometry::ShadowInsets;
 use crate::hook::KeyboardHookHandle;
-use crate::keymap::{DEFAULT_MASK_KEY_VK, ModeKeymap, compile_mode_keymap};
+use crate::keymap::{DEFAULT_MASK_KEY_VK, ModeKeymap, compile_mode_keymap, generate_input_tag};
 use crate::shell::{
-    CloakBuildStatus, ComShellClientsState, HideStrategy, WindowsBuildVersion,
-    check_cloak_build_support, select_hide_strategy,
+    CloakBuildStatus, ComShellClientsState, WindowsBuildVersion, check_cloak_build_support,
 };
-use crate::win32_util::{enumerate_monitors, enumerate_top_level_windows, now_sim, to_wide_null};
+use crate::win32_util::{
+    EnumeratedWin32Window, compute_window_shadow_insets_opt, enumerate_monitors,
+    enumerate_top_level_windows, expand_rect_for_shadow, format_window_debug_info,
+    get_cursor_position, hide_window_minimized, now_sim, query_process_start_time,
+    read_foreign_window_title, snapshot_window, to_wide_null, unhide_and_clear_zoom,
+    unlock_and_focus_window, visible_window_rect,
+};
 
 /// Custom window message dispatching off-Brain full refresh onto Thread 2.
 const WM_APP_FULL_REFRESH: u32 = WM_APP + 1;
@@ -63,7 +73,7 @@ const WM_APP_FULL_REFRESH: u32 = WM_APP + 1;
 const ENDSESSION_CLOSEAPP: usize = 0x0000_0001;
 
 /// Narrow `SetWinEventHook` ranges (`TDD.md §9.1`).
-const WIN_EVENT_RANGES: [(u32, u32); 7] = [
+const WIN_EVENT_RANGES: [(u32, u32); 8] = [
     (0x0003, 0x0003), // EVENT_SYSTEM_FOREGROUND
     (0x0010, 0x0017), // EVENT_SYSTEM_MINIMIZESTART..=EVENT_SYSTEM_MINIMIZEEND + move/size
     (0x0020, 0x0020), // EVENT_SYSTEM_DESKTOPSWITCH
@@ -71,12 +81,18 @@ const WIN_EVENT_RANGES: [(u32, u32); 7] = [
     (0x8002, 0x8003), // EVENT_OBJECT_SHOW..=EVENT_OBJECT_HIDE
     (0x800B, 0x800B), // EVENT_OBJECT_LOCATIONCHANGE
     (0x800C, 0x800C), // EVENT_OBJECT_NAMECHANGE
+    (0x8017, 0x8018), // EVENT_OBJECT_CLOAKED..=EVENT_OBJECT_UNCLOAKED
 ];
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
 const EVENT_SYSTEM_DESKTOPSWITCH: u32 = 0x0020;
+const EVENT_OBJECT_CREATE: u32 = 0x8000;
 const EVENT_OBJECT_DESTROY: u32 = 0x8001;
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
 const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
+const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 
 const WTS_SESSION_LOCK: usize = 0x7;
 const WTS_SESSION_UNLOCK: usize = 0x8;
@@ -89,6 +105,9 @@ struct MessagePumpState {
     shutdown_flag: Arc<AtomicBool>,
     topology_epoch: Arc<AtomicU64>,
     hook: Weak<KeyboardHookHandle>,
+    self_hidden: Arc<Mutex<HashSet<u64>>>,
+    shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
+    known_managed: HashSet<u64>,
     clock_origin: Instant,
     wts_registered: bool,
 }
@@ -119,6 +138,9 @@ pub struct WindowsBackend {
     hook: Option<Arc<KeyboardHookHandle>>,
     shutdown_requested: Arc<AtomicBool>,
     topology_epoch: Arc<AtomicU64>,
+    self_hidden: Arc<Mutex<HashSet<u64>>>,
+    shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
+    input_tag: usize,
     event_tx: SyncSender<PlatformEvent>,
     clock_origin: Instant,
     cloak_build_status: CloakBuildStatus,
@@ -189,6 +211,9 @@ impl WindowsBackend {
         let com_state = ComShellClientsState::default();
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let topology_epoch = Arc::new(AtomicU64::new(1));
+        let self_hidden = Arc::new(Mutex::new(HashSet::new()));
+        let shadow_cache = Arc::new(Mutex::new(HashMap::new()));
+        let input_tag = generate_input_tag().unwrap_or(1);
 
         let hook = Arc::new(KeyboardHookHandle::spawn_with_clock_origin(
             initial_keymap,
@@ -202,6 +227,8 @@ impl WindowsBackend {
         let shutdown_for_pump = Arc::clone(&shutdown_requested);
         let epoch_for_pump = Arc::clone(&topology_epoch);
         let hook_for_pump = Arc::downgrade(&hook);
+        let self_hidden_for_pump = Arc::clone(&self_hidden);
+        let shadow_cache_for_pump = Arc::clone(&shadow_cache);
 
         let msg_thread = thread::Builder::new()
             .name("aero-win32-pump".to_owned())
@@ -211,6 +238,8 @@ impl WindowsBackend {
                     shutdown_for_pump,
                     epoch_for_pump,
                     hook_for_pump,
+                    self_hidden_for_pump,
+                    shadow_cache_for_pump,
                     clock_origin,
                     &ready_tx,
                 );
@@ -237,6 +266,9 @@ impl WindowsBackend {
             hook: Some(hook),
             shutdown_requested,
             topology_epoch,
+            self_hidden,
+            shadow_cache,
+            input_tag,
             event_tx,
             clock_origin,
             cloak_build_status,
@@ -253,6 +285,32 @@ impl WindowsBackend {
     /// Exposes the current handle to the keyboard hook threads for keymap/mask updates.
     pub fn keyboard_hook(&self) -> Option<&KeyboardHookHandle> {
         self.hook.as_deref()
+    }
+
+    fn evict_handle_caches(&self, raw_handle: u64) {
+        if let Ok(mut hidden) = self.self_hidden.lock() {
+            hidden.remove(&raw_handle);
+        }
+        if let Ok(mut cache) = self.shadow_cache.lock() {
+            cache.remove(&raw_handle);
+        }
+    }
+
+    fn resolve_shadow_insets(&self, raw_handle: u64, hwnd: HWND) -> ShadowInsets {
+        match compute_window_shadow_insets_opt(hwnd) {
+            Some(measured) => {
+                if let Ok(mut cache) = self.shadow_cache.lock() {
+                    cache.insert(raw_handle, measured);
+                }
+                measured
+            }
+            None => self
+                .shadow_cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get(&raw_handle).copied())
+                .unwrap_or_default(),
+        }
     }
 }
 
@@ -282,6 +340,7 @@ impl PlatformBackend for WindowsBackend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities::MODAL_SINGLE_KEYS
             | BackendCapabilities::DYNAMIC_HOTKEY_RELOAD
+            | BackendCapabilities::POINTER_QUERY
             | BackendCapabilities::FOCUS_FOLLOWS_MOUSE
             | BackendCapabilities::NATIVE_MINIMIZE
             | BackendCapabilities::WORKSPACE_CLEAN_UNMAP
@@ -294,21 +353,69 @@ impl PlatformBackend for WindowsBackend {
 
         for op in ops {
             let hwnd = op.handle.0 as HWND;
-            if hwnd.is_null() {
+            // SAFETY: Read-only kernel check verifying `hwnd` is still a valid window handle.
+            let alive = !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 };
+            if !alive {
+                self.evict_handle_caches(op.handle.0);
+                let _ = self.event_tx.try_send(PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::WindowGone {
+                        handle: op.handle,
+                        tx_gen: op.tx_gen,
+                    },
+                    at: now_sim(self.clock_origin),
+                });
                 continue;
             }
+
+            if op.unhide {
+                if let Ok(mut hidden) = self.self_hidden.lock() {
+                    hidden.remove(&op.handle.0);
+                }
+                unhide_and_clear_zoom(hwnd);
+            } else {
+                // SAFETY: Read-only kernel check for maximized state so snapped/zoomed windows can tile.
+                if unsafe { IsZoomed(hwnd) != 0 } {
+                    unhide_and_clear_zoom(hwnd);
+                }
+            }
+
+            let insets = self.resolve_shadow_insets(op.handle.0, hwnd);
+            let outer = expand_rect_for_shadow(op.target_rect, insets);
+
             // SAFETY: `SetWindowPos` with `SWP_ASYNCWINDOWPOS` is safe from any thread, never blocks on hung queues, validates foreign `hwnd` internally, and returns 0 on destroyed handles.
-            unsafe {
-                let _ = SetWindowPos(
+            let swp_ok = unsafe {
+                SetWindowPos(
                     hwnd,
                     ptr::null_mut(),
-                    op.target_rect.x,
-                    op.target_rect.y,
-                    op.target_rect.width,
-                    op.target_rect.height,
+                    outer.x,
+                    outer.y,
+                    outer.width,
+                    outer.height,
                     flags,
-                );
+                )
+            };
+
+            // SAFETY: Read-only kernel check to distinguish destroyed window from transient `SetWindowPos` failure.
+            if swp_ok == 0 && unsafe { IsWindow(hwnd) == 0 } {
+                self.evict_handle_caches(op.handle.0);
+                let _ = self.event_tx.try_send(PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::WindowGone {
+                        handle: op.handle,
+                        tx_gen: op.tx_gen,
+                    },
+                    at: now_sim(self.clock_origin),
+                });
+                continue;
             }
+
+            let _ = self.event_tx.try_send(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::Applied {
+                    handle: op.handle,
+                    tx_gen: op.tx_gen,
+                    observed_rect: op.target_rect,
+                },
+                at: now_sim(self.clock_origin),
+            });
         }
     }
 
@@ -318,31 +425,50 @@ impl PlatformBackend for WindowsBackend {
         hides: Vec<WindowHideOp>,
         focus: Option<FocusOp>,
     ) {
-        let strategy = select_hide_strategy(
-            self.cloak_build_status,
-            self.com_state.is_fully_ready(),
+        let _ = (
+            &self.cloak_build_status,
+            &self.com_state,
             self.watchdog_active,
-            true,
-            false,
         );
 
-        // No undocumented COM vtable dispatch unless build/probe/watchdog are explicitly verified.
-        if !hides.is_empty() && matches!(strategy, HideStrategy::Win32Cloak) {
-            // Verified cloak execution will plug in here once the COM probe lands.
-            // Deliberately no unsafe vtable dispatch in this scaffold.
+        for hide_op in hides {
+            let hwnd = hide_op.handle.0 as HWND;
+            // SAFETY: Read-only kernel check verifying `hwnd` is still a valid window handle.
+            if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+                self.evict_handle_caches(hide_op.handle.0);
+                let _ = self.event_tx.try_send(PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::WindowGone {
+                        handle: hide_op.handle,
+                        tx_gen: hide_op.tx_gen,
+                    },
+                    at: now_sim(self.clock_origin),
+                });
+                continue;
+            }
+
+            if let Ok(mut hidden) = self.self_hidden.lock() {
+                hidden.insert(hide_op.handle.0);
+            }
+            let _ = hide_window_minimized(hwnd);
+            let _ = self.event_tx.try_send(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::Hidden {
+                    handle: hide_op.handle,
+                    tx_gen: hide_op.tx_gen,
+                },
+                at: now_sim(self.clock_origin),
+            });
         }
 
-        if let Some(focus_op) = focus
-            && let Some(target) = focus_op.target
-        {
-            let hwnd = target.0 as HWND;
-            if !hwnd.is_null() {
-                // Anti-cheat-safe focus unlock: always try `SetForegroundWindow` first.
-                // SAFETY: `SetForegroundWindow` is a thread-safe kernel foreground-transfer request; `hwnd` is borrowed only for the call.
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd);
-                }
-            }
+        if let Some(focus_op) = focus {
+            let hwnd = focus_op.target.map_or(ptr::null_mut(), |h| h.0 as HWND);
+            let _ = unlock_and_focus_window(hwnd, self.input_tag);
+            let _ = self.event_tx.try_send(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::FocusApplied {
+                    focus_gen: focus_op.focus_gen,
+                    target: focus_op.target,
+                },
+                at: now_sim(self.clock_origin),
+            });
         }
     }
 
@@ -384,26 +510,71 @@ impl PlatformBackend for WindowsBackend {
 
     fn close_window_async(
         &self,
-        _token: CommandToken,
+        token: CommandToken,
         handle: PlatformWindowHandle,
         _quit_if_last: bool,
     ) {
         let hwnd = handle.0 as HWND;
-        if !hwnd.is_null() {
+        let closed = if hwnd.is_null() {
+            false
+        } else {
             // SAFETY: Asynchronous `WM_CLOSE` post to target window; never blocks on hung apps.
-            unsafe {
-                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            }
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 }
+        };
+        let _ = self.event_tx.try_send(PlatformEvent::RpcResult {
+            token,
+            result: Ok(RpcPayload::CloseDispatched { closed }),
+            at: now_sim(self.clock_origin),
+        });
+    }
+
+    fn fetch_window_titles_async(&self, token: CommandToken, handles: Vec<PlatformWindowHandle>) {
+        let titles = handles
+            .into_iter()
+            .map(|h| (h, read_foreign_window_title(h.0 as HWND)))
+            .collect();
+        let _ = self.event_tx.try_send(PlatformEvent::RpcResult {
+            token,
+            result: Ok(RpcPayload::WindowTitles(titles)),
+            at: now_sim(self.clock_origin),
+        });
+    }
+
+    fn dump_window_debug_info_async(&self, token: CommandToken, handle: PlatformWindowHandle) {
+        let raw_hwnd = handle.0;
+        let tx = self.event_tx.clone();
+        let clock_origin = self.clock_origin;
+        if let Err(err) = thread::Builder::new()
+            .name("aero-win-debug".to_owned())
+            .spawn(move || {
+                let info = format_window_debug_info(raw_hwnd as HWND);
+                let _ = tx.try_send(PlatformEvent::RpcResult {
+                    token,
+                    result: Ok(RpcPayload::WindowDebugInfo(info)),
+                    at: now_sim(clock_origin),
+                });
+            })
+        {
+            let _ = self.event_tx.try_send(PlatformEvent::RpcResult {
+                token,
+                result: Err(PlatformError::OsError(format!(
+                    "failed to spawn debug-info worker: {err}"
+                ))),
+                at: now_sim(self.clock_origin),
+            });
         }
     }
 
-    fn fetch_window_titles_async(&self, _token: CommandToken, _handles: Vec<PlatformWindowHandle>) {
-        // Dispatched asynchronously via `win32_util::read_foreign_window_title`.
+    fn query_pointer_position_async(&self, token: CommandToken) {
+        let result = get_cursor_position()
+            .map(RpcPayload::PointerPosition)
+            .ok_or_else(|| PlatformError::OsError("GetCursorPos failed".to_owned()));
+        let _ = self.event_tx.try_send(PlatformEvent::RpcResult {
+            token,
+            result,
+            at: now_sim(self.clock_origin),
+        });
     }
-
-    fn dump_window_debug_info_async(&self, _token: CommandToken, _handle: PlatformWindowHandle) {}
-
-    fn query_pointer_position_async(&self, _token: CommandToken) {}
 
     fn adjust_volume_async(&self, _token: CommandToken, _op: VolumeOp) {}
 
@@ -411,10 +582,34 @@ impl PlatformBackend for WindowsBackend {
 
     fn set_native_window_state_async(
         &self,
-        _token: CommandToken,
-        _handle: PlatformWindowHandle,
-        _op: NativeWindowStateOp,
+        token: CommandToken,
+        handle: PlatformWindowHandle,
+        op: NativeWindowStateOp,
     ) {
+        let hwnd = handle.0 as HWND;
+        let result = match op {
+            NativeWindowStateOp::Minimize => {
+                // SAFETY: Read-only kernel check verifying `hwnd` is still valid.
+                if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+                    Err(PlatformError::WindowGone)
+                } else {
+                    // SAFETY: Asynchronous `ShowWindowAsync(SW_MINIMIZE)` never blocks on hung targets.
+                    let changed = unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) != 0 };
+                    Ok(RpcPayload::NativeWindowStateApplied {
+                        changed,
+                        active: true,
+                    })
+                }
+            }
+            NativeWindowStateOp::SetFullscreen(_) => Err(PlatformError::CapabilityUnsupported(
+                Cow::Borrowed("native fullscreen"),
+            )),
+        };
+        let _ = self.event_tx.try_send(PlatformEvent::RpcResult {
+            token,
+            result,
+            at: now_sim(self.clock_origin),
+        });
     }
 
     fn on_runtime_config_changed(&self, _cfg: RuntimeBackendConfig) {}
@@ -439,30 +634,48 @@ impl PlatformBackend for WindowsBackend {
             // SAFETY: `IsWindow` is a safe read-only kernel check for window existence.
             let alive = unsafe { IsWindow(hwnd) != 0 };
             if !alive {
-                // Window is already gone; nothing left stranded.
+                self.evict_handle_caches(entry.handle.0);
                 restored = restored.saturating_add(1);
                 continue;
             }
 
-            // SAFETY: `IsIconic` is a safe read-only kernel check.
-            let iconic = unsafe { IsIconic(hwnd) != 0 };
-            if iconic {
-                // Minimized recovery entry: count as restored only when caller unminimizes.
-                failed = failed.saturating_add(1);
+            // Verify PID + process_start_time so recycled HWNDs/PIDs are never mutated.
+            let mut pid: u32 = 0;
+            // SAFETY: Thread-safe kernel metadata lookup borrowing `hwnd`; `pid` is a valid stack `u32`.
+            let _tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+            let start_time = query_process_start_time(pid).unwrap_or(0);
+            if (entry.pid != 0 && pid != entry.pid)
+                || (entry.process_start_time != 0 && start_time != entry.process_start_time)
+            {
+                self.evict_handle_caches(entry.handle.0);
+                restored = restored.saturating_add(1);
                 continue;
             }
 
-            // Restore target rect asynchronously without stealing focus or z-order.
+            if let Ok(mut hidden) = self.self_hidden.lock() {
+                hidden.remove(&entry.handle.0);
+            }
+
+            // SAFETY: `IsIconic` is a safe read-only kernel check.
+            if unsafe { IsIconic(hwnd) != 0 } {
+                // SAFETY: Asynchronous `ShowWindowAsync(SW_RESTORE)` unminimizes without blocking on hung queues.
+                unsafe {
+                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                }
+            }
+
+            let insets = self.resolve_shadow_insets(entry.handle.0, hwnd);
+            let outer = expand_rect_for_shadow(entry.restore_rect, insets);
             let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_ASYNCWINDOWPOS;
             // SAFETY: `SetWindowPos` with `SWP_ASYNCWINDOWPOS` is safe from any thread and never sends synchronous messages to hung targets.
             let ok = unsafe {
                 SetWindowPos(
                     hwnd,
                     ptr::null_mut(),
-                    entry.restore_rect.x,
-                    entry.restore_rect.y,
-                    entry.restore_rect.width,
-                    entry.restore_rect.height,
+                    outer.x,
+                    outer.y,
+                    outer.width,
+                    outer.height,
                     flags,
                 )
             };
@@ -477,11 +690,14 @@ impl PlatformBackend for WindowsBackend {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_message_pump_thread(
     event_tx: SyncSender<PlatformEvent>,
     shutdown_flag: Arc<AtomicBool>,
     topology_epoch: Arc<AtomicU64>,
     hook: Weak<KeyboardHookHandle>,
+    self_hidden: Arc<Mutex<HashSet<u64>>>,
+    shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
     clock_origin: Instant,
     ready_tx: &SyncSender<Result<isize, String>>,
 ) {
@@ -495,6 +711,9 @@ fn run_message_pump_thread(
         shutdown_flag,
         topology_epoch,
         hook,
+        self_hidden,
+        shadow_cache,
+        known_managed: HashSet::new(),
         clock_origin,
         wts_registered: false,
     };
@@ -611,25 +830,19 @@ fn run_message_pump_thread(
     }
 }
 
-fn emit_full_refresh_on_pump(state: &MessagePumpState, epoch: u64) {
-    let monitors = enumerate_monitors();
-    let _ = state
-        .event_tx
-        .try_send(PlatformEvent::MonitorTopologyChanged { epoch, monitors });
-
-    for win in enumerate_top_level_windows() {
-        let classification = classify_win32_window_full(&win.snapshot);
-        let decision = classification.effective_decision();
-        if !decision.is_managed() {
-            continue;
-        }
-        let app_id = classification.app.executable.clone();
-        let app_name = app_id
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or(app_id.as_str())
-            .to_owned();
-        let frame = Rect::new(
+fn window_creation_info_from_enumerated(
+    win: &EnumeratedWin32Window,
+    classification: &Win32Classification<'_>,
+) -> WindowCreationInfo {
+    let decision = classification.effective_decision();
+    let app_id = classification.app.executable.clone();
+    let app_name = app_id
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(app_id.as_str())
+        .to_owned();
+    let frame = visible_window_rect(win.handle.0 as HWND).unwrap_or_else(|| {
+        Rect::new(
             win.snapshot.frame.left,
             win.snapshot.frame.top,
             win.snapshot
@@ -640,23 +853,56 @@ fn emit_full_refresh_on_pump(state: &MessagePumpState, epoch: u64) {
                 .frame
                 .bottom
                 .saturating_sub(win.snapshot.frame.top),
-        );
-        let info = WindowCreationInfo {
-            handle: win.handle,
-            pid: classification.app.pid,
-            process_start_time: win.process_start_time,
-            app_id,
-            app_name,
-            title: win.title,
-            frame,
-            is_floating_default: matches!(decision, WindowDecision::Float | WindowDecision::Popup),
-            is_native_fullscreen: classification.is_fullscreen,
-            is_minimized: win.snapshot.iconic,
-            is_xwayland: false,
-        };
+        )
+    });
+    WindowCreationInfo {
+        handle: win.handle,
+        pid: classification.app.pid,
+        process_start_time: win.process_start_time,
+        app_id,
+        app_name,
+        title: win.title.clone(),
+        frame,
+        is_floating_default: matches!(decision, WindowDecision::Float | WindowDecision::Popup),
+        is_native_fullscreen: classification.is_fullscreen,
+        is_minimized: win.snapshot.iconic,
+        is_xwayland: false,
+    }
+}
+
+fn emit_full_refresh_on_pump(state: &mut MessagePumpState, epoch: u64) {
+    let monitors = enumerate_monitors();
+    let _ = state
+        .event_tx
+        .try_send(PlatformEvent::MonitorTopologyChanged { epoch, monitors });
+
+    let mut live_managed = HashSet::new();
+    for win in enumerate_top_level_windows() {
+        let classification = classify_win32_window_full(&win.snapshot);
+        if !classification.effective_decision().is_managed() {
+            continue;
+        }
+        let info = window_creation_info_from_enumerated(&win, &classification);
+        live_managed.insert(info.handle.0);
         let _ = state.event_tx.try_send(PlatformEvent::WindowCreated {
             info,
             at: now_sim(state.clock_origin),
+        });
+    }
+    state.known_managed = live_managed;
+
+    if let Ok(mut hidden) = state.self_hidden.lock() {
+        hidden.retain(|&raw| {
+            let hwnd = raw as HWND;
+            // SAFETY: Read-only kernel check pruning dead handles from `self_hidden`.
+            !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }
+        });
+    }
+    if let Ok(mut cache) = state.shadow_cache.lock() {
+        cache.retain(|&raw, _| {
+            let hwnd = raw as HWND;
+            // SAFETY: Read-only kernel check pruning dead handles from `shadow_cache`.
+            !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }
         });
     }
 }
@@ -730,6 +976,9 @@ unsafe extern "system" fn wnd_proc(
                     return 0;
                 }
                 WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
+                    if let Ok(mut cache) = state.shadow_cache.lock() {
+                        cache.clear();
+                    }
                     let epoch = state.topology_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                     let monitors = enumerate_monitors();
                     let _ = state
@@ -749,10 +998,13 @@ unsafe extern "system" fn wnd_proc(
                     return 0;
                 }
                 WM_CLOSE => {
-                    state.shutdown_flag.store(true, Ordering::Release);
-                    let _ = state.event_tx.try_send(PlatformEvent::ShutdownRequested);
-                    unregister_wts_if_needed(state, hwnd);
-                    // SAFETY: Called on Thread 2, the owning thread of `hwnd`.
+                    // Scope `&mut MessagePumpState` before `DestroyWindow` so synchronous `WM_DESTROY` reentrancy cannot alias it.
+                    {
+                        state.shutdown_flag.store(true, Ordering::Release);
+                        let _ = state.event_tx.try_send(PlatformEvent::ShutdownRequested);
+                        unregister_wts_if_needed(state, hwnd);
+                    }
+                    // SAFETY: Called on Thread 2, the owning thread of `hwnd`, with no live `&mut MessagePumpState` borrow.
                     unsafe {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -796,6 +1048,65 @@ unsafe extern "system" fn wnd_proc(
     })
 }
 
+fn handle_object_show_event(state: &mut MessagePumpState, hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    let raw_handle = hwnd as usize as u64;
+    if state.known_managed.contains(&raw_handle) {
+        return;
+    }
+    let is_self_hidden = state
+        .self_hidden
+        .lock()
+        .is_ok_and(|hidden| hidden.contains(&raw_handle));
+    if is_self_hidden {
+        return;
+    }
+    if let Some(win) = snapshot_window(hwnd) {
+        let classification = classify_win32_window_full(&win.snapshot);
+        if classification.effective_decision().is_managed() {
+            let info = window_creation_info_from_enumerated(&win, &classification);
+            state.known_managed.insert(raw_handle);
+            let _ = state.event_tx.try_send(PlatformEvent::WindowCreated {
+                info,
+                at: now_sim(state.clock_origin),
+            });
+        }
+    }
+}
+
+fn handle_location_change_event(state: &MessagePumpState, hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    let raw_handle = hwnd as usize as u64;
+    if !state.known_managed.contains(&raw_handle) {
+        return;
+    }
+    let is_self_hidden = state
+        .self_hidden
+        .lock()
+        .is_ok_and(|hidden| hidden.contains(&raw_handle));
+    // SAFETY: Read-only kernel check for minimized state.
+    if is_self_hidden || unsafe { IsIconic(hwnd) != 0 } {
+        return;
+    }
+    if let Some(rect) = visible_window_rect(hwnd) {
+        // SAFETY: Lock-free kernel key-state read for `VK_LBUTTON` (0x01).
+        let lbutton = unsafe { GetAsyncKeyState(0x01) };
+        let left_mouse_down = (lbutton.cast_unsigned() & 0x8000) != 0;
+        let _ = state
+            .event_tx
+            .try_send(PlatformEvent::WindowGeometryObserved {
+                handle: PlatformWindowHandle(raw_handle),
+                rect,
+                left_mouse_down,
+                at: now_sim(state.clock_origin),
+            });
+    }
+}
+
 // SAFETY: Win32 `WINEVENTPROC` callback invoked on Thread 2; body is wrapped in `catch_unwind` so panics never unwind across FFI.
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
@@ -817,7 +1128,7 @@ unsafe extern "system" fn win_event_proc(
             return;
         }
         // SAFETY: Thread 2 exclusively owns `MessagePumpState` while `PUMP_STATE` is non-null.
-        let state = unsafe { &*state_ptr };
+        let state = unsafe { &mut *state_ptr };
 
         match event {
             EVENT_SYSTEM_DESKTOPSWITCH => {
@@ -829,7 +1140,16 @@ unsafe extern "system" fn win_event_proc(
                     .event_tx
                     .try_send(PlatformEvent::FullRefreshRequested { epoch });
             }
+            EVENT_SYSTEM_MINIMIZEEND => {
+                if !hwnd.is_null() {
+                    let raw_handle = hwnd as usize as u64;
+                    if let Ok(mut hidden) = state.self_hidden.lock() {
+                        hidden.remove(&raw_handle);
+                    }
+                }
+            }
             EVENT_SYSTEM_FOREGROUND => {
+                handle_object_show_event(state, hwnd);
                 let handle = if hwnd.is_null() {
                     None
                 } else {
@@ -841,20 +1161,34 @@ unsafe extern "system" fn win_event_proc(
                     at: now_sim(state.clock_origin),
                 });
             }
+            EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => {
+                handle_object_show_event(state, hwnd);
+            }
             EVENT_OBJECT_DESTROY => {
                 if !hwnd.is_null() {
-                    let _ = state.event_tx.try_send(PlatformEvent::WindowDestroyed {
-                        handle: PlatformWindowHandle(hwnd as usize as u64),
-                        at: now_sim(state.clock_origin),
-                    });
+                    let raw_handle = hwnd as usize as u64;
+                    if let Ok(mut hidden) = state.self_hidden.lock() {
+                        hidden.remove(&raw_handle);
+                    }
+                    if let Ok(mut cache) = state.shadow_cache.lock() {
+                        cache.remove(&raw_handle);
+                    }
+                    if state.known_managed.remove(&raw_handle) {
+                        let _ = state.event_tx.try_send(PlatformEvent::WindowDestroyed {
+                            handle: PlatformWindowHandle(raw_handle),
+                            at: now_sim(state.clock_origin),
+                        });
+                    }
                 }
             }
-            EVENT_OBJECT_NAMECHANGE => {
-                if !hwnd.is_null()
-                    && let Some(title) = crate::win32_util::read_foreign_window_title(hwnd)
+            EVENT_OBJECT_LOCATIONCHANGE => handle_location_change_event(state, hwnd),
+            EVENT_OBJECT_NAMECHANGE if !hwnd.is_null() => {
+                let raw_handle = hwnd as usize as u64;
+                if state.known_managed.contains(&raw_handle)
+                    && let Some(title) = read_foreign_window_title(hwnd)
                 {
                     let _ = state.event_tx.try_send(PlatformEvent::WindowTitleChanged {
-                        handle: PlatformWindowHandle(hwnd as usize as u64),
+                        handle: PlatformWindowHandle(raw_handle),
                         title,
                         at: now_sim(state.clock_origin),
                     });
@@ -937,6 +1271,121 @@ mod tests {
         );
 
         // Clean drop must join hook + mask injector + Win32 message pump threads with zero hang.
+        drop(backend);
+    }
+
+    #[test]
+    fn windows_backend_rpc_pointer_position_and_window_titles() {
+        let (tx, rx) = mpsc::sync_channel::<PlatformEvent>(64);
+        let backend = match WindowsBackend::new(tx) {
+            Ok(b) => b,
+            Err(err) => panic!("WindowsBackend::new failed: {err}"),
+        };
+
+        let deadline = Duration::from_secs(2);
+
+        backend.query_pointer_position_async(CommandToken(101));
+        let mut saw_pointer = false;
+        while let Ok(ev) = rx.recv_timeout(deadline) {
+            if let PlatformEvent::RpcResult {
+                token: CommandToken(101),
+                result: Ok(RpcPayload::PointerPosition(_)),
+                ..
+            } = ev
+            {
+                saw_pointer = true;
+                break;
+            }
+        }
+        assert!(
+            saw_pointer,
+            "expected RpcResult(PointerPosition) from query_pointer_position_async"
+        );
+
+        let dummy_handle = PlatformWindowHandle(0);
+        backend.fetch_window_titles_async(CommandToken(102), vec![dummy_handle]);
+        let mut saw_titles = false;
+        while let Ok(ev) = rx.recv_timeout(deadline) {
+            if let PlatformEvent::RpcResult {
+                token: CommandToken(102),
+                result: Ok(RpcPayload::WindowTitles(titles)),
+                ..
+            } = ev
+            {
+                assert_eq!(titles, vec![(dummy_handle, None)]);
+                saw_titles = true;
+                break;
+            }
+        }
+        assert!(
+            saw_titles,
+            "expected RpcResult(WindowTitles) from fetch_window_titles_async"
+        );
+
+        drop(backend);
+    }
+
+    #[test]
+    fn dispatch_show_and_hide_on_invalid_hwnd_emit_window_gone() {
+        use aero_platform::HideMethod;
+
+        let (tx, rx) = mpsc::sync_channel::<PlatformEvent>(64);
+        let backend = match WindowsBackend::new(tx) {
+            Ok(b) => b,
+            Err(err) => panic!("WindowsBackend::new failed: {err}"),
+        };
+
+        let dead = PlatformWindowHandle(0xDEAD_BEEF);
+        backend.dispatch_show_and_move(
+            1,
+            vec![WindowShowMoveOp {
+                handle: dead,
+                tx_gen: 11,
+                topology_epoch: 1,
+                unhide: true,
+                target_rect: Rect::new(0, 0, 800, 600),
+                is_floating: false,
+                is_native_fullscreen: false,
+                cross_dpi_move: false,
+            }],
+        );
+        backend.dispatch_hide_and_focus(
+            2,
+            vec![WindowHideOp {
+                handle: dead,
+                tx_gen: 12,
+                topology_epoch: 1,
+                method: HideMethod::Win32Cloak,
+                park_position: None,
+                corner_attempt: None,
+                resize_park: None,
+                restore_rect: Rect::new(0, 0, 800, 600),
+            }],
+            None,
+        );
+
+        let deadline = Duration::from_secs(2);
+        let mut saw_show_gone = false;
+        let mut saw_hide_gone = false;
+        while !(saw_show_gone && saw_hide_gone) {
+            match rx.recv_timeout(deadline) {
+                Ok(PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::WindowGone { handle, tx_gen },
+                    ..
+                }) => {
+                    if handle == dead && tx_gen == 11 {
+                        saw_show_gone = true;
+                    } else if handle == dead && tx_gen == 12 {
+                        saw_hide_gone = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => panic!("timed out waiting for WindowGone outcomes: {err}"),
+            }
+        }
+        assert!(saw_show_gone);
+        assert!(saw_hide_gone);
+
         drop(backend);
     }
 }
