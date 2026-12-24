@@ -253,13 +253,14 @@ fn flush_word(
     state: &mut LexState,
     result: &mut Vec<LexerToken>,
 ) -> Result<(), String> {
-    if kind == WordKind::Bare && word.as_str() != "~=" {
-        if let Some(bad) = word.chars().find(|&c| is_reserved_bare_char(c)) {
-            return Err(format!(
-                "{word_loc}: Bare word '{word}' contains reserved character: {bad}. \
+    if kind == WordKind::Bare
+        && word.as_str() != "~="
+        && let Some(bad) = word.chars().find(|&c| is_reserved_bare_char(c))
+    {
+        return Err(format!(
+            "{word_loc}: Bare word '{word}' contains reserved character: {bad}. \
                  Please quote the bare word if you want to use the character."
-            ));
-        }
+        ));
     }
     if kind == WordKind::Quoted || !word.is_empty() {
         result.push(LexerToken::new(

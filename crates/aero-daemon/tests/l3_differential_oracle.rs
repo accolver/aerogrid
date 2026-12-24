@@ -217,29 +217,28 @@ fn seed_scenario_windows(
             .windows
             .as_deref()
             .and_then(|ws| ws.first().map(|w| w.id))
-    }) {
-        if let Some(&core_wid) = scenario_id_to_core_id.get(&focus_id) {
-            let now = clock.advance_ms(1);
-            let f_req = req_id;
-            req_id += 1;
-            brain.submit_ipc_request(
-                f_req,
-                ClientRequest::new(
-                    vec![
-                        "focus".to_owned(),
-                        "--window-id".to_owned(),
-                        core_wid.to_string(),
-                    ],
-                    String::new(),
-                    None,
-                    None,
-                ),
-                false,
-                now,
-            );
-            brain.drain_all(now);
-            let _ = brain.take_completed_ipc();
-        }
+    }) && let Some(&core_wid) = scenario_id_to_core_id.get(&focus_id)
+    {
+        let now = clock.advance_ms(1);
+        let f_req = req_id;
+        req_id += 1;
+        brain.submit_ipc_request(
+            f_req,
+            ClientRequest::new(
+                vec![
+                    "focus".to_owned(),
+                    "--window-id".to_owned(),
+                    core_wid.to_string(),
+                ],
+                String::new(),
+                None,
+                None,
+            ),
+            false,
+            now,
+        );
+        brain.drain_all(now);
+        let _ = brain.take_completed_ipc();
     }
 
     SeededScenario {
@@ -330,18 +329,18 @@ fn collect_visible_rects(
 ) -> BTreeMap<String, OutputRect> {
     let mut window_rects = BTreeMap::new();
     for (&handle, &sid) in handle_to_scenario_id {
-        if !backend.is_hidden(handle) {
-            if let Some(rect) = backend.observed_rect(handle) {
-                window_rects.insert(
-                    sid.to_string(),
-                    OutputRect {
-                        x: rect.x,
-                        y: rect.y,
-                        width: rect.width,
-                        height: rect.height,
-                    },
-                );
-            }
+        if !backend.is_hidden(handle)
+            && let Some(rect) = backend.observed_rect(handle)
+        {
+            window_rects.insert(
+                sid.to_string(),
+                OutputRect {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                },
+            );
         }
     }
     window_rects

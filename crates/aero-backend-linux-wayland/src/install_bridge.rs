@@ -346,13 +346,13 @@ fn reject_symlink_chain(base: &Path, components: &[&str]) -> Result<(), String> 
 }
 
 fn reject_symlink_path(path: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to write through symlink '{}'",
-                path.display()
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write through symlink '{}'",
+            path.display()
+        ));
     }
     Ok(())
 }

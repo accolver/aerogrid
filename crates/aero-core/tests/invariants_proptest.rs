@@ -247,11 +247,11 @@ fn apply_lifecycle_op(
     }
     match *op {
         Op::DisappearWindow(idx) => {
-            if let Some(wk) = nth_window(world, idx) {
-                if let Some(handle) = world.windows()[wk].platform_handle() {
-                    *last_disappeared_handle = Some(handle);
-                    let _ = world.on_window_disappeared(handle);
-                }
+            if let Some(wk) = nth_window(world, idx)
+                && let Some(handle) = world.windows()[wk].platform_handle()
+            {
+                *last_disappeared_handle = Some(handle);
+                let _ = world.on_window_disappeared(handle);
             }
         }
         Op::TryRestoreCache => {
@@ -271,12 +271,12 @@ fn apply_lifecycle_op(
             world.unlock_and_prune_dead_tombstones(&live);
         }
         Op::RemapHandle(idx) => {
-            if let Some(wk) = nth_window(world, idx) {
-                if let Some(old_h) = world.windows()[wk].platform_handle() {
-                    let new_h = PlatformWindowHandle(*next_handle);
-                    *next_handle += 1;
-                    let _ = world.remap_window_handle(old_h, new_h);
-                }
+            if let Some(wk) = nth_window(world, idx)
+                && let Some(old_h) = world.windows()[wk].platform_handle()
+            {
+                let new_h = PlatformWindowHandle(*next_handle);
+                *next_handle += 1;
+                let _ = world.remap_window_handle(old_h, new_h);
             }
         }
         Op::ToggleInvisibleTombstone(idx) => {
@@ -618,10 +618,10 @@ fn subtree_is_pure_tiles(world: &WorldState, container: aero_core::ContainerKey)
         return false;
     }
     for &ch in c.children() {
-        if let TilingChild::Container(sub) = ch {
-            if !subtree_is_pure_tiles(world, sub) {
-                return false;
-            }
+        if let TilingChild::Container(sub) = ch
+            && !subtree_is_pure_tiles(world, sub)
+        {
+            return false;
         }
     }
     true
@@ -636,10 +636,10 @@ fn collect_inhabited_leaf_virtual_rects(
         match ch {
             TilingChild::Window(wk) => {
                 let w = &world.windows()[wk];
-                if w.is_focusable_inhabited() {
-                    if let Some(r) = w.last_virtual_rect {
-                        out.push(r);
-                    }
+                if w.is_focusable_inhabited()
+                    && let Some(r) = w.last_virtual_rect
+                {
+                    out.push(r);
                 }
             }
             TilingChild::Container(sub) => {

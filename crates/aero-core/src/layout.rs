@@ -238,16 +238,15 @@ impl WorldState {
             for ch in children {
                 match ch {
                     TilingChild::Window(wk) => {
-                        if let Some(w) = self.windows.get_mut(wk) {
-                            if w.is_focusable_inhabited()
-                                && !w.is_user_manipulating
-                                && w.is_fullscreen
-                            {
-                                if Some(wk) == mru_tiling {
-                                    active_fullscreen_tiling = Some(wk);
-                                } else {
-                                    w.is_fullscreen = false;
-                                }
+                        if let Some(w) = self.windows.get_mut(wk)
+                            && w.is_focusable_inhabited()
+                            && !w.is_user_manipulating
+                            && w.is_fullscreen
+                        {
+                            if Some(wk) == mru_tiling {
+                                active_fullscreen_tiling = Some(wk);
+                            } else {
+                                w.is_fullscreen = false;
                             }
                         }
                     }
@@ -488,10 +487,8 @@ impl WorldState {
                         }
                     }
                 }
-                if !virtual_only {
-                    if let Some(output) = out {
-                        output.window_rects.push((wk, physical_rect));
-                    }
+                if !virtual_only && let Some(output) = out {
+                    output.window_rects.push((wk, physical_rect));
                 }
             }
             TilingChild::Container(sub_ck) => {
@@ -655,35 +652,34 @@ impl WorldState {
         let mut snapshots = Vec::new();
         let mut current = TilingChild::Window(win);
         while let Some((parent, _)) = self.nearest_alive_tiling_parent(current) {
-            if let Some(p_node) = self.containers.get(parent) {
-                if p_node.layout == LayoutKind::Tiles && p_node.orientation == orientation {
-                    let virtual_span =
-                        p_node.last_virtual_rect.map_or(0.0, |r| match orientation {
-                            Orientation::Horizontal => f64::from(r.width.max(0)),
-                            Orientation::Vertical => f64::from(r.height.max(0)),
+            if let Some(p_node) = self.containers.get(parent)
+                && p_node.layout == LayoutKind::Tiles
+                && p_node.orientation == orientation
+            {
+                let virtual_span = p_node.last_virtual_rect.map_or(0.0, |r| match orientation {
+                    Orientation::Horizontal => f64::from(r.width.max(0)),
+                    Orientation::Vertical => f64::from(r.height.max(0)),
+                });
+                if virtual_span > 0.0 {
+                    let direct_branch = self.direct_child_under(parent, current);
+                    let child_weights: Vec<(TilingChild, f64)> = p_node
+                        .children
+                        .iter()
+                        .copied()
+                        .filter(|&ch| self.is_child_inhabited(ch))
+                        .map(|ch| (ch, self.tiling_child_weight(ch)))
+                        .collect();
+                    if child_weights.len() > 1
+                        && let Some(dragged_index) = direct_branch
+                            .and_then(|b| child_weights.iter().position(|&(ch, _)| ch == b))
+                    {
+                        snapshots.push(DragResizeSnapshot {
+                            container: parent,
+                            orientation,
+                            virtual_span,
+                            dragged_index,
+                            child_weights,
                         });
-                    if virtual_span > 0.0 {
-                        let direct_branch = self.direct_child_under(parent, current);
-                        let child_weights: Vec<(TilingChild, f64)> = p_node
-                            .children
-                            .iter()
-                            .copied()
-                            .filter(|&ch| self.is_child_inhabited(ch))
-                            .map(|ch| (ch, self.tiling_child_weight(ch)))
-                            .collect();
-                        if child_weights.len() > 1 {
-                            if let Some(dragged_index) = direct_branch
-                                .and_then(|b| child_weights.iter().position(|&(ch, _)| ch == b))
-                            {
-                                snapshots.push(DragResizeSnapshot {
-                                    container: parent,
-                                    orientation,
-                                    virtual_span,
-                                    dragged_index,
-                                    child_weights,
-                                });
-                            }
-                        }
                     }
                 }
             }
@@ -1008,20 +1004,18 @@ impl WorldState {
 
         // Check WM `is_fullscreen` tiling window so moving the cursor never exits fullscreen (`H3`).
         let root = ws_node.root_tiling;
-        if fullscreen_covers_all {
-            if let Some(fs_wk) = self.most_recent_inhabited_tiling_window(root) {
-                if let Some(win) = self.windows.get(fs_wk) {
-                    if win.is_fullscreen {
-                        let fs_rect = win.last_physical_rect.or_else(|| {
-                            self.monitors.get(ws_node.monitor).map(|m| m.info.work_area)
-                        });
-                        if fs_rect.is_some_and(|r| r.contains_point(point)) {
-                            return Some(fs_wk);
-                        }
-                        return None;
-                    }
-                }
+        if fullscreen_covers_all
+            && let Some(fs_wk) = self.most_recent_inhabited_tiling_window(root)
+            && let Some(win) = self.windows.get(fs_wk)
+            && win.is_fullscreen
+        {
+            let fs_rect = win
+                .last_physical_rect
+                .or_else(|| self.monitors.get(ws_node.monitor).map(|m| m.info.work_area));
+            if fs_rect.is_some_and(|r| r.contains_point(point)) {
+                return Some(fs_wk);
             }
+            return None;
         }
 
         self.find_tiling_window_at_point_ex(root, point, false, allow_nearest_fallback)
@@ -1343,10 +1337,10 @@ pub fn apply_water_filling_resize(
         water_fill_shrink(&mut sibling_weights, w_delta, eff_min);
         let mut sib_iter = sibling_weights.into_iter();
         for (i, w) in weights.iter_mut().enumerate() {
-            if i != target_idx {
-                if let Some(new_w) = sib_iter.next() {
-                    *w = sanitize_weight(new_w);
-                }
+            if i != target_idx
+                && let Some(new_w) = sib_iter.next()
+            {
+                *w = sanitize_weight(new_w);
             }
         }
     } else {

@@ -69,10 +69,10 @@ pub fn query_monitors<C: Connection>(
         });
     }
 
-    if !monitors.iter().any(|m| m.is_primary) {
-        if let Some(first) = monitors.first_mut() {
-            first.is_primary = true;
-        }
+    if !monitors.iter().any(|m| m.is_primary)
+        && let Some(first) = monitors.first_mut()
+    {
+        first.is_primary = true;
     }
 
     // Deterministic left-to-right, top-to-bottom ordering matching AeroSpace monitor sorting.

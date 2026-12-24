@@ -1122,12 +1122,11 @@ fn unzip_shell<A, B>(shell: Shell<(A, B)>) -> (Shell<A>, Shell<B>) {
 /// aliases (`move-through` -> `move`, etc.).
 #[must_use]
 pub fn describe_shell_command_str(raw: &str, allow_exec_and_forget: bool) -> String {
-    if allow_exec_and_forget {
-        if let Some(rest) = raw.strip_prefix("exec-and-forget") {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                return format!("exec-and-forget{rest}");
-            }
-        }
+    if allow_exec_and_forget
+        && let Some(rest) = raw.strip_prefix("exec-and-forget")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return format!("exec-and-forget{rest}");
     }
     match lex_and_parse_shell(raw) {
         Ok(ast) => ast.build_description(&|argv| {
@@ -1150,18 +1149,17 @@ pub fn parse_shell_commands_with_description(
     allow_exec_and_forget: bool,
     allow_eval: bool,
 ) -> ParsedCmd<(Shell<CmdArgs>, Shell<String>)> {
-    if allow_exec_and_forget {
-        if let Some(rest) = raw.strip_prefix("exec-and-forget") {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                let desc = format!("exec-and-forget{rest}");
-                return ParsedCmd::Cmd((
-                    Shell::Cmd(CmdArgs::ExecAndForget {
-                        command_line: rest.to_owned(),
-                    }),
-                    Shell::Cmd(desc),
-                ));
-            }
-        }
+    if allow_exec_and_forget
+        && let Some(rest) = raw.strip_prefix("exec-and-forget")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let desc = format!("exec-and-forget{rest}");
+        return ParsedCmd::Cmd((
+            Shell::Cmd(CmdArgs::ExecAndForget {
+                command_line: rest.to_owned(),
+            }),
+            Shell::Cmd(desc),
+        ));
     }
     let shell_words = match lex_and_parse_shell(raw) {
         Ok(ast) => ast,

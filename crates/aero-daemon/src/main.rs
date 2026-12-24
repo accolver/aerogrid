@@ -84,10 +84,10 @@ fn parse_install_bridge_value(val: &str) -> Result<InstallBridgeFlag, String> {
 #[allow(clippy::too_many_lines)]
 fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliFlags, String> {
     let mut flags = DaemonCliFlags::default();
-    if let Ok(env_backend) = std::env::var("AEROGRID_BACKEND") {
-        if !env_backend.is_empty() {
-            flags.backend = parse_backend_value(&env_backend)?;
-        }
+    if let Ok(env_backend) = std::env::var("AEROGRID_BACKEND")
+        && !env_backend.is_empty()
+    {
+        flags.backend = parse_backend_value(&env_backend)?;
     }
 
     let mut idx = 0;
@@ -442,19 +442,19 @@ fn finish_recover_only(flags: &DaemonCliFlags, report: &RecoveryStatusReport) ->
     } else {
         eprintln!("ERROR: {}", report.message);
     }
-    if let Some(ref status_path) = flags.status_file {
-        if let Ok(bytes) = report.to_json_bytes() {
-            #[cfg(unix)]
-            let write_res = aero_ipc::unix_sec::write_private_file_0600_atomic(status_path, &bytes);
-            #[cfg(not(unix))]
-            let write_res = std::fs::write(status_path, &bytes);
-            if let Err(err) = write_res {
-                eprintln!(
-                    "ERROR: failed to write recovery status file '{}': {err}",
-                    status_path.display()
-                );
-                return 2;
-            }
+    if let Some(ref status_path) = flags.status_file
+        && let Ok(bytes) = report.to_json_bytes()
+    {
+        #[cfg(unix)]
+        let write_res = aero_ipc::unix_sec::write_private_file_0600_atomic(status_path, &bytes);
+        #[cfg(not(unix))]
+        let write_res = std::fs::write(status_path, &bytes);
+        if let Err(err) = write_res {
+            eprintln!(
+                "ERROR: failed to write recovery status file '{}': {err}",
+                status_path.display()
+            );
+            return 2;
         }
     }
     u8::try_from(report.exit_code.clamp(0, 255)).unwrap_or(2)

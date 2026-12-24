@@ -149,10 +149,10 @@ pub fn resolve_macos_recovery_launch_with(
     home_dir: Option<&Path>,
     is_regular_file: impl Fn(&Path) -> bool,
 ) -> RecoveryLaunchTarget {
-    if let Some(exe) = canonical_exe_path {
-        if let Some(bundle) = resolve_enclosing_app_bundle_with(exe, &is_regular_file) {
-            return RecoveryLaunchTarget::MacOsAppBundle(bundle);
-        }
+    if let Some(exe) = canonical_exe_path
+        && let Some(bundle) = resolve_enclosing_app_bundle_with(exe, &is_regular_file)
+    {
+        return RecoveryLaunchTarget::MacOsAppBundle(bundle);
     }
 
     let system_app = PathBuf::from("/Applications/AeroGrid.app");

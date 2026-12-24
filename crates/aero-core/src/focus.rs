@@ -144,10 +144,11 @@ impl FloatingFocusProjection {
 
         let mut eff_mru = Vec::with_capacity(eff_children.len());
         for &ch in c_node.mru_order() {
-            if let Some(resolved) = resolve_inhabited_through_must_be_flattened(world, ch) {
-                if eff_children.contains(&resolved) && !eff_mru.contains(&resolved) {
-                    eff_mru.push(resolved);
-                }
+            if let Some(resolved) = resolve_inhabited_through_must_be_flattened(world, ch)
+                && eff_children.contains(&resolved)
+                && !eff_mru.contains(&resolved)
+            {
+                eff_mru.push(resolved);
             }
         }
         for &ch in &eff_children {
@@ -212,10 +213,10 @@ impl FloatingFocusProjection {
             self.raise_window_in_ephemeral_mru(entry.window);
         }
         // 2. Re-raise `workspace.most_recent_focusable_window` along its ancestor chain up to root.
-        if let Some(mru_win) = world.most_recent_focusable_window(ws) {
-            if self.parent_of_window.contains_key(&mru_win) {
-                self.raise_window_in_ephemeral_mru(mru_win);
-            }
+        if let Some(mru_win) = world.most_recent_focusable_window(ws)
+            && self.parent_of_window.contains_key(&mru_win)
+        {
+            self.raise_window_in_ephemeral_mru(mru_win);
         }
     }
 

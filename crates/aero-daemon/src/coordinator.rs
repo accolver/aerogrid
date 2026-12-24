@@ -585,10 +585,10 @@ impl PlanCoordinator {
         for entry in &mut plan.recovery_entries {
             entry.handle = resolve(entry.handle);
         }
-        if let Some(focus) = plan.focus.as_mut() {
-            if let Some(t) = focus.target {
-                focus.target = Some(resolve(t));
-            }
+        if let Some(focus) = plan.focus.as_mut()
+            && let Some(t) = focus.target
+        {
+            focus.target = Some(resolve(t));
         }
         for h in &mut plan.suppress_focus_from_hiding {
             *h = resolve(*h);
@@ -731,12 +731,11 @@ impl PlanCoordinator {
     fn track_minimize(&self, hides: &[aero_platform::WindowHideOp]) {
         if let Ok(mut g) = self.hidden_entries.lock() {
             for op in hides {
-                if op.method == HideMethod::MacMinimizePending
-                    || (op.method == HideMethod::WaylandMinimize && self.kwin_receipts())
+                if (op.method == HideMethod::MacMinimizePending
+                    || (op.method == HideMethod::WaylandMinimize && self.kwin_receipts()))
+                    && let Some(t) = g.get_mut(&op.handle)
                 {
-                    if let Some(t) = g.get_mut(&op.handle) {
-                        t.pending_hide = Some((op.tx_gen, op.topology_epoch));
-                    }
+                    t.pending_hide = Some((op.tx_gen, op.topology_epoch));
                 }
             }
         }

@@ -37,10 +37,10 @@ impl WorldState {
         }
 
         // Pass 2: Top-down opposite-orientation cascade.
-        if self.settings.opposite_orientation {
-            if let Some(root_orient) = self.containers.get(root).map(|c| c.orientation) {
-                self.cascade_opposite_orientations(root, root_orient, true);
-            }
+        if self.settings.opposite_orientation
+            && let Some(root_orient) = self.containers.get(root).map(|c| c.orientation)
+        {
+            self.cascade_opposite_orientations(root, root_orient, true);
         }
 
         if let Some(w) = self.workspaces.get_mut(ws) {
@@ -152,37 +152,35 @@ impl WorldState {
                     .get(sub)
                     .is_some_and(|c| c.children.len() == 1);
 
-            if should_flatten {
-                if let Some(sub_node) = self.containers.remove(sub) {
-                    if let Some(&sole_child) = sub_node.children.first() {
-                        let sub_weight = sanitize_weight(sub_node.weight);
-                        let sub_token = TilingChild::Container(sub);
-                        if let Some(parent_node) = self.containers.get_mut(container) {
-                            if let Some(slot) =
-                                parent_node.children.iter_mut().find(|ch| **ch == sub_token)
-                            {
-                                *slot = sole_child;
-                            }
-                            if let Some(mru_slot) = parent_node
-                                .mru_order
-                                .iter_mut()
-                                .find(|ch| **ch == sub_token)
-                            {
-                                *mru_slot = sole_child;
-                            }
+            if should_flatten
+                && let Some(sub_node) = self.containers.remove(sub)
+                && let Some(&sole_child) = sub_node.children.first()
+            {
+                let sub_weight = sanitize_weight(sub_node.weight);
+                let sub_token = TilingChild::Container(sub);
+                if let Some(parent_node) = self.containers.get_mut(container) {
+                    if let Some(slot) = parent_node.children.iter_mut().find(|ch| **ch == sub_token)
+                    {
+                        *slot = sole_child;
+                    }
+                    if let Some(mru_slot) = parent_node
+                        .mru_order
+                        .iter_mut()
+                        .find(|ch| **ch == sub_token)
+                    {
+                        *mru_slot = sole_child;
+                    }
+                }
+                self.set_tiling_child_weight(sole_child, sub_weight);
+                match sole_child {
+                    TilingChild::Window(wk) => {
+                        if let Some(win) = self.windows.get_mut(wk) {
+                            win.placement = WindowPlacement::Tiling { parent: container };
                         }
-                        self.set_tiling_child_weight(sole_child, sub_weight);
-                        match sole_child {
-                            TilingChild::Window(wk) => {
-                                if let Some(win) = self.windows.get_mut(wk) {
-                                    win.placement = WindowPlacement::Tiling { parent: container };
-                                }
-                            }
-                            TilingChild::Container(grandchild_ck) => {
-                                if let Some(gc) = self.containers.get_mut(grandchild_ck) {
-                                    gc.parent = ContainerParent::Container(container);
-                                }
-                            }
+                    }
+                    TilingChild::Container(grandchild_ck) => {
+                        if let Some(gc) = self.containers.get_mut(grandchild_ck) {
+                            gc.parent = ContainerParent::Container(container);
                         }
                     }
                 }
@@ -273,10 +271,10 @@ impl WorldState {
             if let Some(c) = self.containers.get_mut(effective) {
                 c.orientation = target;
             }
-            if let Some(ws) = self.container_workspace(effective) {
-                if let Some(w) = self.workspaces.get_mut(ws) {
-                    w.layout_dirty = true;
-                }
+            if let Some(ws) = self.container_workspace(effective)
+                && let Some(w) = self.workspaces.get_mut(ws)
+            {
+                w.layout_dirty = true;
             }
             return;
         }

@@ -308,20 +308,19 @@ pub fn classify_wayland_window_full(
 
     // KDE Plasma 6 activity scoping (`v0.5.0 H10`): empty `activities` means ALL activities!
     // Only ignore when `activities` is explicitly non-empty and excludes `current_activity`.
-    if snapshot.compositor == WaylandCompositor::KdeKwin && !snapshot.activities.is_empty() {
-        if let Some(cur) = snapshot
+    if snapshot.compositor == WaylandCompositor::KdeKwin
+        && !snapshot.activities.is_empty()
+        && let Some(cur) = snapshot
             .current_activity
             .as_deref()
             .filter(|s| !s.is_empty())
-        {
-            if !snapshot.activities.iter().any(|a| a == cur) {
-                return WaylandWindowClassification {
-                    base_decision: WindowDecision::Ignore,
-                    is_fullscreen: false,
-                    canonical_app_id,
-                };
-            }
-        }
+        && !snapshot.activities.iter().any(|a| a == cur)
+    {
+        return WaylandWindowClassification {
+            base_decision: WindowDecision::Ignore,
+            is_fullscreen: false,
+            canonical_app_id,
+        };
     }
 
     // Plasma shell & KRunner overlays that occasionally report `normalWindow` or `Other`.

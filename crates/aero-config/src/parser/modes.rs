@@ -413,12 +413,10 @@ fn apply_steps_4_and_5(
         // Only resolve Step-2 verbatim unbinds into key-ID collision checks when [key-mapping]
         // did NOT change in this layer (avoids false positives when switching `mod = 'super'`
         // after unbinding `cmd-h` and rebinding `mod-h`).
-        if !keymap_changed {
-            if let Some(raw_set) = verbatim_set {
-                for raw in raw_set {
-                    if let Ok(key_id) = resolve_native_key_id(key_mapping, profile, raw) {
-                        step4_unbound_ids.insert(key_id);
-                    }
+        if !keymap_changed && let Some(raw_set) = verbatim_set {
+            for raw in raw_set {
+                if let Ok(key_id) = resolve_native_key_id(key_mapping, profile, raw) {
+                    step4_unbound_ids.insert(key_id);
                 }
             }
         }

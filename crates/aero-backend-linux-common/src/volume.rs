@@ -232,11 +232,11 @@ pub fn parse_wpctl_get_volume(stdout: &str) -> Option<(u8, bool)> {
 #[must_use]
 pub fn parse_pactl_volume_percent(stdout: &str) -> Option<u8> {
     for tok in stdout.split_whitespace() {
-        if let Some(num) = tok.strip_suffix('%') {
-            if let Ok(parsed) = num.parse::<u32>() {
-                let clamped = parsed.min(100);
-                return u8::try_from(clamped).ok();
-            }
+        if let Some(num) = tok.strip_suffix('%')
+            && let Ok(parsed) = num.parse::<u32>()
+        {
+            let clamped = parsed.min(100);
+            return u8::try_from(clamped).ok();
         }
     }
     None
@@ -668,12 +668,11 @@ impl LinuxAuxWorker {
             .ok()
             .and_then(|mut rx| rx.take())
             .is_none_or(|rx| rx.recv_timeout(Duration::from_millis(500)).is_ok());
-        if exited_in_time {
-            if let Ok(mut join) = self.handle.lock() {
-                if let Some(h) = join.take() {
-                    let _ = h.join();
-                }
-            }
+        if exited_in_time
+            && let Ok(mut join) = self.handle.lock()
+            && let Some(h) = join.take()
+        {
+            let _ = h.join();
         }
     }
 }

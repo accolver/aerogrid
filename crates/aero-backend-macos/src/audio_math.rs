@@ -193,10 +193,10 @@ pub(crate) fn tray_label(
         parts.push("(off)".to_owned());
     } else if state.read_only {
         parts.push("(ro)".to_owned());
-    } else if let Some(ref mode) = state.active_mode {
-        if mode != "main" {
-            parts.push(format!("[{mode}]"));
-        }
+    } else if let Some(ref mode) = state.active_mode
+        && mode != "main"
+    {
+        parts.push(format!("[{mode}]"));
     }
     if secure_input_active || state.wal_warning.is_some() {
         parts.push("!".to_owned());

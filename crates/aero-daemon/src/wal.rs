@@ -699,10 +699,10 @@ impl WalWriter for DiskWalWriter {
 }
 
 fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    if let Some(grandparent) = dir.parent() {
-        if !grandparent.as_os_str().is_empty() {
-            fs::create_dir_all(grandparent)?;
-        }
+    if let Some(grandparent) = dir.parent()
+        && !grandparent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(grandparent)?;
     }
     #[cfg(unix)]
     let builder = {

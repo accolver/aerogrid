@@ -633,15 +633,15 @@ fn reconcile_config_watcher(
                 watcher_epoch: epoch,
             });
         });
-        if res.is_ok() {
-            if let Some(want_hash) = expected_hash {
-                let changed_during_arm = std::fs::read(&path)
-                    .is_ok_and(|bytes| *blake3::hash(&bytes).as_bytes() != want_hash);
-                if changed_during_arm {
-                    let _ = tx_race.try_send(ActorMsg::WatcherReloadTrigger {
-                        watcher_epoch: epoch,
-                    });
-                }
+        if res.is_ok()
+            && let Some(want_hash) = expected_hash
+        {
+            let changed_during_arm = std::fs::read(&path)
+                .is_ok_and(|bytes| *blake3::hash(&bytes).as_bytes() != want_hash);
+            if changed_during_arm {
+                let _ = tx_race.try_send(ActorMsg::WatcherReloadTrigger {
+                    watcher_epoch: epoch,
+                });
             }
         }
         let _ = tx_ready.blocking_send(ActorMsg::WatcherReady {
@@ -945,10 +945,10 @@ impl HeadlessMockBackend {
     }
 
     fn emit(&self, event: PlatformEvent) {
-        if let Ok(guard) = self.feedback.lock() {
-            if let Some(handle) = guard.as_ref() {
-                handle.try_send_platform_event(event);
-            }
+        if let Ok(guard) = self.feedback.lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.try_send_platform_event(event);
         }
     }
 }
@@ -1283,12 +1283,12 @@ impl FifoPlatformEventSink {
                             *drainer_active = true;
                             spawn_drainer = Some((handle.clone(), rt_handle.clone()));
                         }
-                    } else if let Err(unsent) = handle.try_send_platform_event_or_return(ev) {
-                        if !Self::is_coalescable_noise(&unsent) {
-                            overflow.push_back(unsent);
-                            *drainer_active = true;
-                            spawn_drainer = Some((handle.clone(), rt_handle.clone()));
-                        }
+                    } else if let Err(unsent) = handle.try_send_platform_event_or_return(ev)
+                        && !Self::is_coalescable_noise(&unsent)
+                    {
+                        overflow.push_back(unsent);
+                        *drainer_active = true;
+                        spawn_drainer = Some((handle.clone(), rt_handle.clone()));
                     }
                 }
             }

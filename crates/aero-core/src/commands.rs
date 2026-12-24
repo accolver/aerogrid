@@ -254,14 +254,11 @@ impl WorldState {
 
         // Honor immediately chained `close; focus <dir>` from the closed window's origin BEFORE
         // consulting the MRU-repaired `global_focus.window` (TDD.md §3.1).
-        if let Some(closed) = self.last_closed_origin {
-            if closed.workspace == ws {
-                if let Some(found) =
-                    self.focus_from_closed_origin(closed, dir, options.ignore_floating)
-                {
-                    return Ok(self.focus_window(found, false));
-                }
-            }
+        if let Some(closed) = self.last_closed_origin
+            && closed.workspace == ws
+            && let Some(found) = self.focus_from_closed_origin(closed, dir, options.ignore_floating)
+        {
+            return Ok(self.focus_window(found, false));
         }
 
         let proj = FloatingFocusProjection::build(self, ws, options.ignore_floating);
@@ -273,10 +270,8 @@ impl WorldState {
                 if let Some(next) = p.find_directional_neighbor(origin_win, dir, wrap_ws_directly) {
                     return Ok(self.focus_window(next, false));
                 }
-            } else if wrap_ws_directly {
-                if let Some(next) = p.wrap_around_workspace(dir) {
-                    return Ok(self.focus_window(next, false));
-                }
+            } else if wrap_ws_directly && let Some(next) = p.wrap_around_workspace(dir) {
+                return Ok(self.focus_window(next, false));
             }
         }
 
@@ -340,34 +335,30 @@ impl WorldState {
         ignore_floating: bool,
     ) -> Option<WindowKey> {
         // First try structural lookup from the closed tiling slot's parent container.
-        if let Some(raw_parent) = closed.parent_container {
-            if let Some(parent) = self.resolve_alive_container(raw_parent) {
-                if let Some(p_node) = self.containers.get(parent) {
-                    if p_node.orientation == dir.orientation() {
-                        let candidate = if dir.is_positive() {
-                            ((closed.child_index + 1)..p_node.children.len())
-                                .find(|&i| self.is_child_inhabited(p_node.children[i]))
-                                .or_else(|| {
-                                    (closed.child_index..p_node.children.len())
-                                        .find(|&i| self.is_child_inhabited(p_node.children[i]))
-                                })
-                        } else {
-                            (0..closed.child_index.min(p_node.children.len()))
-                                .rev()
-                                .find(|&i| self.is_child_inhabited(p_node.children[i]))
-                        };
-                        if let Some(idx) = candidate {
-                            let child = p_node.children[idx];
-                            if let Some(resolved) = self.resolved_through_must_be_flattened(child) {
-                                return match resolved {
-                                    TilingChild::Window(wk) => Some(wk),
-                                    TilingChild::Container(ck) => {
-                                        self.most_recent_inhabited_tiling_window(ck)
-                                    }
-                                };
-                            }
-                        }
-                    }
+        if let Some(raw_parent) = closed.parent_container
+            && let Some(parent) = self.resolve_alive_container(raw_parent)
+            && let Some(p_node) = self.containers.get(parent)
+            && p_node.orientation == dir.orientation()
+        {
+            let candidate = if dir.is_positive() {
+                ((closed.child_index + 1)..p_node.children.len())
+                    .find(|&i| self.is_child_inhabited(p_node.children[i]))
+                    .or_else(|| {
+                        (closed.child_index..p_node.children.len())
+                            .find(|&i| self.is_child_inhabited(p_node.children[i]))
+                    })
+            } else {
+                (0..closed.child_index.min(p_node.children.len()))
+                    .rev()
+                    .find(|&i| self.is_child_inhabited(p_node.children[i]))
+            };
+            if let Some(idx) = candidate {
+                let child = p_node.children[idx];
+                if let Some(resolved) = self.resolved_through_must_be_flattened(child) {
+                    return match resolved {
+                        TilingChild::Window(wk) => Some(wk),
+                        TilingChild::Container(ck) => self.most_recent_inhabited_tiling_window(ck),
+                    };
                 }
             }
         }
@@ -1159,10 +1150,10 @@ impl WorldState {
                 self.reset_closed_windows_cache();
                 self.clear_last_closed_origin();
                 self.apply_container_layout_target(parent, target);
-                if let LayoutSubject::TilingContainer { win: Some(win), .. } = subject {
-                    if self.global_focus.window == Some(win) {
-                        self.promote_window_mru(win);
-                    }
+                if let LayoutSubject::TilingContainer { win: Some(win), .. } = subject
+                    && self.global_focus.window == Some(win)
+                {
+                    self.promote_window_mru(win);
                 }
             }
         }
@@ -1523,10 +1514,10 @@ impl WorldState {
                         TilingChild::Window(wk) if children_affected => {
                             if let Some(win) = self.windows.get(wk) {
                                 let fs_affected = outer && !win.no_outer_gaps_in_fullscreen;
-                                if !win.is_fullscreen || fs_affected {
-                                    if let Some(h) = win.platform_handle() {
-                                        out.push(h);
-                                    }
+                                if (!win.is_fullscreen || fs_affected)
+                                    && let Some(h) = win.platform_handle()
+                                {
+                                    out.push(h);
                                 }
                             }
                         }
@@ -1772,13 +1763,13 @@ impl WorldState {
             self.reparent_workspace(ws, dst_mon);
             if was_focused_ws || dst_mon == focused_mon {
                 let _ = self.focus_workspace(ws);
-            } else if let Some(m) = self.monitors.get_mut(dst_mon) {
-                if m.visible_workspace != ws {
-                    m.prev_visible_workspace = Some(m.visible_workspace);
-                    m.visible_workspace = ws;
-                    m.workspace_mru.retain(|&w| w != ws);
-                    m.workspace_mru.insert(0, ws);
-                }
+            } else if let Some(m) = self.monitors.get_mut(dst_mon)
+                && m.visible_workspace != ws
+            {
+                m.prev_visible_workspace = Some(m.visible_workspace);
+                m.visible_workspace = ws;
+                m.workspace_mru.retain(|&w| w != ws);
+                m.workspace_mru.insert(0, ws);
             }
             self.gc_and_sync_workspaces();
         }

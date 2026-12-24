@@ -317,15 +317,15 @@ fn validate_shell_regexes(
             }
             _ => None,
         };
-        if let Some(rhs) = maybe_regex {
-            if let Err(err) = compile_case_insensitive_regex(rhs) {
-                ctx.sink.error(
-                    backtrace,
-                    ctx.lines.span_for_range(span.cloned()),
-                    ctx.profile,
-                    format!("Invalid regex '{rhs}': {err}"),
-                );
-            }
+        if let Some(rhs) = maybe_regex
+            && let Err(err) = compile_case_insensitive_regex(rhs)
+        {
+            ctx.sink.error(
+                backtrace,
+                ctx.lines.span_for_range(span.cloned()),
+                ctx.profile,
+                format!("Invalid regex '{rhs}': {err}"),
+            );
         }
     }
 }
@@ -457,10 +457,10 @@ pub(super) fn parse_deprecated_after_login_command(
     backtrace: &str,
     ctx: &mut FieldParseCtx<'_>,
 ) {
-    if let Some(arr) = node.as_array() {
-        if arr.is_empty() {
-            return;
-        }
+    if let Some(arr) = node.as_array()
+        && arr.is_empty()
+    {
+        return;
     }
     ctx.sink.error(
         backtrace,
@@ -719,16 +719,16 @@ fn unwrap_single_key_table<'a>(
         return None;
     }
     let (actual_key, key_span, val) = entries.remove(0);
-    if let Some(exp) = expected_key {
-        if actual_key != exp {
-            ctx.sink.error(
-                backtrace,
-                ctx.lines.span_for_range(node.span()),
-                ctx.profile,
-                single_err,
-            );
-            return None;
-        }
+    if let Some(exp) = expected_key
+        && actual_key != exp
+    {
+        ctx.sink.error(
+            backtrace,
+            ctx.lines.span_for_range(node.span()),
+            ctx.profile,
+            single_err,
+        );
+        return None;
     }
     Some((actual_key, key_span, val))
 }
@@ -817,16 +817,16 @@ fn parse_and_validate_monitor_desc(
 ) -> Option<MonitorDescription> {
     match parse_monitor_description(raw) {
         Ok(desc) => {
-            if let MonitorDescription::Pattern(ref pat) = desc {
-                if let Err(err) = compile_case_insensitive_regex(pat) {
-                    ctx.sink.error(
-                        backtrace,
-                        ctx.lines.span_for_range(span),
-                        ctx.profile,
-                        format!("Invalid regex '{pat}': {err}"),
-                    );
-                    return None;
-                }
+            if let MonitorDescription::Pattern(ref pat) = desc
+                && let Err(err) = compile_case_insensitive_regex(pat)
+            {
+                ctx.sink.error(
+                    backtrace,
+                    ctx.lines.span_for_range(span),
+                    ctx.profile,
+                    format!("Invalid regex '{pat}': {err}"),
+                );
+                return None;
             }
             Some(desc)
         }

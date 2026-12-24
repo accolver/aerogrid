@@ -83,11 +83,11 @@ pub fn build_core_settings(config: &SynthesizedConfig, monitors: &[MonitorInfo])
     let mut force_assigned = BTreeMap::new();
     for (ws_name, descs) in &config.workspace_to_monitor_force_assignment {
         for desc in descs {
-            if let Some(matched) = resolve_monitor_description(desc, monitors) {
-                if let Some(idx) = monitors.iter().position(|m| m.id == matched.id) {
-                    force_assigned.insert(ws_name.clone(), idx);
-                    break;
-                }
+            if let Some(matched) = resolve_monitor_description(desc, monitors)
+                && let Some(idx) = monitors.iter().position(|m| m.id == matched.id)
+            {
+                force_assigned.insert(ws_name.clone(), idx);
+                break;
             }
         }
     }
@@ -446,15 +446,15 @@ fn window_matches_filters(
     pointer: Option<Point>,
 ) -> bool {
     let win = &world.windows()[wk];
-    if let Some(want_pid) = pid {
-        if i32::try_from(win.pid).ok() != Some(want_pid) {
-            return false;
-        }
+    if let Some(want_pid) = pid
+        && i32::try_from(win.pid).ok() != Some(want_pid)
+    {
+        return false;
     }
-    if let Some(want_app) = app_bundle_id {
-        if win.app_id != want_app {
-            return false;
-        }
+    if let Some(want_app) = app_bundle_id
+        && win.app_id != want_app
+    {
+        return false;
     }
     let win_ws = world.window_workspace(wk);
     if !workspaces.is_empty() {
@@ -505,15 +505,15 @@ pub fn run_list_workspaces(
         {
             continue;
         }
-        if let Some(want_vis) = visible {
-            if ctx.world.is_workspace_visible(ws) != want_vis {
-                continue;
-            }
+        if let Some(want_vis) = visible
+            && ctx.world.is_workspace_visible(ws) != want_vis
+        {
+            continue;
         }
-        if let Some(want_empty) = empty {
-            if ctx.world.is_workspace_effectively_empty(ws) != want_empty {
-                continue;
-            }
+        if let Some(want_empty) = empty
+            && ctx.world.is_workspace_effectively_empty(ws) != want_empty
+        {
+            continue;
         }
         rows.push(ws);
     }
@@ -553,10 +553,10 @@ pub fn run_list_monitors(
     let mouse_mk = pointer.and_then(|pt| monitor_at_point(ctx.world, pt));
     let mut rows: Vec<MonitorKey> = Vec::new();
     for &mk in ctx.world.monitor_order() {
-        if let Some(want_focused) = focused {
-            if (mk == focused_mk) != want_focused {
-                continue;
-            }
+        if let Some(want_focused) = focused
+            && (mk == focused_mk) != want_focused
+        {
+            continue;
         }
         if let Some(want_mouse) = mouse {
             let is_mouse = mouse_mk.unwrap_or(focused_mk) == mk;
@@ -1009,10 +1009,10 @@ fn legacy_matcher_matches(
     let Some(win) = ctx.world.windows().get(wk) else {
         return false;
     };
-    if let Some(ref want_app) = legacy.app_id {
-        if &win.app_id != want_app {
-            return false;
-        }
+    if let Some(ref want_app) = legacy.app_id
+        && &win.app_id != want_app
+    {
+        return false;
     }
     if let Some(ref want_ws) = legacy.workspace {
         let cur_ws = ctx
@@ -1023,10 +1023,10 @@ fn legacy_matcher_matches(
             return false;
         }
     }
-    if let Some(want_startup) = legacy.during_aerospace_startup {
-        if ctx.during_startup != want_startup {
-            return false;
-        }
+    if let Some(want_startup) = legacy.during_aerospace_startup
+        && ctx.during_startup != want_startup
+    {
+        return false;
     }
     if let Some(ref pat) = legacy.app_name_regex_substring {
         let Ok(re) = compile_case_insensitive_regex(pat) else {

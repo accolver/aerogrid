@@ -318,10 +318,11 @@ pub fn fetch_server_timestamp(
     conn.flush()?;
     let deadline = Instant::now() + Duration::from_secs(2);
     while let Some((ev, _seq)) = poll_event_with_seq_before_deadline(conn, deadline)? {
-        if let Event::PropertyNotify(pn) = ev {
-            if pn.window == wm_check_win && pn.atom == atoms._AERO_TIMESTAMP {
-                return Ok(pn.time);
-            }
+        if let Event::PropertyNotify(pn) = ev
+            && pn.window == wm_check_win
+            && pn.atom == atoms._AERO_TIMESTAMP
+        {
+            return Ok(pn.time);
         }
     }
     Err(X11Error::TimestampTimeout)
@@ -345,21 +346,19 @@ fn read_running_wm_name<C: Connection>(
         root,
         atoms._NET_SUPPORTING_WM_CHECK,
         AtomEnum::WINDOW.into(),
-    ) {
-        if check_win != x11rb::NONE {
-            let verified = read_u32_prop(
-                conn,
-                check_win,
-                atoms._NET_SUPPORTING_WM_CHECK,
-                AtomEnum::WINDOW.into(),
-            ) == Some(check_win);
-            if verified {
-                if let Some(check_name) = read_window_name(conn, check_win, atoms) {
-                    if is_protected_desktop_wm(&check_name) || owner_name.is_empty() {
-                        return check_name;
-                    }
-                }
-            }
+    ) && check_win != x11rb::NONE
+    {
+        let verified = read_u32_prop(
+            conn,
+            check_win,
+            atoms._NET_SUPPORTING_WM_CHECK,
+            AtomEnum::WINDOW.into(),
+        ) == Some(check_win);
+        if verified
+            && let Some(check_name) = read_window_name(conn, check_win, atoms)
+            && (is_protected_desktop_wm(&check_name) || owner_name.is_empty())
+        {
+            return check_name;
         }
     }
     owner_name
@@ -488,10 +487,9 @@ pub fn read_window_name<C: Connection>(conn: &C, win: Window, atoms: &X11Atoms) 
         )
         .ok()
         .and_then(|c| c.reply().ok())
+        && !reply.value.is_empty()
     {
-        if !reply.value.is_empty() {
-            return Some(String::from_utf8_lossy(&reply.value).into_owned());
-        }
+        return Some(String::from_utf8_lossy(&reply.value).into_owned());
     }
     let reply = conn
         .get_property(false, win, atoms.WM_NAME, AtomEnum::ANY, 0, PROP_MAX_LEN)

@@ -1156,12 +1156,12 @@ fn validate_xdg_desktop_entry(content: &str) -> Vec<String> {
         None => errors.push("missing required key 'TryExec=aerogrid-daemon'".to_owned()),
     }
     for list_key in ["DesktopNames", "Keywords"] {
-        if let Some(val) = keys.get(list_key) {
-            if !val.ends_with(';') || val.len() <= 1 || val.starts_with(';') || val.contains(";;") {
-                errors.push(format!(
+        if let Some(val) = keys.get(list_key)
+            && (!val.ends_with(';') || val.len() <= 1 || val.starts_with(';') || val.contains(";;"))
+        {
+            errors.push(format!(
                     "XDG list key '{list_key}' must contain non-empty ';'-terminated segments (got '{val}')"
                 ));
-            }
         }
     }
     if keys.contains_key("Encoding") {
@@ -1325,10 +1325,10 @@ fn has_preceding_safety_comment(
         }
 
         if let Some(comment_body) = trimmed.strip_prefix("//") {
-            if let Some((_, rest)) = comment_body.split_once("SAFETY:") {
-                if !rest.trim().is_empty() {
-                    return true;
-                }
+            if let Some((_, rest)) = comment_body.split_once("SAFETY:")
+                && !rest.trim().is_empty()
+            {
+                return true;
             }
             continue;
         }

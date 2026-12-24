@@ -217,7 +217,7 @@ fn outset_axis(origin: i32, extent: i32, delta: i32) -> (i32, i32) {
         let shrunk_orig = orig - delta_i64;
         let shrunk_end = end + delta_i64;
         if shrunk_orig >= shrunk_end {
-            (((orig + end) / 2).clamp(min_i32, max_i32), 0)
+            (i64::midpoint(orig, end).clamp(min_i32, max_i32), 0)
         } else {
             (
                 shrunk_orig.clamp(min_i32, max_i32),

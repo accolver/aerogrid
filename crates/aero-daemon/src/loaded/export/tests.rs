@@ -746,15 +746,14 @@ impl aero_platform::PlatformBackend for HookedGnomeBackend {
         let accepted = self
             .inner
             .dispatch_gnome_show(epoch, plan_id, ops, restore_only, admit);
-        if accepted {
-            if let Some(hook) = self
+        if accepted
+            && let Some(hook) = self
                 .after_show_admit
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.take())
-            {
-                hook();
-            }
+        {
+            hook();
         }
         accepted
     }
@@ -778,15 +777,14 @@ impl aero_platform::PlatformBackend for HookedGnomeBackend {
         let accepted = self
             .inner
             .dispatch_gnome_hide(epoch, plan_id, hides, focus, admit);
-        if accepted {
-            if let Some(hook) = self
+        if accepted
+            && let Some(hook) = self
                 .after_hide_admit
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.take())
-            {
-                hook();
-            }
+        {
+            hook();
         }
         accepted
     }

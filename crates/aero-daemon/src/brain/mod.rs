@@ -1854,32 +1854,30 @@ impl DaemonBrain {
             self.emit_layout_plan();
             self.publish_state_diff_events();
         }
-        if let Some(deadline) = self.unlock_prune_deadline {
-            if self.now >= deadline {
-                self.unlock_prune_deadline = None;
-                let live: BTreeSet<PlatformWindowHandle> = self
-                    .world
-                    .windows()
-                    .values()
-                    .filter_map(aero_core::WindowNode::platform_handle)
-                    .collect();
-                self.world.unlock_and_prune_dead_tombstones(&live);
-                self.lock_frozen_handles.clear();
-                self.resume_after_refresh();
-                self.sync_ewmh_desktops();
-            }
+        if let Some(deadline) = self.unlock_prune_deadline
+            && self.now >= deadline
+        {
+            self.unlock_prune_deadline = None;
+            let live: BTreeSet<PlatformWindowHandle> = self
+                .world
+                .windows()
+                .values()
+                .filter_map(aero_core::WindowNode::platform_handle)
+                .collect();
+            self.world.unlock_and_prune_dead_tombstones(&live);
+            self.lock_frozen_handles.clear();
+            self.resume_after_refresh();
+            self.sync_ewmh_desktops();
         }
 
         // 3. Focus Echo FSM post-settle reconciliation check (compare against real native focus!).
-        if self.focus_fsm.poll_reconcile_check(self.now) {
-            if let Some(wk) = self.world.global_focus().window {
-                if let Some(handle) = self.world.windows()[wk].platform_handle() {
-                    if self.last_observed_native_focus != Some(handle) {
-                        self.last_dispatched_focus = None;
-                        self.emit_layout_plan_inner(false);
-                    }
-                }
-            }
+        if self.focus_fsm.poll_reconcile_check(self.now)
+            && let Some(wk) = self.world.global_focus().window
+            && let Some(handle) = self.world.windows()[wk].platform_handle()
+            && self.last_observed_native_focus != Some(handle)
+        {
+            self.last_dispatched_focus = None;
+            self.emit_layout_plan_inner(false);
         }
 
         if self.experimental_minimize {
@@ -1911,14 +1909,14 @@ impl DaemonBrain {
         }
 
         for handle in geo_effects.settled_to_idle {
-            if let Some(wk) = self.world.window_by_handle(handle) {
-                if matches!(
+            if let Some(wk) = self.world.window_by_handle(handle)
+                && matches!(
                     self.world.windows()[wk].manageability,
                     Manageability::Clamped { .. }
-                ) {
-                    self.world
-                        .set_window_manageability(wk, Manageability::Managed);
-                }
+                )
+            {
+                self.world
+                    .set_window_manageability(wk, Manageability::Managed);
             }
         }
         if !geo_effects.retry_handles.is_empty() {
@@ -3628,10 +3626,10 @@ impl DaemonBrain {
         if self.lock_frozen_handles.remove(&old_handle) {
             self.lock_frozen_handles.insert(new_handle);
         }
-        if let Some(drag) = self.active_user_drag.as_mut() {
-            if drag.handle == old_handle {
-                drag.handle = new_handle;
-            }
+        if let Some(drag) = self.active_user_drag.as_mut()
+            && drag.handle == old_handle
+        {
+            drag.handle = new_handle;
         }
         if let Some(rpc) = self.active_tx.as_mut().and_then(|tx| tx.suspended.as_mut()) {
             match &mut rpc.kind {
@@ -4058,20 +4056,18 @@ impl DaemonBrain {
     }
 
     fn flush_mac_frame(&mut self) {
-        if let Some(m) = &mut self.mac_move {
-            if let Some((frame, at)) = m.frame.take() {
-                if self.world.window_by_handle(m.handle) == Some(m.window)
-                    && m.generation == self.tx_gen
-                {
-                    self.bg_geometry.entry(m.handle).or_insert(GeometrySample {
-                        rect: frame,
-                        down: false,
-                        at,
-                        generation: m.generation,
-                        before_mac_show: false,
-                    });
-                }
-            }
+        if let Some(m) = &mut self.mac_move
+            && let Some((frame, at)) = m.frame.take()
+            && self.world.window_by_handle(m.handle) == Some(m.window)
+            && m.generation == self.tx_gen
+        {
+            self.bg_geometry.entry(m.handle).or_insert(GeometrySample {
+                rect: frame,
+                down: false,
+                at,
+                generation: m.generation,
+                before_mac_show: false,
+            });
         }
     }
 
@@ -4173,33 +4169,32 @@ impl DaemonBrain {
                 .global_focus()
                 .window
                 .and_then(|wk| self.world.windows()[wk].platform_handle());
-            if let Some(fh) = focused_handle {
-                if self.bg_geometry.get(&fh).is_some_and(|sample| {
+            if let Some(fh) = focused_handle
+                && self.bg_geometry.get(&fh).is_some_and(|sample| {
                     sample.down
                         && sample.at <= at
                         && self
                             .last_left_mouse_down_at
                             .is_none_or(|press| sample.at >= press)
                         && !self.ignore_queued_mac_geometry(fh, sample.before_mac_show, true)
-                }) {
-                    if let Some(sample) = self.bg_geometry.remove(&fh) {
-                        self.advance_now(sample.at);
-                        let tol = self.tolerance_for_handle(Some(fh));
-                        let baseline = self.geometry_fsm.clamped_observed_rect(fh);
-                        if matches!(
-                            self.geometry_fsm.on_geometry_observed(
-                                fh,
-                                sample.rect,
-                                true,
-                                true,
-                                tol,
-                                sample.at
-                            ),
-                            GeometryObservationAction::EnterUserDrag
-                        ) {
-                            self.begin_user_drag_tracking(fh, Some(sample.rect), baseline);
-                        }
-                    }
+                })
+                && let Some(sample) = self.bg_geometry.remove(&fh)
+            {
+                self.advance_now(sample.at);
+                let tol = self.tolerance_for_handle(Some(fh));
+                let baseline = self.geometry_fsm.clamped_observed_rect(fh);
+                if matches!(
+                    self.geometry_fsm.on_geometry_observed(
+                        fh,
+                        sample.rect,
+                        true,
+                        true,
+                        tol,
+                        sample.at
+                    ),
+                    GeometryObservationAction::EnterUserDrag
+                ) {
+                    self.begin_user_drag_tracking(fh, Some(sample.rect), baseline);
                 }
             }
         }
@@ -4221,13 +4216,12 @@ impl DaemonBrain {
             {
                 self.bg_geometry.remove(&drag_handle);
                 self.advance_now(sample.at);
-                if let Some(drag) = self.active_user_drag.as_mut() {
-                    if self
+                if let Some(drag) = self.active_user_drag.as_mut()
+                    && self
                         .last_left_mouse_down_at
                         .is_none_or(|press| sample.at >= press)
-                    {
-                        drag.last_observed_rect = sample.rect;
-                    }
+                {
+                    drag.last_observed_rect = sample.rect;
                 }
             }
             let final_rect = self
@@ -4301,16 +4295,17 @@ impl DaemonBrain {
                 }
             }
             TrayAction::SwitchWorkspace(name) => {
-                if self.enabled && !self.read_only_daemon {
-                    if let Ok(ws_name) = LogicalWorkspaceName::parse(&name) {
-                        self.enqueue_internal_cmd(CmdArgs::Workspace {
-                            target: aero_cli_args::WorkspaceTarget::Direct(ws_name),
-                            auto_back_and_forth: false,
-                            fail_if_noop: false,
-                            wrap_around: false,
-                            explicit_stdin: None,
-                        });
-                    }
+                if self.enabled
+                    && !self.read_only_daemon
+                    && let Ok(ws_name) = LogicalWorkspaceName::parse(&name)
+                {
+                    self.enqueue_internal_cmd(CmdArgs::Workspace {
+                        target: aero_cli_args::WorkspaceTarget::Direct(ws_name),
+                        auto_back_and_forth: false,
+                        fail_if_noop: false,
+                        wrap_around: false,
+                        explicit_stdin: None,
+                    });
                 }
             }
             TrayAction::RecoverWindows => {
@@ -4785,13 +4780,12 @@ impl DaemonBrain {
     // A refused move may have left a visible window. Stop carrying this
     // attempt without releasing ownership or retrying it.
     fn park_unconfirmed(&mut self, handle: PlatformWindowHandle, tx_gen: u64) {
-        if let Some(park) = self.mac_parks.get_mut(&handle) {
-            if park.awaits_result(tx_gen, self.topology_epoch)
-                && park.op.method == HideMethod::CornerPark
-                && park.op.resize_park.is_none()
-            {
-                park.state = MacHideState::Settled;
-            }
+        if let Some(park) = self.mac_parks.get_mut(&handle)
+            && park.awaits_result(tx_gen, self.topology_epoch)
+            && park.op.method == HideMethod::CornerPark
+            && park.op.resize_park.is_none()
+        {
+            park.state = MacHideState::Settled;
         }
     }
 
@@ -4873,19 +4867,19 @@ impl DaemonBrain {
         }
         match self.geometry_fsm.on_apply_outcome(other, tol, self.now) {
             GeometryOutcomeAction::EnteredClamped { min_size } => {
-                if let Some(h) = outcome_handle(other) {
-                    if let Some(wk) = self.world.window_by_handle(h) {
-                        self.world
-                            .set_window_manageability(wk, Manageability::Clamped { min_size });
-                    }
+                if let Some(h) = outcome_handle(other)
+                    && let Some(wk) = self.world.window_by_handle(h)
+                {
+                    self.world
+                        .set_window_manageability(wk, Manageability::Clamped { min_size });
                 }
             }
             GeometryOutcomeAction::ClearedClamped => {
-                if let Some(h) = outcome_handle(other) {
-                    if let Some(wk) = self.world.window_by_handle(h) {
-                        self.world
-                            .set_window_manageability(wk, Manageability::Managed);
-                    }
+                if let Some(h) = outcome_handle(other)
+                    && let Some(wk) = self.world.window_by_handle(h)
+                {
+                    self.world
+                        .set_window_manageability(wk, Manageability::Managed);
                 }
             }
             GeometryOutcomeAction::NeedsRetry => {
@@ -5003,10 +4997,10 @@ impl DaemonBrain {
                 at,
             ) {
                 GeometryObservationAction::Absorb => {
-                    if let Some(drag) = self.active_user_drag.as_mut() {
-                        if drag.handle == handle {
-                            drag.last_observed_rect = rect;
-                        }
+                    if let Some(drag) = self.active_user_drag.as_mut()
+                        && drag.handle == handle
+                    {
+                        drag.last_observed_rect = rect;
                     }
                 }
                 GeometryObservationAction::EnterUserDrag => {
@@ -5413,12 +5407,11 @@ impl DaemonBrain {
     fn drive_lane2(&mut self) {
         loop {
             if self.active_tx.is_none() {
-                if self.lane2_tx_queue.len() < MAX_EXTERNAL_LANE2_QUEUE {
-                    if let Some(id) = self.x11_handoffs.deferred.pop_first() {
-                        if let Some(&epoch) = self.x11_handoffs.activations.get(&id) {
-                            self.queue_activation(id, Some(epoch));
-                        }
-                    }
+                if self.lane2_tx_queue.len() < MAX_EXTERNAL_LANE2_QUEUE
+                    && let Some(id) = self.x11_handoffs.deferred.pop_first()
+                    && let Some(&epoch) = self.x11_handoffs.activations.get(&id)
+                {
+                    self.queue_activation(id, Some(epoch));
                 }
                 let Some(next) = self.lane2_tx_queue.pop_front() else {
                     break;
@@ -5541,16 +5534,16 @@ impl DaemonBrain {
                 mut remaining,
                 depth,
             } => {
-                if tx.last_exit_code == 0 {
-                    if let Some(next_shell) = remaining.pop_front() {
-                        if !remaining.is_empty() {
-                            tx.frames.push(ShellFrame::AndRest { remaining, depth });
-                        }
-                        tx.frames.push(ShellFrame::ExecShell {
-                            shell: next_shell,
-                            depth,
-                        });
+                if tx.last_exit_code == 0
+                    && let Some(next_shell) = remaining.pop_front()
+                {
+                    if !remaining.is_empty() {
+                        tx.frames.push(ShellFrame::AndRest { remaining, depth });
                     }
+                    tx.frames.push(ShellFrame::ExecShell {
+                        shell: next_shell,
+                        depth,
+                    });
                 }
                 FrameStepControl::Continue
             }
@@ -5558,16 +5551,16 @@ impl DaemonBrain {
                 mut remaining,
                 depth,
             } => {
-                if tx.last_exit_code != 0 {
-                    if let Some(next_shell) = remaining.pop_front() {
-                        if !remaining.is_empty() {
-                            tx.frames.push(ShellFrame::OrRest { remaining, depth });
-                        }
-                        tx.frames.push(ShellFrame::ExecShell {
-                            shell: next_shell,
-                            depth,
-                        });
+                if tx.last_exit_code != 0
+                    && let Some(next_shell) = remaining.pop_front()
+                {
+                    if !remaining.is_empty() {
+                        tx.frames.push(ShellFrame::OrRest { remaining, depth });
                     }
+                    tx.frames.push(ShellFrame::ExecShell {
+                        shell: next_shell,
+                        depth,
+                    });
                 }
                 FrameStepControl::Continue
             }
@@ -7035,8 +7028,7 @@ impl DaemonBrain {
                     && !is_floating
                     && !was_hidden
                     && prev_rect.is_none_or(|r| !mon_info.rect.contains_rect(r))
-                {
-                    if let Some(p) = self.mac_parks.values_mut().find(|p| {
+                    && let Some(p) = self.mac_parks.values_mut().find(|p| {
                         p.op.method == HideMethod::MacMinimizePending
                             && mon_info.rect.contains_rect(p.op.restore_rect)
                             && self.now < p.transfer_deadline
@@ -7049,11 +7041,11 @@ impl DaemonBrain {
                                         .window_workspace(k)
                                         .is_some_and(|ws| !self.world.is_workspace_visible(ws))
                             })
-                    }) {
-                        p.held = true;
-                        diff.held_transfers.push(handle);
-                        continue;
-                    }
+                    })
+                {
+                    p.held = true;
+                    diff.held_transfers.push(handle);
+                    continue;
                 }
                 let queued_mac = self.mac_show_queued(handle)
                     && (!changed
@@ -7161,11 +7153,11 @@ impl DaemonBrain {
                 {
                     continue;
                 }
-                if self.x11_handoffs.outstanding.contains_key(&handle) {
-                    if let Some(&token) = self.x11_lifetimes.get(&handle) {
-                        self.x11_handoffs.blocked_hides.insert(handle, token);
-                        continue;
-                    }
+                if self.x11_handoffs.outstanding.contains_key(&handle)
+                    && let Some(&token) = self.x11_lifetimes.get(&handle)
+                {
+                    self.x11_handoffs.blocked_hides.insert(handle, token);
+                    continue;
                 }
                 if self.x11_handoffs.blocked_hides.contains_key(&handle) {
                     continue;
@@ -7329,23 +7321,22 @@ impl DaemonBrain {
                     diff.carry_hides.push((op, entry));
                     continue;
                 }
-                if let Some(p) = prior {
-                    if p.op.topology_epoch == self.topology_epoch
-                        && p.op.park_position == park_pos
-                        && p.op.resize_park.map(|r| r.size) == park_size
-                    {
-                        // Same target and epoch: preserve identity and write budget.
-                        op.corner_attempt.clone_from(&p.op.corner_attempt);
-                        match p.state {
-                            MacHideState::Settled => continue,
-                            MacHideState::InFlight => {
-                                diff.carry_hides.push((op, entry));
-                                continue;
-                            }
-                            // No live hide remains to carry. Dispatch even if
-                            // nothing else in this solve changed.
-                            MacHideState::Interrupted => {}
+                if let Some(p) = prior
+                    && p.op.topology_epoch == self.topology_epoch
+                    && p.op.park_position == park_pos
+                    && p.op.resize_park.map(|r| r.size) == park_size
+                {
+                    // Same target and epoch: preserve identity and write budget.
+                    op.corner_attempt.clone_from(&p.op.corner_attempt);
+                    match p.state {
+                        MacHideState::Settled => continue,
+                        MacHideState::InFlight => {
+                            diff.carry_hides.push((op, entry));
+                            continue;
                         }
+                        // No live hide remains to carry. Dispatch even if
+                        // nothing else in this solve changed.
+                        MacHideState::Interrupted => {}
                     }
                 }
                 self.abort_user_drag_for_handle(handle);
@@ -7494,18 +7485,15 @@ impl DaemonBrain {
                     .window_by_handle(handle)
                     .map_or(Rect::new(0, 0, 800, 600), |wk| {
                         let win = &self.world.windows()[wk];
-                        if adopting {
-                            if let Some(rect) = self.adopted_park_rect(handle, wk) {
-                                return rect;
-                            }
+                        if adopting && let Some(rect) = self.adopted_park_rect(handle, wk) {
+                            return rect;
                         }
-                        if matches!(win.placement(), WindowPlacement::NativeFullscreen { .. }) {
-                            if let Some(ws) = self.world.window_workspace(wk) {
-                                return self.world.monitors()
-                                    [self.world.workspaces()[ws].monitor()]
+                        if matches!(win.placement(), WindowPlacement::NativeFullscreen { .. })
+                            && let Some(ws) = self.world.window_workspace(wk)
+                        {
+                            return self.world.monitors()[self.world.workspaces()[ws].monitor()]
                                 .info
                                 .rect;
-                            }
                         }
                         win.last_restore_rect
                     });
@@ -7575,10 +7563,10 @@ impl DaemonBrain {
 
     fn stamp_x11_lifetimes(&self, plan: &mut DesiredLayoutPlan) {
         if self.profile == TargetProfile::LinuxX11 {
-            if let Some(handle) = plan.focus.and_then(|f| f.target) {
-                if let Some(&token) = self.x11_lifetimes.get(&handle) {
-                    plan.x11_show_lifetimes.push((handle, token));
-                }
+            if let Some(handle) = plan.focus.and_then(|f| f.target)
+                && let Some(&token) = self.x11_lifetimes.get(&handle)
+            {
+                plan.x11_show_lifetimes.push((handle, token));
             }
             for op in &plan.show_and_move {
                 if let Some(&token) = self.x11_lifetimes.get(&op.handle) {
@@ -7672,17 +7660,18 @@ impl DaemonBrain {
             if self.async_gnome() && self.enabled && op.unhide {
                 self.gnome_retries.restore.insert(op.handle, op.tx_gen);
             }
-            if let Some(mut park) = self.mac_parks.remove(&op.handle) {
-                if op.unhide && !self.sync_plan_execution {
-                    if park.state == MacHideState::InFlight {
-                        park.state = MacHideState::Interrupted;
-                    }
-                    park.held = false;
-                    let claimed = Arc::new(AtomicBool::new(false));
-                    mac_shows.insert(op.handle, Arc::clone(&claimed));
-                    self.queued_mac_shows
-                        .insert(op.handle, QueuedMacShow { claimed, park });
+            if let Some(mut park) = self.mac_parks.remove(&op.handle)
+                && op.unhide
+                && !self.sync_plan_execution
+            {
+                if park.state == MacHideState::InFlight {
+                    park.state = MacHideState::Interrupted;
                 }
+                park.held = false;
+                let claimed = Arc::new(AtomicBool::new(false));
+                mac_shows.insert(op.handle, Arc::clone(&claimed));
+                self.queued_mac_shows
+                    .insert(op.handle, QueuedMacShow { claimed, park });
             }
             self.pending_x11_hides.remove(&op.handle);
             self.handle_last_plan_id.insert(op.handle, plan.plan_id);
@@ -7825,27 +7814,24 @@ impl DaemonBrain {
                 workspace: cur_ws.as_str().to_owned(),
                 prev_workspace: prev.as_str().to_owned(),
             });
-            if self.enabled && !self.read_only_daemon {
-                if let Some((program, args)) = self.config.exec_on_workspace_change.split_first() {
-                    if !program.is_empty() {
-                        let mut env = self.config.exec.resolved_env.clone();
-                        for prefix in ["AEROGRID", "AEROSPACE"] {
-                            env.insert(
-                                format!("{prefix}_FOCUSED_WORKSPACE"),
-                                cur_ws.as_str().to_owned(),
-                            );
-                            env.insert(
-                                format!("{prefix}_PREV_WORKSPACE"),
-                                prev.as_str().to_owned(),
-                            );
-                        }
-                        self.enqueue_exec_job(PendingExecJob::DirectArgv {
-                            program: program.clone(),
-                            args: args.to_vec(),
-                            env,
-                        });
-                    }
+            if self.enabled
+                && !self.read_only_daemon
+                && let Some((program, args)) = self.config.exec_on_workspace_change.split_first()
+                && !program.is_empty()
+            {
+                let mut env = self.config.exec.resolved_env.clone();
+                for prefix in ["AEROGRID", "AEROSPACE"] {
+                    env.insert(
+                        format!("{prefix}_FOCUSED_WORKSPACE"),
+                        cur_ws.as_str().to_owned(),
+                    );
+                    env.insert(format!("{prefix}_PREV_WORKSPACE"), prev.as_str().to_owned());
                 }
+                self.enqueue_exec_job(PendingExecJob::DirectArgv {
+                    program: program.clone(),
+                    args: args.to_vec(),
+                    env,
+                });
             }
         }
         if cur_mon_id != self.last_pub_monitor_id {

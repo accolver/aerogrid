@@ -256,10 +256,10 @@ impl WorkerMailbox {
             }
         }
 
-        if let Some(ref mut focus) = self.pending_focus {
-            if focus.target == Some(old_handle) {
-                focus.target = Some(new_handle);
-            }
+        if let Some(ref mut focus) = self.pending_focus
+            && focus.target == Some(old_handle)
+        {
+            focus.target = Some(new_handle);
         }
 
         for ctrl in &mut self.control {

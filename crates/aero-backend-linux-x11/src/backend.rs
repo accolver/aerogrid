@@ -507,12 +507,11 @@ impl X11Backend {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected)
                 )
             });
-        if exited_in_time {
-            if let Ok(mut guard) = self.worker.lock() {
-                if let Some(handle) = guard.take() {
-                    let _ = handle.join();
-                }
-            }
+        if exited_in_time
+            && let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
         }
         self.aux_worker.stop();
         summary
@@ -839,10 +838,10 @@ fn adopt_existing_windows(
         if is_dock || info.strut.is_some() {
             dock_windows.insert(win);
             // Only record active struts for currently viewable docks (`v0.4.0 M2`).
-            if info.map_state == MapState::VIEWABLE {
-                if let Some(strut) = info.strut {
-                    dock_struts.insert(win, strut);
-                }
+            if info.map_state == MapState::VIEWABLE
+                && let Some(strut) = info.strut
+            {
+                dock_struts.insert(win, strut);
             }
             // ALWAYS select `PROPERTY_CHANGE` on docks even if strut is set after map (`H7`)!
             let _ = conn.change_window_attributes(
@@ -1209,12 +1208,12 @@ impl X11Worker {
         while let Ok(Some((ev, seq))) =
             poll_event_with_seq_before_deadline(self.conn.as_ref(), deadline)
         {
-            if let Event::PropertyNotify(ref pn) = ev {
-                if pn.window == self.ownership.wm_check_win && pn.atom == self.atoms._AERO_TIMESTAMP
-                {
-                    self.advance_timestamp(pn.time);
-                    return self.fresh_timestamp();
-                }
+            if let Event::PropertyNotify(ref pn) = ev
+                && pn.window == self.ownership.wm_check_win
+                && pn.atom == self.atoms._AERO_TIMESTAMP
+            {
+                self.advance_timestamp(pn.time);
+                return self.fresh_timestamp();
             }
             self.queued_events.push_back((ev, seq));
         }
@@ -1369,46 +1368,46 @@ impl X11Worker {
 
     fn process_timers(&mut self) {
         let now = Instant::now();
-        if let Some(deadline) = self.randr_debounce_deadline {
-            if now >= deadline {
-                self.randr_debounce_deadline = None;
-                self.topology_epoch = self.topology_epoch.saturating_add(1);
-                let epoch = self.topology_epoch;
-                self.refresh_monitors_and_emit(epoch);
-            }
+        if let Some(deadline) = self.randr_debounce_deadline
+            && now >= deadline
+        {
+            self.randr_debounce_deadline = None;
+            self.topology_epoch = self.topology_epoch.saturating_add(1);
+            let epoch = self.topology_epoch;
+            self.refresh_monitors_and_emit(epoch);
         }
-        if let Some(pending) = self.pending_globally_active {
-            if now >= pending.deadline {
-                self.pending_globally_active = None;
-                // Re-arm passive click-to-focus on the declining `GloballyActive` window (`H5`).
-                if self.tracked.contains_key(&pending.win) {
-                    grab_click_to_focus(self.conn.as_ref(), pending.win);
-                }
-                // Client declined `WM_TAKE_FOCUS` within 100 ms -> park focus on `wm_check_win` (`H3`).
-                let ts = self.fetch_live_timestamp();
-                let applied = apply_icccm_focus(
-                    self.conn.as_ref(),
-                    self.screen.root,
-                    &self.atoms,
-                    self.ownership.wm_check_win,
-                    None,
-                    ts,
-                    true,
-                );
-                if let Some(seq) = applied.request_seq {
-                    self.last_focus_set_seq = self.last_focus_set_seq.max(seq);
-                }
-                let _ = self.conn.flush();
-                self.focused_win = None;
-                if pending.emit_focus_applied {
-                    self.emit(PlatformEvent::ApplyOutcome {
-                        outcome: ApplyOutcome::FocusApplied {
-                            focus_gen: pending.focus_gen,
-                            target: None,
-                        },
-                        at: self.now_sim(),
-                    });
-                }
+        if let Some(pending) = self.pending_globally_active
+            && now >= pending.deadline
+        {
+            self.pending_globally_active = None;
+            // Re-arm passive click-to-focus on the declining `GloballyActive` window (`H5`).
+            if self.tracked.contains_key(&pending.win) {
+                grab_click_to_focus(self.conn.as_ref(), pending.win);
+            }
+            // Client declined `WM_TAKE_FOCUS` within 100 ms -> park focus on `wm_check_win` (`H3`).
+            let ts = self.fetch_live_timestamp();
+            let applied = apply_icccm_focus(
+                self.conn.as_ref(),
+                self.screen.root,
+                &self.atoms,
+                self.ownership.wm_check_win,
+                None,
+                ts,
+                true,
+            );
+            if let Some(seq) = applied.request_seq {
+                self.last_focus_set_seq = self.last_focus_set_seq.max(seq);
+            }
+            let _ = self.conn.flush();
+            self.focused_win = None;
+            if pending.emit_focus_applied {
+                self.emit(PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::FocusApplied {
+                        focus_gen: pending.focus_gen,
+                        target: None,
+                    },
+                    at: self.now_sim(),
+                });
             }
         }
         if self
@@ -1870,16 +1869,16 @@ impl X11Worker {
     }
 
     fn clear_pending_globally_active(&mut self, target: Option<PlatformWindowHandle>) {
-        if let Some(pending) = self.pending_globally_active.take() {
-            if pending.emit_focus_applied {
-                self.emit(PlatformEvent::ApplyOutcome {
-                    outcome: ApplyOutcome::FocusApplied {
-                        focus_gen: pending.focus_gen,
-                        target,
-                    },
-                    at: self.now_sim(),
-                });
-            }
+        if let Some(pending) = self.pending_globally_active.take()
+            && pending.emit_focus_applied
+        {
+            self.emit(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::FocusApplied {
+                    focus_gen: pending.focus_gen,
+                    target,
+                },
+                at: self.now_sim(),
+            });
         }
     }
 
@@ -1918,10 +1917,11 @@ impl X11Worker {
                 return Some(IcccmFocusResult::Immediate(None));
             }
         }
-        if let Some(prev) = self.focused_win {
-            if Some(prev) != target_win && self.tracked.contains_key(&prev) {
-                grab_click_to_focus(self.conn.as_ref(), prev);
-            }
+        if let Some(prev) = self.focused_win
+            && Some(prev) != target_win
+            && self.tracked.contains_key(&prev)
+        {
+            grab_click_to_focus(self.conn.as_ref(), prev);
         }
         if let Some((win, model)) = resolved_target {
             if model != X11FocusModel::NoInput {
@@ -2294,23 +2294,21 @@ impl X11Worker {
 
         // Cache per-window `_NET_WM_DESKTOP` so unchanged windows don't suffer PropertyNotify churn (`M4`).
         for &(handle, desktop_idx) in &snapshot.window_desktops {
-            if let Some(win) = handle_to_x11_window(handle) {
-                if let Some(tracked) = self
+            if let Some(win) = handle_to_x11_window(handle)
+                && let Some(tracked) = self
                     .tracked
                     .get_mut(&win)
                     .filter(|t| t.quarantined_from.is_none())
-                {
-                    if tracked.last_published_desktop != Some(desktop_idx) {
-                        tracked.last_published_desktop = Some(desktop_idx);
-                        let _ = self.conn.change_property32(
-                            PropMode::REPLACE,
-                            win,
-                            self.atoms._NET_WM_DESKTOP,
-                            AtomEnum::CARDINAL,
-                            &[desktop_idx],
-                        );
-                    }
-                }
+                && tracked.last_published_desktop != Some(desktop_idx)
+            {
+                tracked.last_published_desktop = Some(desktop_idx);
+                let _ = self.conn.change_property32(
+                    PropMode::REPLACE,
+                    win,
+                    self.atoms._NET_WM_DESKTOP,
+                    AtomEnum::CARDINAL,
+                    &[desktop_idx],
+                );
             }
         }
 
@@ -2423,13 +2421,12 @@ impl X11Worker {
                     .is_some_and(|prev| now.duration_since(prev) < HELD_KEY_STALE_TIMEOUT);
                 if let Some((binding_id, repeatable)) =
                     self.grabs.resolve_keypress(ev.detail, u16::from(ev.state))
+                    && (!is_repeat || repeatable)
                 {
-                    if !is_repeat || repeatable {
-                        self.emit(PlatformEvent::HotkeyTriggered {
-                            binding_id,
-                            at: self.now_sim(),
-                        });
-                    }
+                    self.emit(PlatformEvent::HotkeyTriggered {
+                        binding_id,
+                        at: self.now_sim(),
+                    });
                 }
             }
             Event::KeyRelease(ev) => {
@@ -2442,52 +2439,52 @@ impl X11Worker {
                     conn: Arc::clone(&self.conn),
                     time: ev.time,
                 };
-                if self.active_drag.is_none() && !self.quarantined(ev.event) {
-                    if let Some((is_floating, focus_model)) = self
+                if self.active_drag.is_none()
+                    && !self.quarantined(ev.event)
+                    && let Some((is_floating, focus_model)) = self
                         .tracked
                         .get(&ev.event)
                         .map(|t| (t.is_floating, t.focus_model))
-                    {
-                        if focus_model == X11FocusModel::NoInput {
-                            // `NoInput` window: raise if floating, never swap click-to-focus grabs
-                            // or emit a spurious `WindowFocused` (`H5`).
-                            if is_floating {
-                                let _ = self.conn.configure_window(
-                                    ev.event,
-                                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                                );
-                                let _ = self.conn.flush();
-                            }
-                        } else {
-                            // Immediately transfer X11 focus + ungrab Button1 on clicked window BEFORE
-                            // `AllowEvents(REPLAY_POINTER)` so keyboard input moves to the clicked window
-                            // and floating windows raise cleanly (`C3`, `M3`, `H5`)!
-                            self.clear_pending_globally_active(None);
-                            match self.transfer_focus_to_window(
-                                Some(ev.event),
-                                is_floating,
-                                Some(ev.time),
-                                false,
-                            ) {
-                                None => return false,
-                                Some(IcccmFocusResult::PendingGloballyActive(win)) => {
-                                    self.pending_globally_active = Some(PendingGloballyActive {
-                                        win,
-                                        focus_gen: 0,
-                                        deadline: Instant::now() + GLOBALLY_ACTIVE_FOCUS_TIMEOUT,
-                                        emit_focus_applied: false,
-                                    });
-                                }
-                                Some(IcccmFocusResult::Immediate(_)) => {
-                                    self.pending_globally_active = None;
-                                }
-                            }
-                            self.emit(PlatformEvent::WindowFocused {
-                                handle: Some(PlatformWindowHandle(u64::from(ev.event))),
-                                explicit_user_click: true,
-                                at: self.now_sim(),
-                            });
+                {
+                    if focus_model == X11FocusModel::NoInput {
+                        // `NoInput` window: raise if floating, never swap click-to-focus grabs
+                        // or emit a spurious `WindowFocused` (`H5`).
+                        if is_floating {
+                            let _ = self.conn.configure_window(
+                                ev.event,
+                                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                            );
+                            let _ = self.conn.flush();
                         }
+                    } else {
+                        // Immediately transfer X11 focus + ungrab Button1 on clicked window BEFORE
+                        // `AllowEvents(REPLAY_POINTER)` so keyboard input moves to the clicked window
+                        // and floating windows raise cleanly (`C3`, `M3`, `H5`)!
+                        self.clear_pending_globally_active(None);
+                        match self.transfer_focus_to_window(
+                            Some(ev.event),
+                            is_floating,
+                            Some(ev.time),
+                            false,
+                        ) {
+                            None => return false,
+                            Some(IcccmFocusResult::PendingGloballyActive(win)) => {
+                                self.pending_globally_active = Some(PendingGloballyActive {
+                                    win,
+                                    focus_gen: 0,
+                                    deadline: Instant::now() + GLOBALLY_ACTIVE_FOCUS_TIMEOUT,
+                                    emit_focus_applied: false,
+                                });
+                            }
+                            Some(IcccmFocusResult::Immediate(_)) => {
+                                self.pending_globally_active = None;
+                            }
+                        }
+                        self.emit(PlatformEvent::WindowFocused {
+                            handle: Some(PlatformWindowHandle(u64::from(ev.event))),
+                            explicit_user_click: true,
+                            at: self.now_sim(),
+                        });
                     }
                 }
             }
@@ -2587,30 +2584,30 @@ impl X11Worker {
         if seq < self.last_focus_set_seq {
             return;
         }
-        if let Some(pending) = self.pending_globally_active {
-            if pending.win == win {
-                self.pending_globally_active = None;
-                self.focused_win = Some(win);
-                set_net_wm_state_atom(
-                    self.conn.as_ref(),
-                    &self.atoms,
-                    win,
-                    self.atoms._NET_WM_STATE_DEMANDS_ATTENTION,
-                    false,
-                );
-                set_net_active_window(self.conn.as_ref(), self.screen.root, &self.atoms, win);
-                let _ = self.conn.flush();
-                if pending.emit_focus_applied {
-                    self.emit(PlatformEvent::ApplyOutcome {
-                        outcome: ApplyOutcome::FocusApplied {
-                            focus_gen: pending.focus_gen,
-                            target: Some(PlatformWindowHandle(u64::from(win))),
-                        },
-                        at: self.now_sim(),
-                    });
-                }
-                return;
+        if let Some(pending) = self.pending_globally_active
+            && pending.win == win
+        {
+            self.pending_globally_active = None;
+            self.focused_win = Some(win);
+            set_net_wm_state_atom(
+                self.conn.as_ref(),
+                &self.atoms,
+                win,
+                self.atoms._NET_WM_STATE_DEMANDS_ATTENTION,
+                false,
+            );
+            set_net_active_window(self.conn.as_ref(), self.screen.root, &self.atoms, win);
+            let _ = self.conn.flush();
+            if pending.emit_focus_applied {
+                self.emit(PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::FocusApplied {
+                        focus_gen: pending.focus_gen,
+                        target: Some(PlatformWindowHandle(u64::from(win))),
+                    },
+                    at: self.now_sim(),
+                });
             }
+            return;
         }
         if self.tracked.contains_key(&win) {
             set_net_wm_state_atom(
@@ -2623,10 +2620,10 @@ impl X11Worker {
             if self.focused_win == Some(win) {
                 let _ = self.conn.flush();
             } else {
-                if let Some(prev) = self.focused_win {
-                    if self.tracked.contains_key(&prev) {
-                        grab_click_to_focus(self.conn.as_ref(), prev);
-                    }
+                if let Some(prev) = self.focused_win
+                    && self.tracked.contains_key(&prev)
+                {
+                    grab_click_to_focus(self.conn.as_ref(), prev);
                 }
                 ungrab_click_to_focus(self.conn.as_ref(), win);
                 self.focused_win = Some(win);
@@ -3099,36 +3096,36 @@ impl X11Worker {
             return;
         };
         let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
-        if restore_geometry {
-            if let Some(t) = self.tracked.get_mut(&drag.window) {
-                if !t.is_hidden && !t.is_minimized {
-                    let Some(_guard) =
-                        WindowGrab::verified(&self.conn, &self.atoms, drag.window, t.lifetime)
-                    else {
-                        return;
-                    };
-                    // Re-expand `start_visible_rect` through live `_GTK_FRAME_EXTENTS` in case
-                    // GTK shadow extents changed mid-drag (`L4`).
-                    let vis = drag.start_visible_rect;
-                    let (ox, oy, ow, oh) = t
-                        .gtk_frame_extents
-                        .expand_visible_rect(vis.x, vis.y, vis.width, vis.height);
-                    let aux = ConfigureWindowAux::new()
-                        .x(ox)
-                        .y(oy)
-                        .width(ow)
-                        .height(oh)
-                        .border_width(0);
-                    let _ = self.conn.configure_window(drag.window, &aux);
-                    t.last_enforced_outer_rect = Rect::new(
-                        ox,
-                        oy,
-                        i32::try_from(ow).unwrap_or(drag.start_outer_rect.width),
-                        i32::try_from(oh).unwrap_or(drag.start_outer_rect.height),
-                    );
-                    t.last_observed_visible_rect = vis;
-                }
-            }
+        if restore_geometry
+            && let Some(t) = self.tracked.get_mut(&drag.window)
+            && !t.is_hidden
+            && !t.is_minimized
+        {
+            let Some(_guard) =
+                WindowGrab::verified(&self.conn, &self.atoms, drag.window, t.lifetime)
+            else {
+                return;
+            };
+            // Re-expand `start_visible_rect` through live `_GTK_FRAME_EXTENTS` in case
+            // GTK shadow extents changed mid-drag (`L4`).
+            let vis = drag.start_visible_rect;
+            let (ox, oy, ow, oh) = t
+                .gtk_frame_extents
+                .expand_visible_rect(vis.x, vis.y, vis.width, vis.height);
+            let aux = ConfigureWindowAux::new()
+                .x(ox)
+                .y(oy)
+                .width(ow)
+                .height(oh)
+                .border_width(0);
+            let _ = self.conn.configure_window(drag.window, &aux);
+            t.last_enforced_outer_rect = Rect::new(
+                ox,
+                oy,
+                i32::try_from(ow).unwrap_or(drag.start_outer_rect.width),
+                i32::try_from(oh).unwrap_or(drag.start_outer_rect.height),
+            );
+            t.last_observed_visible_rect = vis;
         }
         let _ = self.conn.flush();
         if emit_drag_ended {
@@ -3457,13 +3454,12 @@ impl X11Worker {
         };
         // Real server-generated UnmapNotify from our own workspace hide/minimize -> absorb ONLY if
         // its sequence number is `>=` the oldest recorded `unmap_window` request (`M5`)!
-        if server_generated {
-            if let Some(&expected_seq) = tracked.ignore_unmap_seqs.front() {
-                if seq >= expected_seq {
-                    let _ = tracked.ignore_unmap_seqs.pop_front();
-                    return;
-                }
-            }
+        if server_generated
+            && let Some(&expected_seq) = tracked.ignore_unmap_seqs.front()
+            && seq >= expected_seq
+        {
+            let _ = tracked.ignore_unmap_seqs.pop_front();
+            return;
         }
         // Synthetic `SendEvent` (ICCCM §4.1.4 `XWithdrawWindow`) OR client-initiated unmap ->
         // ALWAYS unmanage immediately even while hidden!
@@ -3572,30 +3568,30 @@ impl X11Worker {
         } else if atom == self.atoms._GTK_FRAME_EXTENTS {
             let ext = read_gtk_frame_extents(self.conn.as_ref(), win, &self.atoms);
             let is_dragged = self.active_drag.as_ref().is_some_and(|d| d.window == win);
-            if let Some(t) = self.tracked.get_mut(&win) {
-                if t.gtk_frame_extents != ext {
-                    t.gtk_frame_extents = ext;
-                    if !t.is_hidden && !t.is_minimized && !t.is_fullscreen && !is_dragged {
-                        // Re-expand visible rect immediately so GTK3/GTK4 shadow updates never
-                        // leave stale 20-30px gaps around tiled windows (`M3`).
-                        let vis = t.last_observed_visible_rect;
-                        let (ox, oy, ow, oh) =
-                            ext.expand_visible_rect(vis.x, vis.y, vis.width, vis.height);
-                        let aux = ConfigureWindowAux::new()
-                            .x(ox)
-                            .y(oy)
-                            .width(ow)
-                            .height(oh)
-                            .border_width(0);
-                        let _ = self.conn.configure_window(win, &aux);
-                        t.last_enforced_outer_rect = Rect::new(
-                            ox,
-                            oy,
-                            i32::try_from(ow).unwrap_or(vis.width),
-                            i32::try_from(oh).unwrap_or(vis.height),
-                        );
-                        let _ = self.conn.flush();
-                    }
+            if let Some(t) = self.tracked.get_mut(&win)
+                && t.gtk_frame_extents != ext
+            {
+                t.gtk_frame_extents = ext;
+                if !t.is_hidden && !t.is_minimized && !t.is_fullscreen && !is_dragged {
+                    // Re-expand visible rect immediately so GTK3/GTK4 shadow updates never
+                    // leave stale 20-30px gaps around tiled windows (`M3`).
+                    let vis = t.last_observed_visible_rect;
+                    let (ox, oy, ow, oh) =
+                        ext.expand_visible_rect(vis.x, vis.y, vis.width, vis.height);
+                    let aux = ConfigureWindowAux::new()
+                        .x(ox)
+                        .y(oy)
+                        .width(ow)
+                        .height(oh)
+                        .border_width(0);
+                    let _ = self.conn.configure_window(win, &aux);
+                    t.last_enforced_outer_rect = Rect::new(
+                        ox,
+                        oy,
+                        i32::try_from(ow).unwrap_or(vis.width),
+                        i32::try_from(oh).unwrap_or(vis.height),
+                    );
+                    let _ = self.conn.flush();
                 }
             }
         } else if atom == self.atoms._NET_WM_STATE {

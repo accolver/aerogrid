@@ -699,10 +699,10 @@ impl ProfileBuildTracker {
         if let Some(ref d) = layer.persistent_workspaces_declared {
             self.persistent_ws_declared = Some(d.clone());
         }
-        if let Some(ref m) = layer.modes {
-            if m.modes_declared {
-                self.modes_declared_at = Some((m.modes_backtrace.clone(), m.modes_span));
-            }
+        if let Some(ref m) = layer.modes
+            && m.modes_declared
+        {
+            self.modes_declared_at = Some((m.modes_backtrace.clone(), m.modes_span));
         }
         if let Some(ref km) = layer.key_mapping {
             self.has_key_notation_entries |= km.has_key_notation_entries;
@@ -773,10 +773,10 @@ fn synthesize_profile(
         cfg.persistent_workspaces = derive_v1_persistent_workspaces(&cfg);
     }
 
-    if let Some((bt, span)) = tracker.modes_declared_at {
-        if !cfg.modes.contains_key("main") {
-            sink.error(bt, span, Some(profile), "Please specify 'main' mode");
-        }
+    if let Some((bt, span)) = tracker.modes_declared_at
+        && !cfg.modes.contains_key("main")
+    {
+        sink.error(bt, span, Some(profile), "Please specify 'main' mode");
     }
 
     run_post_overlay_checks(
@@ -1003,21 +1003,20 @@ fn run_post_overlay_checks(
     }
 
     // Runtime restart warning for experimental-native-tabs: retain startup value (TDD.md §4.2).
-    if profile == opts.active_profile {
-        if let Some(running) = opts.running_experimental_native_tabs {
-            if running != cfg.experimental_native_tabs {
-                sink.warn(
-                    "experimental-native-tabs",
-                    None,
-                    Some(profile),
-                    format!(
-                        "Restart AeroGrid to change it from {running} to {}",
-                        cfg.experimental_native_tabs
-                    ),
-                );
-                cfg.experimental_native_tabs = running;
-            }
-        }
+    if profile == opts.active_profile
+        && let Some(running) = opts.running_experimental_native_tabs
+        && running != cfg.experimental_native_tabs
+    {
+        sink.warn(
+            "experimental-native-tabs",
+            None,
+            Some(profile),
+            format!(
+                "Restart AeroGrid to change it from {running} to {}",
+                cfg.experimental_native_tabs
+            ),
+        );
+        cfg.experimental_native_tabs = running;
     }
 
     if !emit_profile_warnings {

@@ -637,20 +637,20 @@ impl WorldState {
                     na.cmp(&nb)
                 })
             });
-            if let Some(ws_key) = min_ws {
-                if let Some(mon) = self.monitors.get_mut(mon_key) {
-                    mon.visible_workspace = ws_key;
-                    apply_mru_insert_vec(&mut mon.workspace_mru, ws_key, MruPolicy::PromoteToFront);
-                }
+            if let Some(ws_key) = min_ws
+                && let Some(mon) = self.monitors.get_mut(mon_key)
+            {
+                mon.visible_workspace = ws_key;
+                apply_mru_insert_vec(&mut mon.workspace_mru, ws_key, MruPolicy::PromoteToFront);
             }
         }
-        if let Some(primary) = self.primary_monitor_key() {
-            if let Some(vis) = self.monitors.get(primary).map(|m| m.visible_workspace) {
-                self.global_focus = GlobalFocus {
-                    workspace: vis,
-                    window: self.most_recent_focusable_window(vis),
-                };
-            }
+        if let Some(primary) = self.primary_monitor_key()
+            && let Some(vis) = self.monitors.get(primary).map(|m| m.visible_workspace)
+        {
+            self.global_focus = GlobalFocus {
+                workspace: vis,
+                window: self.most_recent_focusable_window(vis),
+            };
         }
     }
 
@@ -1259,13 +1259,12 @@ impl WorldState {
             MruPolicy::PromoteToFront,
         );
 
-        if focus_if_visible {
-            if let Some(ws) = self.window_workspace(win_key) {
-                if ws == self.global_focus.workspace {
-                    self.global_focus.window = Some(win_key);
-                    self.promote_window_mru(win_key);
-                }
-            }
+        if focus_if_visible
+            && let Some(ws) = self.window_workspace(win_key)
+            && ws == self.global_focus.workspace
+        {
+            self.global_focus.window = Some(win_key);
+            self.promote_window_mru(win_key);
         }
 
         Some(win_key)
@@ -1317,11 +1316,11 @@ impl WorldState {
         let Some(effective_parent) = self.resolve_alive_container(parent) else {
             return;
         };
-        if let TilingChild::Container(ck) = child {
-            if self.is_container_ancestor_of(ck, effective_parent) {
-                debug_assert!(false, "cycle prevented in attach_tiling_child");
-                return;
-            }
+        if let TilingChild::Container(ck) = child
+            && self.is_container_ancestor_of(ck, effective_parent)
+        {
+            debug_assert!(false, "cycle prevented in attach_tiling_child");
+            return;
         }
         debug_assert!(
             self.containers
@@ -1340,11 +1339,11 @@ impl WorldState {
         index: Option<usize>,
         policy: MruPolicy,
     ) {
-        if let TilingChild::Container(ck) = child {
-            if self.is_container_ancestor_of(ck, parent) {
-                debug_assert!(false, "cycle prevented in attach_tiling_child_raw");
-                return;
-            }
+        if let TilingChild::Container(ck) = child
+            && self.is_container_ancestor_of(ck, parent)
+        {
+            debug_assert!(false, "cycle prevented in attach_tiling_child_raw");
+            return;
         }
         let Some(p_node) = self.containers.get_mut(parent) else {
             return;
@@ -1468,13 +1467,12 @@ impl WorldState {
             .and_then(|ws| self.workspaces.get(ws))
             .and_then(|w| self.monitors.get(w.monitor))
             .map(|m| m.info.clone());
-        if old_ws != new_ws {
-            if let Some(ows) = old_ws {
-                if let Some(ws_node) = self.workspaces.get_mut(ows) {
-                    ws_node.mru_windows.retain(|&w| w != win);
-                    ws_node.layout_dirty = true;
-                }
-            }
+        if old_ws != new_ws
+            && let Some(ows) = old_ws
+            && let Some(ws_node) = self.workspaces.get_mut(ows)
+        {
+            ws_node.mru_windows.retain(|&w| w != win);
+            ws_node.layout_dirty = true;
         }
 
         // Compute WEIGHT_AUTO when transitioning into a tiling container from another container/mode.
@@ -1498,10 +1496,9 @@ impl WorldState {
                 }
                 if let (Some(src), Some(dst), Some(cur)) =
                     (&old_mon_info, &new_mon_info, w_node.floating_rect)
+                    && src.id != dst.id
                 {
-                    if src.id != dst.id {
-                        w_node.floating_rect = Some(transfer_floating_rect(cur, src, dst));
-                    }
+                    w_node.floating_rect = Some(transfer_floating_rect(cur, src, dst));
                 }
             }
             if was_tiling && !is_tiling {
@@ -1611,20 +1608,20 @@ impl WorldState {
             }
         }
 
-        if let Some(ws_key) = self.placement_workspace(placement) {
-            if let Some(ws) = self.workspaces.get_mut(ws_key) {
-                apply_mru_insert_vec(&mut ws.mru_windows, win, policy);
-            }
+        if let Some(ws_key) = self.placement_workspace(placement)
+            && let Some(ws) = self.workspaces.get_mut(ws_key)
+        {
+            apply_mru_insert_vec(&mut ws.mru_windows, win, policy);
         }
     }
 
     /// Promotes `win` to front of its workspace `mru_windows` and every ancestor container's
     /// `mru_order` up to the workspace root.
     pub fn promote_window_mru(&mut self, win: WindowKey) {
-        if let Some(ws_key) = self.window_workspace(win) {
-            if let Some(ws) = self.workspaces.get_mut(ws_key) {
-                apply_mru_insert_vec(&mut ws.mru_windows, win, MruPolicy::PromoteToFront);
-            }
+        if let Some(ws_key) = self.window_workspace(win)
+            && let Some(ws) = self.workspaces.get_mut(ws_key)
+        {
+            apply_mru_insert_vec(&mut ws.mru_windows, win, MruPolicy::PromoteToFront);
         }
         let Some(WindowPlacement::Tiling { mut parent }) =
             self.windows.get(win).map(|w| w.placement)
@@ -1904,10 +1901,10 @@ impl WorldState {
         // Clear any existing WM fullscreen window on `target_ws` so `I9` holds post-drop.
         let target_mru: Vec<WindowKey> = self.workspaces[target_ws].mru_windows.clone();
         for w in target_mru {
-            if let Some(node) = self.windows.get_mut(w) {
-                if node.is_fullscreen {
-                    node.is_fullscreen = false;
-                }
+            if let Some(node) = self.windows.get_mut(w)
+                && node.is_fullscreen
+            {
+                node.is_fullscreen = false;
             }
         }
 
@@ -2290,11 +2287,11 @@ impl WorldState {
         }
         let ws = self.window_workspace(win);
         self.detach_window_from_placement_lists(win);
-        if let Some(ws_key) = ws {
-            if let Some(ws_node) = self.workspaces.get_mut(ws_key) {
-                ws_node.mru_windows.retain(|&w| w != win);
-                ws_node.layout_dirty = true;
-            }
+        if let Some(ws_key) = ws
+            && let Some(ws_node) = self.workspaces.get_mut(ws_key)
+        {
+            ws_node.mru_windows.retain(|&w| w != win);
+            ws_node.layout_dirty = true;
         }
         if let Some(removed) = self.windows.remove(win) {
             self.window_by_id.remove(&removed.id);
@@ -2654,19 +2651,18 @@ impl WorldState {
         excluding: Option<WorkspaceKey>,
     ) -> WorkspaceKey {
         if let Some(mon) = self.monitors.get(monitor) {
-            if let Some(prev) = mon.prev_visible_workspace {
-                if Some(prev) != excluding
-                    && prev != mon.visible_workspace
-                    && mon.workspaces.contains(&prev)
-                    && self.workspaces.get(prev).is_some_and(|w| {
-                        !self
-                            .settings
-                            .force_assigned_workspaces
-                            .contains_key(&w.name)
-                    })
-                {
-                    return prev;
-                }
+            if let Some(prev) = mon.prev_visible_workspace
+                && Some(prev) != excluding
+                && prev != mon.visible_workspace
+                && mon.workspaces.contains(&prev)
+                && self.workspaces.get(prev).is_some_and(|w| {
+                    !self
+                        .settings
+                        .force_assigned_workspaces
+                        .contains_key(&w.name)
+                })
+            {
+                return prev;
             }
             if let Some(&candidate) = mon
                 .workspace_mru
@@ -2829,14 +2825,14 @@ impl WorldState {
             let Some(root) = self.workspaces.get(ws).map(|w| w.root_tiling) else {
                 continue;
             };
-            if let Some(c) = self.containers.get_mut(root) {
-                if !c.children.is_empty() {
-                    c.layout = if c.children.len() <= 3 {
-                        LayoutKind::Tiles
-                    } else {
-                        LayoutKind::Accordion
-                    };
-                }
+            if let Some(c) = self.containers.get_mut(root)
+                && !c.children.is_empty()
+            {
+                c.layout = if c.children.len() <= 3 {
+                    LayoutKind::Tiles
+                } else {
+                    LayoutKind::Accordion
+                };
             }
             ws_key_mark_dirty(self, ws);
         }
@@ -2849,12 +2845,11 @@ impl WorldState {
             .and_then(|w| self.monitors.get(w.monitor))
             .is_some_and(|m| m.visible_workspace == self.global_focus.workspace);
 
-        if !ws_valid {
-            if let Some(primary) = self.primary_monitor_key() {
-                if let Some(vis) = self.monitors.get(primary).map(|m| m.visible_workspace) {
-                    self.global_focus.workspace = vis;
-                }
-            }
+        if !ws_valid
+            && let Some(primary) = self.primary_monitor_key()
+            && let Some(vis) = self.monitors.get(primary).map(|m| m.visible_workspace)
+        {
+            self.global_focus.workspace = vis;
         }
 
         let win_valid = self.global_focus.window.is_some_and(|wk| {

@@ -335,10 +335,10 @@ impl PidUnhideBreaker {
             self.suppressed_until = None;
             self.recent_attempts.clear();
         }
-        if let Some(last) = self.last_attempt {
-            if now.saturating_duration_since_us(last) < UNHIDE_DEDUP_US {
-                return (UnhideOutcome::Deduplicated, false);
-            }
+        if let Some(last) = self.last_attempt
+            && now.saturating_duration_since_us(last) < UNHIDE_DEDUP_US
+        {
+            return (UnhideOutcome::Deduplicated, false);
         }
         while let Some(&oldest) = self.recent_attempts.front() {
             if now.saturating_duration_since_us(oldest) > UNHIDE_BREAKER_WINDOW_US {
@@ -718,19 +718,19 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             for handle in &owned {
                 st.lifetimes.remove(handle);
             }
-            if let Some(focused) = st.last_known_native_focused {
-                if owned.contains(&focused) {
-                    st.last_known_native_focused = None;
-                }
+            if let Some(focused) = st.last_known_native_focused
+                && owned.contains(&focused)
+            {
+                st.last_known_native_focused = None;
             }
             (w, owned)
         };
         let mut cancelled_tokens = Vec::new();
-        if let Some(worker) = worker {
-            if let Ok(mut mb) = worker.mailbox.lock() {
-                mb.mark_stopped();
-                cancelled_tokens = mb.drain_cancelled_control_tokens();
-            }
+        if let Some(worker) = worker
+            && let Ok(mut mb) = worker.mailbox.lock()
+        {
+            mb.mark_stopped();
+            cancelled_tokens = mb.drain_cancelled_control_tokens();
         }
         if let Ok(mut cache) = self.layer_cache.lock() {
             for &h in &handles {
@@ -873,14 +873,12 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         rect: Rect,
         left_mouse_down: bool,
     ) {
-        if let Ok(wid) = u32::try_from(handle.0) {
-            if let Some(pid) = self.pid_for_handle(handle) {
-                if let Some(worker) = self.get_worker(pid) {
-                    if let Ok(mut tabs) = worker.tabs.lock() {
-                        tabs.update_frame(wid, rect);
-                    }
-                }
-            }
+        if let Ok(wid) = u32::try_from(handle.0)
+            && let Some(pid) = self.pid_for_handle(handle)
+            && let Some(worker) = self.get_worker(pid)
+            && let Ok(mut tabs) = worker.tabs.lock()
+        {
+            tabs.update_frame(wid, rect);
         }
         (self.event_sink)(PlatformEvent::WindowGeometryObserved {
             handle,
@@ -906,14 +904,14 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         is_native_fullscreen: Option<bool>,
         is_minimized: Option<bool>,
     ) {
-        if let Some(minimized) = is_minimized {
-            if let Ok(mut st) = self.state.lock() {
-                if minimized && st.manager_minimized.contains(&handle) {
-                    return;
-                }
-                if !minimized {
-                    st.manager_minimized.remove(&handle);
-                }
+        if let Some(minimized) = is_minimized
+            && let Ok(mut st) = self.state.lock()
+        {
+            if minimized && st.manager_minimized.contains(&handle) {
+                return;
+            }
+            if !minimized {
+                st.manager_minimized.remove(&handle);
             }
         }
         (self.event_sink)(PlatformEvent::WindowStateChanged {
@@ -995,15 +993,15 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         if let Ok(mut wins) = worker.windows.lock() {
             wins.insert(handle);
         }
-        if let Some(fp) = win.tab_fingerprint.clone() {
-            if let Ok(mut tabs) = worker.tabs.lock() {
-                tabs.track_window(ObservedTabWindow {
-                    cg_window_id: cg_wid,
-                    fingerprint: fp,
-                    title: win.title.clone(),
-                    frame: Some(win.frame),
-                });
-            }
+        if let Some(fp) = win.tab_fingerprint.clone()
+            && let Ok(mut tabs) = worker.tabs.lock()
+        {
+            tabs.track_window(ObservedTabWindow {
+                cg_window_id: cg_wid,
+                fingerprint: fp,
+                title: win.title.clone(),
+                frame: Some(win.frame),
+            });
         }
         self.driver.ax_subscribe_window(win.pid, handle);
 
@@ -1087,10 +1085,10 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             let w = st.workers.get(&pid).cloned();
             (removed_deferred && !was_registered, w)
         };
-        if let Some(wid) = wid_u32 {
-            if let Ok(mut cache) = self.layer_cache.lock() {
-                cache.on_window_destroyed(wid);
-            }
+        if let Some(wid) = wid_u32
+            && let Ok(mut cache) = self.layer_cache.lock()
+        {
+            cache.on_window_destroyed(wid);
         }
         if was_only_deferred {
             // Transient tab-dragged window destroyed before mouse-up: never registered, so do NOT
@@ -1104,10 +1102,10 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             if let Ok(mut mb) = worker.mailbox.lock() {
                 mb.forget_handle(handle);
             }
-            if let Some(wid) = wid_u32 {
-                if let Ok(mut tabs) = worker.tabs.lock() {
-                    tabs.remove_window(wid);
-                }
+            if let Some(wid) = wid_u32
+                && let Ok(mut tabs) = worker.tabs.lock()
+            {
+                tabs.remove_window(wid);
             }
         }
         self.driver.ax_unsubscribe_window(pid, handle);
@@ -1317,14 +1315,14 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             })
             .unwrap_or_default();
         for (pid, worker) in workers {
-            if let Ok(mut eui) = worker.eui.lock() {
-                if eui.needs_restore() {
-                    let mut ax_ops = DriverPidAxOps {
-                        driver: self.driver.as_ref(),
-                        pid,
-                    };
-                    let _ = eui.maybe_restore(&mut ax_ops, now, force);
-                }
+            if let Ok(mut eui) = worker.eui.lock()
+                && eui.needs_restore()
+            {
+                let mut ax_ops = DriverPidAxOps {
+                    driver: self.driver.as_ref(),
+                    pid,
+                };
+                let _ = eui.maybe_restore(&mut ax_ops, now, force);
             }
         }
     }
@@ -1426,10 +1424,10 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         }
 
         // 3. Coalesced Focus strictly AFTER same-PID Bucket 1 unhide/move and BEFORE Bucket 2 hides (`H4`, `H7`).
-        if !self.all_stopped.load(Ordering::SeqCst) {
-            if let Some(focus) = batch.focus {
-                self.exec_pid_focus(pid, focus);
-            }
+        if !self.all_stopped.load(Ordering::SeqCst)
+            && let Some(focus) = batch.focus
+        {
+            self.exec_pid_focus(pid, focus);
         }
 
         // 4. Native window state mutations (`AXFullScreen` / `AXMinimized`) strictly AFTER show/focus
@@ -1513,10 +1511,10 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             }
         }
         let wid_u32 = u32::try_from(op.handle.0).ok();
-        if let Some(wid) = wid_u32 {
-            if let Ok(mut tabs) = worker.tabs.lock() {
-                tabs.set_in_flight_set_frame(wid, true);
-            }
+        if let Some(wid) = wid_u32
+            && let Ok(mut tabs) = worker.tabs.lock()
+        {
+            tabs.set_in_flight_set_frame(wid, true);
         }
         let res = if let Ok(mut eui) = worker.eui.lock() {
             let mut ax_ops = DriverPidAxOps {
@@ -1527,16 +1525,16 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         } else {
             AxGeometryExecOutcome::TransientFailure
         };
-        if let Some(wid) = wid_u32 {
-            if let Ok(mut tabs) = worker.tabs.lock() {
-                tabs.set_in_flight_set_frame(wid, false);
-                if let AxGeometryExecOutcome::Apply(
-                    ApplyOutcome::Applied { observed_rect, .. }
-                    | ApplyOutcome::Clamped { observed_rect, .. },
-                ) = &res
-                {
-                    tabs.update_frame(wid, *observed_rect);
-                }
+        if let Some(wid) = wid_u32
+            && let Ok(mut tabs) = worker.tabs.lock()
+        {
+            tabs.set_in_flight_set_frame(wid, false);
+            if let AxGeometryExecOutcome::Apply(
+                ApplyOutcome::Applied { observed_rect, .. }
+                | ApplyOutcome::Clamped { observed_rect, .. },
+            ) = &res
+            {
+                tabs.update_frame(wid, *observed_rect);
             }
         }
         if op.unhide
@@ -1801,12 +1799,11 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                     // Sync `last_known_native_focused` iff still current & alive (prevents dropping
                     // subsequent `Cmd+Tab` onto a previously parked window, `H3`), dropping lock
                     // strictly BEFORE invoking `sink(...)`!
-                    if let Ok(mut st) = state_for_done.lock() {
-                        if latest_for_done.load(Ordering::SeqCst) == focus_gen
-                            && st.handle_to_pid.contains_key(&handle)
-                        {
-                            st.last_known_native_focused = Some(handle);
-                        }
+                    if let Ok(mut st) = state_for_done.lock()
+                        && latest_for_done.load(Ordering::SeqCst) == focus_gen
+                        && st.handle_to_pid.contains_key(&handle)
+                    {
+                        st.last_known_native_focused = Some(handle);
                     }
                     sink(PlatformEvent::ApplyOutcome {
                         outcome: ApplyOutcome::FocusApplied {
@@ -2040,16 +2037,16 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
             let Ok(mut st) = self.state.lock() else {
                 return;
             };
-            if let Some(f) = focus {
-                if let Some(target_h) = f.target {
-                    if let Some(&pid) = st.handle_to_pid.get(&target_h) {
-                        let worker = Arc::clone(st.workers.entry(pid).or_insert_with(|| {
-                            Arc::new(PidWorker::new(self.cfg.experimental_native_tabs))
-                        }));
-                        routed_focus = Some((pid, worker, f));
-                    } else {
-                        gone_events.push((target_h, 0));
-                    }
+            if let Some(f) = focus
+                && let Some(target_h) = f.target
+            {
+                if let Some(&pid) = st.handle_to_pid.get(&target_h) {
+                    let worker = Arc::clone(st.workers.entry(pid).or_insert_with(|| {
+                        Arc::new(PidWorker::new(self.cfg.experimental_native_tabs))
+                    }));
+                    routed_focus = Some((pid, worker, f));
+                } else {
+                    gone_events.push((target_h, 0));
                 }
             }
 
@@ -2072,10 +2069,10 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
                 at: self.clock.now(),
             });
         }
-        if let Some((pid, worker, f)) = routed_focus {
-            if worker.mailbox.lock().is_ok_and(|mut mb| mb.push_focus(f)) {
-                touched_pids.insert(pid);
-            }
+        if let Some((pid, worker, f)) = routed_focus
+            && worker.mailbox.lock().is_ok_and(|mut mb| mb.push_focus(f))
+        {
+            touched_pids.insert(pid);
         }
         for (pid, worker, hide) in routed_hides {
             if worker.mailbox.lock().is_ok_and(|mut mb| mb.push_hide(hide)) {
@@ -2221,31 +2218,29 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
                 .values()
                 .next()
                 .is_some_and(|v| v.len() == handles.len())
+            && let Some((&pid, _)) = by_pid.iter().next()
+            && let Some(worker) = self.get_or_create_worker(pid)
         {
-            if let Some((&pid, _)) = by_pid.iter().next() {
-                if let Some(worker) = self.get_or_create_worker(pid) {
-                    let push_res = worker
-                        .mailbox
-                        .lock()
-                        .map_or(Err(PushControlError::Stopped), |mut mb| {
-                            mb.push_control(WorkerControlOp::FetchTitles { token, handles })
-                        });
-                    if let Err(err) = push_res {
-                        let plat_err = match err {
-                            PushControlError::Stopped => PlatformError::WindowGone,
-                            PushControlError::Full => PlatformError::Timeout,
-                        };
-                        (self.event_sink)(PlatformEvent::RpcResult {
-                            token,
-                            result: Err(plat_err),
-                            at: self.clock.now(),
-                        });
-                        return;
-                    }
-                    self.wake_pid_worker_or_fail_token(pid, &worker, token);
-                    return;
-                }
+            let push_res = worker
+                .mailbox
+                .lock()
+                .map_or(Err(PushControlError::Stopped), |mut mb| {
+                    mb.push_control(WorkerControlOp::FetchTitles { token, handles })
+                });
+            if let Err(err) = push_res {
+                let plat_err = match err {
+                    PushControlError::Stopped => PlatformError::WindowGone,
+                    PushControlError::Full => PlatformError::Timeout,
+                };
+                (self.event_sink)(PlatformEvent::RpcResult {
+                    token,
+                    result: Err(plat_err),
+                    at: self.clock.now(),
+                });
+                return;
             }
+            self.wake_pid_worker_or_fail_token(pid, &worker, token);
+            return;
         }
 
         // Multi-PID (or partially unknown) fan-out/gather strictly across Per-PID workers (`C1`, `M2`, `H2`).
@@ -2284,14 +2279,14 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
             } else {
                 false
             };
-            if !dispatched {
-                if let Some(ordered) = self.complete_title_gather_slice(token, pid, Vec::new()) {
-                    (self.event_sink)(PlatformEvent::RpcResult {
-                        token,
-                        result: Ok(RpcPayload::WindowTitles(ordered)),
-                        at: self.clock.now(),
-                    });
-                }
+            if !dispatched
+                && let Some(ordered) = self.complete_title_gather_slice(token, pid, Vec::new())
+            {
+                (self.event_sink)(PlatformEvent::RpcResult {
+                    token,
+                    result: Ok(RpcPayload::WindowTitles(ordered)),
+                    at: self.clock.now(),
+                });
             }
         }
     }
@@ -2558,10 +2553,8 @@ impl<D: MacOsSystemDriver> PlatformBackend for MacOsEngine<D> {
                 }
             }
 
-            if eui_started {
-                if let Ok(mut eui) = worker.eui.lock() {
-                    let _ = eui.maybe_restore(&mut ax_ops, self.clock.now(), true);
-                }
+            if eui_started && let Ok(mut eui) = worker.eui.lock() {
+                let _ = eui.maybe_restore(&mut ax_ops, self.clock.now(), true);
             }
         }
 
@@ -2879,10 +2872,10 @@ mod tests {
                 .drain_mode
                 .lock()
                 .map_or(PidDrainSchedule::RunInline, |g| *g);
-            if mode == PidDrainSchedule::AsyncScheduled {
-                if let Ok(mut g) = self.scheduled_drains.lock() {
-                    g.push(pid);
-                }
+            if mode == PidDrainSchedule::AsyncScheduled
+                && let Ok(mut g) = self.scheduled_drains.lock()
+            {
+                g.push(pid);
             }
             mode
         }

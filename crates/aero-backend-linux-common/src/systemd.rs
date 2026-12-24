@@ -186,10 +186,10 @@ pub fn set_login_item_systemd_blocking(
         if unit_path.exists() {
             // Best-effort disable before removing unit symlink/file.
             let _ = run_systemctl(&["--user", "disable", SYSTEMD_UNIT_NAME]);
-            if let Ok(meta) = std::fs::symlink_metadata(&unit_path) {
-                if !meta.file_type().is_symlink() {
-                    let _ = std::fs::remove_file(&unit_path);
-                }
+            if let Ok(meta) = std::fs::symlink_metadata(&unit_path)
+                && !meta.file_type().is_symlink()
+            {
+                let _ = std::fs::remove_file(&unit_path);
             }
             let _ = run_systemctl(&["--user", "daemon-reload"]);
         } else {
@@ -248,13 +248,13 @@ fn write_unit_file_safe(
             unit_dir.display()
         ))
     })?;
-    if let Ok(meta) = std::fs::symlink_metadata(unit_path) {
-        if meta.file_type().is_symlink() {
-            return Err(PlatformError::OsError(format!(
-                "refusing to overwrite symlink systemd unit '{}'",
-                unit_path.display()
-            )));
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(unit_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(PlatformError::OsError(format!(
+            "refusing to overwrite symlink systemd unit '{}'",
+            unit_path.display()
+        )));
     }
     let seq = NON_LINUX_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = unit_dir.join(format!(

@@ -462,13 +462,12 @@ fn send_over_ipc(cmd: &CmdArgs, request: &ClientRequest) -> i32 {
 
 #[cfg(not(unix))]
 fn send_over_ipc(_cmd: &CmdArgs, _request: &ClientRequest) -> i32 {
-    if let Ok(override_path) = std::env::var("AEROGRID_SOCKET") {
-        if !override_path.is_empty() {
-            if let Err(err) = aero_ipc::validate_windows_pipe_path(&override_path) {
-                eprintln!("ERROR: {err}");
-                return ExitCode::Error.as_i32();
-            }
-        }
+    if let Ok(override_path) = std::env::var("AEROGRID_SOCKET")
+        && !override_path.is_empty()
+        && let Err(err) = aero_ipc::validate_windows_pipe_path(&override_path)
+    {
+        eprintln!("ERROR: {err}");
+        return ExitCode::Error.as_i32();
     }
     eprintln!("ERROR: Windows Named Pipe transport ships in v0.6.0");
     ExitCode::Error.as_i32()

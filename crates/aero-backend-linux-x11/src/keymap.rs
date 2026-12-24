@@ -215,14 +215,15 @@ impl ActiveX11Grabs {
             for (keycode, extra_mods) in keycodes {
                 let effective_mods = base_mods | extra_mods;
                 let is_exact = extra_mods == 0;
-                if let Some(&(_, _, prev_exact)) = lookup.get(&(keycode, effective_mods)) {
-                    if prev_exact && !is_exact {
-                        warnings.push(format!(
+                if let Some(&(_, _, prev_exact)) = lookup.get(&(keycode, effective_mods))
+                    && prev_exact
+                    && !is_exact
+                {
+                    warnings.push(format!(
                             "Skipping fallback grab for '{}' (collides with explicit binding on keycode {keycode})",
                             binding.raw_notation
                         ));
-                        continue;
-                    }
+                    continue;
                 }
                 for &lock_mask in &lock_perms {
                     let grab_mods = ModMask::from(effective_mods | lock_mask);

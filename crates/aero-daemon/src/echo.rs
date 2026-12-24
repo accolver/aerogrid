@@ -146,15 +146,15 @@ impl FocusEchoFsm {
 
     /// Marks the active focus plan as OS-applied and starts the `100 ms` post-apply settle window.
     pub fn on_focus_applied(&mut self, focus_gen: u64, now: SimInstant) {
-        if let Some(exp) = self.expectation.as_mut() {
-            if exp.focus_gen == focus_gen {
-                let settle = now.saturating_add_us(FOCUS_SETTLE_US);
-                exp.settled_until = Some(if settle.0 < exp.hard_deadline.0 {
-                    settle
-                } else {
-                    exp.hard_deadline
-                });
-            }
+        if let Some(exp) = self.expectation.as_mut()
+            && exp.focus_gen == focus_gen
+        {
+            let settle = now.saturating_add_us(FOCUS_SETTLE_US);
+            exp.settled_until = Some(if settle.0 < exp.hard_deadline.0 {
+                settle
+            } else {
+                exp.hard_deadline
+            });
         }
     }
 
@@ -183,10 +183,10 @@ impl FocusEchoFsm {
         if handle == exp.target {
             return true;
         }
-        if let Some(h) = handle {
-            if exp.suppress_from_hiding.contains(&h) {
-                return true;
-            }
+        if let Some(h) = handle
+            && exp.suppress_from_hiding.contains(&h)
+        {
+            return true;
         }
         // Before `FocusApplied` lands, absorb stale pre-command OS focus hops.
         // Once `FocusApplied` landed, during the 100ms settle window also absorb bounces
@@ -197,11 +197,11 @@ impl FocusEchoFsm {
     /// Advances deadline expiration; returns `true` once when a post-settle reconciliation check
     /// should run to ensure keyboard focus is not stranded offscreen.
     pub fn poll_reconcile_check(&mut self, now: SimInstant) -> bool {
-        if let Some(exp) = self.expectation.as_ref() {
-            if now >= exp.active_deadline() {
-                self.expectation = None;
-                self.pending_reconcile_check = true;
-            }
+        if let Some(exp) = self.expectation.as_ref()
+            && now >= exp.active_deadline()
+        {
+            self.expectation = None;
+            self.pending_reconcile_check = true;
         }
         let fire = self.pending_reconcile_check;
         self.pending_reconcile_check = false;
@@ -558,31 +558,28 @@ impl GeometryEchoFsm {
             | ApplyOutcome::Hidden { handle, tx_gen } => {
                 // Only update if the window is STILL logically `Hidden` and `tx_gen` is non-stale;
                 // never allow a delayed `Hidden` outcome to clobber a newer `Applying`/`Idle` state!
-                if let Some(entry) = self.windows.get_mut(handle) {
-                    if let GeometryState::Hidden { expected_gen } = entry.state {
-                        if *tx_gen >= expected_gen {
-                            entry.state = GeometryState::Hidden {
-                                expected_gen: *tx_gen,
-                            };
-                        }
-                    }
+                if let Some(entry) = self.windows.get_mut(handle)
+                    && let GeometryState::Hidden { expected_gen } = entry.state
+                    && *tx_gen >= expected_gen
+                {
+                    entry.state = GeometryState::Hidden {
+                        expected_gen: *tx_gen,
+                    };
                 }
                 GeometryOutcomeAction::None
             }
             ApplyOutcome::DroppedStaleEpoch { handle, tx_gen } => {
-                if let Some(entry) = self.windows.get_mut(handle) {
-                    if let GeometryState::Applying {
+                if let Some(entry) = self.windows.get_mut(handle)
+                    && let GeometryState::Applying {
                         expected_gen,
                         req_rect,
                         ..
                     } = entry.state
-                    {
-                        if *tx_gen >= expected_gen {
-                            entry.state = GeometryState::Idle {
-                                last_expected_rect: Some(req_rect),
-                            };
-                        }
-                    }
+                    && *tx_gen >= expected_gen
+                {
+                    entry.state = GeometryState::Idle {
+                        last_expected_rect: Some(req_rect),
+                    };
                 }
                 GeometryOutcomeAction::None
             }
@@ -594,15 +591,15 @@ impl GeometryEchoFsm {
                 // Per `TDD.md §6.3 B` (`Applying --> Idle : HandleRemapped`), only clear active
                 // `Applying` / `Settling` states; preserve `Hidden`, `Clamped`, `UserManipulating`,
                 // and `Idle`'s `last_expected_rect` across background tab switches (`H2`).
-                if let Some(entry) = self.windows.get_mut(new_handle) {
-                    if matches!(
+                if let Some(entry) = self.windows.get_mut(new_handle)
+                    && matches!(
                         entry.state,
                         GeometryState::Applying { .. } | GeometryState::Settling { .. }
-                    ) {
-                        entry.state = GeometryState::Idle {
-                            last_expected_rect: None,
-                        };
-                    }
+                    )
+                {
+                    entry.state = GeometryState::Idle {
+                        last_expected_rect: None,
+                    };
                 }
                 GeometryOutcomeAction::None
             }
@@ -874,12 +871,12 @@ impl GeometryEchoFsm {
 
     /// Transitioning to `Floating` clears `Clamped` (`TDD.md §6.3 B`).
     pub fn on_transition_to_floating(&mut self, handle: PlatformWindowHandle) {
-        if let Some(entry) = self.windows.get_mut(&handle) {
-            if matches!(entry.state, GeometryState::Clamped { .. }) {
-                entry.state = GeometryState::Idle {
-                    last_expected_rect: None,
-                };
-            }
+        if let Some(entry) = self.windows.get_mut(&handle)
+            && matches!(entry.state, GeometryState::Clamped { .. })
+        {
+            entry.state = GeometryState::Idle {
+                last_expected_rect: None,
+            };
         }
     }
 
@@ -904,13 +901,13 @@ impl GeometryEchoFsm {
     ) -> Vec<PlatformWindowHandle> {
         let mut cleared = Vec::new();
         for &handle in handles {
-            if let Some(entry) = self.windows.get_mut(&handle) {
-                if matches!(entry.state, GeometryState::Clamped { .. }) {
-                    entry.state = GeometryState::Idle {
-                        last_expected_rect: None,
-                    };
-                    cleared.push(handle);
-                }
+            if let Some(entry) = self.windows.get_mut(&handle)
+                && matches!(entry.state, GeometryState::Clamped { .. })
+            {
+                entry.state = GeometryState::Idle {
+                    last_expected_rect: None,
+                };
+                cleared.push(handle);
             }
         }
         cleared

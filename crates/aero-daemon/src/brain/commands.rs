@@ -576,38 +576,36 @@ impl DaemonBrain {
         let res = self
             .world
             .cmd_layout_on(target_ws, target_win, root, &mapped);
-        if let Some(wk) = target_win {
-            if self.world.windows().contains_key(wk)
-                && matches!(
-                    self.world.windows()[wk].placement(),
-                    WindowPlacement::Floating { .. }
-                )
-            {
-                if detaching.is_some() {
-                    let _ = self.world.cmd_fullscreen_on(wk, ToggleMode::Off, false);
-                    if first_float {
-                        let area = self.world.monitors()
-                            [self.world.workspaces()[target_ws].monitor()]
+        if let Some(wk) = target_win
+            && self.world.windows().contains_key(wk)
+            && matches!(
+                self.world.windows()[wk].placement(),
+                WindowPlacement::Floating { .. }
+            )
+        {
+            if detaching.is_some() {
+                let _ = self.world.cmd_fullscreen_on(wk, ToggleMode::Off, false);
+                if first_float {
+                    let area = self.world.monitors()[self.world.workspaces()[target_ws].monitor()]
                         .info
                         .work_area;
-                        if let Some(mut frame) = self.world.windows()[wk].floating_rect {
-                            // Leave a draggable margin on axes previously filled by the tile.
-                            let adjust = |pos: &mut i32, size: &mut i32, span: i32| {
-                                let limit = (span - span / 5).max(1);
-                                if *size > limit {
-                                    *pos = pos.saturating_add((*size - limit) / 2);
-                                    *size = limit;
-                                }
-                            };
-                            adjust(&mut frame.x, &mut frame.width, area.width);
-                            adjust(&mut frame.y, &mut frame.height, area.height);
-                            self.world.set_window_floating_rect(wk, frame);
-                        }
+                    if let Some(mut frame) = self.world.windows()[wk].floating_rect {
+                        // Leave a draggable margin on axes previously filled by the tile.
+                        let adjust = |pos: &mut i32, size: &mut i32, span: i32| {
+                            let limit = (span - span / 5).max(1);
+                            if *size > limit {
+                                *pos = pos.saturating_add((*size - limit) / 2);
+                                *size = limit;
+                            }
+                        };
+                        adjust(&mut frame.x, &mut frame.width, area.width);
+                        adjust(&mut frame.y, &mut frame.height, area.height);
+                        self.world.set_window_floating_rect(wk, frame);
                     }
                 }
-                if let Some(h) = self.world.windows()[wk].platform_handle() {
-                    self.geometry_fsm.on_transition_to_floating(h);
-                }
+            }
+            if let Some(h) = self.world.windows()[wk].platform_handle() {
+                self.geometry_fsm.on_transition_to_floating(h);
             }
         }
         match res {
@@ -1226,10 +1224,11 @@ impl DaemonBrain {
             }
             CmdArgs::DebugWindows { window_id } => {
                 // Private L5 capture must work even with no focus or a wedged bridge.
-                if window_id.is_none() && self.async_gnome() {
-                    if let Some(snapshot) = self.coordinator.gnome_wal_timings() {
-                        return ok_outcome(snapshot);
-                    }
+                if window_id.is_none()
+                    && self.async_gnome()
+                    && let Some(snapshot) = self.coordinator.gnome_wal_timings()
+                {
+                    return ok_outcome(snapshot);
                 }
                 let wk = match self.resolve_optional_window(*window_id, tx) {
                     Ok(Some(wk)) => wk,
@@ -1509,27 +1508,24 @@ impl DaemonBrain {
         if matches!(
             lhs,
             aero_cli_args::FormatVar::Window(aero_cli_args::WindowFormatVar::WindowTitle)
-        ) {
-            if let Some(wk) = wk {
-                if matches!(
-                    self.world.windows()[wk].title_hydration,
-                    aero_core::TitleHydrationState::Unhydrated { .. }
-                ) {
-                    if let Some(handle) = self.world.windows()[wk].platform_handle() {
-                        let pid = self.world.windows()[wk].pid;
-                        let token = self.alloc_cmd_token();
-                        self.backend.fetch_window_titles_async(token, vec![handle]);
-                        return CmdStepOutcome::Suspend {
-                            token,
-                            kind: PendingRpcKind::FetchTitlesThenResume {
-                                cmd: cmd.clone(),
-                                requested_handles: vec![handle],
-                            },
-                            pid_hint: Some(pid),
-                        };
-                    }
-                }
-            }
+        ) && let Some(wk) = wk
+            && matches!(
+                self.world.windows()[wk].title_hydration,
+                aero_core::TitleHydrationState::Unhydrated { .. }
+            )
+            && let Some(handle) = self.world.windows()[wk].platform_handle()
+        {
+            let pid = self.world.windows()[wk].pid;
+            let token = self.alloc_cmd_token();
+            self.backend.fetch_window_titles_async(token, vec![handle]);
+            return CmdStepOutcome::Suspend {
+                token,
+                kind: PendingRpcKind::FetchTitlesThenResume {
+                    cmd: cmd.clone(),
+                    requested_handles: vec![handle],
+                },
+                pid_hint: Some(pid),
+            };
         }
         let ctx = FormatContext {
             world: &self.world,
@@ -1961,10 +1957,10 @@ impl DaemonBrain {
         explicit: Option<&LogicalWorkspaceName>,
         tx: &ActiveTransaction,
     ) -> WorkspaceKey {
-        if let Some(name) = explicit.or(tx.anchor_workspace.as_ref()) {
-            if let Some(&ws) = self.world.workspace_by_name().get(name) {
-                return ws;
-            }
+        if let Some(name) = explicit.or(tx.anchor_workspace.as_ref())
+            && let Some(&ws) = self.world.workspace_by_name().get(name)
+        {
+            return ws;
         }
         self.world.global_focus().workspace
     }
@@ -2061,10 +2057,10 @@ impl DaemonBrain {
                     .map(|&mk| self.world.monitors()[mk].info.clone())
                     .collect();
                 for desc in descs {
-                    if let Some(matched) = resolve_monitor_description(desc, &monitors) {
-                        if let Some(idx) = monitors.iter().position(|m| m.id == matched.id) {
-                            return Ok(MonitorTarget::Index(idx));
-                        }
+                    if let Some(matched) = resolve_monitor_description(desc, &monitors)
+                        && let Some(idx) = monitors.iter().position(|m| m.id == matched.id)
+                    {
+                        return Ok(MonitorTarget::Index(idx));
                     }
                 }
                 Err("No monitor matched target pattern".to_owned())

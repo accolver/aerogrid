@@ -109,19 +109,19 @@ fn collect_watch_plan(config_path: &Path) -> io::Result<(Vec<WatchTarget>, Vec<P
     })?;
 
     let mut targets: Vec<WatchTarget> = vec![WatchTarget::new(parent_dir, target_name)];
-    if let Ok(canon) = std::fs::canonicalize(config_path) {
-        if let (Some(canon_parent), Some(canon_name)) = (
+    if let Ok(canon) = std::fs::canonicalize(config_path)
+        && let (Some(canon_parent), Some(canon_name)) = (
             canon.parent().filter(|p| !p.as_os_str().is_empty()),
             canon.file_name(),
-        ) {
-            let target = WatchTarget::new(canon_parent.to_path_buf(), OsString::from(canon_name));
-            let duplicate = targets.iter().any(|existing| {
-                existing.file_name == target.file_name
-                    && existing.canonical_or_parent() == target.canonical_or_parent()
-            });
-            if !duplicate {
-                targets.push(target);
-            }
+        )
+    {
+        let target = WatchTarget::new(canon_parent.to_path_buf(), OsString::from(canon_name));
+        let duplicate = targets.iter().any(|existing| {
+            existing.file_name == target.file_name
+                && existing.canonical_or_parent() == target.canonical_or_parent()
+        });
+        if !duplicate {
+            targets.push(target);
         }
     }
 

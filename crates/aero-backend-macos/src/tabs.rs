@@ -142,10 +142,10 @@ impl NativeTabTracker {
             .collect();
 
         let (old_wid, new_wid) = match_native_tab_remap(&prev_pairs, &curr_pairs)?;
-        if let Some(main_wid) = active_main_wid {
-            if new_wid != main_wid {
-                return None;
-            }
+        if let Some(main_wid) = active_main_wid
+            && new_wid != main_wid
+        {
+            return None;
         }
         let new_obs = curr_windows.iter().find(|w| w.cg_window_id == new_wid)?;
         if let (Some(prev_rect), Some(new_rect)) = (

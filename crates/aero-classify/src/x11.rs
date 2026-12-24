@@ -418,12 +418,12 @@ pub fn parse_xft_dpi_scale(resource_manager: &str) -> f64 {
             continue;
         };
         let key = key.trim();
-        if key == "Xft.dpi" || key == "*dpi" || key == "*.dpi" {
-            if let Ok(dpi) = value.trim().parse::<f64>() {
-                if dpi.is_finite() && (48.0..=384.0).contains(&dpi) {
-                    scale = dpi / 96.0;
-                }
-            }
+        if (key == "Xft.dpi" || key == "*dpi" || key == "*.dpi")
+            && let Ok(dpi) = value.trim().parse::<f64>()
+            && dpi.is_finite()
+            && (48.0..=384.0).contains(&dpi)
+        {
+            scale = dpi / 96.0;
         }
     }
     scale

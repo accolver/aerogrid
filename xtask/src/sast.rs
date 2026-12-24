@@ -485,23 +485,22 @@ pub fn scan_rust_source(rel_path: &Path, source: &str) -> Vec<SastFinding> {
             && tokens
                 .get(idx + 1)
                 .is_some_and(|name| matches!(name.text.as_str(), "activate" | "event"))
+            && let Some(body) = find_fn_body_tokens(&tokens, idx)
         {
-            if let Some(body) = find_fn_body_tokens(&tokens, idx) {
-                let before_dispatch = body
-                    .iter()
-                    .position(|t| t.text == "event_sink")
-                    .unwrap_or(body.len());
-                if !body[..before_dispatch]
-                    .iter()
-                    .any(|t| t.text == "authorize_plasma")
-                {
-                    findings.push(SastFinding {
-                        rule_id: "sast.rust.plasma-tray-role",
-                        path: rel_path.to_path_buf(),
-                        line: tok.line,
-                        message: "require Plasma role authorization before tray dispatch".into(),
-                    });
-                }
+            let before_dispatch = body
+                .iter()
+                .position(|t| t.text == "event_sink")
+                .unwrap_or(body.len());
+            if !body[..before_dispatch]
+                .iter()
+                .any(|t| t.text == "authorize_plasma")
+            {
+                findings.push(SastFinding {
+                    rule_id: "sast.rust.plasma-tray-role",
+                    path: rel_path.to_path_buf(),
+                    line: tok.line,
+                    message: "require Plasma role authorization before tray dispatch".into(),
+                });
             }
         }
         if rel_str.starts_with("crates/aero-daemon/src/")
@@ -986,12 +985,10 @@ fn find_enclosing_command_new_ident(ctx: &RustScanCtx<'_>, lit_idx: usize) -> Op
                 .get(pos + 2)
                 .is_some_and(|t| t.kind == TokenKind::Ident && t.text == "new")
             && ctx.tokens.get(pos + 3).is_some_and(|t| t.text == "(")
+            && let Some(close) = find_matching_delim(ctx.tokens, pos + 4, "(", ")")
+            && lit_idx < close
         {
-            if let Some(close) = find_matching_delim(ctx.tokens, pos + 4, "(", ")") {
-                if lit_idx < close {
-                    return Some(pos);
-                }
-            }
+            return Some(pos);
         }
     }
     None
@@ -1035,41 +1032,38 @@ fn collect_command_args_for_literal<'a>(
         }
     }
 
-    if let Some(cmd_ident_idx) = find_enclosing_command_new_ident(ctx, idx) {
-        if let Some(var_name) = find_assigned_command_var(ctx, cmd_ident_idx) {
-            let mut brace_depth: i32 = 0;
-            while let Some(t) = ctx.tokens.get(cur) {
-                if t.kind == TokenKind::Punct {
-                    if t.text == "{" {
-                        brace_depth += 1;
-                    } else if t.text == "}" {
-                        brace_depth -= 1;
-                        if brace_depth < 0 {
-                            break;
-                        }
+    if let Some(cmd_ident_idx) = find_enclosing_command_new_ident(ctx, idx)
+        && let Some(var_name) = find_assigned_command_var(ctx, cmd_ident_idx)
+    {
+        let mut brace_depth: i32 = 0;
+        while let Some(t) = ctx.tokens.get(cur) {
+            if t.kind == TokenKind::Punct {
+                if t.text == "{" {
+                    brace_depth += 1;
+                } else if t.text == "}" {
+                    brace_depth -= 1;
+                    if brace_depth < 0 {
+                        break;
                     }
                 }
-                if t.kind == TokenKind::Ident && t.text == var_name {
-                    let mut chain_cur = cur + 1;
-                    let mut consumed_any = false;
-                    // Consume chained `.arg(...).arg(...).args(...)` calls on `var_name` (`#5`).
-                    while let Some(next_cur) = try_consume_arg_call(
-                        ctx.tokens,
-                        chain_cur,
-                        &mut arg_count,
-                        &mut string_args,
-                    ) {
-                        in_arg_call = true;
-                        consumed_any = true;
-                        chain_cur = next_cur;
-                    }
-                    if consumed_any {
-                        cur = chain_cur;
-                        continue;
-                    }
-                }
-                cur += 1;
             }
+            if t.kind == TokenKind::Ident && t.text == var_name {
+                let mut chain_cur = cur + 1;
+                let mut consumed_any = false;
+                // Consume chained `.arg(...).arg(...).args(...)` calls on `var_name` (`#5`).
+                while let Some(next_cur) =
+                    try_consume_arg_call(ctx.tokens, chain_cur, &mut arg_count, &mut string_args)
+                {
+                    in_arg_call = true;
+                    consumed_any = true;
+                    chain_cur = next_cur;
+                }
+                if consumed_any {
+                    cur = chain_cur;
+                    continue;
+                }
+            }
+            cur += 1;
         }
     }
 
@@ -1180,12 +1174,12 @@ fn check_macos_notary_password_rust(
     // Case A: multi-statement `let mut c = Command::new("/usr/bin/xcrun"); c.arg("notarytool"); c.arg("--password");`
     if matches!(tok.text.as_str(), "xcrun" | "/usr/bin/xcrun") {
         let (_, _, string_args) = collect_command_args_for_literal(ctx, idx);
-        if string_args.iter().any(|&(_, v)| v == "notarytool") {
-            if let Some(&(bad_line, bad_val)) = string_args
+        if string_args.iter().any(|&(_, v)| v == "notarytool")
+            && let Some(&(bad_line, bad_val)) = string_args
                 .iter()
                 .find(|&&(_, v)| is_forbidden_notary_arg(v))
-            {
-                findings.push(SastFinding {
+        {
+            findings.push(SastFinding {
                     rule_id: "sast.rust.macos-notary-password-cli",
                     path: ctx.rel_path.to_path_buf(),
                     line: bad_line,
@@ -1193,7 +1187,6 @@ fn check_macos_notary_password_rust(
                         "never pass `{bad_val}` to `notarytool` on the CLI (use `--keychain-profile <profile>`; TDD.md §11)"
                     ),
                 });
-            }
         }
         return;
     }
@@ -1280,10 +1273,10 @@ fn check_objc_method_catch_unwind(
         .is_some_and(|t| t.kind == TokenKind::Ident && t.text == "pub")
     {
         cursor += 1;
-        if ctx.tokens.get(cursor).is_some_and(|t| t.text == "(") {
-            if let Some(p_end) = find_matching_delim(ctx.tokens, cursor + 1, "(", ")") {
-                cursor = p_end + 1;
-            }
+        if ctx.tokens.get(cursor).is_some_and(|t| t.text == "(")
+            && let Some(p_end) = find_matching_delim(ctx.tokens, cursor + 1, "(", ")")
+        {
+            cursor = p_end + 1;
         }
     }
     if ctx
@@ -1304,15 +1297,15 @@ fn check_objc_method_catch_unwind(
     {
         return;
     }
-    if let Some(body_tokens) = find_fn_body_tokens(ctx.tokens, cursor + 2) {
-        if !body_invokes_catch_unwind(body_tokens) {
-            findings.push(SastFinding {
+    if let Some(body_tokens) = find_fn_body_tokens(ctx.tokens, cursor + 2)
+        && !body_invokes_catch_unwind(body_tokens)
+    {
+        findings.push(SastFinding {
                 rule_id: "sast.rust.ffi-missing-catch-unwind",
                 path: ctx.rel_path.to_path_buf(),
                 line: fn_tok.line,
                 message: "Objective-C `#[unsafe(method(...))]` callback must guard its body with `catch_unwind(...)` (AGENTS.md §5.1)".to_owned(),
             });
-        }
     }
 }
 
@@ -1352,46 +1345,45 @@ fn check_macos_codesign_deep_rust(
         && ctx.tokens[idx - 2].text == "new"
         && ctx.tokens[idx - 3].text == "::"
         && ctx.command_aliases.contains(&ctx.tokens[idx - 4].text)
+        && let Some(var_name) = find_assigned_command_var(ctx, idx - 4)
     {
-        if let Some(var_name) = find_assigned_command_var(ctx, idx - 4) {
-            let mut brace_depth: i32 = 0;
-            while let Some(t) = ctx.tokens.get(cur) {
-                if t.kind == TokenKind::Punct {
-                    if t.text == "{" {
-                        brace_depth += 1;
-                    } else if t.text == "}" {
-                        brace_depth -= 1;
-                        if brace_depth < 0 {
-                            break;
-                        }
+        let mut brace_depth: i32 = 0;
+        while let Some(t) = ctx.tokens.get(cur) {
+            if t.kind == TokenKind::Punct {
+                if t.text == "{" {
+                    brace_depth += 1;
+                } else if t.text == "}" {
+                    brace_depth -= 1;
+                    if brace_depth < 0 {
+                        break;
                     }
                 }
-                if t.kind == TokenKind::Ident
-                    && t.text == var_name
-                    && ctx.tokens.get(cur + 1).is_some_and(|p| p.text == ".")
-                    && ctx.tokens.get(cur + 2).is_some_and(|m| {
-                        m.kind == TokenKind::Ident && matches!(m.text.as_str(), "arg" | "args")
-                    })
-                {
-                    let mut stmt = cur + 3;
-                    while let Some(st) = ctx.tokens.get(stmt) {
-                        if st.text == ";" || st.text == "}" {
-                            break;
-                        }
-                        if st.kind == TokenKind::StringLit && st.text == "--deep" {
-                            findings.push(SastFinding {
+            }
+            if t.kind == TokenKind::Ident
+                && t.text == var_name
+                && ctx.tokens.get(cur + 1).is_some_and(|p| p.text == ".")
+                && ctx.tokens.get(cur + 2).is_some_and(|m| {
+                    m.kind == TokenKind::Ident && matches!(m.text.as_str(), "arg" | "args")
+                })
+            {
+                let mut stmt = cur + 3;
+                while let Some(st) = ctx.tokens.get(stmt) {
+                    if st.text == ";" || st.text == "}" {
+                        break;
+                    }
+                    if st.kind == TokenKind::StringLit && st.text == "--deep" {
+                        findings.push(SastFinding {
                                 rule_id: "sast.rust.macos-codesign-deep",
                                 path: ctx.rel_path.to_path_buf(),
                                 line: st.line,
                                 message: "never invoke `codesign --deep` (sign nested binaries strictly inside-out; AGENTS.md §4, TDD.md §11)".to_owned(),
                             });
-                            return;
-                        }
-                        stmt += 1;
+                        return;
                     }
+                    stmt += 1;
                 }
-                cur += 1;
             }
+            cur += 1;
         }
     }
 }
@@ -1580,15 +1572,15 @@ fn check_extern_fn_catch_unwind(
         return;
     }
 
-    if let Some(body_tokens) = find_fn_body_tokens(ctx.tokens, fn_idx + 2) {
-        if !body_invokes_catch_unwind(body_tokens) {
-            findings.push(SastFinding {
+    if let Some(body_tokens) = find_fn_body_tokens(ctx.tokens, fn_idx + 2)
+        && !body_invokes_catch_unwind(body_tokens)
+    {
+        findings.push(SastFinding {
                 rule_id: "sast.rust.ffi-missing-catch-unwind",
                 path: ctx.rel_path.to_path_buf(),
                 line: tok.line,
                 message: "`extern` callback must guard its body with a `catch_unwind(...)` call (AGENTS.md §5.1)".to_owned(),
             });
-        }
     }
 }
 
@@ -1660,19 +1652,18 @@ fn is_suspicious_shell_command(tokens: &[Token], arg_start_idx: usize) -> bool {
                 t.kind == TokenKind::Ident && matches!(t.text.as_str(), "arg" | "args")
             })
             && tokens.get(cursor + 2).is_some_and(|t| t.text == "(")
+            && let Some(arg_end) = find_matching_delim(tokens, cursor + 3, "(", ")")
         {
-            if let Some(arg_end) = find_matching_delim(tokens, cursor + 3, "(", ")") {
-                for tok in &tokens[cursor + 3..arg_end] {
-                    if tok.kind == TokenKind::StringLit {
-                        let lower = tok.text.to_ascii_lowercase();
-                        if SHELL_EXEC_FLAGS.contains(&lower.as_str()) {
-                            return true;
-                        }
+            for tok in &tokens[cursor + 3..arg_end] {
+                if tok.kind == TokenKind::StringLit {
+                    let lower = tok.text.to_ascii_lowercase();
+                    if SHELL_EXEC_FLAGS.contains(&lower.as_str()) {
+                        return true;
                     }
                 }
-                cursor = arg_end + 1;
-                continue;
             }
+            cursor = arg_end + 1;
+            continue;
         }
         cursor += 1;
     }
@@ -1846,12 +1837,10 @@ fn body_invokes_catch_unwind(body_tokens: &[Token]) -> bool {
         if next.kind == TokenKind::Punct
             && next.text == "::"
             && body_tokens.get(idx + 2).is_some_and(|t| t.text == "<")
+            && let Some(gt_idx) = find_matching_delim(body_tokens, idx + 3, "<", ">")
+            && body_tokens.get(gt_idx + 1).is_some_and(|t| t.text == "(")
         {
-            if let Some(gt_idx) = find_matching_delim(body_tokens, idx + 3, "<", ">") {
-                if body_tokens.get(gt_idx + 1).is_some_and(|t| t.text == "(") {
-                    return true;
-                }
-            }
+            return true;
         }
     }
     false
@@ -1884,10 +1873,10 @@ fn has_sast_allow(lines: &[&str], one_based_line: usize, rule_tag: &str) -> bool
             continue;
         }
         if let Some(comment) = trimmed.strip_prefix("//") {
-            if let Some((_, reason)) = comment.split_once(&marker) {
-                if !reason.trim().is_empty() {
-                    return true;
-                }
+            if let Some((_, reason)) = comment.split_once(&marker)
+                && !reason.trim().is_empty()
+            {
+                return true;
             }
             continue;
         }
@@ -2473,16 +2462,16 @@ pub fn scan_workflow_source(rel_path: &Path, content: &str) -> Vec<SastFinding> 
             });
         }
 
-        if let Some(run_indent) = in_run_block_indent {
-            if indent <= run_indent {
-                flush_shell_line(
-                    rel_path,
-                    &mut continued_shell_line,
-                    continued_shell_start_line,
-                    &mut findings,
-                );
-                in_run_block_indent = None;
-            }
+        if let Some(run_indent) = in_run_block_indent
+            && indent <= run_indent
+        {
+            flush_shell_line(
+                rel_path,
+                &mut continued_shell_line,
+                continued_shell_start_line,
+                &mut findings,
+            );
+            in_run_block_indent = None;
         }
 
         if let Some(after_run) = extract_run_value(trimmed) {
@@ -2863,14 +2852,13 @@ fn has_pem_private_key(line: &str) -> bool {
     let mut rest = line;
     while let Some((_, after_begin)) = rest.split_once(PEM_BEGIN_MARKER) {
         for end_marker in [PEM_END_MARKER, PEM_END_BLOCK_MARKER] {
-            if let Some((label, _)) = after_begin.split_once(end_marker) {
-                if label.len() <= 32
-                    && label.bytes().all(|b| {
-                        b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ' || b == b'-'
-                    })
-                {
-                    return true;
-                }
+            if let Some((label, _)) = after_begin.split_once(end_marker)
+                && label.len() <= 32
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ' || b == b'-')
+            {
+                return true;
             }
         }
         rest = after_begin;
@@ -3024,12 +3012,11 @@ fn collect_files_by_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if file_type.is_dir() {
             collect_files_by_ext(&path, exts, out);
-        } else if file_type.is_file() {
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if exts.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)) {
-                    out.push(path);
-                }
-            }
+        } else if file_type.is_file()
+            && let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && exts.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        {
+            out.push(path);
         }
     }
 }

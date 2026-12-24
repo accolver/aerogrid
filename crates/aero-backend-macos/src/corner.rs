@@ -426,8 +426,9 @@ pub(crate) fn plan_with_inset(
         let interior = Some(monitor.rect.x) != min_x && Some(monitor.rect.right()) != max_x;
         let oversized = window_size.width > monitor.work_area.width
             || window_size.height > monitor.work_area.height;
-        if !zoom && (interior || oversized) {
-            if let Some(point) = all_monitors
+        if !zoom
+            && (interior || oversized)
+            && let Some(point) = all_monitors
                 .iter()
                 .filter(|m| {
                     Some(m.work_area.right()) == max_x
@@ -440,9 +441,8 @@ pub(crate) fn plan_with_inset(
                 .filter(|(m, p)| spill(m, *p) == 0)
                 .map(|(_, p)| p)
                 .min_by_key(|p| (p.y.abs_diff(initial.y), p.y))
-            {
-                return point;
-            }
+        {
+            return point;
         }
         return initial;
     }

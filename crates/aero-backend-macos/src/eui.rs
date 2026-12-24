@@ -468,10 +468,10 @@ impl EuiSessionState {
     }
 
     fn touch(&mut self, now: SimInstant) {
-        if let EuiState::DisabledForBatch { last_op_at } = &mut self.state {
-            if now > *last_op_at {
-                *last_op_at = now;
-            }
+        if let EuiState::DisabledForBatch { last_op_at } = &mut self.state
+            && now > *last_op_at
+        {
+            *last_op_at = now;
         }
     }
 }
