@@ -16,9 +16,9 @@ use aero_config::{SynthesizedConfig, TargetProfile};
 use aero_platform::{BackendCapabilities, SimInstant};
 
 pub use commands::{
-    CommandError, FocusTarget, InnerGapsTarget, LayoutToggleTarget, MAX_RUNTIME_INNER_GAP_PX,
-    MonitorTarget, MoveBoundaries, MoveBoundariesAction, MoveOptions, SplitOrientation,
-    SwapOptions, SwapTarget, ToggleMode,
+    CommandError, FocusTarget, GapsTarget, LayoutToggleTarget, MAX_RUNTIME_GAP_PX, MonitorTarget,
+    MoveBoundaries, MoveBoundariesAction, MoveOptions, SplitOrientation, SwapOptions, SwapTarget,
+    ToggleMode,
 };
 pub use focus::{
     CardinalDirection, FloatingFocusProjection, FocusBoundaries, FocusBoundariesAction,
@@ -1250,54 +1250,101 @@ mod tests {
         let orig_restore = world.windows()[w1].last_restore_rect;
 
         // Visual no-op on negative TOML gaps.
-        assert!(!world.cmd_gaps(InnerGapsTarget::Both, ResizeMode::Sub(5)));
+        assert!(!world.cmd_gaps(GapsTarget::Inner, ResizeMode::Sub(5)));
         assert_eq!(world.settings.gaps.inner_horizontal, -10);
 
         // Increasing from effective 0 moves visibly to 5.
-        assert!(world.cmd_gaps(InnerGapsTarget::Both, ResizeMode::Add(5)));
+        assert!(world.cmd_gaps(GapsTarget::Inner, ResizeMode::Add(5)));
         assert_eq!(world.settings.gaps.inner_horizontal, 5);
         assert_eq!(world.settings.gaps.inner_vertical, 5);
 
-        // Clamps to MAX_RUNTIME_INNER_GAP_PX on absurd IPC input and ignores no-op repeat.
-        assert!(world.cmd_gaps(InnerGapsTarget::Horizontal, ResizeMode::Set(i32::MAX)));
-        assert_eq!(
-            world.settings.gaps.inner_horizontal,
-            MAX_RUNTIME_INNER_GAP_PX
-        );
-        assert!(!world.cmd_gaps(InnerGapsTarget::Horizontal, ResizeMode::Add(10)));
+        // Clamps to MAX_RUNTIME_GAP_PX on absurd IPC input and ignores no-op repeat.
+        assert!(world.cmd_gaps(GapsTarget::InnerHorizontal, ResizeMode::Set(i32::MAX)));
+        assert_eq!(world.settings.gaps.inner_horizontal, MAX_RUNTIME_GAP_PX);
+        assert!(!world.cmd_gaps(GapsTarget::InnerHorizontal, ResizeMode::Add(10)));
 
         // Shrinking back to 0 works and reports false once at floor.
-        assert!(world.cmd_gaps(InnerGapsTarget::Both, ResizeMode::Sub(500)));
+        assert!(world.cmd_gaps(GapsTarget::Inner, ResizeMode::Sub(500)));
         assert_eq!(world.settings.gaps.inner_horizontal, 0);
         assert_eq!(world.settings.gaps.inner_vertical, 0);
-        assert!(!world.cmd_gaps(InnerGapsTarget::Both, ResizeMode::Sub(5)));
+        assert!(!world.cmd_gaps(GapsTarget::Inner, ResizeMode::Sub(5)));
 
-        // `visible_multi_child_tile_handles` filters by affected axis and skips fullscreen.
-        let handles = world.visible_multi_child_tile_handles(InnerGapsTarget::Both);
+        // Zero-size physical rects never overwrite `last_restore_rect`.
+        world.settings.gaps.inner_horizontal = 2000;
+        let _ = world.layout_workspace(ws);
+        assert_eq!(world.windows()[w1].last_restore_rect, orig_restore);
+        assert_eq!(world.windows()[w2].last_restore_rect.width, 500);
+        world.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn visible_affected_tile_handles_filters_axis_nested_and_fullscreen() {
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                0,
+                1000,
+                600,
+                CoordSpace::Logical,
+                1.0,
+                0,
+            )],
+            CoreSettings::default(),
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+        let _w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 500, 600),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w2 = must_insert(
+            &mut world,
+            2,
+            Rect::new(500, 0, 500, 600),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let _ = world.layout_workspace(ws);
+
+        let handles = world.visible_affected_tile_handles(GapsTarget::Inner);
         assert_eq!(handles.len(), 2);
         assert!(handles.contains(&PlatformWindowHandle(1)));
         assert!(handles.contains(&PlatformWindowHandle(2)));
         assert_eq!(
-            world.visible_multi_child_tile_handles(InnerGapsTarget::Vertical),
+            world.visible_affected_tile_handles(GapsTarget::InnerVertical),
             Vec::<PlatformWindowHandle>::new()
         );
         assert_eq!(
             world
-                .visible_multi_child_tile_handles(InnerGapsTarget::Horizontal)
+                .visible_affected_tile_handles(GapsTarget::InnerHorizontal)
                 .len(),
             2
         );
         if let Some(win) = world.windows.get_mut(w2) {
             win.is_fullscreen = true;
+            win.no_outer_gaps_in_fullscreen = false;
         }
         assert_eq!(
-            world.visible_multi_child_tile_handles(InnerGapsTarget::Horizontal),
+            world.visible_affected_tile_handles(GapsTarget::InnerHorizontal),
+            vec![PlatformWindowHandle(1)]
+        );
+        let outer_with_fs = world.visible_affected_tile_handles(GapsTarget::Outer);
+        assert!(outer_with_fs.contains(&PlatformWindowHandle(1)));
+        assert!(outer_with_fs.contains(&PlatformWindowHandle(2)));
+        if let Some(win) = world.windows.get_mut(w2) {
+            win.no_outer_gaps_in_fullscreen = true;
+        }
+        assert_eq!(
+            world.visible_affected_tile_handles(GapsTarget::Outer),
             vec![PlatformWindowHandle(1)]
         );
         if let Some(win) = world.windows.get_mut(w2) {
             win.is_fullscreen = false;
+            win.no_outer_gaps_in_fullscreen = false;
         }
-        // Nested vertical sub-container inside horizontal root still receives horizontal gap changes.
         let w3 = must_insert(
             &mut world,
             3,
@@ -1307,17 +1354,129 @@ mod tests {
         );
         assert!(world.focus_window(w2, false));
         assert_eq!(world.cmd_join_with(CardinalDirection::Right), Ok(true));
-        let nested = world.visible_multi_child_tile_handles(InnerGapsTarget::Horizontal);
+        let nested = world.visible_affected_tile_handles(GapsTarget::InnerHorizontal);
         assert!(nested.contains(&PlatformWindowHandle(1)));
         assert!(nested.contains(&PlatformWindowHandle(2)));
         assert!(nested.contains(&PlatformWindowHandle(3)));
         let _ = w3;
+        world.assert_invariants(true, true);
+    }
 
-        // Zero-size physical rects never overwrite `last_restore_rect`.
-        world.settings.gaps.inner_horizontal = 2000;
+    #[test]
+    fn visible_affected_tile_handles_includes_sole_window_only_for_outer_and_all() {
+        let mut solo = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                0,
+                1000,
+                600,
+                CoordSpace::Logical,
+                1.0,
+                0,
+            )],
+            CoreSettings::default(),
+        );
+        let solo_ws = solo.global_focus().workspace;
+        let solo_root = solo.workspaces()[solo_ws].root_tiling();
+        let solo_w = must_insert(
+            &mut solo,
+            10,
+            Rect::new(0, 0, 1000, 600),
+            WindowPlacement::Tiling { parent: solo_root },
+            true,
+        );
+        let _ = solo.layout_workspace(solo_ws);
+        assert_eq!(
+            solo.visible_affected_tile_handles(GapsTarget::Inner),
+            Vec::<PlatformWindowHandle>::new()
+        );
+        assert_eq!(
+            solo.visible_affected_tile_handles(GapsTarget::Outer),
+            vec![PlatformWindowHandle(10)]
+        );
+        assert_eq!(
+            solo.visible_affected_tile_handles(GapsTarget::All),
+            vec![PlatformWindowHandle(10)]
+        );
+        if let Some(w) = solo.windows.get_mut(solo_w) {
+            w.is_fullscreen = true;
+            w.no_outer_gaps_in_fullscreen = false;
+        }
+        assert_eq!(
+            solo.visible_affected_tile_handles(GapsTarget::All),
+            vec![PlatformWindowHandle(10)]
+        );
+        if let Some(w) = solo.windows.get_mut(solo_w) {
+            w.no_outer_gaps_in_fullscreen = true;
+        }
+        assert_eq!(
+            solo.visible_affected_tile_handles(GapsTarget::All),
+            Vec::<PlatformWindowHandle>::new()
+        );
+        solo.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn cmd_gaps_all_and_outer_preserve_fullscreen_and_floating_rects_when_collapsed() {
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                0,
+                400,
+                400,
+                CoordSpace::Logical,
+                1.0,
+                0,
+            )],
+            CoreSettings::default(),
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+        let w_tile = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 400, 400),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w_float = must_insert(
+            &mut world,
+            2,
+            Rect::new(40, 40, 200, 150),
+            WindowPlacement::Floating { workspace: ws },
+            true,
+        );
         let _ = world.layout_workspace(ws);
-        assert_eq!(world.windows()[w1].last_restore_rect, orig_restore);
-        assert_eq!(world.windows()[w2].last_restore_rect.width, 500);
+        let float_restore = world.windows()[w_float].floating_rect;
+
+        // Both inner and outer advance on `GapsTarget::All`.
+        assert!(world.cmd_gaps(GapsTarget::All, ResizeMode::Add(5)));
+        assert_eq!(world.settings.gaps.inner_horizontal, 5);
+        assert_eq!(world.settings.gaps.inner_vertical, 5);
+        assert_eq!(world.settings.gaps.outer_left, 5);
+        assert_eq!(world.settings.gaps.outer_right, 5);
+        assert_eq!(world.settings.gaps.outer_top, 5);
+        assert_eq!(world.settings.gaps.outer_bottom, 5);
+
+        let tile_restore = world.windows()[w_tile].last_restore_rect;
+        // Collapsing `virtual_root` with outer = 256 preserves tiling & floating fullscreen restore rects.
+        if let Some(w) = world.windows.get_mut(w_tile) {
+            w.is_fullscreen = true;
+            w.no_outer_gaps_in_fullscreen = false;
+        }
+        if let Some(w) = world.windows.get_mut(w_float) {
+            w.is_fullscreen = true;
+            w.no_outer_gaps_in_fullscreen = false;
+        }
+        assert!(world.cmd_gaps(GapsTarget::Outer, ResizeMode::Set(MAX_RUNTIME_GAP_PX)));
+        assert_eq!(world.windows()[w_tile].last_restore_rect, tile_restore);
+        assert_eq!(world.windows()[w_tile].safe_restore_rect(), tile_restore);
+        assert_eq!(world.windows()[w_float].floating_rect, float_restore);
+        assert_eq!(world.windows()[w_float].safe_restore_rect(), Rect::new(40, 40, 200, 150));
+        assert_eq!(
+            world.windows()[w_float].last_restore_rect,
+            Rect::new(40, 40, 200, 150)
+        );
         world.assert_invariants(true, true);
     }
 
@@ -1344,7 +1503,7 @@ mod tests {
                 ..CoreSettings::default()
             },
         );
-        assert!(world.cmd_gaps(InnerGapsTarget::Both, ResizeMode::Add(5)));
+        assert!(world.cmd_gaps(GapsTarget::Inner, ResizeMode::Add(5)));
         assert_eq!(world.settings.monitor_gaps[0].inner_horizontal, 9);
         assert_eq!(world.settings.monitor_gaps[1].inner_horizontal, 15);
     }

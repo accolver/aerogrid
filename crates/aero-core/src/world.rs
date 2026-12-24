@@ -330,6 +330,15 @@ impl WindowNode {
         self.platform_handle
     }
 
+    /// Returns the most recent non-empty frame suitable for WAL hide recovery,
+    /// skipping zero-dimension transient rects produced when extreme gaps collapse a container.
+    pub fn safe_restore_rect(&self) -> Rect {
+        self.last_physical_rect
+            .filter(|r| r.width > 0 && r.height > 0)
+            .or_else(|| self.floating_rect.filter(|r| r.width > 0 && r.height > 0))
+            .unwrap_or(self.last_restore_rect)
+    }
+
     pub const fn placement(&self) -> WindowPlacement {
         self.placement
     }

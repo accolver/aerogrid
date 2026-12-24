@@ -311,7 +311,9 @@ impl CmdKind {
             Self::Fullscreen => {
                 "USAGE: aerogrid fullscreen [--no-outer-gaps] [--fail-if-noop] [--window-id <window-id>] [on|off]"
             }
-            Self::Gaps => "USAGE: aerogrid gaps (inner|inner-horizontal|inner-vertical) [+|-]<number>",
+            Self::Gaps => {
+                "USAGE: aerogrid gaps (all|inner|inner-horizontal|inner-vertical|outer) [+|-]<number>"
+            }
             Self::InstallBridge => {
                 "USAGE: aerogrid install-bridge [--resolve-conflicts] (gnome|kde)"
             }
@@ -552,9 +554,11 @@ pub enum ResizeUnitsArg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GapsTargetArg {
+    All,
     Inner,
     InnerHorizontal,
     InnerVertical,
+    Outer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

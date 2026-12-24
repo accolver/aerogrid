@@ -15,7 +15,7 @@ use aero_cli_args::{
 use aero_config::{ParseOptions, parse_config_str, resolve_monitor_description};
 use aero_core::{
     CardinalDirection, FocusBoundaries, FocusBoundariesAction, FocusOptions, FocusTarget,
-    InnerGapsTarget, LayoutToggleTarget, Manageability, MonitorTarget, MoveBoundaries,
+    GapsTarget, LayoutToggleTarget, Manageability, MonitorTarget, MoveBoundaries,
     MoveBoundariesAction, MoveOptions, Orientation, ResizeDimension, ResizeMode, SplitOrientation,
     SwapOptions, SwapTarget, ToggleMode, WindowId, WindowKey, WindowPlacement, WorkspaceKey,
 };
@@ -644,9 +644,11 @@ impl DaemonBrain {
 
     fn exec_gaps_cmd(&mut self, target: GapsTargetArg, units: ResizeUnitsArg) -> CmdStepOutcome {
         let core_target = match target {
-            GapsTargetArg::Inner => InnerGapsTarget::Both,
-            GapsTargetArg::InnerHorizontal => InnerGapsTarget::Horizontal,
-            GapsTargetArg::InnerVertical => InnerGapsTarget::Vertical,
+            GapsTargetArg::All => GapsTarget::All,
+            GapsTargetArg::Inner => GapsTarget::Inner,
+            GapsTargetArg::InnerHorizontal => GapsTarget::InnerHorizontal,
+            GapsTargetArg::InnerVertical => GapsTarget::InnerVertical,
+            GapsTargetArg::Outer => GapsTarget::Outer,
         };
         let mode = match units {
             ResizeUnitsArg::Set(n) => ResizeMode::Set(i32::try_from(n).unwrap_or(i32::MAX)),
@@ -655,8 +657,8 @@ impl DaemonBrain {
         };
         if self.world.cmd_gaps(core_target, mode) {
             self.invalidate_unobserved_moves();
-            self.runtime_inner_gaps.record(core_target, mode);
-            let affected = self.world.visible_multi_child_tile_handles(core_target);
+            self.runtime_gaps.record(core_target, mode);
+            let affected = self.world.visible_affected_tile_handles(core_target);
             let cleared = self.geometry_fsm.clear_clamped_for_handles(&affected);
             for h in cleared {
                 if let Some(wk) = self.world.window_by_handle(h) {
@@ -1727,7 +1729,7 @@ impl DaemonBrain {
                 .map(|&mk| self.world.monitors()[mk].info.clone())
                 .collect();
             self.world.settings = build_core_settings(&new_cfg, &monitors);
-            self.runtime_inner_gaps = super::RuntimeInnerGaps::default();
+            self.runtime_gaps = super::RuntimeGaps::default();
             self.config = new_cfg;
             self.config_path = loaded.active_path;
             self.last_loaded_config_hash = Some(loaded.content_hash);

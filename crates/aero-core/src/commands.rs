@@ -17,24 +17,40 @@ use crate::world::{
     WorldState,
 };
 
-/// Maximum runtime inner gap (logical px) accepted by [`WorldState::cmd_gaps`].
-pub const MAX_RUNTIME_INNER_GAP_PX: i32 = 256;
+/// Maximum runtime gap (logical px) accepted by [`WorldState::cmd_gaps`].
+pub const MAX_RUNTIME_GAP_PX: i32 = 256;
 
-/// Target axis for runtime inner-gap adjustment (`gaps` command).
+/// Target axes for runtime gap adjustment (`gaps` command).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InnerGapsTarget {
-    Both,
-    Horizontal,
-    Vertical,
+pub enum GapsTarget {
+    All,
+    Inner,
+    InnerHorizontal,
+    InnerVertical,
+    Outer,
 }
 
-fn adjust_inner_gap(current: i32, mode: ResizeMode) -> (i32, bool) {
+impl GapsTarget {
+    pub const fn includes_outer(self) -> bool {
+        matches!(self, Self::All | Self::Outer)
+    }
+
+    pub const fn includes_inner_horizontal(self) -> bool {
+        matches!(self, Self::All | Self::Inner | Self::InnerHorizontal)
+    }
+
+    pub const fn includes_inner_vertical(self) -> bool {
+        matches!(self, Self::All | Self::Inner | Self::InnerVertical)
+    }
+}
+
+fn adjust_gap(current: i32, mode: ResizeMode) -> (i32, bool) {
     let eff_current = current.max(0);
-    let base = eff_current.clamp(0, MAX_RUNTIME_INNER_GAP_PX);
+    let base = eff_current.clamp(0, MAX_RUNTIME_GAP_PX);
     let next = match mode {
-        ResizeMode::Set(v) => v.clamp(0, MAX_RUNTIME_INNER_GAP_PX),
-        ResizeMode::Add(d) => base.saturating_add(d).clamp(0, MAX_RUNTIME_INNER_GAP_PX),
-        ResizeMode::Sub(d) => base.saturating_sub(d).clamp(0, MAX_RUNTIME_INNER_GAP_PX),
+        ResizeMode::Set(v) => v.clamp(0, MAX_RUNTIME_GAP_PX),
+        ResizeMode::Add(d) => base.saturating_add(d).clamp(0, MAX_RUNTIME_GAP_PX),
+        ResizeMode::Sub(d) => base.saturating_sub(d).clamp(0, MAX_RUNTIME_GAP_PX),
     };
     (next, next != eff_current)
 }
@@ -1420,27 +1436,32 @@ impl WorldState {
         self.finalize_command();
     }
 
-    /// Adjusts runtime inner gaps across uniform or per-monitor gap configs.
+    /// Adjusts runtime inner and/or outer gaps across uniform or per-monitor gap configs.
     ///
     /// Returns `true` iff at least one effective gap value changed (normalizing negative TOML
-    /// gaps to `0` before arithmetic so visual no-ops do not trigger relayout churn).
-    pub fn cmd_gaps(&mut self, target: InnerGapsTarget, mode: ResizeMode) -> bool {
+    /// gaps to `0` and snapping values `> MAX_RUNTIME_GAP_PX` to `MAX_RUNTIME_GAP_PX`).
+    pub fn cmd_gaps(&mut self, target: GapsTarget, mode: ResizeMode) -> bool {
         let mut changed = false;
+        let apply_field = |slot: &mut i32| -> bool {
+            let (next, c) = adjust_gap(*slot, mode);
+            if c {
+                *slot = next;
+            }
+            c
+        };
         let apply = |gap: &mut crate::world::GapConfig| {
             let mut local_changed = false;
-            if matches!(target, InnerGapsTarget::Both | InnerGapsTarget::Horizontal) {
-                let (next, c) = adjust_inner_gap(gap.inner_horizontal, mode);
-                if c {
-                    gap.inner_horizontal = next;
-                    local_changed = true;
-                }
+            if target.includes_inner_horizontal() {
+                local_changed |= apply_field(&mut gap.inner_horizontal);
             }
-            if matches!(target, InnerGapsTarget::Both | InnerGapsTarget::Vertical) {
-                let (next, c) = adjust_inner_gap(gap.inner_vertical, mode);
-                if c {
-                    gap.inner_vertical = next;
-                    local_changed = true;
-                }
+            if target.includes_inner_vertical() {
+                local_changed |= apply_field(&mut gap.inner_vertical);
+            }
+            if target.includes_outer() {
+                local_changed |= apply_field(&mut gap.outer_left);
+                local_changed |= apply_field(&mut gap.outer_right);
+                local_changed |= apply_field(&mut gap.outer_top);
+                local_changed |= apply_field(&mut gap.outer_bottom);
             }
             local_changed
         };
@@ -1460,12 +1481,16 @@ impl WorldState {
         changed
     }
 
-    /// Collects platform handles of visible non-fullscreen tiled windows inside or nested beneath
-    /// multi-child `.tiles` containers whose orientation is affected by `target`.
-    pub fn visible_multi_child_tile_handles(
+    /// Collects platform handles of visible tiled windows whose geometry can be affected by `target`.
+    ///
+    /// For `All` / `Outer`, includes every visible tiled window except `fullscreen --no-outer-gaps`.
+    /// For inner-only targets, restricts to non-fullscreen windows inside or nested beneath
+    /// multi-child `.tiles` containers matching the target orientation.
+    pub fn visible_affected_tile_handles(
         &self,
-        target: InnerGapsTarget,
+        target: GapsTarget,
     ) -> Vec<aero_platform::PlatformWindowHandle> {
+        let outer = target.includes_outer();
         let mut out = Vec::new();
         for &mk in &self.monitor_order {
             let Some(mon) = self.monitors.get(mk) else {
@@ -1474,15 +1499,15 @@ impl WorldState {
             let Some(ws) = self.workspaces.get(mon.visible_workspace) else {
                 continue;
             };
-            let mut stack = vec![(ws.root_tiling, false)];
+            let mut stack = vec![(ws.root_tiling, outer)];
             while let Some((ck, ancestor_affected)) = stack.pop() {
                 let Some(container) = self.containers.get(ck) else {
                     continue;
                 };
                 let axis_affected = match target {
-                    InnerGapsTarget::Both => true,
-                    InnerGapsTarget::Horizontal => container.orientation == Orientation::Horizontal,
-                    InnerGapsTarget::Vertical => container.orientation == Orientation::Vertical,
+                    GapsTarget::All | GapsTarget::Inner | GapsTarget::Outer => true,
+                    GapsTarget::InnerHorizontal => container.orientation == Orientation::Horizontal,
+                    GapsTarget::InnerVertical => container.orientation == Orientation::Vertical,
                 };
                 let inhabited_children: SmallVec<[TilingChild; 8]> = container
                     .children
@@ -1497,7 +1522,8 @@ impl WorldState {
                     match ch {
                         TilingChild::Window(wk) if children_affected => {
                             if let Some(win) = self.windows.get(wk) {
-                                if !win.is_fullscreen {
+                                let fs_affected = outer && !win.no_outer_gaps_in_fullscreen;
+                                if !win.is_fullscreen || fs_affected {
                                     if let Some(h) = win.platform_handle() {
                                         out.push(h);
                                     }

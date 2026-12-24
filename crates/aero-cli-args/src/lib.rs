@@ -931,12 +931,26 @@ mod tests {
                 units: ResizeUnitsArg::Set(12),
             }))
         );
+        assert_eq!(
+            parse_shell_commands("gaps all +5", false, false),
+            ParsedCmd::Cmd(Shell::Cmd(CmdArgs::Gaps {
+                target: GapsTargetArg::All,
+                units: ResizeUnitsArg::Add(5),
+            }))
+        );
+        assert_eq!(
+            parse_shell_commands("gaps outer +5", false, false),
+            ParsedCmd::Cmd(Shell::Cmd(CmdArgs::Gaps {
+                target: GapsTargetArg::Outer,
+                units: ResizeUnitsArg::Add(5),
+            }))
+        );
         for bad in [
             "gaps inner --5",
             "gaps inner ++5",
             "gaps inner +-5",
             "gaps inner",
-            "gaps outer +5",
+            "gaps bogus +5",
             "gaps inner +5 extra",
         ] {
             assert!(

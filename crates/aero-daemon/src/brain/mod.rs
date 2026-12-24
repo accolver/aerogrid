@@ -572,7 +572,7 @@ struct GnomeHideRetries {
 }
 
 /// Exact O(1) composition of clamped gap transforms `x -> clamp(x + delta, lo, hi)` on
-/// pre-clamped inputs `x in [0, MAX_RUNTIME_INNER_GAP_PX]`.
+/// pre-clamped inputs `x in [0, MAX_RUNTIME_GAP_PX]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AxisGapPlan {
     active: bool,
@@ -586,7 +586,7 @@ impl Default for AxisGapPlan {
         Self {
             active: false,
             lo: 0,
-            hi: aero_core::MAX_RUNTIME_INNER_GAP_PX,
+            hi: aero_core::MAX_RUNTIME_GAP_PX,
             delta: 0,
         }
     }
@@ -597,18 +597,24 @@ impl AxisGapPlan {
         if !self.active {
             return config_val;
         }
-        let max_i64 = i64::from(aero_core::MAX_RUNTIME_INNER_GAP_PX);
+        let max_i64 = i64::from(aero_core::MAX_RUNTIME_GAP_PX);
         let base = i64::from(config_val).clamp(0, max_i64);
         let out = (base + i64::from(self.delta)).clamp(i64::from(self.lo), i64::from(self.hi));
         i32::try_from(out).unwrap_or(0)
     }
 
+    fn apply_if_active(self, slot: &mut i32) {
+        if self.active {
+            *slot = self.apply(*slot);
+        }
+    }
+
     fn record(&mut self, mode: aero_core::ResizeMode) {
-        let max_i64 = i64::from(aero_core::MAX_RUNTIME_INNER_GAP_PX);
+        let max_i64 = i64::from(aero_core::MAX_RUNTIME_GAP_PX);
         self.active = true;
         let signed: i64 = match mode {
             aero_core::ResizeMode::Set(v) => {
-                let c = v.clamp(0, aero_core::MAX_RUNTIME_INNER_GAP_PX);
+                let c = v.clamp(0, aero_core::MAX_RUNTIME_GAP_PX);
                 self.lo = c;
                 self.hi = c;
                 self.delta = 0;
@@ -625,26 +631,44 @@ impl AxisGapPlan {
             self.hi = self.lo;
             self.delta = 0;
         } else if new_delta >= new_hi {
-            self.lo = i32::try_from(new_hi).unwrap_or(aero_core::MAX_RUNTIME_INNER_GAP_PX);
+            self.lo = i32::try_from(new_hi).unwrap_or(aero_core::MAX_RUNTIME_GAP_PX);
             self.hi = self.lo;
             self.delta = 0;
         } else {
             self.lo = i32::try_from(new_lo).unwrap_or(0);
-            self.hi = i32::try_from(new_hi).unwrap_or(aero_core::MAX_RUNTIME_INNER_GAP_PX);
+            self.hi = i32::try_from(new_hi).unwrap_or(aero_core::MAX_RUNTIME_GAP_PX);
             self.delta = i32::try_from(new_delta).unwrap_or(0);
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct RuntimeInnerGaps {
-    pub(super) horizontal: AxisGapPlan,
-    pub(super) vertical: AxisGapPlan,
+pub(super) struct RuntimeGaps {
+    pub(super) inner_horizontal: AxisGapPlan,
+    pub(super) inner_vertical: AxisGapPlan,
+    pub(super) outer_left: AxisGapPlan,
+    pub(super) outer_right: AxisGapPlan,
+    pub(super) outer_top: AxisGapPlan,
+    pub(super) outer_bottom: AxisGapPlan,
 }
 
-impl RuntimeInnerGaps {
+impl RuntimeGaps {
     pub(super) const fn is_empty(self) -> bool {
-        !self.horizontal.active && !self.vertical.active
+        !self.inner_horizontal.active
+            && !self.inner_vertical.active
+            && !self.outer_left.active
+            && !self.outer_right.active
+            && !self.outer_top.active
+            && !self.outer_bottom.active
+    }
+
+    fn apply_gap_config(self, g: &mut aero_core::GapConfig) {
+        self.inner_horizontal.apply_if_active(&mut g.inner_horizontal);
+        self.inner_vertical.apply_if_active(&mut g.inner_vertical);
+        self.outer_left.apply_if_active(&mut g.outer_left);
+        self.outer_right.apply_if_active(&mut g.outer_right);
+        self.outer_top.apply_if_active(&mut g.outer_top);
+        self.outer_bottom.apply_if_active(&mut g.outer_bottom);
     }
 
     pub(super) fn apply_to(self, settings: &mut aero_core::CoreSettings) {
@@ -652,37 +676,26 @@ impl RuntimeInnerGaps {
             return;
         }
         if settings.monitor_gaps.is_empty() {
-            if self.horizontal.active {
-                settings.gaps.inner_horizontal =
-                    self.horizontal.apply(settings.gaps.inner_horizontal);
-            }
-            if self.vertical.active {
-                settings.gaps.inner_vertical = self.vertical.apply(settings.gaps.inner_vertical);
-            }
+            self.apply_gap_config(&mut settings.gaps);
         } else {
             for g in &mut settings.monitor_gaps {
-                if self.horizontal.active {
-                    g.inner_horizontal = self.horizontal.apply(g.inner_horizontal);
-                }
-                if self.vertical.active {
-                    g.inner_vertical = self.vertical.apply(g.inner_vertical);
-                }
+                self.apply_gap_config(g);
             }
         }
     }
 
-    pub(super) fn record(&mut self, target: aero_core::InnerGapsTarget, mode: aero_core::ResizeMode) {
-        if matches!(
-            target,
-            aero_core::InnerGapsTarget::Both | aero_core::InnerGapsTarget::Horizontal
-        ) {
-            self.horizontal.record(mode);
+    pub(super) fn record(&mut self, target: aero_core::GapsTarget, mode: aero_core::ResizeMode) {
+        if target.includes_inner_horizontal() {
+            self.inner_horizontal.record(mode);
         }
-        if matches!(
-            target,
-            aero_core::InnerGapsTarget::Both | aero_core::InnerGapsTarget::Vertical
-        ) {
-            self.vertical.record(mode);
+        if target.includes_inner_vertical() {
+            self.inner_vertical.record(mode);
+        }
+        if target.includes_outer() {
+            self.outer_left.record(mode);
+            self.outer_right.record(mode);
+            self.outer_top.record(mode);
+            self.outer_bottom.record(mode);
         }
     }
 }
@@ -694,7 +707,7 @@ pub struct DaemonBrain {
     pub(super) world: WorldState,
     pub(super) profile: TargetProfile,
     pub(super) config: SynthesizedConfig,
-    pub(super) runtime_inner_gaps: RuntimeInnerGaps,
+    pub(super) runtime_gaps: RuntimeGaps,
     pub(super) explicit_config_path: Option<PathBuf>,
     pub(super) config_path: Option<PathBuf>,
     pub(super) config_generation: u64,
@@ -874,7 +887,7 @@ impl DaemonBrain {
             world,
             profile: cfg.profile,
             config: cfg.config,
-            runtime_inner_gaps: RuntimeInnerGaps::default(),
+            runtime_gaps: RuntimeGaps::default(),
             explicit_config_path: cfg.explicit_config_path,
             config_path: cfg.config_path,
             config_generation: 1,
@@ -2779,7 +2792,7 @@ impl DaemonBrain {
         if !monitors.is_empty() {
             self.topology_epoch = self.topology_epoch.saturating_add(1);
             let mut settings = build_core_settings(&self.config, &monitors);
-            self.runtime_inner_gaps.apply_to(&mut settings);
+            self.runtime_gaps.apply_to(&mut settings);
             self.world.settings = settings;
             self.world.sync_monitors(monitors);
         }
@@ -3031,7 +3044,7 @@ impl DaemonBrain {
         }
         self.abort_active_user_drag();
         let mut settings = build_core_settings(&self.config, &monitors);
-        self.runtime_inner_gaps.apply_to(&mut settings);
+        self.runtime_gaps.apply_to(&mut settings);
         let reset_clamps = settings.gaps != self.world.settings.gaps
             || settings.monitor_gaps != self.world.settings.monitor_gaps
             || self.world.monitor_order().len() != monitors.len()
@@ -6775,10 +6788,7 @@ impl DaemonBrain {
             {
                 continue;
             }
-            let restore_rect = win
-                .last_physical_rect
-                .or(win.floating_rect)
-                .unwrap_or(win.last_restore_rect);
+            let restore_rect = win.safe_restore_rect();
             self.hidden_handles.insert(handle);
             self.geometry_fsm.on_hide(handle, tx_gen);
             if diff.suppress_focus_from_hiding.len() < 8 {
@@ -7182,14 +7192,7 @@ impl DaemonBrain {
                 }) {
                     continue;
                 }
-                let restore_rect = prior.map_or_else(
-                    || {
-                        win.last_physical_rect
-                            .or(win.floating_rect)
-                            .unwrap_or(win.last_restore_rect)
-                    },
-                    |p| p.op.restore_rect,
-                );
+                let restore_rect = prior.map_or_else(|| win.safe_restore_rect(), |p| p.op.restore_rect);
                 let oversized = self.profile == TargetProfile::MacOs
                     && matches!(win.placement(), WindowPlacement::Tiling { .. })
                     && self.last_dispatched_rects.contains_key(&handle)
@@ -8312,8 +8315,68 @@ vertical = 0
             assert_eq!(run_shell_exit(&mut osc, "gaps inner-horizontal -5"), 0);
         }
         assert_eq!(osc.world.settings.gaps.inner_horizontal, 10);
-        osc.handle_monitor_topology_changed(2, vec![m1_osc]);
+        osc.handle_monitor_topology_changed(2, vec![m1_osc.clone()]);
         assert_eq!(osc.world.settings.gaps.inner_horizontal, 10);
+
+        // 6. `gaps all` + `gaps outer` preserve all 6 axes across hotplug.
+        assert_eq!(run_shell_exit(&mut osc, "gaps all +5"), 0);
+        assert_eq!(osc.world.settings.gaps.inner_horizontal, 15);
+        assert_eq!(osc.world.settings.gaps.inner_vertical, 5);
+        assert_eq!(osc.world.settings.gaps.outer_left, 5);
+        assert_eq!(osc.world.settings.gaps.outer_right, 5);
+        assert_eq!(osc.world.settings.gaps.outer_top, 5);
+        assert_eq!(osc.world.settings.gaps.outer_bottom, 5);
+        assert_eq!(run_shell_exit(&mut osc, "gaps outer +10"), 0);
+        osc.handle_monitor_topology_changed(3, vec![m1_osc]);
+        assert_eq!(osc.world.settings.gaps.inner_horizontal, 15);
+        assert_eq!(osc.world.settings.gaps.inner_vertical, 5);
+        assert_eq!(osc.world.settings.gaps.outer_left, 15);
+        assert_eq!(osc.world.settings.gaps.outer_right, 15);
+        assert_eq!(osc.world.settings.gaps.outer_top, 15);
+        assert_eq!(osc.world.settings.gaps.outer_bottom, 15);
+    }
+
+    #[test]
+    fn gaps_outer_and_all_fault_cases_replay_across_hotplug() {
+        // Outer negative/over-256/`Add(0)`/`Set(u32::MAX)`/saturation divergence replay cleanly.
+        let toml_outer = r"
+config-version = 2
+[gaps.inner]
+horizontal = 0
+vertical = 10
+[gaps.outer]
+left = -8
+right = 300
+top = 250
+bottom = 10
+";
+        let m_out = test_monitor("m1", 0, 1200);
+        let mut og = make_brain(toml_outer, vec![m_out.clone()], false, None);
+        assert_eq!(run_shell_exit(&mut og, "gaps outer -5"), 0);
+        assert_eq!(og.world.settings.gaps.outer_left, -8); // visual no-op on left
+        assert_eq!(og.world.settings.gaps.outer_right, 251); // 300 snapped to 256 then -5
+        assert_eq!(og.world.settings.gaps.outer_top, 245);
+        assert_eq!(og.world.settings.gaps.outer_bottom, 5);
+        assert_eq!(run_shell_exit(&mut og, "gaps outer +0"), 0);
+        og.handle_monitor_topology_changed(2, vec![m_out.clone()]);
+        assert_eq!(og.world.settings.gaps.outer_left, 0);
+        assert_eq!(og.world.settings.gaps.outer_right, 251);
+        assert_eq!(og.world.settings.gaps.outer_top, 245);
+        assert_eq!(og.world.settings.gaps.outer_bottom, 5);
+        assert_eq!(run_shell_exit(&mut og, "gaps all +20"), 0);
+        og.handle_monitor_topology_changed(3, vec![m_out.clone()]);
+        assert_eq!(og.world.settings.gaps.inner_horizontal, 20);
+        assert_eq!(og.world.settings.gaps.inner_vertical, 30);
+        assert_eq!(og.world.settings.gaps.outer_left, 20);
+        assert_eq!(og.world.settings.gaps.outer_right, 256);
+        assert_eq!(og.world.settings.gaps.outer_top, 256);
+        assert_eq!(og.world.settings.gaps.outer_bottom, 25);
+        assert_eq!(run_shell_exit(&mut og, &format!("gaps outer {}", u32::MAX)), 0);
+        og.handle_monitor_topology_changed(4, vec![m_out]);
+        assert_eq!(og.world.settings.gaps.outer_left, aero_core::MAX_RUNTIME_GAP_PX);
+        assert_eq!(og.world.settings.gaps.outer_right, aero_core::MAX_RUNTIME_GAP_PX);
+        assert_eq!(og.world.settings.gaps.outer_top, aero_core::MAX_RUNTIME_GAP_PX);
+        assert_eq!(og.world.settings.gaps.outer_bottom, aero_core::MAX_RUNTIME_GAP_PX);
     }
 
     fn seed_clamped_tile_pair(brain: &mut DaemonBrain) -> PlatformWindowHandle {
@@ -8400,7 +8463,7 @@ ctrl-alt-shift-0 = 'gaps inner +0'
         assert_eq!(run_shell_exit(&mut brain, &format!("gaps inner {}", u32::MAX)), 0);
         assert_eq!(
             brain.world.settings.gaps.inner_horizontal,
-            aero_core::MAX_RUNTIME_INNER_GAP_PX
+            aero_core::MAX_RUNTIME_GAP_PX
         );
         assert!(matches!(
             brain.geometry_fsm.state(h1),
@@ -8427,7 +8490,7 @@ ctrl-alt-shift-0 = 'gaps inner +0'
         // Reload-config resets runtime override back to TOML (4).
         assert_eq!(run_shell_exit(&mut brain, "reload-config --no-gui"), 0);
         assert_eq!(brain.world.settings.gaps.inner_horizontal, 4);
-        assert!(brain.runtime_inner_gaps.is_empty());
+        assert!(brain.runtime_gaps.is_empty());
 
         // Repeat admission: only 'gaps inner +5' repeats; 'gaps inner +0' and 'gaps inner 10' drop.
         let (id_zero, id_minus, id_equal) = {

@@ -937,12 +937,14 @@ fn parse_gaps(args: &[String]) -> ParsedCmd<CmdArgs> {
             Ok(NextItem::Pos(p)) => {
                 if target.is_none() {
                     target = match p {
+                        "all" => Some(GapsTargetArg::All),
                         "inner" => Some(GapsTargetArg::Inner),
                         "inner-horizontal" => Some(GapsTargetArg::InnerHorizontal),
                         "inner-vertical" => Some(GapsTargetArg::InnerVertical),
+                        "outer" => Some(GapsTargetArg::Outer),
                         _ => {
                             return ParsedCmd::fail(format!(
-                                "Can't parse '{p}'. Possible values: (inner|inner-horizontal|inner-vertical)"
+                                "Can't parse '{p}'. Possible values: (all|inner|inner-horizontal|inner-vertical|outer)"
                             ));
                         }
                     };
@@ -970,7 +972,7 @@ fn parse_gaps(args: &[String]) -> ParsedCmd<CmdArgs> {
 
     let (Some(target), Some(units)) = (target, units) else {
         return ParsedCmd::fail(
-            "Arguments '(inner|inner-horizontal|inner-vertical)' and '[+|-]<number>' are mandatory",
+            "Arguments '(all|inner|inner-horizontal|inner-vertical|outer)' and '[+|-]<number>' are mandatory",
         );
     };
     ParsedCmd::Cmd(CmdArgs::Gaps { target, units })

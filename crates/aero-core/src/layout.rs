@@ -171,7 +171,9 @@ impl WorldState {
             };
             if let Some(w) = self.windows.get_mut(fs_wk) {
                 w.last_physical_rect = Some(fs_rect);
-                w.last_restore_rect = fs_rect;
+                if fs_rect.width > 0 && fs_rect.height > 0 {
+                    w.last_restore_rect = fs_rect;
+                }
             }
             if let Some(entry) = output.window_rects.iter_mut().find(|(k, _)| *k == fs_wk) {
                 entry.1 = fs_rect;
@@ -198,14 +200,20 @@ impl WorldState {
                         virtual_root
                     };
                     w.is_fullscreen = false;
-                    w.floating_rect = Some(fs_rect);
-                    fs_rect
+                    if fs_rect.width > 0 && fs_rect.height > 0 {
+                        w.floating_rect = Some(fs_rect);
+                        fs_rect
+                    } else {
+                        w.floating_rect.unwrap_or(w.last_restore_rect)
+                    }
                 } else {
                     w.floating_rect.unwrap_or(w.last_restore_rect)
                 };
                 w.last_virtual_rect = Some(rect);
                 w.last_physical_rect = Some(rect);
-                w.last_restore_rect = rect;
+                if rect.width > 0 && rect.height > 0 {
+                    w.last_restore_rect = rect;
+                }
                 output.window_rects.push((fw, rect));
             }
         }
