@@ -8,6 +8,9 @@
 
 #[cfg(unix)]
 pub mod client;
+#[cfg(windows)]
+#[path = "win_client.rs"]
+pub mod client;
 pub mod recovery;
 #[cfg(feature = "server")]
 pub mod server;
@@ -15,6 +18,10 @@ pub mod server;
 pub mod subscribe;
 #[cfg(unix)]
 pub mod unix_sec;
+#[cfg(windows)]
+pub mod win_sec;
+#[cfg(all(windows, feature = "server"))]
+pub mod win_server;
 
 pub use recovery::{
     MAX_RECOVERY_STATUS_BYTES, RecoveryLaunchTarget, RecoveryStatusReport,
@@ -42,7 +49,7 @@ pub const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Hard limit on a single `v2` auth handshake frame (4 KiB).
 pub const MAX_AUTH_FRAME_BYTES: usize = 4 * 1024;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const TOKEN_DENIED: &str = "ERROR: invalid or missing IPC session token";
 /// Hard limit on a single subscriber JSONL event line (1 MiB).
 pub const MAX_EVENT_LINE_BYTES: usize = 1024 * 1024;

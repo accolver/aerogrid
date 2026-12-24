@@ -470,7 +470,8 @@ pub fn scan_rust_source(rel_path: &Path, source: &str) -> Vec<SastFinding> {
             || rel_str.starts_with("crates/aero-backend-macos/src/")
             || rel_str.starts_with("crates/aero-backend-linux-common/src/")
             || rel_str.starts_with("crates/aero-backend-linux-x11/src/")
-            || rel_str.starts_with("crates/aero-backend-linux-wayland/src/"),
+            || rel_str.starts_with("crates/aero-backend-linux-wayland/src/")
+            || rel_str.starts_with("crates/aero-backend-windows/src/"),
         is_ipc_src: rel_str.starts_with("crates/aero-ipc/src/"),
         is_wayland_src: rel_str.starts_with("crates/aero-backend-linux-wayland/src/")
             || rel_str.starts_with("crates/aero-backend-linux-common/src/"),

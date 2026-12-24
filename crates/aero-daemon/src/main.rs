@@ -21,6 +21,7 @@ enum RequestedBackend {
     Gnome,
     Kde,
     MacOs,
+    Windows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +65,9 @@ fn parse_backend_value(val: &str) -> Result<RequestedBackend, String> {
         "gnome" => Ok(RequestedBackend::Gnome),
         "kde" => Ok(RequestedBackend::Kde),
         "macos" => Ok(RequestedBackend::MacOs),
+        "windows" => Ok(RequestedBackend::Windows),
         other => Err(format!(
-            "unsupported --backend '{other}' (supported: auto, macos, x11, gnome, kde, mock)"
+            "unsupported --backend '{other}' (supported: auto, macos, x11, gnome, kde, windows, mock)"
         )),
     }
 }
@@ -153,7 +155,8 @@ fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliFlags, String> {
             "--backend" => {
                 idx += 1;
                 let val = args.get(idx).ok_or_else(|| {
-                    "--backend requires one of: auto, macos, x11, gnome, kde, mock".to_owned()
+                    "--backend requires one of: auto, macos, x11, gnome, kde, windows, mock"
+                        .to_owned()
                 })?;
                 flags.backend = parse_backend_value(val)?;
             }
@@ -200,7 +203,7 @@ fn run_args(args: &[String]) -> u8 {
     if flags.help {
         println!(
             "aerogrid-daemon {} (IPC v{PROTOCOL_VERSION_V2})\n\
-             USAGE: aerogrid-daemon [--backend auto|macos|x11|gnome|kde|mock] [--config-path <path>] [--socket <path>] \
+             USAGE: aerogrid-daemon [--backend auto|macos|x11|gnome|kde|windows|mock] [--config-path <path>] [--socket <path>] \
              [--wal-path <path>] [--status-file <path>] [--display <d>] [--replace] [--force] [--read-only] \
              [--mock-backend] [--recover-only] [--install-bridge auto|gnome|kde] [--resolve-conflicts] [--dry-run] \
              [--watchdog] [--no-watchdog] [--no-ax-prompt] [--compat-tmp-socket]",
@@ -304,7 +307,7 @@ enum UnixRuntimeMode {
     Kde,
 }
 
-#[cfg_attr(not(unix), allow(clippy::needless_pass_by_value))]
+#[cfg_attr(not(any(unix, windows)), allow(clippy::needless_pass_by_value))]
 fn dispatch_runtime(flags: DaemonCliFlags) -> u8 {
     match flags.backend {
         RequestedBackend::Mock => {
@@ -312,10 +315,14 @@ fn dispatch_runtime(flags: DaemonCliFlags) -> u8 {
             {
                 run_tokio_daemon(flags, UnixRuntimeMode::Mock)
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                run_windows_tokio_daemon(flags, WindowsRuntimeMode::Mock)
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = flags;
-                eprintln!("ERROR: Windows Named Pipe daemon runtime lands in v0.6.0");
+                eprintln!("ERROR: mock daemon runtime is unsupported on this host");
                 2
             }
         }
@@ -323,6 +330,7 @@ fn dispatch_runtime(flags: DaemonCliFlags) -> u8 {
         RequestedBackend::Gnome => run_wayland_entry(flags, true),
         RequestedBackend::Kde => run_wayland_entry(flags, false),
         RequestedBackend::MacOs => run_macos_entry(flags),
+        RequestedBackend::Windows => run_windows_entry(flags),
         RequestedBackend::Auto => run_auto_entry(flags),
     }
 }
@@ -360,6 +368,20 @@ fn run_macos_entry(flags: DaemonCliFlags) -> u8 {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(clippy::needless_pass_by_value))]
+fn run_windows_entry(flags: DaemonCliFlags) -> u8 {
+    #[cfg(target_os = "windows")]
+    {
+        run_windows_tokio_daemon(flags, WindowsRuntimeMode::Windows)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = flags;
+        eprintln!("ERROR: Windows backend is only available on Windows hosts");
+        2
+    }
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(clippy::needless_pass_by_value))]
 fn run_x11_entry(flags: DaemonCliFlags) -> u8 {
     #[cfg(target_os = "linux")]
@@ -384,7 +406,7 @@ fn probe_wayland_compositor_sync() -> Option<aero_backend_linux_wayland::Wayland
 }
 
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos")),
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
     allow(clippy::needless_pass_by_value)
 )]
 fn run_auto_entry(flags: DaemonCliFlags) -> u8 {
@@ -425,7 +447,11 @@ fn run_auto_entry(flags: DaemonCliFlags) -> u8 {
     {
         run_macos_daemon(flags)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        run_windows_entry(flags)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = flags;
         eprintln!(
@@ -544,7 +570,10 @@ fn run_recover_only(flags: &DaemonCliFlags, holds_lock_exclusively: bool) -> u8 
         let wayland_target = match flags.backend {
             RequestedBackend::Gnome => Some(WaylandBackendKind::Gnome),
             RequestedBackend::Kde => Some(WaylandBackendKind::Kde),
-            RequestedBackend::X11 | RequestedBackend::Mock | RequestedBackend::MacOs => None,
+            RequestedBackend::X11
+            | RequestedBackend::Mock
+            | RequestedBackend::MacOs
+            | RequestedBackend::Windows => None,
             RequestedBackend::Auto => {
                 if flags.display.is_some() {
                     None
@@ -1044,14 +1073,43 @@ fn run_tokio_daemon(flags: DaemonCliFlags, mode: UnixRuntimeMode) -> u8 {
     }
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsRuntimeMode {
+    Mock,
+    Windows,
+}
+
+#[cfg(windows)]
+fn run_windows_tokio_daemon(flags: DaemonCliFlags, mode: WindowsRuntimeMode) -> u8 {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("ERROR: failed to initialize Tokio runtime: {err}");
+            return 2;
+        }
+    };
+    let status = match mode {
+        WindowsRuntimeMode::Mock => rt.block_on(async move { run_mock_daemon_async(flags).await }),
+        WindowsRuntimeMode::Windows => {
+            rt.block_on(async move { run_windows_daemon_async(flags).await })
+        }
+    };
+    rt.shutdown_timeout(std::time::Duration::from_millis(500));
+    status
+}
+
+#[cfg(any(unix, windows))]
 struct LoadedStartupConfig {
     synthesized: aero_config::SynthesizedConfig,
     resolved_path: Option<PathBuf>,
     content_hash: Option<[u8; 32]>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn load_startup_config(
     config_path: Option<&std::path::Path>,
     profile: aero_config::TargetProfile,
@@ -1111,27 +1169,56 @@ fn load_startup_config(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn resolve_socket_and_wal(flags: &DaemonCliFlags) -> Result<(PathBuf, PathBuf), u8> {
-    use aero_ipc::unix_sec::resolve_default_socket_path;
+    #[cfg(unix)]
+    let socket_path = {
+        use aero_ipc::unix_sec::resolve_default_socket_path;
 
-    let socket_path = match &flags.socket_path {
-        Some(p) => p.clone(),
-        None => match resolve_default_socket_path() {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("ERROR: cannot resolve IPC socket path: {err}");
-                return Err(2);
-            }
-        },
+        match &flags.socket_path {
+            Some(p) => p.clone(),
+            None => match resolve_default_socket_path() {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("ERROR: cannot resolve IPC socket path: {err}");
+                    return Err(2);
+                }
+            },
+        }
     };
-    if flags.wal_path.is_none() {
-        if let Err(err) = aero_daemon::wal::check_legacy_recovery() {
-            eprintln!(
-                "ERROR: cannot start AeroGrid. Finish recovery with the previous version first ({err})."
-            );
+
+    #[cfg(windows)]
+    let socket_path = {
+        const DEFAULT_WINDOWS_PIPE: &str = r"\\.\pipe\aerogrid";
+
+        let raw_path = if let Some(p) = &flags.socket_path {
+            p.clone()
+        } else if let Ok(env_sock) = std::env::var("AEROGRID_SOCKET")
+            && !env_sock.is_empty()
+        {
+            PathBuf::from(env_sock)
+        } else {
+            PathBuf::from(DEFAULT_WINDOWS_PIPE)
+        };
+
+        let Some(pipe_str) = raw_path.to_str() else {
+            eprintln!("ERROR: Windows Named Pipe path must be valid UTF-8");
+            return Err(2);
+        };
+        if let Err(err) = aero_ipc::validate_windows_pipe_path(pipe_str) {
+            eprintln!("ERROR: {err}");
             return Err(2);
         }
+        raw_path
+    };
+
+    if flags.wal_path.is_none()
+        && let Err(err) = aero_daemon::wal::check_legacy_recovery()
+    {
+        eprintln!(
+            "ERROR: cannot start AeroGrid. Finish recovery with the previous version first ({err})."
+        );
+        return Err(2);
     }
     let wal_path = match &flags.wal_path {
         Some(p) => p.clone(),
@@ -1184,6 +1271,20 @@ fn wait_for_termination_signal(
                 }
             } => {}
         }
+    }
+}
+
+#[cfg(windows)]
+async fn wait_for_termination_signal(mut daemon_shutdown: tokio::sync::watch::Receiver<bool>) {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = async {
+            while !*daemon_shutdown.borrow() {
+                if daemon_shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {}
     }
 }
 
@@ -2230,7 +2331,7 @@ fn x11_clean_shutdown(summary: aero_platform::RestoreSummary, path: &std::path::
     true
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
     use std::sync::Arc;
 
@@ -2238,8 +2339,11 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
         BrainConfig, DaemonHandle, DiskWalWriter, HeadlessMockBackend, PlanCoordinator,
         PlanCoordinatorConfig,
     };
+    #[cfg(unix)]
     use aero_ipc::server::IpcServerConfig;
     use aero_ipc::subscribe::SubscriberHub;
+    #[cfg(windows)]
+    use aero_ipc::win_server::{IpcServer as WinIpcServer, IpcServerConfig};
     use aero_platform::{CoordSpace, MonitorInfo, Rect};
 
     let profile = default_host_profile();
@@ -2262,10 +2366,19 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
     ipc_cfg.compat_tmp_socket = flags.compat_tmp_socket;
     ipc_cfg.read_only = flags.read_only;
 
+    #[cfg(unix)]
     let server = match bind_ipc_server_with_watchdog_retry(ipc_cfg, Arc::clone(&hub), false).await {
         Ok(s) => s,
         Err(err) => {
             eprintln!("ERROR: failed to bind IPC server: {err}");
+            return 2;
+        }
+    };
+    #[cfg(windows)]
+    let server = match WinIpcServer::bind(ipc_cfg, Arc::clone(&hub)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("ERROR: failed to bind Windows Named Pipe IPC server: {err}");
             return 2;
         }
     };
@@ -2665,13 +2778,192 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
     }
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+#[allow(clippy::too_many_lines)]
+async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use aero_backend_windows::{
+        ModeKeymap, WindowsBackend, WindowsBuildVersion,
+        win32_util::{
+            SingleInstanceMutex, SingleInstanceOutcome, ensure_per_monitor_v2_dpi,
+            enumerate_monitors,
+        },
+    };
+    use aero_config::TargetProfile;
+    use aero_daemon::{
+        BrainConfig, DaemonHandle, DiskWalWriter, PlanCoordinator, PlanCoordinatorConfig,
+    };
+    use aero_ipc::subscribe::SubscriberHub;
+    use aero_ipc::win_server::{IpcServer, IpcServerConfig};
+    use aero_platform::{CoordSpace, MonitorInfo, PlatformEvent, Rect};
+
+    let _single_instance = match SingleInstanceMutex::acquire() {
+        Ok(SingleInstanceOutcome::Acquired(mutex)) => mutex,
+        Ok(SingleInstanceOutcome::AlreadyExists) => {
+            eprintln!("ERROR: another aerogrid-daemon instance is already running");
+            return 2;
+        }
+        Err(err) => {
+            eprintln!("ERROR: failed to acquire single-instance mutex: {err}");
+            return 2;
+        }
+    };
+
+    if let Err(err) = ensure_per_monitor_v2_dpi() {
+        eprintln!("ERROR: DPI awareness setup failed: {err}");
+        return 2;
+    }
+
+    let profile = TargetProfile::Windows;
+    let LoadedStartupConfig {
+        synthesized,
+        resolved_path: resolved_config_path,
+        content_hash: initial_config_hash,
+    } = match load_startup_config(flags.config_path.as_deref(), profile) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let hub = SubscriberHub::new();
+    let mut ipc_cfg = IpcServerConfig::new(socket_path, env!("CARGO_PKG_VERSION"));
+    ipc_cfg.require_session_token = synthesized.ipc.require_session_token;
+    ipc_cfg.compat_tmp_socket = flags.compat_tmp_socket;
+    ipc_cfg.read_only = flags.read_only;
+
+    let server = match IpcServer::bind(ipc_cfg, Arc::clone(&hub)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("ERROR: failed to bind Windows Named Pipe IPC server: {err}");
+            return 2;
+        }
+    };
+
+    let clock_origin = std::time::Instant::now();
+    let (event_tx, event_rx) = std::sync::mpsc::sync_channel::<PlatformEvent>(2048);
+    let backend = match WindowsBackend::start_with_clock_origin(
+        event_tx,
+        Arc::new(ModeKeymap::new()),
+        WindowsBuildVersion {
+            major: 0,
+            minor: 0,
+            build: 0,
+        },
+        false,
+        clock_origin,
+    ) {
+        Ok(b) => Arc::new(b),
+        Err(err) => {
+            eprintln!("ERROR: failed to start Windows backend: {err}");
+            return 2;
+        }
+    };
+
+    let mut monitors = enumerate_monitors();
+    if monitors.is_empty() {
+        monitors.push(MonitorInfo {
+            id: "windows-display-1".to_owned(),
+            name: "Primary Display".to_owned(),
+            is_primary: true,
+            rect: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1080),
+            coord_space: CoordSpace::Physical,
+            scale_factor: 1.0,
+            appkit_screen_index: None,
+            tiling_height_inset: 0,
+        });
+    }
+
+    let wal_path_for_cleanup = wal_path.clone();
+    let wal = Arc::new(DiskWalWriter::new(wal_path));
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+
+    let brain_cfg = BrainConfig {
+        profile,
+        config: synthesized,
+        explicit_config_path: flags.config_path,
+        config_path: resolved_config_path,
+        initial_config_hash,
+        monitors,
+        read_only: flags.read_only,
+        server_version_and_hash: env!("CARGO_PKG_VERSION").to_owned(),
+        sync_plan_execution: false,
+    };
+
+    // `defer_shutdown_restore = true`: we run the single authoritative clean-shutdown restore
+    // pass strictly AFTER stopping Brain and draining `PlanCoordinator`.
+    let handle = DaemonHandle::spawn_with_clock_origin_and_options(
+        brain_cfg,
+        backend.clone(),
+        Arc::clone(&coordinator),
+        hub,
+        clock_origin,
+        true,
+    );
+    let daemon_shutdown_rx = handle.subscribe_shutdown();
+
+    let handle_for_events = handle.clone();
+    let rt_handle = tokio::runtime::Handle::current();
+    let _event_bridge = tokio::task::spawn_blocking(move || {
+        while let Ok(ev) = event_rx.recv() {
+            let is_shutdown = matches!(ev, PlatformEvent::ShutdownRequested);
+            rt_handle.block_on(handle_for_events.send_platform_event(ev));
+            if is_shutdown {
+                handle_for_events.request_shutdown();
+                break;
+            }
+        }
+    });
+
+    // Discover pre-existing top-level windows off-Brain via Thread 2.
+    aero_platform::PlatformBackend::request_full_refresh(backend.as_ref(), 1);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle_for_ipc = Arc::new(handle.clone());
+    let ipc_task = tokio::spawn(async move { server.serve(handle_for_ipc, shutdown_rx).await });
+    handle.trigger_after_startup().await;
+
+    wait_for_termination_signal(daemon_shutdown_rx).await;
+    let _ = shutdown_tx.send(true);
+    let _ = ipc_task.await;
+
+    handle.stop_actor_without_restore().await;
+    coordinator.wait_in_flight_idle().await;
+    let coordinator_for_restore = Arc::clone(&coordinator);
+    let summary = tokio::task::spawn_blocking(move || {
+        coordinator_for_restore.restore_all_windows_blocking(Duration::from_millis(1500))
+    })
+    .await
+    .unwrap_or(aero_platform::RestoreSummary {
+        restored: 0,
+        failed: 1,
+    });
+    if summary.all_restored() {
+        let _ = remove_wal_if_present(&wal_path_for_cleanup);
+    }
+    0
+}
+
+#[cfg(any(unix, windows))]
 const fn default_host_profile() -> aero_config::TargetProfile {
     #[cfg(target_os = "macos")]
     {
         aero_config::TargetProfile::MacOs
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        aero_config::TargetProfile::Windows
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         aero_config::TargetProfile::LinuxX11
     }

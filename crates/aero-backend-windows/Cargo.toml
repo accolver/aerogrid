@@ -1,0 +1,20 @@
+[package]
+name = "aero-backend-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aero-classify.workspace = true
+aero-platform.workspace = true
+getrandom.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[lints]
+workspace = true

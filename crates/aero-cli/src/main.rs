@@ -460,16 +460,76 @@ fn send_over_ipc(cmd: &CmdArgs, request: &ClientRequest) -> i32 {
     }
 }
 
-#[cfg(not(unix))]
-fn send_over_ipc(_cmd: &CmdArgs, _request: &ClientRequest) -> i32 {
-    if let Ok(override_path) = std::env::var("AEROGRID_SOCKET")
-        && !override_path.is_empty()
-        && let Err(err) = aero_ipc::validate_windows_pipe_path(&override_path)
-    {
-        eprintln!("ERROR: {err}");
-        return ExitCode::Error.as_i32();
+#[cfg(windows)]
+fn send_over_ipc(cmd: &CmdArgs, request: &ClientRequest) -> i32 {
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    use aero_ipc::client::{IpcClient, IpcClientConfig, IpcClientError};
+
+    let pipe_path = match std::env::var("AEROGRID_SOCKET") {
+        Ok(raw) if !raw.is_empty() => {
+            if let Err(err) = aero_ipc::validate_windows_pipe_path(&raw) {
+                eprintln!("ERROR: {err}");
+                return ExitCode::Error.as_i32();
+            }
+            raw
+        }
+        _ => r"\\.\pipe\aerogrid".to_owned(),
+    };
+    let env_require_token = std::env::var("AEROGRID_REQUIRE_SESSION_TOKEN")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut client_cfg = IpcClientConfig::new(PathBuf::from(pipe_path));
+    client_cfg.require_session_token = env_require_token;
+    client_cfg.session_token = std::env::var("AEROGRID_SESSION_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let client = IpcClient::new(client_cfg);
+
+    if matches!(cmd, CmdArgs::Subscribe { .. }) {
+        let mut stdout = io::stdout().lock();
+        let res = client.subscribe(request, |line| {
+            writeln!(stdout, "{line}")?;
+            stdout.flush()
+        });
+        return match res {
+            Ok(()) => ExitCode::Success.as_i32(),
+            Err(IpcClientError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe => {
+                ExitCode::Success.as_i32()
+            }
+            Err(err) => {
+                eprintln!("ERROR: {err}");
+                ExitCode::Error.as_i32()
+            }
+        };
     }
-    eprintln!("ERROR: Windows Named Pipe transport ships in v0.6.0");
+
+    match client.send_request(request) {
+        Ok(answer) => {
+            if !answer.stdout.is_empty() {
+                print!("{}", answer.stdout);
+                if !answer.stdout.ends_with('\n') {
+                    println!();
+                }
+            }
+            if !answer.stderr.is_empty() {
+                eprint!("{}", answer.stderr);
+                if !answer.stderr.ends_with('\n') {
+                    eprintln!();
+                }
+            }
+            answer.exit_code
+        }
+        Err(err) => {
+            eprintln!("ERROR: {err}");
+            ExitCode::Error.as_i32()
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn send_over_ipc(_cmd: &CmdArgs, _request: &ClientRequest) -> i32 {
+    eprintln!("ERROR: IPC transport is not supported on this OS target");
     ExitCode::Error.as_i32()
 }
 

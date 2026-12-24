@@ -1,54 +1,43 @@
 //! Hardened async Tokio Unix domain socket IPC server (`TDD.md §5.2`, `feature = "server"`).
 
-use std::future::Future;
-use std::pin::Pin;
-
-#[cfg(unix)]
 use std::fmt::Write as _;
-#[cfg(unix)]
+use std::future::Future;
 use std::io;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+use std::pin::Pin;
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::Duration;
 
 use aero_cli_args::ServerEventType;
-#[cfg(unix)]
 use aero_cli_args::{CmdArgs, ParsedCmd, parse_cmd_args};
-#[cfg(unix)]
-use serde::Deserialize;
-#[cfg(unix)]
-use serde::Serialize;
-#[cfg(unix)]
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 #[cfg(unix)]
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
-#[cfg(unix)]
 use crate::subscribe::SubscriberHub;
 #[cfg(unix)]
 use crate::unix_sec::{HardenedSocketDir, verify_peer_uid};
-use crate::{ClientRequest, ServerAnswer, ServerEvent};
-#[cfg(unix)]
 use crate::{
-    ConnectionMode, FieldPresence, FrameError, INITIAL_FRAME_RESERVE_BYTES, IPC_IO_TIMEOUT,
+    ClientRequest, ConnectionMode, FieldPresence, FrameError, INITIAL_FRAME_RESERVE_BYTES,
     MAX_AUTH_FRAME_BYTES, MAX_CONCURRENT_RPCS, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES,
     MAX_SUBSCRIBERS, PROTOCOL_VERSION_REJECTED, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2,
-    V2AuthFrame, constant_time_eq, validate_compat_tmp_socket_allowed,
+    ServerAnswer, ServerEvent, V2AuthFrame, constant_time_eq,
 };
+#[cfg(unix)]
+use crate::{IPC_IO_TIMEOUT, validate_compat_tmp_socket_allowed};
 
 #[cfg(all(test, target_os = "linux"))]
 mod peer_identity;
 
-/// Upper bound on total simultaneous accepted IPC sockets (pre-auth + RPC + subscribers).
-#[cfg(unix)]
-const MAX_TOTAL_CONNECTIONS: usize = MAX_CONCURRENT_RPCS + MAX_SUBSCRIBERS + 32;
+/// Upper bound on total simultaneous accepted IPC sockets/pipes (pre-auth + RPC + subscribers).
+pub(crate) const MAX_TOTAL_CONNECTIONS: usize = MAX_CONCURRENT_RPCS + MAX_SUBSCRIBERS + 32;
 
 /// Server configuration for [`IpcServer`].
 #[cfg(unix)]
@@ -177,7 +166,10 @@ impl IpcServer {
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> io::Result<HardenedSocketDir> {
         let shared = Arc::new(ServerShared {
-            config: self.config,
+            io_timeout: self.config.io_timeout,
+            require_session_token: self.config.require_session_token,
+            read_only: self.config.read_only,
+            server_version_and_hash: self.config.server_version_and_hash,
             session_token: self.session_token,
             hub: self.hub,
             rpc_permits: self.rpc_permits,
@@ -222,32 +214,44 @@ impl IpcServer {
     }
 }
 
-#[cfg(unix)]
-struct ServerShared {
-    config: IpcServerConfig,
-    session_token: Option<String>,
-    hub: Arc<SubscriberHub>,
-    rpc_permits: Arc<Semaphore>,
-    handler: Arc<dyn IpcServiceHandler>,
+pub(crate) struct ServerShared {
+    pub(crate) io_timeout: Duration,
+    pub(crate) require_session_token: bool,
+    pub(crate) read_only: bool,
+    pub(crate) server_version_and_hash: String,
+    pub(crate) session_token: Option<String>,
+    pub(crate) hub: Arc<SubscriberHub>,
+    pub(crate) rpc_permits: Arc<Semaphore>,
+    pub(crate) handler: Arc<dyn IpcServiceHandler>,
 }
 
-#[cfg(unix)]
-async fn negotiate_and_authenticate(
-    stream: &mut UnixStream,
-    state: &ServerShared,
-) -> io::Result<(u32, ConnectionMode)> {
-    let timeout = state.config.io_timeout;
-
+/// Reads the initial 4-byte little-endian client protocol version header.
+///
+/// Separated from [`finish_negotiate_and_authenticate`] so Windows Named Pipe servers can call
+/// `verify_named_pipe_client` strictly after reading the first 4 bytes (`ImpersonateNamedPipeClient`
+/// requires at least one read on the pipe).
+pub(crate) async fn read_client_version<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    timeout: Duration,
+) -> io::Result<u32> {
     let mut ver_buf = [0u8; 4];
     tokio::time::timeout(timeout, stream.read_exact(&mut ver_buf))
         .await
         .map_err(|_| {
             io::Error::new(io::ErrorKind::TimedOut, "version handshake read timed out")
         })??;
-    let client_ver = u32::from_le_bytes(ver_buf);
+    Ok(u32::from_le_bytes(ver_buf))
+}
+
+pub(crate) async fn finish_negotiate_and_authenticate<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    client_ver: u32,
+    state: &ServerShared,
+) -> io::Result<(u32, ConnectionMode)> {
+    let timeout = state.io_timeout;
 
     if client_ver == PROTOCOL_VERSION_REJECTED
-        || (state.config.require_session_token && client_ver < PROTOCOL_VERSION_V2)
+        || (state.require_session_token && client_ver < PROTOCOL_VERSION_V2)
     {
         let _ = tokio::time::timeout(
             timeout,
@@ -280,7 +284,7 @@ async fn negotiate_and_authenticate(
                 .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
             if !valid {
                 let denied =
-                    ServerAnswer::fail(crate::TOKEN_DENIED, &state.config.server_version_and_hash);
+                    ServerAnswer::fail(crate::TOKEN_DENIED, &state.server_version_and_hash);
                 let _ = tokio::time::timeout(
                     timeout,
                     write_frame_async(stream, &denied, MAX_RESPONSE_FRAME_BYTES),
@@ -300,9 +304,20 @@ async fn negotiate_and_authenticate(
 async fn handle_connection(mut stream: UnixStream, state: Arc<ServerShared>) -> io::Result<()> {
     // 1. Mutual peer UID check BEFORE reading untrusted frames.
     verify_peer_uid(stream.as_raw_fd())?;
+    let client_ver = read_client_version(&mut stream, state.io_timeout).await?;
+    handle_stream_after_version(stream, client_ver, state).await
+}
 
-    let timeout = state.config.io_timeout;
-    let (negotiated, mode) = negotiate_and_authenticate(&mut stream, &state).await?;
+/// Shared post-version handshake, auth, RPC dispatch, and `subscribe` streaming loop reused by
+/// both Unix domain sockets (`server.rs`) and Windows Named Pipes (`win_server.rs`).
+pub(crate) async fn handle_stream_after_version<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    client_ver: u32,
+    state: Arc<ServerShared>,
+) -> io::Result<()> {
+    let timeout = state.io_timeout;
+    let (negotiated, mode) =
+        finish_negotiate_and_authenticate(&mut stream, client_ver, &state).await?;
 
     // 4. Read `ClientRequest` frame under 1 MiB cap + 5 s timeout.
     let request: ClientRequest = tokio::time::timeout(
@@ -329,7 +344,7 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<ServerShared>) -> 
     let Ok(_permit) = state.rpc_permits.clone().try_acquire_owned() else {
         let busy = ServerAnswer::fail(
             "ERROR: server busy (max 64 concurrent RPC requests reached)",
-            &state.config.server_version_and_hash,
+            &state.server_version_and_hash,
         )
         .strip_for_protocol(negotiated);
         let _ = tokio::time::timeout(
@@ -346,7 +361,7 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<ServerShared>) -> 
 
     let mut answer = state
         .handler
-        .handle_rpc(request, negotiated, state.config.read_only)
+        .handle_rpc(request, negotiated, state.read_only)
         .await
         .strip_for_protocol(negotiated);
 
@@ -369,22 +384,21 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<ServerShared>) -> 
     Ok(())
 }
 
-#[cfg(unix)]
-async fn handle_subscribe_stream(
-    mut stream: UnixStream,
+async fn handle_subscribe_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     state: Arc<ServerShared>,
     negotiated: u32,
     request: ClientRequest,
     parsed_subscribe: Option<(Vec<ServerEventType>, bool)>,
 ) -> io::Result<()> {
-    let timeout = state.config.io_timeout;
+    let timeout = state.io_timeout;
     let Some((events, send_initial)) = parsed_subscribe else {
         let err_msg = match parse_cmd_args(&request.args) {
             ParsedCmd::Failure { msg, .. } => msg,
             ParsedCmd::Help(help) => help,
             ParsedCmd::Cmd(_) => "expected `subscribe` command on subscribe stream".to_owned(),
         };
-        let fail = ServerAnswer::fail(err_msg, &state.config.server_version_and_hash)
+        let fail = ServerAnswer::fail(err_msg, &state.server_version_and_hash)
             .strip_for_protocol(negotiated);
         let _ = tokio::time::timeout(
             timeout,
@@ -399,7 +413,7 @@ async fn handle_subscribe_stream(
     let handle = match state.hub.register(&events, negotiated, Vec::new()) {
         Ok(h) => h,
         Err(msg) => {
-            let fail = ServerAnswer::fail(msg, &state.config.server_version_and_hash)
+            let fail = ServerAnswer::fail(msg, &state.server_version_and_hash)
                 .strip_for_protocol(negotiated);
             let _ = tokio::time::timeout(
                 timeout,
@@ -418,8 +432,7 @@ async fn handle_subscribe_stream(
 
     // Send uniform length-prefixed `ServerAnswer` ACK (`exitCode == 0`) BEFORE entering JSONL
     // streaming mode so auth, argument, and capacity errors use one consistent wire frame!
-    let ack =
-        ServerAnswer::ok("", &state.config.server_version_and_hash).strip_for_protocol(negotiated);
+    let ack = ServerAnswer::ok("", &state.server_version_and_hash).strip_for_protocol(negotiated);
     if tokio::time::timeout(
         timeout,
         write_frame_async(&mut stream, &ack, MAX_RESPONSE_FRAME_BYTES),
@@ -450,15 +463,10 @@ async fn handle_subscribe_stream(
                     }
                 }
             }
-            readable = stream.readable() => {
-                match readable {
-                    Ok(()) => match stream.try_read(&mut eof_probe) {
-                        Ok(0) => break, // Peer closed connection -> release subscriber slot immediately!
-                        Ok(_) => {}
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(_) => break,
-                    },
-                    Err(_) => break,
+            read_res = stream.read(&mut eof_probe) => {
+                match read_res {
+                    Ok(0) | Err(_) => break, // Peer closed/errored -> release subscriber slot immediately!
+                    Ok(_) => {}
                 }
             }
         }
@@ -466,9 +474,8 @@ async fn handle_subscribe_stream(
     Ok(())
 }
 
-#[cfg(unix)]
-async fn write_subscribe_event_line(
-    stream: &mut UnixStream,
+async fn write_subscribe_event_line<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     event: &ServerEvent,
     negotiated: u32,
     timeout: Duration,
@@ -503,8 +510,7 @@ fn is_transient_accept_error(err: &io::Error) -> bool {
     )
 }
 
-#[cfg(unix)]
-fn generate_session_token_hex() -> io::Result<String> {
+pub(crate) fn generate_session_token_hex() -> io::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|err| io::Error::other(format!("CSPRNG failed: {err}")))?;
     let mut out = String::with_capacity(64);
@@ -514,7 +520,6 @@ fn generate_session_token_hex() -> io::Result<String> {
     Ok(out)
 }
 
-#[cfg(unix)]
 fn frame_err_to_io(err: FrameError) -> io::Error {
     match err {
         FrameError::Io(e) => e,
@@ -523,7 +528,6 @@ fn frame_err_to_io(err: FrameError) -> io::Error {
 }
 
 /// Async counterpart of [`crate::write_frame`] with strict size cap.
-#[cfg(unix)]
 pub async fn write_frame_async<W, T>(
     writer: &mut W,
     value: &T,
@@ -556,7 +560,6 @@ where
 }
 
 /// Async counterpart of [`crate::read_frame`] checking `max_bytes` BEFORE allocating.
-#[cfg(unix)]
 pub async fn read_frame_async<R, T>(reader: &mut R, max_bytes: usize) -> Result<T, FrameError>
 where
     R: AsyncRead + Unpin,

@@ -65,6 +65,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aero-backend-windows"
+version = "0.3.1"
+dependencies = [
+ "aero-classify",
+ "aero-platform",
+ "getrandom 0.4.4",
+ "smallvec",
+ "thiserror",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "aero-classify"
 version = "0.3.1"
 dependencies = [
@@ -127,6 +139,7 @@ dependencies = [
  "aero-backend-linux-wayland",
  "aero-backend-linux-x11",
  "aero-backend-macos",
+ "aero-backend-windows",
  "aero-classify",
  "aero-cli-args",
  "aero-config",
@@ -161,6 +174,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

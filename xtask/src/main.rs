@@ -34,6 +34,7 @@ const REQUIRED_WORKSPACE_CRATES: &[&str] = &[
     "aero-backend-linux-x11",
     "aero-backend-linux-wayland",
     "aero-backend-macos",
+    "aero-backend-windows",
     "aero-cli",
     "aero-watchdog",
     "aero-daemon",
