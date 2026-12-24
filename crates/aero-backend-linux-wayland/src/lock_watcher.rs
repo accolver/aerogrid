@@ -108,6 +108,8 @@ impl LockStateEmitter {
 async fn optional_bus(address: zbus::Address) -> Option<Connection> {
     let stream = tokio::net::UnixStream::connect(crate::unix_bus_path(&address)?)
         .await
+        .ok()?
+        .into_std()
         .ok()?;
     let conn = zbus::connection::Builder::unix_stream(stream)
         .build()
@@ -195,8 +197,8 @@ pub async fn watch_session_screensaver(
         if let Ok(rule) = MatchRule::builder()
             .msg_type(MessageType::Signal)
             .interface(iface)
-            .and_then(|b| b.member("ActiveChanged"))
-            .map(zbus::match_rule::Builder::build)
+            .member("ActiveChanged")
+            .build()
         {
             add_match(&dbus, rule).await?;
         }
@@ -251,9 +253,9 @@ impl SessionPath {
         let Some(owner) = owner else {
             return Ok(Self::Unknown);
         };
-        let request = Message::method_call("/org/freedesktop/login1", "GetSessionByPID")?
-            .interface("org.freedesktop.login1.Manager")?
-            .destination(owner)?
+        let request = Message::method_call("/org/freedesktop/login1", "GetSessionByPID")
+            .interface("org.freedesktop.login1.Manager")
+            .destination(owner)
             .build(&(std::process::id(),))?;
         let deadline = tokio::time::Instant::now() + LOOKUP_TIMEOUT;
         tokio::time::timeout_at(deadline, conn.send(&request))
@@ -356,34 +358,34 @@ async fn subscribe_login1_rules(
 ) -> zbus::Result<Option<String>> {
     let owner_rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
-        .sender("org.freedesktop.DBus")?
-        .interface("org.freedesktop.DBus")?
-        .member("NameOwnerChanged")?
-        .arg(0, LOGIN1_BUS)?
-        .build();
+        .sender("org.freedesktop.DBus")
+        .interface("org.freedesktop.DBus")
+        .member("NameOwnerChanged")
+        .arg(0, LOGIN1_BUS)
+        .build()?;
     add_match(dbus, owner_rule).await?;
     // The reply is an in-stream barrier: earlier owner transitions are
     // already reflected in the snapshot. Later transitions remain queued.
-    let snapshot = Message::method_call("/org/freedesktop/DBus", "GetNameOwner")?
-        .destination("org.freedesktop.DBus")?
-        .interface("org.freedesktop.DBus")?
+    let snapshot = Message::method_call("/org/freedesktop/DBus", "GetNameOwner")
+        .destination("org.freedesktop.DBus")
+        .interface("org.freedesktop.DBus")
         .build(&(LOGIN1_BUS,))?;
     conn.send(&snapshot).await?;
     let sleep = MatchRule::builder()
         .msg_type(MessageType::Signal)
-        .sender(LOGIN1_BUS)?
-        .interface("org.freedesktop.login1.Manager")?
-        .member("PrepareForSleep")?
-        .build();
+        .sender(LOGIN1_BUS)
+        .interface("org.freedesktop.login1.Manager")
+        .member("PrepareForSleep")
+        .build()?;
     add_match(dbus, sleep).await?;
     // Persistent across owners. Filter by exact session path locally.
     let hints = MatchRule::builder()
         .msg_type(MessageType::Signal)
-        .sender(LOGIN1_BUS)?
-        .interface("org.freedesktop.DBus.Properties")?
-        .member("PropertiesChanged")?
-        .arg(0, LOGIN1_SESSION)?
-        .build();
+        .sender(LOGIN1_BUS)
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .arg(0, LOGIN1_SESSION)
+        .build()?;
     add_match(dbus, hints).await?;
     while let Some(msg) = stream.next().await {
         let msg = msg?;

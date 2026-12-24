@@ -52,7 +52,6 @@ impl PrivateDbus {
 
     pub(super) async fn connect(&self) -> Connection {
         connection::Builder::address(self.address.as_str())
-            .expect("valid D-Bus address")
             .build()
             .await
             .expect("connect to private dbus-daemon")

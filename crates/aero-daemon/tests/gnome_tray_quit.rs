@@ -78,7 +78,7 @@ async fn private_shell() -> Result<(tokio::process::Child, zbus::Connection, Str
         .read_line(&mut address)
         .await?;
     // The real peer credential check must match the owner of org.gnome.Shell.
-    let shell = zbus::connection::Builder::address(address.trim())?
+    let shell = zbus::connection::Builder::address(address.trim())
         .build()
         .await?;
     shell.request_name("org.gnome.Shell").await?;

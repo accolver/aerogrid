@@ -7604,7 +7604,7 @@ async fn private_gnome() -> Result<
         BufReader::new(bus.0.stdout.take().ok_or("no bus stdout")?).read_line(&mut address),
     )
     .await??;
-    let conn = zbus::connection::Builder::address(address.trim())?
+    let conn = zbus::connection::Builder::address(address.trim())
         .build()
         .await?;
     let dir = tempfile::tempdir()?;

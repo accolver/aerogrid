@@ -92,7 +92,7 @@ jobs:
           fi
 
   msrv:
-    name: MSRV (1.85.0)
+    name: MSRV (1.89.0)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -102,7 +102,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.85.0"
+          toolchain: "1.89.0"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check MSRV default features
         run: cargo check --locked --workspace --all-targets

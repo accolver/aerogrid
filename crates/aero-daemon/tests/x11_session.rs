@@ -103,7 +103,6 @@ impl Bus {
         )
         .await;
         let conn = zbus::connection::Builder::address(address.as_str())
-            .unwrap()
             .build()
             .await
             .unwrap();
@@ -416,7 +415,6 @@ async fn system_only_survives_login_service_replacement() {
     bus.conn.release_name(LOGIN).await.unwrap();
     d.remains_visible(1650).await;
     let replacement = zbus::connection::Builder::address(bus.address.as_str())
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -489,7 +487,6 @@ async fn replacement_before_old_reply_discards_the_old_lookup_and_its_hints() {
     old.release_name(LOGIN).await.unwrap();
     let replacement = Bus {
         conn: zbus::connection::Builder::address(bus.address.as_str())
-            .unwrap()
             .build()
             .await
             .unwrap(),

@@ -75,9 +75,11 @@ async fn check_read_only(panel: &zbus::Connection, menu: &Proxy<'_>) -> Result<(
         menu.call::<_, _, ()>("Event", &(4i32, "clicked", Value::from(""), 0u32))
             .await,
     ] {
-        assert!(
-            matches!(result,Err(zbus::Error::MethodError(name,..)) if name.as_str()=="org.freedesktop.DBus.Error.AccessDenied")
-        );
+        assert!(matches!(
+            result,
+            Err(zbus::Error::FDO(err))
+                if matches!(err.as_ref(), zbus::fdo::Error::AccessDenied(..))
+        ));
     }
     let props: Vec<(
         i32,
@@ -104,9 +106,9 @@ async fn quit(read_only: bool, failed: bool) -> Result<()> {
     std::fs::write(&config, "config-version = 2\n")?;
     let (mut bus, address) = private_bus().await?;
     let address = address.as_str();
-    let panel = zbus::connection::Builder::address(address)?.build().await?;
+    let panel = zbus::connection::Builder::address(address).build().await?;
     panel.request_name("org.kde.plasmashell").await?;
-    let kwin = zbus::connection::Builder::address(address)?.build().await?;
+    let kwin = zbus::connection::Builder::address(address).build().await?;
     kwin.request_name("org.kde.KWin").await?;
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_aerogrid-daemon"))
         .env_clear()

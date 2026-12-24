@@ -634,8 +634,11 @@ async fn focus_receipt_distinguishes_missing_window_from_desktop() {
     ]});
     assert!(parse_kwin_event_batch(&malformed.to_string()).is_err());
     assert!(matches!(
-        proxy.call::<_, _, bool>("PushEventBatch", &(malformed.to_string(),)).await,
-        Err(zbus::Error::MethodError(name, ..)) if name.as_str() == "org.freedesktop.DBus.Error.InvalidArgs"
+        proxy
+            .call::<_, _, bool>("PushEventBatch", &(malformed.to_string(),))
+            .await,
+        Err(zbus::Error::FDO(err))
+            if matches!(err.as_ref(), zbus::fdo::Error::InvalidArgs(..))
     ));
     assert_eq!(events.lock().unwrap().len(), 1);
     // The rejected batch neither partially publishes nor consumes its number.

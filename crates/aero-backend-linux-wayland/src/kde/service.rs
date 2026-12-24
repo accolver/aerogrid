@@ -310,12 +310,13 @@ pub(super) async fn watch_owner(
 ) -> zbus::Result<impl Future<Output = ()> + Send + use<>> {
     let rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender("org.freedesktop.DBus")?
-        .interface("org.freedesktop.DBus")?
-        .member("NameOwnerChanged")?
-        .arg(0, name.to_owned())?
-        .build();
-    let mut stream = MessageStream::for_match_rule(rule, conn, Some(CAPACITY)).await?;
+        .sender("org.freedesktop.DBus")
+        .interface("org.freedesktop.DBus")
+        .member("NameOwnerChanged")
+        .arg(0, name.to_owned())
+        .build()?;
+    let mut stream =
+        MessageStream::for_match_rule(rule, conn, std::num::NonZeroUsize::new(CAPACITY)).await?;
     Ok(async move {
         // Any matching change, read error, EOF or cancellation is terminal.
         let _ = stream.next().await;

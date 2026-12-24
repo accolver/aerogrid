@@ -176,7 +176,6 @@ async fn gnome_restore_shutdown_requires_confirmation_to_clear_journal() {
         assert!(bytes > 0, "private dbus-daemon exited before startup");
         let address = address.trim();
         let shell = zbus::connection::Builder::address(address)
-            .unwrap()
             .build()
             .await
             .unwrap();

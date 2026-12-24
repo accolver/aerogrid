@@ -208,7 +208,7 @@ async fn assert_retired(events: &mut tokio::sync::mpsc::Receiver<PlatformEvent>,
 async fn exercise_accept_pressure(address: &str) {
     use aero_platform::{CommandToken, RpcPayload};
     use rustix::process::{Resource, getrlimit, setrlimit};
-    let connect = || zbus::connection::Builder::address(address).unwrap().build();
+    let connect = || zbus::connection::Builder::address(address).build();
     let shell = connect().await.unwrap();
     let name = "io.aerogrid.test.AcceptPressure";
     shell.request_name(name).await.unwrap();
@@ -3107,8 +3107,11 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     .unwrap();
     let denied = |result: zbus::Result<()>| {
         assert!(
-            matches!(result, Err(zbus::Error::MethodError(ref name, ..))
-            if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied"),
+            matches!(
+                result,
+                Err(zbus::Error::FDO(ref err))
+                    if matches!(err.as_ref(), zbus::fdo::Error::AccessDenied(..))
+            ),
             "{result:?}"
         );
     };
@@ -3219,9 +3222,11 @@ async fn plasma_role_without_uid_lookup_cannot_dispatch() {
     let result = proxy
         .call::<_, _, ()>("Event", &(5i32, "clicked", Value::from(""), 0u32))
         .await;
-    assert!(
-        matches!(result, Err(zbus::Error::MethodError(name,..)) if name.as_str()=="org.freedesktop.DBus.Error.AccessDenied")
-    );
+    assert!(matches!(
+        result,
+        Err(zbus::Error::FDO(err))
+            if matches!(err.as_ref(), zbus::fdo::Error::AccessDenied(..))
+    ));
 }
 
 struct MockScreenSaver;

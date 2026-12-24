@@ -286,9 +286,9 @@ impl RecoveryBus {
     }
 
     async fn recover(self, bus: &str, deadline: Instant) -> Option<u32> {
-        // zbus 5.13's address builder uses a blocking connect that can survive
+        // zbus's address builder uses a blocking connect that can survive
         // cancellation when the listener backlog is full. Supply a Tokio stream.
-        let stream = UnixStream::connect(self.path).await.ok()?;
+        let stream = UnixStream::connect(self.path).await.ok()?.into_std().ok()?;
         let conn = zbus::connection::Builder::unix_stream(stream)
             .build()
             .await

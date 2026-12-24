@@ -249,9 +249,9 @@ pub(crate) fn spawn_listener(
             if let Ok(rule) = MatchRule::builder()
                 .msg_type(MessageType::Signal)
                 .sender(bus_name)
-                .and_then(|b| b.interface("org.kde.kglobalaccel.Component"))
-                .and_then(|b| b.member("globalShortcutPressed"))
-                .map(zbus::match_rule::Builder::build)
+                .interface("org.kde.kglobalaccel.Component")
+                .member("globalShortcutPressed")
+                .build()
             {
                 let _ = dbus.add_match_rule(rule).await;
             }
@@ -259,10 +259,10 @@ pub(crate) fn spawn_listener(
         if let Ok(rule) = MatchRule::builder()
             .msg_type(MessageType::Signal)
             .sender("org.freedesktop.DBus")
-            .and_then(|b| b.interface("org.freedesktop.DBus"))
-            .and_then(|b| b.member("NameOwnerChanged"))
-            .and_then(|b| b.arg(0, service_name.as_str()))
-            .map(zbus::match_rule::Builder::build)
+            .interface("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .arg(0, service_name.as_str())
+            .build()
         {
             let _ = dbus.add_match_rule(rule).await;
         }
