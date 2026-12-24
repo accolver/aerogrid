@@ -1,0 +1,68 @@
+name: Update Homebrew tap
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync (e.g. v0.3.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  bump-tap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check tap token
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::Missing HOMEBREW_TAP_TOKEN secret (fine-grained PAT with contents:write on accolver/homebrew-tap)."
+            exit 1
+          fi
+
+      - name: Checkout homebrew-tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: accolver/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update cask and formula versions and sha256
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          DMG_URL="https://github.com/accolver/aerogrid/releases/download/${TAG}/AeroGrid-${VERSION}-universal.dmg"
+          SRC_URL="https://github.com/accolver/aerogrid/archive/refs/tags/${TAG}.tar.gz"
+
+          DMG_SHA="$(curl -fsSL "$DMG_URL" | sha256sum | awk '{print $1}')"
+          SRC_SHA="$(curl -fsSL "$SRC_URL" | sha256sum | awk '{print $1}')"
+
+          echo "Tag: $TAG | Version: $VERSION"
+          echo "DMG SHA-256: $DMG_SHA"
+          echo "SRC SHA-256: $SRC_SHA"
+
+          sed -i -E "s|^  version \".*\"|  version \"${VERSION}\"|" homebrew-tap/Casks/aerogrid.rb
+          sed -i -E "s|^  sha256 \".*\"|  sha256 \"${DMG_SHA}\"|" homebrew-tap/Casks/aerogrid.rb
+
+          sed -i -E "s|^  url \"https://github.com/accolver/aerogrid/archive/refs/tags/.*\"|  url \"${SRC_URL}\"|" homebrew-tap/Formula/aerogrid.rb
+          sed -i -E "s|^  sha256 \".*\"|  sha256 \"${SRC_SHA}\"|" homebrew-tap/Formula/aerogrid.rb
+
+          cd homebrew-tap
+          if git diff --quiet; then
+            echo "Already up to date for ${TAG}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/aerogrid.rb Formula/aerogrid.rb
+          git commit -m "chore: bump aerogrid to ${TAG}"
+          git push
