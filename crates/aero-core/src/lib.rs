@@ -1502,4 +1502,167 @@ mod tests {
         assert_eq!(world.settings.monitor_gaps[0].inner_horizontal, 9);
         assert_eq!(world.settings.monitor_gaps[1].inner_horizontal, 15);
     }
+
+    #[test]
+    fn get_stub_workspace_reuses_empty_persistent_avoids_donor_prev_and_falls_back_to_numeric() {
+        let ws_name = |s: &str| LogicalWorkspaceName::parse(s).ok();
+        let (Some(n1), Some(n2), Some(n3), Some(n4), Some(n5)) = (
+            ws_name("1"),
+            ws_name("2"),
+            ws_name("3"),
+            ws_name("4"),
+            ws_name("5"),
+        ) else {
+            panic!("invalid ws names");
+        };
+        let mut world = WorldState::new(
+            vec![
+                test_monitor("m1", 0, 1000, 600, CoordSpace::Logical, 1.0, 0),
+                test_monitor("m2", 1000, 1000, 600, CoordSpace::Logical, 1.0, 0),
+            ],
+            CoreSettings {
+                persistent_workspaces: vec![n1.clone(), n2.clone(), n3.clone(), n4.clone()],
+                ..CoreSettings::default()
+            },
+        );
+        let (m1, m2) = (world.monitor_order()[0], world.monitor_order()[1]);
+        let (w1, w2, w3, w4) = (
+            world.ensure_workspace_on_monitor(&n1, m2),
+            world.ensure_workspace_on_monitor(&n2, m1),
+            world.ensure_workspace_on_monitor(&n3, m1),
+            world.ensure_workspace_on_monitor(&n4, m1),
+        );
+        world.reparent_workspace(w1, m2);
+        world.reparent_workspace(w2, m1);
+        world.reparent_workspace(w3, m1);
+        world.reparent_workspace(w4, m1);
+        assert!(world.focus_workspace(w1));
+        assert!(world.focus_workspace(w3));
+        assert!(world.focus_workspace(w2));
+        let extras: Vec<WorkspaceKey> = world.monitors()[m2]
+            .workspaces
+            .iter()
+            .copied()
+            .filter(|&w| w != w1)
+            .collect();
+        for ex in extras {
+            world.reparent_workspace(ex, m1);
+        }
+        assert_eq!(world.monitors()[m2].workspaces, vec![w1]);
+        // Step 3 prefers w4 over donor m1's prev_visible_workspace (w3).
+        world.reparent_workspace(w1, m1);
+        assert_eq!(world.monitors()[m2].visible_workspace, w4);
+        assert_eq!(world.monitors()[m1].prev_visible_workspace, Some(w3));
+        world.assert_invariants(true, true);
+
+        // When only donor's prev_visible_workspace (w3) is empty & invisible, step 3 takes it.
+        let r1 = world.workspaces()[w1].root_tiling();
+        let r2 = world.workspaces()[w2].root_tiling();
+        let _ = must_insert(
+            &mut world,
+            10,
+            Rect::new(0, 0, 500, 600),
+            WindowPlacement::Tiling { parent: r1 },
+            true,
+        );
+        let _ = must_insert(
+            &mut world,
+            11,
+            Rect::new(0, 0, 500, 600),
+            WindowPlacement::Tiling { parent: r2 },
+            true,
+        );
+        assert!(world.focus_workspace(w3));
+        assert!(world.focus_workspace(w2));
+        assert_eq!(world.monitors()[m2].workspaces, vec![w4]);
+        world.reparent_workspace(w4, m1);
+        assert_eq!(world.monitors()[m2].visible_workspace, w3);
+        assert_eq!(world.monitors()[m1].prev_visible_workspace, None);
+
+        // Step 4: once w1, w2, w3, w4 are all occupied or visible, allocate fresh "5".
+        let r4 = world.workspaces()[w4].root_tiling();
+        let _ = must_insert(
+            &mut world,
+            12,
+            Rect::new(0, 0, 500, 600),
+            WindowPlacement::Tiling { parent: r4 },
+            true,
+        );
+        assert_eq!(world.monitors()[m2].workspaces, vec![w3]);
+        world.reparent_workspace(w3, m1);
+        let stub = world.monitors()[m2].visible_workspace;
+        assert_eq!(world.workspaces()[stub].name, n5);
+        world.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn get_stub_workspace_never_steals_focused_during_sync_monitors() {
+        let ws_name = |s: &str| LogicalWorkspaceName::parse(s).ok();
+        let (Some(n1), Some(n2), Some(n3), Some(n4), Some(nf)) = (
+            ws_name("1"),
+            ws_name("2"),
+            ws_name("3"),
+            ws_name("4"),
+            ws_name("F"),
+        ) else {
+            panic!("invalid ws names");
+        };
+        let mut force_assigned = std::collections::BTreeMap::new();
+        force_assigned.insert(nf.clone(), 1);
+        let mut world = WorldState::new(
+            vec![
+                test_monitor("m1", 0, 1000, 600, CoordSpace::Logical, 1.0, 0),
+                test_monitor("m2", 1000, 1000, 600, CoordSpace::Logical, 1.0, 0),
+                test_monitor("m3", 2000, 1000, 600, CoordSpace::Logical, 1.0, 0),
+                test_monitor("m4", 3000, 1000, 600, CoordSpace::Logical, 1.0, 0),
+            ],
+            CoreSettings {
+                persistent_workspaces: vec![n1.clone(), n2.clone(), n3.clone(), n4.clone()],
+                force_assigned_workspaces: force_assigned,
+                ..CoreSettings::default()
+            },
+        );
+        let (dm1, dm2, dm3, dm4) = (
+            world.monitor_order()[0],
+            world.monitor_order()[1],
+            world.monitor_order()[2],
+            world.monitor_order()[3],
+        );
+        let dw1 = world.ensure_workspace_on_monitor(&n1, dm1);
+        let dw2 = world.ensure_workspace_on_monitor(&n2, dm2);
+        let dw3 = world.ensure_workspace_on_monitor(&n3, dm3);
+        let dw4 = world.ensure_workspace_on_monitor(&n4, dm4);
+        let df = world.ensure_workspace_on_monitor(&nf, dm4);
+        // Ensure dm4 holds only `df` (visible) and `dm2` holds `dw2` (focused).
+        world.reparent_workspace(df, dm4);
+        world.reparent_workspace(dw4, dm1);
+        world.reparent_workspace(dw3, dm3);
+        world.reparent_workspace(dw2, dm2);
+        world.reparent_workspace(dw1, dm1);
+        assert!(world.focus_workspace(df));
+        assert!(world.focus_workspace(dw2));
+        let dm4_extras: Vec<WorkspaceKey> = world.monitors()[dm4]
+            .workspaces
+            .iter()
+            .copied()
+            .filter(|&w| w != df)
+            .collect();
+        for ex in dm4_extras {
+            world.reparent_workspace(ex, dm1);
+        }
+        assert_eq!(world.monitors()[dm4].workspaces, vec![df]);
+        assert_eq!(world.monitors()[dm4].visible_workspace, df);
+
+        // Unplug m2: dw2 drains invisibly onto dm1 while still focused; df must move to dm3
+        // and get_stub_workspace(dm4) must NOT steal dw2 onto dm4.
+        world.sync_monitors(vec![
+            test_monitor("m1", 0, 1000, 600, CoordSpace::Logical, 1.0, 0),
+            test_monitor("m3", 2000, 1000, 600, CoordSpace::Logical, 1.0, 0),
+            test_monitor("m4", 3000, 1000, 600, CoordSpace::Logical, 1.0, 0),
+        ]);
+        assert_eq!(world.workspaces()[df].monitor, dm3);
+        assert_eq!(world.workspaces()[dw2].monitor, dm1);
+        assert_eq!(world.global_focus().workspace, dw1);
+        world.assert_invariants(true, true);
+    }
 }

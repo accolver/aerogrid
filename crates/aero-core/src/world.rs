@@ -2499,10 +2499,46 @@ impl WorldState {
         }
     }
 
-    /// Upstream `get_stub_workspace(monitor)` (TDD.md §3.4):
+    /// Moves an invisible workspace to `target_monitor` without touching `global_focus` or
+    /// running `repair_focus_if_invalid()`, so `get_stub_workspace` stays safe mid-transition.
+    fn move_invisible_workspace_to_monitor(
+        &mut self,
+        ws: WorkspaceKey,
+        target_monitor: MonitorKey,
+    ) {
+        debug_assert!(!self.is_workspace_visible(ws));
+        let Some(old_monitor) = self.workspaces.get(ws).map(|w| w.monitor) else {
+            return;
+        };
+        if old_monitor == target_monitor || !self.monitors.contains_key(target_monitor) {
+            return;
+        }
+        if let Some(old_mon) = self.monitors.get_mut(old_monitor) {
+            old_mon.workspaces.retain(|&w| w != ws);
+            old_mon.workspace_mru.retain(|&w| w != ws);
+            if old_mon.prev_visible_workspace == Some(ws) {
+                old_mon.prev_visible_workspace = None;
+            }
+        }
+        if let Some(ws_node) = self.workspaces.get_mut(ws) {
+            ws_node.monitor = target_monitor;
+            ws_node.layout_dirty = true;
+        }
+        if let Some(dst_mon) = self.monitors.get_mut(target_monitor) {
+            if !dst_mon.workspaces.contains(&ws) {
+                dst_mon.workspaces.push(ws);
+            }
+            apply_mru_insert_vec(&mut dst_mon.workspace_mru, ws, MruPolicy::PreservePosition);
+        }
+    }
+
+    /// Selects a replacement workspace for `monitor` (TDD.md §3.4):
     /// 1. `prev_visible_workspace` if invisible, on monitor, not force-assigned, not `excluding`;
     /// 2. MRU invisible workspace on monitor (not `excluding`);
-    /// 3. First positive integer `"1", "2", ...` that is empty, invisible, non-persistent, and not force-assigned.
+    /// 3. First existing empty, invisible, non-force-assigned, non-focused workspace (not `excluding`)
+    ///    in natural `LogicalWorkspaceName` order (preferring one that is not its donor monitor's
+    ///    `prev_visible_workspace`), moved without disturbing `global_focus`;
+    /// 4. First positive integer `"1", "2", ...` that is unused, non-persistent, and not force-assigned.
     pub fn get_stub_workspace(
         &mut self,
         monitor: MonitorKey,
@@ -2532,23 +2568,42 @@ impl WorldState {
             }
         }
 
+        // Step 3: reuse an existing empty, invisible, non-force-assigned, non-focused workspace
+        // in natural order, avoiding a donor monitor's `prev_visible_workspace` when possible.
+        let mut fallback_prev_visible = None;
+        for (name, &existing) in &self.workspace_by_name {
+            if Some(existing) == excluding
+                || existing == self.global_focus.workspace
+                || self.settings.force_assigned_workspaces.contains_key(name)
+                || self.is_workspace_visible(existing)
+                || !self.is_workspace_effectively_empty(existing)
+            {
+                continue;
+            }
+            let is_donor_prev = self.workspaces.get(existing).is_some_and(|w| {
+                self.monitors
+                    .get(w.monitor)
+                    .is_some_and(|m| m.prev_visible_workspace == Some(existing))
+            });
+            if is_donor_prev {
+                fallback_prev_visible.get_or_insert(existing);
+                continue;
+            }
+            self.move_invisible_workspace_to_monitor(existing, monitor);
+            return existing;
+        }
+        if let Some(existing) = fallback_prev_visible {
+            self.move_invisible_workspace_to_monitor(existing, monitor);
+            return existing;
+        }
+
+        // Step 4: create the first unused non-persistent, non-force-assigned numeric workspace.
         for n in 1u64.. {
             let name = default_workspace_name_u64(n);
             if self.settings.persistent_workspaces.contains(&name)
                 || self.settings.force_assigned_workspaces.contains_key(&name)
+                || self.workspace_by_name.contains_key(&name)
             {
-                continue;
-            }
-            if let Some(&existing) = self.workspace_by_name.get(&name) {
-                if Some(existing) != excluding
-                    && !self.is_workspace_visible(existing)
-                    && self.is_workspace_effectively_empty(existing)
-                {
-                    if self.workspaces.get(existing).map(|w| w.monitor) != Some(monitor) {
-                        self.reparent_workspace(existing, monitor);
-                    }
-                    return existing;
-                }
                 continue;
             }
             return self.ensure_workspace_on_monitor(&name, monitor);
