@@ -379,6 +379,16 @@ pub const fn physical_key_to_gdk(key: PhysicalKey) -> (&'static str, u32) {
 /// `QT_SHIFT_MODIFIER`, `Alt+Shift+.` -> `Alt+>`, `Alt+Shift+;` -> `Alt+:`).
 const fn shifted_qt6_punctuation(key: PhysicalKey) -> Option<i32> {
     match key {
+        PhysicalKey::Digit1 => Some(0x0021), // Qt::Key_Exclam '!'
+        PhysicalKey::Digit2 => Some(0x0040), // Qt::Key_At '@'
+        PhysicalKey::Digit3 => Some(0x0023), // Qt::Key_NumberSign '#'
+        PhysicalKey::Digit4 => Some(0x0024), // Qt::Key_Dollar '$'
+        PhysicalKey::Digit5 => Some(0x0025), // Qt::Key_Percent '%'
+        PhysicalKey::Digit6 => Some(0x005e), // Qt::Key_AsciiCircum '^'
+        PhysicalKey::Digit7 => Some(0x0026), // Qt::Key_Ampersand '&'
+        PhysicalKey::Digit8 => Some(0x002a), // Qt::Key_Asterisk '*'
+        PhysicalKey::Digit9 => Some(0x0028), // Qt::Key_ParenLeft '('
+        PhysicalKey::Digit0 => Some(0x0029), // Qt::Key_ParenRight ')'
         PhysicalKey::Semicolon => Some(0x003a), // Qt::Key_Colon ':'
         PhysicalKey::Comma => Some(0x003c),     // Qt::Key_Less '<'
         PhysicalKey::Period => Some(0x003e),    // Qt::Key_Greater '>'
