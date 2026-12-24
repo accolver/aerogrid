@@ -14,10 +14,10 @@ use crate::{ExitCode, LogicalWorkspaceName};
 
 pub use parsers::{parse_cmd_args, parse_monitor_description};
 
-/// All 45 upstream `AeroSpace` subcommands plus 2 operational commands (`TDD.md §5.1`).
+/// All 45 upstream `AeroSpace` subcommands plus 3 operational/runtime commands (`TDD.md §5.1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CmdKind {
-    // Tree & Layout (10)
+    // Tree & Layout (11)
     Focus,
     FocusBackAndForth,
     Move,
@@ -26,6 +26,7 @@ pub enum CmdKind {
     Swap,
     Layout,
     Resize,
+    Gaps,
     BalanceSizes,
     FlattenWorkspaceTree,
     // Workspace & Monitor (7)
@@ -89,6 +90,7 @@ impl CmdKind {
         Self::FocusBackAndForth,
         Self::FocusMonitor,
         Self::Fullscreen,
+        Self::Gaps,
         Self::InstallBridge,
         Self::JoinWith,
         Self::Layout,
@@ -140,6 +142,7 @@ impl CmdKind {
             Self::FocusBackAndForth => "focus-back-and-forth",
             Self::FocusMonitor => "focus-monitor",
             Self::Fullscreen => "fullscreen",
+            Self::Gaps => "gaps",
             Self::InstallBridge => "install-bridge",
             Self::JoinWith => "join-with",
             Self::Layout => "layout",
@@ -192,6 +195,7 @@ impl CmdKind {
             "focus-back-and-forth" => Some(Self::FocusBackAndForth),
             "focus-monitor" => Some(Self::FocusMonitor),
             "fullscreen" => Some(Self::Fullscreen),
+            "gaps" => Some(Self::Gaps),
             "install-bridge" => Some(Self::InstallBridge),
             "join-with" => Some(Self::JoinWith),
             "layout" => Some(Self::Layout),
@@ -307,6 +311,7 @@ impl CmdKind {
             Self::Fullscreen => {
                 "USAGE: aerogrid fullscreen [--no-outer-gaps] [--fail-if-noop] [--window-id <window-id>] [on|off]"
             }
+            Self::Gaps => "USAGE: aerogrid gaps (inner|inner-horizontal|inner-vertical) [+|-]<number>",
             Self::InstallBridge => {
                 "USAGE: aerogrid install-bridge [--resolve-conflicts] (gnome|kde)"
             }
@@ -545,6 +550,13 @@ pub enum ResizeUnitsArg {
     Subtract(u32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GapsTargetArg {
+    Inner,
+    InnerHorizontal,
+    InnerVertical,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WorkspaceTarget {
     Relative(NextPrev),
@@ -755,6 +767,10 @@ pub enum CmdArgs {
         fail_if_noop: bool,
         window_id: Option<u64>,
     },
+    Gaps {
+        target: GapsTargetArg,
+        units: ResizeUnitsArg,
+    },
     InstallBridge {
         target: BridgeTarget,
         resolve_conflicts: bool,
@@ -932,6 +948,7 @@ impl CmdArgs {
             Self::FocusBackAndForth => CmdKind::FocusBackAndForth,
             Self::FocusMonitor { .. } => CmdKind::FocusMonitor,
             Self::Fullscreen { .. } => CmdKind::Fullscreen,
+            Self::Gaps { .. } => CmdKind::Gaps,
             Self::InstallBridge { .. } => CmdKind::InstallBridge,
             Self::JoinWith { .. } => CmdKind::JoinWith,
             Self::Layout { .. } => CmdKind::Layout,

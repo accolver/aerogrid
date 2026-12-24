@@ -1277,7 +1277,7 @@ export default class AeroGridGnomeBridge extends Extension {
                     safeUnmaximize(win);
                     if (!current()) continue;
                     const r = op.target_rect;
-                    win.move_resize_frame(false, r.x, r.y, r.width, r.height);
+                    win.move_resize_frame(false, r.x, r.y, Math.max(1, r.width), Math.max(1, r.height));
                     if (!current()) continue;
                 }
                 const observed = toPlainRect(win.get_frame_rect());

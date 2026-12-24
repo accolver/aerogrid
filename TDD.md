@@ -434,8 +434,8 @@ Non-fail-fast accumulation (`ConfigBacktrace` + `file:line:col` + Levenshtein �
 ## 5. CLI, Embedded Shell, Formatting & Hardened IPC (`aero-cli-args`, `aero-ipc`, `aero-cli`)
 
 ### 5.1 Complete Command Inventory & Exact Embedded Shell Grammar
-All **45 upstream commands** (+ aliases `move-through`, `move-workspace-to-display`) plus **2 operational commands** (`recover-windows`, `install-bridge`):
-- **Tree & Layout (10):** `focus`, `focus-back-and-forth`, `move`, `join-with`, `split`, `swap`, `layout`, `resize`, `balance-sizes`, `flatten-workspace-tree`.
+All **45 upstream commands** (+ aliases `move-through`, `move-workspace-to-display`), **1 runtime layout command** (`gaps`), plus **2 operational commands** (`recover-windows`, `install-bridge`):
+- **Tree & Layout (11):** `focus`, `focus-back-and-forth`, `move`, `join-with`, `split`, `swap`, `layout`, `resize`, `gaps (inner|inner-horizontal|inner-vertical) [+|-]<number>` *(default bindings `ctrl-alt-shift-minus = 'gaps inner -5'` and `ctrl-alt-shift-equal = 'gaps inner +5'`; adjusts live runtime inner gaps clamped to `[0, 256]` — negative TOML values normalize to `0`, TOML values `> 256` snap to `256` on first runtime adjustment — repeatable on hold, preserved across topology changes/reconnects, reset on `reload-config`; `config --get gaps` continues to report static TOML config values)*, `balance-sizes`, `flatten-workspace-tree`.
 - **Workspace & Monitor (7):** `workspace`, `workspace-back-and-forth`, `summon-workspace`, `move-node-to-workspace`, `focus-monitor`, `move-node-to-monitor`, `move-workspace-to-monitor`.
 - **Window & Input (7):** `fullscreen`, `close`, `close-all-windows-but-current`, `move-mouse`, `macos-native-fullscreen` *(alias `native-fullscreen`)*, `macos-native-minimize` *(alias `native-minimize`)*, `volume [--no-gui]` *(capability-gated via `VOLUME_CONTROL`)*.
 - **Inspection & Formatting (8):** `list-windows` *(supports `--app-id` alias)*, `list-workspaces`, `list-monitors`, `list-apps`, `list-modes` *(`--json`: `[{"mode-id": "..."}]`)*, `list-exec-env-vars`, `config`, `debug-windows`.

@@ -15,7 +15,8 @@ use thiserror::Error;
 
 pub use cmd::{
     BridgeTarget, CallbackKind, CardinalOrDfsArg, CmdArgs, CmdKind, ConfigQueryMode, DfsNextPrev,
-    DirectionArg, FocusBoundariesActionArg, FocusBoundariesArg, FocusTargetArg, InfixOperator,
+    DirectionArg, FocusBoundariesActionArg, FocusBoundariesArg, FocusTargetArg, GapsTargetArg,
+    InfixOperator,
     LayoutDescription, ListFormatSpec, MonitorDescription, MonitorIdFilter, MonitorTargetArg,
     MouseTarget, MoveBoundariesActionArg, NextPrev, ParsedCmd, ResizeDimensionArg, ResizeUnitsArg,
     ServerEventType, SplitArg, ToggleArg, VolumeAction, WorkspaceFilter, WorkspaceTarget,
@@ -413,8 +414,8 @@ mod tests {
     }
 
     #[test]
-    fn cli_parser_read_only_allowlist_and_help_for_all_47_commands() {
-        assert_eq!(CmdKind::ALL.len(), 47);
+    fn cli_parser_read_only_allowlist_and_help_for_all_48_commands() {
+        assert_eq!(CmdKind::ALL.len(), 48);
 
         for &kind in CmdKind::ALL {
             let expected_ro = matches!(
@@ -898,5 +899,56 @@ mod tests {
             json,
             Ok(r#"[{"app-name":"org.test","window-id":7,"window-is-fullscreen":false},{"app-name":"com.example.long","window-id":1024,"window-is-fullscreen":true}]"#.to_owned())
         );
+    }
+
+    #[test]
+    fn cli_parser_gaps_handles_signed_values_and_rejects_malformed_inputs() {
+        assert_eq!(
+            parse_shell_commands("gaps inner -5", false, false),
+            ParsedCmd::Cmd(Shell::Cmd(CmdArgs::Gaps {
+                target: GapsTargetArg::Inner,
+                units: ResizeUnitsArg::Subtract(5),
+            }))
+        );
+        assert_eq!(
+            parse_shell_commands("gaps inner -0", false, false),
+            ParsedCmd::Cmd(Shell::Cmd(CmdArgs::Gaps {
+                target: GapsTargetArg::Inner,
+                units: ResizeUnitsArg::Subtract(0),
+            }))
+        );
+        assert_eq!(
+            parse_shell_commands("gaps inner-horizontal +8", false, false),
+            ParsedCmd::Cmd(Shell::Cmd(CmdArgs::Gaps {
+                target: GapsTargetArg::InnerHorizontal,
+                units: ResizeUnitsArg::Add(8),
+            }))
+        );
+        assert_eq!(
+            parse_shell_commands("gaps inner-vertical 12", false, false),
+            ParsedCmd::Cmd(Shell::Cmd(CmdArgs::Gaps {
+                target: GapsTargetArg::InnerVertical,
+                units: ResizeUnitsArg::Set(12),
+            }))
+        );
+        for bad in [
+            "gaps inner --5",
+            "gaps inner ++5",
+            "gaps inner +-5",
+            "gaps inner",
+            "gaps outer +5",
+            "gaps inner +5 extra",
+        ] {
+            assert!(
+                matches!(
+                    parse_shell_commands(bad, false, false),
+                    ParsedCmd::Failure { .. }
+                ),
+                "expected failure for '{bad}'"
+            );
+        }
+        assert!(!CmdKind::Gaps.is_allowed_in_read_only());
+        assert!(!CmdKind::Gaps.is_allowed_when_disabled());
+        assert!(!CmdKind::Gaps.should_reset_closed_windows_cache());
     }
 }

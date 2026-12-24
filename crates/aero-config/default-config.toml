@@ -47,6 +47,8 @@ gaps.outer.right =      0
     # Set the shrink and grow steps independently. Each repeat uses the same step.
     alt-minus = 'resize smart -100'
     alt-equal = 'resize smart +100'
+    ctrl-alt-shift-minus = 'gaps inner -5'
+    ctrl-alt-shift-equal = 'gaps inner +5'
 
     alt-1 = 'workspace 1'
     alt-2 = 'workspace 2'

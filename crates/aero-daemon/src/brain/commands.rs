@@ -7,16 +7,17 @@ use std::sync::Arc;
 
 use aero_cli_args::{
     CallbackKind, CardinalOrDfsArg, CmdArgs, DirectionArg, ExitCode, FocusBoundariesActionArg,
-    FocusBoundariesArg, FocusTargetArg, LayoutDescription, LogicalWorkspaceName, MonitorTargetArg,
-    MouseTarget, MoveBoundariesActionArg, NextPrev, ParsedCmd, ResizeDimensionArg, ResizeUnitsArg,
-    Shell, SplitArg, ToggleArg, VolumeAction, WorkspaceTarget, parse_shell_commands,
+    FocusBoundariesArg, FocusTargetArg, GapsTargetArg, LayoutDescription, LogicalWorkspaceName,
+    MonitorTargetArg, MouseTarget, MoveBoundariesActionArg, NextPrev, ParsedCmd,
+    ResizeDimensionArg, ResizeUnitsArg, Shell, SplitArg, ToggleArg, VolumeAction, WorkspaceTarget,
+    parse_shell_commands,
 };
 use aero_config::{ParseOptions, parse_config_str, resolve_monitor_description};
 use aero_core::{
     CardinalDirection, FocusBoundaries, FocusBoundariesAction, FocusOptions, FocusTarget,
-    LayoutToggleTarget, Manageability, MonitorTarget, MoveBoundaries, MoveBoundariesAction,
-    MoveOptions, Orientation, ResizeDimension, ResizeMode, SplitOrientation, SwapOptions,
-    SwapTarget, ToggleMode, WindowId, WindowKey, WindowPlacement, WorkspaceKey,
+    InnerGapsTarget, LayoutToggleTarget, Manageability, MonitorTarget, MoveBoundaries,
+    MoveBoundariesAction, MoveOptions, Orientation, ResizeDimension, ResizeMode, SplitOrientation,
+    SwapOptions, SwapTarget, ToggleMode, WindowId, WindowKey, WindowPlacement, WorkspaceKey,
 };
 use aero_platform::{BackendCapabilities, Point, VolumeOp};
 
@@ -64,7 +65,10 @@ impl DaemonBrain {
 
         match cmd {
             // Focus can change the layout diff without renewing silent Wayland moves.
-            CmdArgs::Focus { .. } | CmdArgs::FocusBackAndForth => self.exec_tree_cmd(cmd, tx),
+            // Gaps only invalidates unobserved moves inside `exec_gaps_cmd` when values change.
+            CmdArgs::Focus { .. } | CmdArgs::FocusBackAndForth | CmdArgs::Gaps { .. } => {
+                self.exec_tree_cmd(cmd, tx)
+            }
             CmdArgs::FocusMonitor { .. } => self.exec_workspace_monitor_cmd(cmd, tx),
 
             CmdArgs::Move { .. }
@@ -310,6 +314,7 @@ impl DaemonBrain {
                 units,
                 window_id,
             } => self.exec_resize_cmd(*dimension, *units, *window_id, tx),
+            CmdArgs::Gaps { target, units } => self.exec_gaps_cmd(*target, *units),
             CmdArgs::BalanceSizes { workspace } => {
                 let ws = self.resolve_workspace(workspace.as_ref(), tx);
                 self.clear_all_clamped_windows();
@@ -635,6 +640,35 @@ impl DaemonBrain {
             ResizeUnitsArg::Subtract(n) => ResizeMode::Sub(i32::try_from(n).unwrap_or(i32::MAX)),
         };
         result_bool_outcome(self.world.cmd_resize_on(wk, dim, mode))
+    }
+
+    fn exec_gaps_cmd(&mut self, target: GapsTargetArg, units: ResizeUnitsArg) -> CmdStepOutcome {
+        let core_target = match target {
+            GapsTargetArg::Inner => InnerGapsTarget::Both,
+            GapsTargetArg::InnerHorizontal => InnerGapsTarget::Horizontal,
+            GapsTargetArg::InnerVertical => InnerGapsTarget::Vertical,
+        };
+        let mode = match units {
+            ResizeUnitsArg::Set(n) => ResizeMode::Set(i32::try_from(n).unwrap_or(i32::MAX)),
+            ResizeUnitsArg::Add(n) => ResizeMode::Add(i32::try_from(n).unwrap_or(i32::MAX)),
+            ResizeUnitsArg::Subtract(n) => ResizeMode::Sub(i32::try_from(n).unwrap_or(i32::MAX)),
+        };
+        if self.world.cmd_gaps(core_target, mode) {
+            self.invalidate_unobserved_moves();
+            self.runtime_inner_gaps.record(core_target, mode);
+            let affected = self.world.visible_multi_child_tile_handles(core_target);
+            let cleared = self.geometry_fsm.clear_clamped_for_handles(&affected);
+            for h in cleared {
+                if let Some(wk) = self.world.window_by_handle(h) {
+                    self.world
+                        .set_window_manageability(wk, Manageability::Managed);
+                }
+            }
+            for h in affected {
+                let _ = self.last_dispatched_rects.remove(&h);
+            }
+        }
+        ok_outcome(String::new())
     }
 
     fn exec_workspace_monitor_cmd(
@@ -1693,6 +1727,7 @@ impl DaemonBrain {
                 .map(|&mk| self.world.monitors()[mk].info.clone())
                 .collect();
             self.world.settings = build_core_settings(&new_cfg, &monitors);
+            self.runtime_inner_gaps = super::RuntimeInnerGaps::default();
             self.config = new_cfg;
             self.config_path = loaded.active_path;
             self.last_loaded_config_hash = Some(loaded.content_hash);

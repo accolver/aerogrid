@@ -1476,12 +1476,14 @@ Item {
             const frame = Qt.rect(old.x, old.y, old.width, old.height);
             const size = resize ? r : frame;
             const target = Qt.rect(Math.round(r.x), Math.round(r.y),
-                                   Math.round(size.width), Math.round(size.height));
+                                   Math.max(1, Math.round(size.width)),
+                                   Math.max(1, Math.round(size.height)));
             // Settlement compares the original offer, even if a retry lost
             // resize permission and the actuator can only move the window.
             const distance = observed => Math.max(Math.abs(observed.x - target.x),
-                Math.abs(observed.y - target.y), Math.abs(observed.width - Math.round(r.width)),
-                Math.abs(observed.height - Math.round(r.height)));
+                Math.abs(observed.y - target.y),
+                Math.abs(observed.width - Math.max(1, Math.round(r.width))),
+                Math.abs(observed.height - Math.max(1, Math.round(r.height))));
             const stage = resize && root.crossOutputStage(frame, target);
             const pulse = !stage && resize && !saved && op.unhide === false
                 && op.is_floating === false && op.tx_gen > 0

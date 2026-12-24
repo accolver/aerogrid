@@ -475,7 +475,9 @@ impl WorldState {
                     w.last_virtual_rect = Some(virtual_rect);
                     if !virtual_only {
                         w.last_physical_rect = Some(physical_rect);
-                        w.last_restore_rect = physical_rect;
+                        if physical_rect.width > 0 && physical_rect.height > 0 {
+                            w.last_restore_rect = physical_rect;
+                        }
                     }
                 }
                 if !virtual_only {

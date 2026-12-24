@@ -571,6 +571,122 @@ struct GnomeHideRetries {
     locked: bool,
 }
 
+/// Exact O(1) composition of clamped gap transforms `x -> clamp(x + delta, lo, hi)` on
+/// pre-clamped inputs `x in [0, MAX_RUNTIME_INNER_GAP_PX]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AxisGapPlan {
+    active: bool,
+    lo: i32,
+    hi: i32,
+    delta: i32,
+}
+
+impl Default for AxisGapPlan {
+    fn default() -> Self {
+        Self {
+            active: false,
+            lo: 0,
+            hi: aero_core::MAX_RUNTIME_INNER_GAP_PX,
+            delta: 0,
+        }
+    }
+}
+
+impl AxisGapPlan {
+    fn apply(self, config_val: i32) -> i32 {
+        if !self.active {
+            return config_val;
+        }
+        let max_i64 = i64::from(aero_core::MAX_RUNTIME_INNER_GAP_PX);
+        let base = i64::from(config_val).clamp(0, max_i64);
+        let out = (base + i64::from(self.delta)).clamp(i64::from(self.lo), i64::from(self.hi));
+        i32::try_from(out).unwrap_or(0)
+    }
+
+    fn record(&mut self, mode: aero_core::ResizeMode) {
+        let max_i64 = i64::from(aero_core::MAX_RUNTIME_INNER_GAP_PX);
+        self.active = true;
+        let signed: i64 = match mode {
+            aero_core::ResizeMode::Set(v) => {
+                let c = v.clamp(0, aero_core::MAX_RUNTIME_INNER_GAP_PX);
+                self.lo = c;
+                self.hi = c;
+                self.delta = 0;
+                return;
+            }
+            aero_core::ResizeMode::Add(d) => i64::from(d),
+            aero_core::ResizeMode::Sub(d) => -i64::from(d),
+        };
+        let new_lo = (i64::from(self.lo) + signed).clamp(0, max_i64);
+        let new_hi = (i64::from(self.hi) + signed).clamp(0, max_i64);
+        let new_delta = i64::from(self.delta) + signed;
+        if new_lo == new_hi || new_delta <= new_lo - max_i64 {
+            self.lo = i32::try_from(new_lo).unwrap_or(0);
+            self.hi = self.lo;
+            self.delta = 0;
+        } else if new_delta >= new_hi {
+            self.lo = i32::try_from(new_hi).unwrap_or(aero_core::MAX_RUNTIME_INNER_GAP_PX);
+            self.hi = self.lo;
+            self.delta = 0;
+        } else {
+            self.lo = i32::try_from(new_lo).unwrap_or(0);
+            self.hi = i32::try_from(new_hi).unwrap_or(aero_core::MAX_RUNTIME_INNER_GAP_PX);
+            self.delta = i32::try_from(new_delta).unwrap_or(0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RuntimeInnerGaps {
+    pub(super) horizontal: AxisGapPlan,
+    pub(super) vertical: AxisGapPlan,
+}
+
+impl RuntimeInnerGaps {
+    pub(super) const fn is_empty(self) -> bool {
+        !self.horizontal.active && !self.vertical.active
+    }
+
+    pub(super) fn apply_to(self, settings: &mut aero_core::CoreSettings) {
+        if self.is_empty() {
+            return;
+        }
+        if settings.monitor_gaps.is_empty() {
+            if self.horizontal.active {
+                settings.gaps.inner_horizontal =
+                    self.horizontal.apply(settings.gaps.inner_horizontal);
+            }
+            if self.vertical.active {
+                settings.gaps.inner_vertical = self.vertical.apply(settings.gaps.inner_vertical);
+            }
+        } else {
+            for g in &mut settings.monitor_gaps {
+                if self.horizontal.active {
+                    g.inner_horizontal = self.horizontal.apply(g.inner_horizontal);
+                }
+                if self.vertical.active {
+                    g.inner_vertical = self.vertical.apply(g.inner_vertical);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record(&mut self, target: aero_core::InnerGapsTarget, mode: aero_core::ResizeMode) {
+        if matches!(
+            target,
+            aero_core::InnerGapsTarget::Both | aero_core::InnerGapsTarget::Horizontal
+        ) {
+            self.horizontal.record(mode);
+        }
+        if matches!(
+            target,
+            aero_core::InnerGapsTarget::Both | aero_core::InnerGapsTarget::Vertical
+        ) {
+            self.vertical.record(mode);
+        }
+    }
+}
+
 /// Core 2-Lane Brain Actor (`TDD.md §6.2–§6.4`).
 #[allow(clippy::struct_excessive_bools)]
 pub struct DaemonBrain {
@@ -578,6 +694,7 @@ pub struct DaemonBrain {
     pub(super) world: WorldState,
     pub(super) profile: TargetProfile,
     pub(super) config: SynthesizedConfig,
+    pub(super) runtime_inner_gaps: RuntimeInnerGaps,
     pub(super) explicit_config_path: Option<PathBuf>,
     pub(super) config_path: Option<PathBuf>,
     pub(super) config_generation: u64,
@@ -757,6 +874,7 @@ impl DaemonBrain {
             world,
             profile: cfg.profile,
             config: cfg.config,
+            runtime_inner_gaps: RuntimeInnerGaps::default(),
             explicit_config_path: cfg.explicit_config_path,
             config_path: cfg.config_path,
             config_generation: 1,
@@ -2660,7 +2778,9 @@ impl DaemonBrain {
 
         if !monitors.is_empty() {
             self.topology_epoch = self.topology_epoch.saturating_add(1);
-            self.world.settings = build_core_settings(&self.config, &monitors);
+            let mut settings = build_core_settings(&self.config, &monitors);
+            self.runtime_inner_gaps.apply_to(&mut settings);
+            self.world.settings = settings;
             self.world.sync_monitors(monitors);
         }
 
@@ -2910,7 +3030,8 @@ impl DaemonBrain {
             self.topology_epoch = self.topology_epoch.max(epoch).saturating_add(1);
         }
         self.abort_active_user_drag();
-        let settings = build_core_settings(&self.config, &monitors);
+        let mut settings = build_core_settings(&self.config, &monitors);
+        self.runtime_inner_gaps.apply_to(&mut settings);
         let reset_clamps = settings.gaps != self.world.settings.gaps
             || settings.monitor_gaps != self.world.settings.monitor_gaps
             || self.world.monitor_order().len() != monitors.len()
@@ -8018,4 +8139,319 @@ fn append_line(buf: &mut String, text: &str) {
         buf.push('\n');
     }
     buf.push_str(text);
+}
+
+#[cfg(test)]
+mod runtime_gaps_tests {
+    use super::*;
+    use crate::wal::FaultWalWriter;
+    use aero_config::{ParseOptions, parse_config_str};
+    use aero_platform::{CoordSpace, mock::MockPlatformBackend};
+
+    fn test_monitor(id: &str, x: i32, width: i32) -> MonitorInfo {
+        MonitorInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            is_primary: x == 0,
+            rect: Rect::new(x, 0, width, 800),
+            work_area: Rect::new(x, 0, width, 800),
+            coord_space: CoordSpace::Logical,
+            scale_factor: 1.0,
+            tiling_height_inset: 0,
+            appkit_screen_index: None,
+        }
+    }
+
+    fn make_brain(
+        toml: &str,
+        monitors: Vec<MonitorInfo>,
+        read_only: bool,
+        config_path: Option<PathBuf>,
+    ) -> DaemonBrain {
+        let parsed = parse_config_str(
+            toml,
+            &ParseOptions {
+                active_profile: TargetProfile::LinuxKde,
+                ..ParseOptions::default()
+            },
+        );
+        assert!(parsed.allow_reload_config(), "config failed: {:?}", parsed.errors);
+        let backend = Arc::new(MockPlatformBackend::new(
+            BackendCapabilities::DYNAMIC_HOTKEY_RELOAD,
+        ));
+        let coord = Arc::new(PlanCoordinator::new(
+            backend.clone(),
+            Arc::new(FaultWalWriter::new()),
+            crate::PlanCoordinatorConfig::default(),
+        ));
+        let cfg = BrainConfig {
+            profile: TargetProfile::LinuxKde,
+            config: parsed.active_config().clone(),
+            explicit_config_path: config_path.clone(),
+            config_path,
+            initial_config_hash: None,
+            monitors,
+            read_only,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        };
+        DaemonBrain::new(cfg, backend, coord, SubscriberHub::new(), SimInstant(0))
+    }
+
+    fn run_shell_exit(brain: &mut DaemonBrain, line: &str) -> i32 {
+        let aero_cli_args::ParsedCmd::Cmd(shell) =
+            aero_cli_args::parse_shell_commands(line, false, false)
+        else {
+            panic!("failed to parse '{line}'");
+        };
+        let aero_cli_args::Shell::Cmd(cmd) = shell.clone() else {
+            panic!("expected single cmd for '{line}'");
+        };
+        let tx = ActiveTransaction::new(QueuedTransaction {
+            hotkey_at: None,
+            hotkey_epoch: None,
+            anchor_window: None,
+            anchor_workspace: None,
+            origin: TransactionOrigin::Ipc {
+                request_id: 1,
+                stdin: String::new(),
+                read_only: brain.read_only_daemon,
+            },
+            shell,
+        });
+        match brain.execute_single_cmd(&cmd, &tx) {
+            CmdStepOutcome::Finished { exit_code, .. } => exit_code,
+            other => panic!("unexpected outcome for '{line}': {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gaps_exact_replay_handles_floor_ceiling_and_uniform_to_heterogeneous_hotplug() {
+        // 1. Floor-clamp divergence: [2, 10] -5 -> [0, 5], +5 -> [5, 10] survives hotplug.
+        let toml_floor = r"
+config-version = 2
+[gaps.inner]
+horizontal = [{ monitor.'m1' = 2 }, 10]
+vertical = 0
+";
+        let m1 = test_monitor("m1", 0, 1000);
+        let m2 = test_monitor("m2", 1000, 1000);
+        let mut brain = make_brain(toml_floor, vec![m1.clone(), m2.clone()], false, None);
+        assert_eq!(run_shell_exit(&mut brain, "gaps inner-horizontal -5"), 0);
+        assert_eq!(brain.world.settings.monitor_gaps[0].inner_horizontal, 0);
+        assert_eq!(brain.world.settings.monitor_gaps[1].inner_horizontal, 5);
+        assert_eq!(run_shell_exit(&mut brain, "gaps inner-horizontal +5"), 0);
+        assert_eq!(brain.world.settings.monitor_gaps[0].inner_horizontal, 5);
+        assert_eq!(brain.world.settings.monitor_gaps[1].inner_horizontal, 10);
+        brain.handle_monitor_topology_changed(2, vec![m1.clone(), m2.clone()]);
+        assert_eq!(brain.world.settings.monitor_gaps[0].inner_horizontal, 5);
+        assert_eq!(brain.world.settings.monitor_gaps[1].inner_horizontal, 10);
+
+        // 2. Ceiling-clamp divergence: [254, 10] +5 -> [256, 15], -10 -> [246, 5] survives hotplug.
+        let toml_ceil = r"
+config-version = 2
+[gaps.inner]
+horizontal = [{ monitor.'m1' = 254 }, 10]
+vertical = 0
+";
+        let mut brain = make_brain(toml_ceil, vec![m1.clone(), m2.clone()], false, None);
+        assert_eq!(run_shell_exit(&mut brain, "gaps inner-horizontal +5"), 0);
+        assert_eq!(brain.world.settings.monitor_gaps[0].inner_horizontal, 256);
+        assert_eq!(brain.world.settings.monitor_gaps[1].inner_horizontal, 15);
+        assert_eq!(run_shell_exit(&mut brain, "gaps inner-horizontal -10"), 0);
+        assert_eq!(brain.world.settings.monitor_gaps[0].inner_horizontal, 246);
+        assert_eq!(brain.world.settings.monitor_gaps[1].inner_horizontal, 5);
+        brain.handle_monitor_topology_changed(2, vec![m1.clone(), m2.clone()]);
+        assert_eq!(brain.world.settings.monitor_gaps[0].inner_horizontal, 246);
+        assert_eq!(brain.world.settings.monitor_gaps[1].inner_horizontal, 5);
+
+        // 3. Uniform-to-heterogeneous hotplug: [5] +5 -> [10], plug m2 (20) -> [10, 25].
+        let toml_hotplug = r"
+config-version = 2
+[gaps.inner]
+horizontal = [{ monitor.'m2' = 20 }, 5]
+vertical = 0
+";
+        let mut brain = make_brain(toml_hotplug, vec![m1.clone()], false, None);
+        assert_eq!(run_shell_exit(&mut brain, "gaps inner-horizontal +5"), 0);
+        assert_eq!(brain.world.settings.gaps.inner_horizontal, 10);
+        brain.handle_monitor_topology_changed(2, vec![m1, m2]);
+        assert_eq!(brain.world.settings.monitor_gaps[0].inner_horizontal, 10);
+        assert_eq!(brain.world.settings.monitor_gaps[1].inner_horizontal, 25);
+
+        // 4. TOML > 256: Sub(5) twice and Add(0) snap cleanly to 256 and replay identically.
+        let toml_over = r"
+config-version = 2
+[gaps.inner]
+horizontal = 300
+vertical = 300
+";
+        let m1_over = test_monitor("m1", 0, 1200);
+        let mut over = make_brain(toml_over, vec![m1_over.clone()], false, None);
+        assert_eq!(run_shell_exit(&mut over, "gaps inner-horizontal -5"), 0);
+        assert_eq!(over.world.settings.gaps.inner_horizontal, 251);
+        assert_eq!(run_shell_exit(&mut over, "gaps inner-horizontal -5"), 0);
+        assert_eq!(over.world.settings.gaps.inner_horizontal, 246);
+        assert_eq!(run_shell_exit(&mut over, "gaps inner-vertical +0"), 0);
+        assert_eq!(over.world.settings.gaps.inner_vertical, 256);
+        over.handle_monitor_topology_changed(2, vec![m1_over]);
+        assert_eq!(over.world.settings.gaps.inner_horizontal, 246);
+        assert_eq!(over.world.settings.gaps.inner_vertical, 256);
+
+        // 5. 1,000 alternating +5/-5 oscillations stay exact with O(1) state.
+        let toml_osc = r"
+config-version = 2
+[gaps.inner]
+horizontal = 10
+vertical = 0
+";
+        let m1_osc = test_monitor("m1", 0, 1200);
+        let mut osc = make_brain(toml_osc, vec![m1_osc.clone()], false, None);
+        for _ in 0..500 {
+            assert_eq!(run_shell_exit(&mut osc, "gaps inner-horizontal +5"), 0);
+            assert_eq!(run_shell_exit(&mut osc, "gaps inner-horizontal -5"), 0);
+        }
+        assert_eq!(osc.world.settings.gaps.inner_horizontal, 10);
+        osc.handle_monitor_topology_changed(2, vec![m1_osc]);
+        assert_eq!(osc.world.settings.gaps.inner_horizontal, 10);
+    }
+
+    fn seed_clamped_tile_pair(brain: &mut DaemonBrain) -> PlatformWindowHandle {
+        let ws = brain.world.global_focus().workspace;
+        let root = brain.world.workspaces()[ws].root_tiling();
+        let (h1, h2) = (PlatformWindowHandle(1), PlatformWindowHandle(2));
+        for h in [h1, h2] {
+            let _ = brain.world.insert_window(
+                aero_core::NewWindowSpec {
+                    handle: h,
+                    pid: 100,
+                    process_start_time: 1,
+                    app_id: "app".to_owned(),
+                    app_name: "app".to_owned(),
+                    title: "win".to_owned(),
+                    initial_rect: Rect::new(0, 0, 500, 600),
+                    detected_at: SimInstant(0),
+                },
+                WindowPlacement::Tiling { parent: root },
+                false,
+            );
+        }
+        let _ = brain.geometry_fsm.prepare_set_frame(crate::echo::SetFrameRequest {
+            handle: h1,
+            tx_gen: 1,
+            req_rect: Rect::new(0, 0, 500, 600),
+            prev_rect: None,
+            cross_dpi: false,
+            async_configure: false,
+            tolerance: 2,
+            now: SimInstant(0),
+        });
+        for t in 1..=2 {
+            let _ = brain.geometry_fsm.on_apply_outcome(
+                &ApplyOutcome::Clamped {
+                    handle: h1,
+                    tx_gen: 1,
+                    observed_rect: Rect::new(0, 0, 600, 600),
+                    min_size: aero_platform::Size::new(600, 600),
+                },
+                1,
+                SimInstant(t),
+            );
+        }
+        if let Some(wk1) = brain.world.window_by_handle(h1) {
+            brain.world.set_window_manageability(
+                wk1,
+                Manageability::Clamped {
+                    min_size: aero_platform::Size::new(600, 600),
+                },
+            );
+        }
+        brain.last_dispatched_rects.insert(h1, Rect::new(0, 0, 500, 600));
+        brain.unobserved_moves.insert(PlatformWindowHandle(77));
+        h1
+    }
+
+    #[test]
+    fn gaps_enforces_read_only_disabled_noop_reload_reset_and_repeat_admission()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let cfg_path = dir.path().join("aerogrid.toml");
+        let toml = r"
+config-version = 2
+[gaps.inner]
+horizontal = 4
+vertical = 4
+[mode.main.binding]
+ctrl-alt-shift-equal = 'gaps inner +5'
+ctrl-alt-shift-minus = 'gaps inner 10'
+ctrl-alt-shift-0 = 'gaps inner +0'
+";
+        std::fs::write(&cfg_path, toml)?;
+        let m1 = test_monitor("m1", 0, 1200);
+
+        // Read-only rejects gaps.
+        let mut ro_brain = make_brain(toml, vec![m1.clone()], true, Some(cfg_path.clone()));
+        assert_eq!(run_shell_exit(&mut ro_brain, "gaps inner +5"), 2);
+        assert_eq!(ro_brain.world.settings.gaps.inner_horizontal, 4);
+
+        // Normal brain: Set(u32::MAX) clamps to 256 and clears clamped state on affected tiles.
+        let mut brain = make_brain(toml, vec![m1], false, Some(cfg_path));
+        let h1 = seed_clamped_tile_pair(&mut brain);
+        assert_eq!(run_shell_exit(&mut brain, &format!("gaps inner {}", u32::MAX)), 0);
+        assert_eq!(
+            brain.world.settings.gaps.inner_horizontal,
+            aero_core::MAX_RUNTIME_INNER_GAP_PX
+        );
+        assert!(matches!(
+            brain.geometry_fsm.state(h1),
+            Some(crate::echo::GeometryState::Idle { .. })
+        ));
+        assert!(
+            brain
+                .world
+                .window_by_handle(h1)
+                .is_some_and(|wk| matches!(brain.world.windows()[wk].manageability, Manageability::Managed))
+        );
+        assert!(!brain.last_dispatched_rects.contains_key(&h1));
+        assert!(!brain.unobserved_moves.contains(&PlatformWindowHandle(77)));
+
+        brain.unobserved_moves.insert(PlatformWindowHandle(99));
+        assert_eq!(run_shell_exit(&mut brain, "gaps inner +5"), 0);
+        assert!(brain.unobserved_moves.contains(&PlatformWindowHandle(99)));
+
+        // Disabled rejects gaps.
+        brain.enabled = false;
+        assert_eq!(run_shell_exit(&mut brain, "gaps inner -5"), 2);
+        brain.enabled = true;
+
+        // Reload-config resets runtime override back to TOML (4).
+        assert_eq!(run_shell_exit(&mut brain, "reload-config --no-gui"), 0);
+        assert_eq!(brain.world.settings.gaps.inner_horizontal, 4);
+        assert!(brain.runtime_inner_gaps.is_empty());
+
+        // Repeat admission: only 'gaps inner +5' repeats; 'gaps inner +0' and 'gaps inner 10' drop.
+        let (id_zero, id_minus, id_equal) = {
+            let mode_cfg = &brain.config.modes["main"];
+            let find = |raw_name: &str| -> Result<u32, Box<dyn std::error::Error>> {
+                let Some((i, _)) = mode_cfg
+                    .bindings
+                    .values()
+                    .enumerate()
+                    .find(|(_, b)| b.description_with_key_notation.contains(raw_name))
+                else {
+                    return Err(format!("missing binding '{raw_name}'").into());
+                };
+                Ok(u32::try_from(i + 1)?)
+            };
+            (find("0")?, find("minus")?, find("equal")?)
+        };
+        brain.lane2_tx_queue.clear();
+        brain.enqueue_hotkey_binding(id_zero, true, SimInstant(1));
+        assert!(brain.lane2_tx_queue.is_empty());
+        brain.enqueue_hotkey_binding(id_minus, true, SimInstant(2));
+        assert!(brain.lane2_tx_queue.is_empty());
+        brain.enqueue_hotkey_binding(id_equal, true, SimInstant(3));
+        assert_eq!(brain.lane2_tx_queue.len(), 1);
+        Ok(())
+    }
 }

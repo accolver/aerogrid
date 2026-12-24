@@ -17,6 +17,28 @@ use crate::world::{
     WorldState,
 };
 
+/// Maximum runtime inner gap (logical px) accepted by [`WorldState::cmd_gaps`].
+pub const MAX_RUNTIME_INNER_GAP_PX: i32 = 256;
+
+/// Target axis for runtime inner-gap adjustment (`gaps` command).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InnerGapsTarget {
+    Both,
+    Horizontal,
+    Vertical,
+}
+
+fn adjust_inner_gap(current: i32, mode: ResizeMode) -> (i32, bool) {
+    let eff_current = current.max(0);
+    let base = eff_current.clamp(0, MAX_RUNTIME_INNER_GAP_PX);
+    let next = match mode {
+        ResizeMode::Set(v) => v.clamp(0, MAX_RUNTIME_INNER_GAP_PX),
+        ResizeMode::Add(d) => base.saturating_add(d).clamp(0, MAX_RUNTIME_INNER_GAP_PX),
+        ResizeMode::Sub(d) => base.saturating_sub(d).clamp(0, MAX_RUNTIME_INNER_GAP_PX),
+    };
+    (next, next != eff_current)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CommandError {
     #[error("no focused window available for command")]
@@ -1396,6 +1418,99 @@ impl WorldState {
         self.clear_last_closed_origin();
         self.balance_sizes(ws);
         self.finalize_command();
+    }
+
+    /// Adjusts runtime inner gaps across uniform or per-monitor gap configs.
+    ///
+    /// Returns `true` iff at least one effective gap value changed (normalizing negative TOML
+    /// gaps to `0` before arithmetic so visual no-ops do not trigger relayout churn).
+    pub fn cmd_gaps(&mut self, target: InnerGapsTarget, mode: ResizeMode) -> bool {
+        let mut changed = false;
+        let apply = |gap: &mut crate::world::GapConfig| {
+            let mut local_changed = false;
+            if matches!(target, InnerGapsTarget::Both | InnerGapsTarget::Horizontal) {
+                let (next, c) = adjust_inner_gap(gap.inner_horizontal, mode);
+                if c {
+                    gap.inner_horizontal = next;
+                    local_changed = true;
+                }
+            }
+            if matches!(target, InnerGapsTarget::Both | InnerGapsTarget::Vertical) {
+                let (next, c) = adjust_inner_gap(gap.inner_vertical, mode);
+                if c {
+                    gap.inner_vertical = next;
+                    local_changed = true;
+                }
+            }
+            local_changed
+        };
+        if self.settings.monitor_gaps.is_empty() {
+            changed |= apply(&mut self.settings.gaps);
+        } else {
+            for gap in &mut self.settings.monitor_gaps {
+                changed |= apply(gap);
+            }
+        }
+        if changed {
+            for ws in self.workspaces.values_mut() {
+                ws.layout_dirty = true;
+            }
+            self.finalize_command();
+        }
+        changed
+    }
+
+    /// Collects platform handles of visible non-fullscreen tiled windows inside or nested beneath
+    /// multi-child `.tiles` containers whose orientation is affected by `target`.
+    pub fn visible_multi_child_tile_handles(
+        &self,
+        target: InnerGapsTarget,
+    ) -> Vec<aero_platform::PlatformWindowHandle> {
+        let mut out = Vec::new();
+        for &mk in &self.monitor_order {
+            let Some(mon) = self.monitors.get(mk) else {
+                continue;
+            };
+            let Some(ws) = self.workspaces.get(mon.visible_workspace) else {
+                continue;
+            };
+            let mut stack = vec![(ws.root_tiling, false)];
+            while let Some((ck, ancestor_affected)) = stack.pop() {
+                let Some(container) = self.containers.get(ck) else {
+                    continue;
+                };
+                let axis_affected = match target {
+                    InnerGapsTarget::Both => true,
+                    InnerGapsTarget::Horizontal => container.orientation == Orientation::Horizontal,
+                    InnerGapsTarget::Vertical => container.orientation == Orientation::Vertical,
+                };
+                let inhabited_children: SmallVec<[TilingChild; 8]> = container
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&ch| self.is_child_inhabited(ch))
+                    .collect();
+                let is_multi_tiles =
+                    container.layout == LayoutKind::Tiles && inhabited_children.len() > 1;
+                let children_affected = ancestor_affected || (axis_affected && is_multi_tiles);
+                for ch in inhabited_children {
+                    match ch {
+                        TilingChild::Window(wk) if children_affected => {
+                            if let Some(win) = self.windows.get(wk) {
+                                if !win.is_fullscreen {
+                                    if let Some(h) = win.platform_handle() {
+                                        out.push(h);
+                                    }
+                                }
+                            }
+                        }
+                        TilingChild::Container(sub) => stack.push((sub, children_affected)),
+                        TilingChild::Window(_) => {}
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Executes `resize` on the focused window and relayouts.

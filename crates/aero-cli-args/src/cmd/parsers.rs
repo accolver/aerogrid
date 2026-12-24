@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use crate::LogicalWorkspaceName;
 use crate::cmd::{
     BridgeTarget, CallbackKind, CardinalOrDfsArg, CmdArgs, CmdKind, ConfigQueryMode, DfsNextPrev,
-    DirectionArg, FocusBoundariesActionArg, FocusBoundariesArg, FocusTargetArg, InfixOperator,
+    DirectionArg, FocusBoundariesActionArg, FocusBoundariesArg, FocusTargetArg, GapsTargetArg,
+    InfixOperator,
     LayoutDescription, ListFormatSpec, MonitorDescription, MonitorIdFilter, MonitorTargetArg,
     MouseTarget, MoveBoundariesActionArg, NextPrev, ParsedCmd, ResizeDimensionArg, ResizeUnitsArg,
     ServerEventType, SplitArg, ToggleArg, VolumeAction, WorkspaceFilter, WorkspaceTarget,
@@ -52,6 +53,7 @@ pub fn parse_cmd_args(argv: &[String]) -> ParsedCmd<CmdArgs> {
         | CmdKind::Swap
         | CmdKind::Layout
         | CmdKind::Resize
+        | CmdKind::Gaps
         | CmdKind::BalanceSizes
         | CmdKind::FlattenWorkspaceTree => parse_tree_cmd(kind, sub_args),
         CmdKind::Workspace
@@ -391,6 +393,7 @@ fn parse_tree_cmd(kind: CmdKind, args: &[String]) -> ParsedCmd<CmdArgs> {
         CmdKind::Swap => parse_swap(args),
         CmdKind::Layout => parse_layout(args),
         CmdKind::Resize => parse_resize(args),
+        CmdKind::Gaps => parse_gaps(args),
         _ => ParsedCmd::fail("internal parser dispatch mismatch"),
     }
 }
@@ -919,6 +922,58 @@ fn parse_resize(args: &[String]) -> ParsedCmd<CmdArgs> {
         units,
         window_id,
     })
+}
+
+fn parse_gaps(args: &[String]) -> ParsedCmd<CmdArgs> {
+    let mut cur = Cursor::new(CmdKind::Gaps, args);
+    let mut target = None;
+    let mut units = None;
+
+    loop {
+        match cur.next_item(true) {
+            Ok(NextItem::Help) => return cur.help(),
+            Ok(NextItem::End) => break,
+            Ok(NextItem::Flag(f)) => return ParsedCmd::fail(format!("Unknown flag '{f}'")),
+            Ok(NextItem::Pos(p)) => {
+                if target.is_none() {
+                    target = match p {
+                        "inner" => Some(GapsTargetArg::Inner),
+                        "inner-horizontal" => Some(GapsTargetArg::InnerHorizontal),
+                        "inner-vertical" => Some(GapsTargetArg::InnerVertical),
+                        _ => {
+                            return ParsedCmd::fail(format!(
+                                "Can't parse '{p}'. Possible values: (inner|inner-horizontal|inner-vertical)"
+                            ));
+                        }
+                    };
+                } else if units.is_none() {
+                    let parsed = if let Some(rest) = p.strip_prefix('+') {
+                        parse_strict_u32(rest).map(ResizeUnitsArg::Add)
+                    } else if let Some(rest) = p.strip_prefix('-') {
+                        parse_strict_u32(rest).map(ResizeUnitsArg::Subtract)
+                    } else {
+                        parse_strict_u32(p).map(ResizeUnitsArg::Set)
+                    };
+                    match parsed {
+                        Some(u) => units = Some(u),
+                        None => {
+                            return ParsedCmd::fail("<number> argument must be a number");
+                        }
+                    }
+                } else {
+                    return ParsedCmd::fail(format!("Unknown argument '{p}'"));
+                }
+            }
+            Err(e) => return ParsedCmd::fail(e),
+        }
+    }
+
+    let (Some(target), Some(units)) = (target, units) else {
+        return ParsedCmd::fail(
+            "Arguments '(inner|inner-horizontal|inner-vertical)' and '[+|-]<number>' are mandatory",
+        );
+    };
+    ParsedCmd::Cmd(CmdArgs::Gaps { target, units })
 }
 
 // --- Group 2: Workspace & Monitor Commands ---

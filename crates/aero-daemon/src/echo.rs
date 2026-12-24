@@ -897,6 +897,25 @@ impl GeometryEchoFsm {
         cleared
     }
 
+    /// Clears `Clamped` states strictly for the given window handles.
+    pub fn clear_clamped_for_handles(
+        &mut self,
+        handles: &[PlatformWindowHandle],
+    ) -> Vec<PlatformWindowHandle> {
+        let mut cleared = Vec::new();
+        for &handle in handles {
+            if let Some(entry) = self.windows.get_mut(&handle) {
+                if matches!(entry.state, GeometryState::Clamped { .. }) {
+                    entry.state = GeometryState::Idle {
+                        last_expected_rect: None,
+                    };
+                    cleared.push(handle);
+                }
+            }
+        }
+        cleared
+    }
+
     pub fn remap_handle(
         &mut self,
         old_handle: PlatformWindowHandle,
@@ -1185,6 +1204,72 @@ mod tests {
             Some(GeometryState::Idle {
                 last_expected_rect: None
             })
+        ));
+    }
+
+    #[test]
+    fn clear_clamped_for_handles_is_surgical() {
+        let mut fsm = GeometryEchoFsm::new();
+        let (h_in_clamped, h_out_clamped, h_in_drag, h_in_hidden) = (
+            PlatformWindowHandle(10),
+            PlatformWindowHandle(11),
+            PlatformWindowHandle(12),
+            PlatformWindowHandle(13),
+        );
+        for h in [h_in_clamped, h_out_clamped] {
+            let _ = fsm.prepare_set_frame(SetFrameRequest {
+                handle: h,
+                tx_gen: 1,
+                req_rect: Rect::new(0, 0, 500, 500),
+                prev_rect: None,
+                cross_dpi: false,
+                async_configure: false,
+                tolerance: 2,
+                now: SimInstant(0),
+            });
+            let _ = fsm.on_apply_outcome(
+                &ApplyOutcome::Clamped {
+                    handle: h,
+                    tx_gen: 1,
+                    observed_rect: Rect::new(0, 0, 600, 500),
+                    min_size: Size::new(600, 500),
+                },
+                1,
+                SimInstant(1),
+            );
+            let _ = fsm.on_apply_outcome(
+                &ApplyOutcome::Clamped {
+                    handle: h,
+                    tx_gen: 1,
+                    observed_rect: Rect::new(0, 0, 600, 500),
+                    min_size: Size::new(600, 500),
+                },
+                1,
+                SimInstant(2),
+            );
+        }
+        fsm.on_user_drag_started(h_in_drag);
+        fsm.on_hide(h_in_hidden, 1);
+
+        let cleared = fsm.clear_clamped_for_handles(&[h_in_clamped, h_in_drag, h_in_hidden]);
+        assert_eq!(cleared, vec![h_in_clamped]);
+        assert!(matches!(
+            fsm.state(h_in_clamped),
+            Some(GeometryState::Idle {
+                last_expected_rect: None
+            })
+        ));
+        assert!(matches!(
+            fsm.state(h_out_clamped),
+            Some(GeometryState::Clamped { .. })
+        ));
+        assert!(matches!(
+            fsm.state(h_in_drag),
+            Some(GeometryState::UserManipulating)
+        ));
+        assert!(matches!(
+            fsm.state(h_in_hidden),
+            Some(GeometryState::Hidden { .. })
         ));
     }
 }
