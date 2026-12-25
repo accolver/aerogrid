@@ -109,10 +109,19 @@ fn spawn_server(config: IpcServerConfig) -> io::Result<TestServerHandle> {
     spawn_server_with_handler(config, Arc::new(EchoHandler))
 }
 
+fn unique_token_path(label: &str) -> PathBuf {
+    let n = PIPE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    std::env::temp_dir().join(format!("aerogrid-test-{label}-{pid}-{n}.token"))
+}
+
 fn spawn_server_with_handler(
-    config: IpcServerConfig,
+    mut config: IpcServerConfig,
     handler: Arc<dyn IpcServiceHandler>,
 ) -> io::Result<TestServerHandle> {
+    if config.require_session_token && config.session_token_path.is_none() {
+        config.session_token_path = Some(unique_token_path("srv"));
+    }
     let hub = SubscriberHub::new();
     let server = IpcServer::bind(config, Arc::clone(&hub))?;
     let token = server.session_token().map(str::to_owned);
@@ -401,6 +410,7 @@ fn missing_session_token_is_rejected() -> Result<(), Box<dyn std::error::Error>>
 
     let mut client_cfg = IpcClientConfig::new(pipe);
     client_cfg.session_token = None;
+    client_cfg.session_token_path = Some(unique_token_path("absent"));
     client_cfg.require_session_token = true;
     let client = IpcClient::new(client_cfg);
 
@@ -579,6 +589,52 @@ fn client_enforces_io_timeout_against_stalled_server() -> Result<(), Box<dyn std
     assert!(
         elapsed < Duration::from_secs(2),
         "expected prompt timeout near 150ms, took {elapsed:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn on_disk_session_token_persists_authenticates_and_cleans_up_on_drop()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let token_path = tmp.path().join("session.token");
+    let pipe = unique_pipe_path("on-disk-token");
+
+    let mut cfg = IpcServerConfig::new(pipe.clone(), "0.1.0 test");
+    cfg.require_session_token = true;
+    cfg.session_token_path = Some(token_path.clone());
+    let (_hub, token, shutdown, thread) = spawn_server(cfg)?;
+    let expected_token = token.ok_or("expected server session token")?;
+
+    assert!(
+        token_path.exists(),
+        "expected session.token to exist on disk"
+    );
+    let on_disk = std::fs::read_to_string(&token_path)?;
+    assert_eq!(on_disk.len(), 64);
+    assert!(
+        on_disk.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected 64-char hex token on disk, got: {on_disk:?}"
+    );
+    assert_eq!(on_disk, expected_token);
+
+    let mut client_cfg = IpcClientConfig::new(pipe);
+    client_cfg.session_token = None;
+    client_cfg.session_token_path = Some(token_path.clone());
+    client_cfg.require_session_token = true;
+    let client = IpcClient::new(client_cfg);
+
+    let req = ClientRequest::new(vec!["list-monitors".to_owned()], String::new(), None, None);
+    let ans = client.send_request(&req)?;
+    assert_eq!(ans.exit_code, 0);
+    assert_eq!(ans.stdout, "v2:list-monitors");
+
+    let _ = shutdown.send(true);
+    thread.join().map_err(|_| "server thread panicked")??;
+
+    assert!(
+        !token_path.exists(),
+        "expected session.token to be cleaned up when IpcServer drops"
     );
     Ok(())
 }

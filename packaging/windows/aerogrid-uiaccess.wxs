@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="AeroGrid (UIAccess)"
+    Manufacturer="AeroGrid Contributors"
+    Version="$(var.Version)"
+    UpgradeCode="9F5D8B20-4C63-5E01-AB2F-3D709C5E2F8B"
+    Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of AeroGrid (UIAccess) is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AeroGridIcon.ico" SourceFile="$(var.StageDir)\aerogrid.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AeroGridIcon.ico" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="AeroGrid">
+        <Component Id="DaemonComponent" Guid="C9A5E3B2-7D20-4F94-8A13-6E4B2F7D1C52">
+          <File Id="AeroGridDaemonExe" Source="$(var.StageDir)\aerogrid-daemon.exe" KeyPath="yes" />
+          <File Id="AeroGridIconFile" Source="$(var.StageDir)\aerogrid.ico" />
+        </Component>
+
+        <Component Id="CliComponent" Guid="8B3F0D65-2E9C-4B47-9E16-5D02F3C8A741">
+          <File Id="AeroGridCliExe" Source="$(var.StageDir)\aerogrid.exe" KeyPath="yes" />
+        </Component>
+
+        <Component Id="PathComponent" Guid="4E7D9E23-0B58-4C32-B6F9-2E81D5A0C936">
+          <Environment
+            Id="SystemPath"
+            Name="PATH"
+            Value="[INSTALLFOLDER]"
+            Permanent="no"
+            Part="last"
+            Action="set"
+            System="yes" />
+          <RegistryValue
+            Root="HKLM"
+            Key="Software\AeroGrid\UIAccessInstall"
+            Name="PathConfigured"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="AeroGrid">
+        <Component Id="StartMenuShortcutComponent" Guid="B5D3A982-6F40-4E23-9C75-3A01F4B8D269">
+          <Shortcut
+            Id="AeroGridStartMenuShortcut"
+            Name="AeroGrid"
+            Description="AeroGrid Tiling Window Manager (UIAccess)"
+            Target="[INSTALLFOLDER]aerogrid-daemon.exe"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="AeroGridIcon.ico" />
+          <RemoveFolder Id="RemoveApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+          <RegistryValue
+            Root="HKLM"
+            Key="Software\AeroGrid\UIAccessInstall"
+            Name="StartMenuShortcut"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="AeroGrid (UIAccess)" Level="1">
+      <ComponentRef Id="DaemonComponent" />
+      <ComponentRef Id="CliComponent" />
+      <ComponentRef Id="PathComponent" />
+      <ComponentRef Id="StartMenuShortcutComponent" />
+    </Feature>
+  </Package>
+</Wix>

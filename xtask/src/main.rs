@@ -11,6 +11,7 @@ use std::process::{Command, ExitCode};
 use serde::Deserialize;
 
 mod bundle_macos;
+mod bundle_windows;
 mod diff_oracle;
 mod sast;
 mod sha256;
@@ -232,6 +233,7 @@ fn main() -> ExitCode {
         Some("security") if args.len() == 1 => run_security(false),
         Some("security") if args.len() == 2 && args[1] == "--strict-tools" => run_security(true),
         Some("bundle-macos") => bundle_macos::run_bundle_macos(&args[1..]),
+        Some("bundle-windows") => bundle_windows::run_bundle_windows(&args[1..]),
         Some("diff-oracle") => diff_oracle::run_diff_oracle(&args[1..]),
         Some("check") if args.len() == 1 => run_check(),
         Some("-h" | "--help" | "help") if args.len() == 1 => {
@@ -260,6 +262,7 @@ fn print_usage() {
            verify-deps                          Verify crate DAG, pure-crate isolation, forbid attrs, clippy bans, and // SAFETY: comments\n  \
            security [--strict-tools]            Run built-in SAST (Rust, bridges, workflows, secrets), cargo-deny, and installed SAST scanners\n  \
            bundle-macos [options]               Stage AeroGrid.app, audit otool -L, inside-out codesign, optional lipo/notarize/dmg/cask\n  \
+           bundle-windows [options]             Stage Windows binaries/icon/manifest and build per-user AeroGrid-<ver>-x64.msi + SHA-256\n  \
            diff-oracle [--rust-only] [options]  Verify upstream a35cf19 patch SHA-256 and run L3 differential oracle\n  \
            check                                Run fmt, clippy (default + all features), verify-deps, built-in SAST, workspace tests, and doc tests"
     );

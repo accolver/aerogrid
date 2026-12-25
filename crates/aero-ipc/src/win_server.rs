@@ -20,8 +20,8 @@ use crate::server::{
 };
 use crate::subscribe::SubscriberHub;
 use crate::win_sec::{
-    create_secure_pipe_instance, create_tokio_pipe_server, tokio_pipe_server_from_owned,
-    verify_named_pipe_client,
+    create_secure_pipe_instance, create_tokio_pipe_server, default_windows_session_token_path,
+    tokio_pipe_server_from_owned, verify_named_pipe_client, write_private_windows_file_atomic,
 };
 use crate::{
     IPC_IO_TIMEOUT, MAX_CONCURRENT_RPCS, validate_compat_tmp_socket_allowed,
@@ -36,6 +36,7 @@ const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
 pub struct IpcServerConfig {
     pub socket_path: PathBuf,
     pub require_session_token: bool,
+    pub session_token_path: Option<PathBuf>,
     pub compat_tmp_socket: bool,
     pub read_only: bool,
     pub io_timeout: Duration,
@@ -47,6 +48,7 @@ impl IpcServerConfig {
         Self {
             socket_path,
             require_session_token: false,
+            session_token_path: None,
             compat_tmp_socket: false,
             read_only: false,
             io_timeout: IPC_IO_TIMEOUT,
@@ -57,13 +59,22 @@ impl IpcServerConfig {
 
 /// Bound, SDDL-hardened Windows Named Pipe IPC server (`TDD.md §5.2`).
 pub struct IpcServer {
-    first_pipe: OwnedHandle,
+    first_pipe: Option<OwnedHandle>,
     socket_path: PathBuf,
     pipe_name: String,
     session_token: Option<String>,
+    token_file_path: Option<PathBuf>,
     config: IpcServerConfig,
     hub: Arc<SubscriberHub>,
     rpc_permits: Arc<Semaphore>,
+}
+
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        if let Some(path) = self.token_file_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl std::fmt::Debug for IpcServer {
@@ -97,21 +108,29 @@ impl IpcServer {
         validate_windows_pipe_path(&pipe_name)
             .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
 
-        let session_token = if config.require_session_token {
-            Some(generate_session_token_hex()?)
-        } else {
-            None
-        };
-
         // Instance #0 MUST use `is_first = true` (`FILE_FLAG_FIRST_PIPE_INSTANCE`).
-        // Keep it as `OwnedHandle` until `serve()` so `bind()` works outside a Tokio runtime.
+        // Keep it as `OwnedHandle` until `serve()` so `bind()` works outside a Tokio runtime,
+        // and bind BEFORE writing `session.token` so a failed bind never overwrites an active daemon's token.
         let first_pipe = create_secure_pipe_instance(&pipe_name, true, PIPE_BUFFER_SIZE)?;
 
+        let (session_token, token_file_path) = if config.require_session_token {
+            let token = generate_session_token_hex()?;
+            let token_path = match config.session_token_path.clone() {
+                Some(path) => path,
+                None => default_windows_session_token_path()?,
+            };
+            write_private_windows_file_atomic(&token_path, token.as_bytes())?;
+            (Some(token), Some(token_path))
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
-            first_pipe,
+            first_pipe: Some(first_pipe),
             socket_path: config.socket_path.clone(),
             pipe_name,
             session_token,
+            token_file_path,
             config,
             hub,
             rpc_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_RPCS)),
@@ -128,7 +147,7 @@ impl IpcServer {
 
     /// Runs the accept loop until `shutdown_rx` changes to `true`.
     pub async fn serve(
-        self,
+        mut self,
         handler: Arc<dyn IpcServiceHandler>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> io::Result<()> {
@@ -136,15 +155,19 @@ impl IpcServer {
             io_timeout: self.config.io_timeout,
             require_session_token: self.config.require_session_token,
             read_only: self.config.read_only,
-            server_version_and_hash: self.config.server_version_and_hash,
-            session_token: self.session_token,
-            hub: self.hub,
-            rpc_permits: self.rpc_permits,
+            server_version_and_hash: self.config.server_version_and_hash.clone(),
+            session_token: self.session_token.clone(),
+            hub: Arc::clone(&self.hub),
+            rpc_permits: Arc::clone(&self.rpc_permits),
             handler,
         });
 
         let conn_permits = Arc::new(Semaphore::new(MAX_TOTAL_CONNECTIONS));
-        let mut current_pipe = tokio_pipe_server_from_owned(self.first_pipe)?;
+        let first_pipe = self
+            .first_pipe
+            .take()
+            .ok_or_else(|| io::Error::other("IpcServer first pipe handle already consumed"))?;
+        let mut current_pipe = tokio_pipe_server_from_owned(first_pipe)?;
 
         loop {
             tokio::select! {

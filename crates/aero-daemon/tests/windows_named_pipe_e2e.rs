@@ -317,3 +317,70 @@ fn cross_dpi_settle_deadline_uses_600ms_window_vs_350ms_default() {
     let eff_600 = fsm.expire_deadlines(t_600);
     assert!(eff_600.retry_handles.contains(&cross_dpi_handle));
 }
+
+#[test]
+fn windows_recover_only_replays_wal_writes_status_and_removes_journal()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+
+    use aero_daemon::{WAL_SCHEMA_VERSION, WalDocument, WalPayload, WalWriter, current_os_boot_id};
+    use aero_ipc::RecoveryStatusReport;
+    use aero_platform::{HideMethod, RecoveryEntry};
+
+    let dir = TempDir::new()?;
+    let wal_path = dir.path().join("recovery.json");
+    let status_path = dir.path().join("recovery-status.json");
+
+    let doc = WalDocument::seal(WalPayload {
+        schema_version: WAL_SCHEMA_VERSION,
+        daemon_pid: 0,
+        os_boot_id: current_os_boot_id(),
+        wal_seq: 1,
+        updated_at_ms: 1,
+        monitors: Vec::new(),
+        entries: vec![RecoveryEntry {
+            handle: PlatformWindowHandle(0xDEAD_BEEF),
+            pid: 0,
+            process_start_time: 0,
+            restore_rect: Rect::new(100, 100, 800, 600),
+            parked_corner_pos: None,
+            hide_method: HideMethod::Win32Cloak,
+            taskbar_removed: false,
+            parked_size: None,
+        }],
+    })?;
+    DiskWalWriter::new(wal_path.clone()).write_wal(&doc)?;
+    assert!(wal_path.exists(), "WAL file must exist before recovery");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_aerogrid-daemon"))
+        .arg("--recover-only")
+        .arg("--force")
+        .arg("--wal-path")
+        .arg(&wal_path)
+        .arg("--status-file")
+        .arg(&status_path)
+        .output()?;
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit code 0, got {:?}; stdout={:?}; stderr={:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let status_bytes = std::fs::read(&status_path)?;
+    let report: RecoveryStatusReport = serde_json::from_slice(&status_bytes)?;
+    assert!(report.ok, "expected report.ok == true, got {report:?}");
+    assert_eq!(
+        report.restored, 1,
+        "expected report.restored == 1, got {report:?}"
+    );
+    assert!(
+        !wal_path.exists(),
+        "expected WAL file to be removed after clean recovery"
+    );
+
+    Ok(())
+}

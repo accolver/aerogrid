@@ -165,6 +165,14 @@ cmd-h = []
             mac.exec.resolved_env.get("PATH").map(String::as_str),
             Some("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin")
         );
+        assert!(mac.modes["main"].bindings.contains_key("alt-tab"));
+
+        let win = &res.profiles[&TargetProfile::Windows];
+        assert!(
+            !win.modes["main"].bindings.contains_key("alt-tab"),
+            "Windows default config must leave native Alt+Tab unbound"
+        );
+        assert!(win.modes["main"].bindings.contains_key("alt-shift-tab"));
     }
 
     #[test]

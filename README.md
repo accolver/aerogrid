@@ -27,6 +27,12 @@ AeroGrid automatically arranges your windows into clean, non-overlapping tiles a
 
 For published v0.2.0 downloads use the [prerelease instructions](https://github.com/accolver/aerogrid/blob/v0.2.0/INSTALL.md). The commands below use the renamed tools in this checkout. See the [upgrade guide](INSTALL.md) before switching.
 
+### Windows (Windows 10/11 x64)
+
+1. Double-click `AeroGrid-<version>-x64.msi` — installs per-user with no admin rights or PowerShell required.
+2. Launch **AeroGrid** from the Start Menu. It also starts automatically on login and runs in your taskbar system tray.
+3. Uninstall anytime from Windows **Settings → Apps → Installed apps**.
+
 ### macOS
 
 The v0.3.0 universal DMG is a local development preview. The Homebrew cask template points to a future release. To try the current checkout, use the source build instructions below.

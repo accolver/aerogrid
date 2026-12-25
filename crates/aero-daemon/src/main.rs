@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 //! `aerogrid-daemon` daemon binary entrypoint (`TDD.md §5.2, §6.2, §8.1, §10.2`).
 
@@ -559,6 +563,7 @@ fn check_and_acquire_recovery_lock(
 ///
 /// Routes EVERY exit path through [`finish_recover_only`] so `--status-file` always receives the
 /// real status and diagnostic message even on macOS `LaunchServices` `/usr/bin/open -g -n -W` launches.
+#[allow(clippy::too_many_lines)]
 fn run_recover_only(flags: &DaemonCliFlags, holds_lock_exclusively: bool) -> u8 {
     // On Linux Wayland (GNOME/KDE), recovery communicates directly with the compositor over D-Bus
     // and MUST NOT require `recovery.json` to exist while still unconditionally enforcing Guard 2
@@ -661,11 +666,43 @@ fn run_recover_only(flags: &DaemonCliFlags, holds_lock_exclusively: bool) -> u8 
             return finish_recover_only(flags, &rep);
         }
     };
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    let _manual_lock_guard = match acquire_windows_recovery_lock(
+        flags,
+        holds_lock_exclusively || flags.watchdog_holds_lock,
+    ) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            let rep = RecoveryStatusReport::error(Some(doc.payload.wal_seq), 0, 0, 0, 0, reason);
+            return finish_recover_only(flags, &rep);
+        }
+    };
+    #[cfg(not(any(unix, target_os = "windows")))]
     let _ = holds_lock_exclusively;
 
     let rep = execute_verified_wal_recovery(flags, &wal_path, &doc.payload);
     finish_recover_only(flags, &rep)
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_windows_recovery_lock(
+    flags: &DaemonCliFlags,
+    already_holds_lock: bool,
+) -> Result<Option<aero_backend_windows::win32_util::SingleInstanceMutex>, String> {
+    if flags.force || already_holds_lock {
+        return Ok(None);
+    }
+    match aero_backend_windows::win32_util::SingleInstanceMutex::acquire() {
+        Ok(aero_backend_windows::win32_util::SingleInstanceOutcome::Acquired(guard)) => {
+            Ok(Some(guard))
+        }
+        Ok(aero_backend_windows::win32_util::SingleInstanceOutcome::AlreadyExists) => Err(
+            "recover-only refused: another AeroGrid daemon or recovery instance is currently running (pass --force to override)".to_owned(),
+        ),
+        Err(err) => Err(format!(
+            "recover-only refused: failed to acquire single-instance mutex: {err}"
+        )),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -821,7 +858,41 @@ fn execute_verified_wal_recovery(
         let _ = flags;
         execute_macos_wal_recovery(wal_path, payload)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = flags;
+        let summary =
+            aero_backend_windows::win32_util::restore_windows_from_wal_entries(&payload.entries);
+        if summary.all_restored()
+            && let Err(err) = remove_wal_if_present(wal_path)
+        {
+            return RecoveryStatusReport::error(
+                Some(payload.wal_seq),
+                summary.restored,
+                0,
+                0,
+                0,
+                format!("cannot clear recovered WAL: {err}"),
+            );
+        }
+        let msg = format!(
+            "recover-only: verified Windows WAL seq={} (restored={}, failed={})",
+            payload.wal_seq, summary.restored, summary.failed
+        );
+        if summary.all_restored() {
+            RecoveryStatusReport::ok(Some(payload.wal_seq), summary.restored, 0, 0, msg)
+        } else {
+            RecoveryStatusReport::error(
+                Some(payload.wal_seq),
+                summary.restored,
+                0,
+                0,
+                summary.failed,
+                msg,
+            )
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = (flags, wal_path);
         RecoveryStatusReport::ok(
@@ -889,7 +960,33 @@ fn run_watchdog(flags: &DaemonCliFlags) -> u8 {
 
         run_recover_only(flags, true)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let Some(parent_pid) = flags.parent_pid else {
+            eprintln!("ERROR: --watchdog on Windows requires --parent-pid <pid>");
+            return 2;
+        };
+        let wal_path = match &flags.wal_path {
+            Some(p) => p.clone(),
+            None => match resolve_default_wal_path() {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("ERROR: --watchdog cannot resolve WAL path: {err}");
+                    return 2;
+                }
+            },
+        };
+        if let Err(err) = aero_backend_windows::win32_util::wait_for_parent_process_exit(parent_pid)
+        {
+            eprintln!("ERROR: --watchdog failed waiting on parent PID {parent_pid}: {err}");
+            return 2;
+        }
+        if !wal_path.exists() {
+            return 0;
+        }
+        run_recover_only(flags, false)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = flags;
         eprintln!("ERROR: --watchdog on this OS lands in its platform milestone");
@@ -2845,10 +2942,20 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
     };
 
     let clock_origin = std::time::Instant::now();
+    let initial_keymap = if flags.read_only {
+        ModeKeymap::new()
+    } else {
+        synthesized
+            .keymaps
+            .iter()
+            .find(|k| k.mode == "main")
+            .map(aero_backend_windows::compile_mode_keymap)
+            .unwrap_or_default()
+    };
     let (event_tx, event_rx) = std::sync::mpsc::sync_channel::<PlatformEvent>(2048);
     let backend = match WindowsBackend::start_with_clock_origin(
         event_tx,
-        Arc::new(ModeKeymap::new()),
+        Arc::new(initial_keymap),
         WindowsBuildVersion {
             major: 0,
             minor: 0,
@@ -2880,6 +2987,9 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
     }
 
     let wal_path_for_cleanup = wal_path.clone();
+    if !flags.no_watchdog {
+        spawn_windows_watchdog(&wal_path_for_cleanup);
+    }
     let wal = Arc::new(DiskWalWriter::new(wal_path));
     let coordinator = Arc::new(PlanCoordinator::new(
         backend.clone(),
@@ -2953,6 +3063,84 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
     0
 }
 
+#[cfg(all(target_os = "windows", feature = "ui_access"))]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len().saturating_add(2));
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..=(backslashes * 2) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_watchdog(wal_path: &Path) {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("WARN: Windows watchdog disabled (cannot resolve current_exe): {err}");
+            return;
+        }
+    };
+    let pid = std::process::id();
+
+    #[cfg(feature = "ui_access")]
+    {
+        let quoted_wal = quote_windows_arg(&wal_path.to_string_lossy());
+        let watchdog_args = format!("--watchdog --parent-pid {pid} --wal-path {quoted_wal}");
+        if let Err(err) =
+            aero_backend_windows::win32_util::launch_watchdog_shellexecute(&exe, &watchdog_args)
+        {
+            eprintln!("WARN: Windows uiAccess watchdog failed to launch: {err}");
+        }
+    }
+
+    #[cfg(not(feature = "ui_access"))]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--watchdog")
+            .arg("--parent-pid")
+            .arg(pid.to_string())
+            .arg("--wal-path")
+            .arg(wal_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        if let Err(err) = cmd.spawn() {
+            eprintln!("WARN: Windows watchdog failed to spawn: {err}");
+        }
+    }
+}
+
 #[cfg(any(unix, windows))]
 const fn default_host_profile() -> aero_config::TargetProfile {
     #[cfg(target_os = "macos")]
@@ -2977,6 +3165,9 @@ mod mac_config;
 mod wayland_config;
 
 fn main() -> StdExitCode {
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    aero_backend_windows::win32_util::attach_parent_console_if_present();
+
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mac-config-editor")) {
         return StdExitCode::from(mac_config::run());

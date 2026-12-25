@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+ui_access = []
+
 [lib]
 name = "aero_daemon"
 path = "src/lib.rs"
@@ -48,7 +52,6 @@ tempfile.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 aero-backend-windows.workspace = true
-tempfile.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

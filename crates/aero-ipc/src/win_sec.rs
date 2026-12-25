@@ -7,24 +7,25 @@
 //! validity, ownership, thread affinity, non-reentrancy, and error handling.
 
 use std::ffi::c_void;
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 #[cfg(feature = "server")]
 use std::os::windows::io::IntoRawHandle;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_PIPE_BUSY, FALSE,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, TRUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF,
+    ERROR_IO_PENDING, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, FALSE, GENERIC_READ, GENERIC_WRITE,
+    HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
@@ -32,8 +33,12 @@ use windows_sys::Win32::Security::{
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_TYPE_DISK,
+    GetFileInformationByHandle, GetFileType, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MoveFileExW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -147,8 +152,12 @@ impl Drop for RevertGuard {
 
 /// Encodes a `&str` as a NUL-terminated UTF-16 buffer for Win32 `*W` APIs.
 fn to_wide_null(s: &str) -> Vec<u16> {
-    Path::new(s)
-        .as_os_str()
+    path_to_wide_null(Path::new(s))
+}
+
+/// Encodes a `&Path` as a NUL-terminated UTF-16 buffer for Win32 `*W` APIs.
+fn path_to_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
@@ -331,6 +340,254 @@ pub fn pipe_sddl_for_current_user() -> io::Result<String> {
     Ok(format!("D:(A;;GA;;;{sid})S:(ML;;NW;;;ME)"))
 }
 
+/// Builds a protected-DACL SDDL string for private on-disk files (such as `session.token`):
+/// `D:P(A;;GA;;;<SID>)S:(ML;;NW;;;ME)` so NTFS never inherits parent-directory ACEs.
+fn private_file_sddl_for_current_user() -> io::Result<String> {
+    let sid = current_process_sid_string()?;
+    Ok(format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;ME)"))
+}
+
+/// Resolves the default per-session Windows IPC session token path:
+/// `%LOCALAPPDATA%\AeroGridDaemon\s<session_id>\session.token` (`TDD.md §10.2`).
+pub fn default_windows_session_token_path() -> io::Result<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "LOCALAPPDATA environment variable is not set",
+            )
+        })?;
+    let session_id = current_session_id()?;
+    Ok(PathBuf::from(local_app_data)
+        .join("AeroGridDaemon")
+        .join(format!("s{session_id}"))
+        .join("session.token"))
+}
+
+/// Maximum number of bytes read from an on-disk Windows session token file (1 KiB).
+const MAX_SESSION_TOKEN_FILE_BYTES: u64 = 1024;
+
+/// Monotonic counter used to generate unique sibling temp file names for atomic writes.
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum number of `CREATE_NEW` collision retries when creating a sibling temp file.
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
+
+/// Atomically writes `data` to `path` with a private current-user Medium-integrity SDDL
+/// (`D:(A;;GA;;;<SID>)S:(ML;;NW;;;ME)`) and non-inheritable handle (`bInheritHandle = FALSE`).
+pub fn write_private_windows_file_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    struct TempFileGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let sddl = private_file_sddl_for_current_user()?;
+    let wide_sddl = to_wide_null(&sddl);
+    let mut sec_desc: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `wide_sddl` is a valid NUL-terminated UTF-16 SDDL string; on success `sec_desc` is allocated via `LocalAlloc` and wrapped in `LocalAllocGuard`.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut sec_desc,
+            ptr::null_mut(),
+        )
+    };
+    if ok == FALSE || sec_desc.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let sd_guard = LocalAllocGuard(sec_desc);
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
+            .map_err(|_| io::Error::other("SECURITY_ATTRIBUTES size overflow"))?,
+        lpSecurityDescriptor: sd_guard.as_ptr(),
+        bInheritHandle: FALSE,
+    };
+
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("session.token");
+    let pid = std::process::id();
+
+    let mut created: Option<(PathBuf, OwnedHandle)> = None;
+    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{base_name}.tmp-{pid}-{seq}"));
+        let wide_tmp = path_to_wide_null(&tmp_path);
+        // SAFETY: `wide_tmp` is a valid NUL-terminated UTF-16 path and `sa` points to a live `SECURITY_ATTRIBUTES` with `sd_guard` alive for the call.
+        let handle = unsafe {
+            CreateFileW(
+                wide_tmp.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                &raw const sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            // SAFETY: `handle` is a valid, newly created, exclusively owned Win32 file handle transferred immediately to `OwnedHandle`.
+            let owned = unsafe { OwnedHandle::from_raw_handle(handle.cast::<c_void>()) };
+            created = Some((tmp_path, owned));
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_FILE_EXISTS.cast_signed()) {
+            continue;
+        }
+        return Err(err);
+    }
+
+    let (tmp_path, owned) = created.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file for atomic write",
+        )
+    })?;
+    let mut guard = TempFileGuard {
+        path: tmp_path.clone(),
+        armed: true,
+    };
+
+    {
+        let mut file = std::fs::File::from(owned);
+        file.write_all(data)?;
+    }
+
+    let wide_tmp = path_to_wide_null(&tmp_path);
+    let wide_dst = path_to_wide_null(path);
+    // SAFETY: `wide_tmp` and `wide_dst` are valid NUL-terminated UTF-16 paths and the temp file handle has already been closed.
+    let moved = unsafe {
+        MoveFileExW(
+            wide_tmp.as_ptr(),
+            wide_dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    guard.armed = false;
+    Ok(())
+}
+
+/// Reads an on-disk Windows IPC session token (up to 1 KiB), trimming ASCII whitespace.
+///
+/// Opens with `FILE_FLAG_OPEN_REPARSE_POINT` (no symlink/junction following), verifies the handle
+/// is a regular disk file (`FILE_TYPE_DISK`, not a reparse point), and verifies the file owner SID
+/// matches the current process user SID before reading.
+///
+/// Returns `Ok(None)` when the file does not exist or is empty after trimming.
+pub fn read_windows_session_token(path: &Path) -> io::Result<Option<String>> {
+    let wide_path = path_to_wide_null(path);
+    // SAFETY: `wide_path` is a valid NUL-terminated UTF-16 path; `FILE_FLAG_OPEN_REPARSE_POINT` prevents symlink/junction traversal.
+    let raw = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(code)
+                if code == ERROR_FILE_NOT_FOUND.cast_signed()
+                    || code == ERROR_PATH_NOT_FOUND.cast_signed()
+        ) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: `raw` is a newly opened, valid, exclusively owned file handle transferred to `OwnedHandle`.
+    let owned = unsafe { OwnedHandle::from_raw_handle(raw.cast::<c_void>()) };
+    let handle = owned.as_raw_handle().cast::<c_void>();
+
+    // SAFETY: `handle` is a live Win32 file handle; `GetFileType` is read-only.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "session token path is not a regular disk file",
+        ));
+    }
+
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a POD C struct; zero-initialization is valid before `GetFileInformationByHandle` populates it.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is a valid disk file handle and `info` is a valid stack out-param.
+    if unsafe { GetFileInformationByHandle(handle, &raw mut info) } == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "session token path must not be a symlink or reparse point",
+        ));
+    }
+
+    let mut owner_sid: PSID = ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `handle` is a valid `SE_FILE_OBJECT` handle; `sd` is allocated by `LocalAlloc` on success and freed via `LocalAllocGuard`.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &raw mut owner_sid,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status.cast_signed()));
+    }
+    let _sd_guard = LocalAllocGuard(sd);
+    let owner_str = sid_to_string(owner_sid)?;
+    let self_sid = current_process_sid_string()?;
+    if owner_str != self_sid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("session token owner SID mismatch: expected {self_sid}, got {owner_str}"),
+        ));
+    }
+
+    let file = std::fs::File::from(owned);
+    let mut buf = Vec::new();
+    file.take(MAX_SESSION_TOKEN_FILE_BYTES)
+        .read_to_end(&mut buf)?;
+    let text =
+        String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let trimmed = text.trim_ascii();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// Verifies the identity, session, and integrity level of a connected Named Pipe client.
 ///
 /// MUST be called **only after** reading at least one byte (e.g., the 4-byte LE version header)
@@ -509,7 +766,7 @@ pub fn create_secure_pipe_instance(
     validate_windows_pipe_path(pipe_path)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
 
-    let sddl = pipe_sddl_for_current_user()?;
+    let sddl = private_file_sddl_for_current_user()?;
     let wide_sddl = to_wide_null(&sddl);
     let mut sec_desc: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: `wide_sddl` is a valid NUL-terminated UTF-16 SDDL string. On success, Win32
