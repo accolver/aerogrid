@@ -90,11 +90,13 @@ const WIN_EVENT_RANGES: [(u32, u32); 8] = [
 ];
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
 const EVENT_SYSTEM_DESKTOPSWITCH: u32 = 0x0020;
 const EVENT_OBJECT_CREATE: u32 = 0x8000;
 const EVENT_OBJECT_DESTROY: u32 = 0x8001;
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const EVENT_OBJECT_HIDE: u32 = 0x8003;
 const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
 const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
 const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
@@ -1195,6 +1197,7 @@ fn handle_location_change_event(state: &MessagePumpState, hwnd: HWND) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 // SAFETY: Win32 `WINEVENTPROC` callback invoked on Thread 2; body is wrapped in `catch_unwind` so panics never unwind across FFI.
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
@@ -1228,11 +1231,38 @@ unsafe extern "system" fn win_event_proc(
                     .event_tx
                     .try_send(PlatformEvent::FullRefreshRequested { epoch });
             }
+            EVENT_SYSTEM_MINIMIZESTART => {
+                if !hwnd.is_null() {
+                    let raw_handle = hwnd as usize as u64;
+                    let is_self_hidden = state
+                        .self_hidden
+                        .lock()
+                        .is_ok_and(|hidden| hidden.contains(&raw_handle));
+                    if !is_self_hidden && state.known_managed.contains(&raw_handle) {
+                        let _ = state.event_tx.try_send(PlatformEvent::WindowStateChanged {
+                            handle: PlatformWindowHandle(raw_handle),
+                            is_native_fullscreen: None,
+                            is_minimized: Some(true),
+                            is_app_hidden: None,
+                            at: now_sim(state.clock_origin),
+                        });
+                    }
+                }
+            }
             EVENT_SYSTEM_MINIMIZEEND => {
                 if !hwnd.is_null() {
                     let raw_handle = hwnd as usize as u64;
                     if let Ok(mut hidden) = state.self_hidden.lock() {
                         hidden.remove(&raw_handle);
+                    }
+                    if state.known_managed.contains(&raw_handle) {
+                        let _ = state.event_tx.try_send(PlatformEvent::WindowStateChanged {
+                            handle: PlatformWindowHandle(raw_handle),
+                            is_native_fullscreen: None,
+                            is_minimized: Some(false),
+                            is_app_hidden: None,
+                            at: now_sim(state.clock_origin),
+                        });
                     }
                 }
             }
@@ -1251,6 +1281,27 @@ unsafe extern "system" fn win_event_proc(
             }
             EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => {
                 handle_object_show_event(state, hwnd);
+            }
+            EVENT_OBJECT_HIDE => {
+                if !hwnd.is_null() {
+                    let raw_handle = hwnd as usize as u64;
+                    let is_self_hidden = state
+                        .self_hidden
+                        .lock()
+                        .is_ok_and(|hidden| hidden.contains(&raw_handle));
+                    // Apps that hide to the system tray on close (e.g. Steam, Stream Deck)
+                    // emit `EVENT_OBJECT_HIDE` without `EVENT_OBJECT_DESTROY`. Untrack them
+                    // immediately so remaining windows re-tile to fill the gap.
+                    if !is_self_hidden && state.known_managed.remove(&raw_handle) {
+                        if let Ok(mut cache) = state.shadow_cache.lock() {
+                            cache.remove(&raw_handle);
+                        }
+                        let _ = state.event_tx.try_send(PlatformEvent::WindowDestroyed {
+                            handle: PlatformWindowHandle(raw_handle),
+                            at: now_sim(state.clock_origin),
+                        });
+                    }
+                }
             }
             EVENT_OBJECT_DESTROY => {
                 if !hwnd.is_null() {
