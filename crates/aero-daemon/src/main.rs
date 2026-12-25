@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 //! `aerogrid-daemon` daemon binary entrypoint (`TDD.md §5.2, §6.2, §8.1, §10.2`).
 
@@ -2987,6 +2991,9 @@ mod mac_config;
 mod wayland_config;
 
 fn main() -> StdExitCode {
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    aero_backend_windows::win32_util::attach_parent_console_if_present();
+
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mac-config-editor")) {
         return StdExitCode::from(mac_config::run());

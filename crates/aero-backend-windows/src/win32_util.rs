@@ -91,6 +91,23 @@ pub const SINGLE_INSTANCE_MUTEX_NAME: &str = r"Local\AeroGridDaemon-SingleInstan
 /// Mandatory label SDDL granting Medium-IL no-write access (`TDD.md §9.1, §9.4`).
 const MEDIUM_IL_NO_WRITE_SDDL: &str = "S:(ML;;NW;;;ME)";
 
+#[link(name = "kernel32")]
+// SAFETY: Standard Win32 `kernel32.dll` symbol for attaching a GUI-subsystem binary to an existing parent console (`ATTACH_PARENT_PROCESS = -1`).
+unsafe extern "system" {
+    fn AttachConsole(dw_process_id: u32) -> i32;
+}
+
+/// Attaches a `windows_subsystem = "windows"` daemon binary to its parent console (if launched
+/// from PowerShell/cmd) so `--help`/`--version`/stderr remain visible, while remaining a silent
+/// no-op when launched from Explorer, Start Menu, or Windows Startup.
+pub fn attach_parent_console_if_present() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: Standard Win32 process-console attachment; harmless no-op returning 0 when no parent console exists.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 /// Encodes a UTF-8 Rust string slice as a null-terminated UTF-16 vector.
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     let mut wide: Vec<u16> = s.encode_utf16().collect();

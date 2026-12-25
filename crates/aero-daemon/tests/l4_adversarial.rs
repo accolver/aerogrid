@@ -8757,9 +8757,9 @@ async fn kde_unfocused_tile_move_dispatches_both_mixed_scale_frames() {
     else {
         panic!("unexpected dispatches: {:?}", &dispatches[before..]);
     };
-    assert_eq!(tray.workspaces, ["1", "3", "2"]);
+    assert_eq!(tray.workspaces, ["1", "2"]);
     assert_eq!(tray.mac.by_workspace["1"][0].count, 1);
-    assert_eq!(tray.mac.by_workspace["3"][0].count, 1);
+    assert_eq!(tray.mac.by_workspace["2"][0].count, 1);
     assert_eq!(ops.len(), 2);
     let world = h.brain.world();
     for (key, handle, expected) in [
@@ -8798,7 +8798,7 @@ async fn kde_unfocused_tile_move_dispatches_both_mixed_scale_frames() {
         rows,
         [
             "AeroGridFixture-0|101|1|1|1|h_tiles",
-            "AeroGridFixture-1|202|2|3|2|h_tiles"
+            "AeroGridFixture-1|202|2|2|2|h_tiles"
         ]
     );
     if let Some(op) = h.brain.take_pending_coordinator_ops().into_iter().next() {
@@ -11360,12 +11360,13 @@ fn brain_with_macos_engine_aligns_zoom_wal_corner_park_handle_remap_and_desktop_
             .unwrap_or_default()
     };
 
-    // Focus left monitor (`monitors[0]` at `(-1920, 0)`) by switching to workspace `"1"`.
+    // Focus left monitor (`monitors[0]` at `(-1920, 0)`) by switching to workspace `"2"`
+    // (`monitors[1]` is primary and owns workspace `"1"`).
     let t0 = clock.advance_ms(1);
     brain.submit_ipc_request(
         1,
         ClientRequest::new(
-            vec!["workspace".to_owned(), "1".to_owned()],
+            vec!["workspace".to_owned(), "2".to_owned()],
             String::new(),
             None,
             None,
@@ -11423,14 +11424,14 @@ fn brain_with_macos_engine_aligns_zoom_wal_corner_park_handle_remap_and_desktop_
     }
     brain.drain_all(t1b);
 
-    // Switch left monitor from workspace `"1"` to empty workspace `"3"` -> Zoom hides at `BottomLeft`
+    // Switch left monitor from workspace `"2"` to empty workspace `"4"` -> Zoom hides at `BottomLeft`
     // with `0px` offset: `x = -1920 - 1920 = -3840`, `y = 25 + 1055 = 1080`!
     // BOTH WAL `parked_corner_pos` AND `MacOsEngine`'s `ax_set_position` MUST agree (`C2`, `C3`)!
     let t2 = clock.advance_ms(2);
     brain.submit_ipc_request(
         2,
         ClientRequest::new(
-            vec!["workspace".to_owned(), "3".to_owned()],
+            vec!["workspace".to_owned(), "4".to_owned()],
             String::new(),
             None,
             None,
@@ -11488,7 +11489,7 @@ fn brain_with_macos_engine_aligns_zoom_wal_corner_park_handle_remap_and_desktop_
     brain.submit_ipc_request(
         3,
         ClientRequest::new(
-            vec!["workspace".to_owned(), "1".to_owned()],
+            vec!["workspace".to_owned(), "2".to_owned()],
             String::new(),
             None,
             None,

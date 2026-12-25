@@ -47,6 +47,16 @@ gpg --verify SHA256SUMS.asc SHA256SUMS
 Require a good signature from that fingerprint. Then check the installer
 as described below. Stop if the signature or checksum fails.
 
+## Windows · Windows 10/11 (x64)
+
+1. Double-click `AeroGrid-<version>-x64.msi` to install AeroGrid for your user
+   account (no administrator rights or PowerShell commands required).
+2. Launch **AeroGrid** from the Start Menu. It also starts automatically when
+   you sign in to Windows and appears in your taskbar system tray.
+3. Optional: uninstall anytime from Windows **Settings → Apps → Installed apps**
+   (this cleanly removes the binaries, Start Menu shortcut, user `PATH` entry,
+   and Startup entry).
+
 ## Mac · macOS 13 or newer
 
 The local universal preview runs on Apple Silicon and Intel. It uses an
