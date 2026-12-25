@@ -45,8 +45,8 @@ unsafe extern "system" {
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, TranslateMessage,
+    RegisterClassW, RegisterWindowMessageW, SW_MINIMIZE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, TranslateMessage,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
@@ -687,13 +687,7 @@ impl PlatformBackend for WindowsBackend {
                 hidden.remove(&entry.handle.0);
             }
 
-            // SAFETY: `IsIconic` is a safe read-only kernel check.
-            if unsafe { IsIconic(hwnd) != 0 } {
-                // SAFETY: Asynchronous `ShowWindowAsync(SW_RESTORE)` unminimizes without blocking on hung queues.
-                unsafe {
-                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                }
-            }
+            unhide_and_clear_zoom(hwnd);
 
             let insets = self.resolve_shadow_insets(entry.handle.0, hwnd);
             let outer = expand_rect_for_shadow(entry.restore_rect, insets);

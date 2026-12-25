@@ -291,13 +291,42 @@ pub enum TrayMenuItem {
     Separator,
 }
 
+fn clean_app_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_exe =
+        if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
+            &trimmed[..trimmed.len() - 4]
+        } else {
+            trimmed
+        };
+    let truncated: String = without_exe.chars().take(32).collect();
+    // Capitalize simple all-lowercase executable names (e.g. `brave` -> `Brave`),
+    // while preserving mixed-case names like `Antigravity` or `StreamDeck`.
+    if !truncated.is_empty() && truncated.chars().all(|c| !c.is_ascii_uppercase()) {
+        let mut chars = truncated.chars();
+        if let Some(first) = chars.next() {
+            let mut capitalized = String::with_capacity(truncated.len());
+            for up in first.to_uppercase() {
+                capitalized.push(up);
+            }
+            capitalized.push_str(chars.as_str());
+            return capitalized;
+        }
+    }
+    truncated
+}
+
 fn format_raw_app_label(app: &TrayApp) -> String {
     let name = [app.name.as_str(), app.id.as_str()]
         .into_iter()
         .find(|s| !s.trim().is_empty() && !s.contains(['/', '\\']) && !s.contains(char::is_control))
         .unwrap_or("Application");
-    let truncated: String = name.chars().take(32).collect();
-    format!("{truncated} \u{00D7}{}", app.count)
+    let display = clean_app_display_name(name);
+    if app.count > 1 {
+        format!("{display} \u{00D7}{}", app.count)
+    } else {
+        display
+    }
 }
 
 fn push_workspace_items(items: &mut Vec<TrayMenuItem>, state: &TrayMenuState, interactive: bool) {
@@ -1002,7 +1031,7 @@ mod tests {
                 if label == "WAL warning: disk && IO slow"
         )));
 
-        // Workspace 1 is occupied, checked, shows first 2 apps + "+1", and escapes `&`.
+        // Workspace 1 is occupied, checked, shows first 2 apps + "+1", omits `×1`, and escapes `&`.
         assert!(model.items.iter().any(|item| matches!(
             item,
             TrayMenuItem::Item {
@@ -1010,8 +1039,37 @@ mod tests {
                 enabled: true,
                 checked: true,
                 action: Some(TrayAction::SwitchWorkspace(ws)),
-            } if ws == "1" && label == "1    VS Code \u{00D7}2, R&&D Browser \u{00D7}1 +1"
+            } if ws == "1" && label == "1    VS Code \u{00D7}2, R&&D Browser +1"
         )));
+
+        // Stripping `.exe`, capitalizing lowercase names, and omitting `×1`.
+        assert_eq!(
+            format_raw_app_label(&TrayApp {
+                id: "brave.exe".to_owned(),
+                name: "brave.exe".to_owned(),
+                pid: 1,
+                count: 1,
+            }),
+            "Brave"
+        );
+        assert_eq!(
+            format_raw_app_label(&TrayApp {
+                id: "brave.exe".to_owned(),
+                name: "brave.exe".to_owned(),
+                pid: 1,
+                count: 3,
+            }),
+            "Brave \u{00D7}3"
+        );
+        assert_eq!(
+            format_raw_app_label(&TrayApp {
+                id: "Antigravity.exe".to_owned(),
+                name: "Antigravity.exe".to_owned(),
+                pid: 2,
+                count: 1,
+            }),
+            "Antigravity"
+        );
 
         // Workspace 1 has >1 app -> "Applications on 1" submenu with 3 disabled app rows.
         assert!(model.items.iter().any(|item| matches!(
