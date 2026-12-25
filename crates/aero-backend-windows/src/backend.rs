@@ -1317,14 +1317,21 @@ unsafe extern "system" fn win_event_proc(
             }
             EVENT_SYSTEM_FOREGROUND => {
                 handle_object_show_event(state, hwnd);
-                let handle = if hwnd.is_null() {
-                    None
+                let (handle, explicit_user_click) = if hwnd.is_null() {
+                    (None, false)
                 } else {
-                    Some(PlatformWindowHandle(hwnd as usize as u64))
+                    let raw = hwnd as usize as u64;
+                    // If the user Alt+Tabbed to a window on an inactive workspace, treat it as an
+                    // explicit activation so Brain switches straight to that window's workspace.
+                    let was_self_hidden = state
+                        .self_hidden
+                        .lock()
+                        .is_ok_and(|mut hidden| hidden.remove(&raw));
+                    (Some(PlatformWindowHandle(raw)), was_self_hidden)
                 };
                 let _ = state.event_tx.try_send(PlatformEvent::WindowFocused {
                     handle,
-                    explicit_user_click: false,
+                    explicit_user_click,
                     at: now_sim(state.clock_origin),
                 });
             }

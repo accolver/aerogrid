@@ -79,8 +79,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow,
     GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY,
-    RealGetWindowClassW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SetForegroundWindow,
-    ShowWindowAsync,
+    RealGetWindowClassW, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    SetForegroundWindow, ShowWindowAsync,
 };
 
 /// `SDDL_REVISION_1` constant from `sddl.h`.
@@ -956,15 +956,16 @@ pub fn unhide_and_clear_zoom(hwnd: HWND) {
     }
 }
 
-/// Hides a window onto an inactive workspace instantly via `ShowWindowAsync(SW_HIDE)` with DWM transitions disabled.
+/// Hides a window onto an inactive workspace instantly via `ShowWindowAsync(SW_SHOWMINNOACTIVE)`
+/// with DWM transitions disabled so it remains visible in global Windows `Alt+Tab` with zero animation.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn hide_window_minimized(hwnd: HWND) -> bool {
     if hwnd.is_null() {
         return false;
     }
     set_dwm_transitions_disabled(hwnd, true);
-    // SAFETY: Asynchronous `ShowWindowAsync(SW_HIDE)` is documented, non-blocking, and hides instantly with zero DWM animation.
-    unsafe { ShowWindowAsync(hwnd, SW_HIDE) != 0 }
+    // SAFETY: Asynchronous `ShowWindowAsync(SW_SHOWMINNOACTIVE)` is documented, non-blocking, keeps the window in global `Alt+Tab`, and runs with zero animation because `DWMWA_TRANSITIONS_FORCEDISABLED` is set.
+    unsafe { ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE) != 0 }
 }
 
 /// Formats diagnostic metadata for `hwnd` (HWND, class, title, exe, pid, style, exstyle, outer & visible rects).
