@@ -633,10 +633,10 @@ impl PlatformBackend for WindowsBackend {
         });
     }
 
-    fn on_runtime_config_changed(&self, cfg: RuntimeBackendConfig) {
-        if let Some(hook) = self.hook.as_deref() {
-            hook.set_suppression_enabled(cfg.wm_active);
-        }
+    fn on_runtime_config_changed(&self, _cfg: RuntimeBackendConfig) {
+        // Do NOT disable `WH_KEYBOARD_LL` suppression when `wm_active == false`:
+        // `DaemonBrain` replaces the active keymap with `disabled_keymap` containing only
+        // `enable on` / `enable toggle` bindings (e.g. `Alt+Shift+0`) so the user can re-enable.
     }
 
     fn update_tray_state(&self, state: TrayMenuState) {
