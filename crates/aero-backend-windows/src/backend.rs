@@ -46,7 +46,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SW_MINIMIZE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOCOPYBITS, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, TranslateMessage,
+    SWP_NOCOPYBITS, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindowAsync, TranslateMessage,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
@@ -63,8 +63,8 @@ use crate::win32_util::{
     EnumeratedWin32Window, compute_window_shadow_insets_opt, enumerate_monitors,
     enumerate_top_level_windows, expand_rect_for_shadow, format_window_debug_info,
     get_cursor_position, hide_window_minimized, now_sim, query_process_start_time,
-    read_foreign_window_title, snapshot_window, to_wide_null, unhide_and_clear_zoom,
-    unlock_and_focus_window, visible_window_rect,
+    read_foreign_window_title, set_dwm_transitions_disabled, snapshot_window, to_wide_null,
+    unhide_and_clear_zoom, unlock_and_focus_window, visible_window_rect,
 };
 
 /// Custom window message dispatching off-Brain full refresh onto Thread 2.
@@ -388,14 +388,24 @@ impl PlatformBackend for WindowsBackend {
                 continue;
             }
 
+            let mut op_flags = flags;
             if op.unhide {
                 if let Ok(mut hidden) = self.self_hidden.lock() {
                     hidden.remove(&op.handle.0);
                 }
-                unhide_and_clear_zoom(hwnd);
+                set_dwm_transitions_disabled(hwnd, true);
+                // SAFETY: Read-only kernel checks for iconic/zoomed state.
+                let needs_restore = unsafe { IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 };
+                if needs_restore {
+                    unhide_and_clear_zoom(hwnd);
+                } else {
+                    // Combine move + reveal into one atomic `SetWindowPos` call with zero DWM transition.
+                    op_flags |= SWP_SHOWWINDOW;
+                }
             } else {
                 // SAFETY: Read-only kernel check for maximized state so snapped/zoomed windows can tile.
                 if unsafe { IsZoomed(hwnd) != 0 } {
+                    set_dwm_transitions_disabled(hwnd, true);
                     unhide_and_clear_zoom(hwnd);
                 }
             }
@@ -412,7 +422,7 @@ impl PlatformBackend for WindowsBackend {
                     outer.y,
                     outer.width,
                     outer.height,
-                    flags,
+                    op_flags,
                 )
             };
 
@@ -710,6 +720,7 @@ impl PlatformBackend for WindowsBackend {
                 )
             };
             if ok != 0 {
+                set_dwm_transitions_disabled(hwnd, false);
                 restored = restored.saturating_add(1);
             } else {
                 failed = failed.saturating_add(1);

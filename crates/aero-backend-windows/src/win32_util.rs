@@ -16,7 +16,8 @@ use windows_sys::Win32::Foundation::{
     LPARAM, LocalFree, POINT, RECT,
 };
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -910,6 +911,25 @@ pub fn unlock_and_focus_window(hwnd: HWND, input_tag: usize) -> bool {
     unsafe { SetForegroundWindow(hwnd) != 0 }
 }
 
+/// Disables or re-enables DWM open/close/show/hide transition animations on `hwnd`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    let val: i32 = i32::from(disabled);
+    let size = u32::try_from(std::mem::size_of::<i32>()).unwrap_or(4);
+    // SAFETY: `val` is a valid stack `BOOL` (`i32`) matching `size`; `DwmSetWindowAttribute` ignores/returns HRESULT on invalid or UIPI-restricted HWNDs.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            u32::try_from(DWMWA_TRANSITIONS_FORCEDISABLED).unwrap_or(3),
+            (&raw const val).cast::<core::ffi::c_void>(),
+            size,
+        );
+    }
+}
+
 /// Clears maximized state (`SW_RESTORE`) or reveals iconic/hidden windows without stealing focus (`SW_SHOWNOACTIVATE`).
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn unhide_and_clear_zoom(hwnd: HWND) {
@@ -936,13 +956,14 @@ pub fn unhide_and_clear_zoom(hwnd: HWND) {
     }
 }
 
-/// Hides a window onto an inactive workspace instantly via `ShowWindowAsync(SW_HIDE)` with zero minimize animation.
+/// Hides a window onto an inactive workspace instantly via `ShowWindowAsync(SW_HIDE)` with DWM transitions disabled.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn hide_window_minimized(hwnd: HWND) -> bool {
     if hwnd.is_null() {
         return false;
     }
-    // SAFETY: Asynchronous `ShowWindowAsync(SW_HIDE)` is documented, non-blocking, and hides instantly without triggering the minimize animation.
+    set_dwm_transitions_disabled(hwnd, true);
+    // SAFETY: Asynchronous `ShowWindowAsync(SW_HIDE)` is documented, non-blocking, and hides instantly with zero DWM animation.
     unsafe { ShowWindowAsync(hwnd, SW_HIDE) != 0 }
 }
 
