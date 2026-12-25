@@ -78,9 +78,10 @@ const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 3;
 const ENDSESSION_CLOSEAPP: usize = 0x0000_0001;
 
 /// Narrow `SetWinEventHook` ranges (`TDD.md §9.1`).
-const WIN_EVENT_RANGES: [(u32, u32); 8] = [
+const WIN_EVENT_RANGES: [(u32, u32); 9] = [
     (0x0003, 0x0003), // EVENT_SYSTEM_FOREGROUND
-    (0x0010, 0x0017), // EVENT_SYSTEM_MINIMIZESTART..=EVENT_SYSTEM_MINIMIZEEND + move/size
+    (0x000A, 0x000B), // EVENT_SYSTEM_MOVESIZESTART..=EVENT_SYSTEM_MOVESIZEEND
+    (0x0010, 0x0017), // EVENT_SYSTEM_MINIMIZESTART..=EVENT_SYSTEM_MINIMIZEEND + dialogs
     (0x0020, 0x0020), // EVENT_SYSTEM_DESKTOPSWITCH
     (0x8000, 0x8001), // EVENT_OBJECT_CREATE..=EVENT_OBJECT_DESTROY
     (0x8002, 0x8003), // EVENT_OBJECT_SHOW..=EVENT_OBJECT_HIDE
@@ -90,6 +91,8 @@ const WIN_EVENT_RANGES: [(u32, u32); 8] = [
 ];
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_MOVESIZESTART: u32 = 0x000A;
+const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
 const EVENT_SYSTEM_DESKTOPSWITCH: u32 = 0x0020;
@@ -1230,6 +1233,41 @@ unsafe extern "system" fn win_event_proc(
                 let _ = state
                     .event_tx
                     .try_send(PlatformEvent::FullRefreshRequested { epoch });
+            }
+            EVENT_SYSTEM_MOVESIZESTART => {
+                if !hwnd.is_null() {
+                    let raw_handle = hwnd as usize as u64;
+                    if state.known_managed.contains(&raw_handle) {
+                        // SAFETY: Lock-free kernel key-state read for `VK_MENU` (Alt, 0x12).
+                        let alt_state = unsafe { GetAsyncKeyState(0x12) };
+                        let alt_held = (alt_state.cast_unsigned() & 0x8000) != 0;
+                        let alt_move_start = if alt_held {
+                            visible_window_rect(hwnd)
+                        } else {
+                            None
+                        };
+                        let _ = state.event_tx.try_send(PlatformEvent::UserDragStarted {
+                            handle: PlatformWindowHandle(raw_handle),
+                            alt_move_start,
+                            at: now_sim(state.clock_origin),
+                        });
+                    }
+                }
+            }
+            EVENT_SYSTEM_MOVESIZEEND => {
+                if !hwnd.is_null() {
+                    let raw_handle = hwnd as usize as u64;
+                    if state.known_managed.contains(&raw_handle)
+                        && let Some(final_rect) = visible_window_rect(hwnd)
+                    {
+                        let _ = state.event_tx.try_send(PlatformEvent::UserDragEnded {
+                            handle: PlatformWindowHandle(raw_handle),
+                            final_rect,
+                            pointer: get_cursor_position(),
+                            at: now_sim(state.clock_origin),
+                        });
+                    }
+                }
             }
             EVENT_SYSTEM_MINIMIZESTART => {
                 if !hwnd.is_null() {
