@@ -628,7 +628,11 @@ impl PlatformBackend for WindowsBackend {
         });
     }
 
-    fn on_runtime_config_changed(&self, _cfg: RuntimeBackendConfig) {}
+    fn on_runtime_config_changed(&self, cfg: RuntimeBackendConfig) {
+        if let Some(hook) = self.hook.as_deref() {
+            hook.set_suppression_enabled(cfg.wm_active);
+        }
+    }
 
     fn update_tray_state(&self, state: TrayMenuState) {
         if let Ok(mut guard) = self.pending_tray_state.lock() {

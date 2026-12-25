@@ -28,8 +28,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG,
-    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_USER,
 };
 
 use crate::keymap::{
@@ -41,6 +42,7 @@ use crate::win32_util::now_sim;
 const WM_APP_SET_KEYMAP: u32 = WM_APP + 1;
 const WM_APP_RESET_INPUT: u32 = WM_APP + 2;
 const WM_APP_QUIT: u32 = WM_APP + 3;
+const WM_APP_SET_SUPPRESSION: u32 = WM_APP + 4;
 
 /// RAII wrapper around a Win32 auto-reset event handle used to wake Thread 1b with no locks.
 #[derive(Debug)]
@@ -342,6 +344,19 @@ impl KeyboardHookHandle {
         self.injector.mask_vk.store(vk, Ordering::Release);
     }
 
+    /// Enables or disables live hotkey suppression on Thread 1 (e.g., for `enable off` / `enable on`).
+    pub fn set_suppression_enabled(&self, enabled: bool) {
+        // SAFETY: Thread-safe asynchronous message post to Thread 1's initialized message queue.
+        unsafe {
+            let _ = PostThreadMessageW(
+                self.hook_thread_id,
+                WM_APP_SET_SUPPRESSION,
+                usize::from(enabled),
+                0,
+            );
+        }
+    }
+
     /// Requests Thread 1 to clear transient modifiers, `AltGr`, held/suppressed keys, and
     /// cancel any pending mask injection (e.g., on unlock, desktop switch, or reconnect).
     pub fn reset_transient_input_state(&self) {
@@ -386,10 +401,13 @@ fn run_hook_thread(
     // SAFETY: Pure thread-safe query returning this thread's Win32 ID.
     let tid = unsafe { GetCurrentThreadId() };
 
+    let mut key_state = WindowsKeyState::new(input_tag);
+    key_state.set_suppression_enabled(true);
+
     let mut runtime = HookRuntime {
         hook_handle: ptr::null_mut(),
         keymap: initial_keymap,
-        key_state: WindowsKeyState::new(input_tag),
+        key_state,
         injector,
         event_tx,
         clock_origin,
@@ -411,7 +429,6 @@ fn run_hook_thread(
     runtime.hook_handle = hook;
 
     let _guard = ActiveHookGuard::install(&mut runtime);
-    let _ = ready_tx.send(Ok(tid));
 
     let mut msg = MSG {
         hwnd: ptr::null_mut(),
@@ -421,6 +438,15 @@ fn run_hook_thread(
         time: 0,
         pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
     };
+
+    // Force Windows to allocate Thread 1's message queue BEFORE signaling readiness so
+    // immediate `PostThreadMessageW` calls (e.g., initial `set_active_bindings_async`) never fail.
+    // SAFETY: Non-removing queue-creation probe on Thread 1 into valid stack `msg`.
+    unsafe {
+        let _ = PeekMessageW(&raw mut msg, ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+    }
+
+    let _ = ready_tx.send(Ok(tid));
 
     loop {
         // SAFETY: Pumps messages for Thread 1 into valid stack `msg`; `<= 0` covers both `WM_QUIT` (0) and error (-1).
@@ -439,6 +465,15 @@ fn run_hook_thread(
                 runtime.key_state.reset_transient_input_state();
                 let pending = runtime.injector.pending_gen.load(Ordering::Acquire);
                 runtime.injector.cancel_through(pending);
+            }
+            WM_APP_SET_SUPPRESSION => {
+                let enabled = msg.wParam != 0;
+                runtime.key_state.set_suppression_enabled(enabled);
+                if !enabled {
+                    runtime.key_state.reset_transient_input_state();
+                    let pending = runtime.injector.pending_gen.load(Ordering::Acquire);
+                    runtime.injector.cancel_through(pending);
+                }
             }
             WM_APP_QUIT => {
                 break;
