@@ -535,10 +535,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 // SAFETY: Lock-free kernel key-state read; safe inside `LowLevelKeyboardProc`.
                 unsafe { (GetAsyncKeyState(vk).cast_unsigned() & 0x8000) != 0 }
             };
+            let alt_down = is_down(0x12) || (kb.flags & 0x20) != 0; // VK_MENU | LLKHF_ALTDOWN
             rt.key_state.reconcile_modifiers_clear_only(
                 is_down(0x10),                  // VK_SHIFT
                 is_down(0x11),                  // VK_CONTROL
-                is_down(0x12),                  // VK_MENU
+                alt_down,                       // VK_MENU
                 is_down(0x5B) || is_down(0x5C), // VK_LWIN | VK_RWIN
                 is_down(0xA5),                  // VK_RMENU
             );

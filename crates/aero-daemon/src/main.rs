@@ -2845,10 +2845,20 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
     };
 
     let clock_origin = std::time::Instant::now();
+    let initial_keymap = if flags.read_only {
+        ModeKeymap::new()
+    } else {
+        synthesized
+            .keymaps
+            .iter()
+            .find(|k| k.mode == "main")
+            .map(aero_backend_windows::compile_mode_keymap)
+            .unwrap_or_default()
+    };
     let (event_tx, event_rx) = std::sync::mpsc::sync_channel::<PlatformEvent>(2048);
     let backend = match WindowsBackend::start_with_clock_origin(
         event_tx,
-        Arc::new(ModeKeymap::new()),
+        Arc::new(initial_keymap),
         WindowsBuildVersion {
             major: 0,
             minor: 0,
