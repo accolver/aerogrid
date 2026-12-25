@@ -7,11 +7,14 @@ pub mod geometry;
 pub mod keymap;
 pub mod shell;
 pub mod tray;
+pub mod volume;
 
 #[cfg(windows)]
 pub mod backend;
 #[cfg(windows)]
 pub mod hook;
+#[cfg(windows)]
+pub mod proc_spawn;
 #[cfg(windows)]
 pub mod win32_util;
 

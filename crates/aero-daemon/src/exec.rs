@@ -21,15 +21,44 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::Path;
+#[cfg(not(all(windows, feature = "ui_access")))]
 use std::process::Stdio;
 
 #[cfg(target_os = "macos")]
 use aero_backend_macos::native::spawn::ExecChild as Child;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(windows, feature = "ui_access"))))]
 use tokio::process::Child;
+#[cfg(not(all(windows, feature = "ui_access")))]
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+
+/// Handle to a Windows child process de-escalated via Explorer (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`)
+/// when compiled with `feature = "ui_access"` (`TDD.md §9.4`, `AGENTS.md §4`).
+#[cfg(all(windows, feature = "ui_access"))]
+#[derive(Debug)]
+pub struct DeescalatedChild {
+    pid: u32,
+}
+
+#[cfg(all(windows, feature = "ui_access"))]
+impl DeescalatedChild {
+    /// Returns the OS process ID of the de-escalated child spawned via Explorer.
+    #[must_use]
+    pub const fn id(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+
+    /// Completes immediately: `spawn_deescalated_child` parents the child to `explorer.exe` and
+    /// closes handles immediately so the `uiAccess` daemon holds no handles to user processes.
+    pub async fn wait(&mut self) -> std::io::Result<()> {
+        let _ = self;
+        std::future::ready(Ok(())).await
+    }
+}
+
+#[cfg(all(windows, feature = "ui_access"))]
+type Child = DeescalatedChild;
 
 /// Maximum queued off-Brain exec jobs before new burst jobs are dropped with a warning (`C2`).
 pub const MAX_PENDING_EXEC_JOBS: usize = 128;
@@ -162,7 +191,7 @@ async fn run_exec_worker(
                         } else {
                             // `kill_on_drop(false)` keeps the user process alive while the platform
                             // reaper collects its exit status (`C2`).
-                            drop(child);
+                            let _ = child;
                         }
                     }
                     Ok(Err(err)) => {
@@ -236,8 +265,48 @@ fn is_default_unix_bash_shell(program: &str, rest: &[String]) -> bool {
 }
 
 /// Audited single-point process spawner enforcing `env_clear()`, `Stdio::null()`, detached process
-/// group, `kill_on_drop(false)`, `$HOME` CWD fallback (stripping stale `PWD`, `M1`, `L2`), and
-/// macOS `SIG_DFL` + signal-mask reset (`C1`, `H4`).
+/// group, `kill_on_drop(false)`, `$HOME` CWD fallback (stripping stale `PWD`, `M1`, `L2`), macOS
+/// `SIG_DFL` + signal-mask reset (`C1`, `H4`), and Windows `ui_access` Explorer token de-escalation
+/// (`TDD.md §9.4`, `AGENTS.md §4`).
+#[cfg(all(windows, feature = "ui_access"))]
+fn spawn_argv(
+    program: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> std::io::Result<Child> {
+    spawn_windows_deescalated(program, args, env)
+}
+
+#[cfg(all(windows, feature = "ui_access"))]
+fn spawn_windows_deescalated(
+    program: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> std::io::Result<Child> {
+    use std::ffi::{OsStr, OsString};
+
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let home_dir = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .map(Path::new)
+        .filter(|p| p.is_dir());
+    let os_env: Vec<(OsString, OsString)> = env
+        .iter()
+        .filter(|(k, _)| !(home_dir.is_some() && k.as_str() == "PWD"))
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    let pid = aero_backend_windows::proc_spawn::spawn_deescalated_child(
+        OsStr::new(program),
+        &os_args,
+        &os_env,
+        true,
+        home_dir,
+    )?;
+    Ok(DeescalatedChild { pid })
+}
+
+#[cfg(not(all(windows, feature = "ui_access")))]
 fn spawn_argv(
     program: &str,
     args: &[String],

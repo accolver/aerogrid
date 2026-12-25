@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::win_sec::{TimedPipeStream, open_secure_pipe_client, verify_named_pipe_server};
+use crate::win_sec::{
+    TimedPipeStream, default_windows_session_token_path, open_secure_pipe_client,
+    read_windows_session_token, verify_named_pipe_server,
+};
 use crate::{
     ClientRequest, ConnectionMode, FrameError, IPC_IO_TIMEOUT, MAX_AUTH_FRAME_BYTES,
     MAX_EVENT_LINE_BYTES, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES,
@@ -45,6 +48,7 @@ pub enum IpcClientError {
 pub struct IpcClientConfig {
     pub socket_path: PathBuf,
     pub session_token: Option<String>,
+    pub session_token_path: Option<PathBuf>,
     pub require_session_token: bool,
     pub io_timeout: Duration,
 }
@@ -54,6 +58,7 @@ impl IpcClientConfig {
         Self {
             socket_path,
             session_token: None,
+            session_token_path: None,
             require_session_token: false,
             io_timeout: IPC_IO_TIMEOUT,
         }
@@ -99,7 +104,7 @@ impl IpcClient {
         let negotiated = self.negotiate_version(&mut pipe, PROTOCOL_VERSION_V2)?;
         if negotiated >= PROTOCOL_VERSION_V2 {
             let auth = V2AuthFrame {
-                token: self.config.session_token.clone(),
+                token: self.resolve_token()?,
                 mode: ConnectionMode::Subscribe,
             };
             write_frame(&mut pipe, &auth, MAX_AUTH_FRAME_BYTES)?;
@@ -178,7 +183,7 @@ impl IpcClient {
 
         if negotiated >= PROTOCOL_VERSION_V2 {
             let auth = V2AuthFrame {
-                token: self.config.session_token.clone(),
+                token: self.resolve_token().map_err(SendAttemptError::Fatal)?,
                 mode: ConnectionMode::Rpc,
             };
             write_frame(&mut pipe, &auth, MAX_AUTH_FRAME_BYTES)
@@ -240,6 +245,26 @@ impl IpcClient {
             return Err(IpcClientError::DowngradeRejected);
         }
         Ok(negotiated)
+    }
+
+    fn resolve_token(&self) -> Result<Option<String>, IpcClientError> {
+        if let Some(ref tok) = self.config.session_token {
+            return Ok(Some(tok.clone()));
+        }
+        if let Ok(env_tok) = std::env::var("AEROGRID_SESSION_TOKEN")
+            && !env_tok.is_empty()
+        {
+            return Ok(Some(env_tok));
+        }
+        let path = match self.config.session_token_path {
+            Some(ref p) => p.clone(),
+            None => match default_windows_session_token_path() {
+                Ok(p) => p,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(IpcClientError::Io(err)),
+            },
+        };
+        read_windows_session_token(&path).map_err(IpcClientError::Io)
     }
 }
 

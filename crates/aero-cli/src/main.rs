@@ -477,13 +477,12 @@ fn send_over_ipc(cmd: &CmdArgs, request: &ClientRequest) -> i32 {
         }
         _ => r"\\.\pipe\aerogrid".to_owned(),
     };
+    let token_file_present =
+        aero_ipc::win_sec::default_windows_session_token_path().is_ok_and(|p| p.exists());
     let env_require_token = std::env::var("AEROGRID_REQUIRE_SESSION_TOKEN")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut client_cfg = IpcClientConfig::new(PathBuf::from(pipe_path));
-    client_cfg.require_session_token = env_require_token;
-    client_cfg.session_token = std::env::var("AEROGRID_SESSION_TOKEN")
-        .ok()
-        .filter(|v| !v.is_empty());
+    client_cfg.require_session_token = token_file_present || env_require_token;
     let client = IpcClient::new(client_cfg);
 
     if matches!(cmd, CmdArgs::Subscribe { .. }) {

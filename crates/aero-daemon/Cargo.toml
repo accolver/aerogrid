@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+ui_access = []
+
 [lib]
 name = "aero_daemon"
 path = "src/lib.rs"

@@ -10,10 +10,13 @@ use std::ptr;
 use std::time::Instant;
 
 use aero_classify::win32::{App, Desktop, Frame, Win32WindowSnapshot};
-use aero_platform::{CoordSpace, MonitorInfo, PlatformWindowHandle, Point, Rect, SimInstant};
+use aero_platform::{
+    CoordSpace, MonitorInfo, PlatformWindowHandle, Point, PointerHit, RecoveryEntry, Rect,
+    RestoreSummary, SimInstant,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND,
-    LPARAM, LocalFree, POINT, RECT,
+    LPARAM, LocalFree, POINT, RECT, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
@@ -26,8 +29,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcessId, GetProcessTimes, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    CreateMutexW, GetCurrentProcessId, GetProcessTimes, INFINITE, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
@@ -76,11 +79,12 @@ unsafe extern "system" {
     fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> BOOL;
 }
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow,
-    GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY,
-    RealGetWindowClassW, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
-    SetForegroundWindow, ShowWindowAsync,
+    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos,
+    GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    MONITORINFOF_PRIMARY, RealGetWindowClassW, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER,
+    SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WindowFromPoint,
 };
 
 /// `SDDL_REVISION_1` constant from `sddl.h`.
@@ -869,6 +873,146 @@ pub fn get_cursor_position() -> Option<Point> {
     }
 }
 
+/// Moves the global OS cursor to `point` in physical screen coordinates (`SetCursorPos`).
+pub fn set_cursor_position(point: Point) -> bool {
+    // SAFETY: Thread-safe Win32 cursor warp taking screen coordinates; returns 0 on error or locked desktop.
+    unsafe { SetCursorPos(point.x, point.y) != 0 }
+}
+
+/// Hit-tests the top-level window under `point` via `WindowFromPoint` + `GetAncestor(GA_ROOT)`.
+#[must_use]
+pub fn hit_test_window_at(point: Point) -> PointerHit {
+    let pt = POINT {
+        x: point.x,
+        y: point.y,
+    };
+    // SAFETY: Read-only Win32 point hit-test returning the child/top-level `HWND` at `pt` (or null).
+    let hwnd = unsafe { WindowFromPoint(pt) };
+    if hwnd.is_null() {
+        return PointerHit::NonWindowUi;
+    }
+    // SAFETY: Read-only Win32 ancestor lookup resolving the top-level root window for `hwnd`.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    // SAFETY: Read-only kernel check verifying `root` is a valid window handle.
+    if !root.is_null() && unsafe { IsWindow(root) != 0 } {
+        PointerHit::OsWindow(PlatformWindowHandle(root as usize as u64))
+    } else {
+        PointerHit::NonWindowUi
+    }
+}
+
+/// Blocks with zero polling until `parent_pid` exits via `WaitForSingleObject(INFINITE)`.
+///
+/// Returns `Ok(())` immediately if `parent_pid` has already exited (`ERROR_INVALID_PARAMETER`),
+/// and returns `Err(...)` for `ERROR_ACCESS_DENIED` or other Win32 errors so the watchdog never
+/// mistakes a permission failure for parent termination.
+pub fn wait_for_parent_process_exit(parent_pid: u32) -> Result<(), String> {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_INVALID_PARAMETER_CODE: i32 = 87;
+    if parent_pid == 0 {
+        return Ok(());
+    }
+
+    // SAFETY: Opens `parent_pid` with minimal `SYNCHRONIZE` right and `bInheritHandle = FALSE`; checked via `last_os_error` on null.
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, parent_pid) };
+    if handle.is_null() {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER_CODE) {
+            return Ok(());
+        }
+        return Err(format!(
+            "OpenProcess(parent_pid={parent_pid}) failed: {err}"
+        ));
+    }
+
+    // SAFETY: `handle` is a valid process handle opened with `SYNCHRONIZE`; `WaitForSingleObject(INFINITE)` blocks in the kernel with zero polling until exit.
+    let wait_res = unsafe { WaitForSingleObject(handle, INFINITE) };
+    // SAFETY: `handle` was returned by `OpenProcess` above and is closed exactly once here.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+
+    if wait_res == WAIT_OBJECT_0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "WaitForSingleObject(parent_pid={parent_pid}) returned 0x{wait_res:08X}"
+        ))
+    }
+}
+
+/// Standalone WAL crash-recovery replay helper used by `--recover-only` and `--watchdog`.
+///
+/// Verifies `IsWindow`, PID, and `process_start_time` so recycled HWNDs/PIDs are never mutated,
+/// unhides/un-zooms each matching window, restores its shadow-compensated `restore_rect`, and
+/// re-enables DWM transition animations.
+#[must_use]
+pub fn restore_windows_from_wal_entries(entries: &[RecoveryEntry]) -> RestoreSummary {
+    let mut restored: usize = 0;
+    let mut failed: usize = 0;
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_ASYNCWINDOWPOS;
+
+    for entry in entries {
+        let hwnd = entry.handle.0 as HWND;
+        if hwnd.is_null() {
+            failed = failed.saturating_add(1);
+            continue;
+        }
+
+        // SAFETY: Read-only kernel check verifying `hwnd` is still a valid window handle.
+        if unsafe { IsWindow(hwnd) == 0 } {
+            restored = restored.saturating_add(1);
+            continue;
+        }
+
+        let mut pid: u32 = 0;
+        // SAFETY: Thread-safe kernel metadata lookup borrowing `hwnd`; `pid` is a valid stack `u32`.
+        let _tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+        if entry.pid != 0 && pid != entry.pid {
+            restored = restored.saturating_add(1);
+            continue;
+        }
+        if entry.process_start_time != 0 {
+            match query_process_start_time(pid) {
+                Some(actual) if actual != entry.process_start_time => {
+                    restored = restored.saturating_add(1);
+                    continue;
+                }
+                Some(_) => {}
+                None => {
+                    failed = failed.saturating_add(1);
+                    continue;
+                }
+            }
+        }
+
+        unhide_and_clear_zoom(hwnd);
+
+        let insets = compute_window_shadow_insets(hwnd);
+        let outer = expand_rect_for_shadow(entry.restore_rect, insets);
+        // SAFETY: `SetWindowPos` with `SWP_ASYNCWINDOWPOS` is safe from any thread and never blocks on hung targets.
+        let ok = unsafe {
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                outer.x,
+                outer.y,
+                outer.width,
+                outer.height,
+                flags,
+            )
+        };
+        if ok != 0 {
+            set_dwm_transitions_disabled(hwnd, false);
+            restored = restored.saturating_add(1);
+        } else {
+            failed = failed.saturating_add(1);
+        }
+    }
+
+    RestoreSummary { restored, failed }
+}
+
 /// Focuses `hwnd` (or the shell desktop window when `hwnd` is null), using a tagged zero-delta
 /// `INPUT_MOUSE` unlock ONLY if the initial `SetForegroundWindow` call fails.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -1122,5 +1266,41 @@ mod tests {
             info.contains("<invalid>"),
             "expected <invalid> marker for dead HWND, got: {info}"
         );
+    }
+
+    #[test]
+    fn wait_for_parent_process_exit_handles_zero_and_dead_pid() {
+        assert!(wait_for_parent_process_exit(0).is_ok());
+        // PID u32::MAX does not exist, so OpenProcess returns null -> Ok(()).
+        assert!(wait_for_parent_process_exit(u32::MAX).is_ok());
+    }
+
+    #[test]
+    fn restore_windows_from_wal_entries_skips_dead_hwnd_cleanly() {
+        use aero_platform::HideMethod;
+
+        let summary = restore_windows_from_wal_entries(&[RecoveryEntry {
+            handle: PlatformWindowHandle(0xDEAD_BEEF),
+            pid: 0,
+            process_start_time: 0,
+            restore_rect: Rect::new(0, 0, 800, 600),
+            parked_corner_pos: None,
+            hide_method: HideMethod::Win32Cloak,
+            taskbar_removed: false,
+            parked_size: None,
+        }]);
+        assert!(summary.all_restored());
+        assert_eq!(summary.restored, 1);
+    }
+
+    #[test]
+    fn hit_test_window_at_cursor_runs_cleanly() {
+        if let Some(pos) = get_cursor_position() {
+            let hit = hit_test_window_at(pos);
+            assert!(matches!(
+                hit,
+                PointerHit::OsWindow(_) | PointerHit::NonWindowUi
+            ));
+        }
     }
 }

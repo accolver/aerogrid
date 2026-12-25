@@ -44,12 +44,13 @@ unsafe extern "system" {
 }
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SW_MINIMIZE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOCOPYBITS, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindowAsync, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, KillTimer, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_MINIMIZE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer, SetWindowPos,
+    ShowWindowAsync, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::geometry::ShadowInsets;
@@ -62,9 +63,10 @@ use crate::tray::WindowsTray;
 use crate::win32_util::{
     EnumeratedWin32Window, compute_window_shadow_insets_opt, enumerate_monitors,
     enumerate_top_level_windows, expand_rect_for_shadow, format_window_debug_info,
-    get_cursor_position, hide_window_minimized, now_sim, query_process_start_time,
-    read_foreign_window_title, set_dwm_transitions_disabled, snapshot_window, to_wide_null,
-    unhide_and_clear_zoom, unlock_and_focus_window, visible_window_rect,
+    get_cursor_position, hide_window_minimized, hit_test_window_at, now_sim,
+    query_process_start_time, read_foreign_window_title, set_cursor_position,
+    set_dwm_transitions_disabled, snapshot_window, to_wide_null, unhide_and_clear_zoom,
+    unlock_and_focus_window, visible_window_rect,
 };
 
 /// Custom window message dispatching off-Brain full refresh onto Thread 2.
@@ -73,6 +75,12 @@ const WM_APP_FULL_REFRESH: u32 = WM_APP + 1;
 const WM_APP_TRAY_UPDATE: u32 = WM_APP + 2;
 /// Custom window message receiving `Shell_NotifyIconW` mouse/context-menu callbacks on Thread 2.
 const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 3;
+/// Custom window message toggling the 50 ms Focus-Follows-Mouse `WM_TIMER` poller on Thread 2.
+const WM_APP_SET_FFM: u32 = WM_APP + 4;
+/// Timer identifier for the Focus-Follows-Mouse cursor poller on Thread 2.
+const FFM_TIMER_ID: usize = 0xAE01;
+/// Focus-Follows-Mouse polling cadence in milliseconds.
+const FFM_POLL_INTERVAL_MS: u32 = 50;
 
 /// `ENDSESSION_CLOSEAPP` flag from `winuser.h`.
 const ENDSESSION_CLOSEAPP: usize = 0x0000_0001;
@@ -122,6 +130,8 @@ struct MessagePumpState {
     known_managed: HashSet<u64>,
     clock_origin: Instant,
     wts_registered: bool,
+    ffm_enabled: bool,
+    last_ffm_point: Option<Point>,
 }
 
 thread_local! {
@@ -361,10 +371,12 @@ impl PlatformBackend for WindowsBackend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities::MODAL_SINGLE_KEYS
             | BackendCapabilities::DYNAMIC_HOTKEY_RELOAD
+            | BackendCapabilities::POINTER_WARP
             | BackendCapabilities::POINTER_QUERY
             | BackendCapabilities::FOCUS_FOLLOWS_MOUSE
             | BackendCapabilities::NATIVE_MINIMIZE
             | BackendCapabilities::WORKSPACE_CLEAN_UNMAP
+            | BackendCapabilities::VOLUME_CONTROL
             | BackendCapabilities::TRAY_ICON
     }
 
@@ -503,8 +515,8 @@ impl PlatformBackend for WindowsBackend {
         }
     }
 
-    fn dispatch_warp_pointer(&self, _plan_id: u64, _point: Point) {
-        // Pointer warp not yet advertised in `capabilities()`.
+    fn dispatch_warp_pointer(&self, _plan_id: u64, point: Point) {
+        let _ = set_cursor_position(point);
     }
 
     fn set_active_bindings_async(
@@ -607,7 +619,35 @@ impl PlatformBackend for WindowsBackend {
         });
     }
 
-    fn adjust_volume_async(&self, _token: CommandToken, _op: VolumeOp) {}
+    fn adjust_volume_async(&self, token: CommandToken, op: VolumeOp) {
+        let tx = self.event_tx.clone();
+        let clock_origin = self.clock_origin;
+        if let Err(err) = thread::Builder::new()
+            .name("aero-win-vol".to_owned())
+            .spawn(move || {
+                let result = match crate::volume::apply_windows_volume_state(op) {
+                    Ok((pct, muted)) => Ok(RpcPayload::VolumeAdjusted {
+                        percent: Some(pct),
+                        muted: Some(muted),
+                    }),
+                    Err(msg) => Err(PlatformError::OsError(msg)),
+                };
+                let _ = tx.try_send(PlatformEvent::RpcResult {
+                    token,
+                    result,
+                    at: now_sim(clock_origin),
+                });
+            })
+        {
+            let _ = self.event_tx.try_send(PlatformEvent::RpcResult {
+                token,
+                result: Err(PlatformError::OsError(format!(
+                    "failed to spawn volume worker: {err}"
+                ))),
+                at: now_sim(self.clock_origin),
+            });
+        }
+    }
 
     fn set_login_item_async(&self, _token: CommandToken, _enabled: bool) {}
 
@@ -643,10 +683,22 @@ impl PlatformBackend for WindowsBackend {
         });
     }
 
-    fn on_runtime_config_changed(&self, _cfg: RuntimeBackendConfig) {
+    fn on_runtime_config_changed(&self, cfg: RuntimeBackendConfig) {
         // Do NOT disable `WH_KEYBOARD_LL` suppression when `wm_active == false`:
         // `DaemonBrain` replaces the active keymap with `disabled_keymap` containing only
         // `enable on` / `enable toggle` bindings (e.g. `Alt+Shift+0`) so the user can re-enable.
+        if self.hwnd != 0 {
+            let hwnd = self.hwnd as HWND;
+            // SAFETY: Thread-safe asynchronous `PostMessageW` toggling the 50 ms FFM `WM_TIMER` on Thread 2.
+            unsafe {
+                let _ = PostMessageW(
+                    hwnd,
+                    WM_APP_SET_FFM,
+                    usize::from(cfg.focus_follows_mouse && cfg.wm_active),
+                    0,
+                );
+            }
+        }
     }
 
     fn update_tray_state(&self, state: TrayMenuState) {
@@ -760,6 +812,8 @@ fn run_message_pump_thread(
         known_managed: HashSet::new(),
         clock_origin,
         wts_registered: false,
+        ffm_enabled: false,
+        last_ffm_point: None,
     };
     let _guard = PumpStateGuard::install(&mut pump_state);
 
@@ -1034,6 +1088,57 @@ fn handle_tray_callback(state_ptr: *mut MessagePumpState, hwnd: HWND, l_param: L
     }
 }
 
+fn set_ffm_timer_enabled(state: &mut MessagePumpState, hwnd: HWND, enabled: bool) {
+    if enabled {
+        if !state.ffm_enabled {
+            state.ffm_enabled = true;
+            state.last_ffm_point = get_cursor_position();
+            // SAFETY: Installs a 50 ms `WM_TIMER` on Thread 2's owned `hwnd`; killed on disable or `WM_DESTROY`.
+            unsafe {
+                let _ = SetTimer(hwnd, FFM_TIMER_ID, FFM_POLL_INTERVAL_MS, None);
+            }
+        }
+    } else if state.ffm_enabled {
+        state.ffm_enabled = false;
+        state.last_ffm_point = None;
+        // SAFETY: Stops the FFM `WM_TIMER` previously installed on Thread 2's owned `hwnd`.
+        unsafe {
+            let _ = KillTimer(hwnd, FFM_TIMER_ID);
+        }
+    }
+}
+
+fn poll_ffm_cursor(state: &mut MessagePumpState) {
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+    const VK_MBUTTON: i32 = 0x04;
+    if !state.ffm_enabled {
+        return;
+    }
+    // Suppress focus-follows-mouse while any mouse button is held (drag/selection/resize).
+    // SAFETY: Read-only Win32 key-state query; negative `i16` (high bit `0x8000`) indicates the button is currently pressed.
+    let mouse_down = unsafe {
+        GetAsyncKeyState(VK_LBUTTON) < 0
+            || GetAsyncKeyState(VK_RBUTTON) < 0
+            || GetAsyncKeyState(VK_MBUTTON) < 0
+    };
+    if mouse_down {
+        return;
+    }
+    if let Some(point) = get_cursor_position()
+        && state.last_ffm_point != Some(point)
+    {
+        state.last_ffm_point = Some(point);
+        let hit = hit_test_window_at(point);
+        let _ = state.event_tx.try_send(PlatformEvent::PointerMoved {
+            point,
+            hit,
+            at: now_sim(state.clock_origin),
+        });
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 // SAFETY: Win32 `WNDPROC` callback invoked on Thread 2; body is wrapped in `catch_unwind` so panics never unwind across FFI.
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
@@ -1077,6 +1182,14 @@ unsafe extern "system" fn wnd_proc(
                     state.tray.update(hwnd, &latest_state);
                     return 0;
                 }
+                WM_APP_SET_FFM => {
+                    set_ffm_timer_enabled(state, hwnd, w_param != 0);
+                    return 0;
+                }
+                WM_TIMER if w_param == FFM_TIMER_ID => {
+                    poll_ffm_cursor(state);
+                    return 0;
+                }
                 WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
                     if let Ok(mut cache) = state.shadow_cache.lock() {
                         cache.clear();
@@ -1104,6 +1217,7 @@ unsafe extern "system" fn wnd_proc(
                     {
                         state.shutdown_flag.store(true, Ordering::Release);
                         let _ = state.event_tx.try_send(PlatformEvent::ShutdownRequested);
+                        set_ffm_timer_enabled(state, hwnd, false);
                         state.tray.remove(hwnd);
                         unregister_wts_if_needed(state, hwnd);
                     }
@@ -1130,6 +1244,7 @@ unsafe extern "system" fn wnd_proc(
                     return 0;
                 }
                 WM_DESTROY => {
+                    set_ffm_timer_enabled(state, hwnd, false);
                     state.tray.remove(hwnd);
                     unregister_wts_if_needed(state, hwnd);
                     // SAFETY: Called on Thread 2 to terminate its message loop cleanly.
@@ -1410,6 +1525,8 @@ mod tests {
         let caps = backend.capabilities();
         assert!(caps.contains(BackendCapabilities::MODAL_SINGLE_KEYS));
         assert!(caps.contains(BackendCapabilities::DYNAMIC_HOTKEY_RELOAD));
+        assert!(caps.contains(BackendCapabilities::POINTER_WARP));
+        assert!(caps.contains(BackendCapabilities::VOLUME_CONTROL));
         assert!(caps.contains(BackendCapabilities::WORKSPACE_CLEAN_UNMAP));
 
         backend.request_full_refresh(1);
