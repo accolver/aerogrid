@@ -1439,7 +1439,10 @@ impl DaemonBrain {
                 }
             }
         }
-        let mac = if matches!(self.profile, TargetProfile::MacOs | TargetProfile::LinuxKde) {
+        let mac = if matches!(
+            self.profile,
+            TargetProfile::MacOs | TargetProfile::LinuxKde | TargetProfile::Windows
+        ) {
             let mac = self.local_tray_details();
             workspaces.sort_by_key(|name| !mac.by_workspace.contains_key(name));
             mac

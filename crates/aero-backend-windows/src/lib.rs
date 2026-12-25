@@ -6,6 +6,7 @@
 pub mod geometry;
 pub mod keymap;
 pub mod shell;
+pub mod tray;
 
 #[cfg(windows)]
 pub mod backend;

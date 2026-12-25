@@ -47,9 +47,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS,
     SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ENDSESSION, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::geometry::ShadowInsets;
@@ -58,6 +58,7 @@ use crate::keymap::{DEFAULT_MASK_KEY_VK, ModeKeymap, compile_mode_keymap, genera
 use crate::shell::{
     CloakBuildStatus, ComShellClientsState, WindowsBuildVersion, check_cloak_build_support,
 };
+use crate::tray::WindowsTray;
 use crate::win32_util::{
     EnumeratedWin32Window, compute_window_shadow_insets_opt, enumerate_monitors,
     enumerate_top_level_windows, expand_rect_for_shadow, format_window_debug_info,
@@ -68,6 +69,10 @@ use crate::win32_util::{
 
 /// Custom window message dispatching off-Brain full refresh onto Thread 2.
 const WM_APP_FULL_REFRESH: u32 = WM_APP + 1;
+/// Custom window message applying coalesced [`TrayMenuState`] updates on Thread 2.
+const WM_APP_TRAY_UPDATE: u32 = WM_APP + 2;
+/// Custom window message receiving `Shell_NotifyIconW` mouse/context-menu callbacks on Thread 2.
+const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 3;
 
 /// `ENDSESSION_CLOSEAPP` flag from `winuser.h`.
 const ENDSESSION_CLOSEAPP: usize = 0x0000_0001;
@@ -107,6 +112,8 @@ struct MessagePumpState {
     hook: Weak<KeyboardHookHandle>,
     self_hidden: Arc<Mutex<HashSet<u64>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
+    pending_tray_state: Arc<Mutex<TrayMenuState>>,
+    tray: WindowsTray,
     known_managed: HashSet<u64>,
     clock_origin: Instant,
     wts_registered: bool,
@@ -140,6 +147,7 @@ pub struct WindowsBackend {
     topology_epoch: Arc<AtomicU64>,
     self_hidden: Arc<Mutex<HashSet<u64>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
+    pending_tray_state: Arc<Mutex<TrayMenuState>>,
     input_tag: usize,
     event_tx: SyncSender<PlatformEvent>,
     clock_origin: Instant,
@@ -213,6 +221,11 @@ impl WindowsBackend {
         let topology_epoch = Arc::new(AtomicU64::new(1));
         let self_hidden = Arc::new(Mutex::new(HashSet::new()));
         let shadow_cache = Arc::new(Mutex::new(HashMap::new()));
+        let pending_tray_state = Arc::new(Mutex::new(TrayMenuState {
+            active_workspace: "1".to_owned(),
+            enabled: true,
+            ..TrayMenuState::default()
+        }));
         let input_tag = generate_input_tag().unwrap_or(1);
 
         let hook = Arc::new(KeyboardHookHandle::spawn_with_clock_origin(
@@ -229,6 +242,7 @@ impl WindowsBackend {
         let hook_for_pump = Arc::downgrade(&hook);
         let self_hidden_for_pump = Arc::clone(&self_hidden);
         let shadow_cache_for_pump = Arc::clone(&shadow_cache);
+        let tray_state_for_pump = Arc::clone(&pending_tray_state);
 
         let msg_thread = thread::Builder::new()
             .name("aero-win32-pump".to_owned())
@@ -240,6 +254,7 @@ impl WindowsBackend {
                     hook_for_pump,
                     self_hidden_for_pump,
                     shadow_cache_for_pump,
+                    tray_state_for_pump,
                     clock_origin,
                     &ready_tx,
                 );
@@ -268,6 +283,7 @@ impl WindowsBackend {
             topology_epoch,
             self_hidden,
             shadow_cache,
+            pending_tray_state,
             input_tag,
             event_tx,
             clock_origin,
@@ -614,7 +630,18 @@ impl PlatformBackend for WindowsBackend {
 
     fn on_runtime_config_changed(&self, _cfg: RuntimeBackendConfig) {}
 
-    fn update_tray_state(&self, _state: TrayMenuState) {}
+    fn update_tray_state(&self, state: TrayMenuState) {
+        if let Ok(mut guard) = self.pending_tray_state.lock() {
+            *guard = state;
+        }
+        if self.hwnd != 0 {
+            let hwnd = self.hwnd as HWND;
+            // SAFETY: Thread-safe asynchronous `PostMessageW` coalescing tray icon/tooltip updates onto Thread 2.
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_TRAY_UPDATE, 0, 0);
+            }
+        }
+    }
 
     fn restore_all_windows_blocking(
         &self,
@@ -698,6 +725,7 @@ fn run_message_pump_thread(
     hook: Weak<KeyboardHookHandle>,
     self_hidden: Arc<Mutex<HashSet<u64>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
+    pending_tray_state: Arc<Mutex<TrayMenuState>>,
     clock_origin: Instant,
     ready_tx: &SyncSender<Result<isize, String>>,
 ) {
@@ -713,6 +741,8 @@ fn run_message_pump_thread(
         hook,
         self_hidden,
         shadow_cache,
+        pending_tray_state,
+        tray: WindowsTray::new(WM_APP_TRAY_CALLBACK),
         known_managed: HashSet::new(),
         clock_origin,
         wts_registered: false,
@@ -767,6 +797,16 @@ fn run_message_pump_thread(
         return;
     }
 
+    let initial_tray_state = pump_state.pending_tray_state.lock().map_or_else(
+        |_| TrayMenuState {
+            active_workspace: "1".to_owned(),
+            enabled: true,
+            ..TrayMenuState::default()
+        },
+        |g| g.clone(),
+    );
+    pump_state.tray.install(hwnd, &initial_tray_state);
+
     // SAFETY: `hwnd` is a live top-level window owned by Thread 2; unregistered before `DestroyWindow`/teardown.
     let wts_ok = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0 };
     pump_state.wts_registered = wts_ok;
@@ -813,6 +853,8 @@ fn run_message_pump_thread(
             let _ = DispatchMessageW(&raw const msg);
         }
     }
+
+    pump_state.tray.remove(hwnd);
 
     if pump_state.wts_registered {
         pump_state.wts_registered = false;
@@ -948,6 +990,36 @@ fn handle_wts_session_change(state: &MessagePumpState, w_param: WPARAM) {
     }
 }
 
+fn snapshot_tray_state(state: &MessagePumpState) -> TrayMenuState {
+    state
+        .pending_tray_state
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn handle_tray_callback(state_ptr: *mut MessagePumpState, hwnd: HWND, l_param: LPARAM) {
+    let mouse_msg = u32::try_from(l_param.cast_unsigned() & 0xFFFF).unwrap_or(0);
+    if !matches!(mouse_msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU) {
+        return;
+    }
+    let (latest_state, event_tx, clock_origin) = {
+        // SAFETY: Thread 2 exclusively owns `MessagePumpState` while `PUMP_STATE` is non-null; borrow ends before `TrackPopupMenuEx`.
+        let state = unsafe { &*state_ptr };
+        (
+            snapshot_tray_state(state),
+            state.event_tx.clone(),
+            state.clock_origin,
+        )
+    };
+    if let Some(action) = WindowsTray::show_context_menu_for_state(hwnd, &latest_state) {
+        let _ = event_tx.try_send(PlatformEvent::TrayAction {
+            action,
+            at: now_sim(clock_origin),
+        });
+    }
+}
+
 // SAFETY: Win32 `WNDPROC` callback invoked on Thread 2; body is wrapped in `catch_unwind` so panics never unwind across FFI.
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
@@ -958,10 +1030,21 @@ unsafe extern "system" fn wnd_proc(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let state_ptr = PUMP_STATE.with(Cell::get);
         if !state_ptr.is_null() {
+            // Handle tray context-menu callbacks before taking `&mut MessagePumpState`
+            // so `TrackPopupMenuEx`'s nested modal loop can never alias `&mut`.
+            if msg == WM_APP_TRAY_CALLBACK {
+                handle_tray_callback(state_ptr, hwnd, l_param);
+                return 0;
+            }
+
             // SAFETY: Thread 2 exclusively owns `MessagePumpState` while `PUMP_STATE` is non-null.
             let state = unsafe { &mut *state_ptr };
 
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+                let latest_state = snapshot_tray_state(state);
+                state
+                    .tray
+                    .reinstall_after_explorer_restart(hwnd, &latest_state);
                 let epoch = state.topology_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                 let _ = state
                     .event_tx
@@ -973,6 +1056,11 @@ unsafe extern "system" fn wnd_proc(
                 WM_APP_FULL_REFRESH => {
                     let epoch = u64::try_from(w_param).unwrap_or(u64::MAX);
                     emit_full_refresh_on_pump(state, epoch);
+                    return 0;
+                }
+                WM_APP_TRAY_UPDATE => {
+                    let latest_state = snapshot_tray_state(state);
+                    state.tray.update(hwnd, &latest_state);
                     return 0;
                 }
                 WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
@@ -1002,6 +1090,7 @@ unsafe extern "system" fn wnd_proc(
                     {
                         state.shutdown_flag.store(true, Ordering::Release);
                         let _ = state.event_tx.try_send(PlatformEvent::ShutdownRequested);
+                        state.tray.remove(hwnd);
                         unregister_wts_if_needed(state, hwnd);
                     }
                     // SAFETY: Called on Thread 2, the owning thread of `hwnd`, with no live `&mut MessagePumpState` borrow.
@@ -1027,6 +1116,7 @@ unsafe extern "system" fn wnd_proc(
                     return 0;
                 }
                 WM_DESTROY => {
+                    state.tray.remove(hwnd);
                     unregister_wts_if_needed(state, hwnd);
                     // SAFETY: Called on Thread 2 to terminate its message loop cleanly.
                     unsafe {
