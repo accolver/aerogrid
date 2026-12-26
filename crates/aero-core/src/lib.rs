@@ -2036,6 +2036,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn empty_workspace_auto_orientation_tracks_monitor_handoff_move_and_rotation() {
         let ws = |s: &str| LogicalWorkspaceName::parse(s).unwrap_or_else(|_| unreachable!());
         let make_mon = |id: &str, x: i32, w: i32, h: i32, primary: bool| MonitorInfo {
@@ -2223,6 +2224,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn auto_accordion_uses_subtile_aspect_ratio_without_rotating_root_or_breaking_i7() {
         let mut world = WorldState::new(
             vec![test_monitor(
@@ -2412,26 +2414,26 @@ mod tests {
         );
         let c_land = cross.monitors()[cross.monitor_order()[0]].visible_workspace;
         let c_port = cross.monitors()[cross.monitor_order()[1]].visible_workspace;
-        let cr_port = cross.workspaces()[c_port].root_tiling();
+        let port_root = cross.workspaces()[c_port].root_tiling();
         let p1 = must_insert(
             &mut cross,
             20,
             Rect::new(1920, 0, 500, 500),
-            WindowPlacement::Tiling { parent: cr_port },
+            WindowPlacement::Tiling { parent: port_root },
             false,
         );
         let _p2 = must_insert(
             &mut cross,
             21,
             Rect::new(1920, 0, 500, 500),
-            WindowPlacement::Tiling { parent: cr_port },
+            WindowPlacement::Tiling { parent: port_root },
             false,
         );
         let _p3 = must_insert(
             &mut cross,
             22,
             Rect::new(1920, 0, 500, 500),
-            WindowPlacement::Tiling { parent: cr_port },
+            WindowPlacement::Tiling { parent: port_root },
             false,
         );
         assert!(cross.focus_window(p1, false));
@@ -2457,7 +2459,7 @@ mod tests {
             Orientation::Horizontal
         );
         assert_eq!(
-            cross.containers()[cr_port].orientation,
+            cross.containers()[port_root].orientation,
             Orientation::Vertical
         );
         cross.assert_invariants(true, true);

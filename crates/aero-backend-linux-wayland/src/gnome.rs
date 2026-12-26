@@ -553,12 +553,11 @@ impl GnomeBackend {
         };
         // The Brain serializes lazy moves. An older unanswered query timed
         // out; retire it even if this stream stays connected indefinitely.
-        if serialized {
-            if let Some(old) = g.last_pointer_query.replace(token.0) {
-                if g.pending_rpcs.get(&old) == Some(&PendingRpc::Pointer) {
-                    g.pending_rpcs.remove(&old);
-                }
-            }
+        if serialized
+            && let Some(old) = g.last_pointer_query.replace(token.0)
+            && g.pending_rpcs.get(&old) == Some(&PendingRpc::Pointer)
+        {
+            g.pending_rpcs.remove(&old);
         }
         g.pending_rpcs.insert(token.0, PendingRpc::Pointer);
         permit.send(DaemonToGnomeBridge::QueryPointer { token: token.0 });
@@ -783,10 +782,10 @@ impl PlatformBackend for GnomeBackend {
     }
 
     fn request_full_refresh(&self, epoch: u64) {
-        if !self.send_to_bridge(DaemonToGnomeBridge::RequestFullRefresh { epoch }) {
-            if let Ok(mut g) = self.shared.lock() {
-                g.cache.refresh_pending = true;
-            }
+        if !self.send_to_bridge(DaemonToGnomeBridge::RequestFullRefresh { epoch })
+            && let Ok(mut g) = self.shared.lock()
+        {
+            g.cache.refresh_pending = true;
         }
     }
 
@@ -1605,10 +1604,10 @@ fn handle_gnome_incoming_msg(
         GnomeBridgeToDaemon::WindowCreated { window } => {
             probes.cancel(window.window_id);
             if let Some(info) = classify_gnome_wire_window(&window) {
-                if info.is_xwayland {
-                    if let Ok(mut g) = shared.lock() {
-                        g.xwayland_handles.insert(info.handle);
-                    }
+                if info.is_xwayland
+                    && let Ok(mut g) = shared.lock()
+                {
+                    g.xwayland_handles.insert(info.handle);
                 }
                 (sink)(PlatformEvent::WindowCreated { info, at: now });
             }

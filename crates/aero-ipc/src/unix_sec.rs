@@ -37,15 +37,15 @@ pub fn is_unix_pid_alive(pid: u32) -> bool {
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
-            if let Some(close_paren) = stat.rfind(')') {
-                let state = stat[close_paren + 1..]
-                    .trim_start()
-                    .chars()
-                    .next()
-                    .unwrap_or('?');
-                return !matches!(state, 'Z' | 'X');
-            }
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(close_paren) = stat.rfind(')')
+        {
+            let state = stat[close_paren + 1..]
+                .trim_start()
+                .chars()
+                .next()
+                .unwrap_or('?');
+            return !matches!(state, 'Z' | 'X');
         }
     }
 
@@ -214,10 +214,10 @@ fn query_peer_uid(_fd: RawFd) -> io::Result<u32> {
 ///
 /// Never uses `/tmp` or macOS `$TMPDIR` (`_CS_DARWIN_USER_TEMP_DIR`).
 pub fn resolve_default_socket_path() -> io::Result<PathBuf> {
-    if let Ok(override_path) = std::env::var("AEROGRID_SOCKET") {
-        if !override_path.is_empty() {
-            return Ok(PathBuf::from(override_path));
-        }
+    if let Ok(override_path) = std::env::var("AEROGRID_SOCKET")
+        && !override_path.is_empty()
+    {
+        return Ok(PathBuf::from(override_path));
     }
 
     #[cfg(target_os = "macos")]
@@ -233,12 +233,12 @@ pub fn resolve_default_socket_path() -> io::Result<PathBuf> {
 #[cfg(not(target_os = "macos"))]
 fn resolve_linux_default_socket_path() -> io::Result<PathBuf> {
     let euid = current_euid();
-    if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
-        if !xdg_runtime.is_empty() {
-            return Ok(PathBuf::from(xdg_runtime)
-                .join("aerogrid")
-                .join("aerogrid.sock"));
-        }
+    if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg_runtime.is_empty()
+    {
+        return Ok(PathBuf::from(xdg_runtime)
+            .join("aerogrid")
+            .join("aerogrid.sock"));
     }
 
     let run_user = PathBuf::from(format!("/run/user/{euid}"));
@@ -454,10 +454,10 @@ impl HardenedSocketDir {
             )
         })?;
 
-        if let Some(grandparent) = dir_path.parent() {
-            if !grandparent.as_os_str().is_empty() {
-                fs::create_dir_all(grandparent)?;
-            }
+        if let Some(grandparent) = dir_path.parent()
+            && !grandparent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(grandparent)?;
         }
         let mut dir_builder = fs::DirBuilder::new();
         dir_builder.mode(0o700);
@@ -695,10 +695,10 @@ impl Drop for HardenedSocketDir {
         // own socket and session token on clean shutdown is best-effort.
         unsafe {
             let _ = libc::unlinkat(self.dir_fd.as_raw_fd(), self.sock_name.as_ptr(), 0);
-            if self.token_created {
-                if let Ok(tok) = CString::new("session.token") {
-                    let _ = libc::unlinkat(self.dir_fd.as_raw_fd(), tok.as_ptr(), 0);
-                }
+            if self.token_created
+                && let Ok(tok) = CString::new("session.token")
+            {
+                let _ = libc::unlinkat(self.dir_fd.as_raw_fd(), tok.as_ptr(), 0);
             }
         }
     }
@@ -807,10 +807,10 @@ pub fn write_private_file_0600_atomic(path: &Path, bytes: &[u8]) -> io::Result<(
         )
     })?;
 
-    if let Some(grandparent) = dir_path.parent() {
-        if !grandparent.as_os_str().is_empty() {
-            fs::create_dir_all(grandparent)?;
-        }
+    if let Some(grandparent) = dir_path.parent()
+        && !grandparent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(grandparent)?;
     }
     let mut dir_builder = fs::DirBuilder::new();
     dir_builder.mode(0o700);

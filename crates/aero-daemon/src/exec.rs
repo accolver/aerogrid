@@ -518,11 +518,11 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut written = String::new();
         while std::time::Instant::now() < deadline {
-            if let Ok(content) = std::fs::read_to_string(&out_file) {
-                if !content.is_empty() {
-                    written = content;
-                    break;
-                }
+            if let Ok(content) = std::fs::read_to_string(&out_file)
+                && !content.is_empty()
+            {
+                written = content;
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

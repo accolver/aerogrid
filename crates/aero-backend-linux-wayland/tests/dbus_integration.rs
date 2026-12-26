@@ -43,8 +43,7 @@ use aero_platform::{
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::Value;
-use zbus::{Proxy, interface};
+use zbus::{Proxy, Variant as Value, interface};
 
 mod support;
 use support::PrivateDbus;
@@ -2711,10 +2710,7 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
     ];
 
     // 0. Assert exact D-Bus wire signature `a(ai)` matching real KDE Plasma 6 `kglobalacceld` (`R1-C1`)!
-    assert_eq!(
-        <KGlobalAccelKeySeqList as zbus::zvariant::Type>::SIGNATURE,
-        "a(ai)"
-    );
+    assert_eq!(<KGlobalAccelKeySeqList as zbus::Type>::SIGNATURE, "a(ai)");
 
     let report = register_mode_shortcuts(&client_conn, service, "main", &bindings, false, false)
         .await
@@ -3064,10 +3060,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     assert_eq!(prop(&root[11], "label"), "Open in Editor");
 
     // `GetGroupProperties` MUST return real item properties (`R1-M6`)!
-    let group_props: Vec<(
-        i32,
-        std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-    )> = menu_proxy
+    let group_props: Vec<(i32, std::collections::HashMap<String, zbus::OwnedVariant>)> = menu_proxy
         .call(
             "GetGroupProperties",
             &(vec![1i32, 6i32, 100], vec!["label".to_owned()]),

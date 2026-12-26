@@ -1,7 +1,7 @@
 //! Private-bus registrar shared by bridge interleaving and integration tests.
 use super::{KGLOBALACCEL_COMPONENT, KGLOBALACCEL_PATH, KGlobalAccelKeySeqList, PrivateDbus};
 use std::sync::{Arc, Mutex};
-use zbus::{interface, object_server::SignalEmitter, zvariant::ObjectPath};
+use zbus::{ObjectPath, interface, object_server::SignalEmitter};
 
 #[derive(Default)]
 pub(super) struct MockKgaState {

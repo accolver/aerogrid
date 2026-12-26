@@ -196,7 +196,7 @@ impl Actor {
                 ..
             } = &queued.origin
             {
-                let expected = if ordinal % 2 == 0 {
+                let expected = if ordinal.is_multiple_of(2) {
                     (2, "alt-2")
                 } else {
                     (1, "alt-1")

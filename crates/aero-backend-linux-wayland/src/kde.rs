@@ -665,12 +665,10 @@ impl KWinBridgeIface {
                     false,
                 )
                 .await
+                    && let Ok(mut map) = action_map.lock()
+                    && kga_gen.load(Ordering::Acquire) == my_gen
                 {
-                    if let Ok(mut map) = action_map.lock() {
-                        if kga_gen.load(Ordering::Acquire) == my_gen {
-                            *map = report.action_to_binding;
-                        }
-                    }
+                    *map = report.action_to_binding;
                 }
             });
         }
@@ -756,12 +754,12 @@ impl KWinBridgeIface {
             }
             // The publication guard also covers sink delivery: a retry cannot
             // acknowledge the original while it is still publishing events.
-            if let Some(last) = g.batch_cursor.sequence() {
-                if batch.batch_seq <= Some(last) {
-                    g.fault(service::BATCH);
-                    return Ok(batch.batch_seq == Some(last)
-                        && matches!(g.batch_cursor, BatchCursor::Accepted(_)));
-                }
+            if let Some(last) = g.batch_cursor.sequence()
+                && batch.batch_seq <= Some(last)
+            {
+                g.fault(service::BATCH);
+                return Ok(batch.batch_seq == Some(last)
+                    && matches!(g.batch_cursor, BatchCursor::Accepted(_)));
             }
             if let Some(seq) = batch.batch_seq {
                 g.batch_cursor = BatchCursor::Accepted(seq);
@@ -788,10 +786,10 @@ impl KWinBridgeIface {
                 if kga_gen.load(Ordering::Acquire) != my_gen {
                     return;
                 }
-                if let Ok(mut map) = action_map.lock() {
-                    if kga_gen.load(Ordering::Acquire) == my_gen {
-                        map.clear();
-                    }
+                if let Ok(mut map) = action_map.lock()
+                    && kga_gen.load(Ordering::Acquire) == my_gen
+                {
+                    map.clear();
                 }
                 let _ = cleanup_aerogrid_shortcuts(&conn, &service).await;
             });
@@ -1153,10 +1151,10 @@ impl KdeBackend {
             let effects_slot = Arc::clone(&suppressed_kwin_effects);
             tasks.push(tokio::spawn(async move {
                 let unloaded = suppress_kwin_minimize_effects(&conn, &kwin_bus).await;
-                if !unloaded.is_empty() {
-                    if let Ok(mut guard) = effects_slot.lock() {
-                        *guard = unloaded;
-                    }
+                if !unloaded.is_empty()
+                    && let Ok(mut guard) = effects_slot.lock()
+                {
+                    *guard = unloaded;
                 }
             }));
         }
@@ -1254,20 +1252,20 @@ impl PlatformBackend for KdeBackend {
                     missing.push((op.handle, op.tx_gen));
                 }
             }
-            if let Some(w) = g.witness.as_ref().filter(|_| observation.is_some()) {
-                if !missing.is_empty() || !wire_ops.is_empty() {
-                    w.translated(
-                        &g,
-                        plan_id,
-                        wire_ops.iter().map(|op| op.internal_id.as_str()),
-                        (
-                            wire_ops.len(),
-                            wire_ops.iter().filter(|op| op.unhide).count(),
-                            0,
-                        ),
-                        !missing.is_empty(),
-                    );
-                }
+            if let Some(w) = g.witness.as_ref().filter(|_| observation.is_some())
+                && (!missing.is_empty() || !wire_ops.is_empty())
+            {
+                w.translated(
+                    &g,
+                    plan_id,
+                    wire_ops.iter().map(|op| op.internal_id.as_str()),
+                    (
+                        wire_ops.len(),
+                        wire_ops.iter().filter(|op| op.unhide).count(),
+                        0,
+                    ),
+                    !missing.is_empty(),
+                );
             }
             if !wire_ops.is_empty() {
                 g.push_command(KWinCommand::ShowAndMove { ops: wire_ops });
@@ -1337,10 +1335,10 @@ impl PlatformBackend for KdeBackend {
                     focus: wire_focus,
                 });
             }
-            if let Some(trace) = &g.wal_trace {
-                if translated != 0 || !missing.is_empty() {
-                    trace.dispatch(&g, plan_id, &hides, translated);
-                }
+            if let Some(trace) = &g.wal_trace
+                && (translated != 0 || !missing.is_empty())
+            {
+                trace.dispatch(&g, plan_id, &hides, translated);
             }
             missing
         };
@@ -1445,10 +1443,10 @@ impl PlatformBackend for KdeBackend {
             .await;
             let payload = match res {
                 Ok(report) => {
-                    if let Ok(mut map) = action_map.lock() {
-                        if kga_gen.load(Ordering::Acquire) == my_gen {
-                            *map = report.action_to_binding;
-                        }
+                    if let Ok(mut map) = action_map.lock()
+                        && kga_gen.load(Ordering::Acquire) == my_gen
+                    {
+                        *map = report.action_to_binding;
                     }
                     Ok(RpcPayload::BindingsApplied {
                         mode: mode_owned,
@@ -1884,10 +1882,10 @@ fn reduce_kwin_event(
                     Some(info)
                 })
                 .collect();
-            if let Some(w) = &g.witness {
-                if let Some(_guard) = w.begin() {
-                    w.snapshot(g, &live_windows);
-                }
+            if let Some(w) = &g.witness
+                && let Some(_guard) = w.begin()
+            {
+                w.snapshot(g, &live_windows);
             }
             out.push(PlatformEvent::KWinFullRefresh {
                 monitors: mon_infos,
@@ -2049,15 +2047,14 @@ fn reduce_kwin_event(
             // registration or snapshot disarms this stream before any replay.
             if let (Some(registration), Some((mode, keymap))) =
                 (g.active_modal_token, &g.cache.active_bindings)
+                && keymap.bindings.iter().any(|b| b.id == binding_id)
             {
-                if keymap.bindings.iter().any(|b| b.id == binding_id) {
-                    out.push(PlatformEvent::KdeModalHotkeyPressed {
-                        binding_id,
-                        registration,
-                        mode: mode.clone(),
-                        at: now,
-                    });
-                }
+                out.push(PlatformEvent::KdeModalHotkeyPressed {
+                    binding_id,
+                    registration,
+                    mode: mode.clone(),
+                    at: now,
+                });
             }
         }
         KWinBridgeEvent::TrayAction { action, .. } => {

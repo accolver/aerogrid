@@ -607,10 +607,10 @@ impl Store {
             return None;
         };
         #[cfg(target_os = "linux")]
-        if let Some(witness) = &self.kwin {
-            if !witness.reserve(index, plan, epoch) {
-                self.mark_invalid();
-            }
+        if let Some(witness) = &self.kwin
+            && !witness.reserve(index, plan, epoch)
+        {
+            self.mark_invalid();
         }
         if slot
             .bind(DispatchIdentity {

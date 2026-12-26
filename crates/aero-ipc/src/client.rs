@@ -58,13 +58,12 @@ fn exchange_request(
             // The daemon can send a denial and close before the pipelined request
             // finishes writing. Only consume an already queued denial. This socket
             // is discarded on either outcome, never retried or used for streaming.
-            if stream.set_nonblocking(true).is_ok() {
-                if let Ok(answer) = read_frame::<_, ServerAnswer>(stream, MAX_RESPONSE_FRAME_BYTES)
-                {
-                    if answer.exit_code == 2 && answer.stderr == crate::TOKEN_DENIED {
-                        return Ok(answer);
-                    }
-                }
+            if stream.set_nonblocking(true).is_ok()
+                && let Ok(answer) = read_frame::<_, ServerAnswer>(stream, MAX_RESPONSE_FRAME_BYTES)
+                && answer.exit_code == 2
+                && answer.stderr == crate::TOKEN_DENIED
+            {
+                return Ok(answer);
             }
             Err(FrameError::Io(err))
         }

@@ -558,18 +558,16 @@ fn inject_xtest_chord(conn: &RustConnection, keymap: &X11Keymap, with_alt: bool,
         0,
         0,
     );
-    if with_alt {
-        if let Some(alt) = alt_kc {
-            let _ = conn.xtest_fake_input(
-                x11rb::protocol::xproto::KEY_RELEASE_EVENT,
-                alt,
-                0,
-                x11rb::NONE,
-                0,
-                0,
-                0,
-            );
-        }
+    if with_alt && let Some(alt) = alt_kc {
+        let _ = conn.xtest_fake_input(
+            x11rb::protocol::xproto::KEY_RELEASE_EVENT,
+            alt,
+            0,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+        );
     }
     let _ = conn.flush();
 }
@@ -719,17 +717,15 @@ async fn verify_synthetic_configure_rejection(conn: &RustConnection, win_a: Wind
     let mut got_synthetic_configure = false;
     let syn_ok = poll_until(Duration::from_secs(2), || {
         while let Ok(Some(ev)) = conn.poll_for_event() {
-            if !ev.server_generated() {
-                if let Event::ConfigureNotify(cn) = ev {
-                    if cn.window == win_a
-                        && cn.x == 0
-                        && cn.y == 32
-                        && cn.width == 960
-                        && cn.height == 1048
-                    {
-                        got_synthetic_configure = true;
-                    }
-                }
+            if !ev.server_generated()
+                && let Event::ConfigureNotify(cn) = ev
+                && cn.window == win_a
+                && cn.x == 0
+                && cn.y == 32
+                && cn.width == 960
+                && cn.height == 1048
+            {
+                got_synthetic_configure = true;
             }
         }
         got_synthetic_configure
@@ -955,16 +951,16 @@ fn churn_completion(pid: u32) -> impl FnMut(u64) -> bool {
     move |turn| {
         let elapsed = started.elapsed();
         let done = turn >= 32 && duration.is_none_or(|limit| elapsed >= limit);
-        if let Some(initial) = baseline {
-            if done || elapsed >= next_sample {
-                let current = soak_sample(pid);
-                peak = std::array::from_fn(|i| peak[i].max(current[i]));
-                let delta: [i64; 3] = std::array::from_fn(|i| current[i] - initial[i]);
-                eprintln!(
-                    "X11 {elapsed:?} switches={turn} [private_KiB, fds, tasks] initial={initial:?} current={current:?} peak={peak:?} delta={delta:?}"
-                );
-                next_sample = elapsed + Duration::from_secs(60);
-            }
+        if let Some(initial) = baseline
+            && (done || elapsed >= next_sample)
+        {
+            let current = soak_sample(pid);
+            peak = std::array::from_fn(|i| peak[i].max(current[i]));
+            let delta: [i64; 3] = std::array::from_fn(|i| current[i] - initial[i]);
+            eprintln!(
+                "X11 {elapsed:?} switches={turn} [private_KiB, fds, tasks] initial={initial:?} current={current:?} peak={peak:?} delta={delta:?}"
+            );
+            next_sample = elapsed + Duration::from_secs(60);
         }
         done
     }
@@ -2049,7 +2045,7 @@ async fn l5_x11_workspace_churn_then_watchdog_restores_only_hidden_tiles() {
     let mut turn = 0_u64;
     // Phase 1 can include both workspaces. Wait for the exact post-prune set.
     loop {
-        let show_tiles = turn % 2 == 0;
+        let show_tiles = turn.is_multiple_of(2);
         let workspace = if show_tiles { "1" } else { "2" };
         let hidden = if show_tiles {
             std::slice::from_ref(&control)
@@ -2480,12 +2476,13 @@ async fn l5_x11_click_focus_floating_toggle_late_dock_gtk_fullscreen_ffm_and_dup
     assert!(
         poll_until(Duration::from_secs(2), || {
             while let Ok(Some(ev)) = conn.poll_for_event() {
-                if !ev.server_generated() {
-                    if let Event::ConfigureNotify(cn) = ev {
-                        if cn.window == win_a && cn.x == 960 && cn.y == 40 {
-                            return true;
-                        }
-                    }
+                if !ev.server_generated()
+                    && let Event::ConfigureNotify(cn) = ev
+                    && cn.window == win_a
+                    && cn.x == 960
+                    && cn.y == 40
+                {
+                    return true;
                 }
             }
             false
@@ -3051,13 +3048,12 @@ async fn l5_x11_ewmh_desktops_workarea_pagers_fullscreen_and_minimize_lifecycle(
     assert!(
         poll_until(Duration::from_secs(2), || {
             while let Ok(Some(ev)) = conn.poll_for_event() {
-                if let Event::ClientMessage(cm) = ev {
-                    if cm.window == win_b
-                        && cm.type_ == atoms.WM_PROTOCOLS
-                        && cm.data.as_data32()[0] == atoms.WM_DELETE_WINDOW
-                    {
-                        return true;
-                    }
+                if let Event::ClientMessage(cm) = ev
+                    && cm.window == win_b
+                    && cm.type_ == atoms.WM_PROTOCOLS
+                    && cm.data.as_data32()[0] == atoms.WM_DELETE_WINDOW
+                {
+                    return true;
                 }
             }
             false

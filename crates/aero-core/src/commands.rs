@@ -1152,8 +1152,8 @@ impl WorldState {
                     return Err(CommandError::UnsupportedForPlacement);
                 };
                 let ws = match subject {
-                    LayoutSubject::TilingContainer { ws, .. } => ws,
-                    LayoutSubject::Floating { ws, .. } => ws,
+                    LayoutSubject::TilingContainer { ws, .. }
+                    | LayoutSubject::Floating { ws, .. } => ws,
                 };
                 self.reset_closed_windows_cache();
                 self.clear_last_closed_origin();

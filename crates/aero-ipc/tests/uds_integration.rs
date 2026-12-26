@@ -461,10 +461,10 @@ async fn subscribe_jsonl_streams_initial_snapshot_and_live_events_over_uds() {
         );
         let _ = client.subscribe(&req, |line| {
             lines.push(line.to_owned());
-            if lines.len() == 1 {
-                if let Some(tx) = ready_tx.take() {
-                    let _ = tx.send(());
-                }
+            if lines.len() == 1
+                && let Some(tx) = ready_tx.take()
+            {
+                let _ = tx.send(());
             }
             if lines.len() >= 4 {
                 return Err(std::io::Error::new(

@@ -7775,10 +7775,10 @@ mod gnome_probe_backpressure {
             h.run_disable_queue().await;
         }
         let shows = loop {
-            if let Command::ShowAndMove { ops } = command(&mut reader).await? {
-                if ops.iter().any(|op| op.unhide) {
-                    break ops;
-                }
+            if let Command::ShowAndMove { ops } = command(&mut reader).await?
+                && ops.iter().any(|op| op.unhide)
+            {
+                break ops;
             }
         };
         assert_eq!(shows.len(), 2);
@@ -7812,10 +7812,10 @@ mod gnome_probe_backpressure {
         } else {
             assert_eq!(outcomes, []);
             loop {
-                if let Command::HideAndFocus { hides, .. } = command(&mut reader).await? {
-                    if hides.len() == 2 {
-                        break;
-                    }
+                if let Command::HideAndFocus { hides, .. } = command(&mut reader).await?
+                    && hides.len() == 2
+                {
+                    break;
                 }
             }
         }
@@ -11779,10 +11779,10 @@ alt-r = 'exec-and-forget printf pwn > "$RO_OUT"'
     let wait_for_file = |path: std::path::PathBuf| async move {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if !content.is_empty() {
-                    return content;
-                }
+            if let Ok(content) = std::fs::read_to_string(&path)
+                && !content.is_empty()
+            {
+                return content;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

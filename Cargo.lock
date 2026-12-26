@@ -71,8 +71,6 @@ dependencies = [
  "aero-classify",
  "aero-platform",
  "getrandom 0.4.4",
- "smallvec",
- "thiserror",
  "windows-sys 0.61.2",
 ]
 

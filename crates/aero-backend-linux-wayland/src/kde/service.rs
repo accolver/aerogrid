@@ -168,12 +168,11 @@ impl KdeServiceWitness {
     pub fn consume_ingress(&self, binding_id: u32, at: SimInstant) -> Option<u64> {
         let _guard = self.begin()?;
         let i = self.consumed.fetch_add(1, Ordering::AcqRel);
-        if let Some(&(binding, time, generation)) = self.ingress.get(i).and_then(OnceLock::get) {
-            if (binding, time) == (binding_id, at)
-                && generation == self.snapshots.load(Ordering::Acquire)
-            {
-                return Some(generation);
-            }
+        if let Some(&(binding, time, generation)) = self.ingress.get(i).and_then(OnceLock::get)
+            && (binding, time) == (binding_id, at)
+            && generation == self.snapshots.load(Ordering::Acquire)
+        {
+            return Some(generation);
         }
         self.fault(INGRESS);
         None

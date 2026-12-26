@@ -19,8 +19,9 @@ use zbus::fdo::{self, DBusProxy};
 use zbus::message::Header;
 use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
-use zbus::{Connection, Proxy, interface};
+use zbus::{
+    Connection, ObjectPath, OwnedVariant as OwnedValue, Proxy, Variant as Value, interface,
+};
 
 use aero_platform::backend::TrayApp;
 use aero_platform::{PlatformEvent, SimInstant, TrayAction, TrayMenuState};
@@ -641,19 +642,18 @@ fn build_menu_entries(guard: &SharedTrayData) -> Menu {
     let interactive = guard.state.enabled && !guard.state.read_only;
 
     // 1. Prominent top escape hatch when in a non-main binding mode (mirrors macOS tray).
-    if guard.state.enabled {
-        if let Some(mode) = guard.state.active_mode.as_deref() {
-            if mode != "main" {
-                items.push((
-                    MENU_ID_EXIT_MODE,
-                    make_menu_item_props(
-                        &format!("Exit '{mode}' mode -> main"),
-                        !guard.state.read_only,
-                    ),
-                ));
-                items.push((MENU_ID_SEP_MODE, make_separator_props()));
-            }
-        }
+    if guard.state.enabled
+        && let Some(mode) = guard.state.active_mode.as_deref()
+        && mode != "main"
+    {
+        items.push((
+            MENU_ID_EXIT_MODE,
+            make_menu_item_props(
+                &format!("Exit '{mode}' mode -> main"),
+                !guard.state.read_only,
+            ),
+        ));
+        items.push((MENU_ID_SEP_MODE, make_separator_props()));
     }
 
     // 2. Active health warnings (read-only informational rows).

@@ -82,7 +82,10 @@ async fn owner(path: &Path, cross_uid: bool) -> io::Result<()> {
     let mut config = IpcServerConfig::new(path.into(), "fixture");
     config.require_session_token = true;
     let state = Arc::new(ServerShared {
-        config,
+        io_timeout: config.io_timeout,
+        require_session_token: config.require_session_token,
+        read_only: config.read_only,
+        server_version_and_hash: config.server_version_and_hash,
         session_token: Some("fixture-only".into()),
         hub: SubscriberHub::new(),
         rpc_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_RPCS)),

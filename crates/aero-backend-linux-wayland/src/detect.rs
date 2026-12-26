@@ -43,15 +43,15 @@ pub async fn detect_wayland_compositor_on_conn(
     kde_bus_name: &str,
 ) -> Option<WaylandBackendKind> {
     let proxy = DBusProxy::new(conn).await.ok()?;
-    if let Ok(gnome_name) = BusName::try_from(gnome_bus_name) {
-        if proxy.name_has_owner(gnome_name).await.unwrap_or(false) {
-            return Some(WaylandBackendKind::Gnome);
-        }
+    if let Ok(gnome_name) = BusName::try_from(gnome_bus_name)
+        && proxy.name_has_owner(gnome_name).await.unwrap_or(false)
+    {
+        return Some(WaylandBackendKind::Gnome);
     }
-    if let Ok(kde_name) = BusName::try_from(kde_bus_name) {
-        if proxy.name_has_owner(kde_name).await.unwrap_or(false) {
-            return Some(WaylandBackendKind::Kde);
-        }
+    if let Ok(kde_name) = BusName::try_from(kde_bus_name)
+        && proxy.name_has_owner(kde_name).await.unwrap_or(false)
+    {
+        return Some(WaylandBackendKind::Kde);
     }
     None
 }

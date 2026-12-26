@@ -330,11 +330,10 @@ impl IpcServiceHandler for DaemonHandle {
     ) -> Pin<Box<dyn Future<Output = ServerAnswer> + Send + 'a>> {
         Box::pin(async move {
             #[cfg(target_os = "linux")]
-            if let Some(debug) = &self.kwin_debug {
-                if bare_kwin_debug(&request) {
-                    return debug
-                        .answer(read_only, self.tx.is_closed() || *self.shutdown_tx.borrow());
-                }
+            if let Some(debug) = &self.kwin_debug
+                && bare_kwin_debug(&request)
+            {
+                return debug.answer(read_only, self.tx.is_closed() || *self.shutdown_tx.borrow());
             }
             let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
             let (reply_tx, reply_rx) = oneshot::channel();

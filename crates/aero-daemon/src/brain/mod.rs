@@ -1709,14 +1709,15 @@ impl DaemonBrain {
 
         // Direct, non-runtime callers use the same opt-in and targeting rules.
         #[cfg(target_os = "linux")]
-        if self.async_kde() && runtime::bare_kwin_debug(&request) {
-            if let Some(snapshot) = self.coordinator.kwin_wal_timings() {
-                self.push_ipc_reply(
-                    request_id,
-                    ServerAnswer::ok(snapshot, &self.server_version_and_hash),
-                );
-                return;
-            }
+        if self.async_kde()
+            && runtime::bare_kwin_debug(&request)
+            && let Some(snapshot) = self.coordinator.kwin_wal_timings()
+        {
+            self.push_ipc_reply(
+                request_id,
+                ServerAnswer::ok(snapshot, &self.server_version_and_hash),
+            );
+            return;
         }
         let anchor_window = request.window_id.into_option().map(WindowId);
         let anchor_workspace = match request.workspace.into_option() {

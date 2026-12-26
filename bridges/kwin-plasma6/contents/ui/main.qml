@@ -1475,20 +1475,22 @@ Item {
             const old = win.frameGeometry;
             const frame = Qt.rect(old.x, old.y, old.width, old.height);
             const size = resize ? r : frame;
-            const target = Qt.rect(Math.round(r.x), Math.round(r.y),
-                                   Math.max(1, Math.round(size.width)),
-                                   Math.max(1, Math.round(size.height)));
+            const rawTarget = Qt.rect(Math.round(r.x), Math.round(r.y),
+                                      Math.round(size.width), Math.round(size.height));
+            const target = Qt.rect(rawTarget.x, rawTarget.y,
+                                   Math.max(1, rawTarget.width),
+                                   Math.max(1, rawTarget.height));
             // Settlement compares the original offer, even if a retry lost
             // resize permission and the actuator can only move the window.
             const distance = observed => Math.max(Math.abs(observed.x - target.x),
                 Math.abs(observed.y - target.y),
                 Math.abs(observed.width - Math.max(1, Math.round(r.width))),
                 Math.abs(observed.height - Math.max(1, Math.round(r.height))));
-            const stage = resize && root.crossOutputStage(frame, target);
+            const stage = resize && root.crossOutputStage(frame, rawTarget);
             const pulse = !stage && resize && !saved && op.unhide === false
                 && op.is_floating === false && op.tx_gen > 0
                 && KWin.Workspace.activeWindow && KWin.Workspace.activeWindow !== win
-                && root.damagePulse(frame, target);
+                && root.damagePulse(frame, rawTarget);
             if (!current(previous)) return;
             registration.txGen = op.tx_gen;
             const preliminary = rect => {
@@ -1507,7 +1509,7 @@ Item {
                 for (const rect of [pulse.rect, frame]) {
                     preliminary(rect);
                     if (!current(op.tx_gen) || registration.lastGrab !== grab) return;
-                    const livePulse = root.damagePulse(frame, target);
+                    const livePulse = root.damagePulse(frame, rawTarget);
                     if (!livePulse || livePulse.source !== pulse.source
                             || livePulse.destination !== pulse.destination
                             || livePulse.rect.x !== pulse.rect.x

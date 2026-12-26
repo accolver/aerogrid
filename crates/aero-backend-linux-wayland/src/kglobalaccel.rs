@@ -19,8 +19,7 @@ use futures_lite::StreamExt;
 use tokio::task::JoinHandle;
 use zbus::message::Type as MessageType;
 use zbus::names::BusName;
-use zbus::zvariant::OwnedObjectPath;
-use zbus::{Connection, MatchRule, MessageStream, Proxy};
+use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, Proxy};
 
 use aero_platform::{CompiledBinding, PlatformEvent, SimInstant};
 
@@ -245,16 +244,15 @@ pub(crate) fn spawn_listener(
         let Ok(dbus) = zbus::fdo::DBusProxy::new(&conn).await else {
             return;
         };
-        if let Ok(bus_name) = BusName::try_from(service_name.as_str()) {
-            if let Ok(rule) = MatchRule::builder()
+        if let Ok(bus_name) = BusName::try_from(service_name.as_str())
+            && let Ok(rule) = MatchRule::builder()
                 .msg_type(MessageType::Signal)
                 .sender(bus_name)
                 .interface("org.kde.kglobalaccel.Component")
                 .member("globalShortcutPressed")
                 .build()
-            {
-                let _ = dbus.add_match_rule(rule).await;
-            }
+        {
+            let _ = dbus.add_match_rule(rule).await;
         }
         if let Ok(rule) = MatchRule::builder()
             .msg_type(MessageType::Signal)
@@ -292,10 +290,9 @@ pub(crate) fn spawn_listener(
             if iface == Some("org.freedesktop.DBus") && member == Some("NameOwnerChanged") {
                 if let Ok((name, _old, new_owner)) =
                     msg.body().deserialize::<(String, String, String)>()
+                    && name == service_name
                 {
-                    if name == service_name {
-                        expected_owner = (!new_owner.is_empty()).then_some(new_owner);
-                    }
+                    expected_owner = (!new_owner.is_empty()).then_some(new_owner);
                 }
                 continue;
             }
@@ -307,10 +304,10 @@ pub(crate) fn spawn_listener(
             }
             // Enforce live bus-owner authentication (`R1-H2`)!
             let sender = hdr.sender().map(zbus::names::UniqueName::as_str);
-            if expected_owner.is_none() {
-                if let Ok(bn) = BusName::try_from(service_name.as_str()) {
-                    expected_owner = dbus.get_name_owner(bn).await.ok().map(|o| o.to_string());
-                }
+            if expected_owner.is_none()
+                && let Ok(bn) = BusName::try_from(service_name.as_str())
+            {
+                expected_owner = dbus.get_name_owner(bn).await.ok().map(|o| o.to_string());
             }
             if sender.is_none() || sender != expected_owner.as_deref() {
                 continue;

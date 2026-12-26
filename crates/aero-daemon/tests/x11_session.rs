@@ -16,7 +16,7 @@ use tokio::time::{sleep, timeout};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, MapState, WindowClass};
 use x11rb::rust_connection::RustConnection;
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::{OwnedObjectPath, Variant as Value};
 
 const LIMIT: Duration = Duration::from_secs(5);
 const LOGIN: &str = "org.freedesktop.login1";

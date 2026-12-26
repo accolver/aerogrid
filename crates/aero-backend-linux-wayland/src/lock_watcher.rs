@@ -19,8 +19,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use futures_lite::StreamExt;
 use tokio::task::JoinHandle;
 use zbus::message::Type as MessageType;
-use zbus::zvariant::OwnedObjectPath;
-use zbus::{Connection, MatchRule, Message, MessageStream};
+use zbus::{Connection, MatchRule, Message, MessageStream, OwnedObjectPath};
 
 use aero_platform::{PlatformEvent, SimInstant};
 
@@ -131,17 +130,17 @@ pub async fn watch_x11_session(emitter: LockStateEmitter) {
     let session = emitter.clone();
     tokio::join!(
         async move {
-            if let Ok(address) = zbus::Address::session() {
-                if let Some(conn) = optional_bus(address).await {
-                    let _ = watch_session_screensaver(conn, session).await;
-                }
+            if let Ok(address) = zbus::Address::session()
+                && let Some(conn) = optional_bus(address).await
+            {
+                let _ = watch_session_screensaver(conn, session).await;
             }
         },
         async move {
-            if let Ok(address) = zbus::Address::system() {
-                if let Some(conn) = optional_bus(address).await {
-                    let _ = watch_login1_system_bus(conn, emitter).await;
-                }
+            if let Ok(address) = zbus::Address::system()
+                && let Some(conn) = optional_bus(address).await
+            {
+                let _ = watch_login1_system_bus(conn, emitter).await;
             }
         }
     );
@@ -165,10 +164,8 @@ pub fn spawn_lock_watchers(
                 let _ = watch_session_screensaver(session_conn, session).await;
             },
             async move {
-                if include_system_bus {
-                    if let Ok(conn) = Connection::system().await {
-                        let _ = watch_login1_system_bus(conn, emitter).await;
-                    }
+                if include_system_bus && let Ok(conn) = Connection::system().await {
+                    let _ = watch_login1_system_bus(conn, emitter).await;
                 }
             }
         );
@@ -220,10 +217,10 @@ pub async fn watch_session_screensaver(
                 Some("org.freedesktop.ScreenSaver") => Some(LockSource::FreedesktopScreenSaver),
                 _ => None,
             };
-            if let Some(src) = source {
-                if let Ok(active) = msg.body().deserialize::<bool>() {
-                    emitter.set_source_locked(src, active);
-                }
+            if let Some(src) = source
+                && let Ok(active) = msg.body().deserialize::<bool>()
+            {
+                emitter.set_source_locked(src, active);
             }
         }
     }
@@ -270,10 +267,10 @@ impl SessionPath {
 
     async fn next(&mut self, stream: &mut MessageStream) -> Option<zbus::Result<Message>> {
         if let Self::Pending { deadline, .. } = self {
-            if tokio::time::Instant::now() < *deadline {
-                if let Ok(msg) = tokio::time::timeout_at(*deadline, stream.next()).await {
-                    return msg;
-                }
+            if tokio::time::Instant::now() < *deadline
+                && let Ok(msg) = tokio::time::timeout_at(*deadline, stream.next()).await
+            {
+                return msg;
             }
             *self = Self::Unknown;
         }
@@ -290,11 +287,10 @@ impl SessionPath {
                     && (hints.len() < MAX_HINT_PATHS || hints.contains_key(path)) => {}
             _ => return,
         }
-        let Ok((iface, changed, _)) = msg.body().deserialize::<(
-            String,
-            HashMap<String, zbus::zvariant::OwnedValue>,
-            Vec<String>,
-        )>() else {
+        let Ok((iface, changed, _)) =
+            msg.body()
+                .deserialize::<(String, HashMap<String, zbus::OwnedVariant>, Vec<String>)>()
+        else {
             return;
         };
         if iface != LOGIN1_SESSION {
@@ -336,16 +332,15 @@ impl SessionPath {
         }
         if tokio::time::Instant::now() < *deadline
             && msg.message_type() == MessageType::MethodReturn
+            && let Ok(path) = msg.body().deserialize::<OwnedObjectPath>()
         {
-            if let Ok(path) = msg.body().deserialize::<OwnedObjectPath>() {
-                if let Some(edges) = hints.remove(path.as_str()) {
-                    for active in edges.into_iter().flatten() {
-                        emitter.set_source_locked(LockSource::Login1LockedHint, active);
-                    }
+            if let Some(edges) = hints.remove(path.as_str()) {
+                for active in edges.into_iter().flatten() {
+                    emitter.set_source_locked(LockSource::Login1LockedHint, active);
                 }
-                *self = Self::Known(path);
-                return;
             }
+            *self = Self::Known(path);
+            return;
         }
         *self = Self::Unknown;
     }

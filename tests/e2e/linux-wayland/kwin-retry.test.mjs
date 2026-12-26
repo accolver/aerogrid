@@ -1680,9 +1680,9 @@ test('KWin staging eligibility disqualifies same output, unchanged size or posit
         ['negative height F', {x: 8, y: 8, width: 628, height: -10}, T_RED],
         ['NaN coordinate F', {x: Number.NaN, y: 8, width: 628, height: 784}, T_RED],
         ['Infinity coordinate F', {x: Number.POSITIVE_INFINITY, y: 8, width: 628, height: 784}, T_RED],
-        ['zero width T', F_RED, {x: 1288, y: 8, width: 0, height: 384}],
+        ['zero width T', F_RED, {x: 1288, y: 8, width: 0, height: 384}, {x: 1288, y: 8, width: 1, height: 384}],
     ];
-    for (const [label, start, target] of ordinaryCases) {
+    for (const [label, start, target, expectedWrite = target] of ordinaryCases) {
         const screens = label === 'unchanged position across outputs'
             ? [
                 {name: 'DP-1', geometry: {x: 0, y: 0, width: 1280, height: 800}, devicePixelRatio: 1},
@@ -1692,7 +1692,7 @@ test('KWin staging eligibility disqualifies same output, unchanged size or posit
         const fx = stagingFixture(screens);
         const a = fx.managed('a', start);
         fx.move([{internal_id: 'a', tx_gen: 2, target_rect: target}]);
-        assert.deepEqual(a.writes, [target], label);
+        assert.deepEqual(a.writes, [expectedWrite], label);
         assert.equal(fx.applied('a').length, 1, label);
     }
     // Post-unmaximize F disqualifies staging when unmaximize already matches target size or output.
@@ -1971,6 +1971,13 @@ test('KWin damage pulse requires a visible unfocused tiled move on adjacent inte
         if (fault === 'fraction') fx.win.setFrame({...fx.start, x: 644.5});
         fx.move({is_floating: fault === 'floating', unhide: fault === 'unhide'});
         assert.deepEqual(fx.win.writes, [fx.target], fault);
+    }
+    // Thin unfocused window (width >= 128, height <= 19) with collapsed target height 0 must not pulse.
+    {
+        const fx = pulseFixture(0);
+        fx.win.setFrame({x: 644, y: 8, width: 628, height: 18});
+        fx.move({target_rect: {x: 1288, y: 8, width: 628, height: 0}});
+        assert.deepEqual(fx.win.writes, [{x: 1288, y: 8, width: 628, height: 1}], 'zeroHeightTarget');
     }
 });
 

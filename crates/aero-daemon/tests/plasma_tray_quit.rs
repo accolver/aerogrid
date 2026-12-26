@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
-use zbus::{Proxy, zvariant::Value};
+use zbus::{Proxy, Variant as Value};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -81,10 +81,7 @@ async fn check_read_only(panel: &zbus::Connection, menu: &Proxy<'_>) -> Result<(
                 if matches!(err.as_ref(), zbus::fdo::Error::AccessDenied(..))
         ));
     }
-    let props: Vec<(
-        i32,
-        std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-    )> = menu
+    let props: Vec<(i32, std::collections::HashMap<String, zbus::OwnedVariant>)> = menu
         .call(
             "GetGroupProperties",
             &(vec![2i32, 3, 4, 5, 14, 15], vec!["enabled"]),
