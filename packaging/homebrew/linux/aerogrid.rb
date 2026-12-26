@@ -15,6 +15,8 @@ class Aerogrid < Formula
     bin.install "target/release/aerogrid-daemon"
     bin.install "target/release/aerogrid"
 
+    (share/"icons/hicolor/scalable/apps").install "docs/assets/aerogrid.svg"
+
     service_template = (buildpath/"packaging/linux/aerogrid-user.service.in").read
     (share/"systemd/user").mkpath
     (share/"systemd/user/aerogrid.service").write(

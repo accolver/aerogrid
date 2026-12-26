@@ -39,6 +39,7 @@ package() {
     install -Dm755 target/release/aerogrid "${pkgdir}/usr/bin/aerogrid"
     install -Dm755 target/release/aerogrid-daemon "${pkgdir}/usr/bin/aerogrid-daemon"
     install -Dm644 packaging/linux/aerogrid.desktop "${pkgdir}/usr/share/xsessions/aerogrid.desktop"
+    install -Dm644 docs/assets/aerogrid.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/aerogrid.svg"
     install -Dm644 packaging/linux/aerogrid.service "${pkgdir}/usr/lib/systemd/user/aerogrid.service"
 
     # GNOME Shell 46-51 Wayland bridge

@@ -3,6 +3,7 @@
   "KPlugin": {
     "Id": "aerogrid",
     "Name": "AeroGrid Bridge",
+    "Icon": "aerogrid",
     "Description": "Thin KWin Plasma 6 bridge for the AeroGrid tiling window manager (aerogrid-daemon).",
     "Version": "0.3.1",
     "License": "MIT OR Apache-2.0",

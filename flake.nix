@@ -26,6 +26,7 @@
 
           postInstall = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
             install -Dm644 packaging/linux/aerogrid.desktop $out/share/xsessions/aerogrid.desktop
+            install -Dm644 docs/assets/aerogrid.svg $out/share/icons/hicolor/scalable/apps/aerogrid.svg
             substituteInPlace $out/share/xsessions/aerogrid.desktop \
               --replace-fail "Exec=aerogrid-daemon" "Exec=$out/bin/aerogrid-daemon" \
               --replace-fail "TryExec=aerogrid-daemon" "TryExec=$out/bin/aerogrid-daemon"

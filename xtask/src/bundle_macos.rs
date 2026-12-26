@@ -4,7 +4,7 @@
 //!
 //! Pipeline order (`TDD.md §10.2, §11`, `AGENTS.md §4`, Review #1 `C7`):
 //! 1. Optional universal binary merge via `/usr/bin/lipo -create` + `-info` (STRICTLY BEFORE signing)
-//! 2. Stage `AeroGrid.app` (`Contents/Info.plist`, `AeroGridDaemon`, `aerogrid-watchdog`, `aerogrid`)
+//! 2. Stage `AeroGrid.app` (`Contents/Info.plist`, `Contents/Resources/AppIcon.icns`, `AeroGridDaemon`, `aerogrid-watchdog`, `aerogrid`)
 //! 3. Audit Mach-O linkage via `/usr/bin/otool -L` (zero `ScreenCaptureKit`/`HIToolbox` on daemon;
 //!    zero of 10 GUI/AX/Audio/IOKit/SM frameworks on `aerogrid-watchdog` & `aerogrid`)
 //! 4. Sign strictly **inside-out** (`aerogrid-watchdog` -> `aerogrid` -> `AeroGrid.app`) via
@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 
 use crate::sha256::sha256_file_hex;
 use crate::{load_cargo_metadata, run_cmd, run_cmd_capture};
+
+/// Embedded multi-resolution macOS Retina icon (`packaging/macos/AppIcon.icns`).
+const MACOS_APP_ICON_ICNS: &[u8] = include_bytes!("../../packaging/macos/AppIcon.icns");
 
 /// macOS binary role audited by [`audit_otool_linkage`].
 #[cfg(any(target_os = "macos", test))]
@@ -807,6 +810,8 @@ pub fn render_info_plist(version: &str, release: bool) -> String {
     <string>AeroGrid</string>
     <key>CFBundleExecutable</key>
     <string>AeroGridDaemon</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>{bundle_id}</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -906,6 +911,7 @@ pub fn stage_macos_app_bundle(
     let bundle_path = out_dir.join("AeroGrid.app");
     let contents_dir = bundle_path.join("Contents");
     let macos_dir = contents_dir.join("MacOS");
+    let resources_dir = contents_dir.join("Resources");
 
     if bundle_path.exists() {
         fs::remove_dir_all(&bundle_path).map_err(|err| {
@@ -921,10 +927,20 @@ pub fn stage_macos_app_bundle(
             macos_dir.display()
         )
     })?;
+    fs::create_dir_all(&resources_dir).map_err(|err| {
+        format!(
+            "failed to create bundle resources directory '{}': {err}",
+            resources_dir.display()
+        )
+    })?;
 
     let plist_path = contents_dir.join("Info.plist");
     fs::write(&plist_path, render_info_plist(version, release))
         .map_err(|err| format!("failed to write '{}': {err}", plist_path.display()))?;
+
+    let icon_path = resources_dir.join("AppIcon.icns");
+    fs::write(&icon_path, MACOS_APP_ICON_ICNS)
+        .map_err(|err| format!("failed to write '{}': {err}", icon_path.display()))?;
 
     let copies = [
         ("aerogrid-daemon", "AeroGridDaemon"),
@@ -1193,16 +1209,67 @@ AeroGridDaemon (architecture x86_64):
         assert!(bundle.join("Contents/MacOS/AeroGridDaemon").is_file());
         assert!(bundle.join("Contents/MacOS/aerogrid-watchdog").is_file());
         assert!(bundle.join("Contents/MacOS/aerogrid").is_file());
+        let icon_path = bundle.join("Contents/Resources/AppIcon.icns");
+        assert!(icon_path.is_file());
+        let icns = fs::read(&icon_path).unwrap_or_default();
+        assert!(icns.len() > 16);
+        assert_eq!(&icns[0..4], b"icns");
+        let declared_len = u32::from_be_bytes([icns[4], icns[5], icns[6], icns[7]]) as usize;
+        assert_eq!(declared_len, icns.len());
+        let mut pos = 8usize;
+        let mut seen_tags: Vec<([u8; 4], u32, u32)> = Vec::new();
+        while pos + 8 <= icns.len() {
+            let tag = [icns[pos], icns[pos + 1], icns[pos + 2], icns[pos + 3]];
+            let chunk_len =
+                u32::from_be_bytes([icns[pos + 4], icns[pos + 5], icns[pos + 6], icns[pos + 7]])
+                    as usize;
+            assert!(chunk_len >= 32 && pos + chunk_len <= icns.len());
+            let png = &icns[pos + 8..pos + chunk_len];
+            assert_eq!(
+                &png[0..8],
+                b"\x89PNG\r\n\x1a\n",
+                "chunk {tag:?} must contain PNG payload"
+            );
+            let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+            let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+            seen_tags.push((tag, width, height));
+            pos += chunk_len;
+        }
+        assert_eq!(pos, icns.len());
+        let expected_chunks: [([u8; 4], u32); 11] = [
+            (*b"icp4", 16),
+            (*b"icp5", 32),
+            (*b"ic11", 32),
+            (*b"icp6", 64),
+            (*b"ic12", 64),
+            (*b"ic07", 128),
+            (*b"ic13", 256),
+            (*b"ic08", 256),
+            (*b"ic14", 512),
+            (*b"ic09", 512),
+            (*b"ic10", 1024),
+        ];
+        for (req_tag, req_dim) in expected_chunks {
+            assert!(
+                seen_tags
+                    .iter()
+                    .any(|&(tag, w, h)| tag == req_tag && w == req_dim && h == req_dim),
+                "missing or mismatched ICNS chunk {:?} ({req_dim}x{req_dim}): {seen_tags:?}",
+                std::str::from_utf8(&req_tag).unwrap_or("?")
+            );
+        }
 
         let plist = fs::read_to_string(bundle.join("Contents/Info.plist"));
         assert!(plist.is_ok());
         let plist = plist.unwrap_or_default();
         assert!(plist.contains("<string>AeroGridDaemon</string>"));
+        assert!(plist.contains("<key>CFBundleIconFile</key>\n    <string>AppIcon</string>"));
         assert!(plist.contains("<string>io.aerogrid.daemon.debug</string>"));
         assert!(plist.contains("<key>LSUIElement</key>\n    <true/>"));
 
         let rel_plist = render_info_plist("0.3.0", true);
         assert!(rel_plist.contains("<string>io.aerogrid.daemon</string>"));
+        assert!(rel_plist.contains("<key>CFBundleIconFile</key>\n    <string>AppIcon</string>"));
     }
 
     #[test]

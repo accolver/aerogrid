@@ -6,8 +6,8 @@
 package-related PR paths or manual dispatch. Each amd64 job vendors the locked
 checkout as `builder`, then starts a fresh offline container to run
 `dpkg-buildpackage -b`, `rpmbuild -bb` or `makepkg`. It extracts the resulting
-package and checks ten paths, modes, both binary identities and versions,
-ELF dependencies and eight static assets against source. Debian also checks
+package and checks eleven paths, modes, both binary identities and versions,
+ELF dependencies and nine static assets against source. Debian also checks
 the generated `postinst` for opt-in service activation without executing it.
 Manual dispatch retains each inspected package and its SHA-256 for seven
 days as a workflow artifact. PR jobs do not upload packages. Neither path

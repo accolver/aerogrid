@@ -10,6 +10,7 @@ Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
 BuildRequires:  cargo >= 1.89
 BuildRequires:  rust >= 1.89
 BuildRequires:  systemd-rpm-macros
+Requires:       hicolor-icon-theme
 Recommends:     wireplumber
 Suggests:       zenity, gnome-terminal, kdialog, konsole
 
@@ -29,6 +30,7 @@ cargo build --locked --release --bin aerogrid --bin aerogrid-daemon
 install -Dm755 target/release/aerogrid %{buildroot}%{_bindir}/aerogrid
 install -Dm755 target/release/aerogrid-daemon %{buildroot}%{_bindir}/aerogrid-daemon
 install -Dm644 packaging/linux/aerogrid.desktop %{buildroot}%{_datadir}/xsessions/aerogrid.desktop
+install -Dm644 docs/assets/aerogrid.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/aerogrid.svg
 install -Dm644 packaging/linux/aerogrid.service %{buildroot}%{_userunitdir}/aerogrid.service
 
 install -Dm644 bridges/gnome-shell/metadata.json %{buildroot}%{_datadir}/gnome-shell/extensions/aerogrid@aerogrid.io/metadata.json
@@ -44,6 +46,7 @@ install -Dm644 bridges/kwin-plasma6/contents/ui/main.qml %{buildroot}%{_datadir}
 %{_bindir}/aerogrid
 %{_bindir}/aerogrid-daemon
 %{_datadir}/xsessions/aerogrid.desktop
+%{_datadir}/icons/hicolor/scalable/apps/aerogrid.svg
 %{_userunitdir}/aerogrid.service
 %{_datadir}/gnome-shell/extensions/aerogrid@aerogrid.io/
 %{_datadir}/kwin/scripts/aerogrid/
