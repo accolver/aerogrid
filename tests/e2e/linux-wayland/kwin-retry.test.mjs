@@ -2828,3 +2828,120 @@ test('a rejected popup acknowledgement or exit requests a snapshot to restore ma
         assert.deepEqual(JSON.parse(pollCall.arguments[0]).windows, []);
     }
 });
+
+test('KWin trackWindow emits WindowFocused after WindowCreated only for live active managed windows', () => {
+    function trackFixture() {
+        const events = [];
+        let monitorRestarts = 0;
+        const workspace = {desktops: ['d0'], activeWindow: null};
+        const root = {
+            trackedWindows: {}, windowSignals: {}, hiddenSavedFlags: {},
+            lifetime: {live: true}, pendingEvents: events, snapshotFloor: 0, latestFocusGen: 0,
+            focusFence: 0, wmActive: true, modalOverlayTitle: '__aerogrid_modal_overlay__',
+        };
+        for (const [, name, body] of qml.matchAll(/^    function (\w+)(\([^\n]*\) \{[\s\S]*?^    \})/gm)) {
+            root[name] = runInNewContext(`(function ${body})`, {
+                root,
+                KWin: {Workspace: workspace},
+                Qt: {callLater() {}, rect: (x, y, width, height) => ({x, y, width, height}),
+                    point: (x, y) => ({x, y})},
+                roundRect: r => root.roundRect(r),
+                modalOverlay: {visible: false},
+                modalFocusTimer: {stop() {}},
+                monitorDebounceTimer: {restart() { monitorRestarts++; }},
+                eventBatchTimer: {start() {}},
+            });
+        }
+        function makeWin(internalId, extra = {}) {
+            const win = {
+                internalId,
+                caption: `Win-${internalId}`,
+                resourceClass: 'test-app',
+                pid: 1234,
+                deleted: false,
+                minimized: false,
+                fullScreen: false,
+                normalWindow: true,
+                moveable: true,
+                resizeable: true,
+                skipPager: false,
+                skipSwitcher: false,
+                skipTaskbar: false,
+                frameGeometry: {x: 10, y: 20, width: 400, height: 300},
+                ...extra,
+            };
+            for (const signal of ['frameGeometryChanged', 'captionChanged', 'fullScreenChanged',
+                'minimizedChanged', 'interactiveMoveResizeStarted', 'interactiveMoveResizeFinished']) {
+                win[signal] = {connect(fn) { this.emit = fn; }, disconnect() { delete this.emit; }};
+            }
+            return win;
+        }
+        return {root, workspace, events, makeWin, monitorRestarts: () => monitorRestarts};
+    }
+
+    // 1. emitCreated = true with workspace.activeWindow === win queues [WindowCreated, WindowFocused].
+    {
+        const {root, workspace, events, makeWin} = trackFixture();
+        const win = makeWin('active-new');
+        workspace.activeWindow = win;
+        root.trackWindow(win, true);
+        assert.deepEqual(events.map(e => e.type), ['WindowCreated', 'WindowFocused']);
+        assert.equal(events[0].window.internal_id, 'active-new');
+        assert.equal(events[1].internal_id, 'active-new');
+    }
+
+    // 2. emitCreated = true with workspace.activeWindow !== win queues [WindowCreated] only.
+    {
+        const {root, workspace, events, makeWin} = trackFixture();
+        const other = makeWin('other');
+        const win = makeWin('inactive-new');
+        workspace.activeWindow = other;
+        root.trackWindow(win, true);
+        assert.deepEqual(events.map(e => e.type), ['WindowCreated']);
+        assert.equal(events[0].window.internal_id, 'inactive-new');
+    }
+
+    // 3. emitCreated = false (startup enumeration) with activeWindow === win queues neither.
+    {
+        const {root, workspace, events, makeWin} = trackFixture();
+        const win = makeWin('startup-active');
+        workspace.activeWindow = win;
+        root.trackWindow(win, false);
+        assert.deepEqual(events, []);
+    }
+
+    // 4. Internal overlay and dock windows never emit WindowFocused even if activeWindow === win.
+    {
+        const {root, workspace, events, makeWin, monitorRestarts} = trackFixture();
+        const internal = makeWin('internal-1', {internalWindow: true});
+        workspace.activeWindow = internal;
+        root.trackWindow(internal, true);
+        assert.deepEqual(events, []);
+
+        const overlay = makeWin('overlay-1', {resourceClass: 'kwin_wayland', popupWindow: true, caption: ''});
+        workspace.activeWindow = overlay;
+        root.trackWindow(overlay, true);
+        assert.deepEqual(events, []);
+
+        const dock = makeWin('dock-1', {dock: true});
+        workspace.activeWindow = dock;
+        root.trackWindow(dock, true);
+        assert.deepEqual(events, []);
+        assert.equal(monitorRestarts(), 1);
+    }
+
+    // 5. Defensive !win.deleted guard suppresses WindowFocused if window vanishes mid-track.
+    {
+        const {root, workspace, events, makeWin} = trackFixture();
+        const win = makeWin('vanished-new');
+        workspace.activeWindow = win;
+        const origSnapshot = root.snapshotWindow;
+        root.snapshotWindow = w => {
+            const snap = origSnapshot(w);
+            w.deleted = true;
+            return snap;
+        };
+        root.trackWindow(win, true);
+        assert.deepEqual(events.map(e => e.type), ['WindowCreated']);
+    }
+});

@@ -442,7 +442,7 @@ EOF
         unset KWIN_COMPOSE
     fi
     if [[ ${AEROGRID_KWIN_OCCUPIED:-0} != 0 ]]; then
-        printf '%s\n' "$kwin_ver" | grep -Eq '^kwin(_wayland)? 6\.3\.6$'
+        printf '%s\n' "$kwin_ver" | grep -Eq '^kwin(_wayland)? 6\.([3-9]|[1-9][0-9])\.[0-9]+$'
     fi
     kwin_wayland --virtual "${outputs_kde[@]}" --width "$width" --height 800 --no-lockscreen --socket aerogrid-test \
         >&3 3>&- 2>&1 &

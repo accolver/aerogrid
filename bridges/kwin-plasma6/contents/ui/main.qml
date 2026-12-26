@@ -785,6 +785,9 @@ Item {
         if (emitCreated) {
             root.pinWindowToDesktop0(win);
             root.queueEvent({ type: "WindowCreated", window: root.snapshotWindow(win) });
+            if (!win.deleted && KWin.Workspace.activeWindow === win) {
+                root.queueEvent({ type: "WindowFocused", internal_id: id });
+            }
         }
     }
 

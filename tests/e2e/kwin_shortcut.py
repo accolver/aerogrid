@@ -60,7 +60,7 @@ def registered(work):
     # Replay publishes the action via doRegister before setShortcutKeys.
     if keys == "(@a(ai) [],)":
         return None
-    combo = 0x04000000 | 0x08000000 | 0x02000000 | ord("9")
+    combo = 0x04000000 | 0x08000000 | ord("(")
     if keys != f"([([{combo}, 0, 0, 0],)],)":
         raise RuntimeError(f"unexpected Ctrl+Alt+Shift+9 registration: {keys}")
     return owner, path, action

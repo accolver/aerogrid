@@ -707,11 +707,24 @@ modal-overlay = true
             data = snapshot()
             if not data or not tiled(data["windows"], data["area"]):
                 return None
-            rows = query("list-windows", "--workspace", "1", "--pid", str(fixture.pid),
-                         "--format", "%{window-id-native}|%{window-title}").splitlines()
-            if len(rows) != 2:
-                return None
-            ids = {label: int(handle) for handle, label in (row.split("|", 1) for row in rows)}
+            if priority:
+                rows = query("list-windows", "--monitor", "all", "--pid", str(fixture.pid),
+                             "--format", "%{window-id-native}|%{window-title}|%{workspace}|%{monitor-name}").splitlines()
+                if len(rows) != 2:
+                    return None
+                parsed = [row.split("|", 3) for row in rows]
+                workspaces = {ws for _, _, ws, _ in parsed}
+                monitors = {mon for _, _, _, mon in parsed}
+                if len(workspaces) != 1 or monitors != {"Virtual-0"}:
+                    return None
+                data["workspace"] = next(iter(workspaces))
+                ids = {label: int(handle) for handle, label, _, _ in parsed}
+            else:
+                rows = query("list-windows", "--workspace", "1", "--pid", str(fixture.pid),
+                             "--format", "%{window-id-native}|%{window-title}").splitlines()
+                if len(rows) != 2:
+                    return None
+                ids = {label: int(handle) for handle, label in (row.split("|", 1) for row in rows)}
             for window in data["windows"]:
                 # KWin's native UUID is mapped to an opaque integer by the backend.
                 window["handle"] = ids.get(window["title"]) if kde else window["id"]

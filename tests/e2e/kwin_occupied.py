@@ -1,4 +1,4 @@
-"""Cross-output moves and occupied 2× removal on the private KWin 6.3.6 runner."""
+"""Cross-output moves and occupied 2× removal on the private KWin 6.3+ runner."""
 
 import json
 import os

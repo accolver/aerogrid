@@ -72,6 +72,7 @@ def verify(work, adopted, query, wait, children, handles):
             if data["seq"] <= seq:
                 return None
             if (data["outputs"] != expected or data["windows"] != before["windows"]
+                    or data["workspace"] != before["workspace"]
                     or not active(data, query, handles)):
                 raise RuntimeError(f"controls changed: {data}")
             monitors = query("list-monitors", "--format", "%{monitor-id}|%{monitor-name}|%{monitor-is-main}")
