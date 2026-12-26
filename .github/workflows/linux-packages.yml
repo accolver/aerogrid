@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/linux-packages.yml'
+      - 'docs/assets/aerogrid.svg'
       - 'packaging/linux/**'
       - 'tests/e2e/linux-package/**'
 permissions: {}

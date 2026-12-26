@@ -1,6 +1,10 @@
-# AeroGrid
+<p align="center">
+  <img src="./docs/assets/aerogrid.svg" alt="AeroGrid logo" width="96" height="96" />
+</p>
 
-**A fast, keyboard-driven tiling window manager for macOS and Linux.**
+<h1 align="center">AeroGrid</h1>
+
+<p align="center"><strong>A fast, keyboard-driven tiling window manager for macOS and Linux.</strong></p>
 
 AeroGrid automatically arranges your windows into clean, non-overlapping tiles and gives you instant virtual workspaces—using the same [AeroSpace](https://github.com/nikitabobko/AeroSpace)-compatible `~/.aerospace.toml` config across macOS, KDE Plasma 6, GNOME, and X11.
 

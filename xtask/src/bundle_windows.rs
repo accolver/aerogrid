@@ -7,7 +7,7 @@
 //!    in `ProgramFiles64Folder` + `EmbedCab="yes"`).
 //! 2. Build `aerogrid-daemon` (with `--features ui_access` when `--ui-access` is set) and
 //!    `aerogrid` (unless `--skip-build`, `--msi-only`, or `--dry-run`).
-//! 3. Generate a 32x32 32bpp RGBA Windows `.ico` file (`aerogrid.ico`) in pure Rust.
+//! 3. Write the multi-resolution Windows `.ico` file (`aerogrid.ico`, rendered from `docs/assets/aerogrid.svg`).
 //! 4. Stage `aerogrid-daemon.exe`, `aerogrid.exe`, `aerogrid.ico`, and the audited manifest into
 //!    a clean staging directory under `<out_dir>`.
 //! 5. If `--sign-thumbprint` or `--sign-pfx` is configured, Authenticode-sign the staged `.exe`
@@ -531,8 +531,11 @@ pub fn sign_artifact_with_signtool(
     }
 }
 
-/// Generates a 32x32 32bpp RGBA Windows `.ico` file (BMP-in-ICO with dark-blue rounded-square
-/// `AeroGrid` badge and crisp white/cyan `"A"` glyph) in pure Rust.
+/// Embedded multi-resolution Windows `.ico` (`packaging/windows/aerogrid.ico`:
+/// 16x16, 32x32, 48x48 32bpp BMP-in-ICO + 256x256 PNG-in-ICO).
+const WINDOWS_APP_ICON_ICO: &[u8] = include_bytes!("../../packaging/windows/aerogrid.ico");
+
+/// Writes the multi-resolution Windows `.ico` file (Rust Ember Bento Master icon) to `path`.
 pub fn write_aerogrid_ico(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -543,147 +546,10 @@ pub fn write_aerogrid_ico(path: &Path) -> Result<(), String> {
         .map_err(|err| format!("failed to write icon '{}': {err}", path.display()))
 }
 
-/// Renders the raw bytes of the 32x32 32bpp BMP-in-ICO `AeroGrid` icon.
+/// Returns the raw bytes of the multi-resolution `AeroGrid` Windows `.ico` icon.
 #[must_use]
 pub fn build_aerogrid_ico_bytes() -> Vec<u8> {
-    const WIDTH: usize = 32;
-    const HEIGHT: usize = 32;
-    const WIDTH_U8: u8 = 32;
-    const HEIGHT_U8: u8 = 32;
-    const WIDTH_I32: i32 = 32;
-    const DOUBLE_HEIGHT_I32: i32 = 64;
-    const DIB_HEADER_SIZE: u32 = 40;
-    const PIXEL_DATA_SIZE: u32 = 32 * 32 * 4;
-    const AND_MASK_SIZE: u32 = 32 * 4;
-    const IMAGE_SIZE: u32 = DIB_HEADER_SIZE + PIXEL_DATA_SIZE + AND_MASK_SIZE;
-    const IMAGE_OFFSET: u32 = 6 + 16;
-
-    let mut out = Vec::with_capacity((IMAGE_OFFSET + IMAGE_SIZE) as usize);
-
-    // ICONDIR (6 bytes)
-    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
-    out.extend_from_slice(&1u16.to_le_bytes()); // type = 1 (ICO)
-    out.extend_from_slice(&1u16.to_le_bytes()); // count = 1
-
-    // ICONDIRENTRY (16 bytes)
-    out.push(WIDTH_U8); // bWidth
-    out.push(HEIGHT_U8); // bHeight
-    out.push(0); // bColorCount
-    out.push(0); // bReserved
-    out.extend_from_slice(&1u16.to_le_bytes()); // wPlanes
-    out.extend_from_slice(&32u16.to_le_bytes()); // wBitCount
-    out.extend_from_slice(&IMAGE_SIZE.to_le_bytes()); // dwBytesInRes
-    out.extend_from_slice(&IMAGE_OFFSET.to_le_bytes()); // dwImageOffset
-
-    // BITMAPINFOHEADER (40 bytes)
-    out.extend_from_slice(&DIB_HEADER_SIZE.to_le_bytes()); // biSize
-    out.extend_from_slice(&WIDTH_I32.to_le_bytes()); // biWidth
-    out.extend_from_slice(&DOUBLE_HEIGHT_I32.to_le_bytes()); // biHeight (XOR + AND)
-    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
-    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
-    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
-    out.extend_from_slice(&(PIXEL_DATA_SIZE + AND_MASK_SIZE).to_le_bytes()); // biSizeImage
-    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
-    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
-    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
-    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
-
-    // Render top-down 32x32 RGBA grid first, then emit bottom-up BGRA + AND mask.
-    let mut grid = [[(0u8, 0u8, 0u8, 0u8); WIDTH]; HEIGHT];
-    for (row_idx, row) in grid.iter_mut().enumerate() {
-        let py = u8::try_from(row_idx).unwrap_or(0);
-        for (col_idx, pixel) in row.iter_mut().enumerate() {
-            let px = u8::try_from(col_idx).unwrap_or(0);
-            *pixel = aerogrid_icon_pixel(px, py);
-        }
-    }
-
-    // XOR bitmap: bottom-up BGRA
-    for row in grid.iter().rev() {
-        for &(red, green, blue, alpha) in row {
-            out.push(blue);
-            out.push(green);
-            out.push(red);
-            out.push(alpha);
-        }
-    }
-
-    // AND mask: bottom-up, 1 bit per pixel (1 = transparent, 0 = opaque), 4 bytes per 32px row
-    for row in grid.iter().rev() {
-        for chunk in row.as_chunks::<8>().0 {
-            let mut mask_byte = 0u8;
-            for (bit, &pixel) in chunk.iter().enumerate() {
-                if pixel.3 == 0 {
-                    mask_byte |= 1u8 << (7 - bit);
-                }
-            }
-            out.push(mask_byte);
-        }
-    }
-
-    out
-}
-
-fn aerogrid_icon_pixel(px: u8, py: u8) -> (u8, u8, u8, u8) {
-    let xi = i32::from(px);
-    let yi = i32::from(py);
-
-    // Rounded square spanning [1..=30] with corner radius 6.
-    if !(1..=30).contains(&xi) || !(1..=30).contains(&yi) {
-        return (0, 0, 0, 0);
-    }
-    let dx = if xi < 7 {
-        7 - xi
-    } else if xi > 24 {
-        xi - 24
-    } else {
-        0
-    };
-    let dy = if yi < 7 {
-        7 - yi
-    } else if yi > 24 {
-        yi - 24
-    } else {
-        0
-    };
-    let dist_sq = dx * dx + dy * dy;
-    if dist_sq > 36 {
-        return (0, 0, 0, 0);
-    }
-
-    // Subtle crisp cyan-blue border along the outer rim of the rounded square.
-    let on_border = xi == 1 || xi == 30 || yi == 1 || yi == 30 || dist_sq >= 27;
-    if on_border {
-        return (56, 189, 248, 255);
-    }
-
-    // Bold geometric "A" glyph centered in the badge.
-    if is_in_letter_a(xi, yi) {
-        return (248, 250, 252, 255);
-    }
-
-    // Deep slate-blue vertical gradient fill (#0F2942 -> #1A3F66).
-    let py_u16 = u16::from(py);
-    let red = u8::try_from(15 + (py_u16 * 11) / 31).unwrap_or(15);
-    let green = u8::try_from(41 + (py_u16 * 22) / 31).unwrap_or(41);
-    let blue = u8::try_from(66 + (py_u16 * 36) / 31).unwrap_or(66);
-    (red, green, blue, 255)
-}
-
-fn is_in_letter_a(x: i32, y: i32) -> bool {
-    if !(7..=24).contains(&y) {
-        return false;
-    }
-    // Apex at x = 15.5, y = 7; legs expand symmetrically toward y = 24.
-    let dy = y - 7;
-    // Left leg center moves from 15 to 9; right leg center moves from 16 to 22.
-    let left_center_2x = 30 - (dy * 12) / 17;
-    let right_center_2x = 32 + (dy * 12) / 17;
-    let x2 = x * 2;
-    let on_left_leg = (x2 - left_center_2x).abs() <= 3;
-    let on_right_leg = (x2 - right_center_2x).abs() <= 3;
-    let on_crossbar = (17..=19).contains(&y) && x2 >= left_center_2x && x2 <= right_center_2x;
-    on_left_leg || on_right_leg || on_crossbar
+    WINDOWS_APP_ICON_ICO.to_vec()
 }
 
 fn find_wix_exe() -> Result<PathBuf, String> {
@@ -1198,36 +1064,104 @@ mod tests {
         assert!(write_aerogrid_ico(&ico_path).is_ok());
 
         let bytes = fs::read(&ico_path).unwrap_or_else(|err| panic!("read ico failed: {err}"));
-        // 6 (ICONDIR) + 16 (ICONDIRENTRY) + 40 (BITMAPINFOHEADER) + 4096 (32x32 BGRA) + 128 (AND mask)
-        assert_eq!(bytes.len(), 4286);
-        // ICONDIR: reserved=0, type=1, count=1
-        assert_eq!(&bytes[0..6], &[0, 0, 1, 0, 1, 0]);
-        // ICONDIRENTRY: width=32, height=32, planes=1, bpp=32
-        assert_eq!(bytes[6], 32);
-        assert_eq!(bytes[7], 32);
-        assert_eq!(u16::from_le_bytes([bytes[10], bytes[11]]), 1);
-        assert_eq!(u16::from_le_bytes([bytes[12], bytes[13]]), 32);
-        assert_eq!(
-            u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]),
-            4264
-        );
-        assert_eq!(
-            u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]),
-            22
-        );
-        // BITMAPINFOHEADER: size=40, width=32, height=64, planes=1, bpp=32
-        assert_eq!(
-            u32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]),
-            40
-        );
-        assert_eq!(
-            i32::from_le_bytes([bytes[26], bytes[27], bytes[28], bytes[29]]),
-            32
-        );
-        assert_eq!(
-            i32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]),
-            64
-        );
+        // ICONDIR: reserved=0, type=1, count=4 (16, 32, 48 BMP-in-ICO + 256 PNG-in-ICO)
+        assert!(bytes.len() > 6 + 16 * 4);
+        assert_eq!(&bytes[0..6], &[0, 0, 1, 0, 4, 0]);
+
+        let expected_dims: [(u8, usize, bool); 4] = [
+            (16, 16, false),
+            (32, 32, false),
+            (48, 48, false),
+            (0, 256, true),
+        ];
+        let mut expected_offset = 6 + 16 * 4;
+        for (idx, &(dir_dim, dim, is_png)) in expected_dims.iter().enumerate() {
+            let entry = &bytes[6 + idx * 16..6 + (idx + 1) * 16];
+            assert_eq!(entry[0], dir_dim);
+            assert_eq!(entry[1], dir_dim);
+            assert_eq!(u16::from_le_bytes([entry[4], entry[5]]), 1);
+            assert_eq!(u16::from_le_bytes([entry[6], entry[7]]), 32);
+            let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+            assert_eq!(offset, expected_offset);
+            assert!(offset + size <= bytes.len());
+            let payload = &bytes[offset..offset + size];
+
+            if is_png {
+                assert_eq!(&payload[0..8], b"\x89PNG\r\n\x1a\n");
+                let w = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                let h = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+                assert_eq!((w, h), (256, 256));
+            } else {
+                // BITMAPINFOHEADER: size=40, width=dim, height=2*dim, planes=1, bpp=32, BI_RGB=0
+                let mask_row_bytes = dim.div_ceil(32) * 4;
+                let expected_bmp_size = 40 + dim * dim * 4 + mask_row_bytes * dim;
+                assert_eq!(payload.len(), expected_bmp_size);
+                assert_eq!(
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]),
+                    40
+                );
+                assert_eq!(
+                    i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]),
+                    i32::try_from(dim).unwrap_or(0)
+                );
+                assert_eq!(
+                    i32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]),
+                    i32::try_from(dim * 2).unwrap_or(0)
+                );
+                assert_eq!(u16::from_le_bytes([payload[12], payload[13]]), 1);
+                assert_eq!(u16::from_le_bytes([payload[14], payload[15]]), 32);
+                assert_eq!(
+                    u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]),
+                    0
+                );
+                // Verify 1bpp AND-mask parity against alpha across all rows (4-byte-aligned stride).
+                let mask_start = 40 + dim * dim * 4;
+                for row in 0..dim {
+                    for col in 0..dim {
+                        let alpha = payload[40 + (row * dim + col) * 4 + 3];
+                        let mask_byte = payload[mask_start + row * mask_row_bytes + col / 8];
+                        let mask_bit = (mask_byte >> (7 - (col % 8))) & 1;
+                        if alpha == 0 {
+                            assert_eq!(mask_bit, 1, "dim={dim} ({col},{row}) alpha=0 needs mask=1");
+                        } else if alpha == 255 {
+                            assert_eq!(
+                                mask_bit, 0,
+                                "dim={dim} ({col},{row}) alpha=255 needs mask=0"
+                            );
+                        }
+                    }
+                }
+                // Verify 32x32 bottom-up orientation: header line is in the upper visual half
+                // (bottom-up row > 16) while the lower visual half (bottom-up row < 16) is orange.
+                if dim == 32 {
+                    let px = |row: usize, col: usize| -> (u8, u8, u8, u8) {
+                        let off = 40 + (row * 32 + col) * 4;
+                        (
+                            payload[off + 2],
+                            payload[off + 1],
+                            payload[off],
+                            payload[off + 3],
+                        )
+                    };
+                    let (r, g, b, a) = px(10, 10); // lower visual half of master tile
+                    assert_eq!(a, 255);
+                    assert!(
+                        r > 200 && g > 80 && b < 60,
+                        "expected Rust Ember orange in lower master tile, got RGBA=({r},{g},{b},{a})"
+                    );
+                    // Top header bar sits around y=7..8 from top => bottom-up row=23..24.
+                    let (hr, hg, hb, ha) = px(24, 9);
+                    assert_eq!(ha, 255);
+                    assert!(
+                        hr > 235 && hg > 195 && hb > 170,
+                        "expected bright header bar in upper visual half (bottom-up row 24), got RGBA=({hr},{hg},{hb},{ha})"
+                    );
+                }
+            }
+            expected_offset += size;
+        }
+        assert_eq!(expected_offset, bytes.len());
     }
 
     #[test]

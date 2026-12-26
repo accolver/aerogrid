@@ -31,6 +31,10 @@ PAYLOAD = {
     Path("share/xsessions/aerogrid.desktop"): Path("packaging/linux/aerogrid.desktop"),
     **{Path("share") / name: src for name, src in BRIDGES.items()},
 }
+OPTIONAL_ICON = (
+    Path("share/icons/hicolor/scalable/apps/aerogrid.svg"),
+    Path("docs/assets/aerogrid.svg"),
+)
 CONFIG = b"""config-version = 2
 [mode.main.binding]
 cmd-h = []
@@ -56,6 +60,8 @@ def package(source, work, version):
     build.mkdir()
     for name in ("packaging", "bridges", "target"):
         (build / name).symlink_to(source / name)
+    if (source / "docs").exists():
+        (build / "docs").symlink_to(source / "docs")
     shutil.copytree(source / "packaging/linux/debian", build / "debian")
     # Use local test revisions even when the checkout has a release changelog.
     (build / "debian/changelog").write_text(
@@ -184,6 +190,10 @@ def deb_pair(root, debs):
         for path, src in PAYLOAD.items():
             (extracted / src).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(extracted / "usr" / path, extracted / src)
+        icon_dest, icon_src = OPTIONAL_ICON
+        if (extracted / "usr" / icon_dest).exists():
+            (extracted / icon_src).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(extracted / "usr" / icon_dest, extracted / icon_src)
         versions[version] = extracted
     return packages, versions
 
@@ -319,6 +329,11 @@ def verify_payload(usr, source):
         mode = 0o755 if name.parts[0] == "bin" else 0o644
         check(path.lstat().st_mode == 0o100000 | mode, path)
         check(path.read_bytes() == (source / src).read_bytes(), path)
+    icon_dest, icon_src = OPTIONAL_ICON
+    if (source / icon_src).exists():
+        icon_path = usr / icon_dest
+        check(icon_path.lstat().st_mode == 0o100644, icon_path)
+        check(icon_path.read_bytes() == (source / icon_src).read_bytes(), icon_path)
     links = run("readelf", "-d", usr / "bin/aerogrid-daemon")
     check("libxcb" not in links and "libxkbcommon" not in links, links)
     unit = (usr / "lib/systemd/user/aerogrid.service").read_text().splitlines()

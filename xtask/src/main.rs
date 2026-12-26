@@ -1159,6 +1159,11 @@ fn validate_xdg_desktop_entry(content: &str) -> Vec<String> {
         Some(other) => errors.push(format!("TryExec must be 'aerogrid-daemon' (got '{other}')")),
         None => errors.push("missing required key 'TryExec=aerogrid-daemon'".to_owned()),
     }
+    match keys.get("Icon").map(String::as_str) {
+        Some("aerogrid") => {}
+        Some(other) => errors.push(format!("Icon must be 'aerogrid' (got '{other}')")),
+        None => errors.push("missing required key 'Icon=aerogrid'".to_owned()),
+    }
     for list_key in ["DesktopNames", "Keywords"] {
         if let Some(val) = keys.get(list_key)
             && (!val.ends_with(';') || val.len() <= 1 || val.starts_with(';') || val.contains(";;"))
@@ -1945,10 +1950,23 @@ pub fn ok_multiline_attr_and_raw_ident() {
             "errs={errs:?}"
         );
         assert!(errs.iter().any(|e| e.contains("TryExec")), "errs={errs:?}");
+        assert!(errs.iter().any(|e| e.contains("Icon")), "errs={errs:?}");
         assert!(
             errs.iter().any(|e| e.contains("DesktopNames")),
             "errs={errs:?}"
         );
         assert!(errs.iter().any(|e| e.contains("Encoding")), "errs={errs:?}");
+    }
+
+    #[test]
+    fn canonical_svg_logo_uses_svg11_opacity_attributes_for_qt6svg_compatibility() {
+        let svg = include_str!("../../docs/assets/aerogrid.svg");
+        assert!(svg.contains("<svg "));
+        assert!(svg.contains("viewBox=\"0 0 120 120\""));
+        assert!(
+            !svg.contains("rgba("),
+            "docs/assets/aerogrid.svg must use SVG 1.1 fill-opacity/stroke-opacity (not CSS3 rgba()) so KDE Plasma 6 Qt6Svg renders it faithfully"
+        );
+        assert!(svg.contains("fill-opacity=\"0.75\""));
     }
 }

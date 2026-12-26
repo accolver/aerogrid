@@ -175,10 +175,10 @@ const fn glyph_5x7(ch: char) -> [u8; 7] {
 /// Renders a 32×32 top-down BGRA32 rounded-square workspace badge (4096 bytes) for the Windows
 /// notification area.
 ///
-/// Colors:
-/// - Enabled normal (`main` mode): crisp dark blue badge
-/// - Enabled non-`main` mode (`mode_active == true`): amber badge
-/// - Disabled (`enabled == false`): muted gray badge
+/// Colors (harmonized with the Rust Ember `AeroGrid` logo):
+/// - Enabled normal (`main` mode): warm carbon badge with Rust Ember border
+/// - Enabled non-`main` mode (`mode_active == true`): Rust Ember orange badge
+/// - Disabled (`enabled == false`): muted warm gray badge
 #[must_use]
 pub fn render_workspace_badge_bgra32(workspace: &str, mode_active: bool, enabled: bool) -> Vec<u8> {
     const W: usize = TRAY_ICON_SIZE;
@@ -188,20 +188,20 @@ pub fn render_workspace_badge_bgra32(workspace: &str, mode_active: bool, enabled
     // BGRA32 pixel format: [B, G, R, A].
     let (bg, border, fg): ([u8; 4], [u8; 4], [u8; 4]) = if !enabled {
         (
-            [0x63, 0x55, 0x4B, 0xFF], // muted gray fill (#4B5563)
-            [0x80, 0x72, 0x6B, 0xFF], // muted gray border (#6B7280)
-            [0xE1, 0xD5, 0xCB, 0xFF], // soft slate text (#CBD5E1)
+            [0x3C, 0x40, 0x44, 0xFF], // muted warm gray fill (#44403C)
+            [0x4E, 0x53, 0x57, 0xFF], // muted warm gray border (#57534E)
+            [0xD1, 0xD5, 0xDB, 0xFF], // soft stone text (#DBD5D1)
         )
     } else if mode_active {
         (
-            [0x06, 0x77, 0xD9, 0xFF], // amber fill (#D97706)
-            [0x24, 0xBF, 0xFB, 0xFF], // light amber border (#FBBF24)
+            [0x0C, 0x58, 0xEA, 0xFF], // Rust Ember fill (#EA580C)
+            [0x74, 0xBA, 0xFD, 0xFF], // light ember border (#FDBA74)
             [0xFF, 0xFF, 0xFF, 0xFF], // crisp white text (#FFFFFF)
         )
     } else {
         (
-            [0x5F, 0x3A, 0x1E, 0xFF], // crisp dark blue fill (#1E3A5F)
-            [0xFA, 0xA5, 0x60, 0xFF], // accent blue border (#60A5FA)
+            [0x18, 0x1B, 0x1F, 0xFF], // warm carbon fill (#1F1B18)
+            [0x3C, 0x92, 0xFB, 0xFF], // Rust Ember accent border (#FB923C)
             [0xFC, 0xFA, 0xF8, 0xFF], // crisp off-white text (#F8FAFC)
         )
     };
@@ -1002,6 +1002,18 @@ mod tests {
         assert_ne!(normal, mode_active);
         assert_ne!(normal, disabled);
         assert_ne!(mode_active, disabled);
+
+        // Verify exact BGRA32 Rust Ember interior & border colors (guards against R/B swaps).
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * TRAY_ICON_SIZE + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        assert_eq!(px(&normal, 4, 4), [0x18, 0x1B, 0x1F, 0xFF]);
+        assert_eq!(px(&normal, 16, 1), [0x3C, 0x92, 0xFB, 0xFF]);
+        assert_eq!(px(&mode_active, 4, 4), [0x0C, 0x58, 0xEA, 0xFF]);
+        assert_eq!(px(&mode_active, 16, 1), [0x74, 0xBA, 0xFD, 0xFF]);
+        assert_eq!(px(&disabled, 4, 4), [0x3C, 0x40, 0x44, 0xFF]);
+        assert_eq!(px(&disabled, 16, 1), [0x4E, 0x53, 0x57, 0xFF]);
     }
 
     #[test]

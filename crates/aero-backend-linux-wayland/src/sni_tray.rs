@@ -248,22 +248,24 @@ pub fn render_workspace_badge_argb32(
     const W: usize = 24;
     const H: usize = 24;
     let mut buf = vec![0u8; W * H * 4];
-    let bg: [u8; 4] = if mode_active {
-        [0xFF, 0x25, 0x63, 0xEB] // accent blue when in non-main mode
-    } else if !enabled {
-        [0xE0, 0x3A, 0x3F, 0x47] // muted gray when disabled
+    let (bg, border, fg): ([u8; 4], [u8; 4], [u8; 4]) = if !enabled {
+        (
+            [0xE0, 0x44, 0x40, 0x3C], // muted warm gray when disabled (#44403C)
+            [0xFF, 0x57, 0x53, 0x4E], // muted warm border (#57534E)
+            [0xFF, 0xDB, 0xD5, 0xD1], // soft stone text (#DBD5D1)
+        )
+    } else if mode_active {
+        (
+            [0xFF, 0xEA, 0x58, 0x0C], // Rust Ember fill when in non-main mode (#EA580C)
+            [0xFF, 0xFD, 0xBA, 0x74], // light ember border (#FDBA74)
+            [0xFF, 0xFF, 0xFF, 0xFF], // crisp white text (#FFFFFF)
+        )
     } else {
-        [0xFF, 0x1E, 0x24, 0x2B] // crisp dark pill
-    };
-    let border: [u8; 4] = if mode_active {
-        [0xFF, 0x93, 0xC5, 0xFD]
-    } else {
-        [0xFF, 0x52, 0x5D, 0x6A]
-    };
-    let fg: [u8; 4] = if enabled {
-        [0xFF, 0xF8, 0xFA, 0xFC]
-    } else {
-        [0xFF, 0x94, 0xA3, 0xB8]
+        (
+            [0xFF, 0x1F, 0x1B, 0x18], // warm carbon pill matching Rust Ember icon (#1F1B18)
+            [0xFF, 0xFB, 0x92, 0x3C], // Rust Ember accent border (#FB923C)
+            [0xFF, 0xF8, 0xFA, 0xFC], // crisp off-white text (#F8FAFC)
+        )
     };
 
     // Draw rounded 22x22 badge centered in 24x24.
@@ -322,7 +324,7 @@ pub fn render_workspace_badge_argb32(
     vec![(24, 24, buf)]
 }
 
-/// Big-endian ARGB32 16x16 `AeroGrid` 2x2 tiling grid icon (`(width, height, bytes)`).
+/// Big-endian ARGB32 16x16 `AeroGrid` Rust Ember Bento Master icon (`(width, height, bytes)`).
 #[must_use]
 pub fn aerogrid_argb32_icon_16x16() -> Vec<(i32, i32, Vec<u8>)> {
     const W: usize = 16;
@@ -330,16 +332,38 @@ pub fn aerogrid_argb32_icon_16x16() -> Vec<(i32, i32, Vec<u8>)> {
     let mut buf = vec![0u8; W * H * 4];
     for y in 0..H {
         for x in 0..W {
-            let in_tile = ((1..=6).contains(&x) || (9..=14).contains(&x))
-                && ((1..=6).contains(&y) || (9..=14).contains(&y));
-            if in_tile {
-                let idx = (y * W + x) * 4;
-                // Network byte order (big-endian) ARGB32: opaque soft-white tiles
-                buf[idx] = 0xFF; // A
-                buf[idx + 1] = 0xE8; // R
-                buf[idx + 2] = 0xEE; // G
-                buf[idx + 3] = 0xF5; // B
+            let dx = x.min(W - 1 - x);
+            let dy = y.min(H - 1 - y);
+            // Clip 3 corner pixels per corner for a smooth 16x16 squircle silhouette.
+            if dx + dy < 2 {
+                continue;
             }
+            let px: [u8; 4] = if (2..=7).contains(&x) && (2..=13).contains(&y) {
+                if y == 3 && (3..=5).contains(&x) {
+                    // Crisp white header bar inside master tile blended over #FB923C.
+                    [0xFF, 0xFD, 0xDF, 0xC8]
+                } else {
+                    // Rust Ember vertical gradient (#FB923C -> #EA580C).
+                    let t = u16::try_from(y - 2).unwrap_or(0);
+                    let r = u8::try_from(0xFB - (t * (0xFB - 0xEA)) / 11).unwrap_or(0xEA);
+                    let g = u8::try_from(0x92 - (t * (0x92 - 0x58)) / 11).unwrap_or(0x58);
+                    let b = u8::try_from(0x3C - (t * (0x3C - 0x0C)) / 11).unwrap_or(0x0C);
+                    [0xFF, r, g, b]
+                }
+            } else if (9..=13).contains(&x) && (2..=7).contains(&y) {
+                [0xFF, 0x32, 0x2C, 0x28] // top-right warm graphite pane (#322C28)
+            } else if (9..=13).contains(&x) && (9..=13).contains(&y) {
+                [0xFF, 0x23, 0x1F, 0x1C] // bottom-right deep carbon pane (#231F1C)
+            } else {
+                // Warm carbon squircle background (#1F1B18 -> #0D0B0A).
+                let t = u16::try_from(x + y).unwrap_or(0);
+                let r = u8::try_from(0x1F - (t * (0x1F - 0x0D)) / 30).unwrap_or(0x0D);
+                let g = u8::try_from(0x1B - (t * (0x1B - 0x0B)) / 30).unwrap_or(0x0B);
+                let b = u8::try_from(0x18 - (t * (0x18 - 0x0A)) / 30).unwrap_or(0x0A);
+                [0xFF, r, g, b]
+            };
+            let idx = (y * W + x) * 4;
+            buf[idx..idx + 4].copy_from_slice(&px);
         }
     }
     vec![(16, 16, buf)]
@@ -995,4 +1019,59 @@ async fn register_with_watcher(conn: &Connection, watcher_bus_name: &str) -> Res
         .await
         .map_err(|err| format!("RegisterStatusNotifierItem failed: {err}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aerogrid_argb32_icon_16x16_renders_rust_ember_bento_master_with_line() {
+        let icons = aerogrid_argb32_icon_16x16();
+        assert_eq!(icons.len(), 1);
+        let (w, h, ref bytes) = icons[0];
+        assert_eq!((w, h), (16, 16));
+        assert_eq!(bytes.len(), 16 * 16 * 4);
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 16 + x) * 4;
+            [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+        };
+        // Transparent rounded corner.
+        assert_eq!(px(0, 0), [0, 0, 0, 0]);
+        // White header bar inside left master pane.
+        assert_eq!(px(4, 3), [0xFF, 0xFD, 0xDF, 0xC8]);
+        // Warm Rust Ember orange inside left master pane.
+        let master = px(4, 8);
+        assert_eq!(master[0], 0xFF);
+        assert!(master[1] > 230 && master[2] > 90 && master[3] < 60);
+        // Stacked warm graphite panes on the right.
+        assert_eq!(px(11, 5), [0xFF, 0x32, 0x2C, 0x28]);
+        assert_eq!(px(11, 11), [0xFF, 0x23, 0x1F, 0x1C]);
+    }
+
+    #[test]
+    fn workspace_badge_argb32_uses_distinct_rust_ember_state_palettes() {
+        let normal = render_workspace_badge_argb32("1", false, true);
+        let mode = render_workspace_badge_argb32("1", true, true);
+        let disabled = render_workspace_badge_argb32("1", true, false);
+        assert_eq!(normal[0].2.len(), 24 * 24 * 4);
+        assert_ne!(normal, mode);
+        assert_ne!(normal, disabled);
+        assert_ne!(mode, disabled);
+
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 24 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        // Normal: warm carbon interior + Rust Ember #FB923C border.
+        assert_eq!(px(&normal[0].2, 3, 3), [0xFF, 0x1F, 0x1B, 0x18]);
+        assert_eq!(px(&normal[0].2, 12, 1), [0xFF, 0xFB, 0x92, 0x3C]);
+        // Non-main mode: Rust Ember #EA580C interior + #FDBA74 border.
+        assert_eq!(px(&mode[0].2, 3, 3), [0xFF, 0xEA, 0x58, 0x0C]);
+        assert_eq!(px(&mode[0].2, 12, 1), [0xFF, 0xFD, 0xBA, 0x74]);
+        // Disabled overrides mode_active: muted warm gray #44403C interior + #57534E border.
+        assert_eq!(px(&disabled[0].2, 3, 3), [0xE0, 0x44, 0x40, 0x3C]);
+        assert_eq!(px(&disabled[0].2, 12, 1), [0xFF, 0x57, 0x53, 0x4E]);
+    }
 }

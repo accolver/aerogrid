@@ -60,6 +60,7 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$src/Cargo.toml")
 [[ $("$root/usr/bin/aerogrid" --version) == "aerogrid CLI client version: $version" ]]
 [[ $("$root/usr/bin/aerogrid-daemon" --version) == "aerogrid-daemon $version" ]]
 check_file share/xsessions/aerogrid.desktop 644 packaging/linux/aerogrid.desktop
+check_file share/icons/hicolor/scalable/apps/aerogrid.svg 644 docs/assets/aerogrid.svg
 check_file lib/systemd/user/aerogrid.service 644 packaging/linux/aerogrid.service
 for file in metadata.json compat.js protocol.js extension.js; do
     check_file "share/gnome-shell/extensions/aerogrid@aerogrid.io/$file" 644 "bridges/gnome-shell/$file"
