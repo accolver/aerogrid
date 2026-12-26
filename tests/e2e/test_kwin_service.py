@@ -9,7 +9,7 @@ import time
 import unittest
 
 from desktop import build_daemon_env
-from kwin_service import APP, COMPONENT, Frames, Signals, check_free, registration, settle
+from kwin_service import APP, COMPONENT, Frames, Signals, check_free, is_kwin_wayland_proc, registration, settle
 from loaded_timings import Probe
 from wayland_budgets import WorkspaceJournal, journal_matches
 
@@ -161,6 +161,33 @@ class Observer(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.frames.latest()
 
+    def test_pre_adoption_fractional_qrectf_allowed_only_before_original_pinned(self):
+        # KWin 6.8 default cascade placement emits fractional QRectF coordinates before tiling.
+        self.path.write_bytes(self.row(1, frame=[3995, 273.6666666666667, 360, 286.00000000000006]))
+        pre = Frames(self.path)
+        with pre.file:
+            self.assertEqual(pre.latest()["seq"], 1)
+        # Once original tiled integer frames are pinned, even integral floats must be rejected.
+        for bad_post in ([3995, 273.6666666666667, 360, 286.00000000000006], [8.0, 8, 160, 784]):
+            self.path.write_bytes(self.row(1, frame=bad_post))
+            pinned = Frames(self.path)
+            with self.subTest(post=bad_post), pinned.file, self.assertRaises(RuntimeError):
+                pinned.original = self.frames.original
+                pinned.latest()
+        # Booleans, non-finite floats, and non-numeric values are always rejected even before adoption.
+        for bad_pre in (
+            self.row(1, frame=[True, 0, 360, 286]),
+            self.row(1, frame=["8", 0, 360, 286]),
+            self.row(1, frame=[None, 0, 360, 286]),
+            self.row(1).replace(b"160", b"NaN"),
+            self.row(1).replace(b"160", b"Infinity"),
+            self.row(1).replace(b"160", b"-Infinity"),
+        ):
+            self.path.write_bytes(bad_pre)
+            bad = Frames(self.path)
+            with self.subTest(pre=bad_pre), bad.file, self.assertRaises(RuntimeError):
+                bad.latest()
+
 
 class Journal(unittest.TestCase):
     def test_partial_release_and_rechecks_do_not_advance_baseline(self):
@@ -219,3 +246,46 @@ class Journal(unittest.TestCase):
         for stale in (2, 3, 51):
             with self.assertRaises(RuntimeError):
                 matches(2, "1", stale, [])
+
+
+class PrivateKwinIdentity(unittest.TestCase):
+    def test_accepts_readable_exe_and_cap_sys_nice_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            (proc / "comm").write_bytes(b"kwin_wayland\n")
+            (proc / "exe").symlink_to("/usr/bin/kwin_wayland")
+            argv = [b"/usr/bin/kwin_wayland", b"--virtual", b""]
+            self.assertTrue(is_kwin_wayland_proc(proc, argv))
+
+            # Relative exe symlink resolves against proc, not CWD.
+            (proc / "exe").unlink()
+            (proc / "exe").symlink_to("bin/kwin_wayland")
+            self.assertTrue(is_kwin_wayland_proc(proc, argv))
+
+            # Simulate cap_sys_nice=ep / PR_SET_DUMPABLE=0 where readlink(/proc/<pid>/exe) raises EACCES.
+            def deny(_path):
+                raise PermissionError(13, "Permission denied")
+
+            def missing(_path):
+                raise FileNotFoundError(2, "No such file")
+
+            self.assertTrue(is_kwin_wayland_proc(proc, argv, readlink=deny))
+            self.assertTrue(is_kwin_wayland_proc(proc, [b"kwin_wayland", b"--virtual", b""], readlink=deny))
+            self.assertFalse(is_kwin_wayland_proc(proc, [], readlink=deny))
+            self.assertFalse(is_kwin_wayland_proc(proc, [b""], readlink=deny))
+            self.assertFalse(is_kwin_wayland_proc(proc, [b"/usr/bin/other", b"--virtual", b""], readlink=deny))
+            # Non-PermissionError OSError must not fall back to comm/argv.
+            self.assertFalse(is_kwin_wayland_proc(proc, argv, readlink=missing))
+
+            (proc / "comm").write_bytes(b"other\n")
+            self.assertFalse(is_kwin_wayland_proc(proc, argv, readlink=deny))
+            (proc / "comm").write_bytes(b"\xff\xfe\n")
+            self.assertFalse(is_kwin_wayland_proc(proc, argv, readlink=deny))
+            (proc / "comm").unlink()
+            self.assertFalse(is_kwin_wayland_proc(proc, argv, readlink=deny))
+
+            # Readable exe pointing to another binary must still be rejected even if comm/argv match.
+            (proc / "comm").write_bytes(b"kwin_wayland\n")
+            (proc / "exe").unlink()
+            (proc / "exe").symlink_to("/usr/bin/exe")
+            self.assertFalse(is_kwin_wayland_proc(proc, argv))

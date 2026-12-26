@@ -1,6 +1,7 @@
 """Private KGlobalAccel registered-action workload. No key injection or service clock."""
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,29 @@ SERVICES = ("org.kde.KWin", "org.kde.kglobalaccel")
 COMPONENT = "org.kde.kglobalaccel.Component"
 APP = "aerogrid"
 KEYS = {digit: [0x08000000 | ord(digit), 0, 0, 0] for digit in "21"}
+
+
+def is_kwin_wayland_proc(proc, argv, *, readlink=os.readlink):
+    try:
+        exe = Path(readlink(proc / "exe"))
+    except PermissionError:
+        # Distros that grant cap_sys_nice=ep to kwin_wayland set PR_SET_DUMPABLE=0,
+        # which makes /proc/<pid>/exe unreadable to unprivileged sibling processes.
+        try:
+            comm = (proc / "comm").read_bytes().strip()
+        except OSError:
+            return False
+        return (
+            comm == b"kwin_wayland"
+            and bool(argv)
+            and Path(os.fsdecode(argv[0])).name == "kwin_wayland"
+        )
+    except OSError:
+        return False
+    try:
+        return (proc / exe).resolve().name == "kwin_wayland"
+    except OSError:
+        return False
 
 
 def private_kwin(work, pid):
@@ -35,9 +59,10 @@ def private_kwin(work, pid):
     launcher = os.getppid()
     proc = Path(f"/proc/{pid}")
     session = Path("/proc") / str(parent(Path("/proc") / str(launcher)))
-    args = (proc / "cmdline").read_bytes().split(b"\0")[1:]
+    argv = (proc / "cmdline").read_bytes().split(b"\0")
+    args = argv[1:]
     if (parent(proc) != launcher or (session / "exe").resolve().name != "dbus-run-session"
-            or (proc / "exe").resolve().name != "kwin_wayland"
+            or not is_kwin_wayland_proc(proc, argv)
             or args != [b"--virtual", b"--width", b"8016", b"--height", b"800",
                         b"--no-lockscreen", b"--socket", b"aerogrid-test", b""]):
         raise RuntimeError("expected sibling private virtual KWin on the disposable bus")
@@ -99,7 +124,12 @@ class Frames:
                             or type(w.get("pid")) is not int or type(w.get("focused")) is not bool
                             or type(w.get("minimized")) is not bool or len(w["flags"]) != 3
                             or any(type(flag) is not bool for flag in w["flags"])
-                            or len(w["frame"]) != 4 or any(type(n) is not int for n in w["frame"])):
+                            or len(w["frame"]) != 4
+                            or any(
+                                type(n) is not int if self.original is not None
+                                else (type(n) not in (int, float) or not math.isfinite(n))
+                                for n in w["frame"]
+                            )):
                         raise RuntimeError("invalid KWin window report")
                 if self.original:
                     _check_original_identities(data["windows"], self.original)

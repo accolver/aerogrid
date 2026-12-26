@@ -475,7 +475,7 @@ def adopt(work, identities, children, query, kde, wait, *, chords=None, service=
         for i, w in enumerate(sorted(windows, key=lambda w: w["frame"][0])):
             left, right = (4 if i else 0), (4 if i < 49 else 0)
             expected = [x + 8 + 160 * i + left, y + 8, 160 - left - right, height - 16]
-            if w["minimized"] or w["frame"] != expected:
+            if w["minimized"] or w["frame"] != expected or any(type(n) is not int for n in w["frame"]):
                 return None
             if kde and w["flags"] != [False, False, w["title"] == "AeroGridFixture-1"]:
                 raise RuntimeError("unexpected initial KWin flags")
