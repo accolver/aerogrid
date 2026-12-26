@@ -12,13 +12,13 @@ use aero_cli_args::{
     format_rows_json,
 };
 use aero_config::{
-    DefaultRootLayoutConfig, DefaultRootOrientationConfig, LegacyWindowMatcher, SynthesizedConfig,
-    TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, compile_case_insensitive_regex,
-    resolve_monitor_description,
+    DefaultAccordionOrientationConfig, DefaultRootLayoutConfig, DefaultRootOrientationConfig,
+    LegacyWindowMatcher, SynthesizedConfig, TargetProfile, WindowDetectedCallback,
+    WindowDetectedMatcher, compile_case_insensitive_regex, resolve_monitor_description,
 };
 use aero_core::{
-    CoreSettings, DefaultRootOrientation, GapConfig, LayoutKind, MonitorKey, Orientation,
-    WindowKey, WindowPlacement, WorkspaceKey, WorldState,
+    CoreSettings, DefaultAccordionOrientation, DefaultRootOrientation, GapConfig, LayoutKind,
+    MonitorKey, Orientation, WindowKey, WindowPlacement, WorkspaceKey, WorldState,
 };
 use aero_platform::{MonitorInfo, Point};
 
@@ -104,6 +104,14 @@ pub fn build_core_settings(config: &SynthesizedConfig, monitors: &[MonitorInfo])
             DefaultRootOrientationConfig::Horizontal => DefaultRootOrientation::Horizontal,
             DefaultRootOrientationConfig::Vertical => DefaultRootOrientation::Vertical,
             DefaultRootOrientationConfig::Auto => DefaultRootOrientation::Auto,
+        },
+        default_accordion_orientation: match config.default_accordion_orientation {
+            DefaultAccordionOrientationConfig::Auto => DefaultAccordionOrientation::Auto,
+            DefaultAccordionOrientationConfig::Horizontal => {
+                DefaultAccordionOrientation::Horizontal
+            }
+            DefaultAccordionOrientationConfig::Vertical => DefaultAccordionOrientation::Vertical,
+            DefaultAccordionOrientationConfig::Inherit => DefaultAccordionOrientation::Inherit,
         },
         accordion_padding: config.accordion_padding,
         gaps,
@@ -1132,11 +1140,7 @@ fn monitor_matches_filter(
 
 #[must_use]
 pub fn monitor_at_point(world: &WorldState, pt: Point) -> Option<MonitorKey> {
-    world
-        .monitor_order()
-        .iter()
-        .copied()
-        .find(|&mk| world.monitors()[mk].info.rect.contains_point(pt))
+    world.monitor_at_point(pt)
 }
 
 #[cfg(test)]

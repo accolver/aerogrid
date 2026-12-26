@@ -1018,16 +1018,20 @@ impl WorldState {
             }
         };
 
-        // With opposite-orientation normalization, rotating a nested group also
-        // rotates its ancestors. Prefer the existing axis only on entry (§1.3).
+        let subject_ws = match subject {
+            LayoutSubject::Floating { ws, .. } | LayoutSubject::TilingContainer { ws, .. } => ws,
+        };
+        // When entering accordion from nested tiles via `h_accordion v_accordion` (either order),
+        // resolve the orientation via `default_accordion_orientation` so `Auto` follows the
+        // sub-tile's aspect ratio while keeping ancestors fixed (`TDD.md §1.3`).
         let target = match (container_state, targets) {
             (
-                Some((key, LayoutKind::Tiles, axis)),
+                Some((key, LayoutKind::Tiles, _)),
                 [HAccordion, VAccordion] | [VAccordion, HAccordion],
             ) if self.settings.opposite_orientation
                 && matches!(self.containers[key].parent, ContainerParent::Container(_)) =>
             {
-                match axis {
+                match self.resolve_accordion_orientation(key, subject_ws) {
                     Orientation::Horizontal => HAccordion,
                     Orientation::Vertical => VAccordion,
                 }
@@ -1147,9 +1151,13 @@ impl WorldState {
                 let Some((parent, _, _)) = container_state else {
                     return Err(CommandError::UnsupportedForPlacement);
                 };
+                let ws = match subject {
+                    LayoutSubject::TilingContainer { ws, .. } => ws,
+                    LayoutSubject::Floating { ws, .. } => ws,
+                };
                 self.reset_closed_windows_cache();
                 self.clear_last_closed_origin();
-                self.apply_container_layout_target(parent, target);
+                self.apply_container_layout_target(parent, ws, target);
                 if let LayoutSubject::TilingContainer { win: Some(win), .. } = subject
                     && self.global_focus.window == Some(win)
                 {
@@ -1160,13 +1168,60 @@ impl WorldState {
         Ok(())
     }
 
-    fn apply_container_layout_target(&mut self, parent: ContainerKey, target: LayoutToggleTarget) {
+    fn resolve_accordion_orientation(
+        &mut self,
+        container: ContainerKey,
+        ws: WorkspaceKey,
+    ) -> Orientation {
+        let fallback = self
+            .containers
+            .get(container)
+            .map_or(Orientation::Horizontal, |c| c.orientation);
+        match self.settings.default_accordion_orientation {
+            crate::world::DefaultAccordionOrientation::Horizontal => Orientation::Horizontal,
+            crate::world::DefaultAccordionOrientation::Vertical => Orientation::Vertical,
+            crate::world::DefaultAccordionOrientation::Inherit => fallback,
+            crate::world::DefaultAccordionOrientation::Auto => {
+                self.ensure_virtual_rects_fresh(ws);
+                let positive = |r: &aero_platform::Rect| r.width > 0 && r.height > 0;
+                let rect = self
+                    .containers
+                    .get(container)
+                    .and_then(|c| {
+                        c.last_virtual_rect
+                            .filter(positive)
+                            .or_else(|| c.last_physical_rect.filter(positive))
+                    })
+                    .or_else(|| {
+                        self.workspaces
+                            .get(ws)
+                            .and_then(|w| self.monitors.get(w.monitor))
+                            .map(|m| m.info.work_area)
+                            .filter(positive)
+                    });
+                rect.map_or(fallback, |r| {
+                    crate::world::DefaultRootOrientation::Auto.resolve_for_rect(r)
+                })
+            }
+        }
+    }
+
+    fn apply_container_layout_target(
+        &mut self,
+        parent: ContainerKey,
+        ws: WorkspaceKey,
+        target: LayoutToggleTarget,
+    ) {
         match target {
             LayoutToggleTarget::Tiles => {
                 self.containers[parent].layout = LayoutKind::Tiles;
             }
             LayoutToggleTarget::Accordion => {
+                let target_orient = self.resolve_accordion_orientation(parent, ws);
                 self.containers[parent].layout = LayoutKind::Accordion;
+                if self.containers[parent].orientation != target_orient {
+                    self.change_container_orientation(parent, target_orient);
+                }
             }
             LayoutToggleTarget::Horizontal => {
                 self.change_container_orientation(parent, Orientation::Horizontal);

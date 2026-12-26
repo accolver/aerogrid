@@ -3175,7 +3175,7 @@ impl DaemonBrain {
             return;
         }
 
-        let target_ws = self.world.global_focus().workspace;
+        let target_ws = self.world.workspace_for_new_window(info.frame);
         let root = self.world.workspaces()[target_ws].root_tiling();
         let next_override = self.next_window_layout_override.take();
         let decision = if matches!(
@@ -8530,6 +8530,85 @@ ctrl-alt-shift-0 = 'gaps inner +0'
         assert!(brain.lane2_tx_queue.is_empty());
         brain.enqueue_hotkey_binding(id_equal, true, SimInstant(3));
         assert_eq!(brain.lane2_tx_queue.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn new_window_opens_on_frame_monitor_and_reload_to_auto_syncs_empty_portrait_ws()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let cfg_path = dir.path().join("aerogrid.toml");
+        let horiz_toml = "config-version = 2\ndefault-root-container-orientation = 'horizontal'\npersistent-workspaces = ['1', '2']\n";
+        std::fs::write(&cfg_path, horiz_toml)?;
+
+        let mut dp2 = test_monitor("DP-2", 0, 1440);
+        dp2.is_primary = false;
+        dp2.rect = Rect::new(0, 0, 1440, 2560);
+        dp2.work_area = Rect::new(0, 0, 1440, 2560);
+        let mut dp3 = test_monitor("DP-3", 1440, 3440);
+        dp3.rect = Rect::new(1440, 0, 3440, 1440);
+        dp3.work_area = Rect::new(1440, 0, 3440, 1440);
+        dp3.is_primary = true;
+
+        let mut brain = make_brain(horiz_toml, vec![dp2, dp3], false, Some(cfg_path.clone()));
+        let (mk2, mk3) = (
+            brain.world.monitor_order()[0],
+            brain.world.monitor_order()[1],
+        );
+        let ws2 = brain.world.monitors()[mk2].visible_workspace();
+        let ws3 = brain.world.monitors()[mk3].visible_workspace();
+        assert_eq!(brain.world.global_focus().workspace, ws3);
+
+        // Reloading config to 'auto' flips empty ws2 on portrait DP-2 to Vertical.
+        let auto_toml = "config-version = 2\ndefault-root-container-orientation = 'auto'\npersistent-workspaces = ['1', '2']\n";
+        std::fs::write(&cfg_path, auto_toml)?;
+        assert_eq!(run_shell_exit(&mut brain, "reload-config --no-gui"), 0);
+        assert_eq!(
+            brain.world.containers()[brain.world.workspaces()[ws2].root_tiling()].orientation,
+            aero_core::Orientation::Vertical
+        );
+        assert_eq!(
+            brain.world.containers()[brain.world.workspaces()[ws3].root_tiling()].orientation,
+            aero_core::Orientation::Horizontal
+        );
+        // auto -> auto reload preserves an explicit override on empty ws2.
+        assert_eq!(
+            brain
+                .world
+                .cmd_layout_on(ws2, None, true, &[aero_core::LayoutToggleTarget::HTiles]),
+            Ok(true)
+        );
+        assert_eq!(run_shell_exit(&mut brain, "reload-config --no-gui"), 0);
+        assert_eq!(
+            brain.world.containers()[brain.world.workspaces()[ws2].root_tiling()].orientation,
+            aero_core::Orientation::Horizontal
+        );
+
+        // Simulate launching a window whose initial frame lands on DP-2 while focus is on DP-3.
+        let h_browser = PlatformWindowHandle(901);
+        brain.handle_window_created(
+            WindowCreationInfo {
+                handle: h_browser,
+                pid: 901,
+                process_start_time: 1,
+                app_id: "browser".to_owned(),
+                app_name: "Browser".to_owned(),
+                title: "Browser".to_owned(),
+                frame: Rect::new(100, 100, 900, 700),
+                is_floating_default: false,
+                is_native_fullscreen: false,
+                is_minimized: false,
+                is_xwayland: false,
+            },
+            SimInstant(10),
+        );
+        let wk_browser = brain
+            .world
+            .window_by_handle(h_browser)
+            .ok_or("browser not inserted")?;
+        assert_eq!(brain.world.window_workspace(wk_browser), Some(ws2));
+        // Focus stays on DP-3 until the compositor reports WindowFocused for the new window.
+        assert_eq!(brain.world.global_focus().workspace, ws3);
         Ok(())
     }
 }

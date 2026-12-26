@@ -5,9 +5,9 @@
   "entries": [
     {
       "scenario_id": "nested_accordion_preserves_sibling",
-      "tdd_ref": "TDD.md §1.3 (Nested accordion entry)",
+      "tdd_ref": "TDD.md §1.3 (Nested accordion entry & auto accordion orientation)",
       "classification": "Allowlisted Upgrade",
-      "rationale": "Keep the sibling frame fixed when both accordion orientations are offered for nested tiles. Upstream rotates the ancestor to honor the first target.",
+      "rationale": "Keep the sibling frame fixed when both accordion orientations are offered for nested tiles; AeroGrid resolves the axis via default-accordion-orientation (default 'auto', choosing horizontal when width >= height) and exempts alive nested accordions from opposite-orientation normalization so ancestors never rotate. Upstream rotates the ancestor to honor the first target.",
       "diverging_fields": ["window_rects"]
     },
     {

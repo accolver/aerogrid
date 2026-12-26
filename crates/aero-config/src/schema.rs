@@ -227,6 +227,15 @@ pub enum DefaultRootOrientationConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DefaultAccordionOrientationConfig {
+    #[default]
+    Auto,
+    Horizontal,
+    Vertical,
+    Inherit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum NewWindowPlacementConfig {
     #[default]
     Focused,
@@ -478,6 +487,7 @@ pub struct SynthesizedConfig {
     pub enable_normalization_opposite_orientation_for_nested_containers: bool,
     pub default_root_container_layout: DefaultRootLayoutConfig,
     pub default_root_container_orientation: DefaultRootOrientationConfig,
+    pub default_accordion_orientation: DefaultAccordionOrientationConfig,
     pub new_window_placement: NewWindowPlacementConfig,
     pub accordion_padding: i32,
     pub start_at_login: bool,
@@ -512,6 +522,7 @@ impl Default for SynthesizedConfig {
             enable_normalization_opposite_orientation_for_nested_containers: true,
             default_root_container_layout: DefaultRootLayoutConfig::Tiles,
             default_root_container_orientation: DefaultRootOrientationConfig::Auto,
+            default_accordion_orientation: DefaultAccordionOrientationConfig::Auto,
             new_window_placement: NewWindowPlacementConfig::Focused,
             accordion_padding: 30,
             start_at_login: false,

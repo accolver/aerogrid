@@ -27,10 +27,10 @@ use crate::parser::toml_util::{
     unknown_key_msg,
 };
 use crate::schema::{
-    ConfigVersion, DefaultRootLayoutConfig, DefaultRootOrientationConfig, ExecConfig,
-    FocusFollowsMouseConfig, IpcConfig, KdeConfig, LinuxConfig, NewWindowPlacementConfig,
-    ParseConfigResult, ParseOptions, SourceSpan, SynthesizedConfig, TargetProfile,
-    WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
+    ConfigVersion, DefaultAccordionOrientationConfig, DefaultRootLayoutConfig,
+    DefaultRootOrientationConfig, ExecConfig, FocusFollowsMouseConfig, IpcConfig, KdeConfig,
+    LinuxConfig, NewWindowPlacementConfig, ParseConfigResult, ParseOptions, SourceSpan,
+    SynthesizedConfig, TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
 };
 
 const ROOT_KEYS: &[&str] = &[
@@ -45,6 +45,7 @@ const ROOT_KEYS: &[&str] = &[
     "enable-normalization-opposite-orientation-for-nested-containers",
     "default-root-container-layout",
     "default-root-container-orientation",
+    "default-accordion-orientation",
     "new-window-placement",
     "accordion-padding",
     "start-at-login",
@@ -76,6 +77,7 @@ const OVERLAY_COMMON_KEYS: &[&str] = &[
     "enable-normalization-opposite-orientation-for-nested-containers",
     "default-root-container-layout",
     "default-root-container-orientation",
+    "default-accordion-orientation",
     "new-window-placement",
     "accordion-padding",
     "start-at-login",
@@ -133,6 +135,7 @@ struct RawLayerPatch {
     enable_normalization_opposite_orientation_for_nested_containers: Option<bool>,
     default_root_container_layout: Option<DefaultRootLayoutConfig>,
     default_root_container_orientation: Option<DefaultRootOrientationConfig>,
+    default_accordion_orientation: Option<DefaultAccordionOrientationConfig>,
     new_window_placement: Option<NewWindowPlacementConfig>,
     accordion_padding: Option<i32>,
     start_at_login: Option<bool>,
@@ -468,6 +471,9 @@ fn parse_common_field(
         }
         "default-root-container-orientation" => {
             patch.default_root_container_orientation = parse_orientation(val, bt, ctx);
+        }
+        "default-accordion-orientation" => {
+            patch.default_accordion_orientation = fields::parse_accordion_orientation(val, bt, ctx);
         }
         "new-window-placement" => {
             patch.new_window_placement = fields::parse_new_window_placement(val, bt, ctx);
@@ -828,6 +834,9 @@ fn apply_scalar_and_table_fields(
     }
     if let Some(v) = layer.default_root_container_orientation {
         cfg.default_root_container_orientation = v;
+    }
+    if let Some(v) = layer.default_accordion_orientation {
+        cfg.default_accordion_orientation = v;
     }
     if let Some(v) = layer.new_window_placement {
         cfg.new_window_placement = v;

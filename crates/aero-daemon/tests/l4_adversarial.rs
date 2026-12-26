@@ -275,11 +275,18 @@ impl L4Harness {
 
     fn spawn_window(&mut self, handle: u64, pid: u32, title: &str) -> WindowId {
         let now = self.clock.advance_ms(1);
+        let mut info = test_window(handle, pid, title);
+        let ws = self.brain.world().global_focus().workspace;
+        let mon = self.brain.world().workspaces()[ws].monitor();
+        let wa = self.brain.world().monitors()[mon].info.work_area;
+        info.frame = Rect::new(
+            wa.x,
+            wa.y,
+            800.min(wa.width.max(1)),
+            600.min(wa.height.max(1)),
+        );
         self.brain
-            .push_platform_event(PlatformEvent::WindowCreated {
-                info: test_window(handle, pid, title),
-                at: now,
-            });
+            .push_platform_event(PlatformEvent::WindowCreated { info, at: now });
         self.brain.drain_all(now);
         let Some(wk) = self
             .brain

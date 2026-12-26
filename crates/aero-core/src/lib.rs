@@ -31,11 +31,11 @@ pub use layout::{
 };
 pub use world::{
     ContainerKey, ContainerLifeStatus, ContainerNode, ContainerParent, CoreSettings,
-    DEFAULT_MIN_TILE_LOGICAL_PX, DefaultRootOrientation, GapConfig, GlobalFocus, LastClosedOrigin,
-    LayoutKind, MIN_WEIGHT, Manageability, MonitorKey, MonitorNode, MruPolicy, NewWindowSpec,
-    Orientation, PendingTransition, RestorePlacement, TilingChild, TitleHydrationState,
-    UnmanageableReason, WindowId, WindowKey, WindowLifeStatus, WindowNode, WindowPlacement,
-    WorkspaceKey, WorkspaceNode, WorldState,
+    DEFAULT_MIN_TILE_LOGICAL_PX, DefaultAccordionOrientation, DefaultRootOrientation, GapConfig,
+    GlobalFocus, LastClosedOrigin, LayoutKind, MIN_WEIGHT, Manageability, MonitorKey, MonitorNode,
+    MruPolicy, NewWindowSpec, Orientation, PendingTransition, RestorePlacement, TilingChild,
+    TitleHydrationState, UnmanageableReason, WindowId, WindowKey, WindowLifeStatus, WindowNode,
+    WindowPlacement, WorkspaceKey, WorkspaceNode, WorldState,
 };
 
 /// Pure core runtime bootstrap context tying together target profile, config, and start timestamp.
@@ -174,7 +174,10 @@ mod tests {
             false,
         );
         assert_eq!(world.cmd_join_with(CardinalDirection::Right), Ok(true));
-        assert_eq!(world.cmd_layout(&[LayoutToggleTarget::Accordion]), Ok(true));
+        assert_eq!(
+            world.cmd_layout(&[LayoutToggleTarget::VAccordion]),
+            Ok(true)
+        );
         assert!(world.remove_window(w2));
 
         world.settings.flatten_containers = true;
@@ -633,9 +636,10 @@ mod tests {
             assert_eq!(world.containers()[nested].layout, LayoutKind::Accordion);
             assert_eq!(world.containers()[nested].orientation, nested_axis);
             assert_eq!(world.containers()[root].orientation, axis);
+            // Option 1: rotating the nested accordion no longer rotates the root ancestor.
             assert_eq!(world.cmd_layout(&pair), Ok(true));
             assert_eq!(world.containers()[nested].orientation, axis);
-            assert_eq!(world.containers()[root].orientation, nested_axis);
+            assert_eq!(world.containers()[root].orientation, axis);
             world.assert_invariants(true, false);
         }
     }
@@ -1949,5 +1953,604 @@ mod tests {
         let zero = WorldState::new(Vec::new(), CoreSettings::default());
         assert_eq!(zero.monitor_order().len(), 1);
         zero.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn new_window_workspace_follows_frame_monitor_and_prefers_focused_on_overlap() {
+        let make_mon = |id: &str, x: i32, w: i32, h: i32, primary: bool| MonitorInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            is_primary: primary,
+            rect: Rect::new(x, 0, w, h),
+            work_area: Rect::new(x, 0, w, h),
+            coord_space: CoordSpace::Logical,
+            scale_factor: 1.0,
+            tiling_height_inset: 0,
+            appkit_screen_index: None,
+        };
+        let world = WorldState::new(
+            vec![
+                make_mon("DP-2", 0, 1440, 2560, false),
+                make_mon("DP-3", 1440, 3440, 1440, true),
+            ],
+            CoreSettings::default(),
+        );
+        let (dp2, dp3) = (world.monitor_order()[0], world.monitor_order()[1]);
+        let ws_dp2 = world.monitors()[dp2].visible_workspace;
+        let ws_dp3 = world.monitors()[dp3].visible_workspace;
+        assert_eq!(world.global_focus().workspace, ws_dp3);
+
+        // Positive frame centered on unfocused DP-2 lands on DP-2's visible workspace.
+        assert_eq!(
+            world.workspace_for_new_window(Rect::new(100, 200, 800, 600)),
+            ws_dp2
+        );
+        // Negative-width/height or extreme i32 frames fall back cleanly without panicking.
+        assert_eq!(
+            world.workspace_for_new_window(Rect::new(100, 100, -50, 600)),
+            ws_dp3
+        );
+        assert_eq!(
+            world.workspace_for_new_window(Rect::new(i32::MAX, i32::MIN, 800, 600)),
+            ws_dp3
+        );
+        // Zero/degenerate or off-screen frame falls back to global_focus.workspace (DP-3).
+        assert_eq!(
+            world.workspace_for_new_window(Rect::new(0, 0, 0, 0)),
+            ws_dp3
+        );
+        assert_eq!(
+            world.workspace_for_new_window(Rect::new(9000, 9000, 800, 600)),
+            ws_dp3
+        );
+        // Negative-coordinate monitor hits cleanly.
+        let neg = WorldState::new(
+            vec![
+                make_mon("left", -1920, 1920, 1080, false),
+                make_mon("main", 0, 1920, 1080, true),
+            ],
+            CoreSettings::default(),
+        );
+        let left_ws = neg.monitors()[neg.monitor_order()[0]].visible_workspace;
+        assert_eq!(
+            neg.workspace_for_new_window(Rect::new(-1600, 100, 800, 600)),
+            left_ws
+        );
+        neg.assert_invariants(true, true);
+
+        // Overlapping/mirrored monitors prefer the currently focused monitor.
+        let overlap = WorldState::new(
+            vec![
+                make_mon("m0", 0, 1920, 1080, false),
+                make_mon("m1", 0, 1920, 1080, true),
+            ],
+            CoreSettings::default(),
+        );
+        let m1_ws = overlap.monitors()[overlap.monitor_order()[1]].visible_workspace;
+        assert_eq!(overlap.global_focus().workspace, m1_ws);
+        assert_eq!(
+            overlap.workspace_for_new_window(Rect::new(100, 100, 800, 600)),
+            m1_ws
+        );
+        overlap.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn empty_workspace_auto_orientation_tracks_monitor_handoff_move_and_rotation() {
+        let ws = |s: &str| LogicalWorkspaceName::parse(s).unwrap_or_else(|_| unreachable!());
+        let make_mon = |id: &str, x: i32, w: i32, h: i32, primary: bool| MonitorInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            is_primary: primary,
+            rect: Rect::new(x, 0, w, h),
+            work_area: Rect::new(x, 0, w, h),
+            coord_space: CoordSpace::Logical,
+            scale_factor: 1.0,
+            tiling_height_inset: 0,
+            appkit_screen_index: None,
+        };
+        let persistent: Vec<LogicalWorkspaceName> =
+            ["1", "2", "3", "4"].into_iter().map(ws).collect();
+
+        // Wayland bootstrap (landscape) -> [DP-2 (portrait, sec), DP-3 (landscape, pri)].
+        let mut world = WorldState::new(
+            vec![make_mon("wayland-bootstrap-0", 0, 1920, 1080, true)],
+            CoreSettings {
+                default_root_orientation: DefaultRootOrientation::Auto,
+                persistent_workspaces: persistent,
+                ..CoreSettings::default()
+            },
+        );
+        world.sync_monitors(vec![
+            make_mon("DP-2", 0, 1440, 2560, false),
+            make_mon("DP-3", 1440, 3440, 1440, true),
+        ]);
+        let (dp2, dp3) = (world.monitor_order()[0], world.monitor_order()[1]);
+        let ws1 = world.monitors()[dp3].visible_workspace;
+        let ws2 = world.monitors()[dp2].visible_workspace;
+        let ws3 = world
+            .workspace_by_name()
+            .get(&ws("3"))
+            .copied()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(world.workspaces()[ws1].name, ws("1"));
+        assert_eq!(world.workspaces()[ws2].name, ws("2"));
+        assert_eq!(
+            world.containers()[world.workspaces()[ws1].root_tiling()].orientation,
+            Orientation::Horizontal
+        );
+        assert_eq!(
+            world.containers()[world.workspaces()[ws2].root_tiling()].orientation,
+            Orientation::Vertical
+        );
+
+        // Moving empty ws3 from landscape DP-3 to portrait DP-2 flips it to Vertical.
+        world.reparent_workspace(ws3, dp2);
+        assert_eq!(
+            world.containers()[world.workspaces()[ws3].root_tiling()].orientation,
+            Orientation::Vertical
+        );
+
+        // Explicit user layout override on empty ws2 survives unrelated sync_monitors when
+        // DP-2's aspect ratio does not change, AND survives reparent/adopt onto another portrait monitor.
+        assert!(world.focus_workspace(ws2));
+        assert_eq!(
+            world.cmd_layout_on(ws2, None, true, &[LayoutToggleTarget::HTiles]),
+            Ok(true)
+        );
+        world.sync_monitors(vec![
+            make_mon("DP-2", 0, 1440, 2560, false),
+            make_mon("DP-3", 1440, 3440, 1400, true),
+        ]);
+        assert_eq!(
+            world.containers()[world.workspaces()[ws2].root_tiling()].orientation,
+            Orientation::Horizontal
+        );
+        let ws4 = world
+            .workspace_by_name()
+            .get(&ws("4"))
+            .copied()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            world.cmd_layout_on(ws4, None, true, &[LayoutToggleTarget::VTiles]),
+            Ok(true)
+        );
+        world.reparent_workspace(ws4, dp2);
+        assert!(world.focus_workspace(ws2));
+        world.sync_monitors(vec![
+            make_mon("DP-2-new", 0, 1440, 2560, false),
+            make_mon("DP-3", 1440, 3440, 1400, true),
+        ]);
+        assert_eq!(
+            world.containers()[world.workspaces()[ws2].root_tiling()].orientation,
+            Orientation::Horizontal
+        );
+
+        // Actually rotating DP-2 to landscape flips empty ws3 from Vertical to Horizontal.
+        world.sync_monitors(vec![
+            make_mon("DP-2", 0, 2560, 1440, false),
+            make_mon("DP-3", 2560, 3440, 1400, true),
+        ]);
+        assert_eq!(
+            world.containers()[world.workspaces()[ws3].root_tiling()].orientation,
+            Orientation::Horizontal
+        );
+
+        // Unplugging portrait DP-2 drains into landscape DP-3; rotating DP-3 to portrait flips it.
+        world.sync_monitors(vec![
+            make_mon("DP-2", 0, 1440, 2560, false),
+            make_mon("DP-3", 1440, 3440, 1400, true),
+        ]);
+        assert_eq!(
+            world.containers()[world.workspaces()[ws3].root_tiling()].orientation,
+            Orientation::Vertical
+        );
+        world.sync_monitors(vec![make_mon("DP-3", 0, 3440, 1440, true)]);
+        assert_eq!(
+            world.containers()[world.workspaces()[ws3].root_tiling()].orientation,
+            Orientation::Horizontal
+        );
+
+        // Non-empty workspace keeps its orientation when moved to a differently oriented monitor.
+        let root1 = world.workspaces()[ws1].root_tiling();
+        let _w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 800, 600),
+            WindowPlacement::Tiling { parent: root1 },
+            true,
+        );
+        let orig_orient = world.containers()[root1].orientation;
+        world.sync_monitors(vec![make_mon("DP-3", 0, 1440, 2560, true)]);
+        assert_eq!(
+            world.containers()[world.workspaces()[ws1].root_tiling()].orientation,
+            orig_orient
+        );
+        world.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn sync_empty_workspaces_auto_orientation_updates_only_empty_roots() {
+        let ws = |s: &str| LogicalWorkspaceName::parse(s).unwrap_or_else(|_| unreachable!());
+        let portrait = MonitorInfo {
+            id: "DP-2".to_owned(),
+            name: "DP-2".to_owned(),
+            is_primary: true,
+            rect: Rect::new(0, 0, 1440, 2560),
+            work_area: Rect::new(0, 0, 1440, 2560),
+            coord_space: CoordSpace::Logical,
+            scale_factor: 1.0,
+            tiling_height_inset: 0,
+            appkit_screen_index: None,
+        };
+        let mut world = WorldState::new(
+            vec![portrait],
+            CoreSettings {
+                default_root_orientation: DefaultRootOrientation::Horizontal,
+                persistent_workspaces: vec![ws("1"), ws("2")],
+                ..CoreSettings::default()
+            },
+        );
+        let ws1 = world
+            .workspace_by_name()
+            .get(&ws("1"))
+            .copied()
+            .unwrap_or_else(|| unreachable!());
+        let ws2 = world
+            .workspace_by_name()
+            .get(&ws("2"))
+            .copied()
+            .unwrap_or_else(|| unreachable!());
+        let root1 = world.workspaces()[ws1].root_tiling();
+        let _w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 800, 600),
+            WindowPlacement::Tiling { parent: root1 },
+            true,
+        );
+        world.settings.default_root_orientation = DefaultRootOrientation::Auto;
+        world.sync_empty_workspaces_auto_orientation();
+        assert_eq!(
+            world.containers()[world.workspaces()[ws1].root_tiling()].orientation,
+            Orientation::Horizontal
+        );
+        assert_eq!(
+            world.containers()[world.workspaces()[ws2].root_tiling()].orientation,
+            Orientation::Vertical
+        );
+        world.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn auto_accordion_uses_subtile_aspect_ratio_without_rotating_root_or_breaking_i7() {
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "DP-3",
+                0,
+                3440,
+                1440,
+                CoordSpace::Logical,
+                1.0,
+                0,
+            )],
+            CoreSettings::default(),
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+        // 3 windows: join W1+W2 vertically into left column (1720x1440, wider than tall).
+        let w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 800, 600),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let _w2 = must_insert(
+            &mut world,
+            2,
+            Rect::new(0, 0, 800, 600),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let _w3 = must_insert(
+            &mut world,
+            3,
+            Rect::new(0, 0, 800, 600),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        assert!(world.focus_window(w1, false));
+        assert_eq!(world.cmd_join_with(CardinalDirection::Right), Ok(true));
+        let (left_col, _) = world
+            .nearest_alive_tiling_parent(TilingChild::Window(w1))
+            .unwrap_or_else(|| unreachable!());
+        assert_ne!(left_col, root);
+        assert_eq!(
+            world.containers()[root].orientation,
+            Orientation::Horizontal
+        );
+        assert_eq!(
+            world.containers()[left_col].orientation,
+            Orientation::Vertical
+        );
+
+        // Auto accordion sees 1720x1440 (width >= height) -> HAccordion, root stays Horizontal!
+        assert_eq!(world.cmd_layout(&[LayoutToggleTarget::Accordion]), Ok(true));
+        assert_eq!(world.containers()[left_col].layout, LayoutKind::Accordion);
+        assert_eq!(
+            world.containers()[left_col].orientation,
+            Orientation::Horizontal
+        );
+        assert_eq!(
+            world.containers()[root].orientation,
+            Orientation::Horizontal
+        );
+        world.assert_invariants(true, true);
+
+        // Exiting back to Tiles restores I7 opposite orientation (Vertical) automatically.
+        assert_eq!(world.cmd_layout(&[LayoutToggleTarget::Tiles]), Ok(true));
+        assert_eq!(world.containers()[left_col].layout, LayoutKind::Tiles);
+        assert_eq!(
+            world.containers()[left_col].orientation,
+            Orientation::Vertical
+        );
+        assert_eq!(
+            world.containers()[root].orientation,
+            Orientation::Horizontal
+        );
+        world.assert_invariants(true, true);
+
+        // Explicit Horizontal/Vertical/Inherit modes are honored.
+        for (setting, expected) in [
+            (DefaultAccordionOrientation::Vertical, Orientation::Vertical),
+            (
+                DefaultAccordionOrientation::Horizontal,
+                Orientation::Horizontal,
+            ),
+        ] {
+            let mut copy = world.clone();
+            copy.settings.default_accordion_orientation = setting;
+            assert_eq!(copy.cmd_layout(&[LayoutToggleTarget::Accordion]), Ok(true));
+            assert_eq!(copy.containers()[left_col].orientation, expected);
+            assert_eq!(copy.containers()[root].orientation, Orientation::Horizontal);
+            copy.assert_invariants(true, true);
+        }
+        let mut inherit_copy = world.clone();
+        inherit_copy.settings.default_accordion_orientation = DefaultAccordionOrientation::Inherit;
+        assert_eq!(
+            inherit_copy.cmd_layout(&[LayoutToggleTarget::Accordion]),
+            Ok(true)
+        );
+        assert_eq!(
+            inherit_copy.containers()[left_col].orientation,
+            Orientation::Vertical
+        );
+        inherit_copy.assert_invariants(true, true);
+
+        // [Accordion, Horizontal, Vertical] enters via Auto (Horizontal) then cycles without rotating root.
+        let mut cycle = world.clone();
+        let cycle_seq = [
+            LayoutToggleTarget::Accordion,
+            LayoutToggleTarget::Horizontal,
+            LayoutToggleTarget::Vertical,
+        ];
+        assert_eq!(cycle.cmd_layout(&cycle_seq), Ok(true));
+        assert_eq!(cycle.containers()[left_col].layout, LayoutKind::Accordion);
+        assert_eq!(
+            cycle.containers()[left_col].orientation,
+            Orientation::Horizontal
+        );
+        assert_eq!(cycle.cmd_layout(&cycle_seq), Ok(true));
+        assert_eq!(
+            cycle.containers()[left_col].orientation,
+            Orientation::Vertical
+        );
+        assert_eq!(
+            cycle.containers()[root].orientation,
+            Orientation::Horizontal
+        );
+        cycle.assert_invariants(true, true);
+
+        // Narrow sub-tile (960x1080) on landscape monitor (1920x1080) resolves to Vertical via [Accordion],
+        // proving last_virtual_rect takes precedence over monitor work_area.
+        let mut narrow = WorldState::new(
+            vec![
+                test_monitor("land", 0, 1920, 1080, CoordSpace::Logical, 1.0, 0),
+                test_monitor("port", 1920, 1080, 1920, CoordSpace::Logical, 1.0, 0),
+            ],
+            CoreSettings::default(),
+        );
+        let ws_land = narrow.monitors()[narrow.monitor_order()[0]].visible_workspace;
+        let ws_port = narrow.monitors()[narrow.monitor_order()[1]].visible_workspace;
+        let r_land = narrow.workspaces()[ws_land].root_tiling();
+        let n1 = must_insert(
+            &mut narrow,
+            10,
+            Rect::new(0, 0, 800, 600),
+            WindowPlacement::Tiling { parent: r_land },
+            true,
+        );
+        let _n2 = must_insert(
+            &mut narrow,
+            11,
+            Rect::new(0, 0, 800, 600),
+            WindowPlacement::Tiling { parent: r_land },
+            true,
+        );
+        let _n3 = must_insert(
+            &mut narrow,
+            12,
+            Rect::new(0, 0, 800, 600),
+            WindowPlacement::Tiling { parent: r_land },
+            true,
+        );
+        assert!(narrow.focus_window(n1, false));
+        assert_eq!(narrow.cmd_join_with(CardinalDirection::Right), Ok(true));
+        let (narrow_col, _) = narrow
+            .nearest_alive_tiling_parent(TilingChild::Window(n1))
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            narrow.cmd_layout_on(ws_port, Some(n1), false, &[LayoutToggleTarget::Accordion]),
+            Ok(true)
+        );
+        assert_eq!(
+            narrow.containers()[narrow_col].orientation,
+            Orientation::Vertical
+        );
+        assert_eq!(
+            narrow.containers()[r_land].orientation,
+            Orientation::Horizontal
+        );
+        // Cross-workspace cmd_layout_on uses subject's resolved workspace for [HAccordion, VAccordion].
+        let mut cross = WorldState::new(
+            vec![
+                test_monitor("land", 0, 1920, 1080, CoordSpace::Logical, 1.0, 0),
+                test_monitor("port", 1920, 1080, 1920, CoordSpace::Logical, 1.0, 0),
+            ],
+            CoreSettings::default(),
+        );
+        let c_land = cross.monitors()[cross.monitor_order()[0]].visible_workspace;
+        let c_port = cross.monitors()[cross.monitor_order()[1]].visible_workspace;
+        let cr_port = cross.workspaces()[c_port].root_tiling();
+        let p1 = must_insert(
+            &mut cross,
+            20,
+            Rect::new(1920, 0, 500, 500),
+            WindowPlacement::Tiling { parent: cr_port },
+            false,
+        );
+        let _p2 = must_insert(
+            &mut cross,
+            21,
+            Rect::new(1920, 0, 500, 500),
+            WindowPlacement::Tiling { parent: cr_port },
+            false,
+        );
+        let _p3 = must_insert(
+            &mut cross,
+            22,
+            Rect::new(1920, 0, 500, 500),
+            WindowPlacement::Tiling { parent: cr_port },
+            false,
+        );
+        assert!(cross.focus_window(p1, false));
+        assert_eq!(cross.cmd_join_with(CardinalDirection::Down), Ok(true));
+        let (wide_row, _) = cross
+            .nearest_alive_tiling_parent(TilingChild::Window(p1))
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            cross.cmd_layout_on(
+                c_land,
+                Some(p1),
+                false,
+                &[
+                    LayoutToggleTarget::VAccordion,
+                    LayoutToggleTarget::HAccordion
+                ],
+            ),
+            Ok(true)
+        );
+        // wide_row on portrait monitor is 1080x960 (width > height) -> Horizontal.
+        assert_eq!(
+            cross.containers()[wide_row].orientation,
+            Orientation::Horizontal
+        );
+        assert_eq!(
+            cross.containers()[cr_port].orientation,
+            Orientation::Vertical
+        );
+        cross.assert_invariants(true, true);
+        narrow.assert_invariants(true, true);
+    }
+
+    #[test]
+    fn rotating_tiles_inside_nested_accordion_stops_at_accordion_without_rotating_root() {
+        let mut world = WorldState::new(
+            vec![test_monitor(
+                "m1",
+                0,
+                1920,
+                1080,
+                CoordSpace::Logical,
+                1.0,
+                0,
+            )],
+            CoreSettings {
+                flatten_containers: false,
+                opposite_orientation: true,
+                ..CoreSettings::default()
+            },
+        );
+        let ws = world.global_focus().workspace;
+        let root = world.workspaces()[ws].root_tiling();
+        let w1 = must_insert(
+            &mut world,
+            1,
+            Rect::new(0, 0, 400, 400),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w2 = must_insert(
+            &mut world,
+            2,
+            Rect::new(0, 0, 400, 400),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let w3 = must_insert(
+            &mut world,
+            3,
+            Rect::new(0, 0, 400, 400),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        let _w4 = must_insert(
+            &mut world,
+            4,
+            Rect::new(0, 0, 400, 400),
+            WindowPlacement::Tiling { parent: root },
+            true,
+        );
+        assert!(world.focus_window(w1, false));
+        assert_eq!(world.cmd_join_with(CardinalDirection::Right), Ok(true));
+        assert!(world.focus_window(w3, false));
+        assert_eq!(world.cmd_join_with(CardinalDirection::Left), Ok(true));
+        let (acc, _) = world
+            .nearest_alive_tiling_parent(TilingChild::Window(w1))
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            world.cmd_layout_on(ws, Some(w1), false, &[LayoutToggleTarget::VAccordion]),
+            Ok(true)
+        );
+        // Nest [w1, w2] inside `acc` via split so we have root(H,Tiles) -> acc(V,Acc) -> sub(H,Tiles).
+        assert!(world.focus_window(w1, false));
+        assert_eq!(world.cmd_split(SplitOrientation::Horizontal), Ok(true));
+        let (sub, _) = world
+            .nearest_alive_tiling_parent(TilingChild::Window(w1))
+            .unwrap_or_else(|| unreachable!());
+        assert!(world.focus_window(w2, false));
+        assert_eq!(world.cmd_move(CardinalDirection::Left), Ok(true));
+        assert_eq!(
+            world.containers()[root].orientation,
+            Orientation::Horizontal
+        );
+        assert_eq!(world.containers()[acc].layout, LayoutKind::Accordion);
+        assert_eq!(world.containers()[acc].orientation, Orientation::Vertical);
+        assert_eq!(world.containers()[sub].layout, LayoutKind::Tiles);
+        assert_eq!(world.containers()[sub].orientation, Orientation::Horizontal);
+
+        // Rotating `sub` to Vertical flips `acc` to Horizontal and stops before `root`!
+        assert_eq!(
+            world.cmd_layout_on(ws, Some(w1), false, &[LayoutToggleTarget::Vertical]),
+            Ok(true)
+        );
+        assert_eq!(world.containers()[sub].orientation, Orientation::Vertical);
+        assert_eq!(world.containers()[acc].orientation, Orientation::Horizontal);
+        assert_eq!(
+            world.containers()[root].orientation,
+            Orientation::Horizontal
+        );
+        world.assert_invariants(true, true);
     }
 }

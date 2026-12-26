@@ -13,12 +13,13 @@ pub use keymap::{
 };
 pub use parser::{default_config, parse_config_str};
 pub use schema::{
-    CONFIG_REGEX_SIZE_LIMIT_BYTES, ConfigDiagnostic, ConfigVersion, DefaultRootLayoutConfig,
-    DefaultRootOrientationConfig, DiagnosticSeverity, DynamicConfigValue, ExecConfig,
-    FocusFollowsMouseConfig, GapsConfig, IpcConfig, KdeConfig, LegacyWindowMatcher, LinuxConfig,
-    NewWindowPlacementConfig, ParseConfigResult, ParseOptions, PerMonitorValue, SourceSpan,
-    SynthesizedConfig, TargetOs, TargetProfile, WindowDetectedCallback, WindowDetectedMatcher,
-    WindowsConfig, WindowsHideStrategy, WindowsHotkeyBackend, compile_case_insensitive_regex,
+    CONFIG_REGEX_SIZE_LIMIT_BYTES, ConfigDiagnostic, ConfigVersion,
+    DefaultAccordionOrientationConfig, DefaultRootLayoutConfig, DefaultRootOrientationConfig,
+    DiagnosticSeverity, DynamicConfigValue, ExecConfig, FocusFollowsMouseConfig, GapsConfig,
+    IpcConfig, KdeConfig, LegacyWindowMatcher, LinuxConfig, NewWindowPlacementConfig,
+    ParseConfigResult, ParseOptions, PerMonitorValue, SourceSpan, SynthesizedConfig, TargetOs,
+    TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
+    WindowsHideStrategy, WindowsHotkeyBackend, compile_case_insensitive_regex,
     resolve_monitor_description,
 };
 
@@ -1025,5 +1026,45 @@ esc = 'mode main'
             &mac_opts(),
         );
         assert_eq!(invalid_res.errors.len(), 1);
+    }
+
+    #[test]
+    fn default_accordion_orientation_defaults_to_auto_and_validates_values() {
+        let default_res = parse_config_str("config-version = 2\n", &mac_opts());
+        assert_eq!(default_res.errors, [] as [ConfigDiagnostic; 0]);
+        assert_eq!(
+            default_res.active_config().default_accordion_orientation,
+            DefaultAccordionOrientationConfig::Auto
+        );
+
+        for (raw, expected) in [
+            ("auto", DefaultAccordionOrientationConfig::Auto),
+            ("horizontal", DefaultAccordionOrientationConfig::Horizontal),
+            ("vertical", DefaultAccordionOrientationConfig::Vertical),
+            ("inherit", DefaultAccordionOrientationConfig::Inherit),
+        ] {
+            let res = parse_config_str(
+                &format!("config-version = 2\ndefault-accordion-orientation = '{raw}'\n"),
+                &mac_opts(),
+            );
+            assert_eq!(res.errors, [] as [ConfigDiagnostic; 0]);
+            assert_eq!(res.active_config().default_accordion_orientation, expected);
+        }
+
+        let overlay = parse_config_str(
+            "config-version = 2\n[os.macos]\ndefault-accordion-orientation = 'vertical'\n",
+            &mac_opts(),
+        );
+        assert_eq!(overlay.errors, [] as [ConfigDiagnostic; 0]);
+        assert_eq!(
+            overlay.active_config().default_accordion_orientation,
+            DefaultAccordionOrientationConfig::Vertical
+        );
+
+        let bad = parse_config_str(
+            "config-version = 2\ndefault-accordion-orientation = 'diagonal'\n",
+            &mac_opts(),
+        );
+        assert_eq!(bad.errors.len(), 1);
     }
 }

@@ -1724,7 +1724,9 @@ impl DaemonBrain {
                 .iter()
                 .map(|&mk| self.world.monitors()[mk].info.clone())
                 .collect();
+            let old_orient = self.world.settings.default_root_orientation;
             self.world.settings = build_core_settings(&new_cfg, &monitors);
+            let new_orient = self.world.settings.default_root_orientation;
             self.runtime_gaps = super::RuntimeGaps::default();
             self.config = new_cfg;
             self.config_path = loaded.active_path;
@@ -1734,6 +1736,9 @@ impl DaemonBrain {
             self.sync_start_at_login(false);
             self.clear_all_clamped_windows();
             self.world.gc_and_sync_workspaces();
+            if old_orient != new_orient && new_orient == aero_core::DefaultRootOrientation::Auto {
+                self.world.sync_empty_workspaces_auto_orientation();
+            }
             self.world.refresh_model();
 
             // Repair active_mode and re-bind OS hotkeys ONLY when enabled (`H2`, `M1 #8`).

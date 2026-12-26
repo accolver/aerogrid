@@ -183,9 +183,20 @@ fn seed_scenario_windows(
         let handle = PlatformWindowHandle(w.id);
         titles_by_handle.insert(handle, title.clone());
         handle_to_scenario_id.insert(handle, w.id);
-        let frame = w.rect.as_ref().map_or(Rect::new(0, 0, 800, 600), |r| {
-            Rect::new(r.x, r.y, r.width, r.height)
-        });
+        let frame = w.rect.as_ref().map_or_else(
+            || {
+                let ws = brain.world().global_focus().workspace;
+                let mon = brain.world().workspaces()[ws].monitor();
+                let wa = brain.world().monitors()[mon].info.work_area;
+                Rect::new(
+                    wa.x,
+                    wa.y,
+                    800.min(wa.width.max(1)),
+                    600.min(wa.height.max(1)),
+                )
+            },
+            |r| Rect::new(r.x, r.y, r.width, r.height),
+        );
 
         let now = clock.advance_ms(1);
         brain.push_platform_event(PlatformEvent::WindowCreated {

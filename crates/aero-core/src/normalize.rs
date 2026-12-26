@@ -3,8 +3,8 @@
 use smallvec::SmallVec;
 
 use crate::world::{
-    ContainerKey, ContainerLifeStatus, ContainerParent, Orientation, TilingChild, WindowPlacement,
-    WorkspaceKey, WorldState, sanitize_weight,
+    ContainerKey, ContainerLifeStatus, ContainerParent, LayoutKind, Orientation, TilingChild,
+    WindowPlacement, WorkspaceKey, WorldState, sanitize_weight,
 };
 
 impl WorldState {
@@ -233,11 +233,17 @@ impl WorldState {
                     parent_effective_orient
                 }
                 ContainerLifeStatus::Alive => {
-                    let flipped = parent_effective_orient.opposite();
-                    if let Some(c) = self.containers.get_mut(container) {
-                        c.orientation = flipped;
+                    if let Some(c) = self.containers.get(container)
+                        && c.layout == LayoutKind::Accordion
+                    {
+                        c.orientation
+                    } else {
+                        let flipped = parent_effective_orient.opposite();
+                        if let Some(c) = self.containers.get_mut(container) {
+                            c.orientation = flipped;
+                        }
+                        flipped
                     }
-                    flipped
                 }
             }
         };
@@ -294,9 +300,21 @@ impl WorldState {
                     .containers
                     .get(cursor)
                     .is_some_and(|c| c.life_status == ContainerLifeStatus::Alive);
+            let is_nested_accordion = !is_root
+                && is_alive
+                && self
+                    .containers
+                    .get(cursor)
+                    .is_some_and(|c| c.layout == LayoutKind::Accordion);
             if is_alive {
                 if let Some(c) = self.containers.get_mut(cursor) {
                     c.orientation = desired;
+                }
+                if is_nested_accordion {
+                    if let Some(ws) = self.container_workspace(cursor) {
+                        self.normalize_workspace(ws);
+                    }
+                    break;
                 }
                 desired = desired.opposite();
             }

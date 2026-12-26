@@ -126,6 +126,28 @@ impl DefaultRootOrientation {
             }
         }
     }
+
+    const fn auto_axis_changed(old_wa: Rect, new_wa: Rect) -> bool {
+        old_wa.width <= 0
+            || old_wa.height <= 0
+            || !matches!(
+                (
+                    Self::Auto.resolve_for_rect(old_wa),
+                    Self::Auto.resolve_for_rect(new_wa)
+                ),
+                (Orientation::Horizontal, Orientation::Horizontal)
+                    | (Orientation::Vertical, Orientation::Vertical)
+            )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DefaultAccordionOrientation {
+    #[default]
+    Auto,
+    Horizontal,
+    Vertical,
+    Inherit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +202,7 @@ pub struct CoreSettings {
     pub opposite_orientation: bool,
     pub default_root_layout: LayoutKind,
     pub default_root_orientation: DefaultRootOrientation,
+    pub default_accordion_orientation: DefaultAccordionOrientation,
     pub accordion_padding: i32,
     pub gaps: GapConfig,
     /// Resolved logical gaps in `monitor_order` for this topology; empty for uniform gaps.
@@ -195,6 +218,7 @@ impl Default for CoreSettings {
             opposite_orientation: true,
             default_root_layout: LayoutKind::Tiles,
             default_root_orientation: DefaultRootOrientation::Auto,
+            default_accordion_orientation: DefaultAccordionOrientation::Auto,
             accordion_padding: 30,
             gaps: GapConfig::default(),
             monitor_gaps: Vec::new(),
@@ -662,6 +686,82 @@ impl WorldState {
 
     pub fn monitor_order(&self) -> &[MonitorKey] {
         &self.monitor_order
+    }
+
+    /// Returns the first monitor in `monitor_order` whose `rect` contains `pt`.
+    #[must_use]
+    pub fn monitor_at_point(&self, pt: Point) -> Option<MonitorKey> {
+        self.monitor_order
+            .iter()
+            .copied()
+            .find(|&mk| self.monitors[mk].info.rect.contains_point(pt))
+    }
+
+    /// Resolves the target visible workspace for a newly created window from `initial_frame`.
+    ///
+    /// Uses `initial_frame.center()` when `initial_frame` has positive dimensions, preferring the
+    /// currently focused monitor when monitors overlap or are mirrored, and falling back to
+    /// `global_focus.workspace` for degenerate or off-screen frames.
+    #[must_use]
+    pub fn workspace_for_new_window(&self, initial_frame: Rect) -> WorkspaceKey {
+        if initial_frame.width > 0 && initial_frame.height > 0 {
+            let center = initial_frame.center();
+            let focused_ws = self.global_focus.workspace;
+            if let Some(focused_mon) = self.workspaces.get(focused_ws).map(|w| w.monitor)
+                && self
+                    .monitors
+                    .get(focused_mon)
+                    .is_some_and(|m| m.info.rect.contains_point(center))
+            {
+                return focused_ws;
+            }
+            if let Some(mk) = self.monitor_at_point(center) {
+                return self.monitors[mk].visible_workspace;
+            }
+        }
+        self.global_focus.workspace
+    }
+
+    /// Updates `ws`'s root container orientation to match its monitor's aspect ratio when
+    /// `default_root_orientation == Auto` and `ws` is effectively empty.
+    pub(crate) fn sync_auto_root_orientation(&mut self, ws: WorkspaceKey) {
+        if self.settings.default_root_orientation != DefaultRootOrientation::Auto
+            || !self.is_workspace_effectively_empty(ws)
+        {
+            return;
+        }
+        let Some((mon, root)) = self.workspaces.get(ws).map(|w| (w.monitor, w.root_tiling)) else {
+            return;
+        };
+        let Some(work_area) = self.monitors.get(mon).map(|m| m.info.work_area) else {
+            return;
+        };
+        if work_area.width <= 0 || work_area.height <= 0 {
+            return;
+        }
+        let desired = DefaultRootOrientation::Auto.resolve_for_rect(work_area);
+        let changed = self.containers.get_mut(root).is_some_and(|r| {
+            if r.orientation == desired {
+                false
+            } else {
+                r.orientation = desired;
+                true
+            }
+        });
+        if changed {
+            ws_key_mark_dirty(self, ws);
+        }
+    }
+
+    /// Re-resolves `Auto` root orientation across all currently empty workspaces.
+    pub fn sync_empty_workspaces_auto_orientation(&mut self) {
+        if self.settings.default_root_orientation != DefaultRootOrientation::Auto {
+            return;
+        }
+        let ws_keys: Vec<WorkspaceKey> = self.workspaces.keys().collect();
+        for ws in ws_keys {
+            self.sync_auto_root_orientation(ws);
+        }
     }
 
     pub fn workspaces(&self) -> &SlotMap<WorkspaceKey, WorkspaceNode> {
@@ -2341,9 +2441,17 @@ impl WorldState {
             }
         }
 
+        let old_wa = self.monitors.get(old_monitor).map(|m| m.info.work_area);
+        let new_wa = self.monitors.get(target_monitor).map(|m| m.info.work_area);
         if let Some(ws_node) = self.workspaces.get_mut(ws) {
             ws_node.monitor = target_monitor;
             ws_node.layout_dirty = true;
+        }
+        if old_wa
+            .zip(new_wa)
+            .is_some_and(|(o, n)| DefaultRootOrientation::auto_axis_changed(o, n))
+        {
+            self.sync_auto_root_orientation(ws);
         }
         if let Some(dst_mon) = self.monitors.get_mut(target_monitor) {
             if !dst_mon.workspaces.contains(&ws) {
@@ -2473,13 +2581,25 @@ impl WorldState {
         let mut fresh_new_monitors: Vec<(MonitorKey, WorkspaceKey)> = Vec::new();
         for (i, (info, is_virtual, existing)) in desired_matches.into_iter().enumerate() {
             if let Some(mk) = existing {
+                let mut ws_to_sync: Vec<WorkspaceKey> = Vec::new();
                 if let Some(mon) = self.monitors.get_mut(mk) {
+                    let old_wa = mon.info.work_area;
+                    let new_wa = info.work_area;
+                    let auto_axis_flipped = self.settings.default_root_orientation
+                        == DefaultRootOrientation::Auto
+                        && DefaultRootOrientation::auto_axis_changed(old_wa, new_wa);
                     mon.info = info;
                     for &ws in &mon.workspaces {
                         if let Some(w) = self.workspaces.get_mut(ws) {
                             w.layout_dirty = true;
                         }
+                        if auto_axis_flipped {
+                            ws_to_sync.push(ws);
+                        }
                     }
+                }
+                for ws in ws_to_sync {
+                    self.sync_auto_root_orientation(ws);
                 }
                 new_order.push(mk);
             } else if let Some(old_mk) = adopt_slot[i] {
@@ -2571,6 +2691,8 @@ impl WorldState {
             let ws_name = self.next_unused_numeric_workspace_name();
             return self.insert_monitor_with_initial_workspace(info, is_virtual_fallback, ws_name);
         };
+        let axis_changed =
+            DefaultRootOrientation::auto_axis_changed(old_node.info.work_area, info.work_area);
         let new_mk = self.monitors.insert(MonitorNode {
             info,
             is_virtual_fallback,
@@ -2584,6 +2706,9 @@ impl WorldState {
                 ws_node.monitor = new_mk;
                 ws_node.layout_dirty = true;
             }
+            if axis_changed {
+                self.sync_auto_root_orientation(ws);
+            }
         }
         new_mk
     }
@@ -2592,10 +2717,16 @@ impl WorldState {
         let Some(old_node) = self.monitors.remove(old_mk) else {
             return;
         };
+        let axis_changed = self.monitors.get(survivor).is_some_and(|m| {
+            DefaultRootOrientation::auto_axis_changed(old_node.info.work_area, m.info.work_area)
+        });
         for ws in old_node.workspaces {
             if let Some(ws_node) = self.workspaces.get_mut(ws) {
                 ws_node.monitor = survivor;
                 ws_node.layout_dirty = true;
+            }
+            if axis_changed {
+                self.sync_auto_root_orientation(ws);
             }
             if let Some(dst) = self.monitors.get_mut(survivor) {
                 if !dst.workspaces.contains(&ws) {
@@ -2620,6 +2751,13 @@ impl WorldState {
         if old_monitor == target_monitor || !self.monitors.contains_key(target_monitor) {
             return;
         }
+        let axis_changed = self
+            .monitors
+            .get(old_monitor)
+            .zip(self.monitors.get(target_monitor))
+            .is_some_and(|(src, dst)| {
+                DefaultRootOrientation::auto_axis_changed(src.info.work_area, dst.info.work_area)
+            });
         if let Some(old_mon) = self.monitors.get_mut(old_monitor) {
             old_mon.workspaces.retain(|&w| w != ws);
             old_mon.workspace_mru.retain(|&w| w != ws);
@@ -2630,6 +2768,9 @@ impl WorldState {
         if let Some(ws_node) = self.workspaces.get_mut(ws) {
             ws_node.monitor = target_monitor;
             ws_node.layout_dirty = true;
+        }
+        if axis_changed {
+            self.sync_auto_root_orientation(ws);
         }
         if let Some(dst_mon) = self.monitors.get_mut(target_monitor) {
             if !dst_mon.workspaces.contains(&ws) {
@@ -3276,12 +3417,15 @@ impl WorldState {
                 let p_orient = self.containers[parent].orientation;
                 match c.life_status {
                     ContainerLifeStatus::Alive => {
-                        let alive_ancestor = self.resolve_alive_container(parent).unwrap_or(parent);
-                        assert_eq!(
-                            c.orientation,
-                            self.containers[alive_ancestor].orientation.opposite(),
-                            "I7 violation: Alive nested container {ck:?} orientation did not flip opposite ancestor"
-                        );
+                        if c.layout != LayoutKind::Accordion {
+                            let alive_ancestor =
+                                self.resolve_alive_container(parent).unwrap_or(parent);
+                            assert_eq!(
+                                c.orientation,
+                                self.containers[alive_ancestor].orientation.opposite(),
+                                "I7 violation: Alive nested container {ck:?} orientation did not flip opposite ancestor"
+                            );
+                        }
                     }
                     ContainerLifeStatus::MustBeFlattened => {
                         assert_eq!(
