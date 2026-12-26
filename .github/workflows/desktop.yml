@@ -11,7 +11,7 @@ on:
       - 'Cargo.*'
   pull_request:
     paths-ignore:
-      - '*.md'
+      - '**/*.md'
       - '.spec-to-ship/**'
   workflow_dispatch:
     inputs:
