@@ -132,6 +132,116 @@ pub fn resolve_private_state_dir() -> io::Result<PathBuf> {
     }
 }
 
+/// Appends a bounded diagnostic line to the user's private `0600` startup log file
+/// (`~/Library/Logs/AeroGrid/startup.log` on macOS; `<state_dir>/startup.log` on other Unix).
+///
+/// Uses `getpwuid_r` fallback when `HOME` is scrubbed by `launchd`, enforces `0700` non-symlink
+/// directory ownership, opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifies `fstat`
+/// ownership and regular-file type, caps each entry at 16 KiB, and truncates before exceeding
+/// 256 KiB.
+pub fn append_private_startup_log(message: &str) -> io::Result<PathBuf> {
+    let euid = current_euid();
+    let log_dir = {
+        #[cfg(target_os = "macos")]
+        {
+            resolve_passwd_home_dir(euid)?
+                .join("Library")
+                .join("Logs")
+                .join("AeroGrid")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            resolve_private_state_dir()?
+        }
+    };
+    append_private_startup_log_in_dir(&log_dir, message)
+}
+
+/// Implementation of [`append_private_startup_log`] scoped to a specific private directory
+/// (exposed for deterministic unit testing).
+pub fn append_private_startup_log_in_dir(log_dir: &Path, message: &str) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const MAX_ENTRY_BYTES: usize = 16 * 1024;
+    const MAX_LOG_BYTES: u64 = 256 * 1024;
+
+    let euid = current_euid();
+    if let Some(parent) = log_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut dir_builder = fs::DirBuilder::new();
+    dir_builder.mode(0o700);
+    match dir_builder.create(log_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+
+    let dir_cstr = path_to_cstring(log_dir)?;
+    // SAFETY: `open` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` opens only a real
+    // directory leaf without following symlinks and prevents FD inheritance into child processes.
+    let raw_dir_fd = unsafe {
+        libc::open(
+            dir_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_dir_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_dir_fd >= 0` is a newly created descriptor transferred to `OwnedFd`.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir_fd) };
+    verify_dir_fd_owner_and_mode(dir_fd.as_raw_fd(), euid)?;
+
+    let file_name =
+        CString::new("startup.log").map_err(|_| io::Error::other("invalid static log filename"))?;
+    // SAFETY: `openat` uses our verified `dir_fd` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and `0600`.
+    let raw_file_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            file_name.as_ptr(),
+            libc::O_CREAT
+                | libc::O_WRONLY
+                | libc::O_APPEND
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_file_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_file_fd >= 0` is a newly created descriptor transferred to `fs::File`.
+    let mut file = unsafe { fs::File::from_raw_fd(raw_file_fd) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "startup.log must be a private 0600 regular file owned by the current user",
+        ));
+    }
+
+    let trimmed = if message.len() > MAX_ENTRY_BYTES {
+        let mut end = MAX_ENTRY_BYTES;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        &message[..end]
+    } else {
+        message
+    };
+    let line = format!("[pid={}] {}\n", std::process::id(), trimmed.trim_end());
+    if meta.len().saturating_add(line.len() as u64) > MAX_LOG_BYTES {
+        file.set_len(0)?;
+    }
+    file.write_all(line.as_bytes())?;
+    Ok(log_dir.join("startup.log"))
+}
+
 /// Verifies the peer's effective UID over a connected Unix domain socket using `SO_PEERCRED`
 /// (Linux) or `getpeereid` (macOS/BSD), enforcing `peer_uid == current_euid()` (`TDD.md §5.2`).
 pub fn verify_peer_uid(fd: RawFd) -> io::Result<u32> {
@@ -1042,5 +1152,53 @@ mod tests {
         assert!(fs::create_dir(&bad_dir).is_ok());
         assert!(fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o755)).is_ok());
         assert!(write_private_file_0600_atomic(&bad_dir.join("s.json"), b"x").is_err());
+    }
+
+    #[test]
+    fn startup_log_enforces_0700_0600_nofollow_and_size_bounds() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir failed");
+        };
+        let log_dir = tmp.path().join("logs");
+        let Ok(log_path) = append_private_startup_log_in_dir(&log_dir, "first startup error")
+        else {
+            panic!("startup log write failed");
+        };
+        let Ok(dir_meta) = fs::symlink_metadata(&log_dir) else {
+            panic!("dir metadata failed");
+        };
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        let Ok(file_meta) = fs::symlink_metadata(&log_path) else {
+            panic!("file metadata failed");
+        };
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        let Ok(content) = fs::read_to_string(&log_path) else {
+            panic!("read log failed");
+        };
+        assert!(content.contains("first startup error"));
+
+        // Per-entry cap (16 KiB) and file cap (256 KiB).
+        let huge = "x".repeat(32 * 1024);
+        for _ in 0..20 {
+            assert!(append_private_startup_log_in_dir(&log_dir, &huge).is_ok());
+        }
+        let Ok(bounded_meta) = fs::symlink_metadata(&log_path) else {
+            panic!("bounded metadata failed");
+        };
+        assert!(bounded_meta.len() <= 256 * 1024);
+
+        // Symlinked startup.log MUST be rejected via O_NOFOLLOW.
+        let decoy = tmp.path().join("decoy.txt");
+        assert!(fs::write(&decoy, "keep").is_ok());
+        assert!(fs::remove_file(&log_path).is_ok());
+        assert!(symlink(&decoy, &log_path).is_ok());
+        assert!(append_private_startup_log_in_dir(&log_dir, "should fail").is_err());
+        assert_eq!(fs::read_to_string(&decoy).ok().as_deref(), Some("keep"));
+
+        // Pre-existing group/world-readable startup.log MUST be rejected.
+        assert!(fs::remove_file(&log_path).is_ok());
+        assert!(fs::write(&log_path, "old").is_ok());
+        assert!(fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644)).is_ok());
+        assert!(append_private_startup_log_in_dir(&log_dir, "should fail").is_err());
     }
 }

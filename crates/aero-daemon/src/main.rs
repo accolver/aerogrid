@@ -1210,7 +1210,7 @@ struct LoadedStartupConfig {
 fn load_startup_config(
     config_path: Option<&std::path::Path>,
     profile: aero_config::TargetProfile,
-) -> Result<LoadedStartupConfig, u8> {
+) -> Result<LoadedStartupConfig, String> {
     use aero_config::{ParseOptions, default_config, parse_config_str};
     use aero_daemon::{ConfigDiscovery, discover_config_file_from_env};
 
@@ -1229,11 +1229,9 @@ fn load_startup_config(
             });
         }
         ConfigDiscovery::Ambiguous(candidates) => {
-            eprintln!(
-                "ERROR: {}",
-                ConfigDiscovery::format_ambiguous_error(&candidates)
-            );
-            return Err(2);
+            let msg = ConfigDiscovery::format_ambiguous_error(&candidates);
+            eprintln!("ERROR: {msg}");
+            return Err(msg);
         }
         ConfigDiscovery::File(p) => std::path::absolute(&p).unwrap_or(p),
     };
@@ -1241,16 +1239,29 @@ fn load_startup_config(
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(err) => {
-            eprintln!("ERROR: failed to read config '{}': {err}", path.display());
-            return Err(2);
+            let msg = format!("failed to read config '{}': {err}", path.display());
+            eprintln!("ERROR: {msg}");
+            return Err(msg);
         }
     };
     let res = parse_config_str(&raw, &opts);
     if !res.allow_reload_config() {
+        let mut lines = Vec::with_capacity(res.errors.len());
         for e in &res.errors {
-            eprintln!("{}", e.format_upstream());
+            let formatted = e.format_upstream();
+            eprintln!("{formatted}");
+            lines.push(formatted);
         }
-        return Err(2);
+        let msg = if lines.is_empty() {
+            format!("invalid configuration in '{}'", path.display())
+        } else {
+            format!(
+                "invalid configuration in '{}':\n{}",
+                path.display(),
+                lines.join("\n")
+            )
+        };
+        return Err(msg);
     }
     for e in &res.errors {
         eprintln!("WARN: config error (non-fatal): {}", e.format_upstream());
@@ -1267,7 +1278,7 @@ fn load_startup_config(
 }
 
 #[cfg(any(unix, windows))]
-fn resolve_socket_and_wal(flags: &DaemonCliFlags) -> Result<(PathBuf, PathBuf), u8> {
+fn resolve_socket_and_wal(flags: &DaemonCliFlags) -> Result<(PathBuf, PathBuf), String> {
     #[cfg(unix)]
     let socket_path = {
         use aero_ipc::unix_sec::resolve_default_socket_path;
@@ -1277,8 +1288,9 @@ fn resolve_socket_and_wal(flags: &DaemonCliFlags) -> Result<(PathBuf, PathBuf), 
             None => match resolve_default_socket_path() {
                 Ok(p) => p,
                 Err(err) => {
-                    eprintln!("ERROR: cannot resolve IPC socket path: {err}");
-                    return Err(2);
+                    let msg = format!("cannot resolve IPC socket path: {err}");
+                    eprintln!("ERROR: {msg}");
+                    return Err(msg);
                 }
             },
         }
@@ -1299,12 +1311,14 @@ fn resolve_socket_and_wal(flags: &DaemonCliFlags) -> Result<(PathBuf, PathBuf), 
         };
 
         let Some(pipe_str) = raw_path.to_str() else {
-            eprintln!("ERROR: Windows Named Pipe path must be valid UTF-8");
-            return Err(2);
+            let msg = "Windows Named Pipe path must be valid UTF-8".to_owned();
+            eprintln!("ERROR: {msg}");
+            return Err(msg);
         };
         if let Err(err) = aero_ipc::validate_windows_pipe_path(pipe_str) {
-            eprintln!("ERROR: {err}");
-            return Err(2);
+            let msg = err.to_string();
+            eprintln!("ERROR: {msg}");
+            return Err(msg);
         }
         raw_path
     };
@@ -1312,18 +1326,20 @@ fn resolve_socket_and_wal(flags: &DaemonCliFlags) -> Result<(PathBuf, PathBuf), 
     if flags.wal_path.is_none()
         && let Err(err) = aero_daemon::wal::check_legacy_recovery()
     {
-        eprintln!(
-            "ERROR: cannot start AeroGrid. Finish recovery with the previous version first ({err})."
+        let msg = format!(
+            "cannot start AeroGrid. Finish recovery with the previous version first ({err})."
         );
-        return Err(2);
+        eprintln!("ERROR: {msg}");
+        return Err(msg);
     }
     let wal_path = match &flags.wal_path {
         Some(p) => p.clone(),
         None => match resolve_default_wal_path() {
             Ok(p) => p,
             Err(err) => {
-                eprintln!("ERROR: cannot resolve WAL path: {err}");
-                return Err(2);
+                let msg = format!("cannot resolve WAL path: {err}");
+                eprintln!("ERROR: {msg}");
+                return Err(msg);
             }
         },
     };
@@ -1771,17 +1787,16 @@ async fn run_wayland_daemon_async(
         WaylandBackendKind::Gnome => TargetProfile::LinuxGnome,
         WaylandBackendKind::Kde => TargetProfile::LinuxKde,
     };
-    let LoadedStartupConfig {
+    let Ok(LoadedStartupConfig {
         synthesized,
         resolved_path: resolved_config_path,
         content_hash: initial_config_hash,
-    } = match load_startup_config(flags.config_path.as_deref(), profile) {
-        Ok(loaded) => loaded,
-        Err(code) => return code,
+    }) = load_startup_config(flags.config_path.as_deref(), profile)
+    else {
+        return 2;
     };
-    let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
-        Ok(pair) => pair,
-        Err(code) => return code,
+    let Ok((socket_path, wal_path)) = resolve_socket_and_wal(&flags) else {
+        return 2;
     };
 
     let hub = SubscriberHub::new();
@@ -2077,17 +2092,16 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
     use aero_platform::{PlatformEvent, SimInstant};
 
     let profile = TargetProfile::LinuxX11;
-    let LoadedStartupConfig {
+    let Ok(LoadedStartupConfig {
         synthesized,
         resolved_path: resolved_config_path,
         content_hash: initial_config_hash,
-    } = match load_startup_config(flags.config_path.as_deref(), profile) {
-        Ok(loaded) => loaded,
-        Err(code) => return code,
+    }) = load_startup_config(flags.config_path.as_deref(), profile)
+    else {
+        return 2;
     };
-    let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
-        Ok(pair) => pair,
-        Err(code) => return code,
+    let Ok((socket_path, wal_path)) = resolve_socket_and_wal(&flags) else {
+        return 2;
     };
 
     let hub = SubscriberHub::new();
@@ -2444,17 +2458,16 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
     use aero_platform::{CoordSpace, MonitorInfo, Rect};
 
     let profile = default_host_profile();
-    let LoadedStartupConfig {
+    let Ok(LoadedStartupConfig {
         synthesized,
         resolved_path: resolved_config_path,
         content_hash: initial_config_hash,
-    } = match load_startup_config(flags.config_path.as_deref(), profile) {
-        Ok(loaded) => loaded,
-        Err(code) => return code,
+    }) = load_startup_config(flags.config_path.as_deref(), profile)
+    else {
+        return 2;
     };
-    let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
-        Ok(pair) => pair,
-        Err(code) => return code,
+    let Ok((socket_path, wal_path)) = resolve_socket_and_wal(&flags) else {
+        return 2;
     };
 
     let hub = SubscriberHub::new();
@@ -2610,45 +2623,173 @@ fn macos_boot_error(payload: &aero_daemon::WalPayload, live: &str) -> Option<Rec
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn run_macos_startup_wal_sweep(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacOsWalSweepError {
+    message: String,
+    can_archive: bool,
+    wal_blake3: Option<[u8; 32]>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_wal_error_archivable(err: &aero_daemon::WalError) -> bool {
+    match err {
+        aero_daemon::WalError::Json(_)
+        | aero_daemon::WalError::ChecksumMismatch
+        | aero_daemon::WalError::UnsupportedSchema(_) => true,
+        aero_daemon::WalError::Io(io_err) => io_err.kind() == std::io::ErrorKind::InvalidData,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_accessibility_recovery_error(msg: &str) -> bool {
+    msg.contains("kTCCServiceAccessibility") || msg.contains("Accessibility required")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn run_macos_startup_wal_sweep_classified(
     path: &Path,
     boot: &str,
     recover: impl FnOnce(&Path, &aero_daemon::WalPayload) -> RecoveryStatusReport,
-) -> Result<(), String> {
-    let Some(doc) =
-        read_and_verify_wal(path).map_err(|e| format!("cannot verify {}: {e}", path.display()))?
+) -> Result<(), MacOsWalSweepError> {
+    let Some(doc) = read_and_verify_wal(path).map_err(|e| {
+        let can_archive = is_wal_error_archivable(&e);
+        let wal_blake3 = if can_archive {
+            aero_daemon::wal::hash_wal_file_if_present(path)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        MacOsWalSweepError {
+            can_archive,
+            wal_blake3,
+            message: format!("cannot verify {}: {e}", path.display()),
+        }
+    })?
     else {
         return Ok(());
     };
     let payload = doc.payload;
     if macos_boot_error(&payload, boot).is_some() {
-        return Err(format!(
-            "boot identity unavailable; preserving {}",
-            path.display()
-        ));
+        return Err(MacOsWalSweepError {
+            message: format!("boot identity unavailable; preserving {}", path.display()),
+            can_archive: true,
+            wal_blake3: aero_daemon::wal::hash_wal_file_if_present(path)
+                .ok()
+                .flatten(),
+        });
     }
     if payload.entries.is_empty() || payload.os_boot_id != boot {
-        return remove_wal_if_present(path).map_err(|e| e.to_string());
+        return remove_wal_if_present(path).map_err(|e| MacOsWalSweepError {
+            message: e.to_string(),
+            can_archive: false,
+            wal_blake3: None,
+        });
     }
     let report = recover(path, &payload);
     if !report.ok || report.failed != 0 {
-        return Err(format!(
-            "startup recovery incomplete: {}; preserving {}",
-            report.message,
-            path.display()
-        ));
+        let can_archive = !is_accessibility_recovery_error(&report.message);
+        let wal_blake3 = if can_archive {
+            aero_daemon::wal::hash_wal_file_if_present(path)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        return Err(MacOsWalSweepError {
+            message: format!(
+                "startup recovery incomplete: {}; preserving {}",
+                report.message,
+                path.display()
+            ),
+            can_archive,
+            wal_blake3,
+        });
     }
     Ok(())
 }
 
+#[cfg(test)]
+fn run_macos_startup_wal_sweep(
+    path: &Path,
+    boot: &str,
+    recover: impl FnOnce(&Path, &aero_daemon::WalPayload) -> RecoveryStatusReport,
+) -> Result<(), String> {
+    run_macos_startup_wal_sweep_classified(path, boot, recover).map_err(|e| e.message)
+}
+
 #[cfg(target_os = "macos")]
-#[allow(clippy::too_many_lines)]
+#[derive(Debug, Clone)]
+enum MacOsStartupFailure {
+    AlreadyRunning,
+    RecoveryBlocked {
+        message: String,
+        can_archive: bool,
+        wal_blake3: Option<[u8; 32]>,
+    },
+    Fatal(String),
+}
+
+#[cfg(target_os = "macos")]
+fn record_macos_startup_error(msg: &str) -> Option<PathBuf> {
+    aero_ipc::unix_sec::append_private_startup_log(msg).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn format_macos_alert_body(msg: &str, log_path: Option<&Path>) -> String {
+    match log_path {
+        Some(path) => format!("{msg}\n\nStartup log: {}", path.display()),
+        None => msg.to_owned(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn archive_macos_wal_under_lock(
+    socket_path: &Path,
+    wal_path: &Path,
+    expected_blake3: Option<[u8; 32]>,
+) -> Result<Option<PathBuf>, String> {
+    use std::os::unix::net::UnixStream;
+
+    use aero_ipc::unix_sec::{SocketLockAttempt, try_acquire_socket_lock};
+
+    if UnixStream::connect(socket_path).is_ok() {
+        return Err("another AeroGrid daemon is currently running".to_owned());
+    }
+    let _lock_guard = match try_acquire_socket_lock(socket_path) {
+        Ok(SocketLockAttempt::Acquired(guard)) => guard,
+        Ok(SocketLockAttempt::DirectoryMissing) => {
+            return Err(
+                "session lock directory is missing; refusing unlocked WAL archive".to_owned(),
+            );
+        }
+        Ok(SocketLockAttempt::HeldByAnotherProcess) => {
+            return Err(
+                "another AeroGrid daemon or recovery process holds the session lock".to_owned(),
+            );
+        }
+        Err(err) => return Err(format!("failed to acquire session lock: {err}")),
+    };
+    if UnixStream::connect(socket_path).is_ok() {
+        return Err(
+            "another AeroGrid daemon became active while acquiring session lock".to_owned(),
+        );
+    }
+    aero_daemon::wal::archive_wal_file(wal_path, expected_blake3)
+        .map_err(|err| format!("failed to archive '{}': {err}", wal_path.display()))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
+    use std::os::unix::net::UnixStream;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use aero_backend_macos::native::{
-        MacOsRuntimeStart, MacOsShutdownHooks, request_startup_access, run_macos_main_loop,
+        MacOsRuntimeStart, MacOsShutdownHooks, MacOsStartupAlertKind,
+        confirm_macos_recovery_archive, is_bundled_macos_app, request_startup_access,
+        run_macos_main_loop, show_macos_startup_alert,
     };
     use aero_classify::macos::MacosHiddenAppPolicy;
     use aero_config::TargetProfile;
@@ -2659,6 +2800,8 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
     use aero_ipc::server::IpcServerConfig;
     use aero_ipc::subscribe::SubscriberHub;
 
+    let interactive_app = !flags.no_ax_prompt && is_bundled_macos_app();
+
     let profile = TargetProfile::MacOs;
     let LoadedStartupConfig {
         synthesized,
@@ -2666,213 +2809,350 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
         content_hash: initial_config_hash,
     } = match load_startup_config(flags.config_path.as_deref(), profile) {
         Ok(loaded) => loaded,
-        Err(code) => return code,
+        Err(msg) => {
+            let log_path = record_macos_startup_error(&msg);
+            if interactive_app {
+                show_macos_startup_alert(
+                    MacOsStartupAlertKind::Critical,
+                    "AeroGrid failed to start",
+                    &format_macos_alert_body(&msg, log_path.as_deref()),
+                );
+            }
+            return 2;
+        }
     };
     let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
         Ok(pair) => pair,
-        Err(code) => return code,
+        Err(msg) => {
+            let log_path = record_macos_startup_error(&msg);
+            if interactive_app {
+                show_macos_startup_alert(
+                    MacOsStartupAlertKind::Critical,
+                    "AeroGrid failed to start",
+                    &format_macos_alert_body(&msg, log_path.as_deref()),
+                );
+            }
+            return 2;
+        }
     };
 
     if !request_startup_access(!flags.no_ax_prompt) {
-        eprintln!(
-            "ERROR: macOS Accessibility permission (kTCCServiceAccessibility) is required. \
+        let msg = "macOS Accessibility permission (kTCCServiceAccessibility) is required. \
              Grant Accessibility access to AeroGrid in System Settings -> Privacy & Security -> Accessibility \
-             (or pass --mock-backend for headless testing)."
-        );
+             (or pass --mock-backend for headless testing).";
+        eprintln!("ERROR: {msg}");
+        let _ = record_macos_startup_error(msg);
         return 2;
     }
 
-    let clock_origin = Instant::now();
-    let clock: Arc<dyn aero_platform::Clock> = Arc::new(MonotonicClock(clock_origin));
-    let deferred_sink = FifoPlatformEventSink::new();
-    let sink_for_engine = Arc::clone(&deferred_sink);
-
-    let start = MacOsRuntimeStart {
-        self_pid: std::process::id(),
-        experimental_native_tabs: synthesized.experimental_native_tabs,
-        hidden_app_policy: MacosHiddenAppPolicy::from_config_flag(
-            !flags.read_only && synthesized.automatically_unhide_macos_hidden_apps,
-        ),
-        clock,
-        event_sink: Arc::new(move |ev| sink_for_engine.push(ev)),
-    };
-
-    let res = run_macos_main_loop(start, move |live| {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| format!("failed to initialize Tokio runtime: {err}"))?;
-
-        let hub = SubscriberHub::new();
-        let mut ipc_cfg = IpcServerConfig::new(socket_path.clone(), env!("CARGO_PKG_VERSION"));
-        ipc_cfg.require_session_token = synthesized.ipc.require_session_token;
-        ipc_cfg.compat_tmp_socket = flags.compat_tmp_socket;
-        ipc_cfg.read_only = flags.read_only;
-
-        // Acquire exclusive `flock(s.lock)` FIRST before startup WAL sweep (`C2`, `C5`).
-        let server = rt
-            .block_on(bind_ipc_server_with_watchdog_retry(
-                ipc_cfg,
-                Arc::clone(&hub),
-                false,
-            ))
-            .map_err(|err| format!("failed to bind IPC server: {err}"))?;
-        let coordinator_config = PlanCoordinatorConfig::default();
-        if coordinator_config.os_boot_id == "os-boot-unknown" {
-            return Err("cannot establish macOS boot identity for crash recovery".to_owned());
+    for attempt in 0u8..2 {
+        if attempt > 0 && !request_startup_access(false) {
+            let msg = "macOS Accessibility permission (kTCCServiceAccessibility) was revoked before retry.";
+            eprintln!("ERROR: {msg}");
+            let log_path = record_macos_startup_error(msg);
+            if interactive_app {
+                show_macos_startup_alert(
+                    MacOsStartupAlertKind::Critical,
+                    "AeroGrid failed to start",
+                    &format_macos_alert_body(msg, log_path.as_deref()),
+                );
+            }
+            return 2;
         }
-        run_macos_startup_wal_sweep(
-            &wal_path,
-            &coordinator_config.os_boot_id,
-            execute_macos_wal_recovery,
-        )?;
+        let clock_origin = Instant::now();
+        let clock: Arc<dyn aero_platform::Clock> = Arc::new(MonotonicClock(clock_origin));
+        let deferred_sink = FifoPlatformEventSink::new();
+        let sink_for_engine = Arc::clone(&deferred_sink);
+        let failure_slot: Arc<Mutex<Option<MacOsStartupFailure>>> = Arc::new(Mutex::new(None));
+        let failure_slot_for_ready = Arc::clone(&failure_slot);
 
-        let watchdog = if flags.no_watchdog {
-            None
-        } else {
-            MacOsWatchdogChild::spawn(&socket_path, &wal_path)
+        let start = MacOsRuntimeStart {
+            self_pid: std::process::id(),
+            experimental_native_tabs: synthesized.experimental_native_tabs,
+            hidden_app_policy: MacosHiddenAppPolicy::from_config_flag(
+                !flags.read_only && synthesized.automatically_unhide_macos_hidden_apps,
+            ),
+            clock,
+            event_sink: Arc::new(move |ev| sink_for_engine.push(ev)),
         };
-        install_aborting_panic_hook();
 
-        let initial_keymap = synthesized
-            .keymaps
-            .iter()
-            .find(|k| k.mode == "main")
-            .cloned()
-            .unwrap_or_else(|| aero_platform::CompiledKeymap {
-                mode: "main".to_owned(),
-                bindings: Vec::new(),
-            });
+        let synthesized_attempt = synthesized.clone();
+        let explicit_config_path = flags.config_path.clone();
+        let resolved_config_path_attempt = resolved_config_path.clone();
+        let socket_path_attempt = socket_path.clone();
+        let wal_path_attempt = wal_path.clone();
+        let read_only = flags.read_only;
+        let compat_tmp_socket = flags.compat_tmp_socket;
+        let no_watchdog = flags.no_watchdog;
 
-        let wal = Arc::new(DiskWalWriter::new(wal_path.clone()));
-        let coordinator = Arc::new(PlanCoordinator::new(
-            live.engine.clone(),
-            wal,
-            coordinator_config,
-        ));
-        let rt_handle = rt.handle().clone();
-        // Delegate clean-shutdown restoration strictly to `C4` Steps 4–5 (zero double-restore, `H9`).
-        let handle = {
-            let _enter = rt.enter();
-            DaemonHandle::spawn_with_clock_origin_and_options(
-                BrainConfig {
-                    profile,
-                    config: synthesized,
-                    explicit_config_path: flags.config_path,
-                    config_path: resolved_config_path,
-                    initial_config_hash,
-                    monitors: live.initial_monitors,
-                    read_only: flags.read_only,
-                    server_version_and_hash: env!("CARGO_PKG_VERSION").to_owned(),
-                    sync_plan_execution: false,
-                },
+        let res = run_macos_main_loop(start, move |live| {
+            let set_failure = |failure: MacOsStartupFailure| {
+                if let Ok(mut slot) = failure_slot_for_ready.lock() {
+                    *slot = Some(failure);
+                }
+            };
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    let msg = format!("failed to initialize Tokio runtime: {err}");
+                    set_failure(MacOsStartupFailure::Fatal(msg.clone()));
+                    msg
+                })?;
+
+            let hub = SubscriberHub::new();
+            let mut ipc_cfg =
+                IpcServerConfig::new(socket_path_attempt.clone(), env!("CARGO_PKG_VERSION"));
+            ipc_cfg.require_session_token = synthesized_attempt.ipc.require_session_token;
+            ipc_cfg.compat_tmp_socket = compat_tmp_socket;
+            ipc_cfg.read_only = read_only;
+
+            // Acquire exclusive `flock(s.lock)` FIRST before startup WAL sweep (`C2`, `C5`).
+            let server = rt
+                .block_on(bind_ipc_server_with_watchdog_retry(
+                    ipc_cfg,
+                    Arc::clone(&hub),
+                    false,
+                ))
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::AddrInUse
+                        && UnixStream::connect(&socket_path_attempt).is_ok()
+                    {
+                        set_failure(MacOsStartupFailure::AlreadyRunning);
+                        "another AeroGrid instance is already running".to_owned()
+                    } else {
+                        let msg = format!("failed to bind IPC server: {err}");
+                        set_failure(MacOsStartupFailure::Fatal(msg.clone()));
+                        msg
+                    }
+                })?;
+            let coordinator_config = PlanCoordinatorConfig::default();
+            if coordinator_config.os_boot_id == "os-boot-unknown" {
+                let msg = "cannot establish macOS boot identity for crash recovery".to_owned();
+                set_failure(MacOsStartupFailure::Fatal(msg.clone()));
+                return Err(msg);
+            }
+            if let Err(sweep_err) = run_macos_startup_wal_sweep_classified(
+                &wal_path_attempt,
+                &coordinator_config.os_boot_id,
+                execute_macos_wal_recovery,
+            ) {
+                set_failure(MacOsStartupFailure::RecoveryBlocked {
+                    message: sweep_err.message.clone(),
+                    can_archive: sweep_err.can_archive,
+                    wal_blake3: sweep_err.wal_blake3,
+                });
+                return Err(sweep_err.message);
+            }
+
+            let watchdog = if no_watchdog {
+                None
+            } else {
+                MacOsWatchdogChild::spawn(&socket_path_attempt, &wal_path_attempt)
+            };
+            install_aborting_panic_hook();
+
+            let initial_keymap = synthesized_attempt
+                .keymaps
+                .iter()
+                .find(|k| k.mode == "main")
+                .cloned()
+                .unwrap_or_else(|| aero_platform::CompiledKeymap {
+                    mode: "main".to_owned(),
+                    bindings: Vec::new(),
+                });
+
+            let wal = Arc::new(DiskWalWriter::new(wal_path_attempt.clone()));
+            let coordinator = Arc::new(PlanCoordinator::new(
                 live.engine.clone(),
-                Arc::clone(&coordinator),
-                hub,
-                clock_origin,
-                true,
-            )
-        };
+                wal,
+                coordinator_config,
+            ));
+            let rt_handle = rt.handle().clone();
+            // Delegate clean-shutdown restoration strictly to `C4` Steps 4–5 (zero double-restore, `H9`).
+            let handle = {
+                let _enter = rt.enter();
+                DaemonHandle::spawn_with_clock_origin_and_options(
+                    BrainConfig {
+                        profile,
+                        config: synthesized_attempt,
+                        explicit_config_path,
+                        config_path: resolved_config_path_attempt,
+                        initial_config_hash,
+                        monitors: live.initial_monitors,
+                        read_only,
+                        server_version_and_hash: env!("CARGO_PKG_VERSION").to_owned(),
+                        sync_plan_execution: false,
+                    },
+                    live.engine.clone(),
+                    Arc::clone(&coordinator),
+                    hub,
+                    clock_origin,
+                    true,
+                )
+            };
 
-        rt.block_on(deferred_sink.attach(
-            handle.clone(),
-            rt_handle.clone(),
-            Arc::clone(&live.request_shutdown),
-        ));
+            rt.block_on(deferred_sink.attach(
+                handle.clone(),
+                rt_handle.clone(),
+                Arc::clone(&live.request_shutdown),
+            ));
 
-        // Register initial `main`-mode Carbon hotkeys asynchronously on Main Queue (`TDD.md §7.3.4`).
-        live.engine
-            .install_initial_keymap(&initial_keymap, |warnings| {
-                for w in warnings {
-                    eprintln!("WARN: {w}");
-                }
-            });
-
-        let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
-        let mut daemon_shutdown_rx = handle.subscribe_shutdown();
-        let handle_for_ipc = Arc::new(handle.clone());
-        let handle_for_startup = handle.clone();
-        let ipc_task_slot: Arc<Mutex<Option<tokio::task::JoinHandle<_>>>> =
-            Arc::new(Mutex::new(None));
-        let ipc_task_slot_for_start = Arc::clone(&ipc_task_slot);
-        let rt_handle_for_start = rt_handle.clone();
-        let req_shutdown = Arc::clone(&live.request_shutdown);
-
-        // Started strictly AFTER `hooks_slot` is populated, GCD signals are armed, and initial
-        // regular apps are queued onto Per-PID workers (`H1`).
-        let start_serving = Box::new(move || {
-            let task = rt_handle_for_start.spawn(async move {
-                server
-                    .serve_returning_guard(handle_for_ipc, server_shutdown_rx)
-                    .await
-            });
-            if let Ok(mut slot) = ipc_task_slot_for_start.lock() {
-                *slot = Some(task);
-            }
-            let _shutdown_bridge = rt_handle_for_start.spawn(async move {
-                while !*daemon_shutdown_rx.borrow() {
-                    if daemon_shutdown_rx.changed().await.is_err() {
-                        break;
+            // Register initial `main`-mode Carbon hotkeys asynchronously on Main Queue (`TDD.md §7.3.4`).
+            live.engine
+                .install_initial_keymap(&initial_keymap, |warnings| {
+                    for w in warnings {
+                        eprintln!("WARN: {w}");
                     }
+                });
+
+            let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
+            let mut daemon_shutdown_rx = handle.subscribe_shutdown();
+            let handle_for_ipc = Arc::new(handle.clone());
+            let handle_for_startup = handle.clone();
+            let ipc_task_slot: Arc<Mutex<Option<tokio::task::JoinHandle<_>>>> =
+                Arc::new(Mutex::new(None));
+            let ipc_task_slot_for_start = Arc::clone(&ipc_task_slot);
+            let rt_handle_for_start = rt_handle.clone();
+            let req_shutdown = Arc::clone(&live.request_shutdown);
+
+            // Started strictly AFTER `hooks_slot` is populated, GCD signals are armed, and initial
+            // regular apps are queued onto Per-PID workers (`H1`).
+            let start_serving = Box::new(move || {
+                let task = rt_handle_for_start.spawn(async move {
+                    server
+                        .serve_returning_guard(handle_for_ipc, server_shutdown_rx)
+                        .await
+                });
+                if let Ok(mut slot) = ipc_task_slot_for_start.lock() {
+                    *slot = Some(task);
                 }
-                req_shutdown();
+                let _shutdown_bridge = rt_handle_for_start.spawn(async move {
+                    while !*daemon_shutdown_rx.borrow() {
+                        if daemon_shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    req_shutdown();
+                });
+                let _startup_task = rt_handle_for_start.spawn(async move {
+                    handle_for_startup.trigger_after_startup().await;
+                });
             });
-            let _startup_task = rt_handle_for_start.spawn(async move {
-                handle_for_startup.trigger_after_startup().await;
+
+            let held_socket_guard = Arc::new(Mutex::new(None));
+            let held_socket_guard_for_quiesce = Arc::clone(&held_socket_guard);
+            let rt_handle_for_quiesce = rt_handle;
+
+            let shutdown_path = wal_path_attempt.clone();
+            let quiesce_daemon = Box::new(move || {
+                let _ = server_shutdown_tx.send(true);
+                let maybe_task = ipc_task_slot.lock().ok().and_then(|mut s| s.take());
+                let sock_guard = maybe_task
+                    .and_then(|t| rt_handle_for_quiesce.block_on(t).ok())
+                    .and_then(Result::ok);
+                if let Ok(mut slot) = held_socket_guard_for_quiesce.lock() {
+                    *slot = sock_guard;
+                }
+                // C4 Step 2–3: stop Brain without restore, mark coordinator shutting down & await idle (`H1`).
+                rt_handle_for_quiesce.block_on(handle.stop_actor_without_restore());
+                rt_handle_for_quiesce.block_on(coordinator.wait_in_flight_idle());
+                Box::new(move || shutdown_entries(&coordinator, &shutdown_path))
+                    as aero_backend_macos::native::app::ShutdownSnapshot
             });
+
+            let finalize_after_restore =
+                Box::new(move |outcome: aero_backend_macos::MacOsRecoveryOutcome| {
+                    if outcome.all_restored() && remove_wal_if_present(&wal_path_attempt).is_ok() {
+                        if let Some(wd) = watchdog {
+                            wd.signal_clean_exit();
+                        }
+                    } else {
+                        // Drop watchdog pipe WITHOUT `b'C'` sentinel so watchdog preserves/retakes recovery (`C4`).
+                        drop(watchdog);
+                    }
+                    if let Ok(mut slot) = held_socket_guard.lock() {
+                        *slot = None;
+                    }
+                    rt.shutdown_timeout(Duration::from_millis(500));
+                });
+
+            Ok(MacOsShutdownHooks {
+                start_serving,
+                quiesce_daemon,
+                finalize_after_restore,
+            })
         });
 
-        let held_socket_guard = Arc::new(Mutex::new(None));
-        let held_socket_guard_for_quiesce = Arc::clone(&held_socket_guard);
-        let rt_handle_for_quiesce = rt_handle;
-
-        let shutdown_path = wal_path.clone();
-        let quiesce_daemon = Box::new(move || {
-            let _ = server_shutdown_tx.send(true);
-            let maybe_task = ipc_task_slot.lock().ok().and_then(|mut s| s.take());
-            let sock_guard = maybe_task
-                .and_then(|t| rt_handle_for_quiesce.block_on(t).ok())
-                .and_then(Result::ok);
-            if let Ok(mut slot) = held_socket_guard_for_quiesce.lock() {
-                *slot = sock_guard;
-            }
-            // C4 Step 2–3: stop Brain without restore, mark coordinator shutting down & await idle (`H1`).
-            rt_handle_for_quiesce.block_on(handle.stop_actor_without_restore());
-            rt_handle_for_quiesce.block_on(coordinator.wait_in_flight_idle());
-            Box::new(move || shutdown_entries(&coordinator, &shutdown_path))
-                as aero_backend_macos::native::app::ShutdownSnapshot
-        });
-
-        let finalize_after_restore =
-            Box::new(move |outcome: aero_backend_macos::MacOsRecoveryOutcome| {
-                if outcome.all_restored() && remove_wal_if_present(&wal_path).is_ok() {
-                    if let Some(wd) = watchdog {
-                        wd.signal_clean_exit();
+        match res {
+            Ok(()) => return 0,
+            Err(err) => {
+                let failure = failure_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+                    .unwrap_or_else(|| MacOsStartupFailure::Fatal(err.clone()));
+                eprintln!("ERROR: {err}");
+                let log_path = record_macos_startup_error(&err);
+                match failure {
+                    MacOsStartupFailure::AlreadyRunning => {
+                        if interactive_app {
+                            show_macos_startup_alert(
+                                MacOsStartupAlertKind::Info,
+                                "AeroGrid is already running",
+                                "Another AeroGrid instance is already active. Look for the AeroGrid icon in your menu bar.",
+                            );
+                        }
+                        return 2;
                     }
-                } else {
-                    // Drop watchdog pipe WITHOUT `b'C'` sentinel so watchdog preserves/retakes recovery (`C4`).
-                    drop(watchdog);
+                    MacOsStartupFailure::RecoveryBlocked {
+                        message,
+                        can_archive: true,
+                        wal_blake3,
+                    } if interactive_app && attempt == 0 => {
+                        let prompt = format!(
+                            "{message}\n\n\
+                             Click \"Archive & Start\" to move the recovery file aside and launch AeroGrid, \
+                             or \"Quit\" to leave it intact and inspect hidden windows first."
+                        );
+                        if confirm_macos_recovery_archive(
+                            "AeroGrid could not finish window recovery",
+                            &format_macos_alert_body(&prompt, log_path.as_deref()),
+                        ) {
+                            match archive_macos_wal_under_lock(&socket_path, &wal_path, wal_blake3)
+                            {
+                                Ok(_) => continue,
+                                Err(arch_err) => {
+                                    eprintln!("ERROR: {arch_err}");
+                                    let arch_log = record_macos_startup_error(&arch_err);
+                                    show_macos_startup_alert(
+                                        MacOsStartupAlertKind::Critical,
+                                        "AeroGrid failed to start",
+                                        &format_macos_alert_body(&arch_err, arch_log.as_deref()),
+                                    );
+                                    return 2;
+                                }
+                            }
+                        }
+                        return 2;
+                    }
+                    MacOsStartupFailure::RecoveryBlocked { message, .. }
+                    | MacOsStartupFailure::Fatal(message) => {
+                        if interactive_app {
+                            show_macos_startup_alert(
+                                MacOsStartupAlertKind::Critical,
+                                "AeroGrid failed to start",
+                                &format_macos_alert_body(&message, log_path.as_deref()),
+                            );
+                        }
+                        return 2;
+                    }
                 }
-                if let Ok(mut slot) = held_socket_guard.lock() {
-                    *slot = None;
-                }
-                rt.shutdown_timeout(Duration::from_millis(500));
-            });
-
-        Ok(MacOsShutdownHooks {
-            start_serving,
-            quiesce_daemon,
-            finalize_after_restore,
-        })
-    });
-
-    match res {
-        Ok(()) => 0,
-        Err(err) => {
-            eprintln!("ERROR: {err}");
-            2
+            }
         }
     }
+    2
 }
 
 #[cfg(windows)]
@@ -2914,17 +3194,16 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
     }
 
     let profile = TargetProfile::Windows;
-    let LoadedStartupConfig {
+    let Ok(LoadedStartupConfig {
         synthesized,
         resolved_path: resolved_config_path,
         content_hash: initial_config_hash,
-    } = match load_startup_config(flags.config_path.as_deref(), profile) {
-        Ok(loaded) => loaded,
-        Err(code) => return code,
+    }) = load_startup_config(flags.config_path.as_deref(), profile)
+    else {
+        return 2;
     };
-    let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
-        Ok(pair) => pair,
-        Err(code) => return code,
+    let Ok((socket_path, wal_path)) = resolve_socket_and_wal(&flags) else {
+        return 2;
     };
 
     let hub = SubscriberHub::new();
@@ -3298,12 +3577,48 @@ mod tests {
             );
             assert_eq!(std::fs::read(&path)?, original);
         }
+        // Accessibility permission revocation must NOT offer Archive & Start (`Gate 2 H2`).
+        let Err(ax_err) = super::run_macos_startup_wal_sweep_classified(&path, "boot", |_, _| {
+            super::RecoveryStatusReport::error(
+                Some(1),
+                0,
+                0,
+                0,
+                1,
+                aero_backend_macos::ACCESSIBILITY_RECOVERY_DENIED_MSG,
+            )
+        }) else {
+            return Err("AX denial must fail".into());
+        };
+        assert!(!ax_err.can_archive);
+        assert!(ax_err.wal_blake3.is_none());
         std::fs::write(&path, b"{")?;
-        assert!(
-            super::run_macos_startup_wal_sweep(&path, "boot", |_, _| panic!("corrupt WAL"))
-                .is_err()
-        );
+        let Err(corrupt_err) =
+            super::run_macos_startup_wal_sweep_classified(&path, "boot", |_, _| {
+                panic!("corrupt WAL")
+            })
+        else {
+            return Err("corrupt WAL must fail".into());
+        };
+        assert!(corrupt_err.can_archive);
         assert_eq!(std::fs::read(&path)?, b"{");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = tmp.path().join("state/link-recovery.json");
+            symlink(&path, &link)?;
+            let Err(link_err) =
+                super::run_macos_startup_wal_sweep_classified(&link, "boot", |_, _| {
+                    panic!("symlink WAL")
+                })
+            else {
+                return Err("symlink WAL must fail".into());
+            };
+            assert!(
+                !link_err.can_archive,
+                "symlink WAL must never be offered for Archive & Start"
+            );
+        }
         std::fs::write(&path, original)?;
         super::run_macos_startup_wal_sweep(&path, "other-boot", |_, _| panic!("stale WAL"))?;
         assert!(!path.exists());

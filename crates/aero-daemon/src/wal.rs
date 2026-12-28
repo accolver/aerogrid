@@ -213,16 +213,125 @@ pub fn read_and_verify_wal(path: &Path) -> Result<Option<WalDocument>, WalError>
 /// The old version owns its own lock. Detect unfinished recovery without modifying its state.
 pub fn check_legacy_recovery() -> Result<(), WalError> {
     let path = wal_path_for(true)?;
-    check_legacy_journal(&path)
+    check_legacy_journal(&path, current_os_boot_id)
 }
 
-fn check_legacy_journal(path: &Path) -> Result<(), WalError> {
-    if read_and_verify_wal(path)?.is_some_and(|doc| !doc.payload.entries.is_empty()) {
-        return Err(
-            io::Error::other(format!("pending window recovery at {}", path.display())).into(),
-        );
+fn check_legacy_journal(
+    path: &Path,
+    live_boot_fn: impl FnOnce() -> String,
+) -> Result<(), WalError> {
+    let Some(doc) = read_and_verify_wal(path)? else {
+        return Ok(());
+    };
+    if doc.payload.entries.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let wal_boot = doc.payload.os_boot_id.as_str();
+    if !wal_boot.is_empty() && wal_boot != "os-boot-unknown" {
+        let live_boot = live_boot_fn();
+        if !live_boot.is_empty() && live_boot != "os-boot-unknown" && wal_boot != live_boot {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other(format!("pending window recovery at {}", path.display())).into())
+}
+
+/// Computes the BLAKE3 digest of an on-disk regular non-symlink WAL file (bounded by
+/// [`MAX_WAL_FILE_BYTES`]), returning `Ok(None)` if the file does not exist.
+pub fn hash_wal_file_if_present(path: &Path) -> io::Result<Option<[u8; 32]>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "WAL recovery.json must be a regular non-symlink file",
+        ));
+    }
+    if meta.len() > MAX_WAL_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("WAL recovery.json exceeds {MAX_WAL_FILE_BYTES} byte cap"),
+        ));
+    }
+    let bytes = fs::read(path)?;
+    Ok(Some(*blake3::hash(&bytes).as_bytes()))
+}
+
+/// Safely archives an unrecoverable or corrupt `recovery.json` regular file without overwriting
+/// any prior archive (refuses symlinks, non-regular files, and symlinked parent directories).
+///
+/// When `expected_blake3` is `Some`, verifies the file's current BLAKE3 digest matches before
+/// archiving so a newer WAL written while a modal dialog was open is never silently archived.
+/// Returns `Ok(None)` if `path` no longer exists (e.g., already resolved by CLI recovery).
+pub fn archive_wal_file(
+    path: &Path,
+    expected_blake3: Option<[u8; 32]>,
+) -> io::Result<Option<PathBuf>> {
+    let Some(parent) = path.parent() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WAL path has no parent directory",
+        ));
+    };
+    let parent_meta = fs::symlink_metadata(parent)?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to archive WAL inside non-directory or symlinked parent",
+        ));
+    }
+    if let Some(expected) = expected_blake3 {
+        let Some(actual) = hash_wal_file_if_present(path)? else {
+            return Ok(None);
+        };
+        if actual != expected {
+            return Err(io::Error::other(
+                "recovery.json changed while waiting for confirmation; re-run startup recovery",
+            ));
+        }
+    } else {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to archive non-regular or symlink WAL file",
+            ));
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("recovery.json");
+    let pid = std::process::id();
+    for seq in 0u32..64 {
+        let candidate = parent.join(format!("{file_name}.archived-{pid}-{seq}"));
+        match fs::hard_link(path, &candidate) {
+            Ok(()) => {
+                if let Err(err) = fs::remove_file(path) {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        let _ = fs::remove_file(&candidate);
+                        return Err(err);
+                    }
+                }
+                return Ok(Some(candidate));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique archive filename for recovery.json",
+    ))
 }
 
 /// Safely removes `recovery.json` after clean shutdown or verified recovery (refuses symlinks,
@@ -877,22 +986,22 @@ pub(crate) mod tests {
     fn upgrade_requires_clean_legacy_journal_and_preserves_bytes() -> Result<(), WalError> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("recovery.json");
-        check_legacy_journal(&path)?;
+        check_legacy_journal(&path, || "test-boot".to_owned())?;
         let mut payload = sample_payload(1);
         let bytes = serde_json::to_vec(&WalDocument::seal(payload.clone())?)?;
         for input in [b"broken".as_slice(), bytes.as_slice()] {
             fs::write(&path, input)?;
-            assert!(check_legacy_journal(&path).is_err());
+            assert!(check_legacy_journal(&path, || payload.os_boot_id.clone()).is_err());
             assert_eq!(fs::read(&path)?, input);
         }
         payload.entries.clear();
         fs::write(&path, serde_json::to_vec(&WalDocument::seal(payload)?)?)?;
-        check_legacy_journal(&path)?;
+        check_legacy_journal(&path, || "test-boot".to_owned())?;
         #[cfg(unix)]
         {
             let link = dir.path().join("link");
             std::os::unix::fs::symlink(&path, &link)?;
-            assert!(check_legacy_journal(&link).is_err());
+            assert!(check_legacy_journal(&link, || "test-boot".to_owned()).is_err());
         }
         Ok(())
     }
@@ -1353,5 +1462,71 @@ pub(crate) mod tests {
             read_and_verify_wal(&link_wal).is_err(),
             "symlinked WAL file MUST be rejected"
         );
+    }
+
+    #[test]
+    fn legacy_recovery_ignores_prior_boot_and_avoids_boot_probe_when_absent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let legacy = tmp.path().join("legacy/recovery.json");
+
+        // Absent legacy file must not invoke boot probe.
+        check_legacy_journal(&legacy, || panic!("must not query boot id when absent"))?;
+
+        // Non-empty legacy file from a prior boot is ignored without modifying it.
+        let mut payload = sample_payload(1);
+        payload.os_boot_id = "boot-old".to_owned();
+        let doc = WalDocument::seal(payload)?;
+        DiskWalWriter::new(legacy.clone()).write_wal(&doc)?;
+        let raw_before = fs::read(&legacy)?;
+
+        check_legacy_journal(&legacy, || "boot-new".to_owned())?;
+        assert_eq!(fs::read(&legacy)?, raw_before);
+
+        // Same boot and unknown boot still block startup.
+        assert!(check_legacy_journal(&legacy, || "boot-old".to_owned()).is_err());
+        assert!(check_legacy_journal(&legacy, || "os-boot-unknown".to_owned()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_wal_file_moves_without_overwriting_and_rejects_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        fs::create_dir(&state)?;
+        let wal = state.join("recovery.json");
+
+        assert_eq!(archive_wal_file(&wal, None)?, None);
+
+        fs::write(&wal, b"first")?;
+        let first_hash = hash_wal_file_if_present(&wal)?;
+        // Mismatched BLAKE3 digest must refuse to archive (prevents cross-modal TOCTOU).
+        assert!(archive_wal_file(&wal, Some([0u8; 32])).is_err());
+        assert!(wal.exists());
+
+        let Some(first_arch) = archive_wal_file(&wal, first_hash)? else {
+            return Err("expected first archive path".into());
+        };
+        assert!(!wal.exists());
+        assert_eq!(fs::read(&first_arch)?, b"first");
+
+        // A second archive must not overwrite the first archive.
+        fs::write(&wal, b"second")?;
+        let Some(second_arch) = archive_wal_file(&wal, None)? else {
+            return Err("expected second archive path".into());
+        };
+        assert_ne!(first_arch, second_arch);
+        assert_eq!(fs::read(&first_arch)?, b"first");
+        assert_eq!(fs::read(&second_arch)?, b"second");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = state.join("recovery.json");
+            symlink(&second_arch, &link)?;
+            assert!(archive_wal_file(&link, None).is_err());
+        }
+        Ok(())
     }
 }

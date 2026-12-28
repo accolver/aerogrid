@@ -330,6 +330,82 @@ fn show(mtm: MainThreadMarker, bundle: &NSBundle) -> bool {
     granted
 }
 
+/// Returns `true` when the running process is launched from a macOS `.app` bundle.
+#[must_use]
+pub fn is_bundled_macos_app() -> bool {
+    autoreleasepool(|_| {
+        let bundle = NSBundle::mainBundle();
+        std::path::Path::new(&bundle.bundlePath().to_string())
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    })
+}
+
+/// Visual style for macOS `.app` startup alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacOsStartupAlertKind {
+    Info,
+    Warning,
+    Critical,
+}
+
+/// Displays a modal startup alert on the macOS Main Thread (used strictly when launched as a
+/// `.app` bundle after all daemon locks and resources have been released).
+pub fn show_macos_startup_alert(kind: MacOsStartupAlertKind, title: &str, message: &str) {
+    use objc2_app_kit::{NSAlert, NSAlertStyle, NSApplicationActivationPolicy};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    autoreleasepool(|_| {
+        let app = NSApplication::sharedApplication(mtm);
+        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+
+        let alert = NSAlert::new(mtm);
+        let style = match kind {
+            MacOsStartupAlertKind::Info => NSAlertStyle::Informational,
+            MacOsStartupAlertKind::Warning => NSAlertStyle::Warning,
+            MacOsStartupAlertKind::Critical => NSAlertStyle::Critical,
+        };
+        alert.setAlertStyle(style);
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setInformativeText(&NSString::from_str(message));
+        let _ = alert.addButtonWithTitle(&NSString::from_str("OK"));
+        let _ = alert.runModal();
+    });
+}
+
+/// Prompts the user on incomplete or corrupt startup WAL recovery.
+///
+/// `"Quit"` is the safe default (Return-key) button; `"Archive & Start"` is the second button and
+/// returns `true` only when explicitly selected.
+#[must_use]
+pub fn confirm_macos_recovery_archive(title: &str, message: &str) -> bool {
+    use objc2_app_kit::{
+        NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSApplicationActivationPolicy,
+    };
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    autoreleasepool(|_| {
+        let app = NSApplication::sharedApplication(mtm);
+        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Warning);
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setInformativeText(&NSString::from_str(message));
+        let _ = alert.addButtonWithTitle(&NSString::from_str("Quit"));
+        let _ = alert.addButtonWithTitle(&NSString::from_str("Archive & Start"));
+        alert.runModal() == NSAlertSecondButtonReturn
+    })
+}
+
 /// Gate only the normal daemon entry point. Recovery has its own noninteractive policy.
 #[must_use]
 pub fn request_startup_access(interactive: bool) -> bool {

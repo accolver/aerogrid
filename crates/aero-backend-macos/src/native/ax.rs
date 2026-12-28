@@ -6,8 +6,10 @@
 //! Hard invariants enforced here:
 //! - `AXUIElementSetMessagingTimeout(..., 1.0)` is applied to BOTH the system-wide element and
 //!   every per-PID application element (`H4`).
-//! - `CGWindowListCopyWindowInfo` reads strictly ONLY `kCGWindowNumber` and `kCGWindowLayer`
-//!   (decoded via `kCFNumberSInt64Type`, `H6`) so macOS Sequoia Screen Recording never triggers.
+//! - `CGWindowListCopyWindowInfo` reads strictly ONLY non-privileged metadata
+//!   (`kCGWindowNumber`, `kCGWindowLayer`, and during startup/recovery fallback `kCGWindowOwnerPID`,
+//!   `kCGWindowBounds`, `kCGWindowIsOnscreen` — decoded via `kCFNumberSInt64Type`, `H6`; NEVER
+//!   `kCGWindowName` or `kCGWindowOwnerName`) so macOS Sequoia Screen Recording never triggers.
 //! - Left-mouse button state uses thread-safe `CGEventSource::button_state`.
 //! - Never enables manual accessibility attributes on target applications (`AGENTS.md §4`).
 
@@ -41,7 +43,8 @@ use objc2_core_graphics::{
 use crate::eui::{AxCallResult, AxErrorCode, AxFrameOps, EuiSessionState};
 use crate::native::ffi::{_AXUIElementGetWindow, process_start_time_us};
 use crate::recovery::{
-    MacOsRecoveryDecision, MacOsRecoveryMonitor, MacOsRecoveryOutcome, decide_macos_recovery_action,
+    CgFallbackDecision, CgRecoveryWindow, MacOsRecoveryDecision, MacOsRecoveryMonitor,
+    MacOsRecoveryOutcome, decide_cg_fallback_recovery, decide_macos_recovery_action,
 };
 
 /// Default per-app & system-wide AX messaging timeout (`1.0 s`, `TDD.md §7.3.3`, `H4`).
@@ -695,6 +698,7 @@ fn window_layers(opts: CGWindowListOption) -> Option<Vec<(u32, i32)>> {
         )
     };
 
+    let mut parsed_entries = 0usize;
     for idx in 0..count {
         // SAFETY: `idx` is within `0..arr.count()`; each element is a `CFDictionary`.
         let elem_ptr = unsafe { arr.value_at_index(idx) };
@@ -712,6 +716,7 @@ fn window_layers(opts: CGWindowListOption) -> Option<Vec<(u32, i32)>> {
             continue;
         };
         if let Ok(wid) = u32::try_from(wid_i64) {
+            parsed_entries += 1;
             if wid != 0 {
                 let layer = i32::try_from(layer_i64).unwrap_or(if layer_i64 < 0 {
                     i32::MIN
@@ -722,10 +727,186 @@ fn window_layers(opts: CGWindowListOption) -> Option<Vec<(u32, i32)>> {
             }
         }
     }
-    if opts == CGWindowListOption::OptionAll && out.len() != usize::try_from(count).ok()? {
+    if opts == CGWindowListOption::OptionAll && parsed_entries != usize::try_from(count).ok()? {
         return None;
     }
     Some(out)
+}
+
+struct CgRecoverySnapshot {
+    complete: bool,
+    /// `Some(win)` when metadata decoded cleanly; `None` when `wid` was present in `WindowServer`
+    /// but its PID/bounds failed to decode (fail-closed, never treated as absent).
+    windows: HashMap<u32, Option<CgRecoveryWindow>>,
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn cg_rect_to_rect(cg: objc2_core_foundation::CGRect) -> Option<Rect> {
+    if !cg.origin.x.is_finite()
+        || !cg.origin.y.is_finite()
+        || !cg.size.width.is_finite()
+        || !cg.size.height.is_finite()
+    {
+        return None;
+    }
+    let to_i32 = |v: f64| -> Option<i32> {
+        let r = v.round();
+        if r < f64::from(i32::MIN) || r > f64::from(i32::MAX) {
+            None
+        } else {
+            Some(r as i32)
+        }
+    };
+    Some(Rect::new(
+        to_i32(cg.origin.x)?,
+        to_i32(cg.origin.y)?,
+        to_i32(cg.size.width)?,
+        to_i32(cg.size.height)?,
+    ))
+}
+
+fn cf_dict_get_bool(dict: &CFDictionary, key: *const c_void) -> bool {
+    // SAFETY: `dict` is valid; `key` is a static `CFString` pointer.
+    let val_ptr = unsafe { dict.value(key) };
+    let Some(nn) = NonNull::new(val_ptr.cast_mut().cast::<CFType>()) else {
+        return false;
+    };
+    // SAFETY: Borrowed from `dict`; checked via `downcast_ref::<CFBoolean>()`.
+    (unsafe { nn.as_ref() })
+        .downcast_ref::<CFBoolean>()
+        .is_some_and(CFBoolean::value)
+}
+
+/// Captures a non-privileged `CGWindowListOption::OptionAll` snapshot for crash-recovery fallback
+/// when `AXWindows` omits a window or returns an error (`TDD.md §7.3.1, §10.2`).
+///
+/// Strictly reads ONLY `kCGWindowNumber`, `kCGWindowOwnerPID`, `kCGWindowBounds`, and optional
+/// `kCGWindowIsOnscreen` — NEVER `kCGWindowName` or `kCGWindowOwnerName`.
+fn cg_recovery_window_snapshot() -> CgRecoverySnapshot {
+    use objc2_core_graphics::{
+        CGRectMakeWithDictionaryRepresentation, kCGWindowBounds, kCGWindowIsOnscreen,
+        kCGWindowOwnerPID,
+    };
+
+    let Some(arr) = CGWindowListCopyWindowInfo(CGWindowListOption::OptionAll, kCGNullWindowID)
+    else {
+        return CgRecoverySnapshot {
+            complete: false,
+            windows: HashMap::new(),
+        };
+    };
+    let count = arr.count();
+    if count <= 0 {
+        return CgRecoverySnapshot {
+            complete: false,
+            windows: HashMap::new(),
+        };
+    }
+
+    let mut complete = true;
+    let mut windows = HashMap::with_capacity(usize::try_from(count).unwrap_or(0));
+
+    let (key_num, key_pid, key_bounds, key_onscreen): (
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+    ) =
+        // SAFETY: All four `kCGWindow*` symbols are static CoreGraphics CFString keys.
+        unsafe {
+            (
+                std::ptr::from_ref(kCGWindowNumber).cast(),
+                std::ptr::from_ref(kCGWindowOwnerPID).cast(),
+                std::ptr::from_ref(kCGWindowBounds).cast(),
+                std::ptr::from_ref(kCGWindowIsOnscreen).cast(),
+            )
+        };
+
+    for idx in 0..count {
+        // SAFETY: `idx` is within `0..arr.count()`; borrowed for this iteration only.
+        let elem_ptr = unsafe { arr.value_at_index(idx) };
+        let Some(nn) = NonNull::new(elem_ptr.cast_mut().cast::<CFType>()) else {
+            complete = false;
+            continue;
+        };
+        // SAFETY: Borrowed from retained `arr`; type-checked via `downcast_ref::<CFDictionary>()`.
+        let Some(dict) = (unsafe { nn.as_ref() }).downcast_ref::<CFDictionary>() else {
+            complete = false;
+            continue;
+        };
+        let Some(wid) = cf_dict_get_i64(dict, key_num).and_then(|v| u32::try_from(v).ok()) else {
+            complete = false;
+            continue;
+        };
+        if wid == 0 {
+            continue;
+        }
+        let pid = cf_dict_get_i64(dict, key_pid)
+            .filter(|&v| v > 0)
+            .and_then(|v| u32::try_from(v).ok());
+        // SAFETY: `dict` is valid; `key_bounds` is a static CFString key; `rect` is stack-owned.
+        let bounds_rect = unsafe {
+            dict.value(key_bounds)
+                .cast::<CFType>()
+                .as_ref()
+                .and_then(|v| v.downcast_ref::<CFDictionary>())
+                .and_then(|bounds_dict| {
+                    let mut rect = objc2_core_foundation::CGRect::default();
+                    CGRectMakeWithDictionaryRepresentation(Some(bounds_dict), &raw mut rect)
+                        .then_some(rect)
+                })
+                .and_then(cg_rect_to_rect)
+        };
+        if let (Some(pid), Some(frame)) = (pid, bounds_rect) {
+            let is_onscreen = cf_dict_get_bool(dict, key_onscreen);
+            windows.insert(
+                wid,
+                Some(CgRecoveryWindow {
+                    pid,
+                    frame,
+                    is_onscreen,
+                }),
+            );
+        } else {
+            // Decoded `wid` is recorded as `None` (fails closed for this `wid`) without poisoning
+            // `complete` for unrelated closed windows (`Gate 2 H1`).
+            windows.insert(wid, None);
+        }
+    }
+
+    CgRecoverySnapshot { complete, windows }
+}
+
+fn apply_cg_recovery_fallback(
+    entry: &RecoveryEntry,
+    pid: u32,
+    monitors: &[MacOsRecoveryMonitor],
+    cg_snapshot: &mut Option<CgRecoverySnapshot>,
+    out: &mut MacOsRecoveryOutcome,
+) {
+    let Some(wid) = u32::try_from(entry.handle.0).ok() else {
+        out.failed += 1;
+        return;
+    };
+    let fresh_start = process_start_time_us(pid);
+    if fresh_start.is_none() && !super::ffi::process_definitely_gone(pid) {
+        out.failed += 1;
+        return;
+    }
+    let snap = cg_snapshot.get_or_insert_with(cg_recovery_window_snapshot);
+    let decision = match snap.windows.get(&wid) {
+        Some(Some(cg)) => {
+            decide_cg_fallback_recovery(entry, fresh_start, Some(*cg), snap.complete, monitors)
+        }
+        Some(None) => CgFallbackDecision::Failed,
+        None => decide_cg_fallback_recovery(entry, fresh_start, None, snap.complete, monitors),
+    };
+    match decision {
+        CgFallbackDecision::Absent => {}
+        CgFallbackDecision::StaleProcessOrOwner => out.skipped_stale_pid += 1,
+        CgFallbackDecision::AlreadyVisible => out.skipped_visible += 1,
+        CgFallbackDecision::Failed => out.failed += 1,
+    }
 }
 
 /// One startup-only snapshot of the Settings window, in Quartz points.
@@ -1076,8 +1257,11 @@ fn recover_single_pid(
         out.failed += verified.len();
         return out;
     };
+    let mut cg_snapshot: Option<CgRecoverySnapshot> = None;
     let Ok(list) = ax_copy_windows_result(&app) else {
-        out.failed += verified.len();
+        for &entry in &verified {
+            apply_cg_recovery_fallback(entry, pid, monitors, &mut cg_snapshot, &mut out);
+        }
         return out;
     };
     let live_windows: HashMap<_, _> = list.into_iter().collect();
@@ -1101,9 +1285,7 @@ fn recover_single_pid(
             continue;
         };
         let Some(win) = live_windows.get(&wid) else {
-            if !window_definitely_absent(entry.handle) {
-                out.failed += 1;
-            }
+            apply_cg_recovery_fallback(entry, pid, monitors, &mut cg_snapshot, &mut out);
             continue;
         };
         let Ok(live_frame) = ax_get_frame(win).value else {

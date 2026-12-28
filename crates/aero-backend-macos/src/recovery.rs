@@ -197,6 +197,85 @@ pub enum MacOsRecoveryDecision {
     RestoreTo(Rect),
 }
 
+/// Non-privileged CoreGraphics window snapshot used strictly as a read-only recovery fallback
+/// when `AXWindows` omits a window or returns an error (`TDD.md §7.3.1, §10.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CgRecoveryWindow {
+    pub pid: u32,
+    pub frame: Rect,
+    pub is_onscreen: bool,
+}
+
+/// Deterministic fallback decision when `AXWindows` does not expose a tracked WAL entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CgFallbackDecision {
+    /// Confirmed absent from a complete `CGWindowListOption::OptionAll` inventory.
+    Absent,
+    /// Window ID is now owned by a different PID or the process start time no longer matches.
+    StaleProcessOrOwner,
+    /// Window is already comfortably visible at a non-parked frame (not stranded).
+    AlreadyVisible,
+    /// Window may still be parked/minimized or inventory is incomplete — fail closed.
+    Failed,
+}
+
+/// Evaluates whether a WAL entry omitted by `AXWindows` is genuinely stranded or already
+/// resolved (closed, recycled, or comfortably visible onscreen) using `CoreGraphics` metadata.
+#[must_use]
+pub fn decide_cg_fallback_recovery(
+    entry: &RecoveryEntry,
+    live_process_start_time_us: Option<u64>,
+    cg_window: Option<CgRecoveryWindow>,
+    snapshot_complete: bool,
+    monitors: &[MacOsRecoveryMonitor],
+) -> CgFallbackDecision {
+    if entry.process_start_time == 0 {
+        return CgFallbackDecision::Failed;
+    }
+    if live_process_start_time_us != Some(entry.process_start_time) {
+        return CgFallbackDecision::StaleProcessOrOwner;
+    }
+    let Some(cg) = cg_window else {
+        return if snapshot_complete {
+            CgFallbackDecision::Absent
+        } else {
+            CgFallbackDecision::Failed
+        };
+    };
+    if cg.pid != entry.pid {
+        return CgFallbackDecision::StaleProcessOrOwner;
+    }
+    match entry.hide_method {
+        aero_platform::HideMethod::CornerPark => {
+            if decide_macos_recovery_action(entry, live_process_start_time_us, cg.frame, monitors)
+                == MacOsRecoveryDecision::SkipAlreadyVisible
+            {
+                CgFallbackDecision::AlreadyVisible
+            } else {
+                CgFallbackDecision::Failed
+            }
+        }
+        aero_platform::HideMethod::MacMinimized | aero_platform::HideMethod::MacMinimizePending => {
+            if cg.is_onscreen
+                && decide_macos_recovery_action(
+                    entry,
+                    live_process_start_time_us,
+                    cg.frame,
+                    monitors,
+                ) == MacOsRecoveryDecision::SkipAlreadyVisible
+            {
+                CgFallbackDecision::AlreadyVisible
+            } else {
+                CgFallbackDecision::Failed
+            }
+        }
+        aero_platform::HideMethod::X11Unmap
+        | aero_platform::HideMethod::X11UnmapMarked(_)
+        | aero_platform::HideMethod::Win32Cloak
+        | aero_platform::HideMethod::WaylandMinimize => CgFallbackDecision::Failed,
+    }
+}
+
 /// Error returned when macOS WAL recovery has hidden entries to restore but Accessibility trust
 /// (`kTCCServiceAccessibility`) is not granted (`TDD.md §7.3.4`, `H4`).
 pub const ACCESSIBILITY_RECOVERY_DENIED_MSG: &str = "macOS Accessibility permission (kTCCServiceAccessibility) is not granted for this binary; preserving recovery.json";
@@ -740,5 +819,176 @@ mod tests {
         );
         assert_eq!(ok_res, Ok(expected));
         assert_eq!(seen_len, 1);
+    }
+
+    #[test]
+    fn cg_fallback_recovery_handles_visible_absent_and_recycled_windows() {
+        let mon = MacOsRecoveryMonitor {
+            display_id: "cg-display-1".to_owned(),
+            rect: Rect::new(0, 39, 1800, 1130),
+            is_visible_work_area: true,
+        };
+        let entry = sample_entry(
+            Rect::new(500, 96, 800, 786),
+            Some(Point::new(1799, 1137)),
+            1_798_219_014_631_023,
+        );
+
+        // Regression for Raycast wid=1473: omitted from AXWindows, but CGWindowListOption::OptionAll
+        // confirms it is already comfortably visible at its restore rect.
+        assert_eq!(
+            decide_cg_fallback_recovery(
+                &entry,
+                Some(entry.process_start_time),
+                Some(CgRecoveryWindow {
+                    pid: entry.pid,
+                    frame: Rect::new(500, 96, 800, 786),
+                    is_onscreen: true,
+                }),
+                true,
+                std::slice::from_ref(&mon),
+            ),
+            CgFallbackDecision::AlreadyVisible
+        );
+
+        // Absent from complete vs incomplete snapshot.
+        assert_eq!(
+            decide_cg_fallback_recovery(
+                &entry,
+                Some(entry.process_start_time),
+                None,
+                true,
+                std::slice::from_ref(&mon),
+            ),
+            CgFallbackDecision::Absent
+        );
+        assert_eq!(
+            decide_cg_fallback_recovery(
+                &entry,
+                Some(entry.process_start_time),
+                None,
+                false,
+                std::slice::from_ref(&mon),
+            ),
+            CgFallbackDecision::Failed
+        );
+
+        // Recycled window ID owned by another PID or changed process start time.
+        assert_eq!(
+            decide_cg_fallback_recovery(
+                &entry,
+                Some(entry.process_start_time),
+                Some(CgRecoveryWindow {
+                    pid: entry.pid + 1,
+                    frame: Rect::new(1799, 1137, 800, 786),
+                    is_onscreen: true,
+                }),
+                true,
+                std::slice::from_ref(&mon),
+            ),
+            CgFallbackDecision::StaleProcessOrOwner
+        );
+        assert_eq!(
+            decide_cg_fallback_recovery(
+                &entry,
+                Some(entry.process_start_time + 1),
+                Some(CgRecoveryWindow {
+                    pid: entry.pid,
+                    frame: Rect::new(1799, 1137, 800, 786),
+                    is_onscreen: true,
+                }),
+                true,
+                std::slice::from_ref(&mon),
+            ),
+            CgFallbackDecision::StaleProcessOrOwner
+        );
+    }
+
+    #[test]
+    fn cg_fallback_recovery_fails_closed_for_parked_minimized_and_non_macos_entries() {
+        let mon = MacOsRecoveryMonitor {
+            display_id: "cg-display-1".to_owned(),
+            rect: Rect::new(0, 39, 1800, 1130),
+            is_visible_work_area: true,
+        };
+        let entry = sample_entry(
+            Rect::new(500, 96, 800, 786),
+            Some(Point::new(1799, 1137)),
+            1_798_219_014_631_023,
+        );
+
+        // Still parked at the corner -> must fail closed.
+        assert_eq!(
+            decide_cg_fallback_recovery(
+                &entry,
+                Some(entry.process_start_time),
+                Some(CgRecoveryWindow {
+                    pid: entry.pid,
+                    frame: Rect::new(1799, 1137, 800, 786),
+                    is_onscreen: true,
+                }),
+                true,
+                std::slice::from_ref(&mon),
+            ),
+            CgFallbackDecision::Failed
+        );
+
+        // Minimized entry requires is_onscreen == true AND comfortably visible.
+        let mut minimized = entry.clone();
+        minimized.hide_method = aero_platform::HideMethod::MacMinimized;
+        assert_eq!(
+            decide_cg_fallback_recovery(
+                &minimized,
+                Some(minimized.process_start_time),
+                Some(CgRecoveryWindow {
+                    pid: minimized.pid,
+                    frame: Rect::new(500, 96, 800, 786),
+                    is_onscreen: false,
+                }),
+                true,
+                std::slice::from_ref(&mon),
+            ),
+            CgFallbackDecision::Failed
+        );
+        assert_eq!(
+            decide_cg_fallback_recovery(
+                &minimized,
+                Some(minimized.process_start_time),
+                Some(CgRecoveryWindow {
+                    pid: minimized.pid,
+                    frame: Rect::new(500, 96, 800, 786),
+                    is_onscreen: true,
+                }),
+                true,
+                std::slice::from_ref(&mon),
+            ),
+            CgFallbackDecision::AlreadyVisible
+        );
+
+        // Non-macOS hide method fails closed.
+        let mut non_macos = entry.clone();
+        non_macos.hide_method = aero_platform::HideMethod::X11Unmap;
+        assert_eq!(
+            decide_cg_fallback_recovery(
+                &non_macos,
+                Some(non_macos.process_start_time),
+                Some(CgRecoveryWindow {
+                    pid: non_macos.pid,
+                    frame: Rect::new(500, 96, 800, 786),
+                    is_onscreen: true,
+                }),
+                true,
+                std::slice::from_ref(&mon),
+            ),
+            CgFallbackDecision::Failed
+        );
+
+        // Missing process_start_time (0) fails closed rather than silently skipping as stale.
+        let mut zero_start = entry;
+        zero_start.process_start_time = 0;
+        assert_eq!(
+            decide_cg_fallback_recovery(&zero_start, None, None, true, std::slice::from_ref(&mon),),
+            CgFallbackDecision::Failed
+        );
     }
 }

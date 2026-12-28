@@ -28,7 +28,10 @@ pub use ax::{
 };
 pub use driver::LiveMacOsDriver;
 pub use ffi::{process_start_time_us, spawn_macos_watchdog_child};
-pub use onboarding::request_startup_access;
+pub use onboarding::{
+    MacOsStartupAlertKind, confirm_macos_recovery_archive, is_bundled_macos_app,
+    request_startup_access, show_macos_startup_alert,
+};
 
 /// Queries whether macOS Secure Event Input is currently active (`TDD.md §7.3.4`).
 #[must_use]

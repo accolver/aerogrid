@@ -137,8 +137,12 @@ fn discover_standard(home: Option<&Path>, base: Option<&Path>) -> ConfigDiscover
             .filter(|path| {
                 match fs::metadata(path) {
                     Ok(meta) => meta.is_file(),
-                    // Surface permission failures when reading the selected file.
-                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                    // Surface permission failures when reading the selected file, while ignoring
+                    // absent paths and non-directory intermediates (e.g. a regular file at `~/.config`).
+                    Err(e) => !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ),
                 }
             })
             .collect();
@@ -246,6 +250,19 @@ mod tests {
         assert_eq!(
             discover_config_file(None, None, None),
             ConfigDiscovery::DefaultEmbedded
+        );
+        // A regular file at `.config` (NotADirectory) must not block fallback discovery.
+        let dot_config = tmp.path().join(".config");
+        assert!(fs::write(&dot_config, "not-a-dir").is_ok());
+        assert_eq!(
+            discover_config_file(None, Some(tmp.path()), None),
+            ConfigDiscovery::DefaultEmbedded
+        );
+        let legacy = tmp.path().join(".aerospace.toml");
+        assert!(fs::write(&legacy, "# legacy").is_ok());
+        assert_eq!(
+            discover_config_file(None, Some(tmp.path()), None),
+            ConfigDiscovery::File(legacy)
         );
         assert_eq!(
             discover_config_file(None, Some(Path::new("")), Some(Path::new(""))),
