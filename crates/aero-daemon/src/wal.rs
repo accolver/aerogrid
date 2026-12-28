@@ -315,11 +315,11 @@ pub fn archive_wal_file(
         let candidate = parent.join(format!("{file_name}.archived-{pid}-{seq}"));
         match fs::hard_link(path, &candidate) {
             Ok(()) => {
-                if let Err(err) = fs::remove_file(path) {
-                    if err.kind() != io::ErrorKind::NotFound {
-                        let _ = fs::remove_file(&candidate);
-                        return Err(err);
-                    }
+                if let Err(err) = fs::remove_file(path)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
                 }
                 return Ok(Some(candidate));
             }
