@@ -140,10 +140,10 @@ pub fn resolve_private_state_dir() -> io::Result<PathBuf> {
 /// ownership and regular-file type, caps each entry at 16 KiB, and truncates before exceeding
 /// 256 KiB.
 pub fn append_private_startup_log(message: &str) -> io::Result<PathBuf> {
-    let euid = current_euid();
     let log_dir = {
         #[cfg(target_os = "macos")]
         {
+            let euid = current_euid();
             resolve_passwd_home_dir(euid)?
                 .join("Library")
                 .join("Logs")
