@@ -11,6 +11,7 @@ pub mod ffi;
 pub mod hud;
 pub mod login_item;
 mod onboarding;
+pub(crate) mod pid_exit;
 mod repeat;
 pub mod secure_input;
 pub mod spawn;

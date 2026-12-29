@@ -113,12 +113,24 @@ impl PidWorkerEngineCallbacks for MacOsEngine<LiveMacOsDriver> {
         MacOsEngine::sweep_pid_eui_restore(self, pid, force)
     }
 
-    fn on_window_discovered_detailed(&self, win: DiscoveredMacOsWindow) -> MacOsDiscoveryOutcome {
-        MacOsEngine::on_window_discovered_detailed(self, win)
+    fn on_window_discovered_detailed_if_alive(
+        &self,
+        win: DiscoveredMacOsWindow,
+        is_alive: &dyn Fn() -> bool,
+    ) -> MacOsDiscoveryOutcome {
+        MacOsEngine::on_window_discovered_detailed_if_alive(self, win, is_alive)
     }
 
-    fn register_deferred_window_on_worker(&self, win: DiscoveredMacOsWindow) -> bool {
-        MacOsEngine::register_deferred_window_on_worker(self, win)
+    fn register_deferred_window_on_worker_if_alive(
+        &self,
+        win: DiscoveredMacOsWindow,
+        is_alive: &dyn Fn() -> bool,
+    ) -> bool {
+        MacOsEngine::register_deferred_window_on_worker_if_alive(self, win, is_alive)
+    }
+
+    fn on_app_terminated(&self, pid: u32) {
+        MacOsEngine::on_app_terminated(self, pid);
     }
 
     fn is_window_tracked(&self, handle: PlatformWindowHandle) -> bool {

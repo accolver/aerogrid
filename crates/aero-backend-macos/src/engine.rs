@@ -414,6 +414,11 @@ pub struct MacOsEngine<D: MacOsSystemDriver> {
     all_stopped: AtomicBool,
     layer_cache: Mutex<WindowLayerCache>,
     pending_title_gathers: Mutex<BTreeMap<CommandToken, TitleGatherState>>,
+    /// Serializes `MacWindowCreated` / `WindowDestroyed` state mutation + non-blocking `event_sink`
+    /// emission so a dying worker can never re-insert a handle after `on_app_terminated` or let
+    /// `WindowDestroyed` overtake `MacWindowCreated`. Always acquired BEFORE `self.state`, never
+    /// held across AX IPC.
+    lifecycle_emit_lock: Mutex<()>,
     state: Arc<Mutex<MacOsEngineState>>,
 }
 
@@ -457,6 +462,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             all_stopped: AtomicBool::new(false),
             layer_cache: Mutex::new(WindowLayerCache::new()),
             pending_title_gathers: Mutex::new(BTreeMap::new()),
+            lifecycle_emit_lock: Mutex::new(()),
             state: Arc::new(Mutex::new(MacOsEngineState {
                 monitors: initial_monitors,
                 workers: BTreeMap::new(),
@@ -523,7 +529,18 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
     /// subscribe `AXUIElementDestroyed` on deferred windows and evict ignored handles (`C5`).
     pub fn on_window_discovered_detailed(
         &self,
+        win: DiscoveredMacOsWindow,
+    ) -> MacOsDiscoveryOutcome {
+        self.on_window_discovered_detailed_if_alive(win, &|| true)
+    }
+
+    /// Variant of [`Self::on_window_discovered_detailed`] that re-verifies `is_alive()` inside
+    /// `lifecycle_emit_lock` + `self.state` so a worker racing with `on_app_terminated` cannot
+    /// re-insert a zombie window into `deferred_stage0` or `handle_to_pid`.
+    pub fn on_window_discovered_detailed_if_alive(
+        &self,
         mut win: DiscoveredMacOsWindow,
+        is_alive: &dyn Fn() -> bool,
     ) -> MacOsDiscoveryOutcome {
         let cg_wid = win.snapshot.cg_window_id;
         if win.pid == self.cfg.self_pid || win.app_id == LOCK_SCREEN_BUNDLE_ID || cg_wid == 0 {
@@ -531,18 +548,25 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         }
 
         if self.driver.is_left_mouse_button_down() {
+            let Ok(_emit_guard) = self.lifecycle_emit_lock.lock() else {
+                return MacOsDiscoveryOutcome::Ignored;
+            };
             if let Ok(mut st) = self.state.lock() {
+                if !is_alive() {
+                    return MacOsDiscoveryOutcome::Ignored;
+                }
                 if !st.deferred_stage0.contains_key(&cg_wid)
                     && st.deferred_stage0.len() >= MAX_DEFERRED_STAGE0
                 {
                     let _ = st.deferred_stage0.pop_first();
                 }
                 st.deferred_stage0.insert(cg_wid, win);
+                return MacOsDiscoveryOutcome::DeferredStage0;
             }
-            return MacOsDiscoveryOutcome::DeferredStage0;
+            return MacOsDiscoveryOutcome::Ignored;
         }
 
-        if self.register_window_now(&mut win) {
+        if self.register_window_now_if_alive(&mut win, is_alive) {
             MacOsDiscoveryOutcome::Registered
         } else {
             MacOsDiscoveryOutcome::Ignored
@@ -694,54 +718,71 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         self.register_window_now(&mut win)
     }
 
-    /// Handles `NSWorkspaceDidTerminateApplicationNotification`: marks worker stopped, cleans up
-    /// state & `layer_cache`, and emits `WindowDestroyed` for every surviving handle (`H1`).
+    /// Variant of [`Self::register_deferred_window_on_worker`] that re-verifies `is_alive()` inside
+    /// `lifecycle_emit_lock` + `self.state`.
+    pub fn register_deferred_window_on_worker_if_alive(
+        &self,
+        mut win: DiscoveredMacOsWindow,
+        is_alive: &dyn Fn() -> bool,
+    ) -> bool {
+        self.register_window_now_if_alive(&mut win, is_alive)
+    }
+
+    /// Handles `NSWorkspaceDidTerminateApplicationNotification` and kernel `EVFILT_PROC`
+    /// (`NOTE_EXIT`): marks worker stopped, cleans up state & `layer_cache`, and emits
+    /// `WindowDestroyed` for every surviving handle (`H1`).
     pub fn on_app_terminated(&self, pid: u32) {
         let now = self.clock.now();
-        let (worker, handles) = {
-            let Ok(mut st) = self.state.lock() else {
+        let cancelled_tokens = {
+            let Ok(_emit_guard) = self.lifecycle_emit_lock.lock() else {
                 return;
             };
-            st.deferred_stage0.retain(|_, win| win.pid != pid);
-            st.hidden_pids.remove(&pid);
-            st.unhide_breakers.remove(&pid);
-            let w = st.workers.remove(&pid);
-            let mut owned: Vec<PlatformWindowHandle> = Vec::new();
-            st.handle_to_pid.retain(|&h, &mut p| {
-                if p == pid {
-                    owned.push(h);
-                    false
-                } else {
-                    true
+            let (worker, handles) = {
+                let Ok(mut st) = self.state.lock() else {
+                    return;
+                };
+                st.deferred_stage0.retain(|_, win| win.pid != pid);
+                st.hidden_pids.remove(&pid);
+                st.unhide_breakers.remove(&pid);
+                let w = st.workers.remove(&pid);
+                let mut owned: Vec<PlatformWindowHandle> = Vec::new();
+                st.handle_to_pid.retain(|&h, &mut p| {
+                    if p == pid {
+                        owned.push(h);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for handle in &owned {
+                    st.lifetimes.remove(handle);
                 }
-            });
-            for handle in &owned {
-                st.lifetimes.remove(handle);
-            }
-            if let Some(focused) = st.last_known_native_focused
-                && owned.contains(&focused)
+                if let Some(focused) = st.last_known_native_focused
+                    && owned.contains(&focused)
+                {
+                    st.last_known_native_focused = None;
+                }
+                (w, owned)
+            };
+            let mut cancelled = Vec::new();
+            if let Some(worker) = worker
+                && let Ok(mut mb) = worker.mailbox.lock()
             {
-                st.last_known_native_focused = None;
+                mb.mark_stopped();
+                cancelled = mb.drain_cancelled_control_tokens();
             }
-            (w, owned)
-        };
-        let mut cancelled_tokens = Vec::new();
-        if let Some(worker) = worker
-            && let Ok(mut mb) = worker.mailbox.lock()
-        {
-            mb.mark_stopped();
-            cancelled_tokens = mb.drain_cancelled_control_tokens();
-        }
-        if let Ok(mut cache) = self.layer_cache.lock() {
-            for &h in &handles {
-                if let Ok(wid) = u32::try_from(h.0) {
-                    cache.on_window_destroyed(wid);
+            if let Ok(mut cache) = self.layer_cache.lock() {
+                for &h in &handles {
+                    if let Ok(wid) = u32::try_from(h.0) {
+                        cache.on_window_destroyed(wid);
+                    }
                 }
             }
-        }
-        for handle in handles {
-            (self.event_sink)(PlatformEvent::WindowDestroyed { handle, at: now });
-        }
+            for handle in handles {
+                (self.event_sink)(PlatformEvent::WindowDestroyed { handle, at: now });
+            }
+            cancelled
+        };
         // Complete any multi-PID `fetch_window_titles_async` gathers waiting on `pid` (`M2`),
         // and fail any other queued per-PID control tokens immediately so Brain never stalls 1.5s (`C5`).
         let completed_gathers = self.fail_title_gathers_for_pid(pid);
@@ -942,6 +983,14 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
     }
 
     fn register_window_now(&self, win: &mut DiscoveredMacOsWindow) -> bool {
+        self.register_window_now_if_alive(win, &|| true)
+    }
+
+    fn register_window_now_if_alive(
+        &self,
+        win: &mut DiscoveredMacOsWindow,
+        is_alive: &dyn Fn() -> bool,
+    ) -> bool {
         let now = self.clock.now();
         let cg_wid = win.snapshot.cg_window_id;
         let needs_layer = win
@@ -972,39 +1021,6 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
 
         let handle = PlatformWindowHandle(u64::from(cg_wid));
         let process_start_time = self.driver.process_start_time_us(win.pid).unwrap_or(0);
-        let (worker, lifetime) = {
-            let Ok(mut st) = self.state.lock() else {
-                return false;
-            };
-            // Enumeration and AXWindowCreated can discover the same live window.
-            if st.handle_to_pid.insert(handle, win.pid) != Some(win.pid) {
-                st.lifetimes.remove(&handle);
-            }
-            let lifetime = st.lifetimes.entry(handle).or_default().clone();
-            if win.app_is_hidden {
-                st.hidden_pids.insert(win.pid);
-            }
-            let w = st
-                .workers
-                .entry(win.pid)
-                .or_insert_with(|| Arc::new(PidWorker::new(self.cfg.experimental_native_tabs)));
-            (Arc::clone(w), lifetime)
-        };
-        if let Ok(mut wins) = worker.windows.lock() {
-            wins.insert(handle);
-        }
-        if let Some(fp) = win.tab_fingerprint.clone()
-            && let Ok(mut tabs) = worker.tabs.lock()
-        {
-            tabs.track_window(ObservedTabWindow {
-                cg_window_id: cg_wid,
-                fingerprint: fp,
-                title: win.title.clone(),
-                frame: Some(win.frame),
-            });
-        }
-        self.driver.ax_subscribe_window(win.pid, handle);
-
         let info = WindowCreationInfo {
             handle,
             pid: win.pid,
@@ -1024,11 +1040,52 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             ),
             is_xwayland: false,
         };
-        (self.event_sink)(PlatformEvent::MacWindowCreated {
-            info: Box::new(info),
-            lifetime,
-            at: now,
-        });
+        {
+            let Ok(_emit_guard) = self.lifecycle_emit_lock.lock() else {
+                return false;
+            };
+            let (worker, lifetime) = {
+                let Ok(mut st) = self.state.lock() else {
+                    return false;
+                };
+                if !is_alive() {
+                    return false;
+                }
+                // Enumeration and AXWindowCreated can discover the same live window.
+                if st.handle_to_pid.insert(handle, win.pid) != Some(win.pid) {
+                    st.lifetimes.remove(&handle);
+                }
+                let lifetime = st.lifetimes.entry(handle).or_default().clone();
+                if win.app_is_hidden {
+                    st.hidden_pids.insert(win.pid);
+                }
+                let w = st
+                    .workers
+                    .entry(win.pid)
+                    .or_insert_with(|| Arc::new(PidWorker::new(self.cfg.experimental_native_tabs)));
+                (Arc::clone(w), lifetime)
+            };
+            if let Ok(mut wins) = worker.windows.lock() {
+                wins.insert(handle);
+            }
+            if let Some(fp) = win.tab_fingerprint.clone()
+                && let Ok(mut tabs) = worker.tabs.lock()
+            {
+                tabs.track_window(ObservedTabWindow {
+                    cg_window_id: cg_wid,
+                    fingerprint: fp,
+                    title: win.title.clone(),
+                    frame: Some(win.frame),
+                });
+            }
+            (self.event_sink)(PlatformEvent::MacWindowCreated {
+                info: Box::new(info),
+                lifetime,
+                at: now,
+            });
+        }
+        // Keep AX IPC strictly outside `lifecycle_emit_lock`.
+        self.driver.ax_subscribe_window(win.pid, handle);
         if win.app_is_hidden {
             self.handle_discovered_hidden_app(win.pid, handle, classification.native_state, now);
         }
@@ -1150,46 +1207,62 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             return false;
         };
 
-        if let Ok(mut wins) = worker.windows.lock() {
-            wins.remove(&remap.old_handle);
-            wins.insert(remap.new_handle);
-        }
-        if let Ok(mut st) = self.state.lock() {
-            st.manager_minimized.remove(&remap.old_handle);
-            st.handle_to_pid.remove(&remap.old_handle);
-            st.handle_to_pid.insert(remap.new_handle, pid);
-            if let Some(lifetime) = st.lifetimes.remove(&remap.old_handle) {
-                st.lifetimes.insert(remap.new_handle, lifetime);
+        {
+            let Ok(_emit_guard) = self.lifecycle_emit_lock.lock() else {
+                return false;
+            };
+            {
+                let Ok(mut st) = self.state.lock() else {
+                    return false;
+                };
+                if !st
+                    .workers
+                    .get(&pid)
+                    .is_some_and(|w| Arc::ptr_eq(w, &worker))
+                    || st.handle_to_pid.get(&remap.old_handle) != Some(&pid)
+                {
+                    return false;
+                }
+                st.manager_minimized.remove(&remap.old_handle);
+                st.handle_to_pid.remove(&remap.old_handle);
+                st.handle_to_pid.insert(remap.new_handle, pid);
+                if let Some(lifetime) = st.lifetimes.remove(&remap.old_handle) {
+                    st.lifetimes.insert(remap.new_handle, lifetime);
+                }
+                if st.last_known_native_focused == Some(remap.old_handle) {
+                    st.last_known_native_focused = Some(remap.new_handle);
+                }
             }
-            if st.last_known_native_focused == Some(remap.old_handle) {
-                st.last_known_native_focused = Some(remap.new_handle);
+            if let Ok(mut wins) = worker.windows.lock() {
+                wins.remove(&remap.old_handle);
+                wins.insert(remap.new_handle);
             }
+
+            (self.event_sink)(PlatformEvent::WindowHandleRemapped {
+                old_handle: remap.old_handle,
+                new_handle: remap.new_handle,
+            });
+            (self.event_sink)(PlatformEvent::WindowTitleChanged {
+                handle: remap.new_handle,
+                title: remap.new_title,
+                at: now,
+            });
+            // Emit `ApplyOutcome::HandleRemapped` so Brain's `GeometryEchoFsm` clears any in-flight
+            // `Applying`/`Settling` state cleanly (preserving `Hidden`/`Clamped`, `H2`, `H5`).
+            let _ = remap.interrupted_in_flight_set_frame;
+            (self.event_sink)(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::HandleRemapped {
+                    old_handle: remap.old_handle,
+                    new_handle: remap.new_handle,
+                },
+                at: now,
+            });
         }
 
         // AX observers bind per `AXUIElementRef`: unsubscribe old and subscribe new strictly
         // outside all locks (`H3`, `H5`).
         self.driver.ax_unsubscribe_window(pid, remap.old_handle);
         self.driver.ax_subscribe_window(pid, remap.new_handle);
-
-        (self.event_sink)(PlatformEvent::WindowHandleRemapped {
-            old_handle: remap.old_handle,
-            new_handle: remap.new_handle,
-        });
-        (self.event_sink)(PlatformEvent::WindowTitleChanged {
-            handle: remap.new_handle,
-            title: remap.new_title,
-            at: now,
-        });
-        // Emit `ApplyOutcome::HandleRemapped` so Brain's `GeometryEchoFsm` clears any in-flight
-        // `Applying`/`Settling` state cleanly (preserving `Hidden`/`Clamped`, `H2`, `H5`).
-        let _ = remap.interrupted_in_flight_set_frame;
-        (self.event_sink)(PlatformEvent::ApplyOutcome {
-            outcome: ApplyOutcome::HandleRemapped {
-                old_handle: remap.old_handle,
-                new_handle: remap.new_handle,
-            },
-            at: now,
-        });
         true
     }
 
@@ -4603,5 +4676,183 @@ mod tests {
             remapped,
             "expected WindowHandleRemapped after tiling + native tab switch"
         );
+    }
+
+    #[test]
+    fn stopped_worker_liveness_predicate_blocks_zombie_registration_and_double_termination_is_idempotent()
+     {
+        let TestEngineHarness {
+            driver,
+            events,
+            engine,
+            ..
+        } = setup_test_engine();
+        let pid = 74420u32;
+
+        // 1. Stopped worker (`is_alive == false`) MUST NOT register into `handle_to_pid`
+        //    or emit `MacWindowCreated`.
+        let dead_outcome = engine.on_window_discovered_detailed_if_alive(
+            DiscoveredMacOsWindow {
+                pid,
+                app_id: "com.valvesoftware.steam.helper".to_owned(),
+                app_name: "Steam Helper".to_owned(),
+                title: "Shutdown".to_owned(),
+                frame: Rect::new(30, 39, 1770, 1129),
+                app_is_hidden: false,
+                snapshot: standard_snapshot(2614, "com.valvesoftware.steam.helper"),
+                tab_fingerprint: None,
+            },
+            &|| false,
+        );
+        assert_eq!(dead_outcome, MacOsDiscoveryOutcome::Ignored);
+        assert!(!engine.is_window_tracked(PlatformWindowHandle(2614)));
+
+        // 2. Stopped worker while left mouse is held MUST NOT insert into `deferred_stage0`.
+        driver.left_mouse_down.store(true, Ordering::SeqCst);
+        let dead_deferred = engine.on_window_discovered_detailed_if_alive(
+            DiscoveredMacOsWindow {
+                pid,
+                app_id: "com.valvesoftware.steam.helper".to_owned(),
+                app_name: "Steam Helper".to_owned(),
+                title: "Steam".to_owned(),
+                frame: Rect::new(60, 39, 1740, 1129),
+                app_is_hidden: false,
+                snapshot: standard_snapshot(2602, "com.valvesoftware.steam.helper"),
+                tab_fingerprint: None,
+            },
+            &|| false,
+        );
+        assert_eq!(dead_deferred, MacOsDiscoveryOutcome::Ignored);
+        assert_eq!(engine.on_left_mouse_up(), 0);
+        driver.left_mouse_down.store(false, Ordering::SeqCst);
+
+        // 3. Stopped worker on deferred-window flush MUST NOT register.
+        assert!(!engine.register_deferred_window_on_worker_if_alive(
+            DiscoveredMacOsWindow {
+                pid,
+                app_id: "com.valvesoftware.steam.helper".to_owned(),
+                app_name: "Steam Helper".to_owned(),
+                title: "Steam".to_owned(),
+                frame: Rect::new(60, 39, 1740, 1129),
+                app_is_hidden: false,
+                snapshot: standard_snapshot(2602, "com.valvesoftware.steam.helper"),
+                tab_fingerprint: None,
+            },
+            &|| false,
+        ));
+        assert!(!engine.is_window_tracked(PlatformWindowHandle(2602)));
+
+        // 4. Register two live Steam Helper windows, then invoke `on_app_terminated` twice
+        //    (simulating both kernel `NOTE_EXIT` and `NSWorkspaceDidTerminateApplicationNotification`):
+        //    each handle must emit `WindowDestroyed` exactly once.
+        for (wid, title) in [(2602u32, "Steam"), (2614u32, "Shutdown")] {
+            assert_eq!(
+                engine.on_window_discovered_detailed_if_alive(
+                    DiscoveredMacOsWindow {
+                        pid,
+                        app_id: "com.valvesoftware.steam.helper".to_owned(),
+                        app_name: "Steam Helper".to_owned(),
+                        title: title.to_owned(),
+                        frame: Rect::new(30, 39, 1770, 1129),
+                        app_is_hidden: false,
+                        snapshot: standard_snapshot(wid, "com.valvesoftware.steam.helper"),
+                        tab_fingerprint: None,
+                    },
+                    &|| true,
+                ),
+                MacOsDiscoveryOutcome::Registered
+            );
+        }
+        if let Ok(mut g) = events.lock() {
+            g.clear();
+        }
+        engine.on_app_terminated(pid);
+        engine.on_app_terminated(pid);
+        assert!(!engine.is_window_tracked(PlatformWindowHandle(2602)));
+        assert!(!engine.is_window_tracked(PlatformWindowHandle(2614)));
+        let destroyed: Vec<PlatformWindowHandle> = events
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter_map(|ev| match ev {
+                        PlatformEvent::WindowDestroyed { handle, .. } => Some(*handle),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            destroyed,
+            vec![PlatformWindowHandle(2602), PlatformWindowHandle(2614)]
+        );
+    }
+
+    #[test]
+    fn concurrent_discovery_and_termination_never_inverts_events_or_leaks_zombie() {
+        for iter in 0u32..32 {
+            let TestEngineHarness { events, engine, .. } = setup_test_engine();
+            let engine = Arc::new(engine);
+            let pid = 80_000 + iter;
+            let wid = 90_000 + iter;
+            let handle = PlatformWindowHandle(u64::from(wid));
+            let stop_requested = Arc::new(AtomicBool::new(false));
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+
+            let e1 = Arc::clone(&engine);
+            let s1 = Arc::clone(&stop_requested);
+            let b1 = Arc::clone(&barrier);
+            let t_discover = std::thread::spawn(move || {
+                b1.wait();
+                let _ = e1.on_window_discovered_detailed_if_alive(
+                    DiscoveredMacOsWindow {
+                        pid,
+                        app_id: "com.valvesoftware.steam.helper".to_owned(),
+                        app_name: "Steam Helper".to_owned(),
+                        title: "Steam".to_owned(),
+                        frame: Rect::new(30, 39, 1770, 1129),
+                        app_is_hidden: false,
+                        snapshot: standard_snapshot(wid, "com.valvesoftware.steam.helper"),
+                        tab_fingerprint: None,
+                    },
+                    &|| !s1.load(Ordering::Acquire),
+                );
+            });
+
+            let e2 = Arc::clone(&engine);
+            let s2 = Arc::clone(&stop_requested);
+            let b2 = Arc::clone(&barrier);
+            let t_term = std::thread::spawn(move || {
+                b2.wait();
+                s2.store(true, Ordering::SeqCst);
+                e2.on_app_terminated(pid);
+            });
+
+            assert!(t_discover.join().is_ok());
+            assert!(t_term.join().is_ok());
+
+            assert!(
+                !engine.is_window_tracked(handle),
+                "iter {iter}: terminated PID must never leave a zombie handle tracked"
+            );
+            let log = events.lock().map(|g| g.clone()).unwrap_or_default();
+            let created_idx = log.iter().position(|ev| {
+                matches!(ev, PlatformEvent::MacWindowCreated { info, .. } if info.handle == handle)
+            });
+            let destroyed_idx = log.iter().position(
+                |ev| matches!(ev, PlatformEvent::WindowDestroyed { handle: h, .. } if *h == handle),
+            );
+            if let Some(c_idx) = created_idx {
+                let d_idx = destroyed_idx.unwrap_or(0);
+                assert!(
+                    destroyed_idx.is_some() && d_idx > c_idx,
+                    "iter {iter}: MacWindowCreated at {c_idx} must be followed by WindowDestroyed (got {destroyed_idx:?})"
+                );
+            } else {
+                assert!(
+                    destroyed_idx.is_none(),
+                    "iter {iter}: WindowDestroyed without MacWindowCreated"
+                );
+            }
+        }
     }
 }

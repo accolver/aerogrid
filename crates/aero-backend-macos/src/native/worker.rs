@@ -23,7 +23,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,7 @@ use crate::native::ax::{
     ax_set_position, ax_set_size, ax_window_id, is_left_mouse_button_down,
     new_app_element_with_timeout,
 };
+use crate::native::pid_exit::{PidExitWatcher, PidWatchError};
 use crate::tabs::ObservedTabWindow;
 
 /// Stack size for each Per-PID AX worker thread (`512 KiB`, `TDD.md §7.2`).
@@ -74,8 +75,17 @@ pub(crate) struct AppMetadata {
 pub(crate) trait PidWorkerEngineCallbacks: Send + Sync {
     fn drain_pid_worker(&self, pid: u32);
     fn sweep_pid_eui_restore(&self, pid: u32, force: bool) -> Option<Duration>;
-    fn on_window_discovered_detailed(&self, win: DiscoveredMacOsWindow) -> MacOsDiscoveryOutcome;
-    fn register_deferred_window_on_worker(&self, win: DiscoveredMacOsWindow) -> bool;
+    fn on_window_discovered_detailed_if_alive(
+        &self,
+        win: DiscoveredMacOsWindow,
+        is_alive: &dyn Fn() -> bool,
+    ) -> MacOsDiscoveryOutcome;
+    fn register_deferred_window_on_worker_if_alive(
+        &self,
+        win: DiscoveredMacOsWindow,
+        is_alive: &dyn Fn() -> bool,
+    ) -> bool;
+    fn on_app_terminated(&self, pid: u32);
     fn is_window_tracked(&self, handle: PlatformWindowHandle) -> bool;
     fn on_window_destroyed(&self, pid: u32, handle: PlatformWindowHandle);
     fn on_main_window_changed(
@@ -135,9 +145,11 @@ enum WorkerMsg {
 
 struct WorkerShared {
     pid: u32,
+    worker_gen: u64,
     experimental_native_tabs: bool,
     frontmost_pid: Arc<AtomicU32>,
     pool_workers: Weak<Mutex<HashMap<u32, Arc<PidThreadHandle>>>>,
+    watcher: Weak<PidExitWatcher>,
     engine: Weak<dyn PidWorkerEngineCallbacks>,
     stop_requested: AtomicBool,
     init_observer_pending: AtomicBool,
@@ -212,8 +224,10 @@ impl PidThreadHandle {
 pub(crate) struct PidWorkerPool {
     experimental_native_tabs: bool,
     frontmost_pid: Arc<AtomicU32>,
-    engine: Mutex<Weak<dyn PidWorkerEngineCallbacks>>,
+    engine: Arc<Mutex<Weak<dyn PidWorkerEngineCallbacks>>>,
     workers: Arc<Mutex<HashMap<u32, Arc<PidThreadHandle>>>>,
+    next_worker_gen: AtomicU64,
+    watcher: Option<Arc<PidExitWatcher>>,
     /// Serializes `< 50 µs` local thread spawn (zero AX IPC, `C3`) so duplicate threads are never spawned.
     spawn_lock: Mutex<()>,
     shutting_down: AtomicBool,
@@ -224,6 +238,7 @@ impl std::fmt::Debug for PidWorkerPool {
         let count = self.workers.lock().map_or(0, |w| w.len());
         f.debug_struct("PidWorkerPool")
             .field("active_workers", &count)
+            .field("watcher_active", &self.watcher.is_some())
             .field("shutting_down", &self.shutting_down.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -232,11 +247,33 @@ impl std::fmt::Debug for PidWorkerPool {
 impl PidWorkerPool {
     #[must_use]
     pub(crate) fn new(experimental_native_tabs: bool, frontmost_pid: Arc<AtomicU32>) -> Self {
+        let engine: Arc<Mutex<Weak<dyn PidWorkerEngineCallbacks>>> =
+            Arc::new(Mutex::new(Weak::<DummyEngine>::new()));
+        let workers: Arc<Mutex<HashMap<u32, Arc<PidThreadHandle>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let cb_workers = Arc::downgrade(&workers);
+        let cb_engine = Arc::clone(&engine);
+        let watcher = match PidExitWatcher::spawn(Arc::new(move |pid, worker_gen| {
+            handle_kernel_pid_exit(&cb_workers, &cb_engine, pid, worker_gen);
+        })) {
+            Ok(w) => Some(Arc::new(w)),
+            Err(err) => {
+                eprintln!(
+                    "aerogrid: WARN: kqueue pid-exit-watcher unavailable ({err}); \
+                     falling back to NSWorkspace termination notifications"
+                );
+                None
+            }
+        };
+
         Self {
             experimental_native_tabs,
             frontmost_pid,
-            engine: Mutex::new(Weak::<DummyEngine>::new()),
-            workers: Arc::new(Mutex::new(HashMap::new())),
+            engine,
+            workers,
+            next_worker_gen: AtomicU64::new(1),
+            watcher,
             spawn_lock: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
         }
@@ -259,34 +296,71 @@ impl PidWorkerPool {
                 }
             }
         }
-        let _spawn_guard = self.spawn_lock.lock().ok()?;
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return None;
-        }
-        if let Ok(map) = self.workers.lock() {
-            if let Some(existing) = map.get(&pid) {
-                if !existing.shared.stop_requested.load(Ordering::Acquire) {
-                    return Some(Arc::clone(existing));
+        let mut exited_handle: Option<Arc<PidThreadHandle>> = None;
+        let result = {
+            let _spawn_guard = self.spawn_lock.lock().ok()?;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return None;
+            }
+            if let Ok(map) = self.workers.lock() {
+                if let Some(existing) = map.get(&pid) {
+                    if !existing.shared.stop_requested.load(Ordering::Acquire) {
+                        return Some(Arc::clone(existing));
+                    }
                 }
             }
-        }
-        let engine = self.engine.lock().ok()?.clone();
-        // Zero cross-process AX IPC happens during thread creation (`< 50 µs`, `C3`).
-        let spawned = spawn_pid_worker_thread(
-            pid,
-            self.experimental_native_tabs,
-            Arc::clone(&self.frontmost_pid),
-            Arc::downgrade(&self.workers),
-            engine,
-        )?;
-        let mut map = self.workers.lock().ok()?;
-        if self.shutting_down.load(Ordering::SeqCst) {
-            spawned.request_stop();
+            let engine = self.engine.lock().ok()?.clone();
+            let worker_gen = self.next_worker_gen.fetch_add(1, Ordering::Relaxed);
+            let watcher_weak = self.watcher.as_ref().map_or_else(Weak::new, Arc::downgrade);
+            // Zero cross-process AX IPC happens during thread creation (`< 50 µs`, `C3`).
+            let spawned = spawn_pid_worker_thread(
+                pid,
+                worker_gen,
+                self.experimental_native_tabs,
+                Arc::clone(&self.frontmost_pid),
+                Arc::downgrade(&self.workers),
+                watcher_weak,
+                engine,
+            )?;
+            let mut map = self.workers.lock().ok()?;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                drop(map);
+                spawned.request_stop();
+                return None;
+            }
+            map.insert(pid, Arc::clone(&spawned));
+            // Arm `EVFILT_PROC | NOTE_EXIT` strictly while holding `self.workers` so `watch` and
+            // `unwatch` are serialized per PID and `NOTE_EXIT` cannot race ahead of `map.insert`.
+            if let Some(ref watcher) = self.watcher {
+                if let Err(PidWatchError::ProcessExited) = watcher.watch(pid, worker_gen) {
+                    if map
+                        .get(&pid)
+                        .is_some_and(|h| h.shared.worker_gen == worker_gen)
+                    {
+                        let _ = map.remove(&pid);
+                    }
+                    exited_handle = Some(spawned);
+                    None
+                } else {
+                    drop(map);
+                    spawned.wake();
+                    Some(spawned)
+                }
+            } else {
+                drop(map);
+                spawned.wake();
+                Some(spawned)
+            }
+        };
+        // Both `self.workers` and `self.spawn_lock` are dropped before notifying the engine.
+        if let Some(dead) = exited_handle {
+            dead.request_stop();
+            if let Some(eng) = self.engine.lock().ok().and_then(|w| w.upgrade()) {
+                eng.on_app_terminated(pid);
+            }
             return None;
         }
-        map.insert(pid, Arc::clone(&spawned));
-        spawned.wake();
-        Some(spawned)
+        result
     }
 
     pub(crate) fn schedule_drain(&self, pid: u32) -> bool {
@@ -369,27 +443,47 @@ impl PidWorkerPool {
     }
 
     pub(crate) fn stop_pid(&self, pid: u32) {
-        let removed = self.workers.lock().ok().and_then(|mut m| m.remove(&pid));
+        let removed = self.workers.lock().ok().and_then(|mut m| {
+            let entry = m.remove(&pid);
+            if entry.is_some()
+                && let Some(ref watcher) = self.watcher
+            {
+                watcher.unwatch(pid);
+            }
+            entry
+        });
         if let Some(handle) = removed {
             handle.request_stop();
         }
     }
 
-    /// Signals every Per-PID worker to stop simultaneously and waits up to `timeout` for clean
-    /// teardown (including forced EUI restoration) so clean shutdown (`C4`, `H1`) is bounded.
+    /// Signals every Per-PID worker and the kernel exit watcher to stop simultaneously and waits
+    /// up to `timeout` for clean teardown (including forced EUI restoration) so clean shutdown
+    /// (`C4`, `H1`) is bounded.
     pub(crate) fn shutdown_all(&self, timeout: Duration) -> bool {
         self.shutting_down.store(true, Ordering::SeqCst);
-        let Ok(all) = self
-            .workers
-            .lock()
-            .map(|mut m| m.drain().map(|(_, h)| h).collect::<Vec<_>>())
-        else {
+        let Ok(all) = self.workers.lock().map(|mut m| {
+            let drained: Vec<_> = m.drain().collect();
+            if let Some(ref watcher) = self.watcher {
+                for &(pid, _) in &drained {
+                    watcher.unwatch(pid);
+                }
+            }
+            drained.into_iter().map(|(_, h)| h).collect::<Vec<_>>()
+        }) else {
             return false;
         };
         for handle in &all {
             handle.request_stop();
         }
         let deadline = Instant::now() + timeout;
+        let watcher_ok = self
+            .watcher
+            .as_ref()
+            .is_none_or(|watcher| watcher.shutdown(deadline));
+        if !watcher_ok {
+            return false;
+        }
         for handle in &all {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero()
@@ -405,6 +499,34 @@ impl PidWorkerPool {
     }
 }
 
+fn handle_kernel_pid_exit(
+    workers_weak: &Weak<Mutex<HashMap<u32, Arc<PidThreadHandle>>>>,
+    engine_slot: &Arc<Mutex<Weak<dyn PidWorkerEngineCallbacks>>>,
+    pid: u32,
+    worker_gen: u64,
+) {
+    let Some(workers_arc) = workers_weak.upgrade() else {
+        return;
+    };
+    let removed = workers_arc.lock().ok().and_then(|mut map| {
+        if map
+            .get(&pid)
+            .is_some_and(|h| h.shared.worker_gen == worker_gen)
+        {
+            map.remove(&pid)
+        } else {
+            None
+        }
+    });
+    let Some(handle) = removed else {
+        return;
+    };
+    handle.request_stop();
+    if let Some(eng) = engine_slot.lock().ok().and_then(|w| w.upgrade()) {
+        eng.on_app_terminated(pid);
+    }
+}
+
 /// Dummy zero-sized type used strictly to initialize an empty `Weak<dyn PidWorkerEngineCallbacks>`.
 struct DummyEngine;
 
@@ -413,12 +535,21 @@ impl PidWorkerEngineCallbacks for DummyEngine {
     fn sweep_pid_eui_restore(&self, _pid: u32, _force: bool) -> Option<Duration> {
         None
     }
-    fn on_window_discovered_detailed(&self, _win: DiscoveredMacOsWindow) -> MacOsDiscoveryOutcome {
+    fn on_window_discovered_detailed_if_alive(
+        &self,
+        _win: DiscoveredMacOsWindow,
+        _is_alive: &dyn Fn() -> bool,
+    ) -> MacOsDiscoveryOutcome {
         MacOsDiscoveryOutcome::Ignored
     }
-    fn register_deferred_window_on_worker(&self, _win: DiscoveredMacOsWindow) -> bool {
+    fn register_deferred_window_on_worker_if_alive(
+        &self,
+        _win: DiscoveredMacOsWindow,
+        _is_alive: &dyn Fn() -> bool,
+    ) -> bool {
         false
     }
+    fn on_app_terminated(&self, _pid: u32) {}
     fn is_window_tracked(&self, _handle: PlatformWindowHandle) -> bool {
         false
     }
@@ -458,16 +589,20 @@ impl PidWorkerEngineCallbacks for DummyEngine {
 
 fn spawn_pid_worker_thread(
     pid: u32,
+    worker_gen: u64,
     experimental_native_tabs: bool,
     frontmost_pid: Arc<AtomicU32>,
     pool_workers: Weak<Mutex<HashMap<u32, Arc<PidThreadHandle>>>>,
+    watcher: Weak<PidExitWatcher>,
     engine: Weak<dyn PidWorkerEngineCallbacks>,
 ) -> Option<Arc<PidThreadHandle>> {
     let shared = Arc::new(WorkerShared {
         pid,
+        worker_gen,
         experimental_native_tabs,
         frontmost_pid,
         pool_workers,
+        watcher,
         engine,
         stop_requested: AtomicBool::new(false),
         init_observer_pending: AtomicBool::new(true),
@@ -1244,7 +1379,9 @@ fn verify_and_register_deferred_window(
     win.snapshot = snapshot;
     win.tab_fingerprint = tab_fp;
 
-    if eng.register_deferred_window_on_worker(win) {
+    if eng.register_deferred_window_on_worker_if_alive(win, &|| {
+        !shared.stop_requested.load(Ordering::Acquire)
+    }) {
         let _ = with_tls_state(shared.pid, |st| {
             subscribe_window_in_tls(st, wid);
             st.accessory_idle_since = None;
@@ -1338,6 +1475,9 @@ unsafe extern "C-unwind" fn worker_maintenance_timer_cb(
                         .is_some_and(|h| std::ptr::eq(Arc::as_ptr(&h.shared), shared))
                     {
                         map.remove(&shared.pid);
+                        if let Some(watcher) = shared.watcher.upgrade() {
+                            watcher.unwatch(shared.pid);
+                        }
                     }
                 }
             }
@@ -1421,8 +1561,13 @@ fn enumerate_app_windows_on_worker(
 
     if let Some(eng) = engine {
         for win in discovered {
+            if shared.stop_requested.load(Ordering::Acquire) {
+                break;
+            }
             let wid = win.snapshot.cg_window_id;
-            let outcome = eng.on_window_discovered_detailed(win);
+            let outcome = eng.on_window_discovered_detailed_if_alive(win, &|| {
+                !shared.stop_requested.load(Ordering::Acquire)
+            });
             apply_discovery_outcome(shared.pid, wid, outcome);
         }
     }
@@ -1626,7 +1771,9 @@ fn handle_ax_window_created(
         }
     });
     if let Some(win) = discovered {
-        let outcome = eng.on_window_discovered_detailed(win);
+        let outcome = eng.on_window_discovered_detailed_if_alive(win, &|| {
+            !shared.stop_requested.load(Ordering::Acquire)
+        });
         apply_discovery_outcome(shared.pid, wid, outcome);
     }
 }
@@ -1711,5 +1858,138 @@ fn handle_ax_main_window_changed(
                 is_left_mouse_button_down(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    struct RecordingEngine {
+        terminated_tx: mpsc::Sender<u32>,
+    }
+
+    impl PidWorkerEngineCallbacks for RecordingEngine {
+        fn drain_pid_worker(&self, _pid: u32) {}
+        fn sweep_pid_eui_restore(&self, _pid: u32, _force: bool) -> Option<Duration> {
+            None
+        }
+        fn on_window_discovered_detailed_if_alive(
+            &self,
+            _win: DiscoveredMacOsWindow,
+            _is_alive: &dyn Fn() -> bool,
+        ) -> MacOsDiscoveryOutcome {
+            MacOsDiscoveryOutcome::Ignored
+        }
+        fn register_deferred_window_on_worker_if_alive(
+            &self,
+            _win: DiscoveredMacOsWindow,
+            _is_alive: &dyn Fn() -> bool,
+        ) -> bool {
+            false
+        }
+        fn on_app_terminated(&self, pid: u32) {
+            let _ = self.terminated_tx.send(pid);
+        }
+        fn is_window_tracked(&self, _handle: PlatformWindowHandle) -> bool {
+            false
+        }
+        fn on_window_destroyed(&self, _pid: u32, _handle: PlatformWindowHandle) {}
+        fn on_main_window_changed(
+            &self,
+            _pid: u32,
+            _curr_windows: &[ObservedTabWindow],
+            _active_main_wid: Option<u32>,
+        ) -> bool {
+            false
+        }
+        fn on_native_focus_changed(
+            &self,
+            _handle: Option<PlatformWindowHandle>,
+            _explicit_user_click: bool,
+        ) -> bool {
+            false
+        }
+        fn on_window_geometry_observed(
+            &self,
+            _handle: PlatformWindowHandle,
+            _rect: Rect,
+            _left_mouse_down: bool,
+        ) {
+        }
+        fn on_window_title_changed(&self, _handle: PlatformWindowHandle, _title: String) {}
+        fn on_window_state_changed(
+            &self,
+            _handle: PlatformWindowHandle,
+            _is_native_fullscreen: Option<bool>,
+            _is_minimized: Option<bool>,
+        ) {
+        }
+        fn on_app_hidden_state_changed(&self, _pid: u32, _is_app_hidden: bool) {}
+    }
+
+    #[test]
+    fn pid_worker_pool_notifies_engine_when_non_launchservices_process_exits_and_on_esrch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, rx) = mpsc::channel::<u32>();
+        let engine = Arc::new(RecordingEngine { terminated_tx: tx });
+        let engine_trait: Arc<dyn PidWorkerEngineCallbacks> = engine;
+        let pool = PidWorkerPool::new(false, Arc::new(AtomicU32::new(0)));
+        pool.attach_engine(Arc::downgrade(&engine_trait));
+
+        // 1. Live non-LaunchServices process exits via SIGKILL (no NSWorkspace notification).
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let pid = child.id();
+
+        assert!(pool.schedule_drain(pid), "live PID must spawn worker");
+
+        // 1b. A stale `worker_gen` kernel exit event MUST NOT stop the active worker or notify engine.
+        let active_gen = pool
+            .workers
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&pid).map(|h| h.shared.worker_gen))
+            .ok_or("active worker missing")?;
+        handle_kernel_pid_exit(
+            &Arc::downgrade(&pool.workers),
+            &pool.engine,
+            pid,
+            active_gen.wrapping_add(999),
+        );
+        assert!(
+            pool.workers.lock().is_ok_and(|m| m.contains_key(&pid)),
+            "stale worker_gen must not remove active worker"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "stale worker_gen must not invoke on_app_terminated"
+        );
+
+        child.kill()?;
+        let _ = child.wait();
+
+        let terminated_pid = rx.recv_timeout(Duration::from_secs(2))?;
+        assert_eq!(terminated_pid, pid);
+
+        // 2. Spawning a worker for an already-dead PID hits ESRCH, cleans up, and notifies engine.
+        assert!(
+            !pool.schedule_drain(pid),
+            "already-dead PID must not remain registered in PidWorkerPool"
+        );
+        let esrch_pid = rx.recv_timeout(Duration::from_secs(1))?;
+        assert_eq!(esrch_pid, pid);
+        assert!(
+            pool.workers.lock().is_ok_and(|m| !m.contains_key(&pid)),
+            "dead PID must not remain in PidWorkerPool.workers"
+        );
+
+        assert!(pool.shutdown_all(Duration::from_secs(2)));
+        Ok(())
     }
 }
