@@ -90,6 +90,50 @@ jobs:
             echo "ERROR: aerogrid CLI must link zero GUI/AX/Audio/IOKit/SM frameworks"
             exit 1
           fi
+      - name: Windows portable staging, WiX dry-run & manifest audit
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo xtask bundle-windows --dry-run
+          cargo xtask bundle-windows --portable-zip
+          $stageDir = 'target/debug/windows-stage-portable'
+          $manifestPath = Join-Path $stageDir 'aerogrid-daemon.exe.manifest'
+          if (-not (Test-Path -LiteralPath $manifestPath)) {
+            throw "Missing staged manifest: $manifestPath"
+          }
+          $raw = Get-Content -LiteralPath $manifestPath -Raw
+          $cleaned = [regex]::Replace($raw, '<!--.*?-->', '', 'Singleline')
+          if ($cleaned -notmatch 'PerMonitorV2') {
+            throw 'Manifest must declare PerMonitorV2 DPI awareness'
+          }
+          if ($cleaned -notmatch '<dpiAware>true/pm</dpiAware>') {
+            throw 'Manifest must declare <dpiAware>true/pm</dpiAware>'
+          }
+          if ($cleaned -notmatch 'level="asInvoker"') {
+            throw 'Manifest must declare level="asInvoker"'
+          }
+          if ($cleaned -notmatch 'uiAccess="false"') {
+            throw 'Portable/per-user manifest must declare uiAccess="false"'
+          }
+          if ($cleaned -match 'uiAccess="true"') {
+            throw 'Portable/per-user manifest must NOT declare uiAccess="true"'
+          }
+          foreach ($file in @('aerogrid.exe', 'aerogrid-daemon.exe', 'aerogrid.ico', 'aerogrid-daemon.exe.manifest')) {
+            $p = Join-Path $stageDir $file
+            if (-not (Test-Path -LiteralPath $p) -or (Get-Item -LiteralPath $p).Length -eq 0) {
+              throw "Missing or empty staged file: $p"
+            }
+          }
+          $zips = @(Get-ChildItem -Path 'target/debug' -Filter 'AeroGrid-*-x64-portable.zip')
+          if ($zips.Count -ne 1) {
+            throw "Expected exactly 1 portable ZIP in target/debug, found $($zips.Count)"
+          }
+          $shaPath = "$($zips[0].FullName).sha256"
+          if (-not (Test-Path -LiteralPath $shaPath)) {
+            throw "Missing checksum file: $shaPath"
+          }
+          Write-Host "Audited $($zips[0].Name) and $manifestPath (PerMonitorV2, uiAccess=false)"
 
   msrv:
     name: MSRV (1.89.0)

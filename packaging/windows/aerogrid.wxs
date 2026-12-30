@@ -7,7 +7,9 @@
     UpgradeCode="8E4C7A1F-3B52-4D90-9A1E-2C6F8B4D1E7A"
     Scope="perUser">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of AeroGrid is already installed." />
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of AeroGrid is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="AeroGridIcon.ico" SourceFile="$(var.StageDir)\aerogrid.ico" />

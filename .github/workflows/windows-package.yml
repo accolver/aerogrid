@@ -1,0 +1,117 @@
+name: Windows package builds
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-windows:
+    name: Build Windows x64 MSI & Portable ZIP
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install WiX Toolset v5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolsDir = Join-Path $env:USERPROFILE '.dotnet\tools'
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.0.2
+          }
+          if (Test-Path -LiteralPath $toolsDir) {
+            $toolsDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+      - name: Build per-user MSI, portable ZIP, checksums & audit manifests
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versionArgs = @()
+          if ($env:EVENT_NAME -eq 'push' -and $env:REF_NAME -match '^v(\d+\.\d+\.\d+(?:\.\d+)?)$') {
+            $versionArgs = @('--version', $Matches[1])
+          }
+
+          $outDir = 'dist/windows'
+          $artifactDir = 'dist/windows-artifacts'
+          New-Item -ItemType Directory -Force -Path $outDir, $artifactDir | Out-Null
+
+          cargo xtask bundle-windows --release --out-dir $outDir @versionArgs
+          cargo xtask bundle-windows --release --skip-build --portable-zip --out-dir $outDir @versionArgs
+
+          $manifests = @(
+            (Join-Path $outDir 'windows-stage/aerogrid.exe.manifest'),
+            (Join-Path $outDir 'windows-stage-portable/aerogrid-daemon.exe.manifest')
+          )
+          foreach ($manifestPath in $manifests) {
+            if (-not (Test-Path -LiteralPath $manifestPath)) {
+              throw "Missing staged manifest: $manifestPath"
+            }
+            $raw = Get-Content -LiteralPath $manifestPath -Raw
+            $cleaned = [regex]::Replace($raw, '<!--.*?-->', '', 'Singleline')
+            if ($cleaned -notmatch 'PerMonitorV2') {
+              throw "Manifest missing PerMonitorV2: $manifestPath"
+            }
+            if ($cleaned -notmatch '<dpiAware>true/pm</dpiAware>') {
+              throw "Manifest missing <dpiAware>true/pm</dpiAware>: $manifestPath"
+            }
+            if ($cleaned -notmatch 'level="asInvoker"') {
+              throw "Manifest missing level=asInvoker: $manifestPath"
+            }
+            if ($cleaned -notmatch 'uiAccess="false"') {
+              throw "Per-user/portable manifest missing uiAccess=false: $manifestPath"
+            }
+            if ($cleaned -match 'uiAccess="true"') {
+              throw "Per-user/portable manifest must NOT declare uiAccess=true: $manifestPath"
+            }
+          }
+
+          $packages = @(Get-ChildItem -Path $outDir -File | Where-Object {
+            $_.Name -match '^AeroGrid-.*-x64(-portable)?\.(msi|zip)$'
+          })
+          if ($packages.Count -ne 2) {
+            throw "Expected exactly 2 package artifacts (MSI + portable ZIP), found $($packages.Count)"
+          }
+
+          foreach ($pkg in $packages) {
+            $shaFile = "$($pkg.FullName).sha256"
+            if (-not (Test-Path -LiteralPath $shaFile)) {
+              throw "Missing checksum file: $shaFile"
+            }
+            $expected = (Get-Content -LiteralPath $shaFile -Raw).Trim().Split()[0].ToLowerInvariant()
+            $actual = (Get-FileHash -LiteralPath $pkg.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($expected -ne $actual) {
+              throw "Checksum mismatch for $($pkg.Name): expected=$expected actual=$actual"
+            }
+            Copy-Item -LiteralPath $pkg.FullName -Destination $artifactDir -Force
+            Copy-Item -LiteralPath $shaFile -Destination $artifactDir -Force
+            Write-Host "Verified $($pkg.Name) ($($pkg.Length) bytes, sha256=$actual)"
+          }
+      - name: Upload Windows installer and portable ZIP artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aerogrid-windows-x64-${{ github.sha }}
+          path: dist/windows-artifacts/
+          if-no-files-found: error
+          retention-days: 14
