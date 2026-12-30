@@ -1316,9 +1316,8 @@ fn resolve_socket_and_wal(flags: &DaemonCliFlags) -> Result<(PathBuf, PathBuf), 
             return Err(msg);
         };
         if let Err(err) = aero_ipc::validate_windows_pipe_path(pipe_str) {
-            let msg = err.to_string();
-            eprintln!("ERROR: {msg}");
-            return Err(msg);
+            eprintln!("ERROR: {err}");
+            return Err(err);
         }
         raw_path
     };

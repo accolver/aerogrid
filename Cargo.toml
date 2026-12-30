@@ -91,7 +91,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 x11rb = { version = "0.14", default-features = false, features = ["randr", "xkb"] }
 xkeysym = "0.2"
-zbus = { version = "6.8", default-features = false, features = ["tokio", "proxy", "service"] }
+zbus = { version = "6.10", default-features = false, features = ["tokio", "proxy", "service"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
