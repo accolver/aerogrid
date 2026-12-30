@@ -27,7 +27,7 @@ use aero_classify::win32::{Win32Classification, classify_win32_window_full};
 use aero_platform::{
     ApplyOutcome, BackendCapabilities, CommandToken, CompiledKeymap, FocusOp, NativeWindowStateOp,
     PlatformBackend, PlatformError, PlatformEvent, PlatformWindowHandle, Point, RecoveryEntry,
-    Rect, RestoreSummary, RpcPayload, RuntimeBackendConfig, TrayMenuState, VolumeOp,
+    Rect, RestoreSummary, RpcPayload, RuntimeBackendConfig, SimInstant, TrayMenuState, VolumeOp,
     WindowCreationInfo, WindowHideOp, WindowShowMoveOp,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -81,6 +81,10 @@ const WM_APP_SET_FFM: u32 = WM_APP + 4;
 const FFM_TIMER_ID: usize = 0xAE01;
 /// Focus-Follows-Mouse polling cadence in milliseconds.
 const FFM_POLL_INTERVAL_MS: u32 = 50;
+/// Grace window after `dispatch_hide_and_focus` hides a window during which an
+/// asynchronous `EVENT_SYSTEM_FOREGROUND` bounce on that window is treated as a
+/// hide-transition echo rather than an explicit user Alt+Tab activation.
+const SELF_HIDE_BOUNCE_GRACE_US: u64 = 250_000;
 
 /// `ENDSESSION_CLOSEAPP` flag from `winuser.h`.
 const ENDSESSION_CLOSEAPP: usize = 0x0000_0001;
@@ -123,7 +127,7 @@ struct MessagePumpState {
     shutdown_flag: Arc<AtomicBool>,
     topology_epoch: Arc<AtomicU64>,
     hook: Weak<KeyboardHookHandle>,
-    self_hidden: Arc<Mutex<HashSet<u64>>>,
+    self_hidden: Arc<Mutex<HashMap<u64, SimInstant>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
     pending_tray_state: Arc<Mutex<TrayMenuState>>,
     tray: WindowsTray,
@@ -160,7 +164,7 @@ pub struct WindowsBackend {
     hook: Option<Arc<KeyboardHookHandle>>,
     shutdown_requested: Arc<AtomicBool>,
     topology_epoch: Arc<AtomicU64>,
-    self_hidden: Arc<Mutex<HashSet<u64>>>,
+    self_hidden: Arc<Mutex<HashMap<u64, SimInstant>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
     pending_tray_state: Arc<Mutex<TrayMenuState>>,
     input_tag: usize,
@@ -234,7 +238,7 @@ impl WindowsBackend {
         let com_state = ComShellClientsState::default();
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let topology_epoch = Arc::new(AtomicU64::new(1));
-        let self_hidden = Arc::new(Mutex::new(HashSet::new()));
+        let self_hidden = Arc::new(Mutex::new(HashMap::new()));
         let shadow_cache = Arc::new(Mutex::new(HashMap::new()));
         let pending_tray_state = Arc::new(Mutex::new(TrayMenuState {
             active_workspace: "1".to_owned(),
@@ -474,6 +478,9 @@ impl PlatformBackend for WindowsBackend {
             self.watchdog_active,
         );
 
+        let hidden_at = now_sim(self.clock_origin);
+        let mut live_hides = Vec::with_capacity(hides.len());
+
         for hide_op in hides {
             let hwnd = hide_op.handle.0 as HWND;
             // SAFETY: Read-only kernel check verifying `hwnd` is still a valid window handle.
@@ -488,10 +495,29 @@ impl PlatformBackend for WindowsBackend {
                 });
                 continue;
             }
+            live_hides.push(hide_op);
+        }
 
-            if let Ok(mut hidden) = self.self_hidden.lock() {
-                hidden.insert(hide_op.handle.0);
+        // Pre-register every outgoing window in `self_hidden` BEFORE minimizing any of them so
+        // an async Z-order focus bounce onto a sibling window cannot look like a user Alt+Tab.
+        if !live_hides.is_empty()
+            && let Ok(mut hidden) = self.self_hidden.lock()
+        {
+            for hide_op in &live_hides {
+                hidden.insert(hide_op.handle.0, hidden_at);
             }
+        }
+
+        // Move foreground focus off the outgoing workspace FIRST (to either the incoming window
+        // or the desktop shell window when switching to an empty workspace) so minimizing the
+        // outgoing windows never causes Windows to auto-activate a sibling outgoing window.
+        if let Some(focus_op) = focus.as_ref() {
+            let hwnd = focus_op.target.map_or(ptr::null_mut(), |h| h.0 as HWND);
+            let _ = unlock_and_focus_window(hwnd, self.input_tag);
+        }
+
+        for hide_op in live_hides {
+            let hwnd = hide_op.handle.0 as HWND;
             let _ = hide_window_minimized(hwnd);
             let _ = self.event_tx.try_send(PlatformEvent::ApplyOutcome {
                 outcome: ApplyOutcome::Hidden {
@@ -503,8 +529,6 @@ impl PlatformBackend for WindowsBackend {
         }
 
         if let Some(focus_op) = focus {
-            let hwnd = focus_op.target.map_or(ptr::null_mut(), |h| h.0 as HWND);
-            let _ = unlock_and_focus_window(hwnd, self.input_tag);
             let _ = self.event_tx.try_send(PlatformEvent::ApplyOutcome {
                 outcome: ApplyOutcome::FocusApplied {
                     focus_gen: focus_op.focus_gen,
@@ -789,7 +813,7 @@ fn run_message_pump_thread(
     shutdown_flag: Arc<AtomicBool>,
     topology_epoch: Arc<AtomicU64>,
     hook: Weak<KeyboardHookHandle>,
-    self_hidden: Arc<Mutex<HashSet<u64>>>,
+    self_hidden: Arc<Mutex<HashMap<u64, SimInstant>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
     pending_tray_state: Arc<Mutex<TrayMenuState>>,
     clock_origin: Instant,
@@ -1002,7 +1026,7 @@ fn emit_full_refresh_on_pump(state: &mut MessagePumpState, epoch: u64) {
     state.known_managed = live_managed;
 
     if let Ok(mut hidden) = state.self_hidden.lock() {
-        hidden.retain(|&raw| {
+        hidden.retain(|&raw, _| {
             let hwnd = raw as HWND;
             // SAFETY: Read-only kernel check pruning dead handles from `self_hidden`.
             !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }
@@ -1278,7 +1302,7 @@ fn handle_object_show_event(state: &mut MessagePumpState, hwnd: HWND) {
     let is_self_hidden = state
         .self_hidden
         .lock()
-        .is_ok_and(|hidden| hidden.contains(&raw_handle));
+        .is_ok_and(|hidden| hidden.contains_key(&raw_handle));
     if is_self_hidden {
         return;
     }
@@ -1306,7 +1330,7 @@ fn handle_location_change_event(state: &MessagePumpState, hwnd: HWND) {
     let is_self_hidden = state
         .self_hidden
         .lock()
-        .is_ok_and(|hidden| hidden.contains(&raw_handle));
+        .is_ok_and(|hidden| hidden.contains_key(&raw_handle));
     // SAFETY: Read-only kernel check for minimized state.
     if is_self_hidden || unsafe { IsIconic(hwnd) != 0 } {
         return;
@@ -1324,6 +1348,31 @@ fn handle_location_change_event(state: &MessagePumpState, hwnd: HWND) {
                 at: now_sim(state.clock_origin),
             });
     }
+}
+
+/// Classifies an `EVENT_SYSTEM_FOREGROUND` notification against `self_hidden`.
+///
+/// Returns `true` (`explicit_user_click`) only when `raw` was hidden by `AeroGrid` at least
+/// [`SELF_HIDE_BOUNCE_GRACE_US`] ago (e.g., user Alt+Tabbed or clicked the taskbar to
+/// reactivate a window on an inactive workspace), removing it from `self_hidden`.
+///
+/// If `raw` was just hidden within [`SELF_HIDE_BOUNCE_GRACE_US`], it is an async Windows
+/// Z-order fallback bounce while minimizing the outgoing workspace: keep `raw` in
+/// `self_hidden` (so its in-flight `EVENT_SYSTEM_MINIMIZESTART` stays suppressed) and
+/// return `false` so `FocusEchoFsm` absorbs the bounce.
+fn classify_foreground_self_hidden(
+    self_hidden: &mut HashMap<u64, SimInstant>,
+    raw: u64,
+    now: SimInstant,
+) -> bool {
+    let Some(&hidden_at) = self_hidden.get(&raw) else {
+        return false;
+    };
+    if now.0.saturating_sub(hidden_at.0) < SELF_HIDE_BOUNCE_GRACE_US {
+        return false;
+    }
+    let _ = self_hidden.remove(&raw);
+    true
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1401,7 +1450,7 @@ unsafe extern "system" fn win_event_proc(
                     let is_self_hidden = state
                         .self_hidden
                         .lock()
-                        .is_ok_and(|hidden| hidden.contains(&raw_handle));
+                        .is_ok_and(|hidden| hidden.contains_key(&raw_handle));
                     if !is_self_hidden && state.known_managed.contains(&raw_handle) {
                         let _ = state.event_tx.try_send(PlatformEvent::WindowStateChanged {
                             handle: PlatformWindowHandle(raw_handle),
@@ -1431,23 +1480,21 @@ unsafe extern "system" fn win_event_proc(
                 }
             }
             EVENT_SYSTEM_FOREGROUND => {
+                let now = now_sim(state.clock_origin);
                 handle_object_show_event(state, hwnd);
                 let (handle, explicit_user_click) = if hwnd.is_null() {
                     (None, false)
                 } else {
                     let raw = hwnd as usize as u64;
-                    // If the user Alt+Tabbed to a window on an inactive workspace, treat it as an
-                    // explicit activation so Brain switches straight to that window's workspace.
-                    let was_self_hidden = state
-                        .self_hidden
-                        .lock()
-                        .is_ok_and(|mut hidden| hidden.remove(&raw));
-                    (Some(PlatformWindowHandle(raw)), was_self_hidden)
+                    let explicit = state.self_hidden.lock().is_ok_and(|mut hidden| {
+                        classify_foreground_self_hidden(&mut hidden, raw, now)
+                    });
+                    (Some(PlatformWindowHandle(raw)), explicit)
                 };
                 let _ = state.event_tx.try_send(PlatformEvent::WindowFocused {
                     handle,
                     explicit_user_click,
-                    at: now_sim(state.clock_origin),
+                    at: now,
                 });
             }
             EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => {
@@ -1459,7 +1506,7 @@ unsafe extern "system" fn win_event_proc(
                     let is_self_hidden = state
                         .self_hidden
                         .lock()
-                        .is_ok_and(|hidden| hidden.contains(&raw_handle));
+                        .is_ok_and(|hidden| hidden.contains_key(&raw_handle));
                     // Apps that hide to the system tray on close (e.g. Steam, Stream Deck)
                     // emit `EVENT_OBJECT_HIDE` without `EVENT_OBJECT_DESTROY`. Untrack them
                     // immediately so remaining windows re-tile to fill the gap.
@@ -1699,5 +1746,41 @@ mod tests {
         assert!(saw_hide_gone);
 
         drop(backend);
+    }
+
+    #[test]
+    fn classify_foreground_self_hidden_absorbs_recent_hide_bounce_and_allows_alt_tab() {
+        let mut self_hidden = HashMap::new();
+        let hwnd_sibling: u64 = 0x1001;
+        let hwnd_inactive_ws: u64 = 0x2002;
+        let hwnd_visible: u64 = 0x3003;
+
+        self_hidden.insert(hwnd_inactive_ws, SimInstant(1_000_000));
+        self_hidden.insert(hwnd_sibling, SimInstant(5_000_000));
+
+        // 10 ms after hiding WS 1, Windows bounces foreground to a sibling window on WS 1.
+        // Must NOT be flagged as explicit_user_click and MUST stay in self_hidden.
+        assert!(!classify_foreground_self_hidden(
+            &mut self_hidden,
+            hwnd_sibling,
+            SimInstant(5_010_000),
+        ));
+        assert!(self_hidden.contains_key(&hwnd_sibling));
+
+        // 4 seconds after hiding WS 2, user Alt+Tabs to Discord on WS 2.
+        // Must be flagged as explicit_user_click and removed from self_hidden.
+        assert!(classify_foreground_self_hidden(
+            &mut self_hidden,
+            hwnd_inactive_ws,
+            SimInstant(5_010_000),
+        ));
+        assert!(!self_hidden.contains_key(&hwnd_inactive_ws));
+
+        // Non-hidden window returns false.
+        assert!(!classify_foreground_self_hidden(
+            &mut self_hidden,
+            hwnd_visible,
+            SimInstant(5_010_000),
+        ));
     }
 }

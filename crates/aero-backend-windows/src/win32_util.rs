@@ -1017,18 +1017,19 @@ pub fn restore_windows_from_wal_entries(entries: &[RecoveryEntry]) -> RestoreSum
 /// `INPUT_MOUSE` unlock ONLY if the initial `SetForegroundWindow` call fails.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn unlock_and_focus_window(hwnd: HWND, input_tag: usize) -> bool {
-    if hwnd.is_null() {
+    let target = if hwnd.is_null() {
         // SAFETY: Read-only query returning the desktop shell window handle (may be null).
         let shell = unsafe { GetShellWindow() };
         if shell.is_null() {
             return false;
         }
-        // SAFETY: Thread-safe foreground transfer request for the shell window.
-        return unsafe { SetForegroundWindow(shell) != 0 };
-    }
+        shell
+    } else {
+        hwnd
+    };
 
     // SAFETY: Thread-safe foreground transfer request; always attempted before any input unlock.
-    if unsafe { SetForegroundWindow(hwnd) != 0 } {
+    if unsafe { SetForegroundWindow(target) != 0 } {
         return true;
     }
 
@@ -1052,7 +1053,7 @@ pub fn unlock_and_focus_window(hwnd: HWND, input_tag: usize) -> bool {
     }
 
     // SAFETY: Retry foreground transfer after zero-delta input unlock.
-    unsafe { SetForegroundWindow(hwnd) != 0 }
+    unsafe { SetForegroundWindow(target) != 0 }
 }
 
 /// Disables or re-enables DWM open/close/show/hide transition animations on `hwnd`.
