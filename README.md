@@ -4,9 +4,9 @@
 
 <h1 align="center">AeroGrid</h1>
 
-<p align="center"><strong>A fast, keyboard-driven tiling window manager for macOS and Linux.</strong></p>
+<p align="center"><strong>A fast, keyboard-driven tiling window manager for macOS, Linux, and Windows.</strong></p>
 
-AeroGrid automatically arranges your windows into clean, non-overlapping tiles and gives you instant virtual workspaces—using the same [AeroSpace](https://github.com/nikitabobko/AeroSpace)-compatible `~/.aerospace.toml` config across macOS, KDE Plasma 6, GNOME, and X11.
+AeroGrid automatically arranges your windows into clean, non-overlapping tiles and gives you instant virtual workspaces—using the same [AeroSpace](https://github.com/nikitabobko/AeroSpace)-compatible `~/.aerospace.toml` config across macOS, KDE Plasma 6, GNOME, X11, and Windows 10/11.
 
 <p align="center">
   <img src="./docs/assets/tiling-demo.gif" alt="AeroGrid tiling, floating, and instant workspace switching demo" width="800" />
@@ -19,7 +19,7 @@ AeroGrid automatically arranges your windows into clean, non-overlapping tiles a
 - **Automatic Tiling** — Open windows snap into clean splits with zero overlap. Resize, move, or nest layouts without touching your mouse.
 - **Instant Virtual Workspaces** — Jump between workspaces (`Alt+1`–`9`, `Alt+A`–`Z`) with **no animations** and zero delay.
 - **Float Anytime** — Pop any window out into floating mode (`Alt+Shift+;` then `F`) or drag it back into the grid whenever you need.
-- **One Config, Every Machine** — Drop in your existing `~/.aerospace.toml` on macOS and Linux (KDE Plasma 6 / Bazzite, GNOME 46–51, and X11).
+- **One Config, Every Machine** — Drop in your existing `~/.aerospace.toml` on macOS, Linux (KDE Plasma 6 / Bazzite, GNOME 46–51, and X11), and Windows 10/11.
 
 <p align="center">
   <img src="./docs/assets/workspaces-overview.jpg" alt="AeroGrid workspaces and layouts overview" width="800" />
@@ -33,9 +33,11 @@ For published v0.2.0 downloads use the [prerelease instructions](https://github.
 
 ### Windows (Windows 10/11 x64)
 
-1. Double-click `AeroGrid-<version>-x64.msi` — installs per-user with no admin rights or PowerShell required.
+1. Double-click `AeroGrid-<version>-x64.msi` — installs per-user (`uiAccess="false"`) with no admin rights or PowerShell required. Same-version rebuilds upgrade in place.
 2. Launch **AeroGrid** from the Start Menu. It also starts automatically on login and runs in your taskbar system tray.
 3. Uninstall anytime from Windows **Settings → Apps → Installed apps**.
+
+> **Note:** Default per-user and portable builds ship unsigned with `uiAccess="false"`, so elevated (admin) windows cannot be moved across UIPI boundaries. Undocumented `IApplicationView::SetCloak` hiding is build-gated to verified Windows 10/11 builds; other builds use conservative fallbacks (see [Windows Validation](./WINDOWS_NATIVE_VALIDATION.md)).
 
 ### macOS
 
@@ -104,3 +106,4 @@ AeroGrid reads your existing `~/.aerospace.toml` when no AeroGrid config exists.
 - [Manual Validation Guide](./MANUAL_VALIDATION.md) — Step-by-step testing checklist
 - [macOS Validation & Recovery](./MACOS_NATIVE_VALIDATION.md) · [macOS E2E Tests](./tests/e2e/macos/README.md)
 - [Linux Validation & Release Guardrails](./LINUX_NATIVE_VALIDATION.md) · [Linux Wayland E2E Tests](./tests/e2e/linux-wayland/README.md)
+- [Windows Validation & Packaging](./WINDOWS_NATIVE_VALIDATION.md) · [Windows E2E Tests](./tests/e2e/windows/README.md)

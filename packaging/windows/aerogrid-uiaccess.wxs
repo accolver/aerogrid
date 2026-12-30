@@ -7,7 +7,9 @@
     UpgradeCode="9F5D8B20-4C63-5E01-AB2F-3D709C5E2F8B"
     Scope="perMachine">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of AeroGrid (UIAccess) is already installed." />
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of AeroGrid (UIAccess) is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="AeroGridIcon.ico" SourceFile="$(var.StageDir)\aerogrid.ico" />
