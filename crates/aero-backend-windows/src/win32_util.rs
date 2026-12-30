@@ -3,13 +3,14 @@
 //! Every `unsafe` block carries a `// SAFETY:` justification covering thread affinity,
 //! handle/pointer validity & ownership, non-reentrancy, and error handling.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 use std::time::Instant;
 
-use aero_classify::win32::{App, Desktop, Frame, Win32WindowSnapshot};
+use aero_classify::win32::{App, Frame, Win32WindowSnapshot};
 use aero_platform::{
     CoordSpace, MonitorInfo, PlatformWindowHandle, Point, PointerHit, RecoveryEntry, Rect,
     RestoreSummary, SimInstant,
@@ -24,7 +25,7 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MONITORINFOEXW, MonitorFromWindow,
+    MONITORINFOEXW, MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
@@ -43,7 +44,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC};
 use windows_sys::core::BOOL;
 
-use crate::geometry::{ShadowInsets, compute_shadow_insets};
+use crate::geometry::{ShadowInsets, auto_hide_taskbar_inset_px, compute_shadow_insets};
+pub use crate::shell_com::query_windows_build_version;
 
 /// Converts elapsed monotonic time since `origin` into a saturating [`SimInstant`] in microseconds.
 #[must_use]
@@ -74,17 +76,46 @@ struct ShellExecuteInfoW {
 }
 
 #[link(name = "shell32")]
-// SAFETY: Matches the exact Windows `shell32.dll` `ShellExecuteExW` ABI signature with `ShellExecuteInfoW`.
+// SAFETY: Matches the exact Windows `shell32.dll` ABI signatures for `ShellExecuteExW`, `SHAppBarMessage`, and `SHQueryUserNotificationState`.
 unsafe extern "system" {
     fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> BOOL;
+    fn SHAppBarMessage(dw_message: u32, p_data: *mut AppBarData) -> usize;
+    fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
 }
+
+/// Local `APPBARDATA` layout matching `shellapi.h` (`SHAppBarMessage`).
+#[repr(C)]
+#[allow(non_snake_case)]
+struct AppBarData {
+    cbSize: u32,
+    hWnd: HWND,
+    uCallbackMessage: u32,
+    uEdge: u32,
+    rc: RECT,
+    lParam: LPARAM,
+}
+
+const ABM_GETSTATE: u32 = 0x0000_0004;
+const ABM_GETTASKBARPOS: u32 = 0x0000_0005;
+const ABS_AUTOHIDE: usize = 0x0000_0001;
+
+/// Screen edge constants from `shellapi.h` (`APPBARDATA.uEdge`).
+pub const ABE_LEFT: u32 = 0;
+pub const ABE_TOP: u32 = 1;
+pub const ABE_RIGHT: u32 = 2;
+pub const ABE_BOTTOM: u32 = 3;
+
+/// `QUERY_USER_NOTIFICATION_STATE::QUNS_RUNNING_D3D_FULL_SCREEN` from `shellapi.h`.
+pub const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
+
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos,
     GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    MONITORINFOF_PRIMARY, RealGetWindowClassW, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER,
-    SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WindowFromPoint,
+    MONITORINFOF_PRIMARY, RealGetWindowClassW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOZORDER, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindowAsync, WindowFromPoint,
 };
 
 /// `SDDL_REVISION_1` constant from `sddl.h`.
@@ -365,12 +396,138 @@ pub fn query_process_start_time(pid: u32) -> Option<u64> {
     Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
-/// Enumerates active display monitors in `CoordSpace::Physical` with `scale_factor = dpi / 96.0`.
-pub fn enumerate_monitors() -> Vec<MonitorInfo> {
-    let mut monitors: Vec<MonitorInfo> = Vec::new();
-    let user_data = (&raw mut monitors) as LPARAM;
+struct EnumMonitorsContext {
+    auto_hide_taskbar: Option<(u32, HMONITOR)>,
+    monitors: Vec<MonitorInfo>,
+}
 
-    // SAFETY: `monitors` lives for the synchronous `EnumDisplayMonitors` call; `enum_monitor_proc` catches all panics and retains no OS handles.
+/// Shrinks the given `edge` (`ABE_LEFT`..`ABE_BOTTOM`) of `work_area` so it leaves at least
+/// `inset_px` physical pixels clear along the matching edge of `monitor_rect`.
+///
+/// If `work_area` is already inset by at least `inset_px` along that edge (e.g., a visible
+/// taskbar or top bar), `work_area` is returned unchanged. Unknown edges and non-positive
+/// `inset_px` are no-ops.
+#[must_use]
+pub fn shrink_work_area_for_auto_hide(
+    work_area: Rect,
+    monitor_rect: Rect,
+    edge: u32,
+    inset_px: i32,
+) -> Rect {
+    if inset_px <= 0 {
+        return work_area;
+    }
+
+    let inset = i64::from(inset_px);
+    let mut wa_left = i64::from(work_area.x);
+    let mut wa_top = i64::from(work_area.y);
+    let mut wa_right = wa_left + i64::from(work_area.width);
+    let mut wa_bottom = wa_top + i64::from(work_area.height);
+
+    let mon_left = i64::from(monitor_rect.x);
+    let mon_top = i64::from(monitor_rect.y);
+    let mon_right = mon_left + i64::from(monitor_rect.width);
+    let mon_bottom = mon_top + i64::from(monitor_rect.height);
+
+    match edge {
+        ABE_LEFT => {
+            let target = mon_left + inset;
+            if wa_left < target {
+                wa_left = target.min(wa_right);
+            }
+        }
+        ABE_TOP => {
+            let target = mon_top + inset;
+            if wa_top < target {
+                wa_top = target.min(wa_bottom);
+            }
+        }
+        ABE_RIGHT => {
+            let target = mon_right - inset;
+            if wa_right > target {
+                wa_right = target.max(wa_left);
+            }
+        }
+        ABE_BOTTOM => {
+            let target = mon_bottom - inset;
+            if wa_bottom > target {
+                wa_bottom = target.max(wa_top);
+            }
+        }
+        _ => return work_area,
+    }
+
+    let clamp_i32 = |v: i64| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX });
+    Rect::new(
+        clamp_i32(wa_left),
+        clamp_i32(wa_top),
+        clamp_i32((wa_right - wa_left).max(0)),
+        clamp_i32((wa_bottom - wa_top).max(0)),
+    )
+}
+
+/// Queries whether the Windows taskbar is in auto-hide mode and returns its screen edge and
+/// owning monitor handle when enabled.
+fn query_auto_hide_taskbar() -> Option<(u32, HMONITOR)> {
+    let cb_size = u32::try_from(std::mem::size_of::<AppBarData>()).unwrap_or(0);
+    let mut abd = AppBarData {
+        cbSize: cb_size,
+        hWnd: ptr::null_mut(),
+        uCallbackMessage: 0,
+        uEdge: 0,
+        rc: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        lParam: 0,
+    };
+
+    // SAFETY: (a) `SHAppBarMessage` is safe from any thread with no COM affinity.
+    // (b) `abd` is a valid stack `APPBARDATA` with `cbSize` initialized.
+    // (c) Shell IPC query; does not re-enter our callbacks.
+    // (d) Returns state bitmask; only `ABS_AUTOHIDE` triggers the position lookup below.
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &raw mut abd) };
+    if (state & ABS_AUTOHIDE) == 0 {
+        return None;
+    }
+
+    abd.cbSize = cb_size;
+    // SAFETY: (a) Safe from any thread.
+    // (b) `abd` is a valid stack `APPBARDATA` with `cbSize` initialized.
+    // (c) Shell IPC query; non-reentrant.
+    // (d) Returns 0 on failure; checked before reading `uEdge`/`rc`.
+    let ok = unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &raw mut abd) };
+    if ok == 0 {
+        return None;
+    }
+
+    // SAFETY: (a) Read-only GDI monitor lookup safe on any thread.
+    // (b) `abd.rc` is a valid stack `RECT` populated by `ABM_GETTASKBARPOS`.
+    // (c) Kernel read; non-reentrant.
+    // (d) Null return is converted to `None`.
+    let hmon = unsafe { MonitorFromRect(&raw const abd.rc, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_null() {
+        return None;
+    }
+
+    Some((abd.uEdge, hmon))
+}
+
+/// Enumerates active display monitors in `CoordSpace::Physical` with `scale_factor = dpi / 96.0`,
+/// reserving `ceil(2.0 * scale_factor)` px along an auto-hidden taskbar edge (`TDD.md §9.3`).
+pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+    let mut ctx = EnumMonitorsContext {
+        auto_hide_taskbar: query_auto_hide_taskbar(),
+        monitors: Vec::new(),
+    };
+    let user_data = (&raw mut ctx) as LPARAM;
+
+    // SAFETY: (a) Synchronous single-threaded enumeration on the calling thread.
+    // (b) `ctx` lives for the entire `EnumDisplayMonitors` call; `enum_monitor_proc` retains no pointers or OS handles.
+    // (c) `enum_monitor_proc` catches all panics and does not re-enter `EnumDisplayMonitors`.
+    // (d) Partial/empty enumeration returns `ctx.monitors` cleanly without panicking.
     let _ok = unsafe {
         EnumDisplayMonitors(
             ptr::null_mut(),
@@ -380,7 +537,7 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
         )
     };
 
-    monitors
+    ctx.monitors
 }
 
 const fn rect_from_win32(r: RECT) -> Rect {
@@ -404,8 +561,11 @@ unsafe extern "system" fn enum_monitor_proc(
             return 1;
         }
 
-        // SAFETY: `data` points to the live `Vec<MonitorInfo>` on `enumerate_monitors`'s stack for this synchronous single-threaded callback; `GetMonitorInfoW`/`GetDpiForMonitor` do not re-enter `EnumDisplayMonitors`.
-        let monitors = unsafe { &mut *(data as *mut Vec<MonitorInfo>) };
+        // SAFETY: (a) Synchronous callback on `enumerate_monitors`'s calling thread.
+        // (b) `data` points to the live `EnumMonitorsContext` on `enumerate_monitors`'s stack.
+        // (c) `GetMonitorInfoW`/`GetDpiForMonitor` do not re-enter `EnumDisplayMonitors`.
+        // (d) Null checks above prevent invalid dereferences.
+        let ctx = unsafe { &mut *(data as *mut EnumMonitorsContext) };
 
         let mut mi = MONITORINFOEXW {
             monitorInfo: MONITORINFO {
@@ -455,17 +615,26 @@ unsafe extern "system" fn enum_monitor_proc(
             .unwrap_or(mi.szDevice.len());
         let name = String::from_utf16_lossy(&mi.szDevice[..nul_pos]);
         let id = if name.is_empty() {
-            format!("monitor-{}", monitors.len())
+            format!("monitor-{}", ctx.monitors.len())
         } else {
             name.clone()
         };
 
-        monitors.push(MonitorInfo {
+        let monitor_rect = rect_from_win32(mi.monitorInfo.rcMonitor);
+        let mut work_area = rect_from_win32(mi.monitorInfo.rcWork);
+        if let Some((edge, tb_hmon)) = ctx.auto_hide_taskbar
+            && tb_hmon == hmonitor
+        {
+            let inset_px = auto_hide_taskbar_inset_px(scale_factor);
+            work_area = shrink_work_area_for_auto_hide(work_area, monitor_rect, edge, inset_px);
+        }
+
+        ctx.monitors.push(MonitorInfo {
             id,
             name,
             is_primary: (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
-            rect: rect_from_win32(mi.monitorInfo.rcMonitor),
-            work_area: rect_from_win32(mi.monitorInfo.rcWork),
+            rect: monitor_rect,
+            work_area,
             coord_space: CoordSpace::Physical,
             scale_factor,
             tiling_height_inset: 0,
@@ -490,7 +659,47 @@ pub struct EnumeratedWin32Window {
 
 struct EnumWindowsContext {
     foreground: HWND,
+    quns: i32,
     windows: Vec<EnumeratedWin32Window>,
+}
+
+/// Queries the current shell user notification state (`SHQueryUserNotificationState`).
+pub fn query_user_notification_state() -> Option<i32> {
+    let mut quns: i32 = 0;
+    // SAFETY: (a) Thread-safe `shell32.dll` query with no COM/UI affinity.
+    // (b) `quns` is a valid stack `i32` out-parameter.
+    // (c) Shell read query; non-reentrant.
+    // (d) Returns `HRESULT` (`0` = `S_OK`); non-zero returns `None`.
+    let hr = unsafe { SHQueryUserNotificationState(&raw mut quns) };
+    if hr == 0 { Some(quns) } else { None }
+}
+
+/// Determines whether a window qualifies as exclusive D3D fullscreen per `TDD.md §9.2` Stage 4.
+///
+/// Requires `QUNS_RUNNING_D3D_FULL_SCREEN`, foreground focus, non-spanning window, and an
+/// available usable monitor frame covered exactly or exceeded (zero tolerance) with widened
+/// `i64` arithmetic.
+#[must_use]
+pub fn is_d3d_fullscreen_window(
+    quns: i32,
+    is_foreground: bool,
+    window_frame: Frame,
+    monitor_frame: Option<Frame>,
+    spans_monitors: bool,
+) -> bool {
+    if quns != QUNS_RUNNING_D3D_FULL_SCREEN || !is_foreground || spans_monitors {
+        return false;
+    }
+    let Some(monitor) = monitor_frame else {
+        return false;
+    };
+    let monitor_usable = monitor.right.saturating_sub(monitor.left) > 1
+        && monitor.bottom.saturating_sub(monitor.top) > 1;
+    monitor_usable
+        && i64::from(window_frame.left) <= i64::from(monitor.left)
+        && i64::from(window_frame.top) <= i64::from(monitor.top)
+        && i64::from(window_frame.right) >= i64::from(monitor.right)
+        && i64::from(window_frame.bottom) >= i64::from(monitor.bottom)
 }
 
 /// Queries the executable image path and creation `FILETIME` for `pid` using
@@ -554,8 +763,10 @@ fn query_process_identity(pid: u32) -> (String, u64) {
 pub fn enumerate_top_level_windows() -> Vec<EnumeratedWin32Window> {
     // SAFETY: Pure read-only Win32 query returning the current foreground window handle (or null).
     let foreground = unsafe { GetForegroundWindow() };
+    let quns = query_user_notification_state().unwrap_or(0);
     let mut ctx = EnumWindowsContext {
         foreground,
+        quns,
         windows: Vec::new(),
     };
     let user_data = (&raw mut ctx) as LPARAM;
@@ -634,6 +845,19 @@ fn query_window_cloak_bits(hwnd: HWND) -> u32 {
 }
 
 fn snapshot_window_with_foreground(hwnd: HWND, foreground: HWND) -> Option<EnumeratedWin32Window> {
+    let quns = if !foreground.is_null() && hwnd == foreground {
+        query_user_notification_state().unwrap_or(0)
+    } else {
+        0
+    };
+    snapshot_window_with_quns(hwnd, foreground, quns)
+}
+
+fn snapshot_window_with_quns(
+    hwnd: HWND,
+    foreground: HWND,
+    quns: i32,
+) -> Option<EnumeratedWin32Window> {
     if hwnd.is_null() {
         return None;
     }
@@ -694,6 +918,11 @@ fn snapshot_window_with_foreground(hwnd: HWND, foreground: HWND) -> Option<Enume
     let monitor = query_window_monitor_frame(hwnd);
     let title = read_foreign_window_title(hwnd).unwrap_or_default();
     let (executable, process_start_time) = query_process_identity(pid);
+    let desktop = crate::shell_com::query_window_desktop(hwnd);
+    let is_foreground = hwnd == foreground;
+    let spans_monitors = false;
+    let d3d_fullscreen =
+        is_d3d_fullscreen_window(quns, is_foreground, frame, monitor, spans_monitors);
 
     Some(EnumeratedWin32Window {
         handle: PlatformWindowHandle(hwnd as usize as u64),
@@ -707,7 +936,7 @@ fn snapshot_window_with_foreground(hwnd: HWND, foreground: HWND) -> Option<Enume
             cloak_bits,
             self_hidden: false,
             self_cloaked: false,
-            desktop: Desktop::Unknown,
+            desktop,
             style,
             ex_style,
             owner_visible,
@@ -717,9 +946,9 @@ fn snapshot_window_with_foreground(hwnd: HWND, foreground: HWND) -> Option<Enume
             splash: false,
             frame,
             monitor,
-            spans_monitors: false,
-            foreground: hwnd == foreground,
-            d3d_fullscreen: false,
+            spans_monitors,
+            foreground: is_foreground,
+            d3d_fullscreen,
         },
     })
 }
@@ -1113,6 +1342,210 @@ pub fn hide_window_minimized(hwnd: HWND) -> bool {
     unsafe { ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE) != 0 }
 }
 
+/// Saved chrome styles and outer frame for restoring a window after borderless fullscreen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenSavedState {
+    pub style: u32,
+    pub ex_style: u32,
+    pub outer_rect: Rect,
+    pub was_zoomed: bool,
+}
+
+const WS_CAPTION_MASK: u32 = 0x00C0_0000;
+const WS_THICKFRAME_MASK: u32 = 0x0004_0000;
+const WS_MINIMIZEBOX_MASK: u32 = 0x0002_0000;
+const WS_MAXIMIZEBOX_MASK: u32 = 0x0001_0000;
+const WS_SYSMENU_MASK: u32 = 0x0008_0000;
+const FULLSCREEN_STRIP_STYLE_MASK: u32 = WS_CAPTION_MASK
+    | WS_THICKFRAME_MASK
+    | WS_MINIMIZEBOX_MASK
+    | WS_MAXIMIZEBOX_MASK
+    | WS_SYSMENU_MASK;
+
+const WS_EX_DLGMODALFRAME_MASK: u32 = 0x0000_0001;
+const WS_EX_WINDOWEDGE_MASK: u32 = 0x0000_0100;
+const WS_EX_CLIENTEDGE_MASK: u32 = 0x0000_0200;
+const WS_EX_STATICEDGE_MASK: u32 = 0x0002_0000;
+const FULLSCREEN_STRIP_EX_STYLE_MASK: u32 = WS_EX_DLGMODALFRAME_MASK
+    | WS_EX_WINDOWEDGE_MASK
+    | WS_EX_CLIENTEDGE_MASK
+    | WS_EX_STATICEDGE_MASK;
+
+/// Strips standard window chrome bits from `(style, ex_style)` for borderless fullscreen.
+#[must_use]
+pub const fn borderless_fullscreen_styles(style: u32, ex_style: u32) -> (u32, u32) {
+    (
+        style & !FULLSCREEN_STRIP_STYLE_MASK,
+        ex_style & !FULLSCREEN_STRIP_EX_STYLE_MASK,
+    )
+}
+
+fn capture_fullscreen_saved_state(hwnd: HWND) -> Result<FullscreenSavedState, String> {
+    // SAFETY: (a) Cross-thread style read is safe for valid `hwnd`.
+    // (b) `hwnd` validated by caller via `IsWindow`.
+    // (c) Kernel metadata read; non-reentrant.
+    // (d) Returns 0 on failure; low 32 bits match Win32 window style bits.
+    let style_raw = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    let style = u32::try_from(style_raw.cast_unsigned() & 0xFFFF_FFFF).unwrap_or(0);
+    // SAFETY: Same as `GWL_STYLE` above for extended window styles.
+    let ex_style_raw = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let ex_style = u32::try_from(ex_style_raw.cast_unsigned() & 0xFFFF_FFFF).unwrap_or(0);
+
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: (a) Thread-safe bounds query.
+    // (b) `rc` is a valid stack `RECT` out-parameter.
+    // (c) Kernel read; non-reentrant.
+    // (d) Returns 0 on failure, mapped to `Err`.
+    if unsafe { GetWindowRect(hwnd, &raw mut rc) == 0 } {
+        return Err("GetWindowRect failed while saving fullscreen state".to_owned());
+    }
+    // SAFETY: (a) Read-only kernel check for maximized state.
+    // (b) `hwnd` validated by caller via `IsWindow`.
+    // (c) Pure kernel read; non-reentrant.
+    // (d) Returns 0 if not zoomed.
+    let was_zoomed = unsafe { IsZoomed(hwnd) != 0 };
+
+    Ok(FullscreenSavedState {
+        style,
+        ex_style,
+        outer_rect: rect_from_win32(rc),
+        was_zoomed,
+    })
+}
+
+fn style_bits_to_long_ptr(bits: u32) -> isize {
+    usize::try_from(bits).unwrap_or(0).cast_signed()
+}
+
+/// Toggles borderless fullscreen mode on `hwnd` using `saved` to preserve and restore original
+/// window styles, outer frame rect, and maximized state.
+///
+/// Uses `SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS` so style changes
+/// apply without activating, reordering, or blocking on hung target queues.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn set_window_borderless_fullscreen<S: std::hash::BuildHasher>(
+    hwnd: HWND,
+    enable: bool,
+    saved: &mut HashMap<u64, FullscreenSavedState, S>,
+) -> Result<bool, String> {
+    if hwnd.is_null() {
+        return Err("null window handle".to_owned());
+    }
+
+    // SAFETY: (a) Thread-safe kernel window validity check.
+    // (b) `hwnd` is checked non-null above.
+    // (c) Pure kernel read; non-reentrant.
+    // (d) Returns 0 for destroyed/invalid handles, mapped to `Err`.
+    if unsafe { IsWindow(hwnd) == 0 } {
+        return Err("invalid window handle".to_owned());
+    }
+
+    let key = hwnd as usize as u64;
+    let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS;
+
+    if enable {
+        let prev = if let Some(&existing) = saved.get(&key) {
+            existing
+        } else {
+            let captured = capture_fullscreen_saved_state(hwnd)?;
+            saved.insert(key, captured);
+            captured
+        };
+
+        let Some(monitor_frame) = query_window_monitor_frame(hwnd) else {
+            return Err("MonitorFromWindow returned no monitor for fullscreen target".to_owned());
+        };
+        let mon_rect = Rect::new(
+            monitor_frame.left,
+            monitor_frame.top,
+            monitor_frame.right.saturating_sub(monitor_frame.left),
+            monitor_frame.bottom.saturating_sub(monitor_frame.top),
+        );
+
+        let (new_style, new_ex_style) = borderless_fullscreen_styles(prev.style, prev.ex_style);
+
+        // SAFETY: (a) Async cross-thread window style update.
+        // (b) `hwnd` validated above; style bits are masked to remove chrome only.
+        // (c) No synchronous callback into our state.
+        // (d) `SetWindowLongPtrW` may return 0 if previous value was 0; final `SetWindowPos` result reports success.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style_bits_to_long_ptr(new_style));
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style_bits_to_long_ptr(new_ex_style));
+        }
+
+        if prev.was_zoomed {
+            // SAFETY: (a) `ShowWindowAsync` is safe from any thread without blocking.
+            // (b) `hwnd` validated above.
+            // (c) Posted asynchronously; non-reentrant.
+            // (d) Return value ignored because `SetWindowPos` immediately enforces full monitor rect.
+            unsafe {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+        }
+
+        // SAFETY: (a) `SWP_ASYNCWINDOWPOS` avoids blocking on hung target window threads.
+        // (b) `hwnd` validated above; `hwndInsertAfter` is null (unused due to `SWP_NOZORDER`).
+        // (c) Asynchronous frame-change request; non-reentrant.
+        // (d) Returns `BOOL` mapped to `Ok(bool)`.
+        let ok = unsafe {
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                mon_rect.x,
+                mon_rect.y,
+                mon_rect.width,
+                mon_rect.height,
+                flags,
+            )
+        };
+        Ok(ok != 0)
+    } else {
+        let Some(prev) = saved.remove(&key) else {
+            return Ok(false);
+        };
+
+        // SAFETY: (a) Async cross-thread style restore.
+        // (b) `hwnd` validated above; restoring exact style bits captured on enable.
+        // (c) No synchronous callback into our state.
+        // (d) Final `SetWindowPos` result reports success.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style_bits_to_long_ptr(prev.style));
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style_bits_to_long_ptr(prev.ex_style));
+        }
+
+        // SAFETY: (a) `SWP_ASYNCWINDOWPOS` avoids blocking on hung target window threads.
+        // (b) `hwnd` validated above; restoring exact outer frame captured on enable.
+        // (c) Asynchronous frame-change request; non-reentrant.
+        // (d) Returns `BOOL` mapped to `Ok(bool)`.
+        let ok = unsafe {
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                prev.outer_rect.x,
+                prev.outer_rect.y,
+                prev.outer_rect.width,
+                prev.outer_rect.height,
+                flags,
+            )
+        };
+        if prev.was_zoomed {
+            // SAFETY: (a) `ShowWindowAsync` is safe from any thread without blocking.
+            // (b) `hwnd` validated above.
+            // (c) Posted asynchronously; non-reentrant.
+            // (d) Best-effort zoom restore; `ok` reflects `SetWindowPos` outcome.
+            unsafe {
+                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+            }
+        }
+        Ok(ok != 0)
+    }
+}
+
 /// Formats diagnostic metadata for `hwnd` (HWND, class, title, exe, pid, style, exstyle, outer & visible rects).
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn format_window_debug_info(hwnd: HWND) -> String {
@@ -1155,7 +1588,7 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, data: LPARAM) -> BOOL {
 
         // SAFETY: `data` points to the live `EnumWindowsContext` on `enumerate_top_level_windows`'s stack for this synchronous single-threaded callback.
         let ctx = unsafe { &mut *(data as *mut EnumWindowsContext) };
-        if let Some(win) = snapshot_window_with_foreground(hwnd, ctx.foreground) {
+        if let Some(win) = snapshot_window_with_quns(hwnd, ctx.foreground, ctx.quns) {
             ctx.windows.push(win);
         }
 
@@ -1303,5 +1736,186 @@ mod tests {
                 PointerHit::OsWindow(_) | PointerHit::NonWindowUi
             ));
         }
+    }
+
+    #[test]
+    fn shrink_work_area_for_auto_hide_handles_all_edges_and_already_shrunk() {
+        let mon = Rect::new(0, 0, 1920, 1080);
+
+        // Full work area shrinks on each edge by inset_px.
+        assert_eq!(
+            shrink_work_area_for_auto_hide(mon, mon, ABE_LEFT, 3),
+            Rect::new(3, 0, 1917, 1080)
+        );
+        assert_eq!(
+            shrink_work_area_for_auto_hide(mon, mon, ABE_TOP, 3),
+            Rect::new(0, 3, 1920, 1077)
+        );
+        assert_eq!(
+            shrink_work_area_for_auto_hide(mon, mon, ABE_RIGHT, 3),
+            Rect::new(0, 0, 1917, 1080)
+        );
+        assert_eq!(
+            shrink_work_area_for_auto_hide(mon, mon, ABE_BOTTOM, 3),
+            Rect::new(0, 0, 1920, 1077)
+        );
+
+        // Already-shrunk work areas (e.g., visible taskbar or bar) remain unchanged.
+        assert_eq!(
+            shrink_work_area_for_auto_hide(Rect::new(48, 0, 1872, 1080), mon, ABE_LEFT, 3),
+            Rect::new(48, 0, 1872, 1080)
+        );
+        assert_eq!(
+            shrink_work_area_for_auto_hide(Rect::new(0, 32, 1920, 1048), mon, ABE_TOP, 3),
+            Rect::new(0, 32, 1920, 1048)
+        );
+        assert_eq!(
+            shrink_work_area_for_auto_hide(Rect::new(0, 0, 1872, 1080), mon, ABE_RIGHT, 3),
+            Rect::new(0, 0, 1872, 1080)
+        );
+        assert_eq!(
+            shrink_work_area_for_auto_hide(Rect::new(0, 0, 1920, 1032), mon, ABE_BOTTOM, 3),
+            Rect::new(0, 0, 1920, 1032)
+        );
+
+        // Partially shrunk work area only shrinks the remaining difference.
+        assert_eq!(
+            shrink_work_area_for_auto_hide(Rect::new(0, 0, 1920, 1079), mon, ABE_BOTTOM, 4),
+            Rect::new(0, 0, 1920, 1076)
+        );
+
+        // Negative monitor origin (secondary monitor to the left).
+        let neg_mon = Rect::new(-1920, -100, 1920, 1080);
+        assert_eq!(
+            shrink_work_area_for_auto_hide(neg_mon, neg_mon, ABE_LEFT, 2),
+            Rect::new(-1918, -100, 1918, 1080)
+        );
+        assert_eq!(
+            shrink_work_area_for_auto_hide(neg_mon, neg_mon, ABE_BOTTOM, 2),
+            Rect::new(-1920, -100, 1920, 1078)
+        );
+
+        // Zero/negative inset and unknown edge are no-ops.
+        assert_eq!(shrink_work_area_for_auto_hide(mon, mon, ABE_BOTTOM, 0), mon);
+        assert_eq!(
+            shrink_work_area_for_auto_hide(mon, mon, ABE_BOTTOM, -2),
+            mon
+        );
+        assert_eq!(shrink_work_area_for_auto_hide(mon, mon, 99, 4), mon);
+    }
+
+    #[test]
+    fn is_d3d_fullscreen_window_matches_stage4_policy() {
+        let mon = Frame {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let exact = mon;
+        let larger = Frame {
+            left: -2,
+            top: -2,
+            right: 1922,
+            bottom: 1082,
+        };
+        let smaller = Frame {
+            left: 1,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+
+        assert!(is_d3d_fullscreen_window(
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            true,
+            exact,
+            Some(mon),
+            false
+        ));
+        assert!(is_d3d_fullscreen_window(
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            true,
+            larger,
+            Some(mon),
+            false
+        ));
+
+        // Zero tolerance on coverage.
+        assert!(!is_d3d_fullscreen_window(
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            true,
+            smaller,
+            Some(mon),
+            false
+        ));
+        // Wrong QUNS state.
+        assert!(!is_d3d_fullscreen_window(
+            2, // QUNS_BUSY
+            true,
+            exact,
+            Some(mon),
+            false
+        ));
+        // Background window must never be marked D3D fullscreen.
+        assert!(!is_d3d_fullscreen_window(
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            false,
+            exact,
+            Some(mon),
+            false
+        ));
+        // Spanning windows rejected.
+        assert!(!is_d3d_fullscreen_window(
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            true,
+            exact,
+            Some(mon),
+            true
+        ));
+        // Missing or degenerate monitor rejected.
+        assert!(!is_d3d_fullscreen_window(
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            true,
+            exact,
+            None,
+            false
+        ));
+        assert!(!is_d3d_fullscreen_window(
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            true,
+            exact,
+            Some(Frame {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: 1080,
+            }),
+            false
+        ));
+    }
+
+    #[test]
+    fn borderless_fullscreen_styles_strips_only_chrome_bits() {
+        let style = 0x14CF_0000; // WS_VISIBLE | WS_CLIPSIBLINGS | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        let ex_style = 0x0002_0301 | 0x0004_0000; // chrome ex-styles + WS_EX_APPWINDOW
+        let (new_style, new_ex_style) = borderless_fullscreen_styles(style, ex_style);
+        assert_eq!(new_style, 0x1400_0000);
+        assert_eq!(new_ex_style, 0x0004_0000);
+    }
+
+    #[test]
+    fn set_window_borderless_fullscreen_rejects_null_and_invalid_hwnd() {
+        let mut saved = HashMap::new();
+        assert!(set_window_borderless_fullscreen(ptr::null_mut(), true, &mut saved).is_err());
+        assert!(
+            set_window_borderless_fullscreen(0xDEAD_BEEF_usize as HWND, true, &mut saved).is_err()
+        );
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn query_user_notification_state_returns_some_on_windows() {
+        assert!(query_user_notification_state().is_some());
     }
 }
