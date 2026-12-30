@@ -199,6 +199,7 @@ pub struct WindowsBackend {
     hook: Option<Arc<KeyboardHookHandle>>,
     shutdown_requested: Arc<AtomicBool>,
     shutdown_cv: Arc<(Mutex<bool>, Condvar)>,
+    dpi_workers: Arc<(Mutex<usize>, Condvar)>,
     topology_epoch: Arc<AtomicU64>,
     self_hidden: Arc<Mutex<HashMap<u64, SimInstant>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
@@ -275,6 +276,7 @@ impl WindowsBackend {
         let com_state = ComShellClientsState::default();
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let shutdown_cv = Arc::new((Mutex::new(false), Condvar::new()));
+        let dpi_workers = Arc::new((Mutex::new(0usize), Condvar::new()));
         let topology_epoch = Arc::new(AtomicU64::new(1));
         let self_hidden = Arc::new(Mutex::new(HashMap::new()));
         let shadow_cache = Arc::new(Mutex::new(HashMap::new()));
@@ -341,6 +343,7 @@ impl WindowsBackend {
             hook: Some(hook),
             shutdown_requested,
             shutdown_cv,
+            dpi_workers,
             topology_epoch,
             self_hidden,
             shadow_cache,
@@ -377,6 +380,22 @@ impl WindowsBackend {
         }
     }
 
+    fn wait_dpi_workers_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        if let Ok(mut guard) = self.dpi_workers.0.lock() {
+            while *guard > 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let Ok((next, _)) = self.dpi_workers.1.wait_timeout(guard, deadline - now) else {
+                    break;
+                };
+                guard = next;
+            }
+        }
+    }
+
     fn spawn_cross_dpi_settle_worker(
         &self,
         op: WindowShowMoveOp,
@@ -393,6 +412,10 @@ impl WindowsBackend {
         // SAFETY: Thread-safe kernel metadata lookup borrowing `hwnd`; `pid` is a valid stack `u32`.
         let _tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
         let process_start_time = query_process_start_time(pid).unwrap_or(0);
+        let dpi_workers = Arc::clone(&self.dpi_workers);
+        if let Ok(mut count) = dpi_workers.0.lock() {
+            *count = count.saturating_add(1);
+        }
         let ctx = CrossDpiSettleCtx {
             op,
             plan_id,
@@ -410,11 +433,32 @@ impl WindowsBackend {
             clock_origin: self.clock_origin,
         };
 
+        let worker_counter = Arc::clone(&dpi_workers);
         if thread::Builder::new()
             .name("aero-win-dpi".to_owned())
-            .spawn(move || run_cross_dpi_settle_worker(&ctx))
+            .spawn(move || {
+                struct DpiWorkerGuard(Arc<(Mutex<usize>, Condvar)>);
+                impl Drop for DpiWorkerGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut count) = self.0.0.lock() {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                self.0.1.notify_all();
+                            }
+                        }
+                    }
+                }
+                let _guard = DpiWorkerGuard(worker_counter);
+                run_cross_dpi_settle_worker(&ctx);
+            })
             .is_err()
         {
+            if let Ok(mut count) = dpi_workers.0.lock() {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    dpi_workers.1.notify_all();
+                }
+            }
             let _ = self.event_tx.try_send(PlatformEvent::ApplyOutcome {
                 outcome: ApplyOutcome::Applied {
                     handle: fallback_handle,
@@ -467,6 +511,7 @@ impl Drop for WindowsBackend {
         if let Some(handle) = self.msg_thread.take() {
             let _ = handle.join();
         }
+        self.wait_dpi_workers_idle(Duration::from_millis(500));
     }
 }
 
@@ -629,13 +674,17 @@ impl PlatformBackend for WindowsBackend {
 
         for hide_op in live_hides {
             let hwnd = hide_op.handle.0 as HWND;
+            let stamped = now_sim(self.clock_origin);
+            if let Ok(mut hidden) = self.self_hidden.lock() {
+                hidden.insert(hide_op.handle.0, stamped);
+            }
             let _ = hide_window_minimized(hwnd);
             let _ = self.event_tx.try_send(PlatformEvent::ApplyOutcome {
                 outcome: ApplyOutcome::Hidden {
                     handle: hide_op.handle,
                     tx_gen: hide_op.tx_gen,
                 },
-                at: now_sim(self.clock_origin),
+                at: stamped,
             });
         }
 
@@ -920,6 +969,8 @@ impl PlatformBackend for WindowsBackend {
         entries: &[RecoveryEntry],
         _timeout: Duration,
     ) -> RestoreSummary {
+        // Ensure no in-flight cross-DPI Pass-2 worker races our restore pass.
+        self.wait_dpi_workers_idle(Duration::from_millis(500));
         let mut restored: usize = 0;
         let mut failed: usize = 0;
 

@@ -3282,13 +3282,9 @@ fn run_windows_startup_wal_sweep_with(
     live_boot_id: &str,
     restore: impl FnOnce(&[aero_platform::RecoveryEntry]) -> aero_platform::RestoreSummary,
 ) -> WindowsWalSweepOutcome {
-    let read_result = read_and_verify_wal(wal_path);
+    let (read_result, raw_blake3) = aero_daemon::wal::read_and_verify_wal_with_hash(wal_path);
     let wal_blake3 = match &read_result {
-        Err(err) if is_wal_error_archivable(err) => {
-            aero_daemon::wal::hash_wal_file_if_present(wal_path)
-                .ok()
-                .flatten()
-        }
+        Err(err) if is_wal_error_archivable(err) => raw_blake3,
         _ => None,
     };
     match classify_windows_startup_wal(read_result, live_boot_id, wal_blake3) {

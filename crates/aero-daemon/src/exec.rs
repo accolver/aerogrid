@@ -425,6 +425,10 @@ mod tests {
             Some(profile_dir.path())
         );
 
+        // Relative USERPROFILE must be rejected.
+        env.insert("USERPROFILE".to_owned(), "relative\\dir".to_owned());
+        assert_eq!(resolve_child_cwd_for_platform(&env, true), None);
+
         // Empty or non-directory USERPROFILE yields None.
         env.insert("USERPROFILE".to_owned(), String::new());
         assert_eq!(resolve_child_cwd_for_platform(&env, true), None);

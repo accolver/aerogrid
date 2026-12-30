@@ -180,34 +180,63 @@ pub fn current_os_boot_id() -> String {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        aero_backend_windows::win32_util::windows_boot_id()
+    }
+    #[cfg(not(target_os = "windows"))]
     "os-boot-unknown".to_owned()
+}
+
+/// Reads and verifies an on-disk `recovery.json` file in a **single** read, returning both the
+/// verification result and the BLAKE3 digest of the exact bytes read (preventing double-read
+/// TOCTOU races when archiving corrupt journals).
+pub fn read_and_verify_wal_with_hash(
+    path: &Path,
+) -> (Result<Option<WalDocument>, WalError>, Option<[u8; 32]>) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return (Ok(None), None),
+        Err(err) => return (Err(WalError::Io(err)), None),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return (
+            Err(WalError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WAL recovery.json must be a regular non-symlink file",
+            ))),
+            None,
+        );
+    }
+    if meta.len() > MAX_WAL_FILE_BYTES {
+        return (
+            Err(WalError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("WAL recovery.json exceeds {MAX_WAL_FILE_BYTES} byte cap"),
+            ))),
+            None,
+        );
+    }
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(err) => return (Err(WalError::Io(err)), None),
+    };
+    let digest = *blake3::hash(&bytes).as_bytes();
+    let doc: WalDocument = match serde_json::from_slice(&bytes) {
+        Ok(d) => d,
+        Err(err) => return (Err(WalError::Json(err)), Some(digest)),
+    };
+    match doc.verify() {
+        Ok(()) => (Ok(Some(doc)), Some(digest)),
+        Err(err) => (Err(err), Some(digest)),
+    }
 }
 
 /// Reads and verifies an on-disk `recovery.json` file. Returns `Ok(None)` if absent.
 ///
 /// Refuses symlinks, non-regular files, and files exceeding [`MAX_WAL_FILE_BYTES`].
 pub fn read_and_verify_wal(path: &Path) -> Result<Option<WalDocument>, WalError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(WalError::Io(err)),
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(WalError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "WAL recovery.json must be a regular non-symlink file",
-        )));
-    }
-    if meta.len() > MAX_WAL_FILE_BYTES {
-        return Err(WalError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("WAL recovery.json exceeds {MAX_WAL_FILE_BYTES} byte cap"),
-        )));
-    }
-    let bytes = fs::read(path)?;
-    let doc: WalDocument = serde_json::from_slice(&bytes)?;
-    doc.verify()?;
-    Ok(Some(doc))
+    read_and_verify_wal_with_hash(path).0
 }
 
 /// The old version owns its own lock. Detect unfinished recovery without modifying its state.

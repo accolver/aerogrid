@@ -241,6 +241,10 @@ mod tests {
             format_log_line(5, "warn", "line one\r\nline two\n"),
             "[5] [WARN] line one  line two\n"
         );
+        assert_eq!(
+            format_log_line(6, "info\r\n[FAKE]", "ok"),
+            "[6] [INFO  [FAKE]] ok\n"
+        );
     }
 
     #[test]

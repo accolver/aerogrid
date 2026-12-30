@@ -353,6 +353,28 @@ pub fn launch_watchdog_shellexecute(exe_path: &Path, args: &str) -> Result<(), S
     Ok(())
 }
 
+#[link(name = "kernel32")]
+// SAFETY: Standard Win32 `kernel32.dll` symbol returning milliseconds elapsed since system boot.
+unsafe extern "system" {
+    fn GetTickCount64() -> u64;
+}
+
+/// Computes a stable per-boot identifier on Windows from `SystemTime::now() - GetTickCount64()`,
+/// rounded to a 60-second bucket so minor NTP jitter within a boot never flips the ID while a
+/// reboot always produces a distinct bucket.
+#[must_use]
+pub fn windows_boot_id() -> String {
+    // SAFETY: (a) Thread-safe lock-free kernel read. (b) No pointers. (c) Non-reentrant. (d) Always succeeds.
+    let uptime_ms = unsafe { GetTickCount64() };
+    let Ok(now_since_epoch) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    else {
+        return "os-boot-unknown".to_owned();
+    };
+    let boot_epoch_secs = now_since_epoch.as_secs().saturating_sub(uptime_ms / 1_000);
+    let bucket = boot_epoch_secs / 60;
+    format!("win-boot-{bucket}")
+}
+
 /// Queries the creation time of `pid` as a raw 64-bit Windows `FILETIME` value.
 pub fn query_process_start_time(pid: u32) -> Option<u64> {
     if pid == 0 {
@@ -397,7 +419,7 @@ pub fn query_process_start_time(pid: u32) -> Option<u64> {
 }
 
 struct EnumMonitorsContext {
-    auto_hide_taskbar: Option<(u32, HMONITOR)>,
+    auto_hide_taskbars: Vec<(u32, HMONITOR)>,
     monitors: Vec<MonitorInfo>,
 }
 
@@ -466,9 +488,32 @@ pub fn shrink_work_area_for_auto_hide(
     )
 }
 
-/// Queries whether the Windows taskbar is in auto-hide mode and returns its screen edge and
-/// owning monitor handle when enabled.
-fn query_auto_hide_taskbar() -> Option<(u32, HMONITOR)> {
+#[link(name = "user32")]
+// SAFETY: Matches exact Windows `user32.dll` `FindWindowExW` ABI signature for enumerating `Shell_SecondaryTrayWnd`.
+unsafe extern "system" {
+    fn FindWindowExW(
+        hwnd_parent: HWND,
+        hwnd_child_after: HWND,
+        lpsz_class: *const u16,
+        lpsz_window: *const u16,
+    ) -> HWND;
+}
+
+fn infer_taskbar_edge(tb_rect: Rect, mon_rect: Rect) -> u32 {
+    if tb_rect.width >= tb_rect.height {
+        let tb_cy = i64::from(tb_rect.y) + i64::from(tb_rect.height) / 2;
+        let mon_cy = i64::from(mon_rect.y) + i64::from(mon_rect.height) / 2;
+        if tb_cy < mon_cy { ABE_TOP } else { ABE_BOTTOM }
+    } else {
+        let tb_cx = i64::from(tb_rect.x) + i64::from(tb_rect.width) / 2;
+        let mon_cx = i64::from(mon_rect.x) + i64::from(mon_rect.width) / 2;
+        if tb_cx < mon_cx { ABE_LEFT } else { ABE_RIGHT }
+    }
+}
+
+/// Queries whether the Windows taskbar is in auto-hide mode and returns `(edge, hmonitor)` entries
+/// for the primary taskbar and any secondary-monitor `Shell_SecondaryTrayWnd` taskbars.
+fn query_auto_hide_taskbars() -> Vec<(u32, HMONITOR)> {
     let cb_size = u32::try_from(std::mem::size_of::<AppBarData>()).unwrap_or(0);
     let mut abd = AppBarData {
         cbSize: cb_size,
@@ -487,11 +532,13 @@ fn query_auto_hide_taskbar() -> Option<(u32, HMONITOR)> {
     // SAFETY: (a) `SHAppBarMessage` is safe from any thread with no COM affinity.
     // (b) `abd` is a valid stack `APPBARDATA` with `cbSize` initialized.
     // (c) Shell IPC query; does not re-enter our callbacks.
-    // (d) Returns state bitmask; only `ABS_AUTOHIDE` triggers the position lookup below.
+    // (d) Returns state bitmask; only `ABS_AUTOHIDE` triggers the lookups below.
     let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &raw mut abd) };
     if (state & ABS_AUTOHIDE) == 0 {
-        return None;
+        return Vec::new();
     }
+
+    let mut entries = Vec::new();
 
     abd.cbSize = cb_size;
     // SAFETY: (a) Safe from any thread.
@@ -499,27 +546,70 @@ fn query_auto_hide_taskbar() -> Option<(u32, HMONITOR)> {
     // (c) Shell IPC query; non-reentrant.
     // (d) Returns 0 on failure; checked before reading `uEdge`/`rc`.
     let ok = unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &raw mut abd) };
-    if ok == 0 {
-        return None;
+    if ok != 0 {
+        // SAFETY: (a) Read-only GDI monitor lookup safe on any thread.
+        // (b) `abd.rc` is a valid stack `RECT` populated by `ABM_GETTASKBARPOS`.
+        // (c) Kernel read; non-reentrant.
+        // (d) Checked for null before pushing.
+        let hmon = unsafe { MonitorFromRect(&raw const abd.rc, MONITOR_DEFAULTTONEAREST) };
+        if !hmon.is_null() {
+            entries.push((abd.uEdge, hmon));
+        }
     }
 
-    // SAFETY: (a) Read-only GDI monitor lookup safe on any thread.
-    // (b) `abd.rc` is a valid stack `RECT` populated by `ABM_GETTASKBARPOS`.
-    // (c) Kernel read; non-reentrant.
-    // (d) Null return is converted to `None`.
-    let hmon = unsafe { MonitorFromRect(&raw const abd.rc, MONITOR_DEFAULTTONEAREST) };
-    if hmon.is_null() {
-        return None;
+    // Also include secondary-monitor auto-hide taskbars (`Shell_SecondaryTrayWnd`).
+    let secondary_class = to_wide_null("Shell_SecondaryTrayWnd");
+    let mut after: HWND = ptr::null_mut();
+    for _ in 0..16 {
+        // SAFETY: (a) Thread-safe window-class enumeration. (b) `secondary_class` is null-terminated UTF-16. (c) Non-reentrant. (d) Returns null when no more matches.
+        let tb_hwnd = unsafe {
+            FindWindowExW(
+                ptr::null_mut(),
+                after,
+                secondary_class.as_ptr(),
+                ptr::null(),
+            )
+        };
+        if tb_hwnd.is_null() {
+            break;
+        }
+        after = tb_hwnd;
+        let mut tb_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: (a) Thread-safe bounds read. (b) `tb_rc` is valid stack out-param. (c) Non-reentrant. (d) Returns 0 on failure.
+        if unsafe { GetWindowRect(tb_hwnd, &raw mut tb_rc) } == 0 {
+            continue;
+        }
+        // SAFETY: (a) Read-only GDI monitor lookup. (b) `tb_hwnd` validated above. (c) Non-reentrant. (d) Null skipped.
+        let hmon = unsafe { MonitorFromWindow(tb_hwnd, MONITOR_DEFAULTTONEAREST) };
+        if hmon.is_null() || entries.iter().any(|&(_, m)| m == hmon) {
+            continue;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+            rcMonitor: tb_rc,
+            rcWork: tb_rc,
+            dwFlags: 0,
+        };
+        // SAFETY: (a) Read-only GDI query. (b) `mi.cbSize` initialized. (c) Non-reentrant. (d) Returns 0 on failure.
+        if unsafe { GetMonitorInfoW(hmon, &raw mut mi) } != 0 {
+            let edge = infer_taskbar_edge(rect_from_win32(tb_rc), rect_from_win32(mi.rcMonitor));
+            entries.push((edge, hmon));
+        }
     }
 
-    Some((abd.uEdge, hmon))
+    entries
 }
 
 /// Enumerates active display monitors in `CoordSpace::Physical` with `scale_factor = dpi / 96.0`,
 /// reserving `ceil(2.0 * scale_factor)` px along an auto-hidden taskbar edge (`TDD.md §9.3`).
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     let mut ctx = EnumMonitorsContext {
-        auto_hide_taskbar: query_auto_hide_taskbar(),
+        auto_hide_taskbars: query_auto_hide_taskbars(),
         monitors: Vec::new(),
     };
     let user_data = (&raw mut ctx) as LPARAM;
@@ -622,8 +712,10 @@ unsafe extern "system" fn enum_monitor_proc(
 
         let monitor_rect = rect_from_win32(mi.monitorInfo.rcMonitor);
         let mut work_area = rect_from_win32(mi.monitorInfo.rcWork);
-        if let Some((edge, tb_hmon)) = ctx.auto_hide_taskbar
-            && tb_hmon == hmonitor
+        if let Some(&(edge, _)) = ctx
+            .auto_hide_taskbars
+            .iter()
+            .find(|&&(_, tb_hmon)| tb_hmon == hmonitor)
         {
             let inset_px = auto_hide_taskbar_inset_px(scale_factor);
             work_area = shrink_work_area_for_auto_hide(work_area, monitor_rect, edge, inset_px);

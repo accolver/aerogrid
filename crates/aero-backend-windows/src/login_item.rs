@@ -30,8 +30,8 @@ pub fn format_run_value(exe_path: &Path) -> Result<String, String> {
     if raw.contains('"') {
         return Err("executable path must not contain double quotes".to_owned());
     }
-    if raw.contains(['\r', '\n']) {
-        return Err("executable path must not contain newline characters".to_owned());
+    if raw.chars().any(char::is_control) {
+        return Err("executable path must not contain control characters".to_owned());
     }
     Ok(format!("\"{raw}\""))
 }
