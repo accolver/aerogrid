@@ -1345,6 +1345,8 @@ pub fn hide_window_minimized(hwnd: HWND) -> bool {
 /// Saved chrome styles and outer frame for restoring a window after borderless fullscreen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FullscreenSavedState {
+    pub pid: u32,
+    pub process_start_time: u64,
     pub style: u32,
     pub ex_style: u32,
     pub outer_rect: Rect,
@@ -1380,15 +1382,60 @@ pub const fn borderless_fullscreen_styles(style: u32, ex_style: u32) -> (u32, u3
     )
 }
 
+#[link(name = "kernel32")]
+// SAFETY: Standard Win32 `kernel32.dll` symbol `SetLastError` clearing this thread's error code before `GetWindowLongPtrW`.
+unsafe extern "system" {
+    fn SetLastError(dw_err_code: u32);
+}
+
+fn query_hwnd_identity(hwnd: HWND) -> (u32, u64) {
+    let mut pid: u32 = 0;
+    // SAFETY: (a) Thread-safe kernel metadata lookup borrowing `hwnd`. (b) `pid` is a valid stack `u32`. (c) Non-reentrant. (d) Zero `pid` indicates failure.
+    let _tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+    let start_time = query_process_start_time(pid).unwrap_or(0);
+    (pid, start_time)
+}
+
+fn matches_fullscreen_identity(saved: FullscreenSavedState, hwnd: HWND) -> bool {
+    let (pid, start_time) = query_hwnd_identity(hwnd);
+    if saved.pid != 0 && pid != saved.pid {
+        return false;
+    }
+    if saved.process_start_time != 0 && start_time != saved.process_start_time {
+        return false;
+    }
+    true
+}
+
 fn capture_fullscreen_saved_state(hwnd: HWND) -> Result<FullscreenSavedState, String> {
+    // SAFETY: (a) Read-only kernel check for minimized state. (b) `hwnd` validated via `IsWindow`. (c) Non-reentrant. (d) Returns non-zero if iconic.
+    if unsafe { IsIconic(hwnd) != 0 } {
+        return Err("cannot enter borderless fullscreen while window is minimized".to_owned());
+    }
+
+    let (pid, process_start_time) = query_hwnd_identity(hwnd);
+
+    // SAFETY: (a) Clears calling thread's last error before `GetWindowLongPtrW` so a 0 return can be distinguished from error. (b) No pointers. (c) Non-reentrant. (d) Void.
+    unsafe { SetLastError(0) };
     // SAFETY: (a) Cross-thread style read is safe for valid `hwnd`.
     // (b) `hwnd` validated by caller via `IsWindow`.
     // (c) Kernel metadata read; non-reentrant.
-    // (d) Returns 0 on failure; low 32 bits match Win32 window style bits.
+    // (d) Checked via `GetLastError()` immediately below.
     let style_raw = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    // SAFETY: (a) Reads calling thread's last error set by `GetWindowLongPtrW`. (b) No pointers. (c) Non-reentrant. (d) Returns Win32 error code.
+    if style_raw == 0 && unsafe { GetLastError() } != 0 {
+        return Err("GetWindowLongPtrW(GWL_STYLE) failed".to_owned());
+    }
     let style = u32::try_from(style_raw.cast_unsigned() & 0xFFFF_FFFF).unwrap_or(0);
+
+    // SAFETY: (a) Clears calling thread's last error before `GetWindowLongPtrW`. (b) No pointers. (c) Non-reentrant. (d) Void.
+    unsafe { SetLastError(0) };
     // SAFETY: Same as `GWL_STYLE` above for extended window styles.
     let ex_style_raw = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    // SAFETY: (a) Reads calling thread's last error set by `GetWindowLongPtrW`. (b) No pointers. (c) Non-reentrant. (d) Returns Win32 error code.
+    if ex_style_raw == 0 && unsafe { GetLastError() } != 0 {
+        return Err("GetWindowLongPtrW(GWL_EXSTYLE) failed".to_owned());
+    }
     let ex_style = u32::try_from(ex_style_raw.cast_unsigned() & 0xFFFF_FFFF).unwrap_or(0);
 
     let mut rc = RECT {
@@ -1411,6 +1458,8 @@ fn capture_fullscreen_saved_state(hwnd: HWND) -> Result<FullscreenSavedState, St
     let was_zoomed = unsafe { IsZoomed(hwnd) != 0 };
 
     Ok(FullscreenSavedState {
+        pid,
+        process_start_time,
         style,
         ex_style,
         outer_rect: rect_from_win32(rc),
@@ -1424,6 +1473,10 @@ fn style_bits_to_long_ptr(bits: u32) -> isize {
 
 /// Toggles borderless fullscreen mode on `hwnd` using `saved` to preserve and restore original
 /// window styles, outer frame rect, and maximized state.
+///
+/// Verifies `(pid, process_start_time)` so recycled HWNDs never inherit another window's saved
+/// styles, resolves target monitor before inserting into `saved`, and retains saved entries if
+/// restore fails.
 ///
 /// Uses `SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS` so style changes
 /// apply without activating, reordering, or blocking on hung target queues.
@@ -1449,14 +1502,6 @@ pub fn set_window_borderless_fullscreen<S: std::hash::BuildHasher>(
     let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS;
 
     if enable {
-        let prev = if let Some(&existing) = saved.get(&key) {
-            existing
-        } else {
-            let captured = capture_fullscreen_saved_state(hwnd)?;
-            saved.insert(key, captured);
-            captured
-        };
-
         let Some(monitor_frame) = query_window_monitor_frame(hwnd) else {
             return Err("MonitorFromWindow returned no monitor for fullscreen target".to_owned());
         };
@@ -1466,6 +1511,15 @@ pub fn set_window_borderless_fullscreen<S: std::hash::BuildHasher>(
             monitor_frame.right.saturating_sub(monitor_frame.left),
             monitor_frame.bottom.saturating_sub(monitor_frame.top),
         );
+
+        let existing = saved
+            .get(&key)
+            .copied()
+            .filter(|s| matches_fullscreen_identity(*s, hwnd));
+        let prev = match existing {
+            Some(s) => s,
+            None => capture_fullscreen_saved_state(hwnd)?,
+        };
 
         let (new_style, new_ex_style) = borderless_fullscreen_styles(prev.style, prev.ex_style);
 
@@ -1503,11 +1557,20 @@ pub fn set_window_borderless_fullscreen<S: std::hash::BuildHasher>(
                 flags,
             )
         };
-        Ok(ok != 0)
+        if ok != 0 {
+            saved.insert(key, prev);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     } else {
-        let Some(prev) = saved.remove(&key) else {
+        let Some(&prev) = saved.get(&key) else {
             return Ok(false);
         };
+        if !matches_fullscreen_identity(prev, hwnd) {
+            saved.remove(&key);
+            return Ok(false);
+        }
 
         // SAFETY: (a) Async cross-thread style restore.
         // (b) `hwnd` validated above; restoring exact style bits captured on enable.
@@ -1518,31 +1581,33 @@ pub fn set_window_borderless_fullscreen<S: std::hash::BuildHasher>(
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style_bits_to_long_ptr(prev.ex_style));
         }
 
-        // SAFETY: (a) `SWP_ASYNCWINDOWPOS` avoids blocking on hung target window threads.
-        // (b) `hwnd` validated above; restoring exact outer frame captured on enable.
-        // (c) Asynchronous frame-change request; non-reentrant.
-        // (d) Returns `BOOL` mapped to `Ok(bool)`.
-        let ok = unsafe {
-            SetWindowPos(
-                hwnd,
-                ptr::null_mut(),
-                prev.outer_rect.x,
-                prev.outer_rect.y,
-                prev.outer_rect.width,
-                prev.outer_rect.height,
-                flags,
-            )
-        };
-        if prev.was_zoomed {
+        let ok = if prev.was_zoomed {
             // SAFETY: (a) `ShowWindowAsync` is safe from any thread without blocking.
             // (b) `hwnd` validated above.
             // (c) Posted asynchronously; non-reentrant.
-            // (d) Best-effort zoom restore; `ok` reflects `SetWindowPos` outcome.
+            // (d) Re-maximizes without clobbering the window's normal rect.
+            unsafe { ShowWindowAsync(hwnd, SW_MAXIMIZE) != 0 }
+        } else {
+            // SAFETY: (a) `SWP_ASYNCWINDOWPOS` avoids blocking on hung target window threads.
+            // (b) `hwnd` validated above; restoring exact outer frame captured on enable.
+            // (c) Asynchronous frame-change request; non-reentrant.
+            // (d) Returns `BOOL` mapped to `bool`.
             unsafe {
-                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    prev.outer_rect.x,
+                    prev.outer_rect.y,
+                    prev.outer_rect.width,
+                    prev.outer_rect.height,
+                    flags,
+                ) != 0
             }
+        };
+        if ok {
+            saved.remove(&key);
         }
-        Ok(ok != 0)
+        Ok(ok)
     }
 }
 

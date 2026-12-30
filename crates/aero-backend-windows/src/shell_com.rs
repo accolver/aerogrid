@@ -159,24 +159,30 @@ mod win {
     #[repr(C)]
     struct IVirtualDesktopManagerVtbl {
         // IUnknown
+        // SAFETY: Function-pointer slot matching `IUnknown::QueryInterface` COM ABI (`extern "system"`).
         query_interface: unsafe extern "system" fn(
             this: *mut core::ffi::c_void,
             riid: *const GUID,
             ppv: *mut *mut core::ffi::c_void,
         ) -> i32,
+        // SAFETY: Function-pointer slot matching `IUnknown::AddRef` COM ABI (`extern "system"`).
         add_ref: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> u32,
+        // SAFETY: Function-pointer slot matching `IUnknown::Release` COM ABI (`extern "system"`).
         release: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> u32,
         // IVirtualDesktopManager
+        // SAFETY: Function-pointer slot matching `IVirtualDesktopManager::IsWindowOnCurrentVirtualDesktop` COM ABI.
         is_window_on_current_virtual_desktop: unsafe extern "system" fn(
             this: *mut core::ffi::c_void,
             top_level_window: HWND,
             on_current_desktop: *mut BOOL,
         ) -> i32,
+        // SAFETY: Function-pointer slot matching `IVirtualDesktopManager::GetWindowDesktopId` COM ABI.
         get_window_desktop_id: unsafe extern "system" fn(
             this: *mut core::ffi::c_void,
             top_level_window: HWND,
             desktop_id: *mut GUID,
         ) -> i32,
+        // SAFETY: Function-pointer slot matching `IVirtualDesktopManager::MoveWindowToDesktop` COM ABI.
         move_window_to_desktop: unsafe extern "system" fn(
             this: *mut core::ffi::c_void,
             top_level_window: HWND,
@@ -207,12 +213,9 @@ mod win {
         /// Accepts `S_OK`, `S_FALSE` (already STA; balanced with `CoUninitialize` on drop), and
         /// `RPC_E_CHANGED_MODE` (already MTA; does **not** call `CoUninitialize` on drop).
         pub fn init_sta() -> Result<Self, i32> {
-            // SAFETY: (a) Initializes COM apartment for the calling thread only (`!Send`/`!Sync`).
-            // (b) `pvReserved` is null as required by the Win32 spec.
-            // (c) Non-reentrant thread-local apartment initialization.
-            // (d) Returns `HRESULT`; `S_OK`/`S_FALSE` require matching `CoUninitialize`, `RPC_E_CHANGED_MODE` must not uninitialize, other failures return `Err`.
-            let hr =
-                unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED.cast_unsigned()) };
+            let coinit = COINIT_APARTMENTTHREADED.cast_unsigned();
+            // SAFETY: (a) Initializes COM apartment for the calling thread only (`!Send`/`!Sync`). (b) `pvReserved` is null per Win32 spec. (c) Non-reentrant thread-local init. (d) `S_OK`/`S_FALSE` pair with `CoUninitialize`; `RPC_E_CHANGED_MODE` does not; errors return `Err`.
+            let hr = unsafe { CoInitializeEx(ptr::null(), coinit) };
             if hr == S_OK || hr == S_FALSE {
                 Ok(Self {
                     hresult: hr,
@@ -245,9 +248,10 @@ mod win {
 
     impl Drop for ComApartmentGuard {
         fn drop(&mut self) {
+            // Always release any TLS COM interface before leaving the guarded scope
+            // (even when `RPC_E_CHANGED_MODE` left apartment ownership to the caller).
+            clear_thread_local_vdm();
             if self.needs_uninit {
-                // Release any TLS COM interface before tearing down the apartment.
-                clear_thread_local_vdm();
                 // SAFETY: (a) `!Send`/`!Sync` guarantees drop runs on the exact thread that called `CoInitializeEx`.
                 // (b) No owned COM pointers remain in TLS after `clear_thread_local_vdm()`.
                 // (c) Non-reentrant teardown paired with `S_OK`/`S_FALSE`.
@@ -301,7 +305,8 @@ mod win {
                 return Err(hr);
             }
             let Some(ptr) = NonNull::new(raw.cast::<IVirtualDesktopManagerRaw>()) else {
-                return Err(hr);
+                // Return `E_POINTER` when COM reports success with a null out-pointer.
+                return Err(0x8000_4003_u32.cast_signed());
             };
             Ok(Self {
                 ptr,

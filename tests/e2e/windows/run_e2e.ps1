@@ -158,8 +158,14 @@ function Invoke-AeroCli {
         [string]$CliPath,
         [string[]]$Arguments
     )
-    $output = & $CliPath @Arguments 2>&1
-    $code = $LASTEXITCODE
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $CliPath @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
     $text = ($output | ForEach-Object { $_.ToString() }) -join "`n"
     return @{
         ExitCode = $code
@@ -189,39 +195,74 @@ function Wait-ForIpcReady {
 
 function Get-ChildWatchdogPids {
     param([int]$ParentPid)
+    $pids = New-Object System.Collections.Generic.List[int]
     try {
         $procs = Get-CimInstance -ClassName Win32_Process -Filter ("ParentProcessId = {0}" -f $ParentPid) -ErrorAction Stop
-        $pids = New-Object System.Collections.Generic.List[int]
         foreach ($p in $procs) {
             if ($null -ne $p.CommandLine -and $p.CommandLine -match '--watchdog') {
                 $pids.Add([int]$p.ProcessId)
             }
         }
-        return $pids
     } catch {
-        return New-Object System.Collections.Generic.List[int]
+        # Best-effort lookup only.
     }
+    return $pids.ToArray()
 }
 
-function Stop-TrackedProcess {
-    param([int]$ProcessId)
+function Register-TrackedProcess {
+    param(
+        [System.Collections.Generic.List[hashtable]]$List,
+        [int]$ProcessId
+    )
     if ($ProcessId -le 0) {
         return
     }
     $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
     if ($null -ne $proc) {
-        Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+        $startTime = $null
+        try { $startTime = $proc.StartTime } catch { }
+        $List.Add(@{
+            Id        = $ProcessId
+            Name      = $proc.ProcessName
+            StartTime = $startTime
+        })
+    }
+}
+
+function Stop-TrackedProcess {
+    param(
+        [hashtable]$Entry
+    )
+    if ($null -eq $Entry -or $Entry.Id -le 0) {
+        return
+    }
+    $proc = Get-Process -Id $Entry.Id -ErrorAction SilentlyContinue
+    if ($null -eq $proc) {
+        return
+    }
+    if ($proc.ProcessName -ne $Entry.Name) {
+        return
+    }
+    if ($null -ne $Entry.StartTime) {
         try {
-            $proc.WaitForExit(3000) | Out-Null
+            if ($proc.StartTime -ne $Entry.StartTime) {
+                return
+            }
         } catch {
-            # Ignore race when process already exited.
+            return
         }
+    }
+    Stop-Process -Id $Entry.Id -Force -ErrorAction SilentlyContinue
+    try {
+        $proc.WaitForExit(3000) | Out-Null
+    } catch {
+        # Ignore race when process already exited.
     }
 }
 
 $originalSocketEnv = $env:AEROGRID_SOCKET
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("aerogrid-e2e-" + [guid]::NewGuid().ToString('N'))
-$trackedPids = New-Object System.Collections.Generic.List[int]
+$trackedProcs = New-Object System.Collections.Generic.List[hashtable]
 $exitCode = 0
 
 try {
@@ -255,7 +296,8 @@ automatically-unhide-macos-hidden-apps = false
         '--no-watchdog'
     )
     $ipcProc = Start-Process -FilePath $bins.DaemonPath -ArgumentList $daemonArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $ipcStdout -RedirectStandardError $ipcStderr
-    $trackedPids.Add($ipcProc.Id)
+    Register-TrackedProcess -List $trackedProcs -ProcessId $ipcProc.Id
+    $ipcEntry = $trackedProcs[$trackedProcs.Count - 1]
 
     $monitorsOut = Wait-ForIpcReady -CliPath $bins.CliPath -TimeoutSec $TimeoutSeconds -DaemonProc $ipcProc
     Add-CheckResult -Name 'IPC list-monitors' -Status 'PASS' -Detail ($monitorsOut -replace "`r?`n", ' | ')
@@ -291,7 +333,7 @@ automatically-unhide-macos-hidden-apps = false
         Add-CheckResult -Name ("Workspace switch -> {0} (no bounce)" -f $targetWs) -Status 'PASS' -Detail ("focused remained '{0}' after 600ms" -f $focusedLater.Output)
     }
 
-    Stop-TrackedProcess -ProcessId $ipcProc.Id
+    Stop-TrackedProcess -Entry $ipcEntry
 
     # Phase 2: Watchdog crash-recovery check (forced kill of test daemon PID only)
     if ($SkipWatchdogTest) {
@@ -311,7 +353,7 @@ automatically-unhide-macos-hidden-apps = false
             '--wal-path', ('"{0}"' -f $wdWal)
         )
         $wdProc = Start-Process -FilePath $bins.DaemonPath -ArgumentList $wdArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $wdStdout -RedirectStandardError $wdStderr
-        $trackedPids.Add($wdProc.Id)
+        Register-TrackedProcess -List $trackedProcs -ProcessId $wdProc.Id
 
         Wait-ForIpcReady -CliPath $bins.CliPath -TimeoutSec $TimeoutSeconds -DaemonProc $wdProc | Out-Null
 
@@ -319,14 +361,14 @@ automatically-unhide-macos-hidden-apps = false
         $watchdogPids = New-Object System.Collections.Generic.List[int]
         $wdWaitDeadline = (Get-Date).AddSeconds(3)
         while ((Get-Date) -lt $wdWaitDeadline) {
-            $watchdogPids = Get-ChildWatchdogPids -ParentPid $wdProc.Id
+            $watchdogPids = @(Get-ChildWatchdogPids -ParentPid $wdProc.Id)
             if ($watchdogPids.Count -gt 0) {
                 break
             }
             Start-Sleep -Milliseconds 100
         }
         foreach ($wp in $watchdogPids) {
-            $trackedPids.Add($wp)
+            Register-TrackedProcess -List $trackedProcs -ProcessId $wp
         }
         if ($watchdogPids.Count -eq 0) {
             Add-CheckResult -Name 'Watchdog spawn' -Status 'WARN' -Detail 'No --watchdog child detected before crash (may not be spawned in this build)'
@@ -376,8 +418,8 @@ automatically-unhide-macos-hidden-apps = false
     $exitCode = 1
     Add-CheckResult -Name 'E2E failure' -Status 'FAIL' -Detail $_.Exception.Message
 } finally {
-    foreach ($pidToStop in $trackedPids) {
-        Stop-TrackedProcess -ProcessId $pidToStop
+    foreach ($entry in $trackedProcs) {
+        Stop-TrackedProcess -Entry $entry
     }
     if ($null -eq $originalSocketEnv) {
         Remove-Item Env:\AEROGRID_SOCKET -ErrorAction SilentlyContinue

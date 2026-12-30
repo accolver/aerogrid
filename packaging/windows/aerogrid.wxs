@@ -23,7 +23,6 @@
             <File Id="AeroGridDaemonManifest" Source="$(var.StageDir)\aerogrid.exe.manifest" Name="aerogrid-daemon.exe.manifest" />
             <File Id="AeroGridIconFile" Source="$(var.StageDir)\aerogrid.ico" />
             <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
-            <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
             <RegistryValue
               Root="HKCU"
               Key="Software\AeroGrid\Install"

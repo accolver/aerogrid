@@ -3375,7 +3375,7 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
     use std::time::Duration;
 
     use aero_backend_windows::{
-        ModeKeymap, WindowsBackend, WindowsBuildVersion,
+        ModeKeymap, WindowsBackend,
         win32_util::{
             SingleInstanceMutex, SingleInstanceOutcome, ensure_per_monitor_v2_dpi,
             enumerate_monitors, restore_windows_from_wal_entries,
@@ -3553,15 +3553,19 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
             .map(aero_backend_windows::compile_mode_keymap)
             .unwrap_or_default()
     };
+    let build_version = aero_backend_windows::query_windows_build_version();
+    log_event(
+        "INFO",
+        &format!(
+            "detected Windows version {}.{}.{}",
+            build_version.major, build_version.minor, build_version.build
+        ),
+    );
     let (event_tx, event_rx) = std::sync::mpsc::sync_channel::<PlatformEvent>(2048);
     let backend = match WindowsBackend::start_with_clock_origin(
         event_tx,
         Arc::new(initial_keymap),
-        WindowsBuildVersion {
-            major: 0,
-            minor: 0,
-            build: 0,
-        },
+        build_version,
         false,
         clock_origin,
     ) {

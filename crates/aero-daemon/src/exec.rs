@@ -290,14 +290,14 @@ fn resolve_child_cwd_for_platform(
         .get("HOME")
         .filter(|v| !v.is_empty())
         .map(Path::new)
-        .filter(|p| p.is_dir());
+        .filter(|p| p.is_absolute() && p.is_dir());
     if home.is_some() || !allow_userprofile_fallback {
         return home;
     }
     env.get("USERPROFILE")
         .filter(|v| !v.is_empty())
         .map(Path::new)
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_absolute() && p.is_dir())
 }
 
 fn resolve_child_cwd(env: &BTreeMap<String, String>) -> Option<&Path> {

@@ -12,7 +12,6 @@
 //!   `SetWindowCompositionAttribute`, `CreateProcessWithTokenW`, or `CreateProcessAsUserW`.
 //! - Zero undocumented COM vtable dispatch in `dispatch_hide_and_focus`.
 
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -95,12 +94,13 @@ use crate::shell::{
 };
 use crate::tray::WindowsTray;
 use crate::win32_util::{
-    EnumeratedWin32Window, compute_window_shadow_insets_opt, enumerate_monitors,
-    enumerate_top_level_windows, expand_rect_for_shadow, format_window_debug_info,
-    get_cursor_position, hide_window_minimized, hit_test_window_at, now_sim, os_str_to_wide_null,
-    query_process_start_time, read_foreign_window_title, set_cursor_position,
-    set_dwm_transitions_disabled, snapshot_window, to_wide_null, unhide_and_clear_zoom,
-    unlock_and_focus_window, visible_window_rect,
+    EnumeratedWin32Window, FullscreenSavedState, compute_window_shadow_insets_opt,
+    enumerate_monitors, enumerate_top_level_windows, expand_rect_for_shadow,
+    format_window_debug_info, get_cursor_position, hide_window_minimized, hit_test_window_at,
+    now_sim, os_str_to_wide_null, query_process_start_time, read_foreign_window_title,
+    set_cursor_position, set_dwm_transitions_disabled, set_window_borderless_fullscreen,
+    snapshot_window, to_wide_null, unhide_and_clear_zoom, unlock_and_focus_window,
+    visible_window_rect,
 };
 
 /// Custom window message dispatching off-Brain full refresh onto Thread 2.
@@ -163,6 +163,7 @@ struct MessagePumpState {
     hook: Weak<KeyboardHookHandle>,
     self_hidden: Arc<Mutex<HashMap<u64, SimInstant>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
+    fullscreen_saved: Arc<Mutex<HashMap<u64, FullscreenSavedState>>>,
     pending_tray_state: Arc<Mutex<TrayMenuState>>,
     tray: WindowsTray,
     known_managed: HashSet<u64>,
@@ -201,6 +202,7 @@ pub struct WindowsBackend {
     topology_epoch: Arc<AtomicU64>,
     self_hidden: Arc<Mutex<HashMap<u64, SimInstant>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
+    fullscreen_saved: Arc<Mutex<HashMap<u64, FullscreenSavedState>>>,
     pending_tray_state: Arc<Mutex<TrayMenuState>>,
     input_tag: usize,
     event_tx: SyncSender<PlatformEvent>,
@@ -276,6 +278,7 @@ impl WindowsBackend {
         let topology_epoch = Arc::new(AtomicU64::new(1));
         let self_hidden = Arc::new(Mutex::new(HashMap::new()));
         let shadow_cache = Arc::new(Mutex::new(HashMap::new()));
+        let fullscreen_saved = Arc::new(Mutex::new(HashMap::new()));
         let pending_tray_state = Arc::new(Mutex::new(TrayMenuState {
             active_workspace: "1".to_owned(),
             enabled: true,
@@ -297,6 +300,7 @@ impl WindowsBackend {
         let hook_for_pump = Arc::downgrade(&hook);
         let self_hidden_for_pump = Arc::clone(&self_hidden);
         let shadow_cache_for_pump = Arc::clone(&shadow_cache);
+        let fullscreen_saved_for_pump = Arc::clone(&fullscreen_saved);
         let tray_state_for_pump = Arc::clone(&pending_tray_state);
 
         let msg_thread = thread::Builder::new()
@@ -309,6 +313,7 @@ impl WindowsBackend {
                     hook_for_pump,
                     self_hidden_for_pump,
                     shadow_cache_for_pump,
+                    fullscreen_saved_for_pump,
                     tray_state_for_pump,
                     clock_origin,
                     &ready_tx,
@@ -339,6 +344,7 @@ impl WindowsBackend {
             topology_epoch,
             self_hidden,
             shadow_cache,
+            fullscreen_saved,
             pending_tray_state,
             input_tag,
             event_tx,
@@ -366,6 +372,9 @@ impl WindowsBackend {
         if let Ok(mut cache) = self.shadow_cache.lock() {
             cache.remove(&raw_handle);
         }
+        if let Ok(mut saved) = self.fullscreen_saved.lock() {
+            saved.remove(&raw_handle);
+        }
     }
 
     fn spawn_cross_dpi_settle_worker(
@@ -379,16 +388,25 @@ impl WindowsBackend {
         let fallback_handle = op.handle;
         let fallback_tx_gen = op.tx_gen;
         let fallback_rect = op.target_rect;
+        let hwnd = op.handle.0 as HWND;
+        let mut pid: u32 = 0;
+        // SAFETY: Thread-safe kernel metadata lookup borrowing `hwnd`; `pid` is a valid stack `u32`.
+        let _tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+        let process_start_time = query_process_start_time(pid).unwrap_or(0);
         let ctx = CrossDpiSettleCtx {
             op,
             plan_id,
+            pid,
+            process_start_time,
             target_dpi,
             started_at_us,
             event_tx: self.event_tx.clone(),
             topology_epoch: Arc::clone(&self.topology_epoch),
             shutdown_requested: Arc::clone(&self.shutdown_requested),
             shutdown_cv: Arc::clone(&self.shutdown_cv),
+            self_hidden: Arc::clone(&self.self_hidden),
             shadow_cache: Arc::clone(&self.shadow_cache),
+            fullscreen_saved: Arc::clone(&self.fullscreen_saved),
             clock_origin: self.clock_origin,
         };
 
@@ -682,20 +700,23 @@ impl PlatformBackend for WindowsBackend {
             let mut pid: u32 = 0;
             // SAFETY: Thread-safe kernel metadata lookup borrowing `hwnd`; `pid` is a valid stack `u32`.
             let _tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
-            let visible_count = count_visible_top_level_windows_for_pid(pid);
             // SAFETY: Asynchronous `WM_CLOSE` post to target window; never blocks on hung apps and never sends `WM_QUIT`/`TerminateProcess` cross-process so unsaved-data dialogs remain intact.
             let target_posted = unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 };
-            if visible_count <= 1 {
+            if pid != 0 && count_visible_top_level_windows_for_pid(pid) <= 1 {
                 // SAFETY: Read-only ancestor lookup returning the owned root window (or null).
                 let root_owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
-                if !root_owner.is_null()
-                    && root_owner != hwnd
-                    // SAFETY: Read-only kernel check verifying `root_owner` is live before posting `WM_CLOSE`.
-                    && unsafe { IsWindow(root_owner) != 0 }
-                {
-                    // SAFETY: Asynchronous `WM_CLOSE` post to the last visible window's root owner; never risks data loss on unrelated windows.
-                    unsafe {
-                        let _ = PostMessageW(root_owner, WM_CLOSE, 0, 0);
+                if !root_owner.is_null() && root_owner != hwnd {
+                    let mut owner_pid: u32 = 0;
+                    // SAFETY: Thread-safe kernel metadata lookup verifying `root_owner` belongs to the same PID before posting `WM_CLOSE`.
+                    let _ = unsafe { GetWindowThreadProcessId(root_owner, &raw mut owner_pid) };
+                    if owner_pid == pid
+                        // SAFETY: Read-only kernel check verifying `root_owner` is live before posting `WM_CLOSE`.
+                        && unsafe { IsWindow(root_owner) != 0 }
+                    {
+                        // SAFETY: Asynchronous `WM_CLOSE` post to the last visible window's same-PID root owner.
+                        unsafe {
+                            let _ = PostMessageW(root_owner, WM_CLOSE, 0, 0);
+                        }
                     }
                 }
             }
@@ -836,9 +857,25 @@ impl PlatformBackend for WindowsBackend {
                     })
                 }
             }
-            NativeWindowStateOp::SetFullscreen(_) => Err(PlatformError::CapabilityUnsupported(
-                Cow::Borrowed("native fullscreen"),
-            )),
+            NativeWindowStateOp::SetFullscreen(requested) => {
+                // SAFETY: Read-only kernel check verifying `hwnd` is still valid.
+                if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+                    self.evict_handle_caches(handle.0);
+                    Err(PlatformError::WindowGone)
+                } else if let Ok(mut saved) = self.fullscreen_saved.lock() {
+                    let target = requested.unwrap_or_else(|| !saved.contains_key(&handle.0));
+                    set_window_borderless_fullscreen(hwnd, target, &mut saved)
+                        .map(|changed| RpcPayload::NativeWindowStateApplied {
+                            changed,
+                            active: target,
+                        })
+                        .map_err(PlatformError::OsError)
+                } else {
+                    Err(PlatformError::OsError(
+                        "fullscreen state lock poisoned".to_owned(),
+                    ))
+                }
+            }
         };
         let _ = self.event_tx.try_send(PlatformEvent::RpcResult {
             token,
@@ -914,6 +951,12 @@ impl PlatformBackend for WindowsBackend {
                 continue;
             }
 
+            if let Ok(mut saved) = self.fullscreen_saved.lock()
+                && saved.contains_key(&entry.handle.0)
+            {
+                let _ = set_window_borderless_fullscreen(hwnd, false, &mut saved);
+            }
+
             if let Ok(mut hidden) = self.self_hidden.lock() {
                 hidden.remove(&entry.handle.0);
             }
@@ -955,10 +998,15 @@ fn run_message_pump_thread(
     hook: Weak<KeyboardHookHandle>,
     self_hidden: Arc<Mutex<HashMap<u64, SimInstant>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
+    fullscreen_saved: Arc<Mutex<HashMap<u64, FullscreenSavedState>>>,
     pending_tray_state: Arc<Mutex<TrayMenuState>>,
     clock_origin: Instant,
     ready_tx: &SyncSender<Result<isize, String>>,
 ) {
+    // Initialize STA COM on Thread 2 for public `IVirtualDesktopManager` queries.
+    // Dropped after the message loop exits, clearing TLS VDM before `CoUninitialize`.
+    let _com_guard = crate::shell_com::ComApartmentGuard::init_sta();
+
     let taskbar_msg_name = to_wide_null("TaskbarCreated");
     // SAFETY: Null-terminated UTF-16 string; thread-safe registration returning message ID.
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
@@ -971,6 +1019,7 @@ fn run_message_pump_thread(
         hook,
         self_hidden,
         shadow_cache,
+        fullscreen_saved,
         pending_tray_state,
         tray: WindowsTray::new(WM_APP_TRAY_CALLBACK),
         known_managed: HashSet::new(),
@@ -1179,6 +1228,13 @@ fn emit_full_refresh_on_pump(state: &mut MessagePumpState, epoch: u64) {
             !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }
         });
     }
+    if let Ok(mut saved) = state.fullscreen_saved.lock() {
+        saved.retain(|&raw, _| {
+            let hwnd = raw as HWND;
+            // SAFETY: Read-only kernel check pruning dead handles from `fullscreen_saved`.
+            !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }
+        });
+    }
 }
 
 fn unregister_wts_if_needed(state: &mut MessagePumpState, hwnd: HWND) {
@@ -1323,14 +1379,46 @@ fn target_dpi_for_rect(target: Rect, monitors: &[MonitorInfo]) -> u32 {
 struct CrossDpiSettleCtx {
     op: WindowShowMoveOp,
     plan_id: u64,
+    pid: u32,
+    process_start_time: u64,
     target_dpi: u32,
     started_at_us: u64,
     event_tx: SyncSender<PlatformEvent>,
     topology_epoch: Arc<AtomicU64>,
     shutdown_requested: Arc<AtomicBool>,
     shutdown_cv: Arc<(Mutex<bool>, Condvar)>,
+    self_hidden: Arc<Mutex<HashMap<u64, SimInstant>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
+    fullscreen_saved: Arc<Mutex<HashMap<u64, FullscreenSavedState>>>,
     clock_origin: Instant,
+}
+
+fn cross_dpi_identity_matches(ctx: &CrossDpiSettleCtx, hwnd: HWND) -> bool {
+    let mut pid: u32 = 0;
+    // SAFETY: Thread-safe kernel metadata lookup borrowing `hwnd`; `pid` is a valid stack `u32`.
+    let _tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+    if ctx.pid != 0 && pid != ctx.pid {
+        return false;
+    }
+    if ctx.process_start_time != 0 {
+        let actual = query_process_start_time(pid).unwrap_or(0);
+        if actual != ctx.process_start_time {
+            return false;
+        }
+    }
+    true
+}
+
+fn evict_cross_dpi_caches(ctx: &CrossDpiSettleCtx) {
+    if let Ok(mut hidden) = ctx.self_hidden.lock() {
+        hidden.remove(&ctx.op.handle.0);
+    }
+    if let Ok(mut cache) = ctx.shadow_cache.lock() {
+        cache.remove(&ctx.op.handle.0);
+    }
+    if let Ok(mut saved) = ctx.fullscreen_saved.lock() {
+        saved.remove(&ctx.op.handle.0);
+    }
 }
 
 fn dispatch_cross_dpi_pass2(ctx: &CrossDpiSettleCtx, hwnd: HWND) -> bool {
@@ -1365,9 +1453,7 @@ fn dispatch_cross_dpi_pass2(ctx: &CrossDpiSettleCtx, hwnd: HWND) -> bool {
     };
     // SAFETY: Read-only kernel check distinguishing destroyed window from transient failure.
     if swp_ok == 0 && unsafe { IsWindow(hwnd) == 0 } {
-        if let Ok(mut cache) = ctx.shadow_cache.lock() {
-            cache.remove(&ctx.op.handle.0);
-        }
+        evict_cross_dpi_caches(ctx);
         let _ = ctx.event_tx.try_send(PlatformEvent::ApplyOutcome {
             outcome: ApplyOutcome::WindowGone {
                 handle: ctx.op.handle,
@@ -1402,21 +1488,21 @@ fn run_cross_dpi_settle_worker(ctx: &CrossDpiSettleCtx) {
         if ctx.shutdown_requested.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(guard) = ctx.shutdown_cv.0.lock() {
-            if *guard {
-                return;
-            }
-            let _ = ctx.shutdown_cv.1.wait_timeout(guard, POLL_INTERVAL);
+        let Ok(guard) = ctx.shutdown_cv.0.lock() else {
+            return;
+        };
+        if *guard {
+            return;
         }
+        let _ = ctx.shutdown_cv.1.wait_timeout(guard, POLL_INTERVAL);
         if ctx.shutdown_requested.load(Ordering::Acquire) {
             return;
         }
 
         // SAFETY: Read-only kernel check verifying `hwnd` is still a valid window handle.
-        if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
-            if let Ok(mut cache) = ctx.shadow_cache.lock() {
-                cache.remove(&ctx.op.handle.0);
-            }
+        let alive = !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 };
+        if !alive || !cross_dpi_identity_matches(ctx, hwnd) {
+            evict_cross_dpi_caches(ctx);
             let _ = ctx.event_tx.try_send(PlatformEvent::ApplyOutcome {
                 outcome: ApplyOutcome::WindowGone {
                     handle: ctx.op.handle,
@@ -1562,22 +1648,36 @@ fn shell_execute_open(file: *const u16, params: *const u16) -> bool {
 }
 
 fn open_config_file(explicit_path: Option<&Path>) {
+    let _com_guard = crate::shell_com::ComApartmentGuard::init_sta();
     let userprofile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     let Some(path) = resolve_windows_config_path(explicit_path, userprofile.as_deref()) else {
         return;
     };
+    if !path.is_absolute() {
+        return;
+    }
     if !path.exists() {
         let _ = ensure_starter_config_exists(&path);
     }
-    let file_wide = os_str_to_wide_null(path.as_os_str());
-    if shell_execute_open(file_wide.as_ptr(), ptr::null()) {
-        return;
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {}
+        _ => return,
     }
-    // Fall back to `notepad.exe` when no default `.toml` association is registered.
-    let notepad_wide = to_wide_null("notepad.exe");
-    let quoted_arg = format!("\"{}\"", path.display());
-    let params_wide = to_wide_null(&quoted_arg);
-    let _ = shell_execute_open(notepad_wide.as_ptr(), params_wide.as_ptr());
+    let is_toml = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+    if is_toml {
+        let file_wide = os_str_to_wide_null(path.as_os_str());
+        if shell_execute_open(file_wide.as_ptr(), ptr::null()) {
+            return;
+        }
+    }
+    // Fall back to `%SystemRoot%\System32\notepad.exe` when no `.toml` association is registered
+    // (or for non-`.toml` explicit config paths) so `"open"` never executes arbitrary files.
+    let system_root =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let notepad_path = system_root.join("System32").join("notepad.exe");
+    let _ = std::process::Command::new(notepad_path).arg(&path).spawn();
 }
 
 fn set_ffm_timer_enabled(state: &mut MessagePumpState, hwnd: HWND, enabled: bool) {
@@ -1652,6 +1752,7 @@ unsafe extern "system" fn wnd_proc(
             let state = unsafe { &mut *state_ptr };
 
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+                crate::shell_com::clear_thread_local_vdm();
                 let latest_state = snapshot_tray_state(state);
                 state
                     .tray
@@ -1982,6 +2083,9 @@ unsafe extern "system" fn win_event_proc(
                         if let Ok(mut cache) = state.shadow_cache.lock() {
                             cache.remove(&raw_handle);
                         }
+                        if let Ok(mut saved) = state.fullscreen_saved.lock() {
+                            saved.remove(&raw_handle);
+                        }
                         let _ = state.event_tx.try_send(PlatformEvent::WindowDestroyed {
                             handle: PlatformWindowHandle(raw_handle),
                             at: now_sim(state.clock_origin),
@@ -1997,6 +2101,9 @@ unsafe extern "system" fn win_event_proc(
                     }
                     if let Ok(mut cache) = state.shadow_cache.lock() {
                         cache.remove(&raw_handle);
+                    }
+                    if let Ok(mut saved) = state.fullscreen_saved.lock() {
+                        saved.remove(&raw_handle);
                     }
                     if state.known_managed.remove(&raw_handle) {
                         let _ = state.event_tx.try_send(PlatformEvent::WindowDestroyed {

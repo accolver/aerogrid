@@ -61,20 +61,38 @@ pub const fn should_rotate(current_len_bytes: u64, max_bytes: u64) -> bool {
 
 /// Formats a single timestamped log line (`[uptime_ms] [LEVEL] msg\n`).
 ///
-/// Embedded CR/LF bytes in `msg` are replaced with spaces so each event occupies exactly one line.
+/// Embedded CR/LF bytes in `level` and `msg` are replaced with spaces so each event occupies
+/// exactly one line.
 #[must_use]
 pub fn format_log_line(uptime_ms: u128, level: &str, msg: &str) -> String {
+    let trimmed_level = level.trim().replace(['\r', '\n'], " ");
     let trimmed = msg.trim_end_matches(['\r', '\n']);
     let sanitized = trimmed.replace(['\r', '\n'], " ");
     format!(
         "[{uptime_ms}] [{}] {sanitized}\n",
-        level.trim().to_ascii_uppercase()
+        trimmed_level.to_ascii_uppercase()
     )
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Appends `line` to `path`, rotating `path` -> `<path>.1` first if its size is `>= max_bytes`.
 ///
-/// Refuses symlinks for the parent directory, active log file, and rotated backup file.
+/// Refuses symlinks/reparse points for the parent directory, active log file, and rotated backup
+/// file.
 pub fn append_log_line_with_limit(path: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Err(io::Error::new(
@@ -84,7 +102,7 @@ pub fn append_log_line_with_limit(path: &Path, line: &str, max_bytes: u64) -> io
     };
 
     match fs::symlink_metadata(parent) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+        Ok(meta) if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "log parent directory must be a real non-symlink directory",
@@ -96,7 +114,7 @@ pub fn append_log_line_with_limit(path: &Path, line: &str, max_bytes: u64) -> io
     }
 
     let current_len = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+        Ok(meta) if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "log file must be a regular non-symlink file",
@@ -109,23 +127,39 @@ pub fn append_log_line_with_limit(path: &Path, line: &str, max_bytes: u64) -> io
 
     if should_rotate(current_len, max_bytes) {
         let rotated = rotated_log_path(path);
-        match fs::symlink_metadata(&rotated) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+        let rotated_exists = match fs::symlink_metadata(&rotated) {
+            Ok(meta) if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "rotated log backup must be a regular non-symlink file",
                 ));
             }
-            Ok(_) | Err(_) => {}
-        }
-        if let Err(err) = fs::rename(path, &rotated) {
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                let _ = fs::remove_file(&rotated);
-                fs::rename(path, &rotated)?;
-            } else if err.kind() != io::ErrorKind::NotFound {
-                return Err(err);
+            Ok(_) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = fs::rename(path, &rotated)
+            && err.kind() == io::ErrorKind::AlreadyExists
+            && rotated_exists
+        {
+            // Stage backup replacement safely via a sibling temp name so `.1` is never lost
+            // if the second rename fails (e.g., Windows sharing violation).
+            let mut staged_name = rotated.file_name().unwrap_or_default().to_os_string();
+            staged_name.push(".old");
+            let staged = rotated.with_file_name(staged_name);
+            if fs::rename(&rotated, &staged).is_ok() {
+                match fs::rename(path, &rotated) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&staged);
+                    }
+                    Err(_) => {
+                        let _ = fs::rename(&staged, &rotated);
+                    }
+                }
             }
         }
+        // If cross-process sharing blocked rotation on Windows, continue appending rather
+        // than losing this event or deleting `.1`.
     }
 
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
