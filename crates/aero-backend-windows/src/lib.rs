@@ -6,6 +6,7 @@
 pub mod geometry;
 pub mod keymap;
 pub mod shell;
+pub mod shell_com;
 pub mod tray;
 pub mod volume;
 
@@ -33,3 +34,4 @@ pub use shell::{
     CloakBuildStatus, ComShellClientsState, HideStrategy, WindowsBuildVersion,
     check_cloak_build_support, select_hide_strategy,
 };
+pub use shell_com::query_windows_build_version;
