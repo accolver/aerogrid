@@ -200,6 +200,11 @@ fn run_args(args: &[String]) -> u8 {
     let flags = match parse_daemon_flags(args) {
         Ok(f) => f,
         Err(err) => {
+            #[cfg(target_os = "windows")]
+            {
+                init_windows_daemon_log();
+                aero_daemon::win_log::log_event("ERROR", &format!("invalid CLI flags: {err}"));
+            }
             eprintln!("ERROR: {err}");
             return 2;
         }
@@ -1178,14 +1183,32 @@ enum WindowsRuntimeMode {
 }
 
 #[cfg(windows)]
+fn init_windows_daemon_log() {
+    if let Some(log_path) = aero_daemon::win_log::default_windows_log_path() {
+        aero_daemon::win_log::init_log_file(log_path);
+    }
+}
+
+#[cfg(windows)]
 fn run_windows_tokio_daemon(flags: DaemonCliFlags, mode: WindowsRuntimeMode) -> u8 {
+    init_windows_daemon_log();
+    aero_daemon::win_log::log_event(
+        "INFO",
+        &format!(
+            "aerogrid-daemon {} starting (mode={mode:?}, pid={})",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id()
+        ),
+    );
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("ERROR: failed to initialize Tokio runtime: {err}");
+            let msg = format!("failed to initialize Tokio runtime: {err}");
+            aero_daemon::win_log::log_event("ERROR", &msg);
+            eprintln!("ERROR: {msg}");
             return 2;
         }
     };
@@ -1196,6 +1219,10 @@ fn run_windows_tokio_daemon(flags: DaemonCliFlags, mode: WindowsRuntimeMode) -> 
         }
     };
     rt.shutdown_timeout(std::time::Duration::from_millis(500));
+    aero_daemon::win_log::log_event(
+        "INFO",
+        &format!("aerogrid-daemon exiting (status={status})"),
+    );
     status
 }
 
@@ -2629,7 +2656,7 @@ struct MacOsWalSweepError {
     wal_blake3: Option<[u8; 32]>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn is_wal_error_archivable(err: &aero_daemon::WalError) -> bool {
     match err {
         aero_daemon::WalError::Json(_)
@@ -3154,6 +3181,193 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
     2
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsStartupWalAction {
+    Absent,
+    RemoveEmpty {
+        wal_seq: u64,
+    },
+    DiscardStaleBoot {
+        wal_seq: u64,
+        wal_boot_id: String,
+        live_boot_id: String,
+        entries: usize,
+    },
+    Restore {
+        payload: aero_daemon::WalPayload,
+    },
+    Invalid {
+        message: String,
+        can_archive: bool,
+        wal_blake3: Option<[u8; 32]>,
+    },
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsWalSweepOutcome {
+    Clean,
+    RemovedEmpty {
+        wal_seq: u64,
+    },
+    DiscardedStaleBoot {
+        wal_seq: u64,
+        wal_boot_id: String,
+        live_boot_id: String,
+        entries: usize,
+    },
+    RestoredAndRemoved {
+        wal_seq: u64,
+        restored: usize,
+    },
+    RestoreIncompletePreserved {
+        wal_seq: u64,
+        restored: usize,
+        failed: usize,
+        reason: String,
+    },
+    ArchivedInvalid {
+        archive_path: Option<PathBuf>,
+        reason: String,
+    },
+    InvalidPreserved {
+        reason: String,
+    },
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_windows_startup_wal(
+    read_result: Result<Option<aero_daemon::WalDocument>, aero_daemon::WalError>,
+    live_boot_id: &str,
+    wal_blake3: Option<[u8; 32]>,
+) -> WindowsStartupWalAction {
+    let doc = match read_result {
+        Ok(None) => return WindowsStartupWalAction::Absent,
+        Ok(Some(doc)) => doc,
+        Err(err) => {
+            let can_archive = is_wal_error_archivable(&err);
+            return WindowsStartupWalAction::Invalid {
+                message: err.to_string(),
+                can_archive,
+                wal_blake3: if can_archive { wal_blake3 } else { None },
+            };
+        }
+    };
+    let payload = doc.payload;
+    if payload.entries.is_empty() {
+        return WindowsStartupWalAction::RemoveEmpty {
+            wal_seq: payload.wal_seq,
+        };
+    }
+    let wal_boot = payload.os_boot_id.as_str();
+    let both_boots_known = !wal_boot.is_empty()
+        && wal_boot != "os-boot-unknown"
+        && !live_boot_id.is_empty()
+        && live_boot_id != "os-boot-unknown";
+    if both_boots_known && wal_boot != live_boot_id {
+        return WindowsStartupWalAction::DiscardStaleBoot {
+            wal_seq: payload.wal_seq,
+            wal_boot_id: payload.os_boot_id,
+            live_boot_id: live_boot_id.to_owned(),
+            entries: payload.entries.len(),
+        };
+    }
+    WindowsStartupWalAction::Restore { payload }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn run_windows_startup_wal_sweep_with(
+    wal_path: &Path,
+    live_boot_id: &str,
+    restore: impl FnOnce(&[aero_platform::RecoveryEntry]) -> aero_platform::RestoreSummary,
+) -> WindowsWalSweepOutcome {
+    let read_result = read_and_verify_wal(wal_path);
+    let wal_blake3 = match &read_result {
+        Err(err) if is_wal_error_archivable(err) => {
+            aero_daemon::wal::hash_wal_file_if_present(wal_path)
+                .ok()
+                .flatten()
+        }
+        _ => None,
+    };
+    match classify_windows_startup_wal(read_result, live_boot_id, wal_blake3) {
+        WindowsStartupWalAction::Absent => WindowsWalSweepOutcome::Clean,
+        WindowsStartupWalAction::RemoveEmpty { wal_seq } => match remove_wal_if_present(wal_path) {
+            Ok(()) => WindowsWalSweepOutcome::RemovedEmpty { wal_seq },
+            Err(err) => WindowsWalSweepOutcome::InvalidPreserved {
+                reason: format!("failed to remove empty WAL '{}': {err}", wal_path.display()),
+            },
+        },
+        WindowsStartupWalAction::DiscardStaleBoot {
+            wal_seq,
+            wal_boot_id,
+            live_boot_id,
+            entries,
+        } => match remove_wal_if_present(wal_path) {
+            Ok(()) => WindowsWalSweepOutcome::DiscardedStaleBoot {
+                wal_seq,
+                wal_boot_id,
+                live_boot_id,
+                entries,
+            },
+            Err(err) => WindowsWalSweepOutcome::InvalidPreserved {
+                reason: format!("failed to remove stale WAL '{}': {err}", wal_path.display()),
+            },
+        },
+        WindowsStartupWalAction::Restore { payload } => {
+            let summary = restore(&payload.entries);
+            if summary.all_restored() {
+                match remove_wal_if_present(wal_path) {
+                    Ok(()) => WindowsWalSweepOutcome::RestoredAndRemoved {
+                        wal_seq: payload.wal_seq,
+                        restored: summary.restored,
+                    },
+                    Err(err) => WindowsWalSweepOutcome::RestoreIncompletePreserved {
+                        wal_seq: payload.wal_seq,
+                        restored: summary.restored,
+                        failed: summary.failed,
+                        reason: format!(
+                            "restored {} windows but failed to remove '{}': {err}",
+                            summary.restored,
+                            wal_path.display()
+                        ),
+                    },
+                }
+            } else {
+                WindowsWalSweepOutcome::RestoreIncompletePreserved {
+                    wal_seq: payload.wal_seq,
+                    restored: summary.restored,
+                    failed: summary.failed,
+                    reason: format!(
+                        "startup recovery incomplete; preserving '{}'",
+                        wal_path.display()
+                    ),
+                }
+            }
+        }
+        WindowsStartupWalAction::Invalid {
+            message,
+            can_archive,
+            wal_blake3,
+        } => {
+            if can_archive {
+                match aero_daemon::wal::archive_wal_file(wal_path, wal_blake3) {
+                    Ok(archive_path) => WindowsWalSweepOutcome::ArchivedInvalid {
+                        archive_path,
+                        reason: message,
+                    },
+                    Err(err) => WindowsWalSweepOutcome::InvalidPreserved {
+                        reason: format!("{message}; archive failed: {err}"),
+                    },
+                }
+            } else {
+                WindowsWalSweepOutcome::InvalidPreserved { reason: message }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 #[allow(clippy::too_many_lines)]
 async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
@@ -3164,10 +3378,11 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
         ModeKeymap, WindowsBackend, WindowsBuildVersion,
         win32_util::{
             SingleInstanceMutex, SingleInstanceOutcome, ensure_per_monitor_v2_dpi,
-            enumerate_monitors,
+            enumerate_monitors, restore_windows_from_wal_entries,
         },
     };
     use aero_config::TargetProfile;
+    use aero_daemon::win_log::log_event;
     use aero_daemon::{
         BrainConfig, DaemonHandle, DiskWalWriter, PlanCoordinator, PlanCoordinatorConfig,
     };
@@ -3178,43 +3393,151 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
     let _single_instance = match SingleInstanceMutex::acquire() {
         Ok(SingleInstanceOutcome::Acquired(mutex)) => mutex,
         Ok(SingleInstanceOutcome::AlreadyExists) => {
-            eprintln!("ERROR: another aerogrid-daemon instance is already running");
+            let msg = "another aerogrid-daemon instance is already running";
+            log_event("ERROR", msg);
+            eprintln!("ERROR: {msg}");
             return 2;
         }
         Err(err) => {
-            eprintln!("ERROR: failed to acquire single-instance mutex: {err}");
+            let msg = format!("failed to acquire single-instance mutex: {err}");
+            log_event("ERROR", &msg);
+            eprintln!("ERROR: {msg}");
             return 2;
         }
     };
 
     if let Err(err) = ensure_per_monitor_v2_dpi() {
-        eprintln!("ERROR: DPI awareness setup failed: {err}");
+        let msg = format!("DPI awareness setup failed: {err}");
+        log_event("ERROR", &msg);
+        eprintln!("ERROR: {msg}");
         return 2;
     }
 
     let profile = TargetProfile::Windows;
-    let Ok(LoadedStartupConfig {
+    let LoadedStartupConfig {
         synthesized,
         resolved_path: resolved_config_path,
         content_hash: initial_config_hash,
-    }) = load_startup_config(flags.config_path.as_deref(), profile)
-    else {
-        return 2;
+    } = match load_startup_config(flags.config_path.as_deref(), profile) {
+        Ok(loaded) => loaded,
+        Err(msg) => {
+            log_event("ERROR", &format!("startup config load failed: {msg}"));
+            return 2;
+        }
     };
-    let Ok((socket_path, wal_path)) = resolve_socket_and_wal(&flags) else {
-        return 2;
+    match &resolved_config_path {
+        Some(path) => log_event("INFO", &format!("loaded config from '{}'", path.display())),
+        None => log_event("INFO", "loaded embedded default configuration"),
+    }
+
+    let (socket_path, wal_path) = match resolve_socket_and_wal(&flags) {
+        Ok(paths) => paths,
+        Err(msg) => {
+            log_event(
+                "ERROR",
+                &format!("failed to resolve socket/WAL paths: {msg}"),
+            );
+            return 2;
+        }
     };
+    log_event(
+        "INFO",
+        &format!(
+            "resolved IPC pipe='{}' WAL='{}'",
+            socket_path.display(),
+            wal_path.display()
+        ),
+    );
+
+    // Startup WAL recovery sweep: strictly AFTER acquiring `SingleInstanceMutex` and BEFORE
+    // binding IPC, starting the backend, spawning the watchdog, or starting PlanCoordinator/Brain.
+    let live_boot_id = current_os_boot_id();
+    match run_windows_startup_wal_sweep_with(
+        &wal_path,
+        &live_boot_id,
+        restore_windows_from_wal_entries,
+    ) {
+        WindowsWalSweepOutcome::Clean => {
+            log_event("INFO", "startup WAL sweep: no leftover recovery journal");
+        }
+        WindowsWalSweepOutcome::RemovedEmpty { wal_seq } => {
+            log_event(
+                "INFO",
+                &format!("startup WAL sweep: removed empty journal (seq={wal_seq})"),
+            );
+        }
+        WindowsWalSweepOutcome::DiscardedStaleBoot {
+            wal_seq,
+            wal_boot_id,
+            live_boot_id,
+            entries,
+        } => {
+            log_event(
+                "INFO",
+                &format!(
+                    "startup WAL sweep: discarded stale WAL from prior boot (seq={wal_seq}, wal_boot={wal_boot_id}, live_boot={live_boot_id}, entries={entries})"
+                ),
+            );
+        }
+        WindowsWalSweepOutcome::RestoredAndRemoved { wal_seq, restored } => {
+            log_event(
+                "INFO",
+                &format!(
+                    "startup WAL sweep: restored {restored} window(s) and removed WAL (seq={wal_seq})"
+                ),
+            );
+        }
+        WindowsWalSweepOutcome::RestoreIncompletePreserved {
+            wal_seq,
+            restored,
+            failed,
+            reason,
+        } => {
+            let msg = format!(
+                "startup WAL sweep: {reason} (seq={wal_seq}, restored={restored}, failed={failed})"
+            );
+            log_event("WARN", &msg);
+            eprintln!("WARN: {msg}");
+        }
+        WindowsWalSweepOutcome::ArchivedInvalid {
+            archive_path,
+            reason,
+        } => {
+            let msg = format!(
+                "startup WAL sweep: archived invalid WAL ({reason}) to {}",
+                archive_path.as_deref().map_or_else(
+                    || "<already absent>".to_owned(),
+                    |p| p.display().to_string()
+                )
+            );
+            log_event("WARN", &msg);
+            eprintln!("WARN: {msg}");
+        }
+        WindowsWalSweepOutcome::InvalidPreserved { reason } => {
+            let msg = format!("startup WAL sweep: preserving unreadable WAL ({reason})");
+            log_event("ERROR", &msg);
+            eprintln!("ERROR: {msg}");
+        }
+    }
 
     let hub = SubscriberHub::new();
-    let mut ipc_cfg = IpcServerConfig::new(socket_path, env!("CARGO_PKG_VERSION"));
+    let mut ipc_cfg = IpcServerConfig::new(socket_path.clone(), env!("CARGO_PKG_VERSION"));
     ipc_cfg.require_session_token = synthesized.ipc.require_session_token;
     ipc_cfg.compat_tmp_socket = flags.compat_tmp_socket;
     ipc_cfg.read_only = flags.read_only;
 
     let server = match IpcServer::bind(ipc_cfg, Arc::clone(&hub)) {
-        Ok(s) => s,
+        Ok(s) => {
+            log_event(
+                "INFO",
+                &format!("IPC Named Pipe bound at '{}'", socket_path.display()),
+            );
+            s
+        }
         Err(err) => {
-            eprintln!("ERROR: failed to bind Windows Named Pipe IPC server: {err}");
+            let msg = format!("failed to bind Windows Named Pipe IPC server: {err}");
+            log_event("ERROR", &msg);
+            eprintln!("ERROR: {msg}");
             return 2;
         }
     };
@@ -3244,13 +3567,19 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
     ) {
         Ok(b) => Arc::new(b),
         Err(err) => {
-            eprintln!("ERROR: failed to start Windows backend: {err}");
+            let msg = format!("failed to start Windows backend: {err}");
+            log_event("ERROR", &msg);
+            eprintln!("ERROR: {msg}");
             return 2;
         }
     };
 
     let mut monitors = enumerate_monitors();
     if monitors.is_empty() {
+        log_event(
+            "WARN",
+            "enumerate_monitors returned empty; using fallback primary monitor",
+        );
         monitors.push(MonitorInfo {
             id: "windows-display-1".to_owned(),
             name: "Primary Display".to_owned(),
@@ -3263,9 +3592,19 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
             tiling_height_inset: 0,
         });
     }
+    log_event(
+        "INFO",
+        &format!(
+            "Windows backend started (monitors={}, read_only={})",
+            monitors.len(),
+            flags.read_only
+        ),
+    );
 
     let wal_path_for_cleanup = wal_path.clone();
-    if !flags.no_watchdog {
+    if flags.no_watchdog {
+        log_event("INFO", "Windows watchdog disabled via --no-watchdog");
+    } else {
         spawn_windows_watchdog(&wal_path_for_cleanup);
     }
     let wal = Arc::new(DiskWalWriter::new(wal_path));
@@ -3321,6 +3660,10 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
     handle.trigger_after_startup().await;
 
     wait_for_termination_signal(daemon_shutdown_rx).await;
+    log_event(
+        "INFO",
+        "shutdown requested; stopping IPC and draining plans",
+    );
     let _ = shutdown_tx.send(true);
     let _ = ipc_task.await;
 
@@ -3336,7 +3679,30 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
         failed: 1,
     });
     if summary.all_restored() {
-        let _ = remove_wal_if_present(&wal_path_for_cleanup);
+        match remove_wal_if_present(&wal_path_for_cleanup) {
+            Ok(()) => log_event(
+                "INFO",
+                &format!(
+                    "clean shutdown complete (restored={}, failed={}); WAL cleared",
+                    summary.restored, summary.failed
+                ),
+            ),
+            Err(err) => log_event(
+                "WARN",
+                &format!(
+                    "clean shutdown restored windows (restored={}, failed={}) but WAL removal failed: {err}",
+                    summary.restored, summary.failed
+                ),
+            ),
+        }
+    } else {
+        log_event(
+            "WARN",
+            &format!(
+                "shutdown restore incomplete (restored={}, failed={}); preserving WAL",
+                summary.restored, summary.failed
+            ),
+        );
     }
     0
 }
@@ -3378,7 +3744,9 @@ fn spawn_windows_watchdog(wal_path: &Path) {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("WARN: Windows watchdog disabled (cannot resolve current_exe): {err}");
+            let msg = format!("Windows watchdog disabled (cannot resolve current_exe): {err}");
+            aero_daemon::win_log::log_event("WARN", &msg);
+            eprintln!("WARN: {msg}");
             return;
         }
     };
@@ -3391,7 +3759,14 @@ fn spawn_windows_watchdog(wal_path: &Path) {
         if let Err(err) =
             aero_backend_windows::win32_util::launch_watchdog_shellexecute(&exe, &watchdog_args)
         {
-            eprintln!("WARN: Windows uiAccess watchdog failed to launch: {err}");
+            let msg = format!("Windows uiAccess watchdog failed to launch: {err}");
+            aero_daemon::win_log::log_event("WARN", &msg);
+            eprintln!("WARN: {msg}");
+        } else {
+            aero_daemon::win_log::log_event(
+                "INFO",
+                &format!("Windows uiAccess watchdog launched for parent PID {pid}"),
+            );
         }
     }
 
@@ -3414,7 +3789,14 @@ fn spawn_windows_watchdog(wal_path: &Path) {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         if let Err(err) = cmd.spawn() {
-            eprintln!("WARN: Windows watchdog failed to spawn: {err}");
+            let msg = format!("Windows watchdog failed to spawn: {err}");
+            aero_daemon::win_log::log_event("WARN", &msg);
+            eprintln!("WARN: {msg}");
+        } else {
+            aero_daemon::win_log::log_event(
+                "INFO",
+                &format!("Windows watchdog spawned for parent PID {pid}"),
+            );
         }
     }
 }
@@ -3621,6 +4003,182 @@ mod tests {
         std::fs::write(&path, original)?;
         super::run_macos_startup_wal_sweep(&path, "other-boot", |_, _| panic!("stale WAL"))?;
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn windows_startup_wal_classification_decisions() -> Result<(), Box<dyn std::error::Error>> {
+        use aero_daemon::{WAL_SCHEMA_VERSION, WalDocument, WalPayload};
+        use aero_platform::{HideMethod, PlatformWindowHandle, RecoveryEntry, Rect};
+
+        let sample_entry = RecoveryEntry {
+            handle: PlatformWindowHandle(9),
+            pid: 123,
+            process_start_time: 456,
+            restore_rect: Rect::new(10, 20, 800, 600),
+            parked_corner_pos: None,
+            hide_method: HideMethod::CornerPark,
+            parked_size: None,
+            taskbar_removed: false,
+        };
+        let make_doc = |os_boot_id: &str, entries: Vec<RecoveryEntry>| {
+            WalDocument::seal(WalPayload {
+                schema_version: WAL_SCHEMA_VERSION,
+                daemon_pid: 99,
+                os_boot_id: os_boot_id.to_owned(),
+                wal_seq: 7,
+                updated_at_ms: 0,
+                monitors: vec![],
+                entries,
+            })
+        };
+
+        assert_eq!(
+            super::classify_windows_startup_wal(Ok(None), "boot-1", None),
+            super::WindowsStartupWalAction::Absent
+        );
+        assert_eq!(
+            super::classify_windows_startup_wal(
+                Ok(Some(make_doc("boot-1", vec![])?)),
+                "boot-1",
+                None
+            ),
+            super::WindowsStartupWalAction::RemoveEmpty { wal_seq: 7 }
+        );
+        assert_eq!(
+            super::classify_windows_startup_wal(
+                Ok(Some(make_doc("old-boot", vec![sample_entry.clone()])?)),
+                "new-boot",
+                None,
+            ),
+            super::WindowsStartupWalAction::DiscardStaleBoot {
+                wal_seq: 7,
+                wal_boot_id: "old-boot".to_owned(),
+                live_boot_id: "new-boot".to_owned(),
+                entries: 1,
+            }
+        );
+        let unknown_doc = make_doc("os-boot-unknown", vec![sample_entry])?;
+        assert_eq!(
+            super::classify_windows_startup_wal(
+                Ok(Some(unknown_doc.clone())),
+                "os-boot-unknown",
+                None
+            ),
+            super::WindowsStartupWalAction::Restore {
+                payload: unknown_doc.payload
+            }
+        );
+        let bad_schema_err = aero_daemon::WalError::UnsupportedSchema(99);
+        assert!(matches!(
+            super::classify_windows_startup_wal(Err(bad_schema_err), "boot-1", Some([1u8; 32])),
+            super::WindowsStartupWalAction::Invalid {
+                can_archive: true,
+                wal_blake3: Some(_),
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_startup_wal_sweep_preserves_evidence() -> Result<(), Box<dyn std::error::Error>> {
+        use aero_daemon::{DiskWalWriter, WAL_SCHEMA_VERSION, WalDocument, WalPayload, WalWriter};
+        use aero_platform::{
+            HideMethod, PlatformWindowHandle, RecoveryEntry, Rect, RestoreSummary,
+        };
+
+        let sample_entry = RecoveryEntry {
+            handle: PlatformWindowHandle(9),
+            pid: 123,
+            process_start_time: 456,
+            restore_rect: Rect::new(10, 20, 800, 600),
+            parked_corner_pos: None,
+            hide_method: HideMethod::CornerPark,
+            parked_size: None,
+            taskbar_removed: false,
+        };
+        let make_doc = |os_boot_id: &str, entries: Vec<RecoveryEntry>| {
+            WalDocument::seal(WalPayload {
+                schema_version: WAL_SCHEMA_VERSION,
+                daemon_pid: 99,
+                os_boot_id: os_boot_id.to_owned(),
+                wal_seq: 7,
+                updated_at_ms: 0,
+                monitors: vec![],
+                entries,
+            })
+        };
+
+        let tmp = tempfile::tempdir()?;
+        let wal_path = tmp.path().join("recovery.json");
+
+        assert_eq!(
+            super::run_windows_startup_wal_sweep_with(&wal_path, "boot-1", |_| {
+                panic!("absent WAL must not restore")
+            }),
+            super::WindowsWalSweepOutcome::Clean
+        );
+
+        // Stale boot WAL is removed cleanly without calling restore.
+        DiskWalWriter::new(wal_path.clone())
+            .write_wal(&make_doc("old-boot", vec![sample_entry.clone()])?)?;
+        assert!(matches!(
+            super::run_windows_startup_wal_sweep_with(&wal_path, "live-boot", |_| {
+                panic!("stale boot WAL must not restore")
+            }),
+            super::WindowsWalSweepOutcome::DiscardedStaleBoot { wal_seq: 7, .. }
+        ));
+        assert!(!wal_path.exists());
+
+        // Incomplete restore preserves WAL untouched.
+        DiskWalWriter::new(wal_path.clone())
+            .write_wal(&make_doc("live-boot", vec![sample_entry])?)?;
+        let preserved_bytes = std::fs::read(&wal_path)?;
+        assert!(matches!(
+            super::run_windows_startup_wal_sweep_with(&wal_path, "live-boot", |_| {
+                RestoreSummary {
+                    restored: 0,
+                    failed: 1,
+                }
+            }),
+            super::WindowsWalSweepOutcome::RestoreIncompletePreserved {
+                wal_seq: 7,
+                restored: 0,
+                failed: 1,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read(&wal_path)?, preserved_bytes);
+
+        // Complete restore removes WAL.
+        assert_eq!(
+            super::run_windows_startup_wal_sweep_with(&wal_path, "live-boot", |entries| {
+                assert_eq!(entries.len(), 1);
+                RestoreSummary {
+                    restored: 1,
+                    failed: 0,
+                }
+            }),
+            super::WindowsWalSweepOutcome::RestoredAndRemoved {
+                wal_seq: 7,
+                restored: 1,
+            }
+        );
+        assert!(!wal_path.exists());
+
+        // Corrupt WAL is archived (never silently deleted) and original bytes remain intact.
+        std::fs::write(&wal_path, b"{not-json")?;
+        let super::WindowsWalSweepOutcome::ArchivedInvalid { archive_path, .. } =
+            super::run_windows_startup_wal_sweep_with(&wal_path, "live-boot", |_| {
+                panic!("corrupt WAL must not restore")
+            })
+        else {
+            return Err("expected ArchivedInvalid outcome".into());
+        };
+        assert!(!wal_path.exists());
+        let archived = archive_path.ok_or("expected archive path for corrupt WAL")?;
+        assert_eq!(std::fs::read(archived)?, b"{not-json");
         Ok(())
     }
 

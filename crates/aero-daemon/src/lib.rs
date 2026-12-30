@@ -14,6 +14,7 @@ mod loaded;
 pub use loaded::{LoadedProbe, configure_loaded_probe};
 pub mod wal;
 pub mod watcher;
+pub mod win_log;
 
 pub use brain::runtime::{DaemonHandle, FifoPlatformEventSink, HeadlessMockBackend};
 pub use brain::{

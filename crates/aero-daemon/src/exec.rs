@@ -277,6 +277,33 @@ fn spawn_argv(
     spawn_windows_deescalated(program, args, env)
 }
 
+/// Resolves the child working directory from `env`.
+///
+/// Prefers `HOME` when it names an existing directory. When `allow_userprofile_fallback` is true
+/// (Windows hosts), falls back to `USERPROFILE` so commands do not start inside
+/// `C:\Windows\System32` or the install folder.
+fn resolve_child_cwd_for_platform(
+    env: &BTreeMap<String, String>,
+    allow_userprofile_fallback: bool,
+) -> Option<&Path> {
+    let home = env
+        .get("HOME")
+        .filter(|v| !v.is_empty())
+        .map(Path::new)
+        .filter(|p| p.is_dir());
+    if home.is_some() || !allow_userprofile_fallback {
+        return home;
+    }
+    env.get("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(Path::new)
+        .filter(|p| p.is_dir())
+}
+
+fn resolve_child_cwd(env: &BTreeMap<String, String>) -> Option<&Path> {
+    resolve_child_cwd_for_platform(env, cfg!(windows))
+}
+
 #[cfg(all(windows, feature = "ui_access"))]
 fn spawn_windows_deescalated(
     program: &str,
@@ -286,11 +313,7 @@ fn spawn_windows_deescalated(
     use std::ffi::{OsStr, OsString};
 
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let home_dir = env
-        .get("HOME")
-        .or_else(|| env.get("USERPROFILE"))
-        .map(Path::new)
-        .filter(|p| p.is_dir());
+    let home_dir = resolve_child_cwd(env);
     let os_env: Vec<(OsString, OsString)> = env
         .iter()
         .filter(|(k, _)| !(home_dir.is_some() && k.as_str() == "PWD"))
@@ -321,14 +344,12 @@ fn spawn_argv(
         .env_clear()
         .envs(env);
 
-    // Avoid read-only `/` CWD when launched via macOS LaunchServices `.app` (`M1`), and strip any
-    // inherited `PWD` so child shells never see a stale `PWD` outside `$HOME` (`L2`).
-    if let Some(home) = env.get("HOME") {
-        let home_path = Path::new(home);
-        if home_path.is_dir() {
-            cmd.current_dir(home_path);
-            cmd.env_remove("PWD");
-        }
+    // Avoid read-only `/` CWD when launched via macOS LaunchServices `.app` (`M1`) and avoid
+    // `C:\Windows\System32` on Windows Start Menu / Startup launches by falling back to
+    // `USERPROFILE`. Strip any inherited `PWD` so child shells never see a stale `PWD` (`L2`).
+    if let Some(home_path) = resolve_child_cwd(env) {
+        cmd.current_dir(home_path);
+        cmd.env_remove("PWD");
     }
 
     #[cfg(unix)]
@@ -352,6 +373,62 @@ fn spawn_argv(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_child_cwd_supports_windows_userprofile_fallback() {
+        let home_dir = match tempfile::tempdir() {
+            Ok(d) => d,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let profile_dir = match tempfile::tempdir() {
+            Ok(d) => d,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "USERPROFILE".to_owned(),
+            profile_dir.path().to_string_lossy().into_owned(),
+        );
+        assert_eq!(resolve_child_cwd_for_platform(&env, false), None);
+        assert_eq!(
+            resolve_child_cwd_for_platform(&env, true),
+            Some(profile_dir.path())
+        );
+
+        // Existing HOME takes precedence over USERPROFILE on all platforms.
+        env.insert(
+            "HOME".to_owned(),
+            home_dir.path().to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            resolve_child_cwd_for_platform(&env, true),
+            Some(home_dir.path())
+        );
+        assert_eq!(
+            resolve_child_cwd_for_platform(&env, false),
+            Some(home_dir.path())
+        );
+
+        // Missing or non-directory HOME falls back to USERPROFILE on Windows only.
+        env.insert(
+            "HOME".to_owned(),
+            home_dir
+                .path()
+                .join("does-not-exist")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        assert_eq!(resolve_child_cwd_for_platform(&env, false), None);
+        assert_eq!(
+            resolve_child_cwd_for_platform(&env, true),
+            Some(profile_dir.path())
+        );
+
+        // Empty or non-directory USERPROFILE yields None.
+        env.insert("USERPROFILE".to_owned(), String::new());
+        assert_eq!(resolve_child_cwd_for_platform(&env, true), None);
+    }
 
     #[test]
     fn exec_rejects_empty_shell_and_empty_program_and_detects_bash_fallback() {
