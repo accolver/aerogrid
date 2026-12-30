@@ -15,45 +15,79 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use aero_classify::WindowDecision;
 use aero_classify::win32::{Win32Classification, classify_win32_window_full};
 use aero_platform::{
-    ApplyOutcome, BackendCapabilities, CommandToken, CompiledKeymap, FocusOp, NativeWindowStateOp,
-    PlatformBackend, PlatformError, PlatformEvent, PlatformWindowHandle, Point, RecoveryEntry,
-    Rect, RestoreSummary, RpcPayload, RuntimeBackendConfig, SimInstant, TrayMenuState, VolumeOp,
-    WindowCreationInfo, WindowHideOp, WindowShowMoveOp,
+    ApplyOutcome, BackendCapabilities, CommandToken, CompiledKeymap, FocusOp, MonitorInfo,
+    NativeWindowStateOp, PlatformBackend, PlatformError, PlatformEvent, PlatformWindowHandle,
+    Point, RecoveryEntry, Rect, RestoreSummary, RpcPayload, RuntimeBackendConfig, SimInstant,
+    TrayAction, TrayMenuState, VolumeOp, WindowCreationInfo, WindowHideOp, WindowShowMoveOp,
 };
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC};
+use windows_sys::core::BOOL;
 
 #[link(name = "kernel32")]
 // SAFETY: Matches the exact Windows `kernel32.dll` `GetModuleHandleW` ABI signature.
 unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> *mut core::ffi::c_void;
 }
+
+/// Local `SHELLEXECUTEINFOW` layout (mirrors `win32_util.rs` without adding `Win32_System_Registry`).
+#[repr(C)]
+#[allow(non_snake_case)]
+struct ShellExecuteInfoW {
+    cbSize: u32,
+    fMask: u32,
+    hwnd: HWND,
+    lpVerb: *const u16,
+    lpFile: *const u16,
+    lpParameters: *const u16,
+    lpDirectory: *const u16,
+    nShow: i32,
+    hInstApp: *mut core::ffi::c_void,
+    lpIDList: *mut core::ffi::c_void,
+    lpClass: *const u16,
+    hkeyClass: *mut core::ffi::c_void,
+    dwHotKey: u32,
+    hIconOrMonitor: *mut core::ffi::c_void,
+    hProcess: HANDLE,
+}
+
+#[link(name = "shell32")]
+// SAFETY: Matches the exact Windows `shell32.dll` `ShellExecuteExW` ABI signature with `ShellExecuteInfoW`.
+unsafe extern "system" {
+    fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> BOOL;
+}
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, KillTimer, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_MINIMIZE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer, SetWindowPos,
-    ShowWindowAsync, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GA_ROOTOWNER,
+    GetAncestor, GetMessageW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SW_MINIMIZE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindowAsync,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONUP,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
-use crate::geometry::ShadowInsets;
+use crate::geometry::{CrossDpiAction, CrossDpiMoveState, ShadowInsets};
 use crate::hook::KeyboardHookHandle;
 use crate::keymap::{DEFAULT_MASK_KEY_VK, ModeKeymap, compile_mode_keymap, generate_input_tag};
 use crate::shell::{
@@ -63,7 +97,7 @@ use crate::tray::WindowsTray;
 use crate::win32_util::{
     EnumeratedWin32Window, compute_window_shadow_insets_opt, enumerate_monitors,
     enumerate_top_level_windows, expand_rect_for_shadow, format_window_debug_info,
-    get_cursor_position, hide_window_minimized, hit_test_window_at, now_sim,
+    get_cursor_position, hide_window_minimized, hit_test_window_at, now_sim, os_str_to_wide_null,
     query_process_start_time, read_foreign_window_title, set_cursor_position,
     set_dwm_transitions_disabled, snapshot_window, to_wide_null, unhide_and_clear_zoom,
     unlock_and_focus_window, visible_window_rect,
@@ -163,6 +197,7 @@ pub struct WindowsBackend {
     msg_thread: Option<JoinHandle<()>>,
     hook: Option<Arc<KeyboardHookHandle>>,
     shutdown_requested: Arc<AtomicBool>,
+    shutdown_cv: Arc<(Mutex<bool>, Condvar)>,
     topology_epoch: Arc<AtomicU64>,
     self_hidden: Arc<Mutex<HashMap<u64, SimInstant>>>,
     shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
@@ -237,6 +272,7 @@ impl WindowsBackend {
         let cloak_build_status = check_cloak_build_support(build_version);
         let com_state = ComShellClientsState::default();
         let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let shutdown_cv = Arc::new((Mutex::new(false), Condvar::new()));
         let topology_epoch = Arc::new(AtomicU64::new(1));
         let self_hidden = Arc::new(Mutex::new(HashMap::new()));
         let shadow_cache = Arc::new(Mutex::new(HashMap::new()));
@@ -299,6 +335,7 @@ impl WindowsBackend {
             msg_thread: Some(msg_thread),
             hook: Some(hook),
             shutdown_requested,
+            shutdown_cv,
             topology_epoch,
             self_hidden,
             shadow_cache,
@@ -331,6 +368,46 @@ impl WindowsBackend {
         }
     }
 
+    fn spawn_cross_dpi_settle_worker(
+        &self,
+        op: WindowShowMoveOp,
+        plan_id: u64,
+        monitors: &[MonitorInfo],
+    ) {
+        let target_dpi = target_dpi_for_rect(op.target_rect, monitors);
+        let started_at_us = now_sim(self.clock_origin).0;
+        let fallback_handle = op.handle;
+        let fallback_tx_gen = op.tx_gen;
+        let fallback_rect = op.target_rect;
+        let ctx = CrossDpiSettleCtx {
+            op,
+            plan_id,
+            target_dpi,
+            started_at_us,
+            event_tx: self.event_tx.clone(),
+            topology_epoch: Arc::clone(&self.topology_epoch),
+            shutdown_requested: Arc::clone(&self.shutdown_requested),
+            shutdown_cv: Arc::clone(&self.shutdown_cv),
+            shadow_cache: Arc::clone(&self.shadow_cache),
+            clock_origin: self.clock_origin,
+        };
+
+        if thread::Builder::new()
+            .name("aero-win-dpi".to_owned())
+            .spawn(move || run_cross_dpi_settle_worker(&ctx))
+            .is_err()
+        {
+            let _ = self.event_tx.try_send(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::Applied {
+                    handle: fallback_handle,
+                    tx_gen: fallback_tx_gen,
+                    observed_rect: fallback_rect,
+                },
+                at: now_sim(self.clock_origin),
+            });
+        }
+    }
+
     fn resolve_shadow_insets(&self, raw_handle: u64, hwnd: HWND) -> ShadowInsets {
         match compute_window_shadow_insets_opt(hwnd) {
             Some(measured) => {
@@ -352,6 +429,10 @@ impl WindowsBackend {
 impl Drop for WindowsBackend {
     fn drop(&mut self) {
         self.shutdown_requested.store(true, Ordering::Release);
+        if let Ok(mut stopping) = self.shutdown_cv.0.lock() {
+            *stopping = true;
+            self.shutdown_cv.1.notify_all();
+        }
 
         // Shut down hook threads first so no further keyboard events fire during teardown.
         let _ = self.hook.take();
@@ -384,9 +465,15 @@ impl PlatformBackend for WindowsBackend {
             | BackendCapabilities::TRAY_ICON
     }
 
-    fn dispatch_show_and_move(&self, _plan_id: u64, ops: Vec<WindowShowMoveOp>) {
+    fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>) {
         // Per-window `SetWindowPos` only — NEVER `BeginDeferWindowPos`, NEVER `SWP_NOSENDCHANGING`.
         let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_ASYNCWINDOWPOS;
+        let has_cross_dpi = ops.iter().any(|op| op.cross_dpi_move);
+        let monitors = if has_cross_dpi {
+            enumerate_monitors()
+        } else {
+            Vec::new()
+        };
 
         for op in ops {
             let hwnd = op.handle.0 as HWND;
@@ -429,6 +516,7 @@ impl PlatformBackend for WindowsBackend {
             let insets = self.resolve_shadow_insets(op.handle.0, hwnd);
             let outer = expand_rect_for_shadow(op.target_rect, insets);
 
+            // Pass 1 (or single-pass move for same-DPI monitors).
             // SAFETY: `SetWindowPos` with `SWP_ASYNCWINDOWPOS` is safe from any thread, never blocks on hung queues, validates foreign `hwnd` internally, and returns 0 on destroyed handles.
             let swp_ok = unsafe {
                 SetWindowPos(
@@ -452,6 +540,11 @@ impl PlatformBackend for WindowsBackend {
                     },
                     at: now_sim(self.clock_origin),
                 });
+                continue;
+            }
+
+            if op.cross_dpi_move {
+                self.spawn_cross_dpi_settle_worker(op, plan_id, &monitors);
                 continue;
             }
 
@@ -579,11 +672,34 @@ impl PlatformBackend for WindowsBackend {
         &self,
         token: CommandToken,
         handle: PlatformWindowHandle,
-        _quit_if_last: bool,
+        quit_if_last: bool,
     ) {
         let hwnd = handle.0 as HWND;
-        let closed = if hwnd.is_null() {
+        // SAFETY: Read-only kernel check verifying `hwnd` is still a valid window handle.
+        let closed = if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
             false
+        } else if quit_if_last {
+            let mut pid: u32 = 0;
+            // SAFETY: Thread-safe kernel metadata lookup borrowing `hwnd`; `pid` is a valid stack `u32`.
+            let _tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+            let visible_count = count_visible_top_level_windows_for_pid(pid);
+            // SAFETY: Asynchronous `WM_CLOSE` post to target window; never blocks on hung apps and never sends `WM_QUIT`/`TerminateProcess` cross-process so unsaved-data dialogs remain intact.
+            let target_posted = unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 };
+            if visible_count <= 1 {
+                // SAFETY: Read-only ancestor lookup returning the owned root window (or null).
+                let root_owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+                if !root_owner.is_null()
+                    && root_owner != hwnd
+                    // SAFETY: Read-only kernel check verifying `root_owner` is live before posting `WM_CLOSE`.
+                    && unsafe { IsWindow(root_owner) != 0 }
+                {
+                    // SAFETY: Asynchronous `WM_CLOSE` post to the last visible window's root owner; never risks data loss on unrelated windows.
+                    unsafe {
+                        let _ = PostMessageW(root_owner, WM_CLOSE, 0, 0);
+                    }
+                }
+            }
+            target_posted
         } else {
             // SAFETY: Asynchronous `WM_CLOSE` post to target window; never blocks on hung apps.
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 }
@@ -673,7 +789,31 @@ impl PlatformBackend for WindowsBackend {
         }
     }
 
-    fn set_login_item_async(&self, _token: CommandToken, _enabled: bool) {}
+    fn set_login_item_async(&self, token: CommandToken, enabled: bool) {
+        let tx = self.event_tx.clone();
+        let clock_origin = self.clock_origin;
+        if let Err(err) = thread::Builder::new()
+            .name("aero-win-login".to_owned())
+            .spawn(move || {
+                let result = crate::login_item::set_aerogrid_login_item(enabled)
+                    .map(|()| RpcPayload::LoginItemUpdated { enabled })
+                    .map_err(PlatformError::OsError);
+                let _ = tx.try_send(PlatformEvent::RpcResult {
+                    token,
+                    result,
+                    at: now_sim(clock_origin),
+                });
+            })
+        {
+            let _ = self.event_tx.try_send(PlatformEvent::RpcResult {
+                token,
+                result: Err(PlatformError::OsError(format!(
+                    "failed to spawn login-item worker: {err}"
+                ))),
+                at: now_sim(self.clock_origin),
+            });
+        }
+    }
 
     fn set_native_window_state_async(
         &self,
@@ -1105,11 +1245,339 @@ fn handle_tray_callback(state_ptr: *mut MessagePumpState, hwnd: HWND, l_param: L
         )
     };
     if let Some(action) = WindowsTray::show_context_menu_for_state(hwnd, &latest_state) {
+        if matches!(action, TrayAction::EditConfig) {
+            let explicit_path = latest_state.mac.config_path;
+            // Spawn off Thread 2 so `ShellExecuteExW` never stalls the Win32 message pump.
+            let _ = thread::Builder::new()
+                .name("aero-win-open-cfg".to_owned())
+                .spawn(move || {
+                    open_config_file(explicit_path.as_deref());
+                });
+            return;
+        }
         let _ = event_tx.try_send(PlatformEvent::TrayAction {
             action,
             at: now_sim(clock_origin),
         });
     }
+}
+
+/// Starter TOML written only when neither `.aerogrid.toml` nor `.aerospace.toml` exists yet.
+const STARTER_WINDOWS_CONFIG: &str = "\
+# AeroGrid configuration file (Windows)
+# Edit bindings and workspace rules, then click \"Reload Config\" in the tray menu.
+
+[mode.main.binding]
+alt-h = 'focus left'
+alt-j = 'focus down'
+alt-k = 'focus up'
+alt-l = 'focus right'
+";
+
+/// Picks the target DPI for `target` from `monitors` by matching the monitor containing its
+/// center (falling back to the nearest monitor center, then 96 DPI).
+fn target_dpi_for_rect(target: Rect, monitors: &[MonitorInfo]) -> u32 {
+    if monitors.is_empty() {
+        return 96;
+    }
+    let cx = i64::from(target.x) + i64::from(target.width) / 2;
+    let cy = i64::from(target.y) + i64::from(target.height) / 2;
+
+    let selected = monitors
+        .iter()
+        .find(|m| {
+            let left = i64::from(m.rect.x);
+            let top = i64::from(m.rect.y);
+            let right = left + i64::from(m.rect.width);
+            let bottom = top + i64::from(m.rect.height);
+            cx >= left && cx < right && cy >= top && cy < bottom
+        })
+        .or_else(|| {
+            monitors.iter().min_by_key(|m| {
+                let mcx = i64::from(m.rect.x) + i64::from(m.rect.width) / 2;
+                let mcy = i64::from(m.rect.y) + i64::from(m.rect.height) / 2;
+                let dx = cx - mcx;
+                let dy = cy - mcy;
+                dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+            })
+        });
+
+    selected.map_or(96, |m| {
+        let scaled = (m.scale_factor * 96.0).round();
+        if !scaled.is_finite() || scaled < 1.0 {
+            96
+        } else {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                let max_f = f64::from(u32::MAX);
+                if scaled >= max_f {
+                    u32::MAX
+                } else {
+                    scaled as u32
+                }
+            }
+        }
+    })
+}
+
+struct CrossDpiSettleCtx {
+    op: WindowShowMoveOp,
+    plan_id: u64,
+    target_dpi: u32,
+    started_at_us: u64,
+    event_tx: SyncSender<PlatformEvent>,
+    topology_epoch: Arc<AtomicU64>,
+    shutdown_requested: Arc<AtomicBool>,
+    shutdown_cv: Arc<(Mutex<bool>, Condvar)>,
+    shadow_cache: Arc<Mutex<HashMap<u64, ShadowInsets>>>,
+    clock_origin: Instant,
+}
+
+fn dispatch_cross_dpi_pass2(ctx: &CrossDpiSettleCtx, hwnd: HWND) -> bool {
+    const PASS2_FLAGS: u32 = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_ASYNCWINDOWPOS;
+
+    let insets = match compute_window_shadow_insets_opt(hwnd) {
+        Some(measured) => {
+            if let Ok(mut cache) = ctx.shadow_cache.lock() {
+                cache.insert(ctx.op.handle.0, measured);
+            }
+            measured
+        }
+        None => ctx
+            .shadow_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&ctx.op.handle.0).copied())
+            .unwrap_or_default(),
+    };
+    let outer = expand_rect_for_shadow(ctx.op.target_rect, insets);
+    // SAFETY: `SetWindowPos` with `SWP_ASYNCWINDOWPOS` is safe from any thread, never blocks on hung queues, and validates `hwnd` internally.
+    let swp_ok = unsafe {
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            outer.x,
+            outer.y,
+            outer.width,
+            outer.height,
+            PASS2_FLAGS,
+        )
+    };
+    // SAFETY: Read-only kernel check distinguishing destroyed window from transient failure.
+    if swp_ok == 0 && unsafe { IsWindow(hwnd) == 0 } {
+        if let Ok(mut cache) = ctx.shadow_cache.lock() {
+            cache.remove(&ctx.op.handle.0);
+        }
+        let _ = ctx.event_tx.try_send(PlatformEvent::ApplyOutcome {
+            outcome: ApplyOutcome::WindowGone {
+                handle: ctx.op.handle,
+                tx_gen: ctx.op.tx_gen,
+            },
+            at: now_sim(ctx.clock_origin),
+        });
+        return false;
+    }
+    true
+}
+
+/// Off-Brain Pass 1 → Pass 2 settle worker driven by [`CrossDpiMoveState`].
+///
+/// Uses `Condvar::wait_timeout(16 ms)` (zero `std::thread::sleep`, zero busy-spin, wakes
+/// immediately on `WindowsBackend::drop`).
+fn run_cross_dpi_settle_worker(ctx: &CrossDpiSettleCtx) {
+    const POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+    let hwnd = ctx.op.handle.0 as HWND;
+    let mut fsm = CrossDpiMoveState::start_pass1(
+        ctx.op.handle.0,
+        ctx.plan_id,
+        ctx.op.topology_epoch,
+        ctx.target_dpi,
+        true,
+        ctx.op.target_rect,
+        ctx.started_at_us,
+    );
+
+    loop {
+        if ctx.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(guard) = ctx.shutdown_cv.0.lock() {
+            if *guard {
+                return;
+            }
+            let _ = ctx.shutdown_cv.1.wait_timeout(guard, POLL_INTERVAL);
+        }
+        if ctx.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+
+        // SAFETY: Read-only kernel check verifying `hwnd` is still a valid window handle.
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+            if let Ok(mut cache) = ctx.shadow_cache.lock() {
+                cache.remove(&ctx.op.handle.0);
+            }
+            let _ = ctx.event_tx.try_send(PlatformEvent::ApplyOutcome {
+                outcome: ApplyOutcome::WindowGone {
+                    handle: ctx.op.handle,
+                    tx_gen: ctx.op.tx_gen,
+                },
+                at: now_sim(ctx.clock_origin),
+            });
+            return;
+        }
+
+        let live_epoch = ctx.topology_epoch.load(Ordering::Acquire);
+        let _ = fsm.invalidate_if_stale(ctx.op.handle.0, ctx.plan_id, live_epoch);
+
+        // SAFETY: Read-only DPI lookup for live `hwnd`; returns 0 on error or invalid handle.
+        let current_dpi = unsafe { GetDpiForWindow(hwnd) };
+        let observed = visible_window_rect(hwnd).unwrap_or(ctx.op.target_rect);
+        let now_us = now_sim(ctx.clock_origin).0;
+
+        match fsm.poll(now_us, current_dpi, observed) {
+            CrossDpiAction::Wait => {}
+            CrossDpiAction::DispatchPass2 => {
+                if !dispatch_cross_dpi_pass2(ctx, hwnd) {
+                    return;
+                }
+            }
+            CrossDpiAction::Cancelled => {
+                let _ = ctx.event_tx.try_send(PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::DroppedStaleEpoch {
+                        handle: ctx.op.handle,
+                        tx_gen: ctx.op.tx_gen,
+                    },
+                    at: now_sim(ctx.clock_origin),
+                });
+                return;
+            }
+            CrossDpiAction::Complete | CrossDpiAction::DeadlineExpired => {
+                let _ = ctx.event_tx.try_send(PlatformEvent::ApplyOutcome {
+                    outcome: ApplyOutcome::Applied {
+                        handle: ctx.op.handle,
+                        tx_gen: ctx.op.tx_gen,
+                        observed_rect: observed,
+                    },
+                    at: now_sim(ctx.clock_origin),
+                });
+                return;
+            }
+        }
+    }
+}
+
+struct CountPidWindowsCtx {
+    target_pid: u32,
+    count: usize,
+}
+
+// SAFETY: Win32 `WNDENUMPROC` callback invoked synchronously inside `count_visible_top_level_windows_for_pid`; body is wrapped in `catch_unwind` so panics never unwind across FFI.
+unsafe extern "system" fn count_pid_windows_proc(hwnd: HWND, data: LPARAM) -> BOOL {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data == 0 || hwnd.is_null() {
+            return 1;
+        }
+        // SAFETY: `data` points to the live `CountPidWindowsCtx` on the caller's stack for this synchronous single-threaded enumeration.
+        let ctx = unsafe { &mut *(data as *mut CountPidWindowsCtx) };
+        // SAFETY: Read-only kernel checks validating `hwnd` and its visibility.
+        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 } {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        // SAFETY: Thread-safe kernel metadata lookup borrowing `hwnd`; `pid` is a valid stack `u32`.
+        let _tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+        if pid == ctx.target_pid {
+            ctx.count = ctx.count.saturating_add(1);
+        }
+        1
+    }));
+    result.unwrap_or(0)
+}
+
+fn count_visible_top_level_windows_for_pid(target_pid: u32) -> usize {
+    if target_pid == 0 {
+        return 0;
+    }
+    let mut ctx = CountPidWindowsCtx {
+        target_pid,
+        count: 0,
+    };
+    let user_data = (&raw mut ctx) as LPARAM;
+    // SAFETY: `ctx` lives for the synchronous `EnumWindows` call; `count_pid_windows_proc` catches all panics and retains no OS handles.
+    let _ok = unsafe { EnumWindows(Some(count_pid_windows_proc), user_data) };
+    ctx.count
+}
+
+fn resolve_windows_config_path(
+    explicit: Option<&Path>,
+    userprofile: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit
+        && !path.as_os_str().is_empty()
+    {
+        return Some(path.to_path_buf());
+    }
+    let home = userprofile?;
+    let aerogrid = home.join(".aerogrid.toml");
+    if aerogrid.exists() {
+        return Some(aerogrid);
+    }
+    let aerospace = home.join(".aerospace.toml");
+    if aerospace.exists() {
+        return Some(aerospace);
+    }
+    Some(aerogrid)
+}
+
+fn ensure_starter_config_exists(path: &Path) -> std::io::Result<()> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => file.write_all(STARTER_WINDOWS_CONFIG.as_bytes()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn shell_execute_open(file: *const u16, params: *const u16) -> bool {
+    let verb = to_wide_null("open");
+    let mut info = ShellExecuteInfoW {
+        cbSize: u32::try_from(std::mem::size_of::<ShellExecuteInfoW>()).unwrap_or(0),
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: ptr::null_mut(),
+        lpVerb: verb.as_ptr(),
+        lpFile: file,
+        lpParameters: params,
+        lpDirectory: ptr::null(),
+        nShow: SW_SHOWNORMAL,
+        hInstApp: ptr::null_mut(),
+        lpIDList: ptr::null_mut(),
+        lpClass: ptr::null(),
+        hkeyClass: ptr::null_mut(),
+        dwHotKey: 0,
+        hIconOrMonitor: ptr::null_mut(),
+        hProcess: ptr::null_mut(),
+    };
+    // SAFETY: Runs off Thread 2 with `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`; UTF-16 buffers outlive call; `cbSize` matches struct; `SEE_MASK_NOCLOSEPROCESS` is unset so we do not own `hProcess`; 0 indicates failure.
+    unsafe { ShellExecuteExW(&raw mut info) != 0 }
+}
+
+fn open_config_file(explicit_path: Option<&Path>) {
+    let userprofile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let Some(path) = resolve_windows_config_path(explicit_path, userprofile.as_deref()) else {
+        return;
+    };
+    if !path.exists() {
+        let _ = ensure_starter_config_exists(&path);
+    }
+    let file_wide = os_str_to_wide_null(path.as_os_str());
+    if shell_execute_open(file_wide.as_ptr(), ptr::null()) {
+        return;
+    }
+    // Fall back to `notepad.exe` when no default `.toml` association is registered.
+    let notepad_wide = to_wide_null("notepad.exe");
+    let quoted_arg = format!("\"{}\"", path.display());
+    let params_wide = to_wide_null(&quoted_arg);
+    let _ = shell_execute_open(notepad_wide.as_ptr(), params_wide.as_ptr());
 }
 
 fn set_ffm_timer_enabled(state: &mut MessagePumpState, hwnd: HWND, enabled: bool) {
@@ -1782,5 +2250,132 @@ mod tests {
             hwnd_visible,
             SimInstant(5_010_000),
         ));
+    }
+
+    #[test]
+    fn target_dpi_for_rect_selects_containing_or_nearest_monitor() {
+        use aero_platform::CoordSpace;
+
+        let primary = MonitorInfo {
+            id: "DISPLAY1".to_owned(),
+            name: "DISPLAY1".to_owned(),
+            is_primary: true,
+            rect: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1040),
+            coord_space: CoordSpace::Physical,
+            scale_factor: 1.0,
+            tiling_height_inset: 0,
+            appkit_screen_index: None,
+        };
+        let hidpi = MonitorInfo {
+            id: "DISPLAY2".to_owned(),
+            name: "DISPLAY2".to_owned(),
+            is_primary: false,
+            rect: Rect::new(1920, 0, 3840, 2160),
+            work_area: Rect::new(1920, 0, 3840, 2120),
+            coord_space: CoordSpace::Physical,
+            scale_factor: 1.5,
+            tiling_height_inset: 0,
+            appkit_screen_index: None,
+        };
+        let monitors = vec![primary, hidpi];
+
+        assert_eq!(target_dpi_for_rect(Rect::new(100, 100, 800, 600), &[]), 96);
+        assert_eq!(
+            target_dpi_for_rect(Rect::new(100, 100, 800, 600), &monitors),
+            96
+        );
+        assert_eq!(
+            target_dpi_for_rect(Rect::new(2100, 100, 1000, 800), &monitors),
+            144
+        );
+        // Outside all monitor rects: falls back to nearest center (`DISPLAY1`).
+        assert_eq!(
+            target_dpi_for_rect(Rect::new(-1000, 100, 400, 400), &monitors),
+            96
+        );
+    }
+
+    #[test]
+    fn resolve_windows_config_path_and_starter_creation_never_overwrite() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "aerogrid-win-cfg-test-{}-{nanos}",
+            std::process::id()
+        ));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+
+        let explicit = dir.join("custom.toml");
+        assert_eq!(
+            resolve_windows_config_path(Some(&explicit), Some(&dir)),
+            Some(explicit)
+        );
+        assert_eq!(resolve_windows_config_path(None, None), None);
+
+        // Neither exists -> defaults to `.aerogrid.toml`.
+        let aerogrid = dir.join(".aerogrid.toml");
+        assert_eq!(
+            resolve_windows_config_path(None, Some(&dir)),
+            Some(aerogrid.clone())
+        );
+
+        // `.aerospace.toml` exists and `.aerogrid.toml` does not -> picks `.aerospace.toml`.
+        let aerospace = dir.join(".aerospace.toml");
+        assert!(std::fs::write(&aerospace, "# existing aerospace\n").is_ok());
+        assert_eq!(
+            resolve_windows_config_path(None, Some(&dir)),
+            Some(aerospace)
+        );
+
+        // `.aerogrid.toml` created via starter helper, then never overwritten.
+        assert!(ensure_starter_config_exists(&aerogrid).is_ok());
+        assert_eq!(
+            resolve_windows_config_path(None, Some(&dir)),
+            Some(aerogrid.clone())
+        );
+        assert!(std::fs::write(&aerogrid, "# user customized\n").is_ok());
+        assert!(ensure_starter_config_exists(&aerogrid).is_ok());
+        let contents = std::fs::read_to_string(&aerogrid).unwrap_or_default();
+        assert_eq!(contents, "# user customized\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_window_async_invalid_hwnd_and_zero_pid_count() {
+        assert_eq!(count_visible_top_level_windows_for_pid(0), 0);
+
+        let (tx, rx) = mpsc::sync_channel::<PlatformEvent>(16);
+        let backend = match WindowsBackend::new(tx) {
+            Ok(b) => b,
+            Err(err) => panic!("WindowsBackend::new failed: {err}"),
+        };
+
+        let dead = PlatformWindowHandle(0xDEAD_BEEF);
+        backend.close_window_async(CommandToken(201), dead, false);
+        backend.close_window_async(CommandToken(202), dead, true);
+
+        let deadline = Duration::from_secs(2);
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            match rx.recv_timeout(deadline) {
+                Ok(PlatformEvent::RpcResult {
+                    token,
+                    result: Ok(RpcPayload::CloseDispatched { closed }),
+                    ..
+                }) => {
+                    assert!(!closed, "dead HWND must report closed=false");
+                    seen.push(token);
+                }
+                Ok(_) => {}
+                Err(err) => panic!("timed out waiting for CloseDispatched: {err}"),
+            }
+        }
+        assert!(seen.contains(&CommandToken(201)));
+        assert!(seen.contains(&CommandToken(202)));
+
+        drop(backend);
     }
 }

@@ -5,6 +5,7 @@
 
 pub mod geometry;
 pub mod keymap;
+pub mod login_item;
 pub mod shell;
 pub mod shell_com;
 pub mod tray;

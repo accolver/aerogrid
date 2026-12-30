@@ -473,6 +473,12 @@ pub fn build_tray_menu_model(state: &TrayMenuState) -> TrayMenuModel {
         action: Some(TrayAction::ReloadConfig),
     });
     items.push(TrayMenuItem::Item {
+        label: "Open Config".to_owned(),
+        enabled: !state.read_only,
+        checked: false,
+        action: Some(TrayAction::EditConfig),
+    });
+    items.push(TrayMenuItem::Item {
         label: "Recover Windows".to_owned(),
         enabled: !state.read_only,
         checked: false,
@@ -1017,6 +1023,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn build_tray_menu_model_workspaces_submenus_escaping_and_read_only() {
         let mut state = sample_state();
         state.active_mode = Some("resize".to_owned());
@@ -1103,6 +1110,27 @@ mod tests {
                     }]
         )));
 
+        // "Open Config" sits immediately after "Reload Config" and is enabled in normal mode.
+        let reload_idx = model.items.iter().position(|item| {
+            matches!(
+                item,
+                TrayMenuItem::Item {
+                    label,
+                    action: Some(TrayAction::ReloadConfig),
+                    ..
+                } if label == "Reload Config"
+            )
+        });
+        assert_eq!(
+            reload_idx.and_then(|i| model.items.get(i + 1)),
+            Some(&TrayMenuItem::Item {
+                label: "Open Config".to_owned(),
+                enabled: true,
+                checked: false,
+                action: Some(TrayAction::EditConfig),
+            })
+        );
+
         // Read-only mode disables mutating actions while keeping Quit enabled.
         state.read_only = true;
         let ro_model = build_tray_menu_model(&state);
@@ -1114,6 +1142,15 @@ mod tests {
                 action: Some(TrayAction::ToggleEnable),
                 ..
             } if label == "Disable AeroGrid"
+        )));
+        assert!(ro_model.items.iter().any(|item| matches!(
+            item,
+            TrayMenuItem::Item {
+                label,
+                enabled: false,
+                action: Some(TrayAction::EditConfig),
+                ..
+            } if label == "Open Config"
         )));
         assert!(ro_model.items.iter().any(|item| matches!(
             item,
