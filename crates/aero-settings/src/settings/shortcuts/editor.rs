@@ -4,12 +4,26 @@ use toml_edit::{DocumentMut, Value};
 
 use super::{Binding, Model, describe, design, model, paint_caps, primary, title};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Conflict {
+    key: String,
+    name: String,
+    mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Validation {
+    same_chord: bool,
+    conflict: Option<Conflict>,
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     old: Option<Binding>,
     pub key: String,
     command: String,
     recording: bool,
+    confirm_overwrite: Option<(String, String)>,
     pub added: bool,
     error: String,
 }
@@ -35,6 +49,19 @@ impl Editor {
         }
     }
 
+    pub fn is_recording(&self) -> bool {
+        self.recording
+    }
+
+    pub fn stop_recording(&mut self) {
+        self.recording = false;
+    }
+
+    #[cfg(test)]
+    pub fn start_recording_for_test(&mut self) {
+        self.recording = true;
+    }
+
     fn value(&self) -> Result<Value, String> {
         if let Some(old) = &self.old
             && command(&old.value) == self.command
@@ -53,34 +80,45 @@ impl Editor {
         Ok(value)
     }
 
-    fn validate(&self, model: &Model, mode: &str, profile: TargetProfile) -> Result<bool, String> {
+    fn validate(
+        &self,
+        model: &Model,
+        mode: &str,
+        profile: TargetProfile,
+    ) -> Result<Validation, String> {
         let key = self.key.trim();
         let id = model.id(profile, key)?;
+        let mut conflict = None;
         for row in model.rows(mode) {
             if self.old.as_ref().is_some_and(|old| old.key == row.key) {
                 continue;
             }
             if model.id(profile, &row.key).as_ref() == Ok(&id) {
                 let (_, name) = describe(row.action(), model);
-                return Err(format!(
-                    "Already assigned to “{name}” in {} mode. Choose different keys.",
-                    title(mode)
-                ));
+                conflict = Some(Conflict {
+                    key: row.key.clone(),
+                    name,
+                    mode: mode.to_owned(),
+                });
+                break;
             }
         }
-        Ok(self
+        let same_chord = self
             .old
             .as_ref()
-            .is_some_and(|old| model.id(profile, &old.key).as_ref() == Ok(&id)))
+            .is_some_and(|old| model.id(profile, &old.key).as_ref() == Ok(&id));
+        Ok(Validation {
+            same_chord,
+            conflict,
+        })
     }
 
-    fn recorder(&mut self, ui: &mut egui::Ui, profile: TargetProfile) {
-        ui.label(design::bold("Shortcut", 13.0));
+    fn recorder_box(&mut self, ui: &mut egui::Ui, profile: TargetProfile) {
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 94.0), egui::Sense::click());
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         let hint = if self.recording {
-            "Press a key combination · Esc cancels"
+            "AeroGrid shortcuts are paused while recording"
         } else {
             "Click to record a shortcut"
         };
@@ -104,16 +142,26 @@ impl Editor {
             ),
             egui::StrokeKind::Inside,
         );
-        let key = if self.key.is_empty() {
-            "—"
+        if self.recording {
+            ui.painter().text(
+                rect.center() - egui::vec2(0.0, 12.0),
+                egui::Align2::CENTER_CENTER,
+                "Listening…",
+                egui::FontId::proportional(16.0),
+                design::accent(ui),
+            );
         } else {
-            &self.key
-        };
-        let area = egui::Rect::from_center_size(
-            rect.center() - egui::vec2(0.0, 14.0),
-            egui::vec2(rect.width() - 20.0, 40.0),
-        );
-        paint_caps(ui, area, key, profile, true);
+            let key = if self.key.is_empty() {
+                "—"
+            } else {
+                &self.key
+            };
+            let area = egui::Rect::from_center_size(
+                rect.center() - egui::vec2(0.0, 14.0),
+                egui::vec2(rect.width() - 20.0, 40.0),
+            );
+            paint_caps(ui, area, key, profile, true);
+        }
         ui.painter().text(
             rect.center() + egui::vec2(0.0, 21.0),
             egui::Align2::CENTER_CENTER,
@@ -133,6 +181,33 @@ impl Editor {
                 egui::StrokeKind::Inside,
             );
         }
+    }
+
+    fn recorder(&mut self, ui: &mut egui::Ui, profile: TargetProfile) {
+        ui.horizontal(|ui| {
+            ui.label(design::bold("Shortcut", 13.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let toggle_label = if self.recording {
+                    "Stop recording"
+                } else {
+                    "Record"
+                };
+                if ui.small_button(toggle_label).clicked() {
+                    self.recording = !self.recording;
+                }
+            });
+        });
+        if self.recording {
+            ui.label(
+                design::bold(
+                    "● RECORDING — Press key combination now (Esc cancels)",
+                    12.5,
+                )
+                .color(design::accent(ui)),
+            );
+            ui.add_space(4.0);
+        }
+        self.recorder_box(ui, profile);
         ui.collapsing("Enter keys as text", |ui| {
             if ui
                 .add(
@@ -187,6 +262,49 @@ impl Editor {
         }
     }
 
+    fn show_validation(
+        &mut self,
+        ui: &mut egui::Ui,
+        valid: &Result<Validation, String>,
+    ) -> Option<Conflict> {
+        let active_conflict = valid.as_ref().ok().and_then(|v| v.conflict.clone());
+        if let Some(conflict) = &active_conflict {
+            let expected = (self.key.trim().to_owned(), conflict.key.clone());
+            if self.confirm_overwrite.as_ref() != Some(&expected) {
+                self.confirm_overwrite = None;
+            }
+        } else {
+            self.confirm_overwrite = None;
+        }
+        let error = ui.visuals().error_fg_color;
+        if !self.key.trim().is_empty()
+            && let Err(message) = valid
+        {
+            ui.colored_label(error, message);
+        } else if let Some(conflict) = &active_conflict {
+            ui.add_space(4.0);
+            ui.colored_label(
+                design::accent(ui),
+                format!(
+                    "Already assigned to “{}” in {} mode.",
+                    conflict.name,
+                    title(&conflict.mode)
+                ),
+            );
+            let mut confirmed = self.confirm_overwrite.is_some();
+            if ui
+                .checkbox(&mut confirmed, format!("Overwrite “{}”", conflict.name))
+                .changed()
+            {
+                self.confirm_overwrite =
+                    confirmed.then(|| (self.key.trim().to_owned(), conflict.key.clone()));
+            }
+        } else if !self.error.is_empty() {
+            ui.colored_label(error, &self.error);
+        }
+        active_conflict
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -218,20 +336,18 @@ impl Editor {
                 ui.add_space(6.0);
                 self.recorder(ui, profile);
                 let valid = self.validate(model, mode, profile);
+                let active_conflict = self.show_validation(ui, &valid);
                 let error = ui.visuals().error_fg_color;
-                if !self.key.trim().is_empty()
-                    && let Err(message) = &valid
-                {
-                    ui.colored_label(error, message);
-                } else if !self.error.is_empty() {
-                    ui.colored_label(error, &self.error);
-                }
                 let changed = self
                     .old
                     .as_ref()
                     .is_none_or(|r| r.key != self.key.trim() || command(&r.value) != self.command);
-                let enabled =
-                    valid.is_ok() && changed && !self.recording && !self.command.trim().is_empty();
+                let overwrite_ok = active_conflict.is_none() || self.confirm_overwrite.is_some();
+                let enabled = valid.is_ok()
+                    && overwrite_ok
+                    && changed
+                    && !self.recording
+                    && !self.command.trim().is_empty();
                 ui.add_space(15.0);
                 ui.horizontal(|ui| {
                     if self.old.is_some() {
@@ -243,7 +359,9 @@ impl Editor {
                             .clicked();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = if self.old.is_some() {
+                        let label = if active_conflict.is_some() {
+                            "Replace"
+                        } else if self.old.is_some() {
                             "Apply"
                         } else {
                             "Add shortcut"
@@ -255,15 +373,26 @@ impl Editor {
             });
         if remove || apply {
             let edit = |draft: &mut DocumentMut| {
-                let (new, same) = if remove {
-                    (None, false)
+                let (new, same, overwrite_key) = if remove {
+                    (None, false, None)
                 } else {
+                    let validation = self.validate(model, mode, profile)?;
+                    let overwrite = validation.conflict.map(|c| c.key);
                     (
                         Some((self.key.trim(), self.value()?)),
-                        self.validate(model, mode, profile)?,
+                        validation.same_chord,
+                        overwrite,
                     )
                 };
-                model::change(draft, scope, mode, self.old.as_ref(), new, same)
+                model::change(
+                    draft,
+                    scope,
+                    mode,
+                    self.old.as_ref(),
+                    new,
+                    same,
+                    overwrite_key.as_deref(),
+                )
             };
             let result = if scope.is_empty() {
                 model.edit_bindings(doc, mode, edit)
@@ -365,12 +494,66 @@ shift-mod-semicolon = 'focus down'
             egui::Key::Semicolon,
             egui::Modifiers::ALT | egui::Modifiers::SHIFT,
         );
-        assert!(
-            editor
-                .validate(&model, "main", profile)
-                .is_err_and(|e| e.contains("Focus down"))
+        let validation = editor.validate(&model, "main", profile)?;
+        assert_eq!(
+            validation.conflict,
+            Some(Conflict {
+                key: "shift-mod-semicolon".into(),
+                name: "Focus down".into(),
+                mode: "main".into(),
+            })
         );
-        assert!(editor.validate(&model, "service", profile).is_ok());
+        let service_validation = editor.validate(&model, "service", profile)?;
+        assert!(service_validation.conflict.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_overwrite_removes_aliased_conflict_and_inserts_new_binding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc: DocumentMut = r"
+[key-mapping.modifier-aliases]
+mod = 'alt'
+[mode.main.binding]
+shift-mod-semicolon = 'focus down'
+alt-h = 'focus left'
+"
+        .parse()?;
+        let profile = TargetProfile::LinuxX11;
+        let model = Model::load(&doc, &[], profile);
+        let mut editor = Editor::new(None);
+        editor.key = "alt-shift-semicolon".into();
+        editor.command = "workspace S".into();
+        let validation = editor.validate(&model, "main", profile)?;
+        let conflict = validation.conflict.ok_or("expected conflict")?;
+        assert_eq!(conflict.key, "shift-mod-semicolon");
+
+        model.edit_bindings(&mut doc, "main", |draft| {
+            model::change(
+                draft,
+                &[],
+                "main",
+                None,
+                Some((editor.key.trim(), editor.value()?)),
+                validation.same_chord,
+                Some(&conflict.key),
+            )
+        })?;
+        let parsed = aero_config::parse_config_str(
+            &doc.to_string(),
+            &aero_config::ParseOptions {
+                active_profile: profile,
+                ..aero_config::ParseOptions::default()
+            },
+        );
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let bindings = &parsed.active_config().modes["main"].bindings;
+        assert!(
+            bindings["alt-shift-semicolon"]
+                .commands_description
+                .contains("workspace S")
+        );
+        assert!(!doc.to_string().contains("shift-mod-semicolon"));
         Ok(())
     }
 }

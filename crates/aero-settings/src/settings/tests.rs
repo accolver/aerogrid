@@ -1,8 +1,12 @@
-use super::{Result, Settings, Snapshot, TargetProfile, io, parse_options, preferences};
+use super::{
+    AUTOSAVE_GUI_DEBOUNCE, AUTOSAVE_RAW_DEBOUNCE, Result, Settings, Snapshot, TargetProfile, io,
+    parse_options, preferences,
+};
 use aero_cli_args::LogicalWorkspaceName;
 use aero_config::{ConfigVersion, parse_config_str};
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
+use std::time::Instant;
 use toml_edit::DocumentMut;
 
 fn ws_set(list: &[LogicalWorkspaceName]) -> BTreeSet<LogicalWorkspaceName> {
@@ -16,8 +20,9 @@ fn snapshot_for(path: std::path::PathBuf, profile: TargetProfile) -> Snapshot {
         explicit: true,
         native_tabs: false,
         workspaces: Vec::new(),
+        monitors: Vec::new(),
         apps: Vec::new(),
-        quick: None,
+        focus_app: None,
     }
 }
 
@@ -43,7 +48,7 @@ fn legacy_overlay_edits_require_migration_even_without_app_rules() -> Result<()>
         let mut editor = Settings::open(snapshot.clone(), None)?;
         editor.raw = Some(format!("{original}{edit}\n"));
         editor.save(false)?;
-        assert!(editor.confirm_copy);
+        assert!(editor.is_confirm_copy());
         assert!(
             editor.save(true).is_err(),
             "explicit legacy path must be switched by the user"
@@ -312,12 +317,13 @@ fn copy_to_native_quietly_migrates_discovered_v1_aerospace_toml_without_modifyin
             explicit: false,
             native_tabs: false,
             workspaces: Vec::new(),
+            monitors: Vec::new(),
             apps: Vec::new(),
-            quick: None,
+            focus_app: None,
         };
         let mut editor = Settings::open(snapshot.clone(), None)?;
         editor.save(false)?;
-        assert!(editor.confirm_copy);
+        assert!(editor.is_confirm_copy());
         assert!(!native.exists());
 
         editor.save(true)?;
@@ -351,5 +357,172 @@ fn copy_to_native_quietly_migrates_discovered_v1_aerospace_toml_without_modifyin
         ])
         .status())?;
     assert!(status.success());
+    Ok(())
+}
+
+#[test]
+fn autosave_debounces_gui_and_raw_edits_flushes_and_avoids_legacy_loop() -> Result<()> {
+    let dir = io(tempfile::tempdir())?;
+    let path = dir.path().join(".aerogrid.toml");
+    io(fs::write(&path, "config-version = 2\n"))?;
+    let mut editor = Settings::open(snapshot_for(path.clone(), TargetProfile::MacOs), None)?;
+
+    // GUI edit schedules 350ms debounce and saves on deadline.
+    editor.doc["start-at-login"] = toml_edit::value(true);
+    let t0 = Instant::now();
+    let rem = editor.tick_autosave(t0);
+    assert_eq!(rem, Some(AUTOSAVE_GUI_DEBOUNCE));
+    assert!(editor.dirty());
+    assert!(editor.tick_autosave(t0 + AUTOSAVE_GUI_DEBOUNCE).is_none());
+    assert!(!editor.dirty());
+    assert!(io(fs::read_to_string(&path))?.contains("start-at-login = true"));
+
+    // Raw TOML edit schedules 800ms debounce and can be flushed immediately (e.g. on close).
+    editor.navigate("Edit TOML");
+    editor.raw = Some("config-version = 2\nauto-reload-config = true\n".into());
+    let t1 = Instant::now();
+    assert_eq!(editor.tick_autosave(t1), Some(AUTOSAVE_RAW_DEBOUNCE));
+    editor.flush_autosave();
+    assert!(!editor.dirty());
+    assert!(io(fs::read_to_string(&path))?.contains("auto-reload-config = true"));
+
+    // Invalid raw TOML records last_failed_text so autosave does not loop.
+    editor.raw = Some("config-version = 2\nunknown-key = 1\n".into());
+    let t2 = Instant::now();
+    assert!(editor.tick_autosave(t2).is_some());
+    assert!(editor.tick_autosave(t2 + AUTOSAVE_RAW_DEBOUNCE).is_none());
+    assert!(editor.error.is_some());
+    assert!(editor.dirty());
+    assert!(editor.autosave.last_failed_text.is_some());
+    assert!(
+        editor
+            .tick_autosave(t2 + AUTOSAVE_RAW_DEBOUNCE * 2)
+            .is_none()
+    );
+
+    // Legacy file: cancelling copy dialog pauses autosave instead of looping.
+    let legacy = dir.path().join(".aerospace.toml");
+    io(fs::write(&legacy, "config-version = 2\n"))?;
+    let mut legacy_editor = Settings::open(snapshot_for(legacy, TargetProfile::MacOs), None)?;
+    legacy_editor.doc["start-at-login"] = toml_edit::value(true);
+    let t3 = Instant::now();
+    assert!(legacy_editor.tick_autosave(t3).is_some());
+    assert!(
+        legacy_editor
+            .tick_autosave(t3 + AUTOSAVE_GUI_DEBOUNCE)
+            .is_none()
+    );
+    assert!(legacy_editor.is_confirm_copy());
+    // Simulate user clicking Cancel in the legacy copy modal.
+    legacy_editor.confirm = None;
+    legacy_editor.autosave.legacy_prompted = true;
+    assert!(
+        legacy_editor
+            .tick_autosave(t3 + AUTOSAVE_GUI_DEBOUNCE * 2)
+            .is_none()
+    );
+    assert!(!legacy_editor.is_confirm_copy());
+    Ok(())
+}
+
+#[test]
+fn focus_app_opens_app_rules_and_highlights_both_unconfigured_and_configured_apps() -> Result<()> {
+    let dir = io(tempfile::tempdir())?;
+    let path = dir.path().join(".aerogrid.toml");
+    io(fs::write(
+        &path,
+        "config-version = 2\n[app-launch.\"com.example.Existing\"]\nfloating = true\n",
+    ))?;
+
+    for app_id in ["com.example.Unconfigured", "com.example.Existing"] {
+        let mut snap = snapshot_for(path.clone(), TargetProfile::MacOs);
+        snap.focus_app = Some(app_id.into());
+        let mut editor = Settings::open(snap, None)?;
+        assert_eq!(editor.page, "App rules");
+        assert_eq!(editor.rules.highlighted(), Some(app_id));
+
+        // Rendering the page with an unconfigured or configured focus_app succeeds without modifying doc.
+        let before = editor.doc.to_string();
+        let ctx = eframe::egui::Context::default();
+        super::design::install(&ctx);
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                editor.rules.ui(ui, &mut editor.doc, &editor.snapshot, &[]);
+            });
+        });
+        assert_eq!(editor.doc.to_string(), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn recording_signal_file_tracks_start_stop_page_switch_unfocus_and_drop() -> Result<()> {
+    let dir = io(tempfile::tempdir())?;
+    let config_path = dir.path().join(".aerogrid.toml");
+    io(fs::write(&config_path, "config-version = 2\n"))?;
+    let session_dir = dir.path().join("session");
+    io(fs::create_dir(&session_dir))?;
+    let owner_lock = io(File::options()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(session_dir.join("owner")))?;
+    io(owner_lock.try_lock().map_err(std::io::Error::other))?;
+    let signal = session_dir.join("recording");
+
+    {
+        let mut editor = Settings::open(
+            snapshot_for(config_path, TargetProfile::MacOs),
+            Some(session_dir.clone()),
+        )?;
+        editor.navigate("Shortcuts");
+        editor.shortcuts.start_recording_for_test();
+        editor.sync_recording_signal(true);
+        assert!(signal.is_file(), "recording signal file must be created");
+
+        // Losing focus stops recording and removes the signal file.
+        editor.sync_recording_signal(false);
+        assert!(!editor.shortcuts.is_recording());
+        assert!(!signal.exists(), "signal file must be removed on unfocus");
+
+        // Starting again then switching pages removes the signal file.
+        editor.shortcuts.start_recording_for_test();
+        editor.sync_recording_signal(true);
+        assert!(signal.is_file());
+        editor.navigate("General");
+        editor.sync_recording_signal(true);
+        assert!(
+            !signal.exists(),
+            "signal file must be removed on page switch"
+        );
+
+        // Starting again then typing in Search stops recording so clearing Search does not resume.
+        editor.navigate("Shortcuts");
+        editor.shortcuts.start_recording_for_test();
+        editor.sync_recording_signal(true);
+        assert!(signal.is_file());
+        editor.search = "gaps".into();
+        editor.sync_recording_signal(true);
+        assert!(!editor.shortcuts.is_recording());
+        assert!(!signal.exists());
+        editor.search.clear();
+        editor.sync_recording_signal(true);
+        assert!(!editor.shortcuts.is_recording());
+        assert!(
+            !signal.exists(),
+            "clearing Search must not auto-resume recording"
+        );
+
+        // Starting again then dropping Settings removes the signal file.
+        editor.navigate("Shortcuts");
+        editor.shortcuts.start_recording_for_test();
+        editor.sync_recording_signal(true);
+        assert!(signal.is_file());
+    }
+    assert!(
+        !signal.exists(),
+        "Drop must remove recording signal file even if window closes while recording"
+    );
     Ok(())
 }

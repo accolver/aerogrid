@@ -368,6 +368,7 @@ pub(super) fn change(
     old: Option<&Binding>,
     new: Option<(&str, Value)>,
     same_chord: bool,
+    overwrite_key: Option<&str>,
 ) -> Result<(), String> {
     let path = [scope, &["mode", mode]].concat();
     let bindings = [path.as_slice(), &["binding"]].concat();
@@ -375,6 +376,7 @@ pub(super) fn change(
     if let (Some(old), Some((key, value))) = (old, &new)
         && !old.inherited
         && old.key == *key
+        && overwrite_key.is_none()
     {
         return set(doc, &bindings, key, value.clone());
     }
@@ -403,6 +405,10 @@ pub(super) fn change(
                 list.push(key);
             }
         }
+    }
+    if let Some(conflict_key) = overwrite_key {
+        let table = table_mut(&mut draft, &bindings)?;
+        table.remove(conflict_key);
     }
     if let Some((key, mut value)) = new {
         let table = table_mut(&mut draft, &bindings)?;

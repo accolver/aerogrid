@@ -1548,6 +1548,16 @@ impl DaemonBrain {
         if !self.config.modes.contains_key(target_mode) {
             return fail_outcome(format!("Unknown mode '{target_mode}'"));
         }
+        if self.hotkeys_suspended {
+            let prev = self.active_mode.replace(target_mode.to_owned());
+            if prev.as_deref() != Some(target_mode) {
+                self.hub.publish(&aero_ipc::ServerEvent::ModeChanged {
+                    mode: Some(target_mode.to_owned()),
+                });
+            }
+            self.sync_tray_state();
+            return ok_outcome(String::new());
+        }
         let keymap = self
             .config
             .keymaps
@@ -1612,18 +1622,20 @@ impl DaemonBrain {
             self.emit_enable_off_unhide_plan();
             // 3. Ungrab non-resume OS hotkeys & emit `ModeChanged { mode: None }`!
             self.active_mode = None;
-            let (disabled_mode, disabled_keymap) = self.disabled_resume_keymap();
-            let tok = self.alloc_cmd_token();
-            self.latest_bindings_token = Some(tok);
-            self.pending_bg_rpc_tokens.insert(
-                tok,
-                super::BgRpcKind::SetBindings {
-                    mode: disabled_mode.clone(),
-                    fallback_to_main: false,
-                },
-            );
-            self.backend
-                .set_active_bindings_async(tok, &disabled_mode, disabled_keymap);
+            if !self.hotkeys_suspended {
+                let (disabled_mode, disabled_keymap) = self.disabled_resume_keymap();
+                let tok = self.alloc_cmd_token();
+                self.latest_bindings_token = Some(tok);
+                self.pending_bg_rpc_tokens.insert(
+                    tok,
+                    super::BgRpcKind::SetBindings {
+                        mode: disabled_mode.clone(),
+                        fallback_to_main: false,
+                    },
+                );
+                self.backend
+                    .set_active_bindings_async(tok, &disabled_mode, disabled_keymap);
+            }
             self.hub
                 .publish(&aero_ipc::ServerEvent::ModeChanged { mode: None });
             self.sync_tray_state();
@@ -1689,6 +1701,7 @@ impl DaemonBrain {
     /// - Re-binds active mode keymap ONLY when `self.enabled` (falling back to `"main"` if removed)
     /// - Updates `config_path`, `last_loaded_config_hash`, and bumps `config_generation` on apply
     /// - Passes real host `std::env::vars()` as `inherited_env`.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn apply_reloaded_config_toml(
         &mut self,
         loaded: crate::config_discovery::LoadedConfigSource,
@@ -1763,7 +1776,9 @@ impl DaemonBrain {
                         mode: target_mode.clone(),
                     });
                 }
-                if let Some(ref mode_name) = target_mode {
+                if !self.hotkeys_suspended
+                    && let Some(ref mode_name) = target_mode
+                {
                     let keymap = self
                         .config
                         .keymaps

@@ -8,10 +8,33 @@ use aero_cli_args::LogicalWorkspaceName;
 use aero_config::{
     ConfigVersion, ParseConfigResult, ParseOptions, TargetProfile, parse_config_str,
 };
+use aero_daemon::desktop::MonitorSnap;
 use catalog::{FIELDS, Field};
 use eframe::egui;
 use std::collections::BTreeSet;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
+
+const INNER_GAP_KEYS: &[&str] = &["gaps.inner.horizontal", "gaps.inner.vertical"];
+const OUTER_GAP_KEYS: &[&str] = &[
+    "gaps.outer.left",
+    "gaps.outer.right",
+    "gaps.outer.top",
+    "gaps.outer.bottom",
+];
+
+fn apply_unified_gap(doc: &mut DocumentMut, keys: &[&str], value: i64) {
+    for &key in keys {
+        let segments = path(&[], key);
+        put(doc, &segments, value.into());
+    }
+}
+
+fn reset_unified_gap(doc: &mut DocumentMut, keys: &[&str]) {
+    for &key in keys {
+        let segments = path(&[], key);
+        remove(doc.as_item_mut(), &segments);
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Preferences {
@@ -342,6 +365,7 @@ fn form(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 impl Preferences {
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -350,8 +374,9 @@ impl Preferences {
         page: &str,
         search: &str,
         profile: TargetProfile,
+        monitors: &[MonitorSnap],
     ) {
-        let all = page == "All settings";
+        let all = page == "Search";
         let query = search.to_lowercase().replace(['-', '.', '_'], " ");
         let mut shown = false;
         ui.spacing_mut().item_spacing = egui::vec2(8., 4.);
@@ -399,13 +424,13 @@ impl Preferences {
             if compact && matches!(first.kind, Kind::Layout) {
                 help(ui, first.help);
                 ui.add_space(8.);
-                self.field(ui, doc, first, profile);
+                self.field(ui, doc, first, profile, monitors);
                 ui.add_space(6.);
                 rows = &rows[1..];
             }
             form(ui, |ui| {
-                if compact && first.group == "Gaps" {
-                    self.gap_rows(ui, doc, rows);
+                if first.group == "Gaps" {
+                    self.gap_rows(ui, doc, rows, &query);
                     return;
                 }
                 for (i, field) in rows.iter().enumerate() {
@@ -426,7 +451,7 @@ impl Preferences {
                                 description(ui, field.title, field.help);
                             }
                         }
-                        self.field(ui, doc, field, profile);
+                        self.field(ui, doc, field, profile, monitors);
                     });
                 }
             });
@@ -440,46 +465,125 @@ impl Preferences {
         ui.add_space(16.);
     }
 
-    fn gap_rows(&mut self, ui: &mut egui::Ui, doc: &mut DocumentMut, fields: &[&Field]) {
-        for (inner, title, detail) in [
-            (true, "Inner gaps", "Between windows"),
-            (false, "Outer gaps", "At display edges"),
+    fn gap_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut DocumentMut,
+        fields: &[&Field],
+        query: &str,
+    ) {
+        let show_inner =
+            query.trim().is_empty() || fields.iter().any(|f| f.key.starts_with("gaps.inner."));
+        let show_outer =
+            query.trim().is_empty() || fields.iter().any(|f| f.key.starts_with("gaps.outer."));
+        let mut rendered = 0usize;
+        for (show, id, title, detail, keys) in [
+            (
+                show_inner,
+                "gaps.inner",
+                "Inner gaps",
+                "Between windows",
+                INNER_GAP_KEYS,
+            ),
+            (
+                show_outer,
+                "gaps.outer",
+                "Outer gaps",
+                "At display edges",
+                OUTER_GAP_KEYS,
+            ),
         ] {
-            if !inner {
+            if !show {
+                continue;
+            }
+            if rendered > 0 {
                 ui.add_space(8.);
                 divider(ui);
                 ui.add_space(8.);
             }
-            let entries: Vec<_> = fields
+            rendered += 1;
+            self.gap_row(ui, doc, id, title, detail, keys);
+        }
+    }
+
+    fn gap_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut DocumentMut,
+        id: &str,
+        title: &str,
+        detail: &str,
+        keys: &[&str],
+    ) {
+        ui.push_id(id, |ui| {
+            let paths: Vec<Vec<&str>> = keys.iter().map(|k| path(&[], k)).collect();
+            let items: Vec<Option<&Item>> = paths.iter().map(|p| get(doc, p)).collect();
+            let has_any = items.iter().any(Option::is_some);
+            let has_non_int = items.iter().flatten().any(|item| !item.is_integer());
+            let values: Vec<i64> = items
                 .iter()
-                .filter(|f| f.key.starts_with("gaps.inner.") == inner)
+                .map(|item| item.and_then(Item::as_integer).unwrap_or(0))
                 .collect();
-            let (per_line, width) = if inner {
-                (2, 250.)
-            } else if ui.available_width() < 570. {
-                (2, 222.)
-            } else {
-                (4, 444.)
-            };
-            row(ui, title, detail, width, |ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(width);
-                    for group in entries.chunks(per_line) {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            for field in group.iter().rev() {
-                                ui.push_id(field.key, |ui| {
-                                    let keys = path(&[], field.key);
-                                    if let Some(value) = self.scalar(ui, field, get(doc, &keys)) {
-                                        put(doc, &keys, value);
-                                    }
-                                    help(ui, field.title);
-                                });
+            let mixed = !has_non_int && values.windows(2).any(|w| w[0] != w[1]);
+            let mut change = None;
+            let mut reset = false;
+            let builder = egui::UiBuilder::new().sense(egui::Sense::click());
+            let response = ui
+                .scope_builder(builder, |ui| {
+                    row(ui, title, detail, 128., |ui| {
+                        if has_non_int {
+                            if ui
+                                .link("TOML")
+                                .on_hover_text("Edit per-display values")
+                                .clicked()
+                            {
+                                self.requested_page = Some("Edit TOML");
                             }
-                        });
+                            return;
+                        }
+                        let mut v = values[0];
+                        let changed = ui
+                            .scope(|ui| {
+                                ui.spacing_mut().interact_size.x = 54.0;
+                                ui.spacing_mut().text_edit_width = 54.0;
+                                ui.spacing_mut().button_padding.x = 4.0;
+                                ui.add_sized(
+                                    [54.0, 32.0],
+                                    egui::DragValue::new(&mut v).range(0..=i64::from(i32::MAX)),
+                                )
+                                .changed()
+                            })
+                            .inner;
+                        if mixed {
+                            ui.label(
+                                egui::RichText::new("mixed")
+                                    .size(12.)
+                                    .color(design::muted(ui)),
+                            )
+                            .on_hover_text(
+                                "Edges currently have different values; editing sets all edges to the same value.",
+                            );
+                        }
+                        if changed {
+                            change = Some(v);
+                        }
+                    });
+                })
+                .response;
+            if has_any {
+                response.context_menu(|ui| {
+                    if ui.button("Reset to default").clicked() {
+                        reset = true;
+                        ui.close_menu();
                     }
                 });
-            });
-        }
+            }
+            if reset {
+                reset_unified_gap(doc, keys);
+            } else if let Some(v) = change {
+                apply_unified_gap(doc, keys, v);
+            }
+        });
     }
 
     fn field(
@@ -488,9 +592,14 @@ impl Preferences {
         doc: &mut DocumentMut,
         field: &Field,
         profile: TargetProfile,
+        monitors: &[MonitorSnap],
     ) {
         if matches!(field.kind, Kind::Map) {
-            self.map(ui, doc, &[], field);
+            if field.key == "workspace-to-monitor-force-assignment" {
+                self.assignments(ui, doc, &[], field, monitors);
+            } else {
+                self.map(ui, doc, &[], field);
+            }
             return;
         }
         let keys = path(&[], field.key);
@@ -631,11 +740,15 @@ impl Preferences {
                 }
                 let mut v = current.and_then(Item::as_integer).unwrap_or(default);
                 let range = i64::from(i32::MIN)..=i64::from(i32::MAX);
-                ui.spacing_mut().interact_size.x = 54.;
-                ui.spacing_mut().button_padding.x = 4.;
-                ui.add(egui::DragValue::new(&mut v).range(range))
-                    .changed()
-                    .then(|| v.into())
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.x = 54.0;
+                    ui.spacing_mut().text_edit_width = 54.0;
+                    ui.spacing_mut().button_padding.x = 4.0;
+                    ui.add_sized([54.0, 32.0], egui::DragValue::new(&mut v).range(range))
+                        .changed()
+                        .then(|| v.into())
+                })
+                .inner
             }
             Kind::Version => {
                 let before = current.and_then(Item::as_integer).unwrap_or(1);
@@ -775,23 +888,81 @@ mod tests {
         let ctx = egui::Context::default();
         design::install(&ctx);
         let mut prefs = Preferences::default();
-        for page in [
-            "General",
-            "Layout & gaps",
-            "Workspaces",
-            "Automation",
-            "Environment",
-            "Platform",
-            "All settings",
+        let monitors = vec![MonitorSnap {
+            index: 1,
+            name: "Built-in Retina Display".into(),
+            is_primary: true,
+        }];
+        for (page, query) in [
+            ("General", ""),
+            ("Layout & gaps", ""),
+            ("Workspaces", ""),
+            ("Automation", ""),
+            ("Environment", ""),
+            ("Platform", ""),
+            ("Search", "gaps"),
         ] {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_width(650.0);
-                    prefs.ui(ui, &mut doc, &[], page, "", TargetProfile::MacOs);
+                    prefs.ui(
+                        ui,
+                        &mut doc,
+                        &[],
+                        page,
+                        query,
+                        TargetProfile::MacOs,
+                        &monitors,
+                    );
                 });
             });
         }
         assert_eq!(before, doc.to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn unified_gaps_write_all_constituent_keys_and_reset_removes_all()
+    -> Result<(), toml_edit::TomlError> {
+        let mut doc: DocumentMut = "gaps.inner.horizontal = 4\ngaps.outer.top = 8\n".parse()?;
+        apply_unified_gap(&mut doc, INNER_GAP_KEYS, 12);
+        assert_eq!(doc["gaps"]["inner"]["horizontal"].as_integer(), Some(12));
+        assert_eq!(doc["gaps"]["inner"]["vertical"].as_integer(), Some(12));
+        apply_unified_gap(&mut doc, OUTER_GAP_KEYS, 16);
+        for edge in ["left", "right", "top", "bottom"] {
+            assert_eq!(doc["gaps"]["outer"][edge].as_integer(), Some(16));
+        }
+        reset_unified_gap(&mut doc, INNER_GAP_KEYS);
+        assert!(get(&doc, &["gaps", "inner"]).is_none());
+        reset_unified_gap(&mut doc, OUTER_GAP_KEYS);
+        assert!(get(&doc, &["gaps", "outer"]).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unified_gaps_preserve_non_integer_per_monitor_values_on_render()
+    -> Result<(), toml_edit::TomlError> {
+        let mut doc: DocumentMut =
+            "gaps.outer.top = [{ monitor.main = 10 }, 4]\ngaps.outer.bottom = 4\n".parse()?;
+        let before = doc.to_string();
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut prefs = Preferences::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(650.0);
+                prefs.ui(
+                    ui,
+                    &mut doc,
+                    &[],
+                    "Layout & gaps",
+                    "",
+                    TargetProfile::MacOs,
+                    &[],
+                );
+            });
+        });
+        assert_eq!(doc.to_string(), before);
         Ok(())
     }
 }

@@ -20,6 +20,64 @@ pub fn io<T>(result: std::io::Result<T>) -> Result<T> {
     result.map_err(|e| e.to_string())
 }
 
+/// Opens `path` in the system's default text editor without blocking the caller.
+pub fn open_in_external_editor(path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = io(std::process::Command::new("/usr/bin/open")
+            .arg("-t")
+            .arg("--")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn())?;
+        let _ = std::thread::Builder::new()
+            .name("reap-external-editor".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let safe_path = fs::canonicalize(path).unwrap_or_else(|_| {
+            if path.is_relative() {
+                Path::new(".").join(path)
+            } else {
+                path.to_owned()
+            }
+        });
+        let mut child = io(std::process::Command::new("xdg-open")
+            .arg(&safe_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn())?;
+        let _ = std::thread::Builder::new()
+            .name("reap-external-editor".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let owned = path.to_owned();
+        io(std::thread::Builder::new()
+            .name("open-config-editor".into())
+            .spawn(move || {
+                aero_backend_windows::open_config_file(Some(&owned));
+            }))?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err("Opening external editor is unsupported on this platform".into())
+    }
+}
+
 fn native_destination() -> Result<PathBuf> {
     crate::config_discovery::config_home_dir()
         .map(|home| home.join(".aerogrid.toml"))

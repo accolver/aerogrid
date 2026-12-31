@@ -59,6 +59,7 @@ enum ActorMsg {
         result: Result<LoadedConfigSource, String>,
     },
     TriggerManualWatcherReload,
+    SetHotkeysSuspended(bool),
     RunAfterStartup,
     StopWithoutRestore,
     InitialSubscribe {
@@ -190,14 +191,22 @@ impl DaemonHandle {
                 || backend
                     .capabilities()
                     .contains(aero_platform::BackendCapabilities::TRAY_ICON));
-        let editor_tx = tx.downgrade();
+        let reload_tx = tx.downgrade();
+        let suspend_tx = tx.downgrade();
         let settings_editor = allow_settings
             .then(|| {
-                crate::desktop::Editor::start(move || {
-                    if let Some(sender) = editor_tx.upgrade() {
-                        let _ = sender.blocking_send(ActorMsg::TriggerManualWatcherReload);
-                    }
-                })
+                crate::desktop::Editor::start(
+                    move || {
+                        if let Some(sender) = reload_tx.upgrade() {
+                            let _ = sender.blocking_send(ActorMsg::TriggerManualWatcherReload);
+                        }
+                    },
+                    move |suspended| {
+                        if let Some(sender) = suspend_tx.upgrade() {
+                            let _ = sender.blocking_send(ActorMsg::SetHotkeysSuspended(suspended));
+                        }
+                    },
+                )
                 .map_err(|e| eprintln!("Settings unavailable: {e}"))
                 .ok()
             })
@@ -578,6 +587,10 @@ async fn run_actor_loop(
                         if can_reload_config(&brain) {
                             watcher.request_reload(ReloadSource::Manual, brain.explicit_config_path(), &plan_feedback_tx);
                         }
+                    }
+                    ActorMsg::SetHotkeysSuspended(suspended) => {
+                        brain.set_hotkeys_suspended(suspended);
+                        flush_outputs(&mut brain, &mut pending_replies, &coord_dispatcher, &plan_feedback_tx, &exec_dispatcher);
                     }
                     ActorMsg::RunAfterStartup => {
                         if brain.enqueue_after_startup_command() {

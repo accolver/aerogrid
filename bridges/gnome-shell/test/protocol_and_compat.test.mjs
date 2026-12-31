@@ -1410,13 +1410,12 @@ test('Shell groups local icons and falls back on stale IDs, with guarded editor 
     assert.deepEqual(rows[0].children[0].children.map(x => x.text || x.accessible_name),
         ['Chrome', '2', 'Sublime Text']);
     const edit = () => rows.find(item => item.label === 'Settings…');
+    assert.equal(rows.find(item => item.label === 'Open in Editor'), undefined);
     edit().activate();
-    rows.find(item => item.label === 'Open in Editor').activate();
     for (const state of [{ read_only: true }, { enabled: false }]) {
         draw(state);
         assert.equal(edit().sensitive, !state.read_only);
         edit().activate();
-        rows.find(item => item.label === 'Open in Editor').activate();
     }
     const fields = { workspace_labels: { E: 'Editors' }, workspace_window_tokens: [[0, 72, 0]] };
     draw(fields);
@@ -1456,7 +1455,6 @@ test('Shell groups local icons and falls back on stale IDs, with guarded editor 
     }
     assert.deepEqual(await drain(), [
         { type: 'TrayAction', action: 'EditConfig' },
-        { type: 'TrayAction', action: 'OpenInEditor' },
         { type: 'TrayAction', action: 'EditConfig' },
         { type: 'TrayAction', action: 'SwitchWorkspace', workspace: 'E' },
         { type: 'TrayAction', action: 'AppSettings', token: 72 },

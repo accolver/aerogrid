@@ -723,6 +723,7 @@ pub struct DaemonBrain {
 
     pub(super) active_mode: Option<String>,
     pub(super) enabled: bool,
+    pub(super) hotkeys_suspended: bool,
     pub(super) during_startup: bool,
     // Independent of the callback matcher and whether after-startup-command is configured.
     launch_placement_ready: bool,
@@ -877,6 +878,7 @@ impl DaemonBrain {
         brain
     }
 
+    #[allow(clippy::too_many_lines)]
     fn initial_state(
         cfg: BrainConfig,
         backend: Arc<dyn PlatformBackend>,
@@ -907,6 +909,7 @@ impl DaemonBrain {
             focus_fsm: FocusEchoFsm::new(),
             geometry_fsm: GeometryEchoFsm::new(),
             enabled: true,
+            hotkeys_suspended: false,
             during_startup: false,
             launch_placement_ready: false,
             observed_processes: BTreeMap::new(),
@@ -2128,6 +2131,7 @@ impl DaemonBrain {
         // Carbon and KWin presses follow queued BindingsApplied replies.
         // Never resolve a stale ordinal against the next registration.
         if self.enabled
+            && !self.hotkeys_suspended
             && !self.read_only_daemon
             && !self.shutdown_requested
             && registration == self.latest_bindings_token
@@ -2223,7 +2227,7 @@ impl DaemonBrain {
     }
 
     fn enqueue_hotkey_binding(&mut self, binding_id: u32, repeating: bool, at: SimInstant) {
-        if self.read_only_daemon {
+        if self.read_only_daemon || self.hotkeys_suspended {
             return;
         }
         let mode_name = if self.enabled {
@@ -4456,14 +4460,15 @@ impl DaemonBrain {
         }
     }
 
-    fn settings_snapshot(&self, selection: Option<u64>) -> Option<crate::desktop::Snapshot> {
-        use crate::desktop::{AppInfo, Snapshot};
+    #[must_use]
+    pub fn settings_snapshot(&self, selection: Option<u64>) -> Option<crate::desktop::Snapshot> {
+        use crate::desktop::{AppInfo, MonitorSnap, Snapshot};
         if self.read_only_daemon || self.world.is_lock_frozen() || self.is_shutdown_requested() {
             return None;
         }
         let state = self.last_tray_state.as_ref();
         let mut apps = BTreeMap::new();
-        let mut quick = None;
+        let mut focus_app = None;
         for (key, win) in self.world.windows() {
             if !win.is_alive() || win.app_id.trim().is_empty() {
                 continue;
@@ -4484,14 +4489,27 @@ impl DaemonBrain {
                     .zip(&state.workspace_window_tokens)
                     .any(|(ws, ids)| ws == name && ids.contains(&win.id.0));
                 if in_menu {
-                    quick = Some(win.app_id.clone());
+                    focus_app = Some(win.app_id.clone());
                 }
             }
             apps.entry(&win.app_id).or_insert(&win.app_name);
         }
-        if selection.is_some() && quick.is_none() {
+        if selection.is_some() && focus_app.is_none() {
             return None;
         }
+        let monitors = self
+            .world
+            .monitor_order()
+            .iter()
+            .map(|&mk| &self.world.monitors()[mk])
+            .filter(|mon| !mon.is_virtual_fallback)
+            .enumerate()
+            .map(|(idx, mon)| MonitorSnap {
+                index: idx + 1,
+                name: mon.info.name.clone(),
+                is_primary: mon.info.is_primary,
+            })
+            .collect();
         Some(Snapshot {
             profile: self.profile,
             path: self.config_path.clone(),
@@ -4507,6 +4525,7 @@ impl DaemonBrain {
                 },
                 |menu| menu.workspaces.clone(),
             ),
+            monitors,
             apps: apps
                 .into_iter()
                 .map(|(id, name)| AppInfo {
@@ -4514,8 +4533,51 @@ impl DaemonBrain {
                     name: name.clone(),
                 })
                 .collect(),
-            quick,
+            focus_app,
         })
+    }
+
+    pub fn set_hotkeys_suspended(&mut self, suspended: bool) {
+        if self.hotkeys_suspended == suspended {
+            return;
+        }
+        self.hotkeys_suspended = suspended;
+        if self.read_only_daemon || self.shutdown_requested {
+            return;
+        }
+        if suspended {
+            let tok = self.alloc_cmd_token();
+            self.latest_bindings_token = Some(tok);
+            self.pending_bg_rpc_tokens.insert(
+                tok,
+                BgRpcKind::SetBindings {
+                    mode: String::new(),
+                    fallback_to_main: false,
+                },
+            );
+            self.backend.set_active_bindings_async(
+                tok,
+                "",
+                Arc::new(aero_platform::CompiledKeymap::default()),
+            );
+        } else if self.enabled {
+            if let Some(mode) = self.active_mode.clone() {
+                self.reassert_bindings(&mode);
+            }
+        } else {
+            let (disabled_mode, disabled_keymap) = self.disabled_resume_keymap();
+            let tok = self.alloc_cmd_token();
+            self.latest_bindings_token = Some(tok);
+            self.pending_bg_rpc_tokens.insert(
+                tok,
+                BgRpcKind::SetBindings {
+                    mode: disabled_mode.clone(),
+                    fallback_to_main: false,
+                },
+            );
+            self.backend
+                .set_active_bindings_async(tok, &disabled_mode, disabled_keymap);
+        }
     }
 
     fn handle_tray_action(&mut self, action: TrayAction) {
@@ -4536,7 +4598,6 @@ impl DaemonBrain {
                     editor.show(snapshot);
                 }
             }
-            TrayAction::OpenInEditor => {}
             TrayAction::ReloadConfig => {
                 if self.enabled && !self.read_only_daemon {
                     self.enqueue_internal_cmd(CmdArgs::ReloadConfig {
@@ -4695,6 +4756,9 @@ impl DaemonBrain {
     }
 
     fn reassert_bindings(&mut self, mode: &str) {
+        if self.hotkeys_suspended {
+            return;
+        }
         let keymap = self
             .config
             .keymaps
@@ -4768,17 +4832,20 @@ impl DaemonBrain {
             self.abort_active_user_drag();
             self.set_enabled(false);
             self.active_mode = None;
-            let (disabled_mode, disabled_keymap) = self.disabled_resume_keymap();
-            let tok = self.alloc_cmd_token();
-            self.pending_bg_rpc_tokens.insert(
-                tok,
-                BgRpcKind::SetBindings {
-                    mode: disabled_mode.clone(),
-                    fallback_to_main: false,
-                },
-            );
-            self.backend
-                .set_active_bindings_async(tok, &disabled_mode, disabled_keymap);
+            if !self.hotkeys_suspended {
+                let (disabled_mode, disabled_keymap) = self.disabled_resume_keymap();
+                let tok = self.alloc_cmd_token();
+                self.latest_bindings_token = Some(tok);
+                self.pending_bg_rpc_tokens.insert(
+                    tok,
+                    BgRpcKind::SetBindings {
+                        mode: disabled_mode.clone(),
+                        fallback_to_main: false,
+                    },
+                );
+                self.backend
+                    .set_active_bindings_async(tok, &disabled_mode, disabled_keymap);
+            }
             // Supersede the tentative grab before cancellation so restoring it
             // cannot consume the last available ungrab slot.
             if self.profile == TargetProfile::LinuxGnome {

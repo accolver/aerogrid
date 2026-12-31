@@ -66,7 +66,7 @@ catalog! {
             "persistent-workspaces" => ("Keep these workspaces available", "These workspaces exist even when empty.", Persistent),
         }
         "Display assignments" => {
-            "workspace-to-monitor-force-assignment" => ("Pin workspaces to displays", "Use main, secondary, a display number or a name pattern.", Map),
+            "workspace-to-monitor-force-assignment" => ("Pin workspaces to displays", "Assign workspaces to connected displays, main, or secondary.", Map),
         }
     }
     "App rules" => {
@@ -115,13 +115,6 @@ catalog! {
         "Linux" => {
             "key-mapping.use-physical-preset" => ("Use physical key positions", "Match physical keys instead of keyboard symbols.", Toggle(false)),
             "modal-overlay" => ("Show the modal overlay", "KDE Plasma only.", Toggle(true)),
-        }
-    }
-    "All settings" => {
-        "Legacy options" => {
-            "after-login-command" => ("After login", "Deprecated. Only [] is accepted. Use after-startup-command.", Link("Edit TOML")),
-            "non-empty-workspaces-root-containers-layout-on-startup" => ("Startup layout", "Only the legacy value smart is accepted.", Link("Edit TOML")),
-            "indent-for-nested-containers-with-the-same-orientation" => ("Nested container indentation", "Removed. Delete this key from the file.", Link("Edit TOML")),
         }
     }
 }

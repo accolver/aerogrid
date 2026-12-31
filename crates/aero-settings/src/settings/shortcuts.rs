@@ -77,6 +77,23 @@ pub(super) fn workspace_shortcut(doc: &DocumentMut, scope: &[&str], workspace: &
 }
 
 impl Shortcuts {
+    pub(super) fn is_recording(&self) -> bool {
+        self.editor.as_ref().is_some_and(Editor::is_recording)
+    }
+
+    pub(super) fn stop_recording(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            editor.stop_recording();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_recording_for_test(&mut self) {
+        let mut ed = Editor::new(None);
+        ed.start_recording_for_test();
+        self.editor = Some(ed);
+    }
+
     pub(super) fn ui(
         &mut self,
         ui: &mut egui::Ui,

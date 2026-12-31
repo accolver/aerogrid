@@ -1663,11 +1663,13 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
             ));
         }
         if allowed {
-            for expected in [TrayAction::OpenInEditor, TrayAction::AppSettings(93)] {
-                assert!(
-                    matches!(next().await,PlatformEvent::TrayAction{action,..} if action==expected)
-                );
-            }
+            assert!(matches!(
+                next().await,
+                PlatformEvent::TrayAction {
+                    action: TrayAction::AppSettings(93),
+                    ..
+                }
+            ));
         }
         assert!(matches!(
             next().await,
@@ -3071,7 +3073,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     };
     let root = children(root_node);
     let prop = |node: &DbusMenuNode, key: &str| <&str>::try_from(&node.1[key]).unwrap().to_owned();
-    assert_eq!(root.len(), 16);
+    assert_eq!(root.len(), 15);
     assert_eq!(prop(&root[5], "label"), "2    Kate ×2, Not a theme key ×1");
     assert_eq!(prop(&root[5], "icon-name"), "org.kde.kate");
     assert_eq!(i32::try_from(&root[5].1["toggle-state"]).unwrap(), 1);
@@ -3079,7 +3081,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     let apps = children(root[6].clone());
     assert_eq!(
         prop(&apps[0], "label"),
-        "Kate ×2 · Always float · Open on [1] Music"
+        "Kate ×2 · Start floating · Open on [1] Music"
     );
     assert!(bool::try_from(&apps[0].1["enabled"]).unwrap());
     assert_eq!(prop(&apps[0], "icon-name"), "org.kde.kate");
@@ -3102,7 +3104,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
         .unwrap();
     assert!(children(shallow).iter().all(|entry| entry.2.is_empty()));
     assert_eq!(prop(&root[10], "label"), "Settings…");
-    assert_eq!(prop(&root[11], "label"), "Open in Editor");
+    assert_eq!(prop(&root[11], "label"), "Reload Config");
 
     // `GetGroupProperties` MUST return real item properties (`R1-M6`)!
     let group_props: Vec<(i32, std::collections::HashMap<String, zbus::OwnedVariant>)> = menu_proxy
@@ -3157,7 +3159,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     denied(menu_proxy.call("Event", &click).await);
     panel.request_name(role).await.unwrap();
     denied(sni_proxy.call("Activate", &(0i32, 0i32)).await);
-    for id in [1, 2, 3, 4, 5, 14, 15, 100, apps[0].0] {
+    for id in [1, 2, 3, 4, 5, 14, 100, apps[0].0] {
         denied(
             menu_proxy
                 .call("Event", &(id, "clicked", Value::from(""), 0u32))
@@ -3193,7 +3195,6 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
             .unwrap();
     };
     send_click(14).await;
-    send_click(15).await;
     send_click(apps[0].0).await;
     send_click(apps[1].0).await;
     let app_rows = async || {
@@ -3237,7 +3238,6 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     send_click(1).await;
     send_click(3).await;
     send_click(14).await;
-    send_click(15).await;
     assert_eq!(
         actions.lock().unwrap().as_slice(),
         &[
@@ -3246,7 +3246,6 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
             TrayAction::SwitchWorkspace("1".to_owned()),
             TrayAction::ExitModeToMain,
             TrayAction::EditConfig,
-            TrayAction::OpenInEditor,
             TrayAction::AppSettings(77),
             TrayAction::AppSettings(88),
             TrayAction::AppSettings(119),

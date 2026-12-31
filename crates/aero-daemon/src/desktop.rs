@@ -17,6 +17,13 @@ pub struct AppInfo {
     pub name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorSnap {
+    pub index: usize,
+    pub name: String,
+    pub is_primary: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub profile: TargetProfile,
@@ -24,8 +31,11 @@ pub struct Snapshot {
     pub explicit: bool,
     pub native_tabs: bool,
     pub workspaces: Vec<String>,
+    #[serde(default)]
+    pub monitors: Vec<MonitorSnap>,
     pub apps: Vec<AppInfo>,
-    pub quick: Option<String>,
+    #[serde(default, alias = "quick")]
+    pub focus_app: Option<String>,
 }
 
 pub(crate) struct Editor {
@@ -65,7 +75,10 @@ impl Editor {
         let _ = self.accepted.try_send(hash);
     }
 
-    pub fn start(reload: impl Fn() + Send + 'static) -> io::Result<Self> {
+    pub fn start(
+        reload: impl Fn() + Send + 'static,
+        suspend_hotkeys: impl Fn(bool) + Send + 'static,
+    ) -> io::Result<Self> {
         let (open, requests) = mpsc::sync_channel(4);
         let (accepted, hashes) = mpsc::sync_channel(8);
         let pid = Arc::new(AtomicU32::new(0));
@@ -74,7 +87,14 @@ impl Editor {
             .name("settings-host".into())
             .spawn(move || {
                 while let Ok(snapshot) = requests.recv() {
-                    if let Err(err) = session(&snapshot, &requests, &hashes, &child_pid, &reload) {
+                    if let Err(err) = session(
+                        &snapshot,
+                        &requests,
+                        &hashes,
+                        &child_pid,
+                        &reload,
+                        &suspend_hotkeys,
+                    ) {
                         eprintln!("Could not open AeroGrid Settings: {err}");
                     }
                     child_pid.store(0, Ordering::Release);
@@ -124,12 +144,36 @@ pub fn run_settings(
     command.status()
 }
 
+struct RecordingGuard<'a, F: Fn(bool)> {
+    recording: bool,
+    suspend_hotkeys: &'a F,
+}
+
+impl<F: Fn(bool)> RecordingGuard<'_, F> {
+    fn set(&mut self, next: bool) {
+        if self.recording != next {
+            self.recording = next;
+            (self.suspend_hotkeys)(next);
+        }
+    }
+}
+
+impl<F: Fn(bool)> Drop for RecordingGuard<'_, F> {
+    fn drop(&mut self) {
+        if self.recording {
+            self.recording = false;
+            (self.suspend_hotkeys)(false);
+        }
+    }
+}
+
 fn session(
     initial: &Snapshot,
     requests: &Receiver<Snapshot>,
     hashes: &Receiver<[u8; 32]>,
     pid: &AtomicU32,
     reload: &impl Fn(),
+    suspend_hotkeys: &impl Fn(bool),
 ) -> io::Result<()> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("aerogrid-settings-");
@@ -173,7 +217,12 @@ fn session(
         child
     };
     let mut requested = false;
+    let mut recording_guard = RecordingGuard {
+        recording: false,
+        suspend_hotkeys,
+    };
     loop {
+        recording_guard.set(dir.join("recording").is_file());
         // Check saves before exit: closing immediately after Save must still reload.
         if fs::remove_file(dir.join("reload")).is_ok() {
             requested = true;
@@ -194,7 +243,7 @@ fn session(
             }
             return Ok(());
         }
-        match requests.recv_timeout(Duration::from_millis(100)) {
+        match requests.recv_timeout(Duration::from_millis(50)) {
             Ok(next) => {
                 if let Err(e) = publish(dir, &next) {
                     eprintln!("Could not activate AeroGrid Settings: {e}");

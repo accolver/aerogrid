@@ -20,7 +20,7 @@ alt-h = [] # unrelated
     let view = Model::load(&doc, &[], TargetProfile::MacOs);
     let row = view.rows("main").first().ok_or("missing host shortcut")?;
     view.edit_bindings(&mut doc, "main", |draft| {
-        change(draft, &[], "main", Some(row), None, false)
+        change(draft, &[], "main", Some(row), None, false, None)
     })?;
     super::super::shared::reconcile(&before, &mut doc);
     assert!(!doc.contains_key("mode"));
@@ -181,6 +181,7 @@ unbind = ['alt-z']
         Some(row),
         Some(("alt-g", row.value.clone())),
         false,
+        None,
     )?;
     assert_eq!(workspace_shortcut(&doc, GNOME, "W"), "Alt+G");
     assert_eq!(
@@ -221,6 +222,7 @@ alt-h = 'focus right'
         Some(&view.rows("main")[0]),
         None,
         false,
+        None,
     )?;
     let parsed = parse_config_str(&doc.to_string(), &ParseOptions::default());
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
@@ -258,6 +260,7 @@ fn service_rename_retains_array_and_comments_and_add_is_scoped()
         Some(row),
         Some(("ctrl-r", row.value.clone())),
         false,
+        None,
     )?;
     assert!(
         doc.to_string()
@@ -270,6 +273,7 @@ fn service_rename_retains_array_and_comments_and_add_is_scoped()
         None,
         Some(("h", Value::from("resize smart -20"))),
         false,
+        None,
     )?;
     let parsed = parse_config_str(&doc.to_string(), &ParseOptions::default());
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);

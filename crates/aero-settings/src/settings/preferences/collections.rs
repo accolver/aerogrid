@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use aero_cli_args::{CmdArgs, ParsedCmd, WorkspaceTarget, parse_shell_commands};
+use aero_cli_args::{
+    CmdArgs, LogicalWorkspaceName, ParsedCmd, WorkspaceTarget, parse_shell_commands,
+};
+use aero_daemon::desktop::MonitorSnap;
 use eframe::egui;
 use toml_edit::{Array, DocumentMut, Item, Value};
 
@@ -12,6 +15,92 @@ use super::{
 
 const LABELS: &str = "workspace-labels";
 const ASSIGNMENTS: &str = "workspace-to-monitor-force-assignment";
+
+pub(super) fn escape_regex_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(super) fn monitor_pattern(name: &str) -> String {
+    format!("^{}$", escape_regex_literal(name))
+}
+
+pub(super) fn monitor_option_label(mon: &MonitorSnap) -> String {
+    if mon.is_primary {
+        format!("{} · {} (main)", mon.index, mon.name)
+    } else {
+        format!("{} · {}", mon.index, mon.name)
+    }
+}
+
+pub(super) fn display_label_for_value(value: &str, monitors: &[MonitorSnap]) -> String {
+    if value == "main" {
+        return "Main display".into();
+    }
+    if value == "secondary" {
+        return "Secondary display".into();
+    }
+    if let Some(mon) = monitors.iter().find(|m| {
+        m.name == value || monitor_pattern(&m.name) == value || m.index.to_string() == value
+    }) {
+        return monitor_option_label(mon);
+    }
+    if monitors.is_empty() {
+        value.to_owned()
+    } else if value.starts_with('^') && value.ends_with('$') {
+        format!("{value} (not connected)")
+    } else {
+        format!("{value} (custom)")
+    }
+}
+
+fn display_picker(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    selected: &mut String,
+    monitors: &[MonitorSnap],
+) -> bool {
+    let before = selected.clone();
+    let label = if selected.is_empty() {
+        "Choose display…".into()
+    } else {
+        display_label_for_value(selected, monitors)
+    };
+    egui::ComboBox::from_id_salt(id_salt)
+        .width(width)
+        .selected_text(&label)
+        .truncate()
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selected, "main".into(), "Main display");
+            ui.selectable_value(selected, "secondary".into(), "Secondary display");
+            if !monitors.is_empty() {
+                ui.separator();
+                for mon in monitors {
+                    let pattern = monitor_pattern(&mon.name);
+                    let is_current = *selected == pattern
+                        || *selected == mon.name
+                        || *selected == mon.index.to_string();
+                    if ui
+                        .selectable_label(is_current, monitor_option_label(mon))
+                        .clicked()
+                    {
+                        *selected = pattern;
+                    }
+                }
+            }
+        });
+    *selected != before
+}
 
 fn entries(doc: &DocumentMut, scope: &[&str], key: &str) -> BTreeMap<String, Value> {
     let mut result = BTreeMap::new();
@@ -516,6 +605,104 @@ impl Preferences {
         Some(list.into())
     }
 
+    pub(super) fn assignments(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut DocumentMut,
+        scope: &[&str],
+        field: &Field,
+        monitors: &[MonitorSnap],
+    ) {
+        let keys = path(scope, field.key);
+        let values = entries(doc, scope, field.key);
+        description(ui, field.title, field.help);
+        ui.add_space(5.);
+        for (name, value) in &values {
+            let mut entry = keys.clone();
+            entry.push(name);
+            ui.push_id(name, |ui| {
+                ui.horizontal(|ui| {
+                    let width = ui.available_width();
+                    ui.add_sized([width * 0.26, 28.0], egui::Label::new(name).truncate())
+                        .on_hover_text(name);
+                    let scalar_text = value
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| value.as_integer().map(|n| n.to_string()));
+                    if let Some(mut selected) = scalar_text {
+                        if display_picker(
+                            ui,
+                            ("assign", name),
+                            width * 0.52,
+                            &mut selected,
+                            monitors,
+                        ) {
+                            put(doc, &entry, selected.into());
+                        }
+                    } else {
+                        ui.add(egui::Label::new(value.to_string()).truncate());
+                        self.raw(ui);
+                    }
+                    if ui.button("Remove").clicked() {
+                        remove(doc.as_item_mut(), &entry);
+                    }
+                });
+            });
+        }
+        let mut ws_error: Option<String> = None;
+        let add_clicked = ui
+            .horizontal(|ui| {
+                let w = (ui.available_width() - 98.0).max(140.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_assignment.0)
+                        .hint_text("Workspace ID")
+                        .desired_width(w * 0.35),
+                );
+                display_picker(
+                    ui,
+                    "new-assignment-display",
+                    w * 0.65,
+                    &mut self.new_assignment.1,
+                    monitors,
+                );
+                let ws_trimmed = self.new_assignment.0.trim();
+                let duplicate = values.contains_key(ws_trimmed);
+                let ws_ok = if ws_trimmed.is_empty() {
+                    false
+                } else {
+                    match LogicalWorkspaceName::parse(ws_trimmed) {
+                        Ok(_) => true,
+                        Err(err) => {
+                            ws_error = Some(err.to_string());
+                            false
+                        }
+                    }
+                };
+                let valid = ws_ok && !duplicate && !self.new_assignment.1.is_empty();
+                let hint = if duplicate {
+                    "Already listed above"
+                } else if ws_error.is_some() {
+                    "Enter a valid workspace ID"
+                } else {
+                    "Enter a workspace ID and choose a display"
+                };
+                ui.add_enabled(valid, egui::Button::new("Add"))
+                    .on_disabled_hover_text(hint)
+                    .clicked()
+            })
+            .inner;
+        if let Some(err) = ws_error {
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        }
+        if add_clicked {
+            let mut entry = keys;
+            let ws = self.new_assignment.0.trim().to_owned();
+            entry.push(&ws);
+            put(doc, &entry, self.new_assignment.1.clone().into());
+            self.new_assignment = Default::default();
+        }
+    }
+
     pub(super) fn map(
         &mut self,
         ui: &mut egui::Ui,
@@ -523,7 +710,6 @@ impl Preferences {
         scope: &[&str],
         field: &Field,
     ) {
-        let assignments = field.key == ASSIGNMENTS;
         let keys = path(scope, field.key);
         let values = entries(doc, scope, field.key);
         description(ui, field.title, field.help);
@@ -555,16 +741,83 @@ impl Preferences {
                 });
             });
         }
-        let (draft, hints) = if assignments {
-            (&mut self.new_assignment, ("Workspace ID", "Display"))
-        } else {
-            (&mut self.new_variable, ("Variable", "Value"))
-        };
+        let draft = &mut self.new_variable;
+        let hints = ("Variable", "Value");
         if entry_row(ui, draft, hints, &values) {
             let mut entry = keys;
             entry.push(&draft.0);
             put(doc, &entry, draft.1.clone().into());
             *draft = Default::default();
         }
+    }
+}
+
+#[cfg(test)]
+mod assignment_tests {
+    use super::*;
+    use aero_config::{ParseOptions, parse_config_str};
+
+    #[test]
+    fn escape_regex_literal_escapes_special_monitor_names_and_validates_in_config() {
+        let name = "LG UltraFine (5K) [DP-1] + 27.0*?$^|";
+        let pattern = monitor_pattern(name);
+        assert_eq!(
+            pattern,
+            r"^LG UltraFine \(5K\) \[DP-1\] \+ 27\.0\*\?\$\^\|$"
+        );
+        let toml = format!(
+            "config-version = 2\n[workspace-to-monitor-force-assignment]\n1 = '{pattern}'\n"
+        );
+        let parsed = parse_config_str(&toml, &ParseOptions::default());
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    }
+
+    #[test]
+    fn display_label_matches_raw_name_escaped_pattern_index_and_specials() {
+        let monitors = vec![
+            MonitorSnap {
+                index: 1,
+                name: "Built-in Retina Display".into(),
+                is_primary: true,
+            },
+            MonitorSnap {
+                index: 2,
+                name: "Dell U2723QE (DP-1)".into(),
+                is_primary: false,
+            },
+        ];
+        assert_eq!(display_label_for_value("main", &monitors), "Main display");
+        assert_eq!(
+            display_label_for_value("secondary", &monitors),
+            "Secondary display"
+        );
+        assert_eq!(
+            display_label_for_value("Built-in Retina Display", &monitors),
+            "1 · Built-in Retina Display (main)"
+        );
+        assert_eq!(
+            display_label_for_value(&monitor_pattern("Dell U2723QE (DP-1)"), &monitors),
+            "2 · Dell U2723QE (DP-1)"
+        );
+        assert_eq!(
+            display_label_for_value("2", &monitors),
+            "2 · Dell U2723QE (DP-1)"
+        );
+        assert_eq!(
+            display_label_for_value("^Old Monitor$", &monitors),
+            "^Old Monitor$ (not connected)"
+        );
+        assert_eq!(
+            display_label_for_value("dell|lg", &monitors),
+            "dell|lg (custom)"
+        );
+    }
+
+    #[test]
+    fn workspace_id_validation_rejects_reserved_and_blank_names() {
+        assert!(LogicalWorkspaceName::parse("1").is_ok());
+        assert!(LogicalWorkspaceName::parse("M").is_ok());
+        assert!(LogicalWorkspaceName::parse("").is_err());
+        assert!(LogicalWorkspaceName::parse("focused").is_err());
     }
 }

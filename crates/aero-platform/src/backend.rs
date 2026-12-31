@@ -270,8 +270,6 @@ pub enum TrayAction {
     /// Open an editor only. The daemon resolves this token against live windows.
     #[serde(skip)]
     AppSettings(u64),
-    #[serde(skip)]
-    OpenInEditor,
     /// Switch to the selected workspace name.
     SwitchWorkspace(String),
     /// Trigger Brain-owned non-blocking recovery/unhide (`enable off` / refresh).

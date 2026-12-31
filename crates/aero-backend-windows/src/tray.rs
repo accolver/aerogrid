@@ -350,7 +350,7 @@ fn app_preferences(state: &TrayMenuState, app: &TrayApp) -> TrayMenuItem {
         label,
         enabled: true,
         items: vec![
-            preference("Always float…", app.floating),
+            preference("Start floating…", app.floating),
             preference(&format!("Open on {destination}…"), app.workspace.is_some()),
         ],
     }
@@ -487,12 +487,6 @@ pub fn build_tray_menu_model(state: &TrayMenuState) -> TrayMenuModel {
         enabled: interactive,
         checked: false,
         action: Some(TrayAction::ReloadConfig),
-    });
-    items.push(TrayMenuItem::Item {
-        label: "Open Config".to_owned(),
-        enabled: !state.read_only,
-        checked: false,
-        action: Some(TrayAction::OpenInEditor),
     });
     items.push(TrayMenuItem::Item {
         label: "Recover Windows".to_owned(),
@@ -1149,9 +1143,12 @@ mod tests {
     }
 
     #[test]
-    fn open_config_uses_native_editor_after_reload() {
+    fn recover_windows_follows_reload_without_open_config() {
         let model = build_tray_menu_model(&sample_state());
-        // "Open Config" sits immediately after "Reload Config" and is enabled in normal mode.
+        assert!(!model.items.iter().any(|item| matches!(
+            item,
+            TrayMenuItem::Item { label, .. } if label == "Open Config"
+        )));
         let reload_idx = model.items.iter().position(|item| {
             matches!(
                 item,
@@ -1165,10 +1162,10 @@ mod tests {
         assert_eq!(
             reload_idx.and_then(|i| model.items.get(i + 1)),
             Some(&TrayMenuItem::Item {
-                label: "Open Config".to_owned(),
+                label: "Recover Windows".to_owned(),
                 enabled: true,
                 checked: false,
-                action: Some(TrayAction::OpenInEditor),
+                action: Some(TrayAction::RecoverWindows),
             })
         );
     }
@@ -1192,9 +1189,9 @@ mod tests {
             TrayMenuItem::Item {
                 label,
                 enabled: false,
-                action: Some(TrayAction::OpenInEditor),
+                action: Some(TrayAction::EditConfig),
                 ..
-            } if label == "Open Config"
+            } if label == "Settings…"
         )));
         assert!(ro_model.items.iter().any(|item| matches!(
             item,
@@ -1215,10 +1212,6 @@ mod tests {
             state.enabled = false;
             state.read_only = read_only;
             let model = build_tray_menu_model(&state);
-            assert!(model.items.iter().any(|item| matches!(item,
-                TrayMenuItem::Item { label, enabled, action: Some(TrayAction::OpenInEditor), .. }
-                if label == "Open Config" && *enabled != read_only
-            )));
             assert!(model.items.iter().any(|item| matches!(item,
                 TrayMenuItem::Item { label, enabled, action: Some(TrayAction::EditConfig), .. }
                 if label == "Settings…" && *enabled != read_only
@@ -1249,7 +1242,8 @@ mod tests {
                     panic!("expected Slack preferences");
                 };
                 assert_eq!(items.len(), 2);
-                for (item, title) in items.iter().zip(["Always float…", "Open on [2] R&&D…"]) {
+                for (item, title) in items.iter().zip(["Start floating…", "Open on [2] R&&D…"])
+                {
                     assert!(matches!(item, TrayMenuItem::Item {
                         label, enabled: true, checked: true, action: Some(TrayAction::AppSettings(u64::MAX))
                     } if label == title));

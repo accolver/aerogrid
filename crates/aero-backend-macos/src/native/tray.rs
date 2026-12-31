@@ -191,7 +191,6 @@ struct TrayTargetIvars {
     secure_input_culprit: RefCell<Option<String>>,
     menu_is_open: Arc<AtomicBool>,
     tcc_modal_open: Arc<AtomicBool>,
-    editing: Arc<AtomicBool>,
     on_action: TrayActionSinkFn,
     on_tcc_reset_shutdown: RequestTccResetShutdownFn,
 }
@@ -263,12 +262,6 @@ define_class!(
                     (self.ivars().on_action)(action);
                 }
             }));
-        }
-
-        // SAFETY: Same main-thread target lifetime, with panic containment.
-        #[unsafe(method(onExternalEditor:))]
-        fn external(&self, _sender: Option<&AnyObject>) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.launch_external_editor()));
         }
 
         // SAFETY: `NSMenuItem` target-action ObjC selector on Main Thread; wrapped in `catch_unwind`.
@@ -363,56 +356,11 @@ impl TrayMenuTarget {
             secure_input_culprit: RefCell::new(None),
             menu_is_open,
             tcc_modal_open: Arc::new(AtomicBool::new(false)),
-            editing: Arc::new(AtomicBool::new(false)),
             on_action,
             on_tcc_reset_shutdown,
         });
         // SAFETY: Initializes `NSObject` superclass on the Main Thread (`mtm`).
         unsafe { objc2::msg_send![super(this), init] }
-    }
-
-    fn launch_external_editor(&self) {
-        let ivars = self.ivars();
-        let state = ivars.state.borrow();
-        if !state.enabled || state.read_only || ivars.editing.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let details = state.mac.clone();
-        drop(state);
-        let done = Arc::clone(&ivars.editing);
-        let sink = Arc::clone(&ivars.on_action);
-        let worker = std::thread::Builder::new()
-            .name("config-editor".into())
-            .spawn(move || {
-                let result = std::env::current_exe().and_then(|exe| {
-                    let mut cmd = Command::new(exe);
-                    cmd.arg("--mac-config-editor")
-                        .arg("external")
-                        .arg(if details.explicit {
-                            "explicit"
-                        } else {
-                            "discover"
-                        })
-                        .arg(if details.native_tabs {
-                            "tabs"
-                        } else {
-                            "normal"
-                        })
-                        .arg(details.config_path.unwrap_or_default())
-                        .stdin(std::process::Stdio::null());
-                    tray_status(&cmd)
-                });
-                done.store(false, Ordering::Release);
-                match result {
-                    Ok(status) if status.success() => sink(TrayAction::ReloadConfig),
-                    Ok(status) if status.code() == Some(1) => (),
-                    other => eprintln!("Config editor exited unexpectedly: {other:?}"),
-                }
-            });
-        if let Err(err) = worker {
-            ivars.editing.store(false, Ordering::Release);
-            eprintln!("Could not launch config editor: {err}");
-        }
     }
 
     fn add_action_item(
@@ -584,26 +532,17 @@ impl TrayMenuTarget {
                 represented: None,
             },
         );
-        for (title, action, enabled) in [
-            ("Settings…", sel!(onEditConfig:), !state.read_only),
-            (
-                "Open in Editor",
-                sel!(onExternalEditor:),
-                interactive && !self.ivars().editing.load(Ordering::Acquire),
-            ),
-        ] {
-            self.add_action_item(
-                mtm,
-                menu,
-                MenuItemSpec {
-                    title,
-                    action,
-                    enabled,
-                    checked: false,
-                    represented: None,
-                },
-            );
-        }
+        self.add_action_item(
+            mtm,
+            menu,
+            MenuItemSpec {
+                title: "Settings…",
+                action: sel!(onEditConfig:),
+                enabled: !state.read_only,
+                checked: false,
+                represented: None,
+            },
+        );
         self.add_action_item(
             mtm,
             menu,

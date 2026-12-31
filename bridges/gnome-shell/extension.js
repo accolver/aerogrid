@@ -501,15 +501,13 @@ export default class AeroGridGnomeBridge extends Extension {
         this._indicator.menu.addMenuItem(toggleItem);
 
         if (state.config_editor === true) {
-            for (const [label, action] of [['Settings…', 'EditConfig'], ['Open in Editor', 'OpenInEditor']]) {
-                const item = new PopupMenu.PopupMenuItem(label);
-                const allowed = action === 'EditConfig' ? !state.read_only : interactive;
-                item.setSensitive(allowed);
-                item.connect('activate', () => {
-                    if (allowed) this._send({ type: 'TrayAction', action });
-                });
-                this._indicator.menu.addMenuItem(item);
-            }
+            const settingsItem = new PopupMenu.PopupMenuItem('Settings…');
+            const allowed = !state.read_only;
+            settingsItem.setSensitive(allowed);
+            settingsItem.connect('activate', () => {
+                if (allowed) this._send({ type: 'TrayAction', action: 'EditConfig' });
+            });
+            this._indicator.menu.addMenuItem(settingsItem);
         }
         const reloadItem = new PopupMenu.PopupMenuItem('Reload Config');
         reloadItem.setSensitive(interactive);

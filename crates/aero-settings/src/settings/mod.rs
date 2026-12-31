@@ -25,9 +25,11 @@ const PAGES: &[&str] = &[
     "Shortcuts",
     "Automation",
     "Environment",
-    "All settings",
     "Edit TOML",
 ];
+
+const AUTOSAVE_GUI_DEBOUNCE: Duration = Duration::from_millis(350);
+const AUTOSAVE_RAW_DEBOUNCE: Duration = Duration::from_millis(800);
 
 fn profile() -> TargetProfile {
     if cfg!(windows) {
@@ -86,27 +88,6 @@ fn read_selection(dir: &Path) -> Result<Snapshot> {
     serde_json::from_slice(&request).map_err(|e| e.to_string())
 }
 
-fn size(quick: bool) -> egui::Vec2 {
-    if quick {
-        vec2(370., 300.)
-    } else {
-        vec2(955., 706.)
-    }
-}
-fn minimum(quick: bool) -> egui::Vec2 {
-    if quick {
-        vec2(320., 240.)
-    } else {
-        vec2(780., 510.)
-    }
-}
-fn title(quick: bool) -> &'static str {
-    if quick {
-        "AeroGrid · App preferences"
-    } else {
-        "AeroGrid Settings"
-    }
-}
 fn activate_running_daemon() -> Result<bool> {
     use aero_ipc::client::{IpcClient, IpcClientConfig, IpcClientError};
     #[cfg(unix)]
@@ -172,20 +153,30 @@ fn run(dir: Option<PathBuf>, explicit: Option<&Path>) -> Result<()> {
             native_tabs: false,
             apps: Vec::new(),
             workspaces: Vec::new(),
-            quick: None,
+            monitors: Vec::new(),
+            focus_app: None,
         }
     };
-    let quick = snapshot.quick.is_some();
-    let options = eframe::NativeOptions {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("org.aerogrid.Settings")
-            .with_inner_size(size(quick))
-            .with_min_inner_size(minimum(quick))
+            .with_inner_size(vec2(955., 706.))
+            .with_min_inner_size(vec2(780., 510.))
             .with_active(true),
         ..Default::default()
     };
+    #[cfg(target_os = "macos")]
+    {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+            builder
+                .with_activation_policy(ActivationPolicy::Regular)
+                .with_activate_ignoring_other_apps(true);
+        }));
+    }
     eframe::run_native(
-        title(quick),
+        "AeroGrid Settings",
         options,
         Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
@@ -224,6 +215,20 @@ fn validate(raw: &str, snapshot: &Snapshot) -> Result<aero_config::ParseConfigRe
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfirmModal {
+    Close,
+    Copy,
+}
+
+#[derive(Default)]
+struct AutosaveState {
+    last_seen_text: String,
+    deadline: Option<Instant>,
+    last_failed_text: Option<String>,
+    legacy_prompted: bool,
+}
+
 struct Settings {
     snapshot: Snapshot,
     session: Option<PathBuf>,
@@ -240,9 +245,21 @@ struct Settings {
     error: Option<String>,
     pending: Option<([u8; 32], Instant)>,
     poll: Instant,
-    confirm_close: bool,
-    confirm_copy: bool,
+    external_poll: Instant,
+    autosave: AutosaveState,
+    recording_active: bool,
+    confirm: Option<ConfirmModal>,
     closing: bool,
+}
+
+impl Drop for Settings {
+    fn drop(&mut self) {
+        if self.recording_active
+            && let Some(dir) = &self.session
+        {
+            let _ = fs::remove_file(dir.join("recording"));
+        }
+    }
 }
 
 impl Settings {
@@ -279,12 +296,17 @@ impl Settings {
                 }
             }
         }
+        let mut rules = rules::Rules::default();
         let page = if raw.is_some() {
-            snapshot.quick = None;
             "Edit TOML"
+        } else if let Some(app_id) = snapshot.focus_app.clone() {
+            rules.focus(app_id);
+            "App rules"
         } else {
             "General"
         };
+        let last_seen_text = raw.clone().unwrap_or_else(|| doc.to_string());
+        let now = Instant::now();
         Ok(Self {
             snapshot,
             session,
@@ -295,16 +317,25 @@ impl Settings {
             page,
             search: String::new(),
             preferences: preferences::Preferences::default(),
-            rules: rules::Rules::default(),
+            rules,
             shortcuts: shortcuts::Shortcuts::default(),
             message: String::new(),
             error,
             pending: None,
-            poll: Instant::now(),
-            confirm_close: false,
-            confirm_copy: false,
+            poll: now,
+            external_poll: now,
+            autosave: AutosaveState {
+                last_seen_text,
+                ..AutosaveState::default()
+            },
+            recording_active: false,
+            confirm: None,
             closing: false,
         })
+    }
+
+    fn is_confirm_copy(&self) -> bool {
+        self.confirm == Some(ConfirmModal::Copy)
     }
 
     fn text(&self) -> String {
@@ -328,10 +359,152 @@ impl Settings {
         if page == "Edit TOML" {
             self.raw = Some(self.doc.to_string());
         }
-        if page != "All settings" {
-            self.search.clear();
+        if page != "Shortcuts" {
+            self.shortcuts.stop_recording();
         }
+        self.search.clear();
         self.page = page;
+    }
+
+    fn tick_autosave(&mut self, now: Instant) -> Option<Duration> {
+        let text = self.text();
+        if !self.dirty() {
+            self.autosave.deadline = None;
+            self.autosave.last_seen_text = text;
+            self.autosave.last_failed_text = None;
+            return None;
+        }
+        if self.is_confirm_copy()
+            || self.autosave.legacy_prompted
+            || self.autosave.last_failed_text.as_deref() == Some(text.as_str())
+        {
+            self.autosave.deadline = None;
+            return None;
+        }
+        if text != self.autosave.last_seen_text {
+            self.autosave.last_seen_text = text;
+            let debounce = if self.raw.is_some() {
+                AUTOSAVE_RAW_DEBOUNCE
+            } else {
+                AUTOSAVE_GUI_DEBOUNCE
+            };
+            self.autosave.deadline = Some(now + debounce);
+        }
+        let deadline = self.autosave.deadline?;
+        if now >= deadline {
+            self.autosave.deadline = None;
+            self.try_save(false);
+            if self.error.is_some() && self.dirty() {
+                self.autosave.last_failed_text = Some(self.text());
+            } else if !self.dirty() {
+                self.autosave.last_seen_text = self.text();
+                self.autosave.last_failed_text = None;
+            }
+            None
+        } else {
+            Some(deadline.saturating_duration_since(now))
+        }
+    }
+
+    fn flush_autosave(&mut self) {
+        let text = self.text();
+        if self.dirty()
+            && !self.source.is_legacy()
+            && !self.is_confirm_copy()
+            && self.autosave.last_failed_text.as_deref() != Some(text.as_str())
+        {
+            self.autosave.deadline = None;
+            self.try_save(false);
+            if self.error.is_some() && self.dirty() {
+                self.autosave.last_failed_text = Some(self.text());
+            } else if !self.dirty() {
+                self.autosave.last_seen_text = self.text();
+                self.autosave.last_failed_text = None;
+            }
+        }
+    }
+
+    fn open_external_editor(&mut self) {
+        if self.source.original.active_path.is_none() || self.dirty() {
+            self.autosave.deadline = None;
+            self.autosave.legacy_prompted = false;
+            self.autosave.last_failed_text = None;
+            self.try_save(false);
+            if self.error.is_some() && self.dirty() {
+                self.autosave.last_failed_text = Some(self.text());
+            }
+            if self.is_confirm_copy() || self.dirty() || self.source.original.active_path.is_none()
+            {
+                return;
+            }
+        }
+        if let Err(e) = aero_daemon::config_file::open_in_external_editor(&self.source.file) {
+            self.error = Some(e);
+        }
+    }
+
+    fn check_external_change(&mut self) {
+        if self.dirty() || self.is_confirm_copy() || self.source.original.active_path.is_none() {
+            return;
+        }
+        if self.external_poll.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.external_poll = Instant::now();
+        let Ok(bytes) = fs::read(&self.source.file) else {
+            return;
+        };
+        if bytes == self.source.original.raw_toml.as_bytes() {
+            return;
+        }
+        if let Ok(fresh) = Document::open(
+            self.snapshot.path.as_deref(),
+            self.snapshot.explicit,
+            self.snapshot.native_tabs,
+        ) {
+            match fresh.original.raw_toml.parse::<DocumentMut>() {
+                Ok(doc) => {
+                    self.doc = doc;
+                    if self.raw.is_some() {
+                        self.raw = Some(fresh.original.raw_toml.clone());
+                    }
+                    self.error = None;
+                }
+                Err(e) => {
+                    self.raw = Some(fresh.original.raw_toml.clone());
+                    self.page = "Edit TOML";
+                    self.error = Some(e.to_string());
+                }
+            }
+            self.autosave
+                .last_seen_text
+                .clone_from(&fresh.original.raw_toml);
+            self.source = fresh;
+            self.message = "Reloaded from disk".into();
+        }
+    }
+
+    fn sync_recording_signal(&mut self, focused: bool) {
+        if (!focused || self.page != "Shortcuts" || !self.search.trim().is_empty())
+            && self.shortcuts.is_recording()
+        {
+            self.shortcuts.stop_recording();
+        }
+        let active = self.page == "Shortcuts"
+            && self.search.trim().is_empty()
+            && self.shortcuts.is_recording()
+            && focused;
+        if active != self.recording_active {
+            self.recording_active = active;
+            if let Some(dir) = &self.session {
+                let signal = dir.join("recording");
+                if active {
+                    let _ = fs::write(signal, []);
+                } else {
+                    let _ = fs::remove_file(signal);
+                }
+            }
+        }
     }
 
     fn save(&mut self, copy: bool) -> Result<()> {
@@ -342,7 +515,7 @@ impl Settings {
         // Even ordinary controls can introduce AeroGrid-specific syntax, e.g.
         // a shortcut under os.linux. Never edit a shared legacy file in place.
         if legacy && !copy {
-            self.confirm_copy = true;
+            self.confirm = Some(ConfirmModal::Copy);
             return Ok(());
         }
         if parsed.active_config().version == aero_config::ConfigVersion::V1
@@ -373,6 +546,11 @@ impl Settings {
         if self.raw.is_some() {
             self.raw = Some(text);
         }
+        self.autosave
+            .last_seen_text
+            .clone_from(&written.original.raw_toml);
+        self.autosave.last_failed_text = None;
+        self.autosave.legacy_prompted = false;
         self.source = written;
         self.error = None;
         self.message = "Saved".into();
@@ -423,15 +601,10 @@ impl Settings {
         }
     }
 
-    fn resize(&self, ctx: &egui::Context) {
-        let quick = self.snapshot.quick.is_some();
-        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(minimum(quick)));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size(quick)));
-        ctx.send_viewport_cmd(ViewportCommand::Title(title(quick).to_owned()));
-    }
-
     fn poll_session(&mut self, ctx: &egui::Context) {
-        let Some(dir) = &self.session else { return };
+        let Some(dir) = self.session.clone() else {
+            return;
+        };
         ctx.request_repaint_after(Duration::from_millis(200));
         if self.poll.elapsed() < Duration::from_millis(150) {
             return;
@@ -459,25 +632,27 @@ impl Settings {
             } else if since.elapsed() > Duration::from_secs(5) {
                 self.message = "Saved · Reload unconfirmed".into();
                 self.pending = None;
-                self.error=Some("AeroGrid has not confirmed this revision. If paused, enable it and choose Reload Config.".into());
+                self.error = Some("AeroGrid has not confirmed this revision. If paused, enable it and choose Reload Config.".into());
             }
         }
         if dir.join("selection").is_file() {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
-            match read_selection(dir) {
-                Ok(next) if !self.dirty() && !self.confirm_copy => {
-                    let was_quick = self.snapshot.quick.is_some();
-                    if next.quick.is_none() && !was_quick && next.path == self.snapshot.path {
+            self.flush_autosave();
+            match read_selection(&dir) {
+                Ok(next) if !self.dirty() && !self.is_confirm_copy() => {
+                    if next.path == self.snapshot.path {
+                        let focus_app = next.focus_app.clone();
                         self.snapshot = next;
+                        if let Some(app_id) = focus_app {
+                            self.navigate("App rules");
+                            self.rules.focus(app_id);
+                        }
                     } else {
                         match Self::open(next, self.session.clone()) {
                             Ok(mut editor) => {
                                 editor.pending = self.pending;
                                 *self = editor;
-                                if self.snapshot.quick.is_some() != was_quick {
-                                    self.resize(ctx);
-                                }
                             }
                             Err(e) => self.error = Some(e),
                         }
@@ -506,7 +681,7 @@ impl Settings {
         }
     }
 
-    fn bottom(&mut self, ctx: &egui::Context, quick: bool) {
+    fn bottom(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
@@ -529,68 +704,68 @@ impl Settings {
                         self.error = None;
                     }
                 }
-                let dirty = self.dirty();
+                let text = self.text();
+                let dirty = text != self.source.original.raw_toml;
+                let needs_manual_save =
+                    dirty && (self.source.is_legacy() || self.autosave.last_failed_text.is_some());
+                let autosave_blocked = self.source.is_legacy()
+                    || self.is_confirm_copy()
+                    || self.autosave.legacy_prompted
+                    || self.autosave.last_failed_text.as_deref() == Some(text.as_str());
                 ui.horizontal(|ui| {
-                    if !quick {
-                        let path = self.source.file.display().to_string();
-                        let (rect, _) =
-                            ui.allocate_exact_size(vec2(15., 32.), egui::Sense::hover());
-                        design::icon(ui, "File", rect.center(), design::muted(ui));
-                        let short =
-                            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                                .and_then(|home| self.source.file.strip_prefix(home).ok())
-                                .map_or_else(
-                                    || path.clone(),
-                                    |name| format!("~/{}", name.display()),
-                                );
-                        ui.allocate_ui(vec2(ui.available_width() * 0.31, 32.), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(short).color(design::muted(ui)),
-                                )
+                    let path = self.source.file.display().to_string();
+                    let (rect, _) = ui.allocate_exact_size(vec2(15., 32.), egui::Sense::hover());
+                    design::icon(ui, "File", rect.center(), design::muted(ui));
+                    let short =
+                        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                            .and_then(|home| self.source.file.strip_prefix(home).ok())
+                            .map_or_else(|| path.clone(), |name| format!("~/{}", name.display()));
+                    ui.allocate_ui(vec2(ui.available_width() * 0.31, 32.), |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(short).color(design::muted(ui)))
                                 .truncate(),
-                            )
-                            .on_hover_text(&path);
-                        });
-                    }
+                        )
+                        .on_hover_text(&path);
+                    });
                     if dirty {
-                        ui.colored_label(design::accent(ui), "Unsaved changes");
+                        if autosave_blocked {
+                            ui.colored_label(design::accent(ui), "Unsaved changes");
+                        } else {
+                            ui.colored_label(design::muted(ui), "Saving…");
+                        }
                     } else if !self.message.is_empty() {
                         ui.colored_label(design::muted(ui), &self.message);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !quick || dirty {
+                        if needs_manual_save {
                             let caption = if self.session.is_some() {
                                 "Save & Reload"
                             } else {
                                 "Save"
                             };
-                            let save =
-                                egui::Button::new(design::bold(caption, 13.).color(if dirty {
-                                    egui::Color32::WHITE
-                                } else {
-                                    ui.visuals().text_color()
-                                }))
-                                .min_size(vec2(119., 34.))
-                                .corner_radius(8)
-                                .fill(if dirty {
-                                    egui::Color32::from_rgb(188, 67, 4)
-                                } else {
-                                    design::border(ui)
-                                })
-                                .stroke(egui::Stroke::NONE);
-                            if ui.add_enabled(dirty, save).clicked() {
+                            let save = egui::Button::new(
+                                design::bold(caption, 13.).color(egui::Color32::WHITE),
+                            )
+                            .min_size(vec2(119., 34.))
+                            .corner_radius(8)
+                            .fill(egui::Color32::from_rgb(188, 67, 4))
+                            .stroke(egui::Stroke::NONE);
+                            if ui.add(save).clicked() {
+                                self.autosave.legacy_prompted = false;
+                                self.autosave.last_failed_text = None;
+                                self.autosave.deadline = None;
                                 self.try_save(false);
+                                if self.error.is_some() && self.dirty() {
+                                    self.autosave.last_failed_text = Some(self.text());
+                                }
                             }
-                            if ui
-                                .add_enabled(
-                                    dirty,
-                                    egui::Button::new(design::bold("Revert", 13.)).frame(false),
-                                )
+                        }
+                        if dirty
+                            && ui
+                                .add(egui::Button::new(design::bold("Revert", 13.)).frame(false))
                                 .clicked()
-                            {
-                                self.revert();
-                            }
+                        {
+                            self.revert();
                         }
                     });
                 });
@@ -648,10 +823,26 @@ impl Settings {
                     design::muted(ui),
                 );
                 if search.changed() {
-                    self.navigate("All settings");
+                    if !self.search.trim().is_empty() {
+                        if let Some(raw_text) = &self.raw {
+                            match raw_text.parse::<DocumentMut>() {
+                                Ok(doc) => {
+                                    self.doc = doc;
+                                    self.raw = None;
+                                    self.error = None;
+                                }
+                                Err(e) => {
+                                    self.error = Some(e.to_string());
+                                }
+                            }
+                        }
+                    } else if self.page == "Edit TOML" && self.raw.is_none() {
+                        self.raw = Some(self.doc.to_string());
+                    }
                 }
                 ui.add_space(11.);
                 ui.spacing_mut().item_spacing.y = 3.;
+                let searching = !self.search.trim().is_empty() && self.raw.is_none();
                 egui::ScrollArea::vertical()
                     .id_salt("categories")
                     .show(ui, |ui| {
@@ -662,74 +853,101 @@ impl Settings {
                                 ui.separator();
                                 ui.add_space(8.);
                             }
-                            if design::navigation(ui, page, self.page == page, count).clicked() {
+                            let selected = !searching && self.page == page;
+                            if design::navigation(ui, page, selected, count).clicked() {
                                 self.navigate(page);
                             }
                         }
                     });
             });
     }
-    fn panel(&mut self, ctx: &egui::Context, quick: bool) {
-        let frame =
-            egui::Frame::central_panel(&ctx.style()).inner_margin(if quick { 15 } else { 30 });
+    fn render_preferences(&mut self, ui: &mut egui::Ui, page: &str, query: &str) {
+        let profile = self.snapshot.profile;
+        // Display what the current desktop actually uses. Copy only
+        // explicit edits back so navigation never flattens overrides.
+        let before = shared::active(&self.doc, profile);
+        let mut edited = before.clone();
+        self.preferences.ui(
+            ui,
+            &mut edited,
+            &[],
+            page,
+            query,
+            profile,
+            &self.snapshot.monitors,
+        );
+        if before.to_string() != edited.to_string() {
+            shared::commit(&before, &edited, &mut self.doc);
+        }
+        if self.preferences.upgrade_requested {
+            self.preferences.upgrade_requested = false;
+            self.upgrade_v1();
+        }
+        if let Some(target) = self.preferences.requested_page.take() {
+            self.navigate(target);
+        }
+    }
+
+    fn panel(&mut self, ctx: &egui::Context) {
+        let frame = egui::Frame::central_panel(&ctx.style()).inner_margin(30);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            if !quick {
+            let searching = !self.search.trim().is_empty() && self.raw.is_none();
+            if searching {
+                ui.horizontal(|ui| {
+                    ui.heading(design::bold("Search results", 23.));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Clear search").clicked() {
+                            self.search.clear();
+                            if self.page == "Edit TOML" && self.raw.is_none() {
+                                self.raw = Some(self.doc.to_string());
+                            }
+                        }
+                    });
+                });
+            } else {
                 ui.heading(design::bold(self.page, 23.));
-                ui.add_space(15.);
             }
-            let scope = &[];
+            ui.add_space(15.);
             let profile = self.snapshot.profile;
             let scroll = egui::ScrollArea::vertical()
-                .id_salt((self.page, quick))
+                .id_salt((self.page, searching))
                 .auto_shrink([false, false]);
             scroll.show(ui, |ui| {
-                if quick || self.page == "App rules" {
-                    self.rules.ui(
-                        ui,
-                        &mut self.doc,
-                        &self.snapshot,
-                        scope,
-                        self.snapshot.quick.as_deref(),
-                    );
-                    if self.rules.quick_changed {
-                        self.try_save(false);
+                if searching {
+                    let query = self.search.clone();
+                    self.render_preferences(ui, "Search", &query);
+                } else if self.page == "App rules" {
+                    self.rules.ui(ui, &mut self.doc, &self.snapshot, &[]);
+                } else if self.raw.is_some() {
+                    let mut open_external = false;
+                    ui.horizontal(|ui| {
+                        ui.label("Edit the full configuration, including custom callbacks.");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Open in External Editor").clicked() {
+                                open_external = true;
+                            }
+                        });
+                    });
+                    ui.add_space(8.);
+                    if let Some(raw) = &mut self.raw {
+                        ui.add(
+                            egui::TextEdit::multiline(raw)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(25),
+                        );
                     }
-                    if self.rules.manage {
-                        self.snapshot.quick = None;
-                        self.navigate("App rules");
-                        self.resize(ctx);
+                    if open_external {
+                        self.open_external_editor();
                     }
-                } else if let Some(raw) = &mut self.raw {
-                    ui.label("Edit the full configuration, including custom callbacks.");
-                    ui.add(
-                        egui::TextEdit::multiline(raw)
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(25),
-                    );
                 } else if self.page == "Shortcuts" {
                     let before = self.doc.clone();
-                    self.shortcuts.ui(ui, &mut self.doc, scope, profile);
+                    self.shortcuts.ui(ui, &mut self.doc, &[], profile);
                     if before.to_string() != self.doc.to_string() {
                         shared::reconcile(&before, &mut self.doc);
                     }
                 } else {
-                    // Display what the current desktop actually uses. Copy only
-                    // explicit edits back so navigation never flattens overrides.
-                    let before = shared::active(&self.doc, profile);
-                    let mut edited = before.clone();
-                    self.preferences
-                        .ui(ui, &mut edited, scope, self.page, &self.search, profile);
-                    if before.to_string() != edited.to_string() {
-                        shared::commit(&before, &edited, &mut self.doc);
-                    }
-                    if self.preferences.upgrade_requested {
-                        self.preferences.upgrade_requested = false;
-                        self.upgrade_v1();
-                    }
-                    if let Some(page) = self.preferences.requested_page.take() {
-                        self.navigate(page);
-                    }
+                    self.render_preferences(ui, self.page, "");
                 }
             });
         });
@@ -742,34 +960,54 @@ mod tests;
 impl eframe::App for Settings {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_session(ctx);
+        self.check_external_change();
         if !self.closing && ctx.input(|i| i.viewport().close_requested()) && self.dirty() {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.confirm_close = true;
+            self.flush_autosave();
+            if self.dirty() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.confirm = Some(ConfirmModal::Close);
+            }
         }
-        let quick = self.snapshot.quick.is_some();
-        if !quick || self.error.is_some() || self.dirty() || !self.message.is_empty() {
-            self.bottom(ctx, quick);
+        self.bottom(ctx);
+        self.sidebar(ctx);
+        self.panel(ctx);
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
+        self.sync_recording_signal(focused);
+        if let Some(remaining) = self.tick_autosave(Instant::now()) {
+            ctx.request_repaint_after(remaining);
         }
-        if !quick {
-            self.sidebar(ctx);
-        }
-        self.panel(ctx, quick);
-        if self.confirm_close || self.confirm_copy {
-            egui::Modal::new("settings-confirm".into()).show(ctx,|ui|{
-                ui.set_max_width(if quick{275.}else{410.});
-                if self.confirm_close{
-                    ui.strong("Discard unsaved changes?");
-                    ui.horizontal(|ui|{
-                        if ui.button("Keep editing").clicked(){self.confirm_close=false;}
-                        if ui.button("Discard").clicked(){self.closing=true;ctx.send_viewport_cmd(ViewportCommand::Close)}
-                    });
-                }else{
-                    ui.strong("Create an AeroGrid configuration?");
-                    ui.label("Save a new .aerogrid.toml in your home folder and keep your AeroSpace file intact.");
-                    ui.horizontal(|ui|{
-                        if ui.button("Cancel").clicked(){self.confirm_copy=false;}
-                        if ui.button("Create copy").clicked(){self.confirm_copy=false;self.try_save(true)}
-                    });
+        if let Some(modal) = self.confirm {
+            egui::Modal::new("settings-confirm".into()).show(ctx, |ui| {
+                ui.set_max_width(410.);
+                match modal {
+                    ConfirmModal::Close => {
+                        ui.strong("Discard unsaved changes?");
+                        ui.horizontal(|ui| {
+                            if ui.button("Keep editing").clicked() {
+                                self.confirm = None;
+                            }
+                            if ui.button("Discard").clicked() {
+                                self.closing = true;
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                        });
+                    }
+                    ConfirmModal::Copy => {
+                        ui.strong("Create an AeroGrid configuration?");
+                        ui.label("Save a new .aerogrid.toml in your home folder and keep your AeroSpace file intact.");
+                        ui.horizontal(|ui| {
+                            if ui.button("Cancel").clicked() {
+                                self.confirm = None;
+                                self.autosave.legacy_prompted = true;
+                                self.autosave.deadline = None;
+                            }
+                            if ui.button("Create copy").clicked() {
+                                self.confirm = None;
+                                self.autosave.legacy_prompted = false;
+                                self.try_save(true);
+                            }
+                        });
+                    }
                 }
             });
         }

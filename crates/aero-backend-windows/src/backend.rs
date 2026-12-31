@@ -30,7 +30,7 @@ use aero_platform::{
     ApplyOutcome, BackendCapabilities, CommandToken, CompiledKeymap, FocusOp, MonitorInfo,
     NativeWindowStateOp, PlatformBackend, PlatformError, PlatformEvent, PlatformWindowHandle,
     Point, RecoveryEntry, Rect, RestoreSummary, RpcPayload, RuntimeBackendConfig, SimInstant,
-    TrayAction, TrayMenuState, VolumeOp, WindowCreationInfo, WindowHideOp, WindowShowMoveOp,
+    TrayMenuState, VolumeOp, WindowCreationInfo, WindowHideOp, WindowShowMoveOp,
 };
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::RemoteDesktop::{
@@ -1385,16 +1385,6 @@ fn handle_tray_callback(state_ptr: *mut MessagePumpState, hwnd: HWND, l_param: L
         )
     };
     if let Some(action) = WindowsTray::show_context_menu_for_state(hwnd, &latest_state) {
-        if matches!(action, TrayAction::OpenInEditor) {
-            let explicit_path = latest_state.mac.config_path;
-            // Spawn off Thread 2 so `ShellExecuteExW` never stalls the Win32 message pump.
-            let _ = thread::Builder::new()
-                .name("aero-win-open-cfg".to_owned())
-                .spawn(move || {
-                    open_config_file(explicit_path.as_deref());
-                });
-            return;
-        }
         let _ = event_tx.try_send(PlatformEvent::TrayAction {
             action,
             at: now_sim(clock_origin),
@@ -1731,7 +1721,7 @@ fn shell_execute_open(file: *const u16, params: *const u16) -> bool {
     unsafe { ShellExecuteExW(&raw mut info) != 0 }
 }
 
-fn open_config_file(explicit_path: Option<&Path>) {
+pub fn open_config_file(explicit_path: Option<&Path>) {
     let _com_guard = crate::shell_com::ComApartmentGuard::init_sta();
     let userprofile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     let Some(path) = resolve_windows_config_path(explicit_path, userprofile.as_deref()) else {

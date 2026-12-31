@@ -1756,20 +1756,9 @@ async fn run_until_shutdown(
 fn wayland_event_sink(
     sink: std::sync::Arc<aero_daemon::FifoPlatformEventSink>,
     quit: std::sync::Arc<tokio::sync::Notify>,
-    editor: Option<wayland_config::Editor>,
 ) -> aero_backend_linux_wayland::gnome::WaylandEventSink {
     use aero_platform::{PlatformEvent, TrayAction};
     std::sync::Arc::new(move |ev| {
-        if let PlatformEvent::TrayAction {
-            action: TrayAction::OpenInEditor,
-            ..
-        } = &ev
-        {
-            if let Some(editor) = &editor {
-                editor.open(true, std::sync::Arc::clone(&sink));
-            }
-            return;
-        }
         if matches!(
             ev,
             PlatformEvent::TrayAction {
@@ -1885,9 +1874,7 @@ async fn run_wayland_daemon_async(
     // Tokio worker threads, which panics & `SIGABRT`s on the first causal event, `R2-C1`)!
     let deferred_sink = aero_daemon::FifoPlatformEventSink::new();
     let quit = Arc::new(tokio::sync::Notify::new());
-    let editor = (!flags.read_only)
-        .then(|| wayland_config::Editor::new(flags.config_path.clone(), clock_origin, profile));
-    let event_sink = wayland_event_sink(Arc::clone(&deferred_sink), Arc::clone(&quit), editor);
+    let event_sink = wayland_event_sink(Arc::clone(&deferred_sink), Arc::clone(&quit));
 
     let loaded = aero_daemon::LoadedProbe::from_env(profile);
     let kwin_trace = (matches!(kind, WaylandBackendKind::Kde)
@@ -3814,13 +3801,6 @@ const fn default_host_profile() -> aero_config::TargetProfile {
     }
 }
 
-#[cfg(unix)]
-use aero_daemon::config_file;
-#[cfg(target_os = "macos")]
-mod mac_config;
-#[cfg(target_os = "linux")]
-mod wayland_config;
-
 fn main() -> StdExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--settings")) {
         return match aero_daemon::desktop::run_settings(std::env::args_os().skip(1)) {
@@ -3834,10 +3814,6 @@ fn main() -> StdExitCode {
     #[cfg(all(target_os = "windows", not(debug_assertions)))]
     aero_backend_windows::win32_util::attach_parent_console_if_present();
 
-    #[cfg(target_os = "macos")]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mac-config-editor")) {
-        return StdExitCode::from(mac_config::run());
-    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     StdExitCode::from(run_args(&args))
 }
@@ -3855,11 +3831,8 @@ mod tests {
         use aero_platform::{PlatformEvent, SimInstant, TrayAction};
         use std::sync::Arc;
         let quit = Arc::new(tokio::sync::Notify::new());
-        let send = super::wayland_event_sink(
-            aero_daemon::FifoPlatformEventSink::new(),
-            Arc::clone(&quit),
-            None,
-        );
+        let send =
+            super::wayland_event_sink(aero_daemon::FifoPlatformEventSink::new(), Arc::clone(&quit));
         for _ in 0..2 {
             send(PlatformEvent::TrayAction {
                 action: TrayAction::Quit,

@@ -79,7 +79,6 @@ const MENU_ID_SEP_WARNINGS: i32 = 11;
 const MENU_ID_SEP_WORKSPACES: i32 = 12;
 const MENU_ID_SEP_QUIT: i32 = 13;
 const MENU_ID_EDIT_CONFIG: i32 = 14;
-const MENU_ID_OPEN_EDITOR: i32 = 15;
 const MENU_ID_WORKSPACE_BASE: i32 = 100;
 // Switch and apps submenu. Application rows have their own non-recycled IDs.
 const WORKSPACE_ID_STRIDE: i32 = 2;
@@ -660,7 +659,7 @@ fn add_workspaces(menu: &mut Menu, guard: &SharedTrayData, active: &str, interac
             };
             let mut text = app_label(app);
             if app.floating {
-                text.push_str(" · Always float");
+                text.push_str(" · Start floating");
             }
             if let Some(target) = &app.workspace {
                 let _ = write!(
@@ -744,10 +743,6 @@ fn build_menu_entries(guard: &SharedTrayData) -> Menu {
     ));
     if !guard.state.read_only {
         items.push((MENU_ID_EDIT_CONFIG, make_menu_item_props("Settings…", true)));
-        items.push((
-            MENU_ID_OPEN_EDITOR,
-            make_menu_item_props("Open in Editor", interactive),
-        ));
     }
     items.push((
         MENU_ID_RELOAD,
@@ -851,7 +846,6 @@ impl DbusMenuIface {
             MENU_ID_QUIT => Some(TrayAction::Quit),
             MENU_ID_EDIT_CONFIG => Some(TrayAction::EditConfig),
             _ if !guard.state.enabled => None,
-            MENU_ID_OPEN_EDITOR => Some(TrayAction::OpenInEditor),
             MENU_ID_EXIT_MODE
                 if guard
                     .state

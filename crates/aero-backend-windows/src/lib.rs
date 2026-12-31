@@ -21,7 +21,7 @@ pub mod proc_spawn;
 pub mod win32_util;
 
 #[cfg(windows)]
-pub use backend::WindowsBackend;
+pub use backend::{WindowsBackend, open_config_file};
 pub use geometry::{
     CROSS_DPI_SETTLE_DEADLINE_US, CrossDpiMoveState, ShadowInsets, auto_hide_taskbar_inset_px,
     clamp_shadow_insets, compute_shadow_insets,

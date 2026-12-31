@@ -310,12 +310,6 @@ pub(super) fn icon(ui: &Ui, name: &str, center: Pos2, color: Color) {
             canvas.circle_stroke(point(6.5, 6.5), 4.7, stroke);
             line(10., 10., 14., 14.);
         }
-        "All settings" => {
-            for y in [3., 8., 13.] {
-                line(1., y, 3., y);
-                line(5., y, 15., y);
-            }
-        }
         _ => {
             outline(3., 1.5, 10., 13.);
             line(5., 6., 11., 6.);

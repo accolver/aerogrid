@@ -18143,3 +18143,394 @@ fn new_window_placement_root_always_inserts_at_workspace_root() {
     assert_eq!(h.brain.world().containers()[root].children().len(), 3);
     h.brain.world().assert_invariants(true, true);
 }
+
+#[test]
+fn hotkeys_suspended_unregisters_ignores_rebinds_and_restores_enabled_or_disabled() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let cfg_path = dir.path().join("aerogrid.toml");
+    let toml = r#"
+config-version = 2
+
+[mode.main.binding]
+alt-1 = 'workspace 1'
+alt-2 = 'workspace 2'
+alt-shift-e = 'enable toggle'
+
+[mode.service.binding]
+esc = 'mode main'
+f = ['layout floating tiling', 'mode main']
+"#;
+    std::fs::write(&cfg_path, toml).unwrap_or_else(|e| panic!("write config: {e}"));
+
+    let clock = SimClock::new(10_000);
+    let parsed = parse_config_str(
+        toml,
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let hub = SubscriberHub::new();
+    let brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: parsed.active_config().clone(),
+            explicit_config_path: Some(cfg_path.clone()),
+            config_path: Some(cfg_path),
+            initial_config_hash: None,
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+            read_only: false,
+            server_version_and_hash: "0.1.0-l4".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend.clone(),
+        Arc::clone(&coordinator),
+        Arc::clone(&hub),
+        clock.now(),
+    );
+    let mut h = L4Harness {
+        stream: 0,
+        clock,
+        backend,
+        wal: Arc::new(FaultWalWriter::new()),
+        coordinator,
+        hub,
+        brain,
+        next_req_id: 1,
+    };
+    let _w = h.spawn_window(10, 100, "Editor");
+    let before_suspend = h.backend.dispatches().len();
+
+    // 1. Suspending hotkeys installs an empty keymap immediately.
+    h.brain.set_hotkeys_suspended(true);
+    let suspend_dispatches: Vec<_> = h.backend.dispatches()[before_suspend..]
+        .iter()
+        .filter_map(|d| match d {
+            MockDispatch::SetActiveBindings {
+                mode,
+                binding_count,
+                ..
+            } => Some((mode.clone(), *binding_count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(suspend_dispatches, vec![(String::new(), 0)]);
+
+    // 2. While suspended, `mode service`, `reload-config`, and hotkey events must not re-grab or fire.
+    let while_suspended_start = h.backend.dispatches().len();
+    assert_eq!(h.run_ipc_sync(&["mode", "service"]).exit_code, 0);
+    assert_eq!(h.run_ipc_sync(&["reload-config"]).exit_code, 0);
+    let at = h.clock.advance_ms(10);
+    h.brain.push_platform_event(PlatformEvent::HotkeyTriggered {
+        binding_id: 2, // alt-2 -> workspace 2
+        at,
+    });
+    h.brain.drain_all(at);
+    let dispatches = h.backend.dispatches();
+    let rebinds_while_suspended: Vec<_> = dispatches[while_suspended_start..]
+        .iter()
+        .filter(|d| matches!(d, MockDispatch::SetActiveBindings { .. }))
+        .collect();
+    assert!(
+        rebinds_while_suspended.is_empty(),
+        "no bindings may be installed while hotkeys are suspended: {rebinds_while_suspended:?}"
+    );
+    let focused_ws = &h.brain.world().workspaces()[h.brain.world().global_focus().workspace];
+    assert_eq!(
+        focused_ws.name.as_str(),
+        "1",
+        "hotkey pressed while suspended must be dropped"
+    );
+
+    // 3. Resuming hotkeys while enabled restores the active mode (`service`).
+    let before_resume = h.backend.dispatches().len();
+    h.brain.set_hotkeys_suspended(false);
+    let resume_dispatches: Vec<_> = h.backend.dispatches()[before_resume..]
+        .iter()
+        .filter_map(|d| match d {
+            MockDispatch::SetActiveBindings {
+                mode,
+                binding_count,
+                ..
+            } => Some((mode.clone(), *binding_count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resume_dispatches, vec![("service".to_owned(), 2)]);
+
+    // 4. Disable WM, suspend, and resume: must restore only the disabled resume keymap (1 binding).
+    assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0);
+    let before_disabled_suspend = h.backend.dispatches().len();
+    h.brain.set_hotkeys_suspended(true);
+    let disabled_suspend: Vec<_> = h.backend.dispatches()[before_disabled_suspend..]
+        .iter()
+        .filter_map(|d| match d {
+            MockDispatch::SetActiveBindings {
+                mode,
+                binding_count,
+                ..
+            } => Some((mode.clone(), *binding_count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(disabled_suspend, vec![(String::new(), 0)]);
+
+    let before_disabled_resume = h.backend.dispatches().len();
+    h.brain.set_hotkeys_suspended(false);
+    let disabled_resume: Vec<_> = h.backend.dispatches()[before_disabled_resume..]
+        .iter()
+        .filter_map(|d| match d {
+            MockDispatch::SetActiveBindings {
+                mode,
+                binding_count,
+                ..
+            } => Some((mode.clone(), *binding_count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(disabled_resume, vec![("disabled".to_owned(), 1)]);
+}
+
+#[test]
+fn app_launch_floating_window_tiles_via_layout_toggle_and_stays_tiled_after_reload() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let cfg_path = dir.path().join("aerogrid.toml");
+    let toml = r#"
+config-version = 2
+
+[app-launch.'org.test.app100']
+floating = true
+"#;
+    std::fs::write(&cfg_path, toml).unwrap_or_else(|e| panic!("write config: {e}"));
+
+    let clock = SimClock::new(10_000);
+    let parsed = parse_config_str(
+        toml,
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let hub = SubscriberHub::new();
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: parsed.active_config().clone(),
+            explicit_config_path: Some(cfg_path.clone()),
+            config_path: Some(cfg_path),
+            initial_config_hash: None,
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+            read_only: false,
+            server_version_and_hash: "0.1.0-l4".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend,
+        coordinator,
+        hub,
+        clock.now(),
+    );
+    brain.enqueue_after_startup_command();
+    brain.drain_all(clock.advance_ms(1));
+
+    // Spawn a window matching `app-launch.'org.test.app100'.floating = true`.
+    let at = clock.advance_ms(10);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(10, 100, "Calculator"),
+        at,
+    });
+    brain.drain_all(at);
+    let wk = brain
+        .world()
+        .window_by_handle(PlatformWindowHandle(10))
+        .unwrap_or_else(|| panic!("expected spawned window"));
+    assert!(
+        matches!(
+            brain.world().windows()[wk].placement(),
+            aero_core::WindowPlacement::Floating { .. }
+        ),
+        "new window must start floating due to app-launch.floating = true"
+    );
+
+    // Toggle to tiling (`layout floating tiling`, matching `alt+shift+;` then `f`).
+    let at = clock.advance_ms(10);
+    brain.submit_ipc_request(
+        1,
+        ClientRequest::new(
+            vec![
+                "layout".to_owned(),
+                "floating".to_owned(),
+                "tiling".to_owned(),
+            ],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        at,
+    );
+    brain.drain_all(at);
+    let reply = brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == 1)
+        .unwrap_or_else(|| panic!("missing layout reply"));
+    assert_eq!(reply.answer.exit_code, 0, "stderr: {}", reply.answer.stderr);
+    assert!(
+        matches!(
+            brain.world().windows()[wk].placement(),
+            aero_core::WindowPlacement::Tiling { .. }
+        ),
+        "window must be tiled after `layout floating tiling`"
+    );
+
+    // Subsequent `reload-config` must keep the already-tiled window tiled.
+    let at = clock.advance_ms(10);
+    brain.submit_ipc_request(
+        2,
+        ClientRequest::new(vec!["reload-config".to_owned()], String::new(), None, None),
+        false,
+        at,
+    );
+    brain.drain_all(at);
+    let reload_reply = brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == 2)
+        .unwrap_or_else(|| panic!("missing reload-config reply"));
+    assert_eq!(
+        reload_reply.answer.exit_code, 0,
+        "stderr: {}",
+        reload_reply.answer.stderr
+    );
+    assert!(
+        matches!(
+            brain.world().windows()[wk].placement(),
+            aero_core::WindowPlacement::Tiling { .. }
+        ),
+        "reload-config must not revert an already-tiled window back to floating"
+    );
+    brain.world().assert_invariants(true, true);
+}
+
+#[test]
+fn settings_snapshot_populates_monitors_excluding_virtual_fallback_and_focus_app() {
+    let clock = SimClock::new(10_000);
+    let parsed = parse_config_str(
+        "config-version = 2",
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    assert!(parsed.errors.is_empty());
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let hub = SubscriberHub::new();
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: parsed.active_config().clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![
+                test_monitor("Built-in", 0, 1512, 982, 2.0),
+                test_monitor("External", 1512, 2560, 1440, 1.0),
+            ],
+            read_only: false,
+            server_version_and_hash: "0.1.0-l4".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend,
+        coordinator,
+        hub,
+        clock.now(),
+    );
+
+    let at = clock.advance_ms(10);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: test_window(10, 100, "Terminal"),
+        at,
+    });
+    brain.drain_all(at);
+    let wk = brain
+        .world()
+        .window_by_handle(PlatformWindowHandle(10))
+        .unwrap_or_else(|| panic!("expected spawned window"));
+    let win_id = brain.world().windows()[wk].id;
+
+    // 1. Multi-monitor snapshot populates 1-based monitors and `focus_app` when selected.
+    let snap = brain
+        .settings_snapshot(Some(win_id.0))
+        .unwrap_or_else(|| panic!("expected snapshot"));
+    assert_eq!(
+        snap.monitors,
+        vec![
+            aero_daemon::desktop::MonitorSnap {
+                index: 1,
+                name: "Built-in".to_owned(),
+                is_primary: true,
+            },
+            aero_daemon::desktop::MonitorSnap {
+                index: 2,
+                name: "External".to_owned(),
+                is_primary: false,
+            },
+        ]
+    );
+    assert_eq!(snap.focus_app.as_deref(), Some("org.test.app100"));
+
+    // Legacy JSON with `"quick"` deserializes cleanly into `focus_app`.
+    let legacy_json = r#"{"profile":"MacOs","path":null,"explicit":false,"native_tabs":false,"workspaces":["1"],"apps":[],"quick":"org.test.legacy"}"#;
+    let decoded: aero_daemon::desktop::Snapshot =
+        serde_json::from_str(legacy_json).unwrap_or_else(|e| panic!("deserialize legacy: {e}"));
+    assert_eq!(decoded.focus_app.as_deref(), Some("org.test.legacy"));
+    assert!(decoded.monitors.is_empty());
+
+    // 2. When all physical monitors unplug and WorldState inserts a virtual fallback,
+    //    `settings_snapshot` excludes the virtual fallback monitor.
+    let at = clock.advance_ms(10);
+    brain.push_platform_event(PlatformEvent::MonitorTopologyChanged {
+        epoch: 2,
+        monitors: Vec::new(),
+    });
+    brain.drain_all(at);
+    let fallback_snap = brain
+        .settings_snapshot(None)
+        .unwrap_or_else(|| panic!("expected snapshot with fallback monitor"));
+    assert!(
+        fallback_snap.monitors.is_empty(),
+        "virtual fallback monitor must be excluded from settings_snapshot.monitors: {:?}",
+        fallback_snap.monitors
+    );
+}

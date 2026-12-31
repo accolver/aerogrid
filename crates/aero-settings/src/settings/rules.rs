@@ -13,11 +13,22 @@ pub(super) fn count(doc: &DocumentMut) -> usize {
 
 #[derive(Debug, Default)]
 pub(super) struct Rules {
-    pub(super) quick_changed: bool,
-    pub(super) manage: bool,
     adding: Option<Draft>,
-    choosing: Option<(String, Picker)>,
+    highlighted: Option<String>,
+    scroll_to_highlighted: bool,
     invalid_table: bool,
+}
+
+impl Rules {
+    pub(super) fn focus(&mut self, app_id: String) {
+        self.highlighted = Some(app_id);
+        self.scroll_to_highlighted = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn highlighted(&self) -> Option<&str> {
+        self.highlighted.as_deref()
+    }
 }
 
 #[derive(Debug)]
@@ -110,7 +121,7 @@ impl Picker {
 }
 
 impl View<'_> {
-    fn app(&self, ui: &mut egui::Ui, id: &str, quick: bool) {
+    fn app(&self, ui: &mut egui::Ui, id: &str) {
         let name = self
             .snapshot
             .apps
@@ -141,13 +152,10 @@ impl View<'_> {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(egui::Label::new(design::bold(name, 13.0)).truncate())
                     .on_hover_text(name);
-                if quick || name != id {
-                    let detail = if quick { "Follow on launch" } else { id };
+                if name != id {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(detail)
-                                .size(11.5)
-                                .color(design::muted(ui)),
+                            egui::RichText::new(id).size(11.5).color(design::muted(ui)),
                         )
                         .truncate(),
                     )
@@ -185,7 +193,7 @@ impl View<'_> {
 
     fn controls(&self, ui: &mut egui::Ui, rule: &mut Rule) {
         ui.horizontal(|ui| {
-            ui.label("Always float");
+            ui.label("Start floating");
             design::toggle(ui, &mut rule.floating);
         });
         ui.add_space(4.0);
@@ -193,74 +201,6 @@ impl View<'_> {
             ui.label("Open on");
             self.picker(ui, &mut rule.workspace);
         });
-    }
-
-    fn quick(&self, ui: &mut egui::Ui, id: &str, state: &mut Rules) -> Option<Rule> {
-        let original = effective(self.doc, self.snapshot.profile, id);
-        let mut rule = original.clone();
-        ui.set_max_width(ui.available_width().min(340.0));
-        ui.spacing_mut().interact_size.y = 26.0;
-        if let Some((app, mut picker)) = state.choosing.take()
-            && app == id
-        {
-            if ui
-                .horizontal(|ui| {
-                    let back = ui.button("← Back").clicked();
-                    ui.strong("Open on");
-                    back
-                })
-                .inner
-            {
-                return None;
-            }
-            let chosen = picker.search(ui, &mut rule.workspace)
-                || egui::ScrollArea::vertical()
-                    .id_salt("quick-destinations")
-                    .max_height(ui.available_height().max(60.0))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                            picker.choices(ui, &mut rule.workspace)
-                        })
-                        .inner
-                    })
-                    .inner;
-            if !chosen {
-                state.choosing = Some((app, picker));
-                return None;
-            }
-            return (rule != original).then_some(rule);
-        }
-        self.app(ui, id, true);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(design::bold("Always float", 13.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                design::toggle(ui, &mut rule.floating);
-            });
-        });
-        ui.add_space(4.0);
-        let selected = rule.workspace.as_deref().map_or_else(
-            || "Current".to_owned(),
-            |id| label(self.doc, self.snapshot.profile, id),
-        );
-        if ui
-            .add_sized(
-                [ui.available_width(), 30.0],
-                egui::Button::new(format!("Open on    {selected}    ›"))
-                    .frame(false)
-                    .truncate(),
-            )
-            .clicked()
-        {
-            state.choosing = Some((id.to_owned(), Picker::new(self)));
-        }
-        ui.add_space(5.0);
-        ui.separator();
-        if ui.link("Manage app rules…  ↗").clicked() {
-            state.manage = true;
-        }
-        (rule != original).then_some(rule)
     }
 
     fn add(&self, ui: &mut egui::Ui, draft: &mut Draft) -> Option<bool> {
@@ -301,7 +241,7 @@ impl View<'_> {
         if duplicate {
             ui.label("This app already has a rule. Edit it below.");
         } else if empty {
-            ui.label("Turn on Always float or choose a workspace.");
+            ui.label("Turn on Start floating or choose a workspace.");
         }
         let valid = !duplicate
             && !empty
@@ -322,11 +262,17 @@ impl View<'_> {
         .inner
     }
 
-    fn row(&self, ui: &mut egui::Ui, id: Option<&str>) -> Option<Rule> {
+    fn row(
+        &self,
+        ui: &mut egui::Ui,
+        id: Option<&str>,
+        highlighted: bool,
+        has_rule: bool,
+    ) -> (Option<Rule>, egui::Response) {
         let height = if id.is_some() { 65.0 } else { 34.0 };
         let size = egui::vec2(ui.available_width(), height);
         let rect = egui::Rect::from_min_size(ui.next_widget_position(), size);
-        if id.is_none() || ui.rect_contains_pointer(rect) {
+        if id.is_none() || highlighted || ui.rect_contains_pointer(rect) {
             let color = if id.is_none() {
                 design::muted(ui).gamma_multiply(0.09)
             } else {
@@ -334,7 +280,15 @@ impl View<'_> {
             };
             ui.painter().rect_filled(rect, 6, color);
         }
-        ui.allocate_ui_with_layout(
+        if highlighted {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                6,
+                egui::Stroke::new(1.5_f32, design::accent(ui)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let allocated = ui.allocate_ui_with_layout(
             size,
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
@@ -360,25 +314,35 @@ impl View<'_> {
                 let mut rule = original.clone();
                 ui.allocate_ui(egui::vec2(app_width, height), |ui| {
                     ui.set_width(app_width);
-                    self.app(ui, id, false);
+                    self.app(ui, id);
                 });
                 ui.allocate_ui(egui::vec2(float_width, height), |ui| {
                     ui.set_width(float_width);
                     design::toggle(ui, &mut rule.floating)
-                        .on_hover_text(format!("Always float {id}"));
+                        .on_hover_text(format!("Start {id} floating"));
                 });
                 ui.spacing_mut().interact_size.y = 30.0;
                 self.picker(ui, &mut rule.workspace);
-                if remove_button(ui, id) {
-                    return Some(Rule::default());
+                if has_rule {
+                    if remove_button(ui, id) {
+                        return Some(Rule::default());
+                    }
+                } else {
+                    ui.allocate_exact_size(egui::vec2(24.0, 28.0), egui::Sense::hover());
                 }
                 (rule != original).then_some(rule)
             },
-        )
-        .inner
+        );
+        (allocated.inner, allocated.response)
     }
 
-    fn page(&self, ui: &mut egui::Ui, adding: &mut Option<Draft>) -> Option<(String, Rule)> {
+    fn page(
+        &self,
+        ui: &mut egui::Ui,
+        adding: &mut Option<Draft>,
+        highlighted: Option<&str>,
+        scroll_to_highlighted: &mut bool,
+    ) -> Option<(String, Rule)> {
         ui.set_max_width(ui.available_width().min(644.0));
         ui.spacing_mut().interact_size.y = 26.0;
         ui.colored_label(
@@ -422,7 +386,13 @@ impl View<'_> {
             }
         }
         ui.add_space(5.0);
-        let apps = ids(self.doc);
+        let existing = ids(self.doc);
+        let mut apps = existing.clone();
+        if let Some(hi) = highlighted
+            && !apps.contains(&hi)
+        {
+            apps.insert(0, hi);
+        }
         let edit = design::card(ui)
             .inner_margin(0)
             .show(ui, |ui| {
@@ -439,17 +409,25 @@ impl View<'_> {
                     return None;
                 }
                 ui.spacing_mut().item_spacing.y = 0.0;
-                self.row(ui, None);
+                self.row(ui, None, false, false);
                 for id in apps {
                     let (line, _) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 1.0),
                         egui::Sense::hover(),
                     );
                     ui.painter().rect_filled(line, 0, design::border(ui));
-                    if let Some(rule) = ui
-                        .push_id(("launch", id), |ui| self.row(ui, Some(id)))
-                        .inner
-                    {
+                    let is_highlighted = highlighted == Some(id);
+                    let has_rule = existing.contains(&id);
+                    let (edit, response) = ui
+                        .push_id(("launch", id), |ui| {
+                            self.row(ui, Some(id), is_highlighted, has_rule)
+                        })
+                        .inner;
+                    if is_highlighted && *scroll_to_highlighted {
+                        response.scroll_to_me(Some(egui::Align::Center));
+                        *scroll_to_highlighted = false;
+                    }
+                    if let Some(rule) = edit {
                         return Some((id.to_owned(), rule));
                     }
                 }
@@ -528,26 +506,22 @@ impl Rules {
         doc: &mut DocumentMut,
         snapshot: &Snapshot,
         _scope: &[&str],
-        quick: Option<&str>,
     ) {
-        self.quick_changed = false;
-        self.manage = false;
         let view = View { doc, snapshot };
         let edit = ui
-            .push_id(("rules", quick), |ui| {
-                if let Some(id) = quick {
-                    view.quick(ui, id, self).map(|rule| (id.to_owned(), rule))
-                } else {
-                    self.choosing = None;
-                    view.page(ui, &mut self.adding)
-                }
+            .push_id("rules", |ui| {
+                view.page(
+                    ui,
+                    &mut self.adding,
+                    self.highlighted.as_deref(),
+                    &mut self.scroll_to_highlighted,
+                )
             })
             .inner;
         if let Some((id, rule)) = edit {
             self.invalid_table = id.trim().is_empty()
                 || id.chars().any(char::is_control)
                 || write(doc, &id, &rule).is_none();
-            self.quick_changed = quick.is_some() && !self.invalid_table;
         }
         if self.invalid_table {
             ui.colored_label(

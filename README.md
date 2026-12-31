@@ -64,11 +64,9 @@ systemctl --user daemon-reload
 systemctl --user enable --now aerogrid.service
 ```
 
-### Linux workspace menus and settings
+### Linux workspace menus
 
 Both Wayland menus put occupied workspaces first and collect empty ones under **Empty Workspaces**. GNOME groups windows by app icon and shows a count for repeated apps. It falls back to a window total when an icon is unavailable or more than six apps share a workspace. Plasma shows app names and counts alongside the workspace. When several apps share one workspace, open **Applications on …** for individual icons.
-
-On GNOME and Plasma, **Edit Config** lets you change the layout, split orientation, accordion padding and automatic reload. Choose **Save & Reload** to apply your changes. **Open in Editor** runs the daemon’s `$EDITOR` (default `vi`) on a private copy. Save the draft, close the editor and confirm to apply it. If validation fails or somebody has edited the original, the dialog shows the retained draft’s path. Install Zenity on GNOME or KDialog on Plasma for the dialogs. External editing also needs GNOME Terminal or Konsole respectively.
 
 ### Build from Source (macOS & Linux)
 
@@ -84,24 +82,26 @@ cargo build --release --bin aerogrid-daemon --bin aerogrid
 
 Open **Settings…** from the tray, or launch `aerogrid-settings` directly
 (also available as `aerogrid-daemon --settings`). The editor follows the desktop’s
-light or dark appearance. Settings edits apply across platforms. Editing a shared
-option reconciles its platform overrides; use **Edit TOML** for platform-specific
-customizations. Choose **Save & Reload** to apply your changes.
+light or dark appearance. Settings edits apply across platforms and save
+automatically as you edit, reloading the running daemon. Editing a shared
+option reconciles its platform overrides; use **Edit TOML** (or **Open in External Editor**
+from its header) for platform-specific customizations.
 With no daemon running, the offline editor saves to disk.
 **Revert** reads the file again.
 
-- **Workspaces** gives an existing ID an optional label. `[M] Music` still uses
+- **Workspaces** gives an existing ID an optional label and pins workspaces to
+  connected displays, `main`, or `secondary`. `[M] Music` still uses
   `M` in commands, assignments, and shortcuts.
-- **Shortcuts** lets you record or type a binding in a mode, check conflicts,
-  and edit its commands. Type a binding if your desktop intercepts the keys.
+- **Shortcuts** lets you record or type a binding in a mode (pausing AeroGrid
+  hotkeys while recording), warns and asks for confirmation before overwriting
+  an existing binding, and edits its commands.
 - **Layout & gaps** separates where new windows join a workspace from the
-  starting layout for new workspaces.
-- Select a running app in a workspace’s tray menu for **Always float** and
-  **Open on**. These save immediately and can be combined. They apply to future
-  eligible windows, before custom window-detection callbacks. Launching a routed
-  app switches to its destination; additional windows do not trigger that switch.
-  Use **App rules**
-  for staged edits or **Edit TOML** for custom callbacks.
+  starting layout for new workspaces, and configures unified Inner and Outer gaps.
+- Select a running app in a workspace’s tray menu to open **App rules** with
+  that app highlighted for **Start floating** and **Open on**. These can be
+  combined and apply to future eligible windows, before custom window-detection
+  callbacks. Launching a routed app switches to its destination; additional
+  windows do not trigger that switch. Use **Edit TOML** for custom callbacks.
 
 For example, to label workspace `M` and open an app there floating:
 

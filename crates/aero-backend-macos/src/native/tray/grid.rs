@@ -178,7 +178,7 @@ impl TrayMenuTarget {
                 |ws| state.workspace_label(ws),
             );
             for (title, checked) in [
-                ("Always float…", app.floating),
+                ("Start floating…", app.floating),
                 (&format!("Open on {destination}…"), app.workspace.is_some()),
             ] {
                 self.add_action_item(
