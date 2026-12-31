@@ -144,10 +144,145 @@ fn app_icon() -> Option<egui::IconData> {
     eframe::icon_data::from_png_bytes(APP_ICON_PNG).ok()
 }
 
+#[cfg(target_os = "linux")]
+fn linux_xdg_data_home() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(dir);
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/share"))
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_exec_escape(exe: &str) -> String {
+    let needs_quotes = exe
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '`' | '$' | '\'' | ';' | '&' | '|'));
+    if !needs_quotes {
+        return exe.to_owned();
+    }
+    let mut out = String::with_capacity(exe.len() + 2);
+    out.push('"');
+    for ch in exe.chars() {
+        if matches!(ch, '"' | '\\' | '`' | '$') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn write_file_if_absent(path: &Path, bytes: &[u8]) -> bool {
+    if fs::symlink_metadata(path).is_ok() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let Ok(mut file) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    else {
+        return false;
+    };
+    if std::io::Write::write_all(&mut file, bytes).is_err() {
+        let _ = fs::remove_file(path);
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_desktop_integration_in(data_home: &Path, exe: Option<&Path>) -> bool {
+    let mut changed = false;
+    let icon_path = data_home.join("icons/hicolor/256x256/apps/aerogrid.png");
+    if write_file_if_absent(&icon_path, APP_ICON_PNG) {
+        changed = true;
+    }
+
+    let desktop_path = data_home.join("applications/org.aerogrid.Settings.desktop");
+    let system_installed = std::env::var_os("XDG_DATA_DIRS")
+        .unwrap_or_else(|| std::ffi::OsString::from("/usr/local/share:/usr/share"))
+        .to_str()
+        .is_some_and(|dirs| {
+            dirs.split(':').filter(|d| !d.is_empty()).any(|dir| {
+                Path::new(dir)
+                    .join("applications/org.aerogrid.Settings.desktop")
+                    .is_file()
+            })
+        });
+    if !system_installed && fs::symlink_metadata(&desktop_path).is_err() {
+        let exec = exe
+            .and_then(Path::to_str)
+            .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
+            .map_or_else(|| "aerogrid-settings".to_owned(), desktop_exec_escape);
+        let entry = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=AeroGrid Settings\n\
+             Comment=Configure AeroGrid layouts, shortcuts and window rules\n\
+             Exec={exec}\n\
+             Icon=aerogrid\n\
+             StartupWMClass=org.aerogrid.Settings\n\
+             Terminal=false\n\
+             Categories=Settings;DesktopSettings;\n\
+             Keywords=tiling;workspaces;window manager;\n"
+        );
+        if write_file_if_absent(&desktop_path, entry.as_bytes()) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_desktop_integration() {
+    use std::process::{Command, Stdio};
+
+    let Some(data_home) = linux_xdg_data_home() else {
+        return;
+    };
+    let exe = std::env::current_exe().ok();
+    if ensure_linux_desktop_integration_in(&data_home, exe.as_deref()) {
+        let hicolor = data_home.join("icons/hicolor");
+        let apps = data_home.join("applications");
+        let _ = Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t"])
+            .arg(&hicolor)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let _ = Command::new("update-desktop-database")
+            .arg(&apps)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let _ = Command::new("kbuildsycoca6")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
 fn run(dir: Option<PathBuf>, explicit: Option<&Path>) -> Result<()> {
     if dir.is_none() && explicit.is_none() && activate_running_daemon()? {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    ensure_linux_desktop_integration();
     let snapshot = if let Some(path) = &dir {
         read_selection(path)?
     } else {

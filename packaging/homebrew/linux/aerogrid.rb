@@ -18,6 +18,7 @@ class Aerogrid < Formula
     bin.install "target/release/aerogrid"
 
     (share/"icons/hicolor/scalable/apps").install "docs/assets/aerogrid.svg"
+    (share/"icons/hicolor/256x256/apps").install "crates/aero-settings/assets/aerogrid-icon.png" => "aerogrid.png"
     launcher = (buildpath/"packaging/linux/org.aerogrid.Settings.desktop").read
     (share/"applications").mkpath
     (share/"applications/org.aerogrid.Settings.desktop").write(
@@ -40,9 +41,11 @@ class Aerogrid < Formula
       Log out and back in, then enable AeroGrid Bridge in your desktop settings.
 
       To open Settings, run aerogrid-settings. If your desktop does not
-      search Homebrew's share directory, install the launcher for your user:
-        mkdir -p ~/.local/share/applications
+      search Homebrew's share directory, install the launcher and icon for your user:
+        mkdir -p ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps ~/.local/share/icons/hicolor/256x256/apps
         ln -sf #{opt_share}/applications/org.aerogrid.Settings.desktop ~/.local/share/applications/
+        ln -sf #{opt_share}/icons/hicolor/scalable/apps/aerogrid.svg ~/.local/share/icons/hicolor/scalable/apps/
+        ln -sf #{opt_share}/icons/hicolor/256x256/apps/aerogrid.png ~/.local/share/icons/hicolor/256x256/apps/
 
       To enable the systemd user service:
         mkdir -p ~/.config/systemd/user

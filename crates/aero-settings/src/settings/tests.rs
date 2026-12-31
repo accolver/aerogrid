@@ -649,6 +649,31 @@ fn save_separates_warnings_from_errors_and_filters_other_os_profiles() -> Result
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_desktop_integration_writes_icon_and_launcher_without_clobbering_existing() -> Result<()> {
+    let dir = io(tempfile::tempdir())?;
+    let data_home = dir.path().join("share");
+    let exe = dir.path().join("my apps/aerogrid-settings");
+    assert!(super::ensure_linux_desktop_integration_in(
+        &data_home,
+        Some(&exe)
+    ));
+    let icon = data_home.join("icons/hicolor/256x256/apps/aerogrid.png");
+    let desktop = data_home.join("applications/org.aerogrid.Settings.desktop");
+    assert_eq!(io(fs::read(&icon))?, super::APP_ICON_PNG);
+    let entry = io(fs::read_to_string(&desktop))?;
+    assert!(entry.contains("Icon=aerogrid"), "{entry}");
+    assert!(entry.contains("StartupWMClass=org.aerogrid.Settings"), "{entry}");
+    assert!(entry.contains(&format!("Exec=\"{}\"", exe.display())), "{entry}");
+    // Second call is idempotent and does not overwrite existing files.
+    assert!(!super::ensure_linux_desktop_integration_in(
+        &data_home,
+        Some(&exe)
+    ));
+    Ok(())
+}
+
 #[test]
 fn save_preserves_preexisting_accepted_hash_when_watcher_wins_race() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
