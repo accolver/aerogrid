@@ -56,7 +56,6 @@ enum ActorMsg {
     },
     WatcherReloadLoaded {
         watcher_epoch: u64,
-        from_watcher: bool,
         result: Result<LoadedConfigSource, String>,
     },
     TriggerManualWatcherReload,
@@ -186,7 +185,27 @@ impl DaemonHandle {
         }
         let (tx, rx) = mpsc::channel(ACTOR_INBOX_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let allow_settings = !cfg.read_only
+            && (cfg.profile == aero_config::TargetProfile::LinuxX11
+                || backend
+                    .capabilities()
+                    .contains(aero_platform::BackendCapabilities::TRAY_ICON));
+        let editor_tx = tx.downgrade();
+        let settings_editor = allow_settings
+            .then(|| {
+                crate::desktop::Editor::start(move || {
+                    if let Some(sender) = editor_tx.upgrade() {
+                        let _ = sender.blocking_send(ActorMsg::TriggerManualWatcherReload);
+                    }
+                })
+                .map_err(|e| eprintln!("Settings unavailable: {e}"))
+                .ok()
+            })
+            .flatten();
 
+        if let Some(editor) = &settings_editor {
+            backend.set_settings_pid(editor.pid_slot());
+        }
         let mut brain = DaemonBrain::new(
             cfg,
             backend,
@@ -198,6 +217,7 @@ impl DaemonHandle {
             brain.enable_experimental_minimize();
         }
         brain.set_defer_shutdown_restore(defer_shutdown_restore);
+        brain.settings_editor = settings_editor;
         let tx_for_plans = tx.clone();
         tokio::spawn(run_actor_loop(
             brain,
@@ -386,12 +406,85 @@ impl IpcServiceHandler for DaemonHandle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReloadSource {
+    Manual,
+    Watcher,
+}
+
+#[derive(Default)]
+enum ReloadState {
+    #[default]
+    Idle,
+    Reading {
+        source: ReloadSource,
+        dirty: bool,
+    },
+    Deferred {
+        source: ReloadSource,
+        result: Result<LoadedConfigSource, String>,
+    },
+}
+
 #[derive(Default)]
 struct WatcherState {
     last_synced_gen: Option<u64>,
     current_epoch: u64,
     active_handle: Option<ConfigWatcherHandle>,
-    deferred_reload: Option<(u64, bool, Result<LoadedConfigSource, String>)>,
+    reload: ReloadState,
+}
+
+impl WatcherState {
+    // Keep one disk read in flight per epoch. A newer save makes its result unusable,
+    // even if the older read finishes first. Never downgrade an explicit save to auto-only.
+    fn request_reload(
+        &mut self,
+        source: ReloadSource,
+        path: Option<&Path>,
+        tx: &mpsc::Sender<ActorMsg>,
+    ) {
+        let source = match &mut self.reload {
+            ReloadState::Reading {
+                source: pending,
+                dirty,
+            } => {
+                *dirty = true;
+                if source == ReloadSource::Manual {
+                    *pending = source;
+                }
+                return;
+            }
+            ReloadState::Deferred {
+                source: ReloadSource::Manual,
+                ..
+            } => ReloadSource::Manual,
+            _ => source,
+        };
+        self.reload = ReloadState::Reading {
+            source,
+            dirty: false,
+        };
+        spawn_watcher_config_load(path.map(Path::to_path_buf), self.current_epoch, tx.clone());
+    }
+
+    fn finish_reload(
+        &mut self,
+        epoch: u64,
+        result: Result<LoadedConfigSource, String>,
+        path: Option<&Path>,
+        tx: &mpsc::Sender<ActorMsg>,
+    ) {
+        if epoch != self.current_epoch {
+            return;
+        }
+        if let ReloadState::Reading { source, dirty } = std::mem::take(&mut self.reload) {
+            if dirty {
+                self.request_reload(source, path, tx);
+            } else {
+                self.reload = ReloadState::Deferred { source, result };
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -478,25 +571,12 @@ async fn run_actor_loop(
                     }
                     ActorMsg::WatcherReloadTrigger { watcher_epoch } => {
                         if watcher_epoch == watcher.current_epoch && should_run_config_watcher(&brain) {
-                            spawn_watcher_config_load(
-                                brain.explicit_config_path().map(Path::to_path_buf),
-                                watcher_epoch,
-                                true,
-                                plan_feedback_tx.clone(),
-                            );
+                            watcher.request_reload(ReloadSource::Watcher, brain.explicit_config_path(), &plan_feedback_tx);
                         }
                     }
                     ActorMsg::TriggerManualWatcherReload => {
-                        if brain.is_enabled()
-                            && !brain.is_read_only_daemon()
-                            && !brain.is_shutdown_requested()
-                        {
-                            spawn_watcher_config_load(
-                                brain.explicit_config_path().map(Path::to_path_buf),
-                                watcher.current_epoch,
-                                false,
-                                plan_feedback_tx.clone(),
-                            );
+                        if can_reload_config(&brain) {
+                            watcher.request_reload(ReloadSource::Manual, brain.explicit_config_path(), &plan_feedback_tx);
                         }
                     }
                     ActorMsg::RunAfterStartup => {
@@ -516,23 +596,18 @@ async fn run_actor_loop(
                     }
                     ActorMsg::WatcherReloadLoaded {
                         watcher_epoch,
-                        from_watcher,
                         result,
                     } => {
-                        if watcher_reload_is_still_valid(&brain, &watcher, watcher_epoch, from_watcher) {
-                            if brain.has_active_transaction() {
-                                watcher.deferred_reload = Some((watcher_epoch, from_watcher, result));
-                            } else {
-                                apply_watcher_reload_result(
-                                    &mut brain,
-                                    result,
-                                    &mut pending_replies,
-                                    &coord_dispatcher,
-                                    &plan_feedback_tx,
-                                    &exec_dispatcher,
-                                    &mut watcher,
-                                );
-                            }
+                        if can_reload_config(&brain) {
+                            watcher.finish_reload(watcher_epoch, result, brain.explicit_config_path(), &plan_feedback_tx);
+                            maybe_apply_deferred_watcher_reload(
+                                &mut brain,
+                                &mut pending_replies,
+                                &coord_dispatcher,
+                                &plan_feedback_tx,
+                                &exec_dispatcher,
+                                &mut watcher,
+                            );
                         }
                     }
                     ActorMsg::StopWithoutRestore => break,
@@ -577,24 +652,11 @@ async fn run_actor_loop(
 }
 
 fn should_run_config_watcher(brain: &DaemonBrain) -> bool {
-    brain.is_enabled()
-        && brain.auto_reload_config_enabled()
-        && !brain.is_read_only_daemon()
-        && !brain.is_shutdown_requested()
-        && brain.config_path().is_some()
+    can_reload_config(brain) && brain.auto_reload_config_enabled() && brain.config_path().is_some()
 }
 
-fn watcher_reload_is_still_valid(
-    brain: &DaemonBrain,
-    watcher: &WatcherState,
-    watcher_epoch: u64,
-    from_watcher: bool,
-) -> bool {
-    watcher_epoch == watcher.current_epoch
-        && brain.is_enabled()
-        && !brain.is_read_only_daemon()
-        && !brain.is_shutdown_requested()
-        && (!from_watcher || brain.auto_reload_config_enabled())
+fn can_reload_config(brain: &DaemonBrain) -> bool {
+    brain.is_enabled() && !brain.is_read_only_daemon() && !brain.is_shutdown_requested()
 }
 
 /// Synchronizes the `auto-reload-config` filesystem watcher strictly on `config_generation`
@@ -612,7 +674,21 @@ fn reconcile_config_watcher(
     watcher.last_synced_gen = Some(current_gen);
     watcher.current_epoch = watcher.current_epoch.saturating_add(1);
     watcher.active_handle = None;
-    watcher.deferred_reload = None;
+    // A concurrent IPC reload can change the generation while a save is pending.
+    // Re-read against the new generation; never replay bytes from the old one.
+    if matches!(
+        std::mem::take(&mut watcher.reload),
+        ReloadState::Reading {
+            source: ReloadSource::Manual,
+            ..
+        } | ReloadState::Deferred {
+            source: ReloadSource::Manual,
+            ..
+        }
+    ) && can_reload_config(brain)
+    {
+        watcher.request_reload(ReloadSource::Manual, brain.explicit_config_path(), tx);
+    }
 
     if !should_run_config_watcher(brain) {
         return;
@@ -653,14 +729,12 @@ fn reconcile_config_watcher(
 fn spawn_watcher_config_load(
     explicit_path: Option<std::path::PathBuf>,
     watcher_epoch: u64,
-    from_watcher: bool,
     feedback_tx: mpsc::Sender<ActorMsg>,
 ) {
     tokio::task::spawn_blocking(move || {
         let result = load_config_source_blocking(explicit_path.as_deref());
         let _ = feedback_tx.blocking_send(ActorMsg::WatcherReloadLoaded {
             watcher_epoch,
-            from_watcher,
             result,
         });
     });
@@ -674,13 +748,13 @@ fn maybe_apply_deferred_watcher_reload(
     exec_dispatcher: &ExecDispatcher,
     watcher: &mut WatcherState,
 ) {
-    if brain.has_active_transaction() {
+    if brain.has_active_transaction() || !matches!(watcher.reload, ReloadState::Deferred { .. }) {
         return;
     }
-    let Some((watcher_epoch, from_watcher, result)) = watcher.deferred_reload.take() else {
-        return;
-    };
-    if watcher_reload_is_still_valid(brain, watcher, watcher_epoch, from_watcher) {
+    if let ReloadState::Deferred { source, result } = std::mem::take(&mut watcher.reload)
+        && can_reload_config(brain)
+        && (source == ReloadSource::Manual || brain.auto_reload_config_enabled())
+    {
         apply_watcher_reload_result(
             brain,
             result,
@@ -1374,6 +1448,69 @@ impl FifoPlatformEventSink {
 #[cfg(test)]
 mod fifo_sink_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn newer_manual_saves_supersede_inflight_and_deferred_reads_without_a_watcher()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("aerogrid.toml");
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut watcher = WatcherState::default();
+        let save = |value, watcher: &mut WatcherState| -> io::Result<()> {
+            std::fs::write(
+                &path,
+                format!("auto-reload-config = false\naccordion-padding = {value}\n"),
+            )?;
+            watcher.request_reload(ReloadSource::Manual, Some(&path), &tx);
+            Ok(())
+        };
+
+        save(1, &mut watcher)?;
+        // Hold the first disk result at the actor boundary while two more saves arrive.
+        let Some(ActorMsg::WatcherReloadLoaded {
+            watcher_epoch,
+            result,
+        }) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await?
+        else {
+            return Err("missing first read".into());
+        };
+        assert!(
+            result
+                .as_ref()
+                .is_ok_and(|source| source.raw_toml.contains("padding = 1"))
+        );
+        save(2, &mut watcher)?;
+        save(3, &mut watcher)?;
+        watcher.finish_reload(watcher_epoch, result, Some(&path), &tx);
+        assert!(matches!(
+            watcher.reload,
+            ReloadState::Reading { dirty: false, .. }
+        ));
+
+        // A Lane-2 transaction can also keep the fresh result deferred until another save.
+        for value in [3, 4] {
+            if value == 4 {
+                save(value, &mut watcher)?;
+            }
+            let Some(ActorMsg::WatcherReloadLoaded {
+                watcher_epoch,
+                result,
+            }) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await?
+            else {
+                return Err("missing coalesced read".into());
+            };
+            watcher.finish_reload(watcher_epoch, result, Some(&path), &tx);
+            let ReloadState::Deferred {
+                source: ReloadSource::Manual,
+                result: Ok(loaded),
+            } = &watcher.reload
+            else {
+                return Err("latest manual save was dropped".into());
+            };
+            assert_eq!(loaded.raw_toml, std::fs::read_to_string(&path)?);
+        }
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

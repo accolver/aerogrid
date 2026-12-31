@@ -67,8 +67,8 @@ jobs:
       - name: Build and stage as runner
         run: |
           git rev-parse HEAD
-          cargo build --locked --bin aerogrid-daemon --bin aerogrid
-          install -m 755 target/debug/aerogrid-daemon target/debug/aerogrid /srv/trixie/test/
+          cargo build --locked --bin aerogrid-daemon --bin aerogrid --bin aerogrid-settings
+          install -m 755 target/debug/aerogrid-daemon target/debug/aerogrid target/debug/aerogrid-settings /srv/trixie/test/
           install -m 644 tests/e2e/linux-x11/browser.py /srv/trixie/test/
       - name: Require sandboxed adoption and both native merge lifecycles
         shell: bash

@@ -1,5 +1,5 @@
-//! Empty workspace controls for the macOS status menu.
-use super::{MenuItemSpec, TrayActionSinkFn, TrayMenuTarget};
+//! Workspace and application controls for the macOS status menu.
+use super::{MenuItemSpec, TrayActionSinkFn, TrayApp, TrayMenuTarget, app_label};
 use aero_platform::{TrayAction, TrayMenuState};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -99,6 +99,7 @@ impl WorkspaceButton {
         mtm: MainThreadMarker,
         frame: CGRect,
         action: CellAction,
+        label: &str,
         current: bool,
         enabled: bool,
     ) -> Retained<Self> {
@@ -107,7 +108,7 @@ impl WorkspaceButton {
         // SAFETY: Main-thread designated NSButton initializer consumes the allocation once.
         let button: Retained<Self> = unsafe { msg_send![super(allocated), initWithFrame: frame] };
         button.setTitle(&name);
-        button.setToolTip(Some(&name));
+        button.setToolTip(Some(&NSString::from_str(label)));
         button.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         button.setButtonType(NSButtonType::PushOnPushOff);
         button.setBezelStyle(NSBezelStyle::AccessoryBarAction);
@@ -138,23 +139,73 @@ impl WorkspaceButton {
     }
 }
 
+fn submenu(mtm: MainThreadMarker, parent: &NSMenu, title: &str, enabled: bool) -> Retained<NSMenu> {
+    let heading = NSMenuItem::new(mtm);
+    heading.setTitle(&NSString::from_str(title));
+    let list = NSMenu::new(mtm);
+    list.setAutoenablesItems(false);
+    heading.setSubmenu(Some(&list));
+    heading.setEnabled(enabled);
+    parent.addItem(&heading);
+    list
+}
+
 impl TrayMenuTarget {
+    pub(super) fn add_applications(
+        &self,
+        mtm: MainThreadMarker,
+        menu: &NSMenu,
+        workspace: &str,
+        apps: &[TrayApp],
+        state: &TrayMenuState,
+    ) {
+        let list = submenu(mtm, menu, &format!("Applications on {workspace}"), true);
+        for app in apps {
+            let name = app_label(app);
+            let title = if app.count > 1 {
+                format!("{name} ×{}", app.count)
+            } else {
+                name
+            };
+            if state.read_only || app.token == 0 || app.id.is_empty() {
+                Self::add_disabled_label(mtm, &list, &title);
+                continue;
+            }
+            let choices = submenu(mtm, &list, &title, true);
+            let token = app.token.to_string();
+            let destination = app.workspace.as_deref().map_or_else(
+                || "Current workspace".to_owned(),
+                |ws| state.workspace_label(ws),
+            );
+            for (title, checked) in [
+                ("Always float…", app.floating),
+                (&format!("Open on {destination}…"), app.workspace.is_some()),
+            ] {
+                self.add_action_item(
+                    mtm,
+                    &choices,
+                    MenuItemSpec {
+                        title,
+                        action: sel!(onAppSettings:),
+                        enabled: true,
+                        checked,
+                        represented: Some(&token),
+                    },
+                );
+            }
+        }
+    }
+
     pub(super) fn add_empty_workspaces(
         &self,
         mtm: MainThreadMarker,
         menu: &NSMenu,
         names: &[&String],
-        active: &str,
+        state: &TrayMenuState,
         enabled: bool,
     ) {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        let heading = NSMenuItem::new(mtm);
-        heading.setTitle(&NSString::from_str("Empty workspaces"));
-        let list = NSMenu::new(mtm);
-        list.setAutoenablesItems(false);
-        heading.setSubmenu(Some(&list));
-        heading.setEnabled(enabled);
-        menu.addItem(&heading);
+        let list = submenu(mtm, menu, "Empty workspaces", enabled);
 
         // One item per row lets AppKit scroll tall menus without clipping a large view.
         for row in names.chunks(usize::from(COLUMNS)) {
@@ -168,12 +219,13 @@ impl TrayMenuTarget {
             );
             let mut x = 10.;
             for &name in row {
-                let current = name == active;
+                let current = name == &state.active_workspace;
+                let label = state.workspace_label(name);
                 self.add_action_item(
                     mtm,
                     &list,
                     MenuItemSpec {
-                        title: name,
+                        title: &label,
                         action: sel!(onSelectWorkspace:),
                         enabled,
                         checked: current,
@@ -185,7 +237,7 @@ impl TrayMenuTarget {
                     name: name.clone(),
                     send: Arc::clone(&self.ivars().on_action),
                 };
-                let button = WorkspaceButton::make(mtm, frame, action, current, enabled);
+                let button = WorkspaceButton::make(mtm, frame, action, &label, current, enabled);
                 view.addSubview(&button);
                 x += STEP;
             }
@@ -210,6 +262,9 @@ fn groups_by_membership_without_losing_order_or_partial_rows() {
         id: "test".into(),
         pid: 1,
         count: 1,
+        token: 1,
+        floating: false,
+        workspace: None,
     };
     assert_eq!(partition(&state).1.len(), 8);
     state.mac.by_workspace.insert("B".into(), vec![]);

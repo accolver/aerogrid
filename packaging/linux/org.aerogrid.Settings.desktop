@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AeroGrid Settings
+Comment=Configure AeroGrid layouts, shortcuts and window rules
+Exec=aerogrid-settings
+Icon=aerogrid
+StartupWMClass=org.aerogrid.Settings
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=tiling;workspaces;window manager;

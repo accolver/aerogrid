@@ -180,6 +180,8 @@ pub enum GnomeBridgeToDaemon {
         action: String,
         #[serde(default)]
         workspace: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<u64>,
     },
     FrameApplied {
         window_id: u64,

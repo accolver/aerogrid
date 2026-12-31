@@ -1335,6 +1335,14 @@ except (BrokenPipeError, ConnectionResetError):
         read_command(&mut replacement).await,
         DaemonToGnomeBridge::FetchTitles { token: id, .. } if id == token
     ));
+    // The sender is installed but Hello is still outstanding. Startup updates
+    // must coalesce behind the first runtime config, never overtake replay.
+    let startup = TrayMenuState {
+        active_workspace: "startup".into(),
+        ..TrayMenuState::default()
+    };
+    backend.update_tray_state(startup.clone());
+    backend.on_runtime_config_changed(aero_platform::RuntimeBackendConfig::default());
     let hide = || {
         vec![WindowHideOp {
             handle: PlatformWindowHandle(102),
@@ -1367,6 +1375,10 @@ except (BrokenPipeError, ConnectionResetError):
             wm_active: false,
             ..
         }
+    ));
+    assert!(matches!(
+        read_command(&mut replacement).await,
+        DaemonToGnomeBridge::UpdateTrayState { state } if *state == startup
     ));
     // Terminal RestoreAll retired the active keymap. The next frame must be
     // our explicit query, never a replay that grabs shortcuts after shutdown.
@@ -1617,25 +1629,41 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
         state.read_only = read_only;
         state.config_editor = true;
         state.workspace_window_ids = vec![vec![5, 6]];
+        state.workspace_window_tokens = vec![vec![0, 93]];
+        state.workspace_labels.insert("E".into(), "Editors".into());
         backend.update_tray_state(state.clone());
         assert!(
             matches!(read_command(&mut replacement).await, DaemonToGnomeBridge::UpdateTrayState {state: received} if *received == state)
         );
-        for (action, workspace) in [
-            ("EditConfig", Some("E")),
-            ("EditConfig", None),
-            ("OpenInEditor", None),
-            ("ReloadConfig", None),
+        for (action, workspace, token) in [
+            ("EditConfig", Some("E"), None),
+            ("EditConfig", None, Some(93)),
+            ("AppSettings", Some("E"), Some(93)),
+            ("AppSettings", None, None),
+            ("AppSettings", None, Some(0)),
+            ("AppSettings", None, Some(6)),
+            ("EditConfig", None, None),
+            ("OpenInEditor", None, None),
+            ("AppSettings", None, Some(93)),
+            ("ReloadConfig", None, None),
         ] {
-            let frame =
-                serde_json::json!({"type":"TrayAction","action":action,"workspace":workspace});
+            let frame = serde_json::json!({"type":"TrayAction","action":action,"workspace":workspace,"token":token});
             replacement
                 .write_all(format!("{frame}\n").as_bytes())
                 .await
                 .unwrap();
         }
+        if !read_only {
+            assert!(matches!(
+                next().await,
+                PlatformEvent::TrayAction {
+                    action: TrayAction::EditConfig,
+                    ..
+                }
+            ));
+        }
         if allowed {
-            for expected in [TrayAction::EditConfig, TrayAction::OpenInEditor] {
+            for expected in [TrayAction::OpenInEditor, TrayAction::AppSettings(93)] {
                 assert!(
                     matches!(next().await,PlatformEvent::TrayAction{action,..} if action==expected)
                 );
@@ -1649,8 +1677,17 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
             }
         ));
     }
+    let cap = aero_backend_linux_wayland::protocol::MAX_BRIDGE_FRAME_BYTES;
     let mut large = tray("E");
+    large.workspace_window_ids = vec![vec![5, 6]];
+    large.workspace_window_tokens = vec![vec![93, 0]];
+    large.workspace_labels.insert("E".into(), "x".repeat(cap));
+    backend.update_tray_state(large.clone());
+    large.workspace_labels.clear();
+    assert!(matches!(read_command(&mut replacement).await,
+        DaemonToGnomeBridge::UpdateTrayState { state } if *state == large));
     large.workspace_window_ids = vec![vec![u64::MAX; 55_000]];
+    large.workspace_window_tokens = vec![vec![13; 55_000]];
     backend.update_tray_state(large);
     let DaemonToGnomeBridge::UpdateTrayState { state } = read_command(&mut replacement).await
     else {
@@ -1658,6 +1695,7 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
     };
     assert_eq!(state.workspace_window_counts, [2]);
     assert_eq!(state.workspace_window_ids, [] as [Vec<u64>; 0]);
+    assert_eq!(state.workspace_window_tokens, [] as [Vec<u64>; 0]);
     // A legacy snapshot at the line cap still fits when optional counts are omitted.
     let mut full = tray("large");
     full.workspace_window_counts.clear();
@@ -1666,7 +1704,6 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
     })
     .unwrap()
     .len();
-    let cap = aero_backend_linux_wayland::protocol::MAX_BRIDGE_FRAME_BYTES;
     full.workspaces[0].push_str(&"x".repeat(cap - overhead));
     full.workspace_window_counts.push(1);
     backend.update_tray_state(full);
@@ -2977,17 +3014,21 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
         wal_warning: Some("disk full".to_owned()),
         ..Default::default()
     };
-    let app = |id: &str, name: &str, count| aero_platform::backend::TrayApp {
+    let app = |id: &str, name: &str, count, token| aero_platform::backend::TrayApp {
         id: id.into(),
         name: name.into(),
         count,
         pid: 123,
+        token,
+        floating: token == 77,
+        workspace: (token == 77).then(|| "1".into()),
     };
+    state.workspace_labels.insert("1".into(), "Music".into());
     state.mac.by_workspace.insert(
         "2".into(),
         vec![
-            app("org.kde.kate", "Kate", 2),
-            app("/private/application", "Not a theme key", 1),
+            app("org.kde.kate", "Kate", 2, 77),
+            app("/private/application", "Not a theme key", 1, 0),
         ],
     );
     handle.update_state(state.clone()).await;
@@ -3036,7 +3077,11 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     assert_eq!(i32::try_from(&root[5].1["toggle-state"]).unwrap(), 1);
     assert_eq!(prop(&root[6], "label"), "Applications on 2");
     let apps = children(root[6].clone());
-    assert_eq!(prop(&apps[0], "label"), "Kate ×2");
+    assert_eq!(
+        prop(&apps[0], "label"),
+        "Kate ×2 · Always float · Open on [1] Music"
+    );
+    assert!(bool::try_from(&apps[0].1["enabled"]).unwrap());
     assert_eq!(prop(&apps[0], "icon-name"), "org.kde.kate");
     assert_eq!(prop(&apps[1], "icon-name"), "application-x-executable");
     assert!(!bool::try_from(&apps[1].1["enabled"]).unwrap());
@@ -3048,7 +3093,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
         .unwrap();
     let empty = children(empty);
     assert_eq!(empty.len(), 1);
-    assert_eq!(prop(&empty[0], "label"), "1");
+    assert_eq!(prop(&empty[0], "label"), "[1] Music");
     assert_eq!(empty[0].1.len(), 1);
     assert_eq!(empty[0].0, 100);
     let (_, shallow): (u32, DbusMenuNode) = menu_proxy
@@ -3056,7 +3101,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
         .await
         .unwrap();
     assert!(children(shallow).iter().all(|entry| entry.2.is_empty()));
-    assert_eq!(prop(&root[10], "label"), "Edit Config…");
+    assert_eq!(prop(&root[10], "label"), "Settings…");
     assert_eq!(prop(&root[11], "label"), "Open in Editor");
 
     // `GetGroupProperties` MUST return real item properties (`R1-M6`)!
@@ -3112,7 +3157,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     denied(menu_proxy.call("Event", &click).await);
     panel.request_name(role).await.unwrap();
     denied(sni_proxy.call("Activate", &(0i32, 0i32)).await);
-    for id in [1, 2, 3, 4, 5, 14, 15, 100] {
+    for id in [1, 2, 3, 4, 5, 14, 15, 100, apps[0].0] {
         denied(
             menu_proxy
                 .call("Event", &(id, "clicked", Value::from(""), 0u32))
@@ -3149,6 +3194,34 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     };
     send_click(14).await;
     send_click(15).await;
+    send_click(apps[0].0).await;
+    send_click(apps[1].0).await;
+    let app_rows = async || {
+        let (_, node): (u32, DbusMenuNode) = menu_proxy
+            .call("GetLayout", &(root[6].0, 1i32, Vec::<String>::new()))
+            .await
+            .unwrap();
+        children(node)
+    };
+    state
+        .mac
+        .by_workspace
+        .insert("2".into(), vec![app("one", "One", 1, 88)]);
+    handle.update_state(state.clone()).await;
+    send_click(apps[0].0).await;
+    let single = app_rows().await;
+    assert_eq!(single.len(), 1);
+    send_click(single[0].0).await;
+    state.mac.by_workspace.insert(
+        "2".into(),
+        (100..120)
+            .map(|token| app(&format!("app{token}"), "App", 1, token))
+            .collect(),
+    );
+    handle.update_state(state.clone()).await;
+    let crowded = app_rows().await;
+    assert_eq!(crowded.len(), 20);
+    send_click(crowded[19].0).await;
     // A removed workspace's old ID must stay inert even after the menu refreshes.
     state.workspaces[1] = "3".into();
     handle.update_state(state.clone()).await;
@@ -3160,6 +3233,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     state.enabled = false;
     handle.update_state(state).await;
     send_click(root[5].0).await;
+    send_click(crowded[19].0).await;
     send_click(1).await;
     send_click(3).await;
     send_click(14).await;
@@ -3173,6 +3247,10 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
             TrayAction::ExitModeToMain,
             TrayAction::EditConfig,
             TrayAction::OpenInEditor,
+            TrayAction::AppSettings(77),
+            TrayAction::AppSettings(88),
+            TrayAction::AppSettings(119),
+            TrayAction::EditConfig,
         ]
     );
     drop(handle);

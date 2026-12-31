@@ -104,7 +104,7 @@ jobs:
           shared-key: desktop-ubuntu-24.04
           save-if: false
       - id: build
-        run: cargo build --locked --bin aerogrid-daemon --bin aerogrid
+        run: cargo build --locked --bin aerogrid-daemon --bin aerogrid --bin aerogrid-settings
       - name: Direct first-gesture merge required
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 4
@@ -144,7 +144,7 @@ jobs:
           shared-key: desktop-ubuntu-24.04
           save-if: false
       - id: build
-        run: cargo build --locked --bin aerogrid-daemon --bin aerogrid
+        run: cargo build --locked --bin aerogrid-daemon --bin aerogrid --bin aerogrid-settings
       - name: Cold browser adoption, rendering and clean exit
         timeout-minutes: 2
         run: |

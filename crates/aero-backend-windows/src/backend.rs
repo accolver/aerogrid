@@ -154,6 +154,35 @@ const WTS_SESSION_LOCK: usize = 0x7;
 const WTS_SESSION_UNLOCK: usize = 0x8;
 const WTS_REMOTE_CONNECT: usize = 0x3;
 
+/// CREATE often precedes visibility. Only its first matching SHOW/foreground
+/// can complete a launch; activation and restoration alone are not evidence.
+#[derive(Default)]
+struct PendingCreates(HashMap<u64, (u32, u64)>);
+
+impl PendingCreates {
+    fn observe(
+        &mut self,
+        event: u32,
+        handle: u64,
+        owner: (u32, u64),
+        waiting_for_show: bool,
+    ) -> bool {
+        let previous = self.0.remove(&handle);
+        match event {
+            EVENT_OBJECT_CREATE if waiting_for_show => {
+                // Bound memory even if an application leaks invisible HWNDs.
+                if owner.0 != 0 && self.0.len() < 4096 {
+                    self.0.insert(handle, owner);
+                }
+                false
+            }
+            EVENT_OBJECT_CREATE => true,
+            EVENT_OBJECT_SHOW | EVENT_SYSTEM_FOREGROUND => previous == Some(owner),
+            _ => false,
+        }
+    }
+}
+
 /// Per-thread state exclusively accessed by Thread 2 (`wnd_proc` and `win_event_proc`).
 struct MessagePumpState {
     event_tx: SyncSender<PlatformEvent>,
@@ -167,6 +196,7 @@ struct MessagePumpState {
     pending_tray_state: Arc<Mutex<TrayMenuState>>,
     tray: WindowsTray,
     known_managed: HashSet<u64>,
+    pending_creates: PendingCreates,
     clock_origin: Instant,
     wts_registered: bool,
     ffm_enabled: bool,
@@ -281,11 +311,7 @@ impl WindowsBackend {
         let self_hidden = Arc::new(Mutex::new(HashMap::new()));
         let shadow_cache = Arc::new(Mutex::new(HashMap::new()));
         let fullscreen_saved = Arc::new(Mutex::new(HashMap::new()));
-        let pending_tray_state = Arc::new(Mutex::new(TrayMenuState {
-            active_workspace: "1".to_owned(),
-            enabled: true,
-            ..TrayMenuState::default()
-        }));
+        let pending_tray_state = Arc::new(Mutex::new(initial_tray_state()));
         let input_tag = generate_input_tag().unwrap_or(1);
 
         let hook = Arc::new(KeyboardHookHandle::spawn_with_clock_origin(
@@ -1074,6 +1100,7 @@ fn run_message_pump_thread(
         pending_tray_state,
         tray: WindowsTray::new(WM_APP_TRAY_CALLBACK),
         known_managed: HashSet::new(),
+        pending_creates: PendingCreates::default(),
         clock_origin,
         wts_registered: false,
         ffm_enabled: false,
@@ -1129,14 +1156,10 @@ fn run_message_pump_thread(
         return;
     }
 
-    let initial_tray_state = pump_state.pending_tray_state.lock().map_or_else(
-        |_| TrayMenuState {
-            active_workspace: "1".to_owned(),
-            enabled: true,
-            ..TrayMenuState::default()
-        },
-        |g| g.clone(),
-    );
+    let initial_tray_state = pump_state
+        .pending_tray_state
+        .lock()
+        .map_or_else(|_| initial_tray_state(), |g| g.clone());
     pump_state.tray.install(hwnd, &initial_tray_state);
 
     // SAFETY: `hwnd` is a live top-level window owned by Thread 2; unregistered before `DestroyWindow`/teardown.
@@ -1245,6 +1268,7 @@ fn window_creation_info_from_enumerated(
 }
 
 fn emit_full_refresh_on_pump(state: &mut MessagePumpState, epoch: u64) {
+    state.pending_creates.0.clear();
     let monitors = enumerate_monitors();
     let _ = state
         .event_tx
@@ -1253,13 +1277,13 @@ fn emit_full_refresh_on_pump(state: &mut MessagePumpState, epoch: u64) {
     let mut live_managed = HashSet::new();
     for win in enumerate_top_level_windows() {
         let classification = classify_win32_window_full(&win.snapshot);
-        if !classification.effective_decision().is_managed() {
+        if classification.app.pid == 0 || !classification.effective_decision().is_managed() {
             continue;
         }
         let info = window_creation_info_from_enumerated(&win, &classification);
         live_managed.insert(info.handle.0);
-        let _ = state.event_tx.try_send(PlatformEvent::WindowCreated {
-            info,
+        let _ = state.event_tx.try_send(PlatformEvent::WindowDiscovered {
+            info: Box::new(info),
             at: now_sim(state.clock_origin),
         });
     }
@@ -1329,12 +1353,21 @@ fn handle_wts_session_change(state: &MessagePumpState, w_param: WPARAM) {
     }
 }
 
+// Settings are available even when paused, but require an authoritative snapshot.
+fn initial_tray_state() -> TrayMenuState {
+    TrayMenuState {
+        active_workspace: "1".to_owned(),
+        enabled: true,
+        read_only: true,
+        ..TrayMenuState::default()
+    }
+}
+
 fn snapshot_tray_state(state: &MessagePumpState) -> TrayMenuState {
     state
         .pending_tray_state
         .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+        .map_or_else(|_| initial_tray_state(), |g| g.clone())
 }
 
 fn handle_tray_callback(state_ptr: *mut MessagePumpState, hwnd: HWND, l_param: LPARAM) {
@@ -1352,7 +1385,7 @@ fn handle_tray_callback(state_ptr: *mut MessagePumpState, hwnd: HWND, l_param: L
         )
     };
     if let Some(action) = WindowsTray::show_context_menu_for_state(hwnd, &latest_state) {
-        if matches!(action, TrayAction::EditConfig) {
+        if matches!(action, TrayAction::OpenInEditor) {
             let explicit_path = latest_state.mac.config_path;
             // Spawn off Thread 2 so `ShellExecuteExW` never stalls the Win32 message pump.
             let _ = thread::Builder::new()
@@ -1911,7 +1944,7 @@ unsafe extern "system" fn wnd_proc(
     })
 }
 
-fn handle_object_show_event(state: &mut MessagePumpState, hwnd: HWND) {
+fn handle_object_show_event(state: &mut MessagePumpState, hwnd: HWND, event: u32) {
     if hwnd.is_null() {
         return;
     }
@@ -1928,12 +1961,26 @@ fn handle_object_show_event(state: &mut MessagePumpState, hwnd: HWND) {
     }
     if let Some(win) = snapshot_window(hwnd) {
         let classification = classify_win32_window_full(&win.snapshot);
-        if classification.effective_decision().is_managed() {
+        let managed = classification.effective_decision().is_managed();
+        // CREATE may arrive before the first nonempty frame as well as before
+        // visibility. Never carry a minimized or cloaked window into a restore.
+        let created = state.pending_creates.observe(
+            event,
+            raw_handle,
+            (win.snapshot.host.pid, win.process_start_time),
+            !managed && !win.snapshot.iconic && win.snapshot.cloak_bits == 0,
+        );
+        if managed && classification.app.pid != 0 {
             let info = window_creation_info_from_enumerated(&win, &classification);
             state.known_managed.insert(raw_handle);
-            let _ = state.event_tx.try_send(PlatformEvent::WindowCreated {
-                info,
-                at: now_sim(state.clock_origin),
+            let at = now_sim(state.clock_origin);
+            let _ = state.event_tx.try_send(if created {
+                PlatformEvent::WindowCreated { info, at }
+            } else {
+                PlatformEvent::WindowDiscovered {
+                    info: Box::new(info),
+                    at,
+                }
             });
         }
     }
@@ -2019,6 +2066,12 @@ unsafe extern "system" fn win_event_proc(
         // SAFETY: Thread 2 exclusively owns `MessagePumpState` while `PUMP_STATE` is non-null.
         let state = unsafe { &mut *state_ptr };
 
+        if matches!(
+            event,
+            EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART
+        ) {
+            state.pending_creates.0.remove(&(hwnd as usize as u64));
+        }
         match event {
             EVENT_SYSTEM_DESKTOPSWITCH => {
                 if let Some(hook) = state.hook.upgrade() {
@@ -2101,7 +2154,7 @@ unsafe extern "system" fn win_event_proc(
             }
             EVENT_SYSTEM_FOREGROUND => {
                 let now = now_sim(state.clock_origin);
-                handle_object_show_event(state, hwnd);
+                handle_object_show_event(state, hwnd, event);
                 let (handle, explicit_user_click) = if hwnd.is_null() {
                     (None, false)
                 } else {
@@ -2118,7 +2171,7 @@ unsafe extern "system" fn win_event_proc(
                 });
             }
             EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => {
-                handle_object_show_event(state, hwnd);
+                handle_object_show_event(state, hwnd, event);
             }
             EVENT_OBJECT_HIDE => {
                 if !hwnd.is_null() {
@@ -2188,6 +2241,21 @@ mod tests {
     use aero_platform::{CompiledBinding, KeyModifiers, LogicalKey, PhysicalKey};
 
     #[test]
+    fn launch_requires_create_and_cannot_replay_on_restore_or_handle_reuse() {
+        let mut pending = PendingCreates::default();
+        let owner = (42, 1234);
+        assert!(pending.observe(EVENT_OBJECT_CREATE, 1, owner, false));
+        assert!(!pending.observe(EVENT_SYSTEM_FOREGROUND, 1, owner, false));
+        assert!(!pending.observe(EVENT_OBJECT_CREATE, 2, owner, true));
+        assert!(pending.observe(EVENT_OBJECT_SHOW, 2, owner, false));
+        assert!(!pending.observe(EVENT_OBJECT_SHOW, 2, owner, false));
+        assert!(!pending.observe(EVENT_OBJECT_CREATE, 3, owner, true));
+        assert!(!pending.observe(EVENT_OBJECT_UNCLOAKED, 3, owner, false));
+        assert!(!pending.observe(EVENT_OBJECT_CREATE, 4, owner, true));
+        assert!(!pending.observe(EVENT_OBJECT_SHOW, 4, (42, 5678), false));
+    }
+
+    #[test]
     fn windows_backend_lifecycle_capabilities_refresh_and_bindings() {
         let (tx, rx) = mpsc::sync_channel::<PlatformEvent>(256);
         let backend = match WindowsBackend::new(tx) {
@@ -2219,7 +2287,7 @@ mod tests {
             "expected MonitorTopologyChanged event from request_full_refresh(1)"
         );
 
-        // Drain any WindowCreated events emitted by request_full_refresh before testing RPC ack.
+        // Drain discovery events emitted by request_full_refresh before testing RPC ack.
         while rx.try_recv().is_ok() {}
 
         let keymap = Arc::new(CompiledKeymap {

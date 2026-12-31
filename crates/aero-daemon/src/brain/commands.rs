@@ -1701,16 +1701,14 @@ impl DaemonBrain {
             running_experimental_native_tabs: Some(self.config.experimental_native_tabs),
         };
         let parsed = parse_config_str(&loaded.raw_toml, &opts);
-        let mut error_lines: Vec<String> = parsed
-            .errors
-            .iter()
-            .map(aero_config::ConfigDiagnostic::format_upstream)
-            .collect();
-        let mut warning_lines: Vec<String> = parsed
-            .warnings
-            .iter()
-            .map(aero_config::ConfigDiagnostic::format_upstream)
-            .collect();
+        let format_lines = |items: &[aero_config::ConfigDiagnostic]| {
+            items
+                .iter()
+                .map(aero_config::ConfigDiagnostic::format_upstream)
+                .collect::<Vec<_>>()
+        };
+        let mut error_lines = format_lines(&parsed.errors);
+        let mut warning_lines = format_lines(&parsed.warnings);
         if warnings_as_errors {
             error_lines.append(&mut warning_lines);
         }
@@ -1731,6 +1729,9 @@ impl DaemonBrain {
             self.config = new_cfg;
             self.config_path = loaded.active_path;
             self.last_loaded_config_hash = Some(loaded.content_hash);
+            if let Some(editor) = &self.settings_editor {
+                editor.accepted(loaded.content_hash);
+            }
             self.config_generation = self.config_generation.saturating_add(1);
             self.sync_runtime_backend_config();
             self.sync_start_at_login(false);

@@ -342,6 +342,8 @@ mod tests {
         );
         state.visible_workspaces.drain(0..2);
         assert_eq!(tray_label(&state, false), ("A".into(), Some((0, 1))));
+        state.workspace_labels.insert("A".into(), "🎵".into());
+        assert_eq!(tray_label(&state, false), ("A".into(), Some((0, 1))));
     }
 
     #[test]

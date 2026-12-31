@@ -7,7 +7,7 @@ override_dh_clean:
 	dh_clean -Xvendor/
 
 override_dh_auto_build:
-	cargo build --locked --release --bin aerogrid --bin aerogrid-daemon
+	cargo build --locked --release --bin aerogrid --bin aerogrid-daemon --bin aerogrid-settings
 
 # Login startup is a per-user opt-in, not a default for every session.
 override_dh_installsystemduser:
@@ -16,7 +16,9 @@ override_dh_installsystemduser:
 override_dh_auto_install:
 	install -Dm755 target/release/aerogrid debian/aerogrid/usr/bin/aerogrid
 	install -Dm755 target/release/aerogrid-daemon debian/aerogrid/usr/bin/aerogrid-daemon
+	install -Dm755 target/release/aerogrid-settings debian/aerogrid/usr/bin/aerogrid-settings
 	install -Dm644 packaging/linux/aerogrid.desktop debian/aerogrid/usr/share/xsessions/aerogrid.desktop
+	install -Dm644 packaging/linux/org.aerogrid.Settings.desktop debian/aerogrid/usr/share/applications/org.aerogrid.Settings.desktop
 	install -Dm644 docs/assets/aerogrid.svg debian/aerogrid/usr/share/icons/hicolor/scalable/apps/aerogrid.svg
 	install -Dm644 packaging/linux/aerogrid.service debian/aerogrid/usr/lib/systemd/user/aerogrid.service
 	install -Dm644 bridges/gnome-shell/metadata.json debian/aerogrid/usr/share/gnome-shell/extensions/aerogrid@aerogrid.io/metadata.json

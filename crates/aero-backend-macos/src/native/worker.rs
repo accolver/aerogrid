@@ -36,7 +36,7 @@ use objc2_core_foundation::{
     kCFRunLoopDefaultMode,
 };
 
-use crate::engine::{DiscoveredMacOsWindow, MacOsDiscoveryOutcome};
+use crate::engine::{DiscoveredMacOsWindow, MacOsDiscoveryOutcome, PendingMacOsWindow};
 use crate::eui::{AxCallResult, AxErrorCode};
 use crate::native::ax::{
     ax_copy_bool_attr, ax_copy_focused_window_id, ax_copy_string_attr, ax_copy_windows,
@@ -75,14 +75,14 @@ pub(crate) struct AppMetadata {
 pub(crate) trait PidWorkerEngineCallbacks: Send + Sync {
     fn drain_pid_worker(&self, pid: u32);
     fn sweep_pid_eui_restore(&self, pid: u32, force: bool) -> Option<Duration>;
-    fn on_window_discovered_detailed_if_alive(
+    fn on_window_observed_if_alive(
         &self,
-        win: DiscoveredMacOsWindow,
+        win: PendingMacOsWindow,
         is_alive: &dyn Fn() -> bool,
     ) -> MacOsDiscoveryOutcome;
     fn register_deferred_window_on_worker_if_alive(
         &self,
-        win: DiscoveredMacOsWindow,
+        win: PendingMacOsWindow,
         is_alive: &dyn Fn() -> bool,
     ) -> bool;
     fn on_app_terminated(&self, pid: u32);
@@ -135,7 +135,7 @@ unsafe impl Send for SendRunLoopSource {}
 unsafe impl Sync for SendRunLoopSource {}
 
 enum WorkerMsg {
-    RegisterDeferred(DiscoveredMacOsWindow),
+    RegisterDeferred(PendingMacOsWindow),
     EnumerateApp(AppMetadata),
     AppActivated(AppMetadata),
     UpdateAppHidden(bool),
@@ -382,11 +382,11 @@ impl PidWorkerPool {
         }
     }
 
-    pub(crate) fn schedule_deferred_registration(&self, win: DiscoveredMacOsWindow) -> bool {
-        if win.app_id == LOCK_SCREEN_BUNDLE_ID {
+    pub(crate) fn schedule_deferred_registration(&self, win: PendingMacOsWindow) -> bool {
+        if win.window.app_id == LOCK_SCREEN_BUNDLE_ID {
             return false;
         }
-        let Some(handle) = self.ensure_worker(win.pid) else {
+        let Some(handle) = self.ensure_worker(win.window.pid) else {
             return false;
         };
         handle.push_msg(WorkerMsg::RegisterDeferred(win));
@@ -535,16 +535,16 @@ impl PidWorkerEngineCallbacks for DummyEngine {
     fn sweep_pid_eui_restore(&self, _pid: u32, _force: bool) -> Option<Duration> {
         None
     }
-    fn on_window_discovered_detailed_if_alive(
+    fn on_window_observed_if_alive(
         &self,
-        _win: DiscoveredMacOsWindow,
+        _win: PendingMacOsWindow,
         _is_alive: &dyn Fn() -> bool,
     ) -> MacOsDiscoveryOutcome {
         MacOsDiscoveryOutcome::Ignored
     }
     fn register_deferred_window_on_worker_if_alive(
         &self,
-        _win: DiscoveredMacOsWindow,
+        _win: PendingMacOsWindow,
         _is_alive: &dyn Fn() -> bool,
     ) -> bool {
         false
@@ -1341,9 +1341,10 @@ fn process_worker_msg(
 /// tab drags never create dead ghost windows (`C5`).
 fn verify_and_register_deferred_window(
     shared: &WorkerShared,
-    mut win: DiscoveredMacOsWindow,
+    mut pending: PendingMacOsWindow,
     eng: &dyn PidWorkerEngineCallbacks,
 ) {
+    let win = &mut pending.window;
     let wid = win.snapshot.cg_window_id;
     let verified = with_tls_state(shared.pid, |st| {
         let elem = lookup_or_refresh_window_in_tls(st, wid)?;
@@ -1355,6 +1356,12 @@ fn verify_and_register_deferred_window(
             st.windows.remove(&wid);
             return None;
         };
+        if pending.created
+            && (st.app_meta.as_ref().is_some_and(|meta| meta.is_hidden)
+                || ax_copy_bool_attr(&st.app, "AXHidden").value == Ok(true))
+        {
+            win.app_is_hidden = true;
+        }
         let (snapshot, tab_fp) = ax_read_window_snapshot(
             &st.app,
             &elem,
@@ -1379,7 +1386,7 @@ fn verify_and_register_deferred_window(
     win.snapshot = snapshot;
     win.tab_fingerprint = tab_fp;
 
-    if eng.register_deferred_window_on_worker_if_alive(win, &|| {
+    if eng.register_deferred_window_on_worker_if_alive(pending, &|| {
         !shared.stop_requested.load(Ordering::Acquire)
     }) {
         let _ = with_tls_state(shared.pid, |st| {
@@ -1565,9 +1572,13 @@ fn enumerate_app_windows_on_worker(
                 break;
             }
             let wid = win.snapshot.cg_window_id;
-            let outcome = eng.on_window_discovered_detailed_if_alive(win, &|| {
-                !shared.stop_requested.load(Ordering::Acquire)
-            });
+            let outcome = eng.on_window_observed_if_alive(
+                PendingMacOsWindow {
+                    window: win,
+                    created: false,
+                },
+                &|| !shared.stop_requested.load(Ordering::Acquire),
+            );
             apply_discovery_outcome(shared.pid, wid, outcome);
         }
     }
@@ -1765,15 +1776,21 @@ fn handle_ax_window_created(
             app_name: meta.app_name,
             title,
             frame,
-            app_is_hidden: meta.is_hidden,
+            // NSWorkspace hide notifications may still be queued on the main thread.
+            app_is_hidden: meta.is_hidden
+                || ax_copy_bool_attr(&st.app, "AXHidden").value == Ok(true),
             snapshot,
             tab_fingerprint: tab_fp,
         }
     });
     if let Some(win) = discovered {
-        let outcome = eng.on_window_discovered_detailed_if_alive(win, &|| {
-            !shared.stop_requested.load(Ordering::Acquire)
-        });
+        let outcome = eng.on_window_observed_if_alive(
+            PendingMacOsWindow {
+                window: win,
+                created: true,
+            },
+            &|| !shared.stop_requested.load(Ordering::Acquire),
+        );
         apply_discovery_outcome(shared.pid, wid, outcome);
     }
 }
@@ -1875,16 +1892,16 @@ mod tests {
         fn sweep_pid_eui_restore(&self, _pid: u32, _force: bool) -> Option<Duration> {
             None
         }
-        fn on_window_discovered_detailed_if_alive(
+        fn on_window_observed_if_alive(
             &self,
-            _win: DiscoveredMacOsWindow,
+            _win: PendingMacOsWindow,
             _is_alive: &dyn Fn() -> bool,
         ) -> MacOsDiscoveryOutcome {
             MacOsDiscoveryOutcome::Ignored
         }
         fn register_deferred_window_on_worker_if_alive(
             &self,
-            _win: DiscoveredMacOsWindow,
+            _win: PendingMacOsWindow,
             _is_alive: &dyn Fn() -> bool,
         ) -> bool {
             false

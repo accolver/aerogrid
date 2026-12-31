@@ -198,6 +198,10 @@ pub struct TrayApp {
     pub name: String,
     pub pid: u32,
     pub count: usize,
+    /// Lifetime of the representative live window, never the reusable native handle.
+    pub token: u64,
+    pub floating: bool,
+    pub workspace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -225,6 +229,11 @@ pub struct TrayMenuState {
     /// Shell resolves its own window handles to app icons locally.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_window_ids: Vec<Vec<u64>>,
+    /// Parallel to the GNOME handle list. Zero means there is no stable application ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_window_tokens: Vec<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub workspace_labels: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub config_editor: bool,
     /// (monitor ID, visible workspace name) in the same spatial order as list-monitors.
@@ -233,6 +242,17 @@ pub struct TrayMenuState {
     pub focused_monitor_id: Option<String>,
     pub wal_warning: Option<String>,
     pub login_item_warning: Option<String>,
+}
+
+impl TrayMenuState {
+    /// Display only. Always use the canonical name for action dispatch.
+    #[must_use]
+    pub fn workspace_label(&self, name: &str) -> String {
+        self.workspace_labels
+            .get(name)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| name.to_owned(), |label| format!("[{name}] {label}"))
+    }
 }
 
 /// Non-blocking user actions emitted by the OS tray/menubar into `DaemonBrain` (`TDD.md §6.2, §7.3.4`).
@@ -247,6 +267,9 @@ pub enum TrayAction {
     /// Local desktop actions, never accepted via serialized bridge commands.
     #[serde(skip)]
     EditConfig,
+    /// Open an editor only. The daemon resolves this token against live windows.
+    #[serde(skip)]
+    AppSettings(u64),
     #[serde(skip)]
     OpenInEditor,
     /// Switch to the selected workspace name.
@@ -499,6 +522,13 @@ pub enum PlatformEvent {
         lifetime: OneShotPermit,
         at: SimInstant,
     },
+    /// Inventory/adoption events can arrive after the startup barrier.
+    MacWindowDiscovered {
+        info: Box<WindowCreationInfo>,
+        #[serde(skip)]
+        lifetime: OneShotPermit,
+        at: SimInstant,
+    },
     X11WindowCreated {
         info: Box<WindowCreationInfo>,
         lifetime: [u32; 4],
@@ -560,6 +590,10 @@ pub enum PlatformEvent {
     },
     WindowCreated {
         info: WindowCreationInfo,
+        at: SimInstant,
+    },
+    WindowDiscovered {
+        info: Box<WindowCreationInfo>,
         at: SimInstant,
     },
     WindowDestroyed {
@@ -730,6 +764,10 @@ pub enum PlatformEvent {
 /// actor and `PlanCoordinator` never stall on OS IPC.
 pub trait PlatformBackend: Send + Sync {
     fn capabilities(&self) -> BackendCapabilities;
+
+    /// Backends that own window admission can exempt the live editor before
+    /// intercepting its resize requests. Zero means no editor is running.
+    fn set_settings_pid(&self, _pid: std::sync::Arc<std::sync::atomic::AtomicU32>) {}
 
     /// Optional built-in-display park. Like the ordinary planner, never performs OS RPCs.
     fn plan_resized_park(

@@ -5,7 +5,9 @@
 
 pub mod brain;
 pub mod config_discovery;
+pub mod config_file;
 pub mod coordinator;
+pub mod desktop;
 pub mod echo;
 pub mod exec;
 mod loaded;

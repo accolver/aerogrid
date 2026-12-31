@@ -947,7 +947,11 @@ impl PlatformBackend for GnomeBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.cache.runtime_config = cfg;
-        if let Some((_, sender)) = &g.outbound {
+        // Authentication installs the sender before Hello. Until Hello replays
+        // both snapshots under this lock, coalesce startup changes in the cache.
+        if g.ready
+            && let Some((_, sender)) = &g.outbound
+        {
             let _ = sender.try_send(DaemonToGnomeBridge::UpdateRuntimeConfig {
                 wm_active: cfg.wm_active,
                 focus_follows_mouse: cfg.focus_follows_mouse,
@@ -961,7 +965,9 @@ impl PlatformBackend for GnomeBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.cache.tray_state = Some(state.clone());
-        if let Some((_, sender)) = &g.outbound {
+        if g.ready
+            && let Some((_, sender)) = &g.outbound
+        {
             let _ = sender.try_send(DaemonToGnomeBridge::UpdateTrayState {
                 state: Box::new(state),
             });
@@ -996,6 +1002,7 @@ impl PlatformBackend for GnomeBackend {
             // The actor has stopped. A replacement Hello during terminal
             // restoration must not re-enable pinning or grab shortcuts.
             g.cache.runtime_config.wm_active = false;
+            g.cache.tray_state = None;
             g.cache.active_bindings = None;
             g.foreground = None;
             g.binding_replay.revoke();
@@ -1329,16 +1336,23 @@ async fn write_gnome_commands(
         let Ok(mut json) = serde_json::to_vec(&msg) else {
             break;
         };
-        // Preserve counts first, then the legacy flat menu at the line cap.
+        // Drop display labels before live actions, then fall back to counts and flat names.
         if json.len() > MAX_BRIDGE_FRAME_BYTES
             && matches!(msg, DaemonToGnomeBridge::UpdateTrayState { .. })
         {
-            for compact in [false, true] {
+            for step in 0..3 {
                 if let DaemonToGnomeBridge::UpdateTrayState { state } = &mut msg {
-                    state.workspace_window_ids.clear();
-                    if compact {
-                        state.workspace_window_counts.clear();
-                        state.config_editor = false;
+                    match step {
+                        0 if state.workspace_labels.is_empty() => continue,
+                        0 => state.workspace_labels.clear(),
+                        1 => {
+                            state.workspace_window_ids.clear();
+                            state.workspace_window_tokens.clear();
+                        }
+                        _ => {
+                            state.workspace_window_counts.clear();
+                            state.config_editor = false;
+                        }
                     }
                 }
                 let Ok(bytes) = serde_json::to_vec(&msg) else {
@@ -1737,29 +1751,48 @@ fn handle_gnome_incoming_msg(
                 at: now,
             });
         }
-        GnomeBridgeToDaemon::TrayAction { action, workspace } => {
+        GnomeBridgeToDaemon::TrayAction {
+            action,
+            workspace,
+            token,
+        } => {
             let parsed = match action.as_str() {
-                "EditConfig" | "OpenInEditor" => {
+                "EditConfig" | "OpenInEditor" | "AppSettings" => {
                     let Ok(g) = shared.lock() else { return };
+                    let Some(state) = &g.cache.tray_state else {
+                        return;
+                    };
                     if workspace.is_some()
                         || g.read_only
                         || !g.ready
-                        || !g.cache.runtime_config.wm_active
+                        || state.read_only
+                        || !state.config_editor
                         || g.outbound.as_ref().is_none_or(|(id, _)| *id != epoch)
-                        || !g
-                            .cache
-                            .tray_state
-                            .as_ref()
-                            .is_some_and(|s| s.config_editor && s.enabled && !s.read_only)
                     {
                         return;
                     }
-                    Some(if action == "EditConfig" {
-                        aero_platform::TrayAction::EditConfig
-                    } else {
-                        aero_platform::TrayAction::OpenInEditor
-                    })
+                    let active = state.enabled && g.cache.runtime_config.wm_active;
+                    match (action.as_str(), token) {
+                        ("EditConfig", None) if active || !state.enabled => {
+                            Some(aero_platform::TrayAction::EditConfig)
+                        }
+                        ("OpenInEditor", None) if active => {
+                            Some(aero_platform::TrayAction::OpenInEditor)
+                        }
+                        ("AppSettings", Some(token))
+                            if active
+                                && token != 0
+                                && state
+                                    .workspace_window_tokens
+                                    .iter()
+                                    .any(|row| row.contains(&token)) =>
+                        {
+                            Some(aero_platform::TrayAction::AppSettings(token))
+                        }
+                        _ => None,
+                    }
                 }
+                _ if token.is_some() => None,
                 _ => parse_wire_tray_action(&action, workspace),
             };
             if let Some(parsed) = parsed {

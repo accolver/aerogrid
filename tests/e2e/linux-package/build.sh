@@ -55,6 +55,9 @@ for bin in aerogrid aerogrid-daemon; do
     dynamic=$(readelf -d "$root/usr/bin/$bin")
     [[ $dynamic == *NEEDED* && $dynamic != *libxcb* && $dynamic != *libxkbcommon* ]]
 done
+check_file bin/aerogrid-settings 755
+check_file share/applications/org.aerogrid.Settings.desktop 644 packaging/linux/org.aerogrid.Settings.desktop
+grep -Fxq 'Exec=aerogrid-settings' "$root/usr/share/applications/org.aerogrid.Settings.desktop"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$src/Cargo.toml")
 [[ -n $version ]]
 [[ $("$root/usr/bin/aerogrid" --version) == "aerogrid CLI client version: $version" ]]

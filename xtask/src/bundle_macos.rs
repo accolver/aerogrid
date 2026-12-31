@@ -4,10 +4,10 @@
 //!
 //! Pipeline order (`TDD.md §10.2, §11`, `AGENTS.md §4`, Review #1 `C7`):
 //! 1. Optional universal binary merge via `/usr/bin/lipo -create` + `-info` (STRICTLY BEFORE signing)
-//! 2. Stage `AeroGrid.app` (`Contents/Info.plist`, `Contents/Resources/AppIcon.icns`, `AeroGridDaemon`, `aerogrid-watchdog`, `aerogrid`)
+//! 2. Stage `AeroGrid.app` (`Contents/Info.plist`, `Contents/Resources/AppIcon.icns`, `AeroGridDaemon`, `aerogrid-watchdog`, `aerogrid`, `aerogrid-settings`)
 //! 3. Audit Mach-O linkage via `/usr/bin/otool -L` (zero `ScreenCaptureKit`/`HIToolbox` on daemon;
 //!    zero of 10 GUI/AX/Audio/IOKit/SM frameworks on `aerogrid-watchdog` & `aerogrid`)
-//! 4. Sign strictly **inside-out** (`aerogrid-watchdog` -> `aerogrid` -> `AeroGrid.app`) via
+//! 4. Sign strictly **inside-out** (`aerogrid-watchdog` -> `aerogrid` -> `aerogrid-settings` -> `AeroGrid.app`) via
 //!    `/usr/bin/codesign` (NEVER `--deep`, zero `app-sandbox=false` entitlement, explicit helper
 //!    `--identifier`, `--options runtime --timestamp` for Developer ID) + `--verify --strict`
 //! 5. Optional `.app`-first notarization (`ditto` zip in RAII tempdir -> `xcrun notarytool submit
@@ -31,6 +31,7 @@ const MACOS_APP_ICON_ICNS: &[u8] = include_bytes!("../../packaging/macos/AppIcon
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacOsBinaryRole {
     MainDaemon,
+    Settings,
     Watchdog,
     Cli,
 }
@@ -253,6 +254,8 @@ fn resolve_bundle_bin_dir(
             "--bin",
             "aerogrid-watchdog",
             "--bin",
+            "aerogrid-settings",
+            "--bin",
             "aerogrid",
         ];
         if opts.release {
@@ -404,7 +407,7 @@ pub fn dmg_filename(version: &str, universal: bool) -> String {
 /// Order invariants enforced:
 /// - `lipo` runs strictly BEFORE `codesign` (never `lipo` after signing).
 /// - `otool -L` runs BEFORE `codesign`.
-/// - Inside-out `codesign` signs `aerogrid-watchdog` -> `aerogrid` -> `AeroGrid.app`.
+/// - Inside-out `codesign` signs all nested binaries before `AeroGrid.app`.
 /// - `.app` notarization & stapling completes strictly BEFORE `.dmg` creation & `.dmg` notarization.
 #[must_use]
 pub fn build_release_pipeline_plan(
@@ -422,7 +425,12 @@ pub fn build_release_pipeline_plan(
         ));
     }
     let macos_dir = bundle_path.join("Contents").join("MacOS");
-    for bin in ["AeroGridDaemon", "aerogrid-watchdog", "aerogrid"] {
+    for bin in [
+        "AeroGridDaemon",
+        "aerogrid-watchdog",
+        "aerogrid",
+        "aerogrid-settings",
+    ] {
         steps.push(PlannedStep {
             label: "otool-audit",
             program: "/usr/bin/otool".to_owned(),
@@ -468,11 +476,16 @@ pub fn build_release_pipeline_plan(
     steps
 }
 
-/// Builds `/usr/bin/lipo -create` + `-info` steps for all three Mach-O binaries (`C7`).
+/// Builds `/usr/bin/lipo -create` + `-info` steps for all Mach-O binaries (`C7`).
 #[must_use]
 pub fn universal_lipo_steps(arm_dir: &Path, x64_dir: &Path, out_dir: &Path) -> Vec<PlannedStep> {
-    let mut steps = Vec::with_capacity(6);
-    for bin in ["aerogrid-daemon", "aerogrid-watchdog", "aerogrid"] {
+    let mut steps = Vec::with_capacity(8);
+    for bin in [
+        "aerogrid-daemon",
+        "aerogrid-watchdog",
+        "aerogrid",
+        "aerogrid-settings",
+    ] {
         let arm_bin = arm_dir.join(bin).to_string_lossy().into_owned();
         let x64_bin = x64_dir.join(bin).to_string_lossy().into_owned();
         let out_bin = out_dir.join(bin).to_string_lossy().into_owned();
@@ -616,7 +629,7 @@ pub fn dmg_create_sign_notarize_steps(
 #[cfg(any(target_os = "macos", test))]
 pub fn audit_otool_linkage(role: MacOsBinaryRole, otool_output: &str) -> Result<(), Vec<String>> {
     let banned = match role {
-        MacOsBinaryRole::MainDaemon => BANNED_DAEMON_FRAMEWORKS,
+        MacOsBinaryRole::MainDaemon | MacOsBinaryRole::Settings => BANNED_DAEMON_FRAMEWORKS,
         MacOsBinaryRole::Watchdog | MacOsBinaryRole::Cli => BANNED_HELPER_FRAMEWORKS,
     };
     let mut violations = Vec::new();
@@ -655,6 +668,10 @@ fn audit_staged_bundle_otool(bundle_path: &Path) -> Result<(), String> {
             macos_dir.join("aerogrid-watchdog"),
         ),
         (MacOsBinaryRole::Cli, macos_dir.join("aerogrid")),
+        (
+            MacOsBinaryRole::Settings,
+            macos_dir.join("aerogrid-settings"),
+        ),
     ];
     let mut all_violations = Vec::new();
     for (role, path) in checks {
@@ -841,16 +858,21 @@ pub fn render_info_plist(version: &str, release: bool) -> String {
 /// Order:
 /// 1. `Contents/MacOS/aerogrid-watchdog` (`--identifier io.aerogrid.watchdog`)
 /// 2. `Contents/MacOS/aerogrid` (`--identifier io.aerogrid.cli`)
-/// 3. `AeroGrid.app` (enclosing bundle & `CFBundleExecutable` seal — no `app-sandbox=false` entitlement)
+/// 3. `Contents/MacOS/aerogrid-settings` (`--identifier io.aerogrid.settings`)
+/// 4. `AeroGrid.app` (enclosing bundle & `CFBundleExecutable` seal — no `app-sandbox=false` entitlement)
 #[must_use]
 pub fn inside_out_codesign_invocations(bundle_path: &Path, identity: &str) -> Vec<Vec<String>> {
     let macos_dir = bundle_path.join("Contents").join("MacOS");
-    let targets: [(PathBuf, Option<&str>); 3] = [
+    let targets = [
         (
             macos_dir.join("aerogrid-watchdog"),
             Some("io.aerogrid.watchdog"),
         ),
         (macos_dir.join("aerogrid"), Some("io.aerogrid.cli")),
+        (
+            macos_dir.join("aerogrid-settings"),
+            Some("io.aerogrid.settings"),
+        ),
         (bundle_path.to_path_buf(), None),
     ];
     targets
@@ -885,6 +907,7 @@ pub fn inside_out_codesign_verify_invocations(bundle_path: &Path) -> Vec<Vec<Str
     let targets = [
         macos_dir.join("aerogrid-watchdog"),
         macos_dir.join("aerogrid"),
+        macos_dir.join("aerogrid-settings"),
         bundle_path.to_path_buf(),
     ];
     targets
@@ -946,6 +969,7 @@ pub fn stage_macos_app_bundle(
         ("aerogrid-daemon", "AeroGridDaemon"),
         ("aerogrid-watchdog", "aerogrid-watchdog"),
         ("aerogrid", "aerogrid"),
+        ("aerogrid-settings", "aerogrid-settings"),
     ];
     for (src_name, dst_name) in copies {
         let src = bin_dir.join(src_name);
@@ -999,7 +1023,7 @@ mod tests {
     fn inside_out_codesign_never_uses_deep_sets_helper_ids_and_signs_before_bundle() {
         let bundle = Path::new("/tmp/AeroGrid.app");
         let invocations = inside_out_codesign_invocations(bundle, "-");
-        assert_eq!(invocations.len(), 3);
+        assert_eq!(invocations.len(), 4);
         for args in &invocations {
             assert!(
                 !args.iter().any(|a| a.contains("deep")),
@@ -1020,8 +1044,13 @@ mod tests {
             invocations[1].last().map(Path::new),
             Some(bundle.join("Contents/MacOS/aerogrid").as_path())
         );
-        assert!(!invocations[2].contains(&"--identifier".to_owned()));
-        assert_eq!(invocations[2].last().map(Path::new), Some(bundle));
+        assert!(invocations[2].contains(&"io.aerogrid.settings".to_owned()));
+        assert_eq!(
+            invocations[2].last().map(Path::new),
+            Some(bundle.join("Contents/MacOS/aerogrid-settings").as_path())
+        );
+        assert!(!invocations[3].contains(&"--identifier".to_owned()));
+        assert_eq!(invocations[3].last().map(Path::new), Some(bundle));
 
         let dev_id = inside_out_codesign_invocations(bundle, "Developer ID Application: Test");
         assert!(dev_id[0].contains(&"--options".to_owned()));
@@ -1030,7 +1059,8 @@ mod tests {
         assert!(dev_id[0].contains(&"--".to_owned()));
 
         let verifications = inside_out_codesign_verify_invocations(bundle);
-        assert_eq!(verifications.len(), 3);
+        assert_eq!(verifications.len(), 4);
+        assert_eq!(verifications[2].last(), invocations[2].last());
         assert!(verifications[0].contains(&"--strict".to_owned()));
         assert!(verifications[0].contains(&"--".to_owned()));
     }
@@ -1112,6 +1142,7 @@ AeroGridDaemon:
 \t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
 ";
         assert!(audit_otool_linkage(MacOsBinaryRole::MainDaemon, clean_daemon).is_ok());
+        assert!(audit_otool_linkage(MacOsBinaryRole::Settings, clean_daemon).is_ok());
 
         let bad_daemon = "\
 AeroGridDaemon:
@@ -1122,6 +1153,7 @@ AeroGridDaemon:
             panic!("expected otool audit failure for bad_daemon");
         };
         assert_eq!(err.len(), 2, "got {err:?}");
+        assert!(audit_otool_linkage(MacOsBinaryRole::Settings, bad_daemon).is_err());
 
         let clean_helper = "\
 aerogrid-watchdog:
@@ -1197,7 +1229,12 @@ AeroGridDaemon (architecture x86_64):
         let bin_dir = tmp.path().join("bins");
         let out_dir = tmp.path().join("out");
         assert!(fs::create_dir_all(&bin_dir).is_ok());
-        for bin in ["aerogrid-daemon", "aerogrid-watchdog", "aerogrid"] {
+        for bin in [
+            "aerogrid-daemon",
+            "aerogrid-watchdog",
+            "aerogrid",
+            "aerogrid-settings",
+        ] {
             assert!(fs::write(bin_dir.join(bin), b"fake-macho").is_ok());
         }
 
@@ -1209,6 +1246,7 @@ AeroGridDaemon (architecture x86_64):
         assert!(bundle.join("Contents/MacOS/AeroGridDaemon").is_file());
         assert!(bundle.join("Contents/MacOS/aerogrid-watchdog").is_file());
         assert!(bundle.join("Contents/MacOS/aerogrid").is_file());
+        assert!(bundle.join("Contents/MacOS/aerogrid-settings").is_file());
         let icon_path = bundle.join("Contents/Resources/AppIcon.icns");
         assert!(icon_path.is_file());
         let icns = fs::read(&icon_path).unwrap_or_default();

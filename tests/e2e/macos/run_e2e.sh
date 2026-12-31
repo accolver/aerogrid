@@ -10,7 +10,7 @@ out="${AEROGRID_E2E_APP_DIR:-$PWD/target/debug}"
 app="$out/AeroGrid.app"
 bin="$app/Contents/MacOS"
 # Rebuilding ad-hoc signed binaries can invalidate TCC grants. Stage before granting.
-for target in "$bin/aerogrid-watchdog" "$bin/aerogrid" "$app"; do
+for target in "$bin/aerogrid-watchdog" "$bin/aerogrid" "$bin/aerogrid-settings" "$app"; do
     codesign --verify --strict --verbose=2 "$target"
 done
 umask 077

@@ -70,11 +70,15 @@ jobs:
             echo "ERROR: aerogrid-daemon must not dynamically link libxcb, libxkbcommon, libdbus-1, libpulse, or libwayland-client"
             exit 1
           fi
+      - name: Windows portable bundle with standard Settings manifest
+        if: runner.os == 'Windows'
+        run: cargo xtask bundle-windows --portable-zip
       - name: macOS bundle staging, inside-out codesign & otool -L linking audit
         if: runner.os == 'macOS'
         run: |
           cargo xtask bundle-macos
           APP="target/debug/AeroGrid.app/Contents/MacOS"
+          test -x "$APP/aerogrid-settings"
           DAEMON_LINKS="$(otool -arch all -L "$APP/AeroGridDaemon" | grep -v ':$')"
           if printf '%s\n' "$DAEMON_LINKS" | grep -E 'ScreenCaptureKit|HIToolbox'; then
             echo "ERROR: AeroGridDaemon must never link ScreenCaptureKit or HIToolbox directly"

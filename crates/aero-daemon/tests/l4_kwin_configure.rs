@@ -513,7 +513,7 @@ impl WalWriter for LateAck {
 #[tokio::test]
 async fn kwin_late_acks_need_one_final_fresh_authorization() {
     for (delay_through, refresh) in [(3, false), (4, false), (3, true)] {
-        tokio::time::timeout(LIMIT, late_ack_case(delay_through, refresh))
+        tokio::time::timeout(LIMIT, Box::pin(late_ack_case(delay_through, refresh)))
             .await
             .unwrap();
     }

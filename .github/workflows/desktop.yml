@@ -83,7 +83,7 @@ jobs:
       - name: Install GNOME Shell, software renderer and GTK
         if: matrix.desktop == 'gnome'
         run: bash .github/scripts/install-ubuntu-packages.sh gnome-shell dbus-daemon libgl1-mesa-dri python3-gi gir1.2-gtk-3.0 python3-pyqt6 qt6-wayland
-      - run: cargo build --locked --bin aerogrid-daemon --bin aerogrid
+      - run: cargo build --locked --bin aerogrid-daemon --bin aerogrid --bin aerogrid-settings
       - name: Lint GNOME sources and the installed extension
         if: matrix.desktop == 'gnome'
         run: |
@@ -126,7 +126,7 @@ jobs:
         if: matrix.desktop == 'gnome'
         run: |
           python3 -B tests/e2e/test_gnome_mid_show.py
-          cargo build --release --locked --bin aerogrid-daemon --bin aerogrid
+          cargo build --release --locked --bin aerogrid-daemon --bin aerogrid --bin aerogrid-settings
           export AEROGRID_DIAGNOSTICS="$RUNNER_TEMP/desktop-diagnostics/mid-show"
           mkdir -p "$AEROGRID_DIAGNOSTICS"
           AEROGRID_MID_SHOW=1 bash tests/e2e/linux-wayland/run-compositor.sh gnome
@@ -145,6 +145,7 @@ jobs:
             -v "$RUNNER_TEMP/desktop-diagnostics:/diagnostics" \
             -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
             -v "$PWD/target/debug/aerogrid-daemon:/workspace/target/debug/aerogrid-daemon:ro" \
+            -v "$PWD/target/debug/aerogrid-settings:/workspace/target/debug/aerogrid-settings:ro" \
             -v "$PWD/target/debug/aerogrid:/workspace/target/debug/aerogrid:ro" aerogrid-desktop
       - name: Retain failed compositor observations and recovery evidence
         if: failure()
@@ -172,7 +173,7 @@ jobs:
           shared-key: desktop-ubuntu-24.04
           save-if: false
       - run: python3 -B tests/e2e/test_gnome48_refresh.py
-      - run: cargo build --locked --bin aerogrid-daemon --bin aerogrid
+      - run: cargo build --locked --bin aerogrid-daemon --bin aerogrid --bin aerogrid-settings
       - name: Repeat the GTK refresh and recovery sequence in fresh containers
         run: |
           docker build --target gnome48 --build-arg FIXTURE_UID="$(id -u)" -t aerogrid-gnome48 -f tests/e2e/linux-wayland/Containerfile.desktop tests/e2e/linux-wayland

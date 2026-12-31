@@ -724,6 +724,8 @@ pub struct DaemonBrain {
     pub(super) active_mode: Option<String>,
     pub(super) enabled: bool,
     pub(super) during_startup: bool,
+    // Independent of the callback matcher and whether after-startup-command is configured.
+    launch_placement_ready: bool,
     pub(super) shutdown_requested: bool,
     /// When `true` (e.g. macOS `C4`), external clean-shutdown orchestration runs the single
     /// authoritative restore pass after `PlanCoordinator` quiesces and OS workers stop (`H9`).
@@ -784,6 +786,7 @@ pub struct DaemonBrain {
     pub(super) last_left_mouse_up_at: Option<SimInstant>,
     /// Last tray menu snapshot pushed to backend (dirty-diff avoids redundant main-thread updates, `M3`).
     pub(super) last_tray_state: Option<TrayMenuState>,
+    pub(super) settings_editor: Option<crate::desktop::Editor>,
     /// Last EWMH desktop/workarea snapshot pushed to Linux X11 backend (dirty-diff avoids redundant
     /// root/window property churn, `H1`, `M4`).
     pub(super) last_ewmh_desktops: Option<WorkspaceDesktopSnapshot>,
@@ -903,6 +906,7 @@ impl DaemonBrain {
             active_mode: initial_mode,
             enabled: true,
             during_startup: false,
+            launch_placement_ready: false,
             shutdown_requested: false,
             defer_shutdown_restore: false,
             last_restore_summary: None,
@@ -940,6 +944,7 @@ impl DaemonBrain {
             last_native_drag_end: None,
             last_left_mouse_up_at: None,
             last_tray_state: None,
+            settings_editor: None,
             last_ewmh_desktops: None,
             plan_hidden_handles: BTreeMap::new(),
             pending_x11_hides: BTreeMap::new(),
@@ -1390,6 +1395,22 @@ impl DaemonBrain {
                     name: win.app_name.clone(),
                     pid: win.pid,
                     count: 0,
+                    token: if win.app_id.trim().is_empty() {
+                        0
+                    } else {
+                        win.id.0
+                    },
+                    floating: self
+                        .config
+                        .app_launch
+                        .get(&win.app_id)
+                        .is_some_and(|r| r.floating),
+                    workspace: self
+                        .config
+                        .app_launch
+                        .get(&win.app_id)
+                        .and_then(|r| r.workspace.as_ref())
+                        .map(|w| w.as_str().to_owned()),
                 });
             entry.count += 1;
         }
@@ -1452,9 +1473,11 @@ impl DaemonBrain {
         // Shell already owns these handles. Keep the app metadata local.
         let mut workspace_window_counts = Vec::new();
         let mut workspace_window_ids = Vec::new();
+        let mut workspace_window_tokens = Vec::new();
         if self.profile == TargetProfile::LinuxGnome {
             workspace_window_counts.resize(workspaces.len(), 0);
             workspace_window_ids.resize_with(workspaces.len(), Vec::new);
+            workspace_window_tokens.resize_with(workspaces.len(), Vec::new);
             for (key, win) in self.world.windows() {
                 if !win.is_alive() {
                     continue;
@@ -1465,6 +1488,11 @@ impl DaemonBrain {
                         workspace_window_counts[i] += 1;
                         if let Some(handle) = win.platform_handle() {
                             workspace_window_ids[i].push(handle.0);
+                            workspace_window_tokens[i].push(if win.app_id.trim().is_empty() {
+                                0
+                            } else {
+                                win.id.0
+                            });
                         }
                     }
                 }
@@ -1473,6 +1501,8 @@ impl DaemonBrain {
         let next = TrayMenuState {
             workspace_window_counts,
             workspace_window_ids,
+            workspace_window_tokens,
+            workspace_labels: self.config.workspace_labels.clone(),
             config_editor: self.profile == TargetProfile::LinuxGnome,
             mac,
             visible_workspaces,
@@ -1495,6 +1525,7 @@ impl DaemonBrain {
     /// installation, and initial window adoption kick-off (`H1`), and triggers one-shot startup
     /// `start-at-login` synchronization (`H4`, `H8`).
     pub fn enqueue_after_startup_command(&mut self) -> bool {
+        self.launch_placement_ready = true;
         if !self.after_startup_dispatched {
             self.sync_start_at_login(true);
         }
@@ -1662,9 +1693,16 @@ impl DaemonBrain {
         now: SimInstant,
     ) {
         self.advance_now(now);
-        self.auto_unlock_on_live_activity();
 
         let effective_ro = self.read_only_daemon || connection_read_only;
+        // Local desktop activation uses the authenticated IPC transport, never
+        // a caller-provided PID, path or launch command. This also covers X11.
+        if request.args == ["internal-open-settings"] {
+            let reply = self.activate_settings(request, effective_ro);
+            self.push_ipc_reply(request_id, reply);
+            return;
+        }
+        self.auto_unlock_on_live_activity();
         let cmd = match parse_cmd_args(&request.args) {
             ParsedCmd::Help(help) => {
                 self.push_ipc_reply(
@@ -2298,6 +2336,15 @@ impl DaemonBrain {
                 self.advance_now(at);
                 self.mac_lifetimes.insert(info.handle, lifetime);
                 self.handle_window_created(*info, at);
+            }
+            PlatformEvent::MacWindowDiscovered { info, lifetime, at } => {
+                self.advance_now(at);
+                self.mac_lifetimes.insert(info.handle, lifetime);
+                self.handle_window_created_inner(*info, at, true, false);
+            }
+            PlatformEvent::WindowDiscovered { info, at } => {
+                self.advance_now(at);
+                self.handle_window_created_inner(*info, at, true, false);
             }
             PlatformEvent::WindowCreated { info, at } => {
                 self.advance_now(at);
@@ -2978,7 +3025,7 @@ impl DaemonBrain {
         }
         // Adopt all newly discovered windows BEFORE emitting a SINGLE batched layout plan (`R2-H3`)!
         for info in newly_created {
-            self.handle_window_created_inner(info, at, false);
+            self.handle_window_created_inner(info, at, false, false);
         }
 
         self.sync_runtime_backend_config();
@@ -3112,7 +3159,40 @@ impl DaemonBrain {
     }
 
     fn handle_window_created(&mut self, info: WindowCreationInfo, at: SimInstant) {
-        self.handle_window_created_inner(info, at, true);
+        self.handle_window_created_inner(info, at, true, true);
+    }
+
+    fn initial_window_target(
+        &mut self,
+        info: &WindowCreationInfo,
+        interactive: bool,
+    ) -> (WorkspaceKey, bool) {
+        // Bridge snapshots use batched adoption, including reconnects after startup.
+        // Native dialogs/transients classified as floating retain their default placement.
+        if interactive
+            && self.launch_placement_ready
+            && !self.during_startup
+            && self.enabled
+            && !self.read_only_daemon
+            && !self.world.is_lock_frozen()
+            && !info.is_floating_default
+            && !info.is_native_fullscreen
+            && !info.is_minimized
+            && !self.hidden_handles.contains(&info.handle)
+            && let Some(rule) = self.config.app_launch.get(&info.app_id)
+        {
+            let target_ws = if let Some(name) = &rule.workspace {
+                let monitor = self.world.resolve_assigned_monitor_for_name(name);
+                self.world.ensure_workspace_on_monitor(name, monitor)
+            } else {
+                self.world.workspace_for_new_window(info.frame)
+            };
+            return (target_ws, rule.floating);
+        }
+        (
+            self.world.workspace_for_new_window(info.frame),
+            info.is_floating_default,
+        )
     }
 
     /// Selects the tiling parent for a newly created window on `target_ws`.
@@ -3146,12 +3226,33 @@ impl DaemonBrain {
         }
     }
 
+    fn initial_window_decision(&mut self, floating: bool) -> WindowDecision {
+        let next_override = self.next_window_layout_override.take();
+        if matches!(
+            next_override,
+            Some(aero_cli_args::LayoutDescription::Floating)
+        ) || (next_override.is_none() && floating)
+        {
+            WindowDecision::Float
+        } else {
+            WindowDecision::Tile
+        }
+    }
+
     fn handle_window_created_inner(
         &mut self,
         info: WindowCreationInfo,
         at: SimInstant,
         emit_immediately: bool,
+        interactive: bool,
     ) {
+        if self
+            .settings_editor
+            .as_ref()
+            .is_some_and(|editor| editor.owns(info.pid))
+        {
+            return;
+        }
         let handle = info.handle;
         if info.is_xwayland {
             self.xwayland_handles.insert(handle);
@@ -3176,18 +3277,9 @@ impl DaemonBrain {
             return;
         }
 
-        let target_ws = self.world.workspace_for_new_window(info.frame);
+        let (target_ws, floating) = self.initial_window_target(&info, interactive);
         let root = self.world.workspaces()[target_ws].root_tiling();
-        let next_override = self.next_window_layout_override.take();
-        let decision = if matches!(
-            next_override,
-            Some(aero_cli_args::LayoutDescription::Floating)
-        ) || (next_override.is_none() && info.is_floating_default)
-        {
-            WindowDecision::Float
-        } else {
-            WindowDecision::Tile
-        };
+        let decision = self.initial_window_decision(floating);
         // Preserve orthogonal `base_decision` (`Float` vs `Tile`) so fullscreen/minimized floating
         // dialogs restore cleanly to `Floating` (`TDD.md §8.3`, `R2-H2`).
         let restore_to = if matches!(decision, WindowDecision::Float) {
@@ -4280,6 +4372,86 @@ impl DaemonBrain {
         }
     }
 
+    fn activate_settings(&self, request: ClientRequest, read_only: bool) -> ServerAnswer {
+        if !read_only
+            && request.stdin.is_empty()
+            && request.window_id.into_option().is_none()
+            && request.workspace.into_option().is_none()
+            && let Some(editor) = &self.settings_editor
+            && let Some(snapshot) = self.settings_snapshot(None)
+            && editor.show(snapshot)
+        {
+            ServerAnswer::ok("", &self.server_version_and_hash)
+        } else {
+            ServerAnswer::fail(
+                "Settings unavailable in this session",
+                &self.server_version_and_hash,
+            )
+        }
+    }
+
+    fn settings_snapshot(&self, selection: Option<u64>) -> Option<crate::desktop::Snapshot> {
+        use crate::desktop::{AppInfo, Snapshot};
+        if self.read_only_daemon || self.world.is_lock_frozen() || self.is_shutdown_requested() {
+            return None;
+        }
+        let state = self.last_tray_state.as_ref();
+        let mut apps = BTreeMap::new();
+        let mut quick = None;
+        for (key, win) in self.world.windows() {
+            if !win.is_alive() || win.app_id.trim().is_empty() {
+                continue;
+            }
+            let Some(ws) = self.world.window_workspace(key) else {
+                continue;
+            };
+            let name = self.world.workspaces()[ws].name.as_str();
+            if selection == Some(win.id.0) && win.id.0 != 0 {
+                let state = state?;
+                let in_menu = state.mac.by_workspace.get(name).is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|app| app.token == win.id.0 && app.id == win.app_id)
+                }) || state
+                    .workspaces
+                    .iter()
+                    .zip(&state.workspace_window_tokens)
+                    .any(|(ws, ids)| ws == name && ids.contains(&win.id.0));
+                if in_menu {
+                    quick = Some(win.app_id.clone());
+                }
+            }
+            apps.entry(&win.app_id).or_insert(&win.app_name);
+        }
+        if selection.is_some() && quick.is_none() {
+            return None;
+        }
+        Some(Snapshot {
+            profile: self.profile,
+            path: self.config_path.clone(),
+            explicit: self.explicit_config_path.is_some(),
+            native_tabs: self.config.experimental_native_tabs,
+            workspaces: state.map_or_else(
+                || {
+                    self.world
+                        .workspaces()
+                        .iter()
+                        .map(|(_, ws)| ws.name.as_str().to_owned())
+                        .collect()
+                },
+                |menu| menu.workspaces.clone(),
+            ),
+            apps: apps
+                .into_iter()
+                .map(|(id, name)| AppInfo {
+                    id: id.clone(),
+                    name: name.clone(),
+                })
+                .collect(),
+            quick,
+        })
+    }
+
     fn handle_tray_action(&mut self, action: TrayAction) {
         match action {
             TrayAction::Quit | TrayAction::ResetAccessibilityTcc => {
@@ -4287,8 +4459,18 @@ impl DaemonBrain {
             }
             TrayAction::ExitModeToMain => self.urgent_exit_mode_to_main(),
             TrayAction::ToggleEnable => self.handle_tray_toggle_enable(),
-            // Local editor actions are handled off-Brain by the desktop event sink.
-            TrayAction::EditConfig | TrayAction::OpenInEditor => {}
+            TrayAction::EditConfig | TrayAction::AppSettings(_) => {
+                let selection = match action {
+                    TrayAction::AppSettings(id) => Some(id),
+                    _ => None,
+                };
+                if let Some(editor) = &self.settings_editor
+                    && let Some(snapshot) = self.settings_snapshot(selection)
+                {
+                    editor.show(snapshot);
+                }
+            }
+            TrayAction::OpenInEditor => {}
             TrayAction::ReloadConfig => {
                 if self.enabled && !self.read_only_daemon {
                     self.enqueue_internal_cmd(CmdArgs::ReloadConfig {
@@ -8195,6 +8377,39 @@ mod runtime_gaps_tests {
             sync_plan_execution: true,
         };
         DaemonBrain::new(cfg, backend, coord, SubscriberHub::new(), SimInstant(0))
+    }
+
+    #[test]
+    fn editor_activation_respects_lock_and_read_only_without_thawing() {
+        let mut brain = make_brain(
+            "config-version = 2",
+            vec![test_monitor("one", 0, 1200)],
+            false,
+            None,
+        );
+        brain.profile = TargetProfile::Windows;
+        let (editor, requests) = crate::desktop::Editor::capture();
+        brain.settings_editor = Some(editor);
+        let activate = |brain: &mut DaemonBrain, read_only| {
+            let req = ClientRequest::new(
+                vec!["internal-open-settings".into()],
+                String::new(),
+                None,
+                None,
+            );
+            brain.submit_ipc_request(1, req, read_only, SimInstant(5));
+            brain.take_completed_ipc()[0].answer.exit_code
+        };
+        assert_ne!(activate(&mut brain, true), 0);
+        assert!(requests.try_recv().is_err());
+        assert_eq!(activate(&mut brain, false), 0);
+        assert!(requests.try_recv().is_ok());
+        brain.handle_session_locked(SimInstant(5));
+        for read_only in [false, true] {
+            assert_ne!(activate(&mut brain, read_only), 0);
+            assert!(brain.world.is_lock_frozen());
+            assert!(requests.try_recv().is_err());
+        }
     }
 
     fn run_shell_exit(brain: &mut DaemonBrain, line: &str) -> i32 {

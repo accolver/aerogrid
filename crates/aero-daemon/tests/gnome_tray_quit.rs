@@ -134,10 +134,11 @@ async fn quit(scenario: Scenario) -> Result<()> {
         .write_all(b"{\"type\":\"Hello\",\"protocol_version\":1}\n")
         .await?;
     let replay = lines.next_line().await?.ok_or("no authenticated replay")?;
-    assert!(matches!(
-        serde_json::from_str(&replay)?,
-        DaemonToGnomeBridge::UpdateRuntimeConfig { .. }
-    ));
+    let first: DaemonToGnomeBridge = serde_json::from_str(&replay)?;
+    assert!(
+        matches!(first, DaemonToGnomeBridge::UpdateRuntimeConfig { .. }),
+        "expected runtime configuration first, received {first:?}"
+    );
     writer
         .write_all(b"{\"type\":\"TrayAction\",\"action\":\"Quit\"}\n")
         .await?;

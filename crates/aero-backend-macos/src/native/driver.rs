@@ -15,8 +15,8 @@ use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 
 use crate::engine::{
-    DiscoveredMacOsWindow, HotkeyReplaceDoneCb, MacOsDiscoveryOutcome, MacOsEngine,
-    MacOsSystemDriver, PidDrainSchedule, VolumeAdjustDoneCb,
+    HotkeyReplaceDoneCb, MacOsDiscoveryOutcome, MacOsEngine, MacOsSystemDriver, PendingMacOsWindow,
+    PidDrainSchedule, VolumeAdjustDoneCb,
 };
 use crate::eui::AxCallResult;
 use crate::keymap::CarbonHotkeySpec;
@@ -113,17 +113,17 @@ impl PidWorkerEngineCallbacks for MacOsEngine<LiveMacOsDriver> {
         MacOsEngine::sweep_pid_eui_restore(self, pid, force)
     }
 
-    fn on_window_discovered_detailed_if_alive(
+    fn on_window_observed_if_alive(
         &self,
-        win: DiscoveredMacOsWindow,
+        win: PendingMacOsWindow,
         is_alive: &dyn Fn() -> bool,
     ) -> MacOsDiscoveryOutcome {
-        MacOsEngine::on_window_discovered_detailed_if_alive(self, win, is_alive)
+        MacOsEngine::on_window_observed_if_alive(self, win, is_alive)
     }
 
     fn register_deferred_window_on_worker_if_alive(
         &self,
-        win: DiscoveredMacOsWindow,
+        win: PendingMacOsWindow,
         is_alive: &dyn Fn() -> bool,
     ) -> bool {
         MacOsEngine::register_deferred_window_on_worker_if_alive(self, win, is_alive)
@@ -432,7 +432,7 @@ impl MacOsSystemDriver for LiveMacOsDriver {
         self.pool.arm_eui_timer(pid);
     }
 
-    fn schedule_stage0_flush(&self, windows: Vec<DiscoveredMacOsWindow>) -> bool {
+    fn schedule_stage0_flush(&self, windows: Vec<PendingMacOsWindow>) -> bool {
         for win in windows {
             let _ = self.pool.schedule_deferred_registration(win);
         }

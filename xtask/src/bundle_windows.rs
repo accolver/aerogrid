@@ -6,10 +6,10 @@
 //!    for `--ui-access`, `uiAccess="false"` otherwise) and `WiX` source (`perUser` vs `perMachine`
 //!    in `ProgramFiles64Folder` + `EmbedCab="yes"`).
 //! 2. Build `aerogrid-daemon` (with `--features ui_access` when `--ui-access` is set) and
-//!    `aerogrid` (unless `--skip-build`, `--msi-only`, or `--dry-run`).
+//!    `aerogrid` and `aerogrid-settings` (unless `--skip-build`, `--msi-only`, or `--dry-run`).
 //! 3. Write the multi-resolution Windows `.ico` file (`aerogrid.ico`, rendered from `docs/assets/aerogrid.svg`).
-//! 4. Stage `aerogrid-daemon.exe`, `aerogrid.exe`, `aerogrid.ico`, and the audited manifest into
-//!    a clean staging directory under `<out_dir>`.
+//! 4. Stage all three executables, icon and manifest under `<out_dir>`. Always embed the
+//!    standard non-UIAccess manifest in Settings before signing.
 //! 5. If `--sign-thumbprint` or `--sign-pfx` is configured, Authenticode-sign the staged `.exe`
 //!    binaries with `signtool.exe` (`/fd SHA256 /tr <timestamp_url> /td SHA256`).
 //! 6. Either archive a clean `--portable-zip` (`AeroGrid-<ver>-x64-portable.zip`) OR invoke
@@ -580,6 +580,12 @@ fn detect_wix_major_version(wix_exe: &Path) -> Option<u32> {
     first.parse::<u32>().ok()
 }
 
+const WINDOWS_BINARIES: [&str; 3] = [
+    "aerogrid-daemon.exe",
+    "aerogrid.exe",
+    "aerogrid-settings.exe",
+];
+
 fn stage_windows_files(
     bin_dir: &Path,
     stage_dir: &Path,
@@ -602,7 +608,7 @@ fn stage_windows_files(
         )
     })?;
 
-    for bin_name in ["aerogrid-daemon.exe", "aerogrid.exe"] {
+    for bin_name in WINDOWS_BINARIES {
         let src = bin_dir.join(bin_name);
         let dst = stage_dir.join(bin_name);
         if !src.is_file() {
@@ -628,6 +634,12 @@ fn stage_windows_files(
         )
     })?;
     audit_windows_manifest(&manifest_xml, ui_access)?;
+
+    let settings_manifest = manifest_src.with_file_name("aerogrid.exe.manifest");
+    let settings_xml = fs::read_to_string(&settings_manifest)
+        .map_err(|err| format!("failed to read '{}': {err}", settings_manifest.display()))?;
+    audit_windows_manifest(&settings_xml, false)?;
+    embed_windows_manifest_with_mt(&settings_manifest, &stage_dir.join("aerogrid-settings.exe"))?;
 
     if ui_access {
         // Embed the audited `uiAccess="true"` manifest directly as PE `RT_MANIFEST` (`#1`)
@@ -712,6 +724,7 @@ fn create_portable_zip(stage_dir: &Path, zip_path: &Path) -> Result<(), String> 
 
     let entries = [
         stage_dir.join("aerogrid-daemon.exe"),
+        stage_dir.join("aerogrid-settings.exe"),
         stage_dir.join("aerogrid.exe"),
         stage_dir.join("aerogrid-daemon.exe.manifest"),
         stage_dir.join("aerogrid.ico"),
@@ -784,17 +797,30 @@ fn build_windows_binaries(cargo: &str, opts: &BundleWindowsOptions) -> Result<()
         }
         run_cmd(cargo, &daemon_args)?;
 
-        let mut cli_args = vec!["build", "--locked", "-p", "aero-cli", "--bin", "aerogrid"];
+        let mut helper_args = vec![
+            "build",
+            "--locked",
+            "-p",
+            "aero-cli",
+            "-p",
+            "aero-settings",
+            "--bin",
+            "aerogrid",
+            "--bin",
+            "aerogrid-settings",
+        ];
         if opts.release {
-            cli_args.push("--release");
+            helper_args.push("--release");
         }
-        run_cmd(cargo, &cli_args)
+        run_cmd(cargo, &helper_args)
     } else {
         let mut build_args = vec![
             "build",
             "--locked",
             "--bin",
             "aerogrid-daemon",
+            "--bin",
+            "aerogrid-settings",
             "--bin",
             "aerogrid",
         ];
@@ -915,7 +941,7 @@ pub fn run_bundle_windows(args: &[String]) -> Result<(), String> {
     )?;
 
     if let Some(ref signing) = opts.signing {
-        for bin_name in ["aerogrid-daemon.exe", "aerogrid.exe"] {
+        for bin_name in WINDOWS_BINARIES {
             sign_artifact_with_signtool(signing, &opts.timestamp_url, &stage_dir.join(bin_name))?;
         }
     }
@@ -1013,6 +1039,8 @@ mod tests {
         let on_disk = fs::read_to_string(&repo_wxs)
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", repo_wxs.display()));
         assert!(validate_wix_source(&on_disk).is_ok());
+        assert!(on_disk.contains(r#"Source="$(var.StageDir)\aerogrid-settings.exe""#));
+        assert!(on_disk.contains(r#"<ComponentRef Id="SettingsComponent" />"#));
     }
 
     #[test]
@@ -1055,6 +1083,8 @@ mod tests {
         let on_disk = fs::read_to_string(&repo_wxs)
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", repo_wxs.display()));
         assert!(validate_uiaccess_wix_source(&on_disk).is_ok());
+        assert!(on_disk.contains(r#"Source="$(var.StageDir)\aerogrid-settings.exe""#));
+        assert!(on_disk.contains(r#"<ComponentRef Id="SettingsComponent" />"#));
     }
 
     #[test]

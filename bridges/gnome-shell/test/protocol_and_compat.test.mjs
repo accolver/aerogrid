@@ -943,6 +943,7 @@ test('overflow finishes partial drag start then reconciles once without another 
     signals['monitors-changed']();
     bridge._send({ type: 'WindowDestroyed', window_id: 42 });
     bridge._send({ type: 'BindingsResult', token: 0, ok: true });
+    bridge._send({ type: 'TrayAction', action: 'AppSettings', token: 22 });
     bridge._send({ type: 'TrayAction', action: 'ExitModeToMain' });
     for (let i = 0; i < 1024; i++) {
         signals['accelerator-activated'](null, 7);
@@ -1383,10 +1384,13 @@ test('Shell groups local icons and falls back on stale IDs, with guarded editor 
     }
     const { bridge, drain } = heldBridge({}, {}, {
         PopupMenuItem: Item, PopupSeparatorMenuItem: Item,
+        PopupSubMenuMenuItem: class extends Item {
+            menu = { addMenuItem: child => this.children.push(child) };
+        },
     }, {
         Clutter: { ActorAlign: { END: 2, CENTER: 3 } },
         Shell: { WindowTracker: { get_default: () => ({ get_window_app: win => win.app }) } },
-        St: { BoxLayout: Item, Label: class { constructor({ text }) { this.text = text; } } },
+        St: { BoxLayout: Item, Button: Item, Label: class { constructor({ text }) { this.text = text; } } },
     });
     const app = name => ({
         is_window_backed: () => false, get_icon: () => ({}), get_name: () => name, create_icon_texture: size => ({ size }),
@@ -1395,7 +1399,7 @@ test('Shell groups local icons and falls back on stale IDs, with guarded editor 
     for (const [id, current] of [[1, chrome], [2, chrome], [3, app('Sublime Text')]])
         bridge._trackedWindows.set(id, { win: { app: current } });
     let rows;
-    bridge._indicator = { menu: { removeAll() { rows = []; }, addMenuItem(row) { rows.push(row); } } };
+    bridge._indicator = { menu: { close() {}, removeAll() { rows = []; }, addMenuItem(row) { rows.push(row); } } };
     bridge._panelLabel = { set_text() {} };
     const draw = extra => bridge._rebuildTrayMenu({
         workspaces: ['E'], workspace_window_counts: [3], workspace_window_ids: [[1, 2, 3]],
@@ -1405,18 +1409,46 @@ test('Shell groups local icons and falls back on stale IDs, with guarded editor 
     assert.equal(rows[0].label, '  E');
     assert.deepEqual(rows[0].children[0].children.map(x => x.text || x.accessible_name),
         ['Chrome', '2', 'Sublime Text']);
-    const edit = () => rows.find(item => item.label === 'Edit Config');
+    const edit = () => rows.find(item => item.label === 'Settings…');
     edit().activate();
     rows.find(item => item.label === 'Open in Editor').activate();
     for (const state of [{ read_only: true }, { enabled: false }]) {
         draw(state);
-        assert.equal(edit().sensitive, false);
+        assert.equal(edit().sensitive, !state.read_only);
         edit().activate();
+        rows.find(item => item.label === 'Open in Editor').activate();
+    }
+    const fields = { workspace_labels: { E: 'Editors' }, workspace_window_tokens: [[0, 72, 0]] };
+    draw(fields);
+    assert.equal(rows[0].label, '  [E] Editors');
+    rows[0].activate();
+    rows[0].children[0].children[0].activate();
+    assert.equal(rows[1].label, 'Applications on [E] Editors');
+    assert.equal(rows[1].children[0].label, 'Chrome ×2');
+    assert.equal(rows[1].children[1].sensitive, false);
+    rows[1].children[1].activate();
+    for (const extra of [{ read_only: true }, { enabled: false },
+        { workspace_window_tokens: [[72]] }, { workspace_window_tokens: [[0, 2 ** 53, 0]] }]) {
+        draw({ ...fields, ...extra });
+        assert.equal(rows[1].children[0].sensitive, false);
+        rows[1].children[0].activate();
     }
     chrome.get_icon = () => null;
-    draw({});
+    draw({ workspace_window_tokens: [[72, 0, 0]] });
     assert.equal(rows[0].label, '  E    3 windows');
+    rows[1].children[0].activate();
     chrome.get_icon = () => ({});
+    const ids = Array.from({ length: 7 }, (_, i) => i + 10);
+    for (const id of ids) bridge._trackedWindows.set(id, { win: { app: app(`App ${id}`) } });
+    draw({ workspace_window_counts: [7], workspace_window_ids: [ids],
+        workspace_window_tokens: [ids.map(id => id + 100)] });
+    assert.equal(rows[0].label, '  E    7 windows');
+    rows[1].children[6].activate();
+    bridge._trackedWindows.set(20, { win: { get_wm_class: () => 'Game' } });
+    draw({ workspace_window_counts: [1], workspace_window_ids: [[20]],
+        workspace_window_tokens: [[310]] });
+    assert.equal(rows[1].children[0].label, 'Game ×1');
+    rows[1].children[0].activate();
     for (const ids of [null, [[1, 1, 3]], [[1, 2, 4]], [[1, 2]], [[1, 2, 3], []]]) {
         draw({ workspace_window_ids: ids, config_editor: false });
         assert.equal(rows[0].label, '  E    3 windows');
@@ -1425,5 +1457,11 @@ test('Shell groups local icons and falls back on stale IDs, with guarded editor 
     assert.deepEqual(await drain(), [
         { type: 'TrayAction', action: 'EditConfig' },
         { type: 'TrayAction', action: 'OpenInEditor' },
+        { type: 'TrayAction', action: 'EditConfig' },
+        { type: 'TrayAction', action: 'SwitchWorkspace', workspace: 'E' },
+        { type: 'TrayAction', action: 'AppSettings', token: 72 },
+        { type: 'TrayAction', action: 'AppSettings', token: 72 },
+        { type: 'TrayAction', action: 'AppSettings', token: 116 },
+        { type: 'TrayAction', action: 'AppSettings', token: 310 },
     ]);
 });

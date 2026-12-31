@@ -337,28 +337,61 @@ export default class AeroGridGnomeBridge extends Extension {
         Main.panel.addToStatusArea('aerogrid', this._indicator);
     }
 
-    _workspaceApps(ids, count) {
+    _workspaceApps(ids, count, tokens) {
         if (!Array.isArray(ids) || ids.length !== count || new Set(ids).size !== count)
             return null;
         try {
             const tracker = Shell.WindowTracker.get_default();
             const apps = new Map();
-            for (const id of ids) {
+            const aligned = Array.isArray(tokens) && tokens.length === count;
+            for (const [index, id] of ids.entries()) {
                 const entry = Number.isSafeInteger(id) && this._trackedWindows.get(id);
-                const app = entry && tracker.get_window_app(entry.win);
-                if (!app || app.is_window_backed() || !app.get_icon()) return null;
-                apps.set(app, (apps.get(app) || 0) + 1);
-                if (apps.size > 6) return null;
+                if (!entry) continue;
+                const tracked = tracker.get_window_app(entry.win);
+                // Window-backed Shell apps may use the window title as their name.
+                const app = tracked && !tracked.is_window_backed() ? tracked : null;
+                const name = app?.get_name() || entry.win.get_sandboxed_app_id?.() ||
+                    entry.win.get_wm_class?.() || 'Application';
+                const key = app ?? entry;
+                const group = apps.get(key) ?? { app, name, total: 0, token: 0 };
+                group.total++;
+                if (aligned && Number.isSafeInteger(tokens[index]) && tokens[index] > 0)
+                    group.token ||= tokens[index];
+                apps.set(key, group);
             }
+            return [...apps.values()];
+        } catch {
+            return null;
+        }
+    }
+
+    _workspaceIcons(apps, count, interactive) {
+        if (apps.length > 6 || apps.reduce((n, group) => n + group.total, 0) !== count)
+            return null;
+        try {
             const row = new St.BoxLayout({
                 x_expand: true, x_align: Clutter.ActorAlign.END,
                 y_align: Clutter.ActorAlign.CENTER, style: 'spacing: 6px;',
             });
-            for (const [app, total] of apps) {
+            for (const { app, name, total, token } of apps) {
+                if (!app?.get_icon()) return null;
                 const icon = app.create_icon_texture(18);
                 if (!icon) return null;
-                icon.accessible_name = app.get_name();
-                row.add_child(icon);
+                icon.accessible_name = name;
+                if (interactive && token) {
+                    const button = new St.Button({
+                        child: icon, can_focus: true, track_hover: true,
+                        style_class: 'button', style: 'padding: 3px;',
+                        accessible_name: `${name} settings`,
+                    });
+                    button.connect('clicked', () => {
+                        this._indicator.menu.close();
+                        this._send({ type: 'TrayAction', action: 'AppSettings', token });
+                    });
+                    row.add_child(button);
+                } else {
+                    row.add_child(icon);
+                }
                 if (total > 1) row.add_child(new St.Label({ text: String(total) }));
             }
             return row;
@@ -373,6 +406,10 @@ export default class AeroGridGnomeBridge extends Extension {
             return;
         }
         const ws = state.active_workspace || '1';
+        const workspaceLabel = name => {
+            const label = state.workspace_labels?.[name];
+            return typeof label === 'string' && label ? `[${name}] ${label}` : name;
+        };
         const modeTag =
             state.active_mode && state.active_mode !== 'main' ? ` [${state.active_mode}]` : '';
         const offTag = state.enabled ? '' : ' (off)';
@@ -409,15 +446,21 @@ export default class AeroGridGnomeBridge extends Extension {
             counts.every(count => Number.isSafeInteger(count) && count >= 0);
         const ids = state.workspace_window_ids;
         const aligned = grouped && Array.isArray(ids) && ids.length === workspaces.length;
+        const tokens = state.workspace_window_tokens;
+        const hasTokens = state.config_editor === true && Array.isArray(tokens) &&
+            tokens.length === workspaces.length;
         let empty = null;
         for (const [index, name] of workspaces.entries()) {
             const count = grouped ? counts[index] : null;
-            const apps = aligned && count && this._workspaceApps(ids[index], count);
-            const suffix = count && !apps ? `    ${count} window${count === 1 ? '' : 's'}` : '';
+            const apps = aligned && count && this._workspaceApps(ids[index], count,
+                hasTokens ? tokens[index] : null);
+            const icons = apps && this._workspaceIcons(apps, count, interactive);
+            const suffix = count && !icons ? `    ${count} window${count === 1 ? '' : 's'}` : '';
+            const label = workspaceLabel(name);
             const item = new PopupMenu.PopupMenuItem(
-                `${name === ws ? '• ' : '  '}${name}${suffix}`
+                `${name === ws ? '• ' : '  '}${label}${suffix}`
             );
-            if (apps) item.add_child(apps);
+            if (icons) item.add_child(icons);
             item.setSensitive(interactive);
             item.connect('activate', () =>
                 this._send({ type: 'TrayAction', action: 'SwitchWorkspace', workspace: name })
@@ -427,6 +470,20 @@ export default class AeroGridGnomeBridge extends Extension {
                 empty.menu.addMenuItem(item);
             } else {
                 this._indicator.menu.addMenuItem(item);
+                // Named keyboard targets also cover missing icons and crowded workspaces.
+                if (apps && apps.length && hasTokens) {
+                    const list = new PopupMenu.PopupSubMenuMenuItem(`Applications on ${label}`);
+                    for (const { name: appName, total, token } of apps) {
+                        const target = new PopupMenu.PopupMenuItem(`${appName} ×${total}`);
+                        target.setSensitive(interactive && token !== 0);
+                        target.connect('activate', () => {
+                            if (interactive && token)
+                                this._send({ type: 'TrayAction', action: 'AppSettings', token });
+                        });
+                        list.menu.addMenuItem(target);
+                    }
+                    this._indicator.menu.addMenuItem(list);
+                }
             }
         }
         if (empty) {
@@ -444,11 +501,12 @@ export default class AeroGridGnomeBridge extends Extension {
         this._indicator.menu.addMenuItem(toggleItem);
 
         if (state.config_editor === true) {
-            for (const [label, action] of [['Edit Config', 'EditConfig'], ['Open in Editor', 'OpenInEditor']]) {
+            for (const [label, action] of [['Settings…', 'EditConfig'], ['Open in Editor', 'OpenInEditor']]) {
                 const item = new PopupMenu.PopupMenuItem(label);
-                item.setSensitive(interactive);
+                const allowed = action === 'EditConfig' ? !state.read_only : interactive;
+                item.setSensitive(allowed);
                 item.connect('activate', () => {
-                    if (interactive) this._send({ type: 'TrayAction', action });
+                    if (allowed) this._send({ type: 'TrayAction', action });
                 });
                 this._indicator.menu.addMenuItem(item);
             }
@@ -1117,7 +1175,8 @@ export default class AeroGridGnomeBridge extends Extension {
             return;
         }
         const exit = msg.type === 'TrayAction' && msg.action === 'ExitModeToMain';
-        const control = exit || msg.token !== undefined;
+        // A live app selection is discardable input, not an RPC reply.
+        const control = exit || (msg.type !== 'TrayAction' && msg.token !== undefined);
         if (!this._refreshPending && this._writeQueue.length >= MAX_WAITING_FRAMES) {
             // Never replace the line already being written. Discard stale deltas
             // and actions, keeping RPC replies and modal exits in causal order.

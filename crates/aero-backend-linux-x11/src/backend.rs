@@ -1,8 +1,8 @@
 //! Single-threaded pure-Rust X11 I/O worker implementing [`PlatformBackend`] (`TDD.md §8.2`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -286,6 +286,7 @@ pub struct X11Backend {
     wakeup_pending: Arc<AtomicBool>,
     commands: Arc<Mutex<VecDeque<X11Command>>>,
     stopped: Arc<AtomicBool>,
+    settings_pid: Arc<OnceLock<Arc<AtomicU32>>>,
     teardown_summary: Arc<Mutex<Option<RestoreSummary>>>,
     worker_done_rx: Mutex<Option<mpsc::Receiver<()>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -390,6 +391,7 @@ impl X11Backend {
         let commands = Arc::new(Mutex::new(VecDeque::new()));
         let wakeup_pending = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
+        let settings_pid = Arc::new(OnceLock::new());
         let teardown_summary = Arc::new(Mutex::new(None));
         let (done_tx, done_rx) = mpsc::sync_channel(1);
 
@@ -434,6 +436,7 @@ impl X11Backend {
             #[cfg(unix)]
             wake_rx,
             stopped: Arc::clone(&stopped),
+            settings_pid: Arc::clone(&settings_pid),
             teardown_summary: Arc::clone(&teardown_summary),
             done_tx,
             event_sink,
@@ -455,6 +458,7 @@ impl X11Backend {
             wakeup_pending,
             commands,
             stopped,
+            settings_pid,
             teardown_summary,
             worker_done_rx: Mutex::new(Some(done_rx)),
             worker: Mutex::new(Some(handle)),
@@ -600,7 +604,33 @@ impl X11Backend {
     }
 }
 
+fn is_settings_window(slot: &OnceLock<Arc<AtomicU32>>, pid: u32) -> bool {
+    pid != 0
+        && slot
+            .get()
+            .is_some_and(|editor| editor.load(Ordering::Acquire) == pid)
+}
+
+#[test]
+fn settings_exclusion_follows_editor_launch_and_exit() {
+    let slot = OnceLock::new();
+    assert!(!is_settings_window(&slot, 42));
+    let pid = Arc::new(AtomicU32::new(0));
+    assert!(slot.set(Arc::clone(&pid)).is_ok());
+    assert!(!is_settings_window(&slot, 0));
+    pid.store(42, Ordering::Release);
+    assert!(is_settings_window(&slot, 42));
+    assert!(!is_settings_window(&slot, 43));
+    pid.store(0, Ordering::Release);
+    assert!(!is_settings_window(&slot, 42));
+}
+
 impl PlatformBackend for X11Backend {
+    fn set_settings_pid(&self, pid: Arc<AtomicU32>) {
+        // Installed once; the editor updates the same atomic across launches.
+        let _ = self.settings_pid.set(pid);
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         Self::x11_capabilities()
     }
@@ -1156,6 +1186,7 @@ struct X11Worker {
     #[cfg(unix)]
     wake_rx: std::os::unix::net::UnixStream,
     stopped: Arc<AtomicBool>,
+    settings_pid: Arc<OnceLock<Arc<AtomicU32>>>,
     teardown_summary: Arc<Mutex<Option<RestoreSummary>>>,
     done_tx: mpsc::SyncSender<()>,
     event_sink: EventSink,
@@ -3306,7 +3337,10 @@ impl X11Worker {
                 self.topology_epoch = self.topology_epoch.saturating_add(1);
             }
         }
-        if !is_managed_decision(info.classification.base_decision) {
+        // Leave Settings untracked so its ConfigureRequests pass through.
+        if is_settings_window(&self.settings_pid, info.pid)
+            || !is_managed_decision(info.classification.base_decision)
+        {
             let _ = self.conn.map_window(win);
             drop(guard);
             if info.strut.is_some() {

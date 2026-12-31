@@ -9,15 +9,18 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::ExitStatusExt;
 use std::path::Path;
+use std::process::ExitStatus;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROCESS_CREATE_PROCESS, PROCESS_INFORMATION,
-    STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+    PROCESS_CREATE_PROCESS, PROCESS_INFORMATION, STARTUPINFOEXW, STARTUPINFOW,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
@@ -25,6 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThrea
 const PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: usize = 0x0002_0000;
 
 /// RAII wrapper ensuring Win32 `HANDLE` values are always closed once.
+#[derive(Debug)]
 struct OwnedHandle(HANDLE);
 
 impl OwnedHandle {
@@ -259,6 +263,55 @@ pub fn spawn_deescalated_child(
     clear_env: bool,
     current_dir: Option<&Path>,
 ) -> io::Result<u32> {
+    Ok(spawn_deescalated_tracked(program, args, env, clear_env, current_dir)?.id())
+}
+
+/// Keeps the original process handle so waiting never races PID reuse.
+#[derive(Debug)]
+pub struct TrackedChild {
+    process: OwnedHandle,
+    pid: u32,
+}
+
+impl TrackedChild {
+    pub const fn id(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.wait_for(0)
+    }
+
+    pub fn wait(&self) -> io::Result<ExitStatus> {
+        self.wait_for(INFINITE)?
+            .ok_or_else(|| io::Error::other("unexpected process wait timeout"))
+    }
+
+    fn wait_for(&self, timeout: u32) -> io::Result<Option<ExitStatus>> {
+        let handle = self.process.as_raw();
+        // SAFETY: The borrowed process handle from CreateProcessW remains live throughout the wait.
+        match unsafe { WaitForSingleObject(handle, timeout) } {
+            WAIT_TIMEOUT => return Ok(None),
+            WAIT_OBJECT_0 => {}
+            _ => return Err(io::Error::last_os_error()),
+        }
+        let mut code = 0;
+        // SAFETY: The process is signaled and the output points to a writable DWORD.
+        if unsafe { GetExitCodeProcess(handle, &raw mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(ExitStatus::from_raw(code)))
+    }
+}
+
+/// Like `spawn_deescalated_child`, retaining the process handle for exit monitoring.
+pub fn spawn_deescalated_tracked(
+    program: &OsStr,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+    clear_env: bool,
+    current_dir: Option<&Path>,
+) -> io::Result<TrackedChild> {
     let mut cmdline = build_windows_command_line(program, args)?;
     let dir_wide: Option<Vec<u16>> = match current_dir {
         Some(p) => {
@@ -339,7 +392,7 @@ pub fn spawn_deescalated_child(
         | CREATE_NO_WINDOW
         | CREATE_NEW_PROCESS_GROUP;
 
-    // SAFETY: All pointers (`cmdline`, `env_ptr`, `dir_ptr`, `startup`, `proc_info`) and `parent_handle` inside `attr_list` remain valid for the duration of `CreateProcessW`; `bInheritHandles = 0` (`FALSE`); returned handles are closed immediately below.
+    // SAFETY: All pointers (`cmdline`, `env_ptr`, `dir_ptr`, `startup`, `proc_info`) and `parent_handle` inside `attr_list` remain valid for the duration of `CreateProcessW`; `bInheritHandles = 0` (`FALSE`); returned handles are wrapped in OwnedHandle below.
     let created = unsafe {
         CreateProcessW(
             ptr::null(),
@@ -360,8 +413,10 @@ pub fn spawn_deescalated_child(
     }
 
     let _child_thread = OwnedHandle(proc_info.hThread);
-    let _child_proc = OwnedHandle(proc_info.hProcess);
-    Ok(proc_info.dwProcessId)
+    Ok(TrackedChild {
+        process: OwnedHandle(proc_info.hProcess),
+        pid: proc_info.dwProcessId,
+    })
 }
 
 #[cfg(test)]
@@ -417,6 +472,22 @@ mod tests {
             .map(String::from_utf16_lossy)
             .collect();
         assert_eq!(entries, vec!["AEROGRID_A_VAR=first", "AEROGRID_Z_VAR=last"]);
+    }
+
+    #[test]
+    fn tracked_child_preserves_pid_and_exit_status() -> io::Result<()> {
+        let child = spawn_deescalated_tracked(
+            OsStr::new("cmd.exe"),
+            &["/d".into(), "/c".into(), "exit".into(), "37".into()],
+            &[],
+            false,
+            None,
+        )?;
+        assert_ne!(child.id(), 0);
+        let status = child.wait()?;
+        assert_eq!(status.code(), Some(37));
+        assert_eq!(child.try_wait()?, Some(status));
+        Ok(())
     }
 
     #[test]

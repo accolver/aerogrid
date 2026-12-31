@@ -26,6 +26,10 @@
           <File Id="AeroGridCliExe" Source="$(var.StageDir)\aerogrid.exe" KeyPath="yes" />
         </Component>
 
+        <Component Id="SettingsComponent" Guid="8B70A315-7AF3-4A23-9C35-96DF5A4F9A01">
+          <File Id="AeroGridSettingsExe" Source="$(var.StageDir)\aerogrid-settings.exe" KeyPath="yes" />
+        </Component>
+
         <Component Id="PathComponent" Guid="4E7D9E23-0B58-4C32-B6F9-2E81D5A0C936">
           <Environment
             Id="SystemPath"
@@ -71,6 +75,7 @@
     <Feature Id="MainFeature" Title="AeroGrid (UIAccess)" Level="1">
       <ComponentRef Id="DaemonComponent" />
       <ComponentRef Id="CliComponent" />
+      <ComponentRef Id="SettingsComponent" />
       <ComponentRef Id="PathComponent" />
       <ComponentRef Id="StartMenuShortcutComponent" />
     </Feature>

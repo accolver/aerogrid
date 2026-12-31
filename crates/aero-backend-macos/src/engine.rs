@@ -181,7 +181,7 @@ pub trait MacOsSystemDriver: Send + Sync {
 
     /// Offloads Stage-0 deferred window registrations from the Main Thread (`NSEvent` mouse-up)
     /// onto each owning PID's worker thread so Main Thread never blocks on AX/CG IPC (`C1`).
-    fn schedule_stage0_flush(&self, _windows: Vec<DiscoveredMacOsWindow>) -> bool {
+    fn schedule_stage0_flush(&self, _windows: Vec<PendingMacOsWindow>) -> bool {
         false
     }
 
@@ -264,6 +264,14 @@ pub struct DiscoveredMacOsWindow {
     pub app_is_hidden: bool,
     pub snapshot: MacosAxSnapshot,
     pub tab_fingerprint: Option<aero_classify::macos::AxNativeTabGroupFingerprint>,
+}
+
+/// Keep the original observation across mouse-up deferral and worker revalidation.
+#[derive(Debug, Clone)]
+pub struct PendingMacOsWindow {
+    pub window: DiscoveredMacOsWindow,
+    /// Only a live `AXWindowCreated` notification can qualify for launch placement.
+    pub created: bool,
 }
 
 struct DriverPidAxOps<'a, D: MacOsSystemDriver> {
@@ -384,7 +392,7 @@ struct MacOsEngineState {
     manager_minimized: BTreeSet<PlatformWindowHandle>,
     handle_to_pid: BTreeMap<PlatformWindowHandle, u32>,
     lifetimes: BTreeMap<PlatformWindowHandle, aero_platform::backend::OneShotPermit>,
-    deferred_stage0: BTreeMap<u32, DiscoveredMacOsWindow>,
+    deferred_stage0: BTreeMap<u32, PendingMacOsWindow>,
     last_known_native_focused: Option<PlatformWindowHandle>,
     hidden_pids: BTreeSet<u32>,
     unhide_breakers: BTreeMap<u32, PidUnhideBreaker>,
@@ -414,9 +422,9 @@ pub struct MacOsEngine<D: MacOsSystemDriver> {
     all_stopped: AtomicBool,
     layer_cache: Mutex<WindowLayerCache>,
     pending_title_gathers: Mutex<BTreeMap<CommandToken, TitleGatherState>>,
-    /// Serializes `MacWindowCreated` / `WindowDestroyed` state mutation + non-blocking `event_sink`
+    /// Serializes registration and destruction state mutation + non-blocking `event_sink`
     /// emission so a dying worker can never re-insert a handle after `on_app_terminated` or let
-    /// `WindowDestroyed` overtake `MacWindowCreated`. Always acquired BEFORE `self.state`, never
+    /// `WindowDestroyed` overtake creation or discovery. Always acquired BEFORE `self.state`, never
     /// held across AX IPC.
     lifecycle_emit_lock: Mutex<()>,
     state: Arc<Mutex<MacOsEngineState>>,
@@ -539,9 +547,24 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
     /// re-insert a zombie window into `deferred_stage0` or `handle_to_pid`.
     pub fn on_window_discovered_detailed_if_alive(
         &self,
-        mut win: DiscoveredMacOsWindow,
+        win: DiscoveredMacOsWindow,
         is_alive: &dyn Fn() -> bool,
     ) -> MacOsDiscoveryOutcome {
+        self.on_window_observed_if_alive(
+            PendingMacOsWindow {
+                window: win,
+                created: false,
+            },
+            is_alive,
+        )
+    }
+
+    pub(crate) fn on_window_observed_if_alive(
+        &self,
+        mut pending: PendingMacOsWindow,
+        is_alive: &dyn Fn() -> bool,
+    ) -> MacOsDiscoveryOutcome {
+        let win = &pending.window;
         let cg_wid = win.snapshot.cg_window_id;
         if win.pid == self.cfg.self_pid || win.app_id == LOCK_SCREEN_BUNDLE_ID || cg_wid == 0 {
             return MacOsDiscoveryOutcome::Ignored;
@@ -560,13 +583,20 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 {
                     let _ = st.deferred_stage0.pop_first();
                 }
-                st.deferred_stage0.insert(cg_wid, win);
+                // A rescan or duplicate AX notification must not change the first
+                // observation into a launch while the window is being dragged.
+                if let Some(first) = st.deferred_stage0.get(&cg_wid)
+                    && first.window.pid == win.pid
+                {
+                    pending.created = first.created && !first.window.app_is_hidden;
+                }
+                st.deferred_stage0.insert(cg_wid, pending);
                 return MacOsDiscoveryOutcome::DeferredStage0;
             }
             return MacOsDiscoveryOutcome::Ignored;
         }
 
-        if self.register_window_now_if_alive(&mut win, is_alive) {
+        if self.register_window_now_if_alive(&mut pending.window, pending.created, is_alive) {
             MacOsDiscoveryOutcome::Registered
         } else {
             MacOsDiscoveryOutcome::Ignored
@@ -667,7 +697,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 at: self.clock.now(),
             });
         }
-        let pending: Vec<DiscoveredMacOsWindow> = {
+        let pending: Vec<PendingMacOsWindow> = {
             let Ok(mut st) = self.state.lock() else {
                 return 0;
             };
@@ -683,8 +713,8 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             return count;
         }
         let mut registered = 0usize;
-        for mut win in pending {
-            if self.register_window_now(&mut win) {
+        for win in pending {
+            if self.register_deferred_window_on_worker(win) {
                 registered += 1;
             }
         }
@@ -714,18 +744,18 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
     }
 
     /// Registers a Stage-0 deferred window directly on its owning Per-PID worker thread (`C1`).
-    pub fn register_deferred_window_on_worker(&self, mut win: DiscoveredMacOsWindow) -> bool {
-        self.register_window_now(&mut win)
+    pub fn register_deferred_window_on_worker(&self, pending: PendingMacOsWindow) -> bool {
+        self.register_deferred_window_on_worker_if_alive(pending, &|| true)
     }
 
     /// Variant of [`Self::register_deferred_window_on_worker`] that re-verifies `is_alive()` inside
     /// `lifecycle_emit_lock` + `self.state`.
     pub fn register_deferred_window_on_worker_if_alive(
         &self,
-        mut win: DiscoveredMacOsWindow,
+        mut pending: PendingMacOsWindow,
         is_alive: &dyn Fn() -> bool,
     ) -> bool {
-        self.register_window_now_if_alive(&mut win, is_alive)
+        self.register_window_now_if_alive(&mut pending.window, pending.created, is_alive)
     }
 
     /// Handles `NSWorkspaceDidTerminateApplicationNotification` and kernel `EVFILT_PROC`
@@ -741,7 +771,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 let Ok(mut st) = self.state.lock() else {
                     return;
                 };
-                st.deferred_stage0.retain(|_, win| win.pid != pid);
+                st.deferred_stage0.retain(|_, win| win.window.pid != pid);
                 st.hidden_pids.remove(&pid);
                 st.unhide_breakers.remove(&pid);
                 let w = st.workers.remove(&pid);
@@ -982,13 +1012,10 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         }
     }
 
-    fn register_window_now(&self, win: &mut DiscoveredMacOsWindow) -> bool {
-        self.register_window_now_if_alive(win, &|| true)
-    }
-
     fn register_window_now_if_alive(
         &self,
         win: &mut DiscoveredMacOsWindow,
+        created: bool,
         is_alive: &dyn Fn() -> bool,
     ) -> bool {
         let now = self.clock.now();
@@ -1044,7 +1071,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             let Ok(_emit_guard) = self.lifecycle_emit_lock.lock() else {
                 return false;
             };
-            let (worker, lifetime) = {
+            let (worker, lifetime, launch) = {
                 let Ok(mut st) = self.state.lock() else {
                     return false;
                 };
@@ -1052,18 +1079,20 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                     return false;
                 }
                 // Enumeration and AXWindowCreated can discover the same live window.
-                if st.handle_to_pid.insert(handle, win.pid) != Some(win.pid) {
+                let fresh = st.handle_to_pid.insert(handle, win.pid) != Some(win.pid);
+                if fresh {
                     st.lifetimes.remove(&handle);
                 }
                 let lifetime = st.lifetimes.entry(handle).or_default().clone();
                 if win.app_is_hidden {
                     st.hidden_pids.insert(win.pid);
                 }
+                let launch = created && fresh && !st.hidden_pids.contains(&win.pid);
                 let w = st
                     .workers
                     .entry(win.pid)
                     .or_insert_with(|| Arc::new(PidWorker::new(self.cfg.experimental_native_tabs)));
-                (Arc::clone(w), lifetime)
+                (Arc::clone(w), lifetime, launch)
             };
             if let Ok(mut wins) = worker.windows.lock() {
                 wins.insert(handle);
@@ -1078,10 +1107,12 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                     frame: Some(win.frame),
                 });
             }
-            (self.event_sink)(PlatformEvent::MacWindowCreated {
-                info: Box::new(info),
-                lifetime,
-                at: now,
+            let info = Box::new(info);
+            let at = now;
+            (self.event_sink)(if launch {
+                PlatformEvent::MacWindowCreated { info, lifetime, at }
+            } else {
+                PlatformEvent::MacWindowDiscovered { info, lifetime, at }
             });
         }
         // Keep AX IPC strictly outside `lifecycle_emit_lock`.
@@ -2679,7 +2710,7 @@ mod tests {
         scheduled_drains: Mutex<Vec<u32>>,
         armed_eui_timers: Mutex<Vec<u32>>,
         capture_stage0_flush: AtomicBool,
-        captured_stage0_windows: Mutex<Vec<DiscoveredMacOsWindow>>,
+        captured_stage0_windows: Mutex<Vec<PendingMacOsWindow>>,
         restore_override: Mutex<Option<RestoreSummary>>,
         native_fullscreen: Mutex<BTreeMap<PlatformWindowHandle, bool>>,
         native_minimized: Mutex<BTreeMap<PlatformWindowHandle, bool>>,
@@ -2959,7 +2990,7 @@ mod tests {
             }
         }
 
-        fn schedule_stage0_flush(&self, windows: Vec<DiscoveredMacOsWindow>) -> bool {
+        fn schedule_stage0_flush(&self, windows: Vec<PendingMacOsWindow>) -> bool {
             if !self.capture_stage0_flush.load(Ordering::SeqCst) {
                 return false;
             }
@@ -4131,6 +4162,67 @@ mod tests {
     }
 
     #[test]
+    fn launch_requires_fresh_visible_ax_creation_even_after_mouse_up() -> Result<(), &'static str> {
+        let TestEngineHarness {
+            driver,
+            events,
+            engine,
+            ..
+        } = setup_test_engine();
+        let observe = |wid, created, hidden| {
+            engine.on_window_observed_if_alive(
+                PendingMacOsWindow {
+                    created,
+                    window: DiscoveredMacOsWindow {
+                        pid: 810,
+                        app_id: "fixture".into(),
+                        app_name: "Fixture".into(),
+                        title: String::new(),
+                        frame: Rect::new(0, 25, 800, 600),
+                        app_is_hidden: hidden,
+                        snapshot: standard_snapshot(wid, "fixture"),
+                        tab_fingerprint: None,
+                    },
+                },
+                &|| true,
+            )
+        };
+        driver.left_mouse_down.store(true, Ordering::SeqCst);
+        for (wid, created) in [(1, false), (1, true), (2, true)] {
+            assert_eq!(
+                observe(wid, created, false),
+                MacOsDiscoveryOutcome::DeferredStage0
+            );
+        }
+        driver.left_mouse_down.store(false, Ordering::SeqCst);
+        assert_eq!(engine.on_left_mouse_up(), 2);
+        assert_eq!(observe(2, true, false), MacOsDiscoveryOutcome::Registered);
+        assert_eq!(observe(3, true, true), MacOsDiscoveryOutcome::Registered);
+        let events = events.lock().map_err(|_| "events")?;
+        let registrations: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                PlatformEvent::MacWindowCreated { info, lifetime, .. } => {
+                    Some((info.handle.0, true, lifetime))
+                }
+                PlatformEvent::MacWindowDiscovered { info, lifetime, .. } => {
+                    Some((info.handle.0, false, lifetime))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            registrations
+                .iter()
+                .map(|&(id, launch, _)| (id, launch))
+                .collect::<Vec<_>>(),
+            [(1, false), (2, true), (2, false), (3, false)]
+        );
+        assert_eq!(registrations[1].2, registrations[2].2);
+        Ok(())
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn engine_stage0_detailed_outcome_initial_keymap_app_hidden_and_restore_override() {
         let TestEngineHarness {
@@ -4728,15 +4820,18 @@ mod tests {
 
         // 3. Stopped worker on deferred-window flush MUST NOT register.
         assert!(!engine.register_deferred_window_on_worker_if_alive(
-            DiscoveredMacOsWindow {
-                pid,
-                app_id: "com.valvesoftware.steam.helper".to_owned(),
-                app_name: "Steam Helper".to_owned(),
-                title: "Steam".to_owned(),
-                frame: Rect::new(60, 39, 1740, 1129),
-                app_is_hidden: false,
-                snapshot: standard_snapshot(2602, "com.valvesoftware.steam.helper"),
-                tab_fingerprint: None,
+            PendingMacOsWindow {
+                created: true,
+                window: DiscoveredMacOsWindow {
+                    pid,
+                    app_id: "com.valvesoftware.steam.helper".to_owned(),
+                    app_name: "Steam Helper".to_owned(),
+                    title: "Steam".to_owned(),
+                    frame: Rect::new(60, 39, 1740, 1129),
+                    app_is_hidden: false,
+                    snapshot: standard_snapshot(2602, "com.valvesoftware.steam.helper"),
+                    tab_fingerprint: None,
+                }
             },
             &|| false,
         ));
@@ -4803,16 +4898,19 @@ mod tests {
             let b1 = Arc::clone(&barrier);
             let t_discover = std::thread::spawn(move || {
                 b1.wait();
-                let _ = e1.on_window_discovered_detailed_if_alive(
-                    DiscoveredMacOsWindow {
-                        pid,
-                        app_id: "com.valvesoftware.steam.helper".to_owned(),
-                        app_name: "Steam Helper".to_owned(),
-                        title: "Steam".to_owned(),
-                        frame: Rect::new(30, 39, 1770, 1129),
-                        app_is_hidden: false,
-                        snapshot: standard_snapshot(wid, "com.valvesoftware.steam.helper"),
-                        tab_fingerprint: None,
+                let _ = e1.on_window_observed_if_alive(
+                    PendingMacOsWindow {
+                        created: iter % 2 == 0,
+                        window: DiscoveredMacOsWindow {
+                            pid,
+                            app_id: "com.valvesoftware.steam.helper".to_owned(),
+                            app_name: "Steam Helper".to_owned(),
+                            title: "Steam".to_owned(),
+                            frame: Rect::new(30, 39, 1770, 1129),
+                            app_is_hidden: false,
+                            snapshot: standard_snapshot(wid, "com.valvesoftware.steam.helper"),
+                            tab_fingerprint: None,
+                        },
                     },
                     &|| !s1.load(Ordering::Acquire),
                 );
@@ -4836,7 +4934,8 @@ mod tests {
             );
             let log = events.lock().map(|g| g.clone()).unwrap_or_default();
             let created_idx = log.iter().position(|ev| {
-                matches!(ev, PlatformEvent::MacWindowCreated { info, .. } if info.handle == handle)
+                matches!(ev, PlatformEvent::MacWindowCreated { info, .. }
+                    | PlatformEvent::MacWindowDiscovered { info, .. } if info.handle == handle)
             });
             let destroyed_idx = log.iter().position(
                 |ev| matches!(ev, PlatformEvent::WindowDestroyed { handle: h, .. } if *h == handle),
@@ -4845,12 +4944,12 @@ mod tests {
                 let d_idx = destroyed_idx.unwrap_or(0);
                 assert!(
                     destroyed_idx.is_some() && d_idx > c_idx,
-                    "iter {iter}: MacWindowCreated at {c_idx} must be followed by WindowDestroyed (got {destroyed_idx:?})"
+                    "iter {iter}: registration at {c_idx} must be followed by WindowDestroyed (got {destroyed_idx:?})"
                 );
             } else {
                 assert!(
                     destroyed_idx.is_none(),
-                    "iter {iter}: WindowDestroyed without MacWindowCreated"
+                    "iter {iter}: WindowDestroyed without registration"
                 );
             }
         }

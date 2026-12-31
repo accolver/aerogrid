@@ -10,7 +10,9 @@ Homepage: https://github.com/accolver/aerogrid
 Package: aerogrid
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
-Recommends: wireplumber | pulseaudio-utils
+Recommends: wireplumber | pulseaudio-utils,
+ libegl1, libgl1, libwayland-client0, libwayland-egl1,
+ libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
 Suggests: zenity, gnome-terminal, kdialog, konsole
 Description: Cross-platform Rust tiling window manager mimicking AeroSpace
  AeroGrid provides AeroSpace-compatible tiling window management, CLI, and

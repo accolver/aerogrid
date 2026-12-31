@@ -13,7 +13,14 @@ use toml_edit::{DocumentMut, Value};
 
 use super::config_file::{Document, Result, io};
 
-impl Document {
+trait MacConfigEditor {
+    fn save(&self, raw: &str) -> Result<()>;
+    fn ensure_file(&self) -> Result<bool>;
+    fn external(&self) -> Result<bool>;
+    fn launch_terminal(&self) -> Result<()>;
+}
+
+impl MacConfigEditor for Document {
     fn save(&self, raw: &str) -> Result<()> {
         parse(raw, self.tabs)?;
         self.persist_validated(raw)

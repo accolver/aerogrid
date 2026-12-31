@@ -80,6 +80,39 @@ cargo build --release --bin aerogrid-daemon --bin aerogrid
 
 ---
 
+## Settings and app preferences
+
+Open **Settings…** from the tray, or launch `aerogrid-settings` directly
+(also available as `aerogrid-daemon --settings`). The editor follows the desktop’s
+light or dark appearance. Choose **All platforms** or a platform override, then
+**Save & Reload**. With no daemon running, the offline editor saves to disk.
+**Revert** reads the file again.
+
+- **Workspaces** gives an existing ID an optional label. `[M] Music` still uses
+  `M` in commands, assignments, and shortcuts.
+- **Shortcuts** lets you record or type a binding in a mode, check conflicts,
+  and edit its commands. Type a binding if your desktop intercepts the keys.
+- **Layout & gaps** separates where new windows join a workspace from the
+  starting layout for new workspaces.
+- Select a running app in a workspace’s tray menu for **Always float** and
+  **Open on**. These save immediately and can be combined. They apply to future
+  eligible windows, before custom window-detection callbacks. Use **App rules**
+  for staged edits or **Edit TOML** for custom callbacks.
+
+For example, to label workspace `M` and open a Linux app there floating:
+
+```toml
+[workspace-labels]
+M = "Music"
+
+[os.linux.app-launch."org.example.Player"]
+floating = true
+workspace = "M"
+```
+
+Use the app’s exact ID. These tables are AeroGrid extensions; Settings offers
+to make an AeroGrid copy when editing a discovered AeroSpace file.
+
 ## Essential Shortcuts
 
 | Action | Default Shortcut |

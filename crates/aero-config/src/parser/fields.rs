@@ -14,11 +14,11 @@ use crate::parser::toml_util::{
     unknown_key_msg,
 };
 use crate::schema::{
-    DefaultAccordionOrientationConfig, DefaultRootLayoutConfig, DefaultRootOrientationConfig,
-    DynamicConfigValue, FocusFollowsMouseConfig, GapsConfig, IpcConfig, LegacyWindowMatcher,
-    NewWindowPlacementConfig, PerMonitorValue, TargetOs, TargetProfile, WindowDetectedCallback,
-    WindowDetectedMatcher, WindowsConfig, WindowsHideStrategy, WindowsHotkeyBackend,
-    compile_case_insensitive_regex,
+    AppLaunchRule, DefaultAccordionOrientationConfig, DefaultRootLayoutConfig,
+    DefaultRootOrientationConfig, DynamicConfigValue, FocusFollowsMouseConfig, GapsConfig,
+    IpcConfig, LegacyWindowMatcher, NewWindowPlacementConfig, PerMonitorValue, TargetOs,
+    TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
+    WindowsHideStrategy, WindowsHotkeyBackend, compile_case_insensitive_regex,
 };
 
 /// Context shared across field parsing calls for one scope (`base` or an `[os.*]` overlay).
@@ -757,6 +757,86 @@ fn unwrap_single_key_table<'a>(
         return None;
     }
     Some((actual_key, key_span, val))
+}
+
+pub(super) fn parse_workspace_labels(
+    node: TomlNode<'_>,
+    backtrace: &str,
+    ctx: &mut FieldParseCtx<'_>,
+) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    let Some(table) = require_table(node, backtrace, ctx) else {
+        return labels;
+    };
+    for (name, span, value) in table.entries() {
+        let path = join_path(backtrace, name);
+        if let Err(err) = LogicalWorkspaceName::parse(name) {
+            ctx.sink.error(
+                &path,
+                ctx.lines.span_for_range(span),
+                ctx.profile,
+                err.to_string(),
+            );
+        } else if let Some(label) = parse_string(value, &path, ctx) {
+            labels.insert(name.to_owned(), label.to_owned());
+        }
+    }
+    labels
+}
+
+pub(super) fn parse_app_launch(
+    node: TomlNode<'_>,
+    backtrace: &str,
+    ctx: &mut FieldParseCtx<'_>,
+) -> BTreeMap<String, AppLaunchRule> {
+    let mut rules = BTreeMap::new();
+    let Some(table) = require_table(node, backtrace, ctx) else {
+        return rules;
+    };
+    for (id, span, entry) in table.entries() {
+        let path = join_path(backtrace, id);
+        if id.trim().is_empty() || id.chars().any(char::is_control) {
+            ctx.sink.error(
+                &path,
+                ctx.lines.span_for_range(span),
+                ctx.profile,
+                "invalid app ID",
+            );
+            continue;
+        }
+        let Some(fields) = require_table(entry, &path, ctx) else {
+            continue;
+        };
+        let mut rule = AppLaunchRule::default();
+        for (key, key_span, value) in fields.entries() {
+            let field = join_path(&path, key);
+            match key {
+                "floating" => rule.floating = parse_bool(value, &field, ctx).unwrap_or_default(),
+                "workspace" => {
+                    let Some(raw) = parse_string(value, &field, ctx) else {
+                        continue;
+                    };
+                    match LogicalWorkspaceName::parse(raw) {
+                        Ok(name) => rule.workspace = Some(name),
+                        Err(err) => ctx.sink.error(
+                            &field,
+                            ctx.lines.span_for_range(value.span()),
+                            ctx.profile,
+                            err.to_string(),
+                        ),
+                    }
+                }
+                other => ctx.sink.error(
+                    &field,
+                    ctx.lines.span_for_range(key_span),
+                    ctx.profile,
+                    unknown_key_msg(other, false, &["floating", "workspace"]),
+                ),
+            }
+        }
+        rules.insert(id.to_owned(), rule);
+    }
+    rules
 }
 
 pub(super) fn parse_workspace_to_monitor_assignment(
@@ -1499,7 +1579,7 @@ pub(super) fn parse_windows_extension_key(
     }
 }
 
-pub(super) fn require_non_empty_table<'a>(
+fn require_table<'a>(
     node: TomlNode<'a>,
     backtrace: &str,
     ctx: &mut FieldParseCtx<'_>,
@@ -1513,6 +1593,15 @@ pub(super) fn require_non_empty_table<'a>(
         );
         return None;
     };
+    Some(table)
+}
+
+pub(super) fn require_non_empty_table<'a>(
+    node: TomlNode<'a>,
+    backtrace: &str,
+    ctx: &mut FieldParseCtx<'_>,
+) -> Option<TomlTableRef<'a>> {
+    let table = require_table(node, backtrace, ctx)?;
     if table.is_empty() {
         ctx.sink.error(
             backtrace,

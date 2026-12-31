@@ -1,4 +1,4 @@
-//! Full 26-key + 10-extension TOML parser and 5-profile `[os.*]` synthesizer (TDD.md §4).
+//! Upstream and extension TOML parser and 5-profile `[os.*]` synthesizer (TDD.md §4).
 
 mod fields;
 mod modes;
@@ -12,12 +12,12 @@ use toml_edit::ImDocument;
 
 use crate::keymap::{KeyMappingConfig, export_profile_keymap};
 use crate::parser::fields::{
-    ExecPatch, FieldParseCtx, GapsPatch, KeyMappingPatch, parse_bool,
+    ExecPatch, FieldParseCtx, GapsPatch, KeyMappingPatch, parse_app_launch, parse_bool,
     parse_deprecated_after_login_command, parse_deprecated_indent, parse_deprecated_startup_layout,
     parse_exec, parse_focus_follows_mouse, parse_gaps, parse_i32, parse_ipc, parse_key_mapping,
     parse_layout, parse_on_window_detected_array, parse_orientation, parse_persistent_workspaces,
     parse_shell_of_commands, parse_string_array, parse_windows_extension_key,
-    parse_workspace_to_monitor_assignment,
+    parse_workspace_labels, parse_workspace_to_monitor_assignment,
 };
 use crate::parser::modes::{
     RawModesLayer, apply_overlay_modes_step, finalize_modes, parse_modes_layer, resolve_base_modes,
@@ -27,7 +27,7 @@ use crate::parser::toml_util::{
     unknown_key_msg,
 };
 use crate::schema::{
-    ConfigVersion, DefaultAccordionOrientationConfig, DefaultRootLayoutConfig,
+    AppLaunchRule, ConfigVersion, DefaultAccordionOrientationConfig, DefaultRootLayoutConfig,
     DefaultRootOrientationConfig, ExecConfig, FocusFollowsMouseConfig, IpcConfig, KdeConfig,
     LinuxConfig, NewWindowPlacementConfig, ParseConfigResult, ParseOptions, SourceSpan,
     SynthesizedConfig, TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
@@ -53,6 +53,8 @@ const ROOT_KEYS: &[&str] = &[
     "automatically-unhide-macos-hidden-apps",
     "experimental-native-tabs",
     "persistent-workspaces",
+    "workspace-labels",
+    "app-launch",
     "workspace-to-monitor-force-assignment",
     "gaps",
     "focus-follows-mouse",
@@ -85,6 +87,8 @@ const OVERLAY_COMMON_KEYS: &[&str] = &[
     "automatically-unhide-macos-hidden-apps",
     "experimental-native-tabs",
     "persistent-workspaces",
+    "workspace-labels",
+    "app-launch",
     "workspace-to-monitor-force-assignment",
     "gaps",
     "focus-follows-mouse",
@@ -144,6 +148,8 @@ struct RawLayerPatch {
     experimental_native_tabs: Option<bool>,
     persistent_workspaces: Option<(Vec<LogicalWorkspaceName>, String, Option<SourceSpan>)>,
     persistent_workspaces_declared: Option<(String, Option<SourceSpan>)>,
+    workspace_labels: BTreeMap<String, String>,
+    app_launch: BTreeMap<String, AppLaunchRule>,
     workspace_to_monitor_force_assignment:
         Option<BTreeMap<LogicalWorkspaceName, Vec<MonitorDescription>>>,
     gaps: Option<GapsPatch>,
@@ -492,6 +498,8 @@ fn parse_common_field(
                 patch.persistent_workspaces = Some((list, bt.to_owned(), span));
             }
         }
+        "workspace-labels" => patch.workspace_labels = parse_workspace_labels(val, bt, ctx),
+        "app-launch" => patch.app_launch = parse_app_launch(val, bt, ctx),
         "workspace-to-monitor-force-assignment" => {
             patch.workspace_to_monitor_force_assignment =
                 parse_workspace_to_monitor_assignment(val, bt, ctx);
@@ -859,6 +867,8 @@ fn apply_scalar_and_table_fields(
     if let Some((ref list, _, _)) = layer.persistent_workspaces {
         cfg.persistent_workspaces.clone_from(list);
     }
+    cfg.workspace_labels.extend(layer.workspace_labels.clone());
+    cfg.app_launch.extend(layer.app_launch.clone());
     if let Some(ref map) = layer.workspace_to_monitor_force_assignment {
         cfg.workspace_to_monitor_force_assignment = map.clone();
     }

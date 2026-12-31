@@ -43,6 +43,17 @@
               KeyPath="yes" />
           </Component>
 
+          <Component Id="SettingsComponent" Guid="6A1D7E91-256C-49B1-B2A8-01E14C87C8DA">
+            <File Id="AeroGridSettingsExe" Source="$(var.StageDir)\aerogrid-settings.exe" />
+            <RegistryValue
+              Root="HKCU"
+              Key="Software\AeroGrid\Install"
+              Name="SettingsInstalled"
+              Type="integer"
+              Value="1"
+              KeyPath="yes" />
+          </Component>
+
           <Component Id="PathComponent" Guid="3F6C8D12-9A47-4B21-A5E8-1D70C4F9B825">
             <Environment
               Id="UserPath"
@@ -99,6 +110,7 @@
     <Feature Id="MainFeature" Title="AeroGrid" Level="1">
       <ComponentRef Id="DaemonComponent" />
       <ComponentRef Id="CliComponent" />
+      <ComponentRef Id="SettingsComponent" />
       <ComponentRef Id="PathComponent" />
       <ComponentRef Id="StartupComponent" />
       <ComponentRef Id="StartMenuShortcutComponent" />

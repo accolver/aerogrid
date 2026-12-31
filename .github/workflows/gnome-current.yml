@@ -41,7 +41,7 @@ jobs:
         with:
           shared-key: desktop-ubuntu-24.04
           save-if: false
-      - run: cargo build --locked --bin aerogrid-daemon --bin aerogrid
+      - run: cargo build --locked --bin aerogrid-daemon --bin aerogrid --bin aerogrid-settings
       - name: Build Ubuntu 26.10 fixture
         run: |
           docker build --build-arg FIXTURE_UID="$(id -u)" -t aerogrid-gnome51 - \
@@ -61,6 +61,7 @@ jobs:
               -v "$diagnostics:/diagnostics" \
               -v "$PWD/tests/e2e:/workspace/tests/e2e:ro" \
               -v "$PWD/target/debug/aerogrid-daemon:/workspace/target/debug/aerogrid-daemon:ro" \
+              -v "$PWD/target/debug/aerogrid-settings:/workspace/target/debug/aerogrid-settings:ro" \
               -v "$PWD/target/debug/aerogrid:/workspace/target/debug/aerogrid:ro" \
               aerogrid-gnome51 || status=1
             # Stage only regular reports after the container exits. Never

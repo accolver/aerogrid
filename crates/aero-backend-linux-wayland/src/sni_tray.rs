@@ -81,9 +81,8 @@ const MENU_ID_SEP_QUIT: i32 = 13;
 const MENU_ID_EDIT_CONFIG: i32 = 14;
 const MENU_ID_OPEN_EDITOR: i32 = 15;
 const MENU_ID_WORKSPACE_BASE: i32 = 100;
-const MAX_APP_ROWS: i32 = 16;
-// Switch, apps submenu, app rows and overflow summary.
-const WORKSPACE_ID_STRIDE: i32 = MAX_APP_ROWS + 3;
+// Switch and apps submenu. Application rows have their own non-recycled IDs.
+const WORKSPACE_ID_STRIDE: i32 = 2;
 
 /// Canonical `com.canonical.dbusmenu` layout node tuple `(id, props, children)`.
 pub type DbusMenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
@@ -93,27 +92,44 @@ struct SharedTrayData {
     state: TrayMenuState,
     revision: u32,
     workspace_ids: HashMap<String, i32>,
-    next_workspace_id: i32,
+    app_ids: HashMap<(i32, u64, usize), i32>,
+    next_id: i32,
 }
 
 impl SharedTrayData {
+    fn allocate(&mut self, count: i32) -> Option<i32> {
+        let first = self.next_id;
+        self.next_id = first.checked_add(count)?;
+        Some(first)
+    }
+
     // A delayed click must never select a different workspace after a reorder or removal.
-    fn update_workspaces(&mut self, names: &[String]) {
+    fn update_workspaces(&mut self, state: &TrayMenuState) {
         let mut previous = std::mem::take(&mut self.workspace_ids);
-        for name in names {
-            let id = if let Some(id) = previous.remove(name) {
-                id
-            } else {
-                let Some(next) = self.next_workspace_id.checked_add(WORKSPACE_ID_STRIDE) else {
-                    continue;
-                };
-                let id = self.next_workspace_id;
-                self.next_workspace_id = next;
-                id
+        let mut previous_apps = std::mem::take(&mut self.app_ids);
+        for name in &state.workspaces {
+            let Some(id) = previous
+                .remove(name)
+                .or_else(|| self.allocate(WORKSPACE_ID_STRIDE))
+            else {
+                continue;
             };
             self.workspace_ids.insert(name.clone(), id);
+            if let Some(apps) = state.mac.by_workspace.get(name) {
+                for (index, app) in apps.iter().enumerate() {
+                    let key = app_key(id, app, index);
+                    if let Some(row) = previous_apps.remove(&key).or_else(|| self.allocate(1)) {
+                        self.app_ids.insert(key, row);
+                    }
+                }
+            }
         }
     }
+}
+
+// Only disabled rows can use positional identity. Never retarget an old click.
+fn app_key(workspace: i32, app: &TrayApp, index: usize) -> (i32, u64, usize) {
+    (workspace, app.token, if app.token == 0 { index } else { 0 })
 }
 
 /// Returns a 5x7 monochrome glyph bitmap (7 rows of 5-bit masks, MSB = leftmost pixel).
@@ -399,6 +415,7 @@ impl StatusNotifierItemIface {
         } else {
             guard.state.active_workspace.as_str()
         };
+        let ws = guard.state.workspace_label(ws);
         match guard.state.active_mode.as_deref() {
             Some(mode) if mode != "main" => format!("AeroGrid ({ws} [{mode}])"),
             _ if !guard.state.enabled => format!("AeroGrid ({ws} [off])"),
@@ -607,7 +624,7 @@ fn add_workspaces(menu: &mut Menu, guard: &SharedTrayData, active: &str, interac
         let Some(&id) = guard.workspace_ids.get(ws) else {
             continue;
         };
-        let label = ws.replace('_', "__");
+        let label = guard.state.workspace_label(ws).replace('_', "__");
         let apps = guard
             .state
             .mac
@@ -636,24 +653,27 @@ fn add_workspaces(menu: &mut Menu, guard: &SharedTrayData, active: &str, interac
         menu.root.push((id, row));
 
         // Plasma supports just one icon per item. Keep the workspace itself one click away.
-        if apps.len() > 1 {
-            let mut rows = Vec::new();
-            for (offset, app) in (0..MAX_APP_ROWS).zip(apps) {
-                let mut props = make_menu_item_props(&app_label(app), false);
-                props.insert("icon-name".into(), owned_str(app_icon(app)));
-                rows.push((id + 2 + offset, props));
+        let mut rows = Vec::new();
+        for (index, app) in apps.iter().enumerate() {
+            let Some(&row_id) = guard.app_ids.get(&app_key(id, app, index)) else {
+                continue;
+            };
+            let mut text = app_label(app);
+            if app.floating {
+                text.push_str(" · Always float");
             }
-            if apps.len() > rows.len() {
-                rows.push((
-                    id + 2 + MAX_APP_ROWS,
-                    make_menu_item_props(
-                        &format!("+{} more applications", apps.len() - rows.len()),
-                        false,
-                    ),
-                ));
+            if let Some(target) = &app.workspace {
+                let _ = write!(
+                    text,
+                    " · Open on {}",
+                    guard.state.workspace_label(target).replace('_', "__")
+                );
             }
-            menu.add_submenu(id + 1, &format!("Applications on {label}"), true, rows);
+            let mut props = make_menu_item_props(&text, interactive && app.token != 0);
+            props.insert("icon-name".into(), owned_str(app_icon(app)));
+            rows.push((row_id, props));
         }
+        menu.add_submenu(id + 1, &format!("Applications on {label}"), true, rows);
     }
     if !empty.is_empty() {
         menu.add_submenu(MENU_ID_EMPTY, "Empty Workspaces", interactive, empty);
@@ -705,7 +725,13 @@ fn build_menu_entries(guard: &SharedTrayData) -> Menu {
     };
     items.push((
         MENU_ID_WORKSPACE_HEADER,
-        make_menu_item_props(&format!("Workspace: {active_ws}"), false),
+        make_menu_item_props(
+            &format!(
+                "Workspace: {}",
+                guard.state.workspace_label(&active_ws).replace('_', "__")
+            ),
+            false,
+        ),
     ));
     add_workspaces(&mut menu, guard, &active_ws, interactive);
     let items = &mut menu.root;
@@ -717,10 +743,7 @@ fn build_menu_entries(guard: &SharedTrayData) -> Menu {
         make_checkable_item_props("Enabled", !guard.state.read_only, guard.state.enabled),
     ));
     if !guard.state.read_only {
-        items.push((
-            MENU_ID_EDIT_CONFIG,
-            make_menu_item_props("Edit Config…", interactive),
-        ));
+        items.push((MENU_ID_EDIT_CONFIG, make_menu_item_props("Settings…", true)));
         items.push((
             MENU_ID_OPEN_EDITOR,
             make_menu_item_props("Open in Editor", interactive),
@@ -826,8 +849,8 @@ impl DbusMenuIface {
             MENU_ID_TOGGLE_ENABLE => Some(TrayAction::ToggleEnable),
             MENU_ID_RECOVER => Some(TrayAction::RecoverWindows),
             MENU_ID_QUIT => Some(TrayAction::Quit),
-            _ if !guard.state.enabled => None,
             MENU_ID_EDIT_CONFIG => Some(TrayAction::EditConfig),
+            _ if !guard.state.enabled => None,
             MENU_ID_OPEN_EDITOR => Some(TrayAction::OpenInEditor),
             MENU_ID_EXIT_MODE
                 if guard
@@ -843,7 +866,12 @@ impl DbusMenuIface {
                 .workspace_ids
                 .iter()
                 .find(|(_, id)| **id == other)
-                .map(|(ws, _)| TrayAction::SwitchWorkspace(ws.clone())),
+                .map(|(ws, _)| TrayAction::SwitchWorkspace(ws.clone()))
+                .or_else(|| {
+                    guard.app_ids.iter().find_map(|(&(_, token, _), &row)| {
+                        (row == other && token != 0).then_some(TrayAction::AppSettings(token))
+                    })
+                }),
         };
         drop(guard);
         if let Some(action) = action {
@@ -898,7 +926,8 @@ impl SniTrayHandle {
             },
             revision: 1,
             workspace_ids: HashMap::new(),
-            next_workspace_id: MENU_ID_WORKSPACE_BASE,
+            app_ids: HashMap::new(),
+            next_id: MENU_ID_WORKSPACE_BASE,
         }));
 
         let sni = StatusNotifierItemIface {
@@ -966,7 +995,7 @@ impl SniTrayHandle {
             };
             // Read-only is a session policy, not a mutable UI preference.
             next.read_only = guard.state.read_only;
-            guard.update_workspaces(&next.workspaces);
+            guard.update_workspaces(&next);
             guard.state = next;
             guard.revision = guard.revision.saturating_add(1);
             guard.revision

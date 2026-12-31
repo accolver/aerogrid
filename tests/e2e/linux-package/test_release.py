@@ -27,7 +27,8 @@ class ReleaseTests(unittest.TestCase):
         self.recipe = self.repo / "PKGBUILD"
         self.archive = self.repo / "source.tar.gz"
         for name in ("Cargo.toml", "Cargo.lock", "crates/aero-cli/Cargo.toml",
-                     "crates/aero-daemon/Cargo.toml", "bridges/kwin-plasma6/metadata.json",
+                     "crates/aero-daemon/Cargo.toml", "crates/aero-settings/Cargo.toml",
+                     "bridges/kwin-plasma6/metadata.json",
                      "flake.nix", "packaging/linux/PKGBUILD",
                      "packaging/linux/aerogrid.spec", "packaging/linux/debian/changelog"):
             path = self.repo / name

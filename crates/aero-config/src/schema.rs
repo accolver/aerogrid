@@ -473,6 +473,13 @@ impl Default for WindowsConfig {
     }
 }
 
+/// Initial placement for a newly launched window with an exact app ID match.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppLaunchRule {
+    pub floating: bool,
+    pub workspace: Option<LogicalWorkspaceName>,
+}
+
 /// Complete synthesized configuration for a specific [`TargetProfile`] (`TDD.md §4.2–§4.3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -495,6 +502,10 @@ pub struct SynthesizedConfig {
     pub automatically_unhide_macos_hidden_apps: bool,
     pub experimental_native_tabs: bool,
     pub persistent_workspaces: Vec<LogicalWorkspaceName>,
+    #[serde(default)]
+    pub workspace_labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub app_launch: BTreeMap<String, AppLaunchRule>,
     pub workspace_to_monitor_force_assignment:
         BTreeMap<LogicalWorkspaceName, Vec<MonitorDescription>>,
     pub gaps: GapsConfig,
@@ -531,6 +542,8 @@ impl Default for SynthesizedConfig {
             experimental_native_tabs: false,
             persistent_workspaces: Vec::new(),
             workspace_to_monitor_force_assignment: BTreeMap::new(),
+            workspace_labels: BTreeMap::new(),
+            app_launch: BTreeMap::new(),
             gaps: GapsConfig::default(),
             focus_follows_mouse: FocusFollowsMouseConfig::default(),
             exec: ExecConfig::default(),

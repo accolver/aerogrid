@@ -80,9 +80,10 @@ def verify(commit, archive, recipe):
         raise ValueError(f"expected KWin version {version}")
     locked = tomllib.loads(read("Cargo.lock"))["package"]
     local = {p["name"]: p["version"] for p in locked if "source" not in p}
-    if not {"aero-cli", "aero-daemon"} <= local.keys() or set(local.values()) != {version}:
+    binaries = ("aero-cli", "aero-daemon", "aero-settings")
+    if not set(binaries) <= local.keys() or set(local.values()) != {version}:
         raise ValueError(f"expected Cargo.lock workspace versions {version}")
-    for name in ("aero-cli", "aero-daemon"):
+    for name in binaries:
         if tomllib.loads(read(f"crates/{name}/Cargo.toml"))["package"]["version"] != {"workspace": True}:
             raise ValueError(f"{name} must inherit workspace version")
     expected = arch.replace(SKIP, f"sha256sums=('{digest}')")

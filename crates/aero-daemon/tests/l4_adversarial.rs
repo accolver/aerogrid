@@ -17780,6 +17780,139 @@ fn kde_modal_chord_rejects_delayed_global_shortcut_with_same_ordinal() {
 }
 
 #[test]
+fn launch_preferences_precede_first_layout_and_route_without_focus() {
+    let mut h = L4Harness::new(
+        r"
+config-version = 2
+[os.linux.app-launch.'org.test.app100']
+floating = true
+[os.linux.app-launch.'org.test.app200']
+floating = true
+workspace = 'M'
+",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    let existing = h.spawn_window(1, 100, "Already running");
+    assert!(!h.brain.enqueue_after_startup_command());
+    let launched = h.spawn_window(2, 100, "New");
+    let routed = h.spawn_window(3, 200, "Routed");
+    // An unsolicited activation commonly follows the native creation notification.
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::WindowFocused {
+        handle: Some(PlatformWindowHandle(3)),
+        explicit_user_click: false,
+        at,
+    });
+    h.brain.drain_all(at);
+    let world = h.brain.world();
+    let key = |id| {
+        world
+            .window_by_id(id)
+            .unwrap_or_else(|| panic!("missing {id:?}"))
+    };
+    assert!(matches!(
+        world.windows()[key(existing)].placement(),
+        aero_core::WindowPlacement::Tiling { .. }
+    ));
+    assert!(matches!(
+        world.windows()[key(launched)].placement(),
+        aero_core::WindowPlacement::Floating { .. }
+    ));
+    let aero_core::WindowPlacement::Floating { workspace } =
+        world.windows()[key(routed)].placement()
+    else {
+        panic!("expected floating destination");
+    };
+    assert_eq!(world.workspaces()[workspace].name.as_str(), "M");
+    assert!(!world.is_workspace_visible(workspace));
+    assert_eq!(world.global_focus().window, Some(key(launched)));
+    assert!(h.brain.is_window_hidden(PlatformWindowHandle(3)));
+    let mut saw_float = false;
+    for dispatch in h.backend.dispatches() {
+        if let MockDispatch::ShowAndMove { ops, .. } = dispatch {
+            for op in ops {
+                assert_ne!(op.handle, PlatformWindowHandle(3));
+                if op.handle == PlatformWindowHandle(2) {
+                    assert!(op.is_floating && !op.is_native_fullscreen);
+                    assert_eq!(op.target_rect, Rect::new(0, 0, 800, 600));
+                    saw_float = true;
+                }
+            }
+        }
+    }
+    assert!(saw_float);
+    world.assert_invariants(true, true);
+}
+
+#[test]
+fn launch_preferences_skip_reconnect_and_native_states_and_allow_callback_override() {
+    let mut h = L4Harness::new(
+        r"
+config-version = 2
+[app-launch.'org.test.app100']
+floating = true
+workspace = 'M'
+[[on-window-detected]]
+if.workspace = 'M'
+run = 'move-node-to-workspace Z'
+",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    h.brain.enqueue_after_startup_command();
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::KWinFullRefresh {
+        monitors: Vec::new(),
+        live_windows: vec![test_window(1, 100, "Adopted")],
+        minimize_ownership_known: true,
+        at,
+    });
+    h.brain.drain_all(at);
+    for id in 2..=4 {
+        let mut info = test_window(id, 100, "Native");
+        info.is_native_fullscreen = id == 2;
+        info.is_minimized = id == 3;
+        info.is_floating_default = id == 4;
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowCreated { info, at });
+        h.brain.drain_all(at);
+    }
+    let _ = h.spawn_window(5, 100, "Interactive");
+    let world = h.brain.world();
+    let placement = |id| {
+        let wk = world
+            .window_by_handle(PlatformWindowHandle(id))
+            .unwrap_or_else(|| panic!("missing {id}"));
+        world.windows()[wk].placement()
+    };
+    assert!(matches!(
+        placement(1),
+        aero_core::WindowPlacement::Tiling { .. }
+    ));
+    assert!(matches!(
+        placement(2),
+        aero_core::WindowPlacement::NativeFullscreen { .. }
+    ));
+    assert!(matches!(
+        placement(3),
+        aero_core::WindowPlacement::NativeMinimized { .. }
+    ));
+    assert_eq!(
+        placement(4),
+        aero_core::WindowPlacement::Floating {
+            workspace: world.global_focus().workspace
+        }
+    );
+    let aero_core::WindowPlacement::Floating { workspace } = placement(5) else {
+        panic!("callback lost floating placement");
+    };
+    assert_eq!(world.workspaces()[workspace].name.as_str(), "Z");
+    world.assert_invariants(true, true);
+}
+
+#[test]
 fn new_window_joins_focused_nested_container_and_falls_back_to_root() {
     let mut h = L4Harness::new("config-version = 2\n", TargetProfile::MacOs, false);
     let _left = h.spawn_window(10, 100, "Antigravity");

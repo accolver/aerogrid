@@ -30,7 +30,8 @@ pub use corner::{
 };
 pub use engine::{
     DiscoveredMacOsWindow, HotkeyReplaceDoneCb, MacOsDiscoveryOutcome, MacOsEngine,
-    MacOsEngineConfig, MacOsEventSink, MacOsSystemDriver, PidDrainSchedule, VolumeAdjustDoneCb,
+    MacOsEngineConfig, MacOsEventSink, MacOsSystemDriver, PendingMacOsWindow, PidDrainSchedule,
+    VolumeAdjustDoneCb,
 };
 pub use eui::{
     AxCallResult, AxErrorCode, AxErrorDisposition, AxFrameOps, AxGeometryExecOutcome,

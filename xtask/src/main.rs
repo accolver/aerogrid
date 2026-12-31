@@ -39,6 +39,7 @@ const REQUIRED_WORKSPACE_CRATES: &[&str] = &[
     "aero-cli",
     "aero-watchdog",
     "aero-daemon",
+    "aero-settings",
     "xtask",
 ];
 
@@ -426,6 +427,7 @@ fn allowed_workspace_normal_deps(crate_name: &str) -> Option<&'static [&'static 
         "aero-ipc" => Some(&["aero-cli-args"]),
         "aero-cli" => Some(&["aero-cli-args", "aero-ipc"]),
         "aero-watchdog" => Some(&["aero-ipc"]),
+        "aero-settings" => Some(&["aero-daemon", "aero-config", "aero-cli-args", "aero-ipc"]),
         "aero-daemon" => Some(&[
             "aero-core",
             "aero-config",
@@ -700,6 +702,7 @@ fn verify_pure_crate_targets_and_zero_unsafe(metadata: &CargoMetadata) -> Vec<St
         "aero-backend-linux-x11",
         "aero-backend-linux-wayland",
         "aero-daemon",
+        "aero-settings",
         "aero-cli",
         "xtask",
     ];

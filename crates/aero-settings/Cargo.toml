@@ -1,0 +1,30 @@
+[package]
+name = "aero-settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "aerogrid-settings"
+path = "src/main.rs"
+
+[dependencies]
+aero-daemon = { path = "../aero-daemon" }
+aero-cli-args.workspace = true
+aero-config.workspace = true
+aero-ipc.workspace = true
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+toml_edit.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio.workspace = true
+zbus.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

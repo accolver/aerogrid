@@ -36,19 +36,17 @@ serde_json.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+toml_edit.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aero-backend-linux-wayland.workspace = true
 aero-backend-linux-x11.workspace = true
 zbus.workspace = true
 shlex = "2.0.1"
-toml_edit.workspace = true
-tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 aero-backend-macos.workspace = true
-toml_edit.workspace = true
-tempfile.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 aero-backend-windows.workspace = true

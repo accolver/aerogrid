@@ -31,6 +31,11 @@ PAYLOAD = {
     Path("share/xsessions/aerogrid.desktop"): Path("packaging/linux/aerogrid.desktop"),
     **{Path("share") / name: src for name, src in BRIDGES.items()},
 }
+SETTINGS = {
+    Path("bin/aerogrid-settings"): Path("target/release/aerogrid-settings"),
+    Path("share/applications/org.aerogrid.Settings.desktop"):
+        Path("packaging/linux/org.aerogrid.Settings.desktop"),
+}
 OPTIONAL_ICON = (
     Path("share/icons/hicolor/scalable/apps/aerogrid.svg"),
     Path("docs/assets/aerogrid.svg"),
@@ -72,8 +77,10 @@ def package(source, work, version):
     run("make", "-f", "debian/rules", "override_dh_auto_install", cwd=build)
     stage = build / "debian/aerogrid"
     (stage / "DEBIAN").mkdir()
-    run("dpkg-shlibdeps", "debian/aerogrid/usr/bin/aerogrid",
-        "debian/aerogrid/usr/bin/aerogrid-daemon", cwd=build)
+    binaries = ["debian/aerogrid/usr/bin/aerogrid", "debian/aerogrid/usr/bin/aerogrid-daemon"]
+    if (source / "crates/aero-settings").is_dir():
+        binaries.append("debian/aerogrid/usr/bin/aerogrid-settings")
+    run("dpkg-shlibdeps", *binaries, cwd=build)
     run("dpkg-gencontrol", "-Pdebian/aerogrid", "-Vmisc:Depends=", cwd=build)
     deb = build / "aerogrid.deb"
     run("dpkg-deb", "--root-owner-group", "-Zgzip", "--build", stage, deb)
@@ -187,7 +194,10 @@ def deb_pair(root, debs):
         # stripped package binaries rather than the pre-debhelper Cargo output.
         extracted = root.parent / f"expected-{index}"
         run("dpkg-deb", "-x", deb, extracted)
-        for path, src in PAYLOAD.items():
+        # A pre-Settings baseline has neither the helper nor its launcher.
+        settings = index or any((extracted / "usr" / path).exists() for path in SETTINGS)
+        payload = PAYLOAD | SETTINGS if settings else PAYLOAD
+        for path, src in payload.items():
             (extracted / src).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(extracted / "usr" / path, extracted / src)
         icon_dest, icon_src = OPTIONAL_ICON
@@ -324,7 +334,12 @@ def lifecycle(work, old, debs=()):
 
 
 def verify_payload(usr, source):
-    for name, src in PAYLOAD.items():
+    settings = (source / "crates/aero-settings").is_dir() or (source / "target/release/aerogrid-settings").exists()
+    payload = PAYLOAD | SETTINGS if settings else PAYLOAD
+    if not settings:
+        for name in SETTINGS:
+            check(not os.path.lexists(usr / name), name)
+    for name, src in payload.items():
         path = usr / name
         mode = 0o755 if name.parts[0] == "bin" else 0o644
         check(path.lstat().st_mode == 0o100000 | mode, path)

@@ -13,7 +13,7 @@ pub use keymap::{
 };
 pub use parser::{default_config, parse_config_str};
 pub use schema::{
-    CONFIG_REGEX_SIZE_LIMIT_BYTES, ConfigDiagnostic, ConfigVersion,
+    AppLaunchRule, CONFIG_REGEX_SIZE_LIMIT_BYTES, ConfigDiagnostic, ConfigVersion,
     DefaultAccordionOrientationConfig, DefaultRootLayoutConfig, DefaultRootOrientationConfig,
     DiagnosticSeverity, DynamicConfigValue, ExecConfig, FocusFollowsMouseConfig, GapsConfig,
     IpcConfig, KdeConfig, LegacyWindowMatcher, LinuxConfig, NewWindowPlacementConfig,
@@ -44,6 +44,97 @@ mod tests {
             active_profile: TargetProfile::MacOs,
             inherited_env,
             running_experimental_native_tabs: None,
+        }
+    }
+
+    #[test]
+    fn launch_and_label_overlays_replace_only_matching_entries() {
+        let result = parse_config_str(
+            r"
+config-version = 2
+[workspace-labels]
+M = 'Music'
+X = 'Shared'
+[app-launch.'org.example.Player']
+floating = true
+workspace = 'M'
+[app-launch.Other]
+floating = true
+[os.linux.workspace-labels]
+M = 'Linux'
+[os.linux.app-launch.'org.example.Player']
+workspace = 'L'
+[os.linux.kde.app-launch.'org.example.Player']
+floating = true
+",
+            &mac_opts(),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let summary = TargetProfile::ALL.map(|profile| {
+            let cfg = &result.profiles[&profile];
+            assert_eq!(cfg.workspace_labels["X"], "Shared");
+            assert!(cfg.app_launch["Other"].floating);
+            assert_eq!(cfg.persistent_workspaces.len(), 0);
+            let rule = &cfg.app_launch["org.example.Player"];
+            (
+                profile.as_str(),
+                &cfg.workspace_labels["M"],
+                rule.floating,
+                &rule.workspace,
+            )
+        });
+        insta::assert_json_snapshot!(summary, @r###"
+        [
+          [
+            "macos",
+            "Music",
+            true,
+            "M"
+          ],
+          [
+            "linux/x11",
+            "Linux",
+            false,
+            "L"
+          ],
+          [
+            "linux/gnome",
+            "Linux",
+            false,
+            "L"
+          ],
+          [
+            "linux/kde",
+            "Linux",
+            true,
+            null
+          ],
+          [
+            "windows",
+            "Music",
+            true,
+            "M"
+          ]
+        ]
+        "###);
+    }
+
+    #[test]
+    fn launch_and_label_diagnostics_reject_invalid_entries() {
+        for invalid in [
+            "workspace-labels = false",
+            "workspace-labels.M = 12",
+            "workspace-labels.'bad name' = 'Music'",
+            "app-launch = []",
+            "app-launch.''.floating = true",
+            "app-launch.X = true",
+            "app-launch.X.workspace = '_reserved'",
+            "app-launch.X.workspace = 3",
+            "app-launch.X.floating = 'yes'",
+            "os.windows.app-launch.X.run = 'close'",
+        ] {
+            let parsed = parse_config_str(invalid, &mac_opts());
+            assert!(!parsed.errors.is_empty(), "{invalid}");
         }
     }
 

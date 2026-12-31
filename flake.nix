@@ -14,6 +14,9 @@
         "x86_64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs supportedSystems (system: f nixpkgs.legacyPackages.${system});
+      settingsLibPath = pkgs: pkgs.lib.makeLibraryPath (with pkgs; [
+        libglvnd libx11 libxcursor libxi libxkbcommon libxrender wayland
+      ]);
     in {
       packages = forAllSystems (pkgs: {
         default = pkgs.rustPlatform.buildRustPackage {
@@ -21,15 +24,18 @@
           version = "0.3.1";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "--bin" "aerogrid" "--bin" "aerogrid-daemon" ];
+          cargoBuildFlags = [ "--bin" "aerogrid" "--bin" "aerogrid-daemon" ]
+            ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ "--bin" "aerogrid-settings" ];
           doCheck = false;
 
           postInstall = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
             install -Dm644 packaging/linux/aerogrid.desktop $out/share/xsessions/aerogrid.desktop
+            install -Dm644 packaging/linux/org.aerogrid.Settings.desktop $out/share/applications/org.aerogrid.Settings.desktop
             install -Dm644 docs/assets/aerogrid.svg $out/share/icons/hicolor/scalable/apps/aerogrid.svg
             substituteInPlace $out/share/xsessions/aerogrid.desktop \
-              --replace-fail "Exec=aerogrid-daemon" "Exec=$out/bin/aerogrid-daemon" \
-              --replace-fail "TryExec=aerogrid-daemon" "TryExec=$out/bin/aerogrid-daemon"
+              --replace-fail "aerogrid-daemon" "$out/bin/aerogrid-daemon"
+            substituteInPlace $out/share/applications/org.aerogrid.Settings.desktop \
+              --replace-fail "Exec=aerogrid-settings" "Exec=$out/bin/aerogrid-settings"
             install -Dm644 packaging/linux/aerogrid.service $out/share/systemd/user/aerogrid.service
             substituteInPlace $out/share/systemd/user/aerogrid.service \
               --replace-fail "/usr/bin/aerogrid-daemon" "$out/bin/aerogrid-daemon"
@@ -49,6 +55,11 @@
               $out/share/kwin/scripts/aerogrid/contents/ui/main.qml
           '';
 
+          # The settings window loads these libraries at runtime, after RPATH pruning.
+          postFixup = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+            patchelf --add-rpath "${settingsLibPath pkgs}" "$out/bin/aerogrid-settings"
+          '';
+
           meta = with pkgs.lib; {
             description = "Cross-platform Rust tiling window manager mimicking AeroSpace";
             homepage = "https://github.com/accolver/aerogrid";
@@ -60,6 +71,9 @@
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
+          env = pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+            LD_LIBRARY_PATH = settingsLibPath pkgs;
+          };
           packages = with pkgs; [
             rustc
             cargo

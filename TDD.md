@@ -45,6 +45,10 @@
 
 ### 1.3 Upstream AeroSpace Practices Preserved vs. Intentional Divergence Allowlist
 
+Desktop Settings adds optional `workspace-labels` and exact-ID `app-launch` tables
+as AeroGrid-only keys (§4). Legacy files require a separate AeroGrid copy before
+using either extension. Neither extension synthesizes shell commands or callbacks.
+
 AeroGrid product names intentionally differ from the upstream AeroSpace oracle. Ship `aerogrid`, `aerogrid-daemon` and `aerogrid-watchdog`. Use AeroGridDaemon inside AeroGrid.app to avoid a case-insensitive filename collision with the CLI. Retain the upstream config grammar and legacy file lookup.
 
 
@@ -144,6 +148,14 @@ Latch Option on the existing AppKit mouse-down event and consume it only for a f
 Reject native starts older than the last completed grab. A GNOME reader that still owns its connection epoch on EOF emits `BridgeDragCancelled`; unwind manipulation without a synthetic drop, hiding or destroying windows. A newer grab must survive delayed cancellation of the previous stream.
 
 ## 2. Workspace & Crate Dependency Architecture
+
+`aero-settings` → `aero-daemon` (shared source, writer and local snapshot types),
+`aero-config`, `aero-cli-args`, `aero-ipc`. Its `aerogrid-settings` executable is installed
+next to `aerogrid-daemon`. Only the editor links the GUI stack. The daemon launches
+it by absolute sibling path; CLI, daemon and backend dependency bans still apply.
+The default launcher asks the running daemon to show its editor via a bare authenticated
+`internal-open-settings` request (no payload or targets). The offline editor can also
+be used without a daemon, or with an explicit `--config-path` for a different file.
 
 ```mermaid
 flowchart TD
@@ -378,6 +390,45 @@ Runs on every workspace after every command and every refresh:
 ---
 
 ## 4. Configuration Schema, Compatibility & 5-Profile Layering (`aero-config`)
+
+### Desktop settings and pre-placement contract (AeroGrid extension)
+
+The desktop editor is a separate executable; `--settings` forwards to it before
+normal daemon startup. It has no web server or remote content, uses the system's appearance,
+and operates with the user's existing permissions. Keep the UI out of CLI, core, config and
+watchdog. Only a bounded nonblocking request leaves the Brain. The host owns launching,
+reaping and coalescing editor requests, using the Darwin spawn path on macOS, preserving the
+daemon's Windows manifest and using an ordinary user process for the editor. Internal editor
+data stays local. Only the daemon resolves the active configuration, not a bridge message.
+Read-only sessions reject edits; paused sessions may edit settings. Exclude editor windows
+from tiling by process identity. Validate the candidate for every target before committing;
+serialize writers and recheck source identity, path and hash under lock before atomic replace.
+The first edit starts with the actual embedded defaults. Never overwrite a changed file or
+silently convert a legacy AeroSpace file to an incompatible schema. Save and reload are
+distinct: report persistence separately, require matching accepted content for a reload
+acknowledgement, and leave the draft recoverable on errors. Watcher reloads remain idempotent.
+
+`workspace-labels` is an optional table keyed by exact workspace name. Labels affect display
+only (`[M] Music`); commands, bindings, rules, monitor assignment and empty-workspace detection
+always use `M`. Names and shortcuts are independent. Preserve the existing root-layout versus
+focused-parent placement semantics. Resolve keyboard mappings per mode and platform.
+
+App actions carry a daemon-issued live window token, not a PID, name, path, shell fragment or
+configuration text. Reject stale selections, missing app IDs and unauthorized bridge senders.
+An action can only present an editor: changing the file requires a separate explicit local
+user gesture. Keep PID, config path and app metadata out of bridge snapshots. Retain native
+tray authorization, overflow access, recovery and quit. Missing icons never identify a rule.
+
+`[os.<platform>.app-launch."<app-id>"]` is an opt-in exact-match table with optional
+`floating = true` and `workspace = "M"` for new eligible top-level windows. No embedded
+command construction. This is initial placement, **not** reordering or speculatively executing
+`on-window-detected`: custom callbacks still run once in order against the resulting snapshot
+and may override it. Surface that precedence to the user. Existing configurations and callback
+semantics are unchanged. Do not apply quick preferences on reload to existing windows or
+reinterpret native fullscreen/hidden, ignored, transient, or restored windows as new tiles.
+Initial discovery must remain distinguishable from an interactive launch. Resolve placement
+before the first layout emission, through normal world insertion, focus, echo and WAL paths.
+Never issue a direct OS geometry operation from the editor. Never persist an inferred app ID.
 
 ### 4.1 Discovery, Empty-File vs. Default-Config Semantics & Auto-Reload
 

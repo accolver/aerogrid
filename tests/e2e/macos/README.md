@@ -81,8 +81,8 @@ and test a browser download on a clean account with Gatekeeper enabled.
 On a macOS release host with Developer ID certificate and `xcrun notarytool store-credentials` keychain profile configured:
 
 ```bash
-cargo build --locked --release --target aarch64-apple-darwin --bin aerogrid-daemon --bin aerogrid-watchdog --bin aerogrid
-cargo build --locked --release --target x86_64-apple-darwin  --bin aerogrid-daemon --bin aerogrid-watchdog --bin aerogrid
+cargo build --locked --release --target aarch64-apple-darwin --bin aerogrid-daemon --bin aerogrid-watchdog --bin aerogrid --bin aerogrid-settings
+cargo build --locked --release --target x86_64-apple-darwin  --bin aerogrid-daemon --bin aerogrid-watchdog --bin aerogrid --bin aerogrid-settings
 
 cargo xtask bundle-macos \
   --release \

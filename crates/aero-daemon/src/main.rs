@@ -1761,15 +1761,12 @@ fn wayland_event_sink(
     use aero_platform::{PlatformEvent, TrayAction};
     std::sync::Arc::new(move |ev| {
         if let PlatformEvent::TrayAction {
-            action: action @ (TrayAction::EditConfig | TrayAction::OpenInEditor),
+            action: TrayAction::OpenInEditor,
             ..
         } = &ev
         {
             if let Some(editor) = &editor {
-                editor.open(
-                    *action == TrayAction::OpenInEditor,
-                    std::sync::Arc::clone(&sink),
-                );
+                editor.open(true, std::sync::Arc::clone(&sink));
             }
             return;
         }
@@ -3817,14 +3814,23 @@ const fn default_host_profile() -> aero_config::TargetProfile {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod config_file;
+#[cfg(unix)]
+use aero_daemon::config_file;
 #[cfg(target_os = "macos")]
 mod mac_config;
 #[cfg(target_os = "linux")]
 mod wayland_config;
 
 fn main() -> StdExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--settings")) {
+        return match aero_daemon::desktop::run_settings(std::env::args_os().skip(1)) {
+            Ok(status) if status.success() => StdExitCode::SUCCESS,
+            result => {
+                eprintln!("Could not run AeroGrid Settings: {result:?}");
+                StdExitCode::FAILURE
+            }
+        };
+    }
     #[cfg(all(target_os = "windows", not(debug_assertions)))]
     aero_backend_windows::win32_util::attach_parent_console_if_present();
 

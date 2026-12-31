@@ -142,6 +142,50 @@ fn editor_is_locked_until_an_authoritative_snapshot_arrives() {
     assert!(initial_menu().read_only);
 }
 
+// An open menu can outlive its snapshot. The Brain still validates the live
+// window identity, but don't forward a selection already known to be stale.
+fn app_selection(state: &TrayMenuState, value: &str) -> Option<TrayAction> {
+    let token = value.parse::<u64>().ok()?;
+    if state.read_only || token == 0 {
+        return None;
+    }
+    state
+        .mac
+        .by_workspace
+        .values()
+        .flatten()
+        .any(|app| app.token == token && !app.id.is_empty())
+        .then_some(TrayAction::AppSettings(token))
+}
+
+#[test]
+fn paused_app_selection_requires_a_live_authorized_token() {
+    let mut state = TrayMenuState::default();
+    let value = u64::MAX.to_string();
+    state.mac.by_workspace.insert(
+        "M".into(),
+        vec![TrayApp {
+            name: "Music".into(),
+            id: "org.example.Music".into(),
+            pid: 42,
+            count: 1,
+            token: u64::MAX,
+            floating: false,
+            workspace: None,
+        }],
+    );
+    assert_eq!(
+        app_selection(&state, &value),
+        Some(TrayAction::AppSettings(u64::MAX))
+    );
+    assert_eq!(app_selection(&state, "42"), None);
+    state.read_only = true;
+    assert_eq!(app_selection(&state, &value), None);
+    state.read_only = false;
+    state.mac.by_workspace.clear();
+    assert_eq!(app_selection(&state, &value), None);
+}
+
 struct TrayTargetIvars {
     state: RefCell<TrayMenuState>,
     secure_input_culprit: RefCell<Option<String>>,
@@ -198,13 +242,33 @@ define_class!(
         // SAFETY: AppKit dispatches the retained menu target on main. No borrowed state escapes.
         #[unsafe(method(onEditConfig:))]
         fn edit(&self, _sender: Option<&AnyObject>) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.launch_editor(false)));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !self.ivars().state.borrow().read_only {
+                    (self.ivars().on_action)(TrayAction::EditConfig);
+                }
+            }));
+        }
+
+        // SAFETY: AppKit supplies the live item on main. Copy its opaque token before
+        // checking authorization; no AppKit calls with state borrowed or panic across FFI.
+        #[unsafe(method(onAppSettings:))]
+        fn app_settings(&self, sender: Option<&NSMenuItem>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Some(item) = sender else { return };
+                let Some(obj) = item.representedObject() else { return };
+                let Ok(value) = obj.downcast::<NSString>() else { return };
+                let value = value.to_string();
+                let action = app_selection(&self.ivars().state.borrow(), &value);
+                if let Some(action) = action {
+                    (self.ivars().on_action)(action);
+                }
+            }));
         }
 
         // SAFETY: Same main-thread target lifetime, with panic containment.
         #[unsafe(method(onExternalEditor:))]
         fn external(&self, _sender: Option<&AnyObject>) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.launch_editor(true)));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.launch_external_editor()));
         }
 
         // SAFETY: `NSMenuItem` target-action ObjC selector on Main Thread; wrapped in `catch_unwind`.
@@ -307,7 +371,7 @@ impl TrayMenuTarget {
         unsafe { objc2::msg_send![super(this), init] }
     }
 
-    fn launch_editor(&self, external: bool) {
+    fn launch_external_editor(&self) {
         let ivars = self.ivars();
         let state = ivars.state.borrow();
         if !state.enabled || state.read_only || ivars.editing.swap(true, Ordering::AcqRel) {
@@ -323,7 +387,7 @@ impl TrayMenuTarget {
                 let result = std::env::current_exe().and_then(|exe| {
                     let mut cmd = Command::new(exe);
                     cmd.arg("--mac-config-editor")
-                        .arg(if external { "external" } else { "form" })
+                        .arg("external")
                         .arg(if details.explicit {
                             "explicit"
                         } else {
@@ -453,19 +517,27 @@ impl TrayMenuTarget {
         }
 
         // 3. Workspaces list.
-        Self::add_disabled_label(mtm, menu, &format!("Workspace: {}", state.active_workspace));
+        Self::add_disabled_label(
+            mtm,
+            menu,
+            &format!(
+                "Workspace: {}",
+                state.workspace_label(&state.active_workspace)
+            ),
+        );
         let interactive = state.enabled && !state.read_only;
         let occupied = &state.mac.by_workspace;
         let n = occupied.values().map(Vec::len).max().unwrap_or_default();
         let column = (f64::from(u32::try_from(n).unwrap_or(6)) * 40. + 80.).max(205.);
         let (filled, empty) = grid::partition(state);
         for ws in filled {
+            let label = state.workspace_label(ws);
             let is_cur = ws == &state.active_workspace;
             let item = self.add_action_item(
                 mtm,
                 menu,
                 MenuItemSpec {
-                    title: &format!("  {ws}"),
+                    title: &format!("  {label}"),
                     action: sel!(onSelectWorkspace:),
                     enabled: interactive,
                     checked: is_cur,
@@ -473,18 +545,19 @@ impl TrayMenuTarget {
                 },
             );
             if let Some(apps) = occupied.get(ws) {
-                item.setAttributedTitle(Some(&workspace_title(ws, apps, column)));
+                item.setAttributedTitle(Some(&workspace_title(&label, apps, column)));
                 let summary = apps
                     .iter()
                     .map(|a| format!("{} × {}", app_label(a), a.count))
                     .collect::<Vec<_>>()
                     .join(", ");
                 item.setToolTip(Some(&NSString::from_str(&summary)));
+                self.add_applications(mtm, menu, &label, apps, state);
             }
         }
 
         if !empty.is_empty() {
-            self.add_empty_workspaces(mtm, menu, &empty, &state.active_workspace, interactive);
+            self.add_empty_workspaces(mtm, menu, &empty, state, interactive);
         }
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -511,9 +584,13 @@ impl TrayMenuTarget {
                 represented: None,
             },
         );
-        for (title, action) in [
-            ("Edit Config…", sel!(onEditConfig:)),
-            ("Open in Editor", sel!(onExternalEditor:)),
+        for (title, action, enabled) in [
+            ("Settings…", sel!(onEditConfig:), !state.read_only),
+            (
+                "Open in Editor",
+                sel!(onExternalEditor:),
+                interactive && !self.ivars().editing.load(Ordering::Acquire),
+            ),
         ] {
             self.add_action_item(
                 mtm,
@@ -521,7 +598,7 @@ impl TrayMenuTarget {
                 MenuItemSpec {
                     title,
                     action,
-                    enabled: interactive && !self.ivars().editing.load(Ordering::Acquire),
+                    enabled,
                     checked: false,
                     represented: None,
                 },

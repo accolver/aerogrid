@@ -13,9 +13,6 @@ use aero_platform::{TrayAction, TrayMenuState};
 /// Width and height (in pixels) of the rendered BGRA32 workspace tray icon badge.
 pub const TRAY_ICON_SIZE: usize = 32;
 
-/// Maximum number of per-application rows inside a workspace's `"Applications on <ws>"` submenu.
-const MAX_APP_ROWS: usize = 16;
-
 /// Escapes `&` as `&&` and strips NUL characters so Win32 menu mnemonic parsing never mangles
 /// workspace names, app names, or warning strings.
 #[must_use]
@@ -37,7 +34,7 @@ pub fn format_tray_tooltip(state: &TrayMenuState) -> String {
     if !state.enabled {
         return "AeroGrid (Disabled)".to_owned();
     }
-    let ws = active_workspace_label(state);
+    let ws = state.workspace_label(active_workspace_label(state));
     match state.active_mode.as_deref() {
         Some(mode) if !mode.is_empty() && mode != "main" => {
             format!("AeroGrid \u{2014} Workspace {ws} [{mode}]")
@@ -329,11 +326,42 @@ fn format_raw_app_label(app: &TrayApp) -> String {
     }
 }
 
+fn app_preferences(state: &TrayMenuState, app: &TrayApp) -> TrayMenuItem {
+    let label = escape_win32_menu_label(&format_raw_app_label(app));
+    if state.read_only || app.token == 0 || app.id.is_empty() {
+        return TrayMenuItem::Item {
+            label,
+            enabled: false,
+            checked: false,
+            action: None,
+        };
+    }
+    let destination = app.workspace.as_deref().map_or_else(
+        || "Current workspace".to_owned(),
+        |ws| state.workspace_label(ws),
+    );
+    let preference = |title: &str, checked| TrayMenuItem::Item {
+        label: escape_win32_menu_label(title),
+        enabled: true,
+        checked,
+        action: Some(TrayAction::AppSettings(app.token)),
+    };
+    TrayMenuItem::Submenu {
+        label,
+        enabled: true,
+        items: vec![
+            preference("Always float…", app.floating),
+            preference(&format!("Open on {destination}…"), app.workspace.is_some()),
+        ],
+    }
+}
+
 fn push_workspace_items(items: &mut Vec<TrayMenuItem>, state: &TrayMenuState, interactive: bool) {
     let active_ws = active_workspace_label(state);
     let mut empty_workspaces = Vec::new();
 
     for ws in &state.workspaces {
+        let label = state.workspace_label(ws);
         let apps = state
             .mac
             .by_workspace
@@ -341,7 +369,7 @@ fn push_workspace_items(items: &mut Vec<TrayMenuItem>, state: &TrayMenuState, in
             .map_or(&[][..], Vec::as_slice);
         if apps.is_empty() {
             empty_workspaces.push(TrayMenuItem::Item {
-                label: escape_win32_menu_label(ws),
+                label: escape_win32_menu_label(&label),
                 enabled: interactive,
                 checked: ws == active_ws,
                 action: Some(TrayAction::SwitchWorkspace(ws.clone())),
@@ -360,36 +388,18 @@ fn push_workspace_items(items: &mut Vec<TrayMenuItem>, state: &TrayMenuState, in
         }
 
         items.push(TrayMenuItem::Item {
-            label: escape_win32_menu_label(&format!("{ws}    {summary}")),
+            label: escape_win32_menu_label(&format!("{label}    {summary}")),
             enabled: interactive,
             checked: ws == active_ws,
             action: Some(TrayAction::SwitchWorkspace(ws.clone())),
         });
 
-        if apps.len() > 1 {
-            let mut app_rows = Vec::with_capacity(apps.len().min(MAX_APP_ROWS) + 1);
-            for app in apps.iter().take(MAX_APP_ROWS) {
-                app_rows.push(TrayMenuItem::Item {
-                    label: escape_win32_menu_label(&format_raw_app_label(app)),
-                    enabled: false,
-                    checked: false,
-                    action: None,
-                });
-            }
-            if apps.len() > MAX_APP_ROWS {
-                app_rows.push(TrayMenuItem::Item {
-                    label: format!("+{} more applications", apps.len() - MAX_APP_ROWS),
-                    enabled: false,
-                    checked: false,
-                    action: None,
-                });
-            }
-            items.push(TrayMenuItem::Submenu {
-                label: escape_win32_menu_label(&format!("Applications on {ws}")),
-                enabled: true,
-                items: app_rows,
-            });
-        }
+        // Let the native popup scroll rather than hiding targets after the first 16.
+        items.push(TrayMenuItem::Submenu {
+            label: escape_win32_menu_label(&format!("Applications on {label}")),
+            enabled: true,
+            items: apps.iter().map(|app| app_preferences(state, app)).collect(),
+        });
     }
 
     if !empty_workspaces.is_empty() {
@@ -467,6 +477,12 @@ pub fn build_tray_menu_model(state: &TrayMenuState) -> TrayMenuModel {
         action: Some(TrayAction::ToggleEnable),
     });
     items.push(TrayMenuItem::Item {
+        label: "Settings…".to_owned(),
+        enabled: !state.read_only,
+        checked: false,
+        action: Some(TrayAction::EditConfig),
+    });
+    items.push(TrayMenuItem::Item {
         label: "Reload Config".to_owned(),
         enabled: interactive,
         checked: false,
@@ -476,7 +492,7 @@ pub fn build_tray_menu_model(state: &TrayMenuState) -> TrayMenuModel {
         label: "Open Config".to_owned(),
         enabled: !state.read_only,
         checked: false,
-        action: Some(TrayAction::EditConfig),
+        action: Some(TrayAction::OpenInEditor),
     });
     items.push(TrayMenuItem::Item {
         label: "Recover Windows".to_owned(),
@@ -935,18 +951,27 @@ mod tests {
                     name: "VS Code".to_owned(),
                     pid: 100,
                     count: 2,
+                    token: 111,
+                    floating: false,
+                    workspace: None,
                 },
                 TrayApp {
                     id: "firefox.exe".to_owned(),
                     name: "R&D Browser".to_owned(),
                     pid: 200,
                     count: 1,
+                    token: 222,
+                    floating: false,
+                    workspace: None,
                 },
                 TrayApp {
                     id: "wt.exe".to_owned(),
                     name: "Terminal".to_owned(),
                     pid: 300,
                     count: 3,
+                    token: 0,
+                    floating: false,
+                    workspace: None,
                 },
             ],
         );
@@ -957,6 +982,9 @@ mod tests {
                 name: "Slack".to_owned(),
                 pid: 400,
                 count: 1,
+                token: u64::MAX,
+                floating: true,
+                workspace: Some("2".into()),
             }],
         );
         TrayMenuState {
@@ -1023,8 +1051,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
-    fn build_tray_menu_model_workspaces_submenus_escaping_and_read_only() {
+    fn build_tray_menu_model_workspaces_submenus_and_escaping() {
         let mut state = sample_state();
         state.active_mode = Some("resize".to_owned());
         state.wal_warning = Some("disk & IO slow".to_owned());
@@ -1068,6 +1095,9 @@ mod tests {
                 name: "brave.exe".to_owned(),
                 pid: 1,
                 count: 1,
+                token: 0,
+                floating: false,
+                workspace: None,
             }),
             "Brave"
         );
@@ -1077,6 +1107,9 @@ mod tests {
                 name: "brave.exe".to_owned(),
                 pid: 1,
                 count: 3,
+                token: 0,
+                floating: false,
+                workspace: None,
             }),
             "Brave \u{00D7}3"
         );
@@ -1086,15 +1119,19 @@ mod tests {
                 name: "Antigravity.exe".to_owned(),
                 pid: 2,
                 count: 1,
+                token: 0,
+                floating: false,
+                workspace: None,
             }),
             "Antigravity"
         );
 
-        // Workspace 1 has >1 app -> "Applications on 1" submenu with 3 disabled app rows.
+        // Workspace 1 includes an app without an actionable identity.
         assert!(model.items.iter().any(|item| matches!(
             item,
             TrayMenuItem::Submenu { label, enabled: true, items }
                 if label == "Applications on 1" && items.len() == 3
+                    && matches!(items.last(), Some(TrayMenuItem::Item { enabled: false, action: None, .. }))
         )));
 
         // Workspace 3 is empty -> placed under "Empty Workspaces" submenu.
@@ -1109,7 +1146,11 @@ mod tests {
                         action: Some(TrayAction::SwitchWorkspace("3".to_owned())),
                     }]
         )));
+    }
 
+    #[test]
+    fn open_config_uses_native_editor_after_reload() {
+        let model = build_tray_menu_model(&sample_state());
         // "Open Config" sits immediately after "Reload Config" and is enabled in normal mode.
         let reload_idx = model.items.iter().position(|item| {
             matches!(
@@ -1127,11 +1168,14 @@ mod tests {
                 label: "Open Config".to_owned(),
                 enabled: true,
                 checked: false,
-                action: Some(TrayAction::EditConfig),
+                action: Some(TrayAction::OpenInEditor),
             })
         );
+    }
 
-        // Read-only mode disables mutating actions while keeping Quit enabled.
+    #[test]
+    fn read_only_disables_mutation_but_keeps_quit_enabled() {
+        let mut state = sample_state();
         state.read_only = true;
         let ro_model = build_tray_menu_model(&state);
         assert!(ro_model.items.iter().any(|item| matches!(
@@ -1148,7 +1192,7 @@ mod tests {
             TrayMenuItem::Item {
                 label,
                 enabled: false,
-                action: Some(TrayAction::EditConfig),
+                action: Some(TrayAction::OpenInEditor),
                 ..
             } if label == "Open Config"
         )));
@@ -1164,7 +1208,58 @@ mod tests {
     }
 
     #[test]
-    fn build_tray_menu_model_caps_applications_submenu_at_16_plus_overflow() {
+    fn single_app_settings_use_opaque_token_and_labels_even_when_paused() {
+        let mut state = sample_state();
+        state.workspace_labels.insert("2".into(), "R&D".into());
+        for read_only in [false, true] {
+            state.enabled = false;
+            state.read_only = read_only;
+            let model = build_tray_menu_model(&state);
+            assert!(model.items.iter().any(|item| matches!(item,
+                TrayMenuItem::Item { label, enabled, action: Some(TrayAction::OpenInEditor), .. }
+                if label == "Open Config" && *enabled != read_only
+            )));
+            assert!(model.items.iter().any(|item| matches!(item,
+                TrayMenuItem::Item { label, enabled, action: Some(TrayAction::EditConfig), .. }
+                if label == "Settings…" && *enabled != read_only
+            )));
+            assert!(model.items.iter().any(|item| matches!(item,
+                TrayMenuItem::Item { label, enabled: false, action: Some(TrayAction::SwitchWorkspace(ws)), .. }
+                if ws == "2" && label == "[2] R&&D    Slack"
+            )));
+            let app = model.items.iter().find_map(|item| match item {
+                TrayMenuItem::Submenu { label, items, .. }
+                    if label == "Applications on [2] R&&D" =>
+                {
+                    items.first()
+                }
+                _ => None,
+            });
+            if read_only {
+                assert!(matches!(
+                    app,
+                    Some(TrayMenuItem::Item {
+                        enabled: false,
+                        action: None,
+                        ..
+                    })
+                ));
+            } else {
+                let Some(TrayMenuItem::Submenu { items, .. }) = app else {
+                    panic!("expected Slack preferences");
+                };
+                assert_eq!(items.len(), 2);
+                for (item, title) in items.iter().zip(["Always float…", "Open on [2] R&&D…"]) {
+                    assert!(matches!(item, TrayMenuItem::Item {
+                        label, enabled: true, checked: true, action: Some(TrayAction::AppSettings(u64::MAX))
+                    } if label == title));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn applications_beyond_the_first_16_remain_actionable() {
         let mut state = sample_state();
         let apps: Vec<TrayApp> = (0..20)
             .map(|i| TrayApp {
@@ -1172,6 +1267,9 @@ mod tests {
                 name: format!("App {i}"),
                 pid: 1000 + i,
                 count: 1,
+                token: u64::from(i) + 1,
+                floating: false,
+                workspace: None,
             })
             .collect();
         state.mac.by_workspace.insert("1".to_owned(), apps);
@@ -1186,15 +1284,12 @@ mod tests {
         let Some(rows) = sub else {
             panic!("expected Applications on 1 submenu");
         };
-        assert_eq!(rows.len(), 17);
-        assert_eq!(
-            rows.last(),
-            Some(&TrayMenuItem::Item {
-                label: "+4 more applications".to_owned(),
-                enabled: false,
-                checked: false,
-                action: None,
-            })
+        assert_eq!(rows.len(), 20);
+        assert!(
+            matches!(rows.last(), Some(TrayMenuItem::Submenu { items, .. })
+            if matches!(items.first(), Some(TrayMenuItem::Item {
+                action: Some(TrayAction::AppSettings(20)), enabled: true, ..
+            })))
         );
     }
 
