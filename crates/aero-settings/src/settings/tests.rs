@@ -593,3 +593,58 @@ fn open_app_rules_flag_opens_app_rules_page_and_falls_back_on_broken_toml() -> R
     assert_eq!(broken.page, "Edit TOML");
     Ok(())
 }
+
+#[test]
+fn save_separates_warnings_from_errors_and_filters_other_os_profiles() -> Result<()> {
+    let dir = io(tempfile::tempdir())?;
+    let path = dir.path().join(".aerogrid.toml");
+    io(fs::write(
+        &path,
+        "config-version = 2\non-focused-monitor-changed = ['move-mouse monitor-lazy-center']\n",
+    ))?;
+
+    // On KDE, `move-mouse` emits an active-profile warning; it must populate `warning` (not `error`).
+    let mut kde = Settings::open(snapshot_for(path.clone(), TargetProfile::LinuxKde), None)?;
+    kde.doc["start-at-login"] = toml_edit::value(true);
+    kde.save(false)?;
+    assert!(kde.error.is_none(), "warnings must not populate error: {:?}", kde.error);
+    let warn = kde.warning.as_deref().ok_or("expected KDE POINTER_WARP warning")?;
+    assert!(warn.contains("POINTER_WARP"), "{warn}");
+
+    // Failed save must clear stale warnings and populate `error`.
+    kde.navigate("Edit TOML");
+    kde.raw = Some("config-version = 2\nunknown-key = 1\n".into());
+    kde.try_save(false);
+    assert!(kde.error.is_some());
+    assert!(kde.warning.is_none(), "stale warning must clear on failed save");
+
+    // Clean save clears both `error` and `warning`.
+    kde.raw = Some(aero_config::DEFAULT_CONFIG_TOML.into());
+    kde.save(false)?;
+    assert!(kde.error.is_none(), "{:?}", kde.error);
+    assert!(kde.warning.is_none(), "default config on KDE must have zero warnings: {:?}", kde.warning);
+
+    // Cross-OS warning filtering: enabling focus-follows-mouse on macOS with default-config.toml
+    // (which has an `[os.linux.kde]` overlay) must not leak a `[linux/kde]` warning onto macOS.
+    let mac_path = dir.path().join("mac.toml");
+    io(fs::write(&mac_path, aero_config::DEFAULT_CONFIG_TOML))?;
+    let mac_snap = snapshot_for(mac_path, TargetProfile::MacOs);
+    let mut mac = Settings::open(mac_snap.clone(), None)?;
+    mac.doc["focus-follows-mouse"]["enabled"] = toml_edit::value(true);
+    let raw_parsed = parse_config_str(&mac.doc.to_string(), &parse_options(&mac_snap));
+    assert!(
+        raw_parsed
+            .warnings
+            .iter()
+            .any(|w| w.profile == Some(TargetProfile::LinuxKde)),
+        "precondition: parser must emit a LinuxKde warning to exercise the profile filter"
+    );
+    mac.save(false)?;
+    assert!(mac.error.is_none(), "{:?}", mac.error);
+    assert!(
+        mac.warning.is_none(),
+        "macOS save must not surface linux/kde warnings: {:?}",
+        mac.warning
+    );
+    Ok(())
+}

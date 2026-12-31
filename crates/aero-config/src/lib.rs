@@ -242,11 +242,36 @@ cmd-h = []
 
     #[test]
     fn default_config_parses_cleanly_with_zero_errors_and_31_workspaces() {
-        let res = default_config(&mac_opts());
-        assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
-        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
-        assert!(res.allow_reload_config());
+        for profile in TargetProfile::ALL {
+            let opts = ParseOptions {
+                active_profile: profile,
+                ..mac_opts()
+            };
+            let res = default_config(&opts);
+            assert!(
+                res.errors.is_empty(),
+                "profile {profile:?} errors: {:?}",
+                res.errors
+            );
+            assert!(
+                res.warnings.is_empty(),
+                "profile {profile:?} warnings: {:?}",
+                res.warnings
+            );
+            assert!(res.allow_reload_config());
+            let active = res.active_config();
+            assert_eq!(active.version, ConfigVersion::V2);
+            assert!(
+                active.start_at_login,
+                "profile {profile:?} must default start-at-login to true"
+            );
+            assert!(
+                active.auto_reload_config,
+                "profile {profile:?} must default auto-reload-config to true"
+            );
+        }
 
+        let res = default_config(&mac_opts());
         let mac = res.active_config();
         assert_eq!(mac.version, ConfigVersion::V2);
         assert_eq!(mac.persistent_workspaces.len(), 31);
@@ -258,6 +283,20 @@ cmd-h = []
             Some("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin")
         );
         assert!(mac.modes["main"].bindings.contains_key("alt-tab"));
+        assert_eq!(mac.on_focused_monitor_changed.flatten().len(), 1);
+
+        let gnome = &res.profiles[&TargetProfile::LinuxGnome];
+        assert_eq!(
+            gnome.on_focused_monitor_changed.flatten().len(),
+            1,
+            "GNOME supports POINTER_WARP and must keep move-mouse default"
+        );
+        let kde = &res.profiles[&TargetProfile::LinuxKde];
+        assert_eq!(
+            kde.on_focused_monitor_changed.flatten().len(),
+            0,
+            "KDE does not support POINTER_WARP and must clear move-mouse default"
+        );
 
         let win = &res.profiles[&TargetProfile::Windows];
         assert!(

@@ -53,7 +53,6 @@ enum Kind {
     Toggle(bool),
     Number(i64),
     Choice(&'static [&'static str]),
-    Version,
     Layout,
     Labels,
     Persistent,
@@ -301,7 +300,6 @@ pub(super) fn migrate_v1_to_v2(
 
 fn restricted(field: &Field, scope: &[&str]) -> Option<&'static str> {
     match field.key {
-        "config-version" if !scope.is_empty() => Some("All platforms"),
         "modal-overlay" if scope != ["os", "linux", "kde"] => Some("KDE Plasma"),
         "key-mapping.use-physical-preset" if !scope.starts_with(&["os", "linux"]) => Some("Linux"),
         _ if field.group == "Windows" && scope != ["os", "windows"] => Some("Windows"),
@@ -646,8 +644,7 @@ impl Preferences {
                 change = self.scalar(ui, field, current);
             }),
         }).response;
-        if current.is_some() && !matches!(field.kind, Kind::Labels | Kind::Link(_) | Kind::Version)
-        {
+        if current.is_some() && !matches!(field.kind, Kind::Labels | Kind::Link(_)) {
             response.context_menu(|ui| {
                 if ui.button("Reset to default").clicked() {
                     reset = true;
@@ -749,15 +746,6 @@ impl Preferences {
                         .then(|| v.into())
                 })
                 .inner
-            }
-            Kind::Version => {
-                let before = current.and_then(Item::as_integer).unwrap_or(1);
-                if before == 2 {
-                    ui.label(egui::RichText::new("2").color(design::muted(ui)));
-                } else if ui.button("Upgrade to 2").clicked() {
-                    self.upgrade_requested = true;
-                }
-                None
             }
             Kind::Choice(options) => {
                 let before = current.and_then(Item::as_str).unwrap_or(options[0]);
@@ -964,5 +952,13 @@ mod tests {
         });
         assert_eq!(doc.to_string(), before);
         Ok(())
+    }
+
+    #[test]
+    fn config_version_setting_is_removed_from_catalog() {
+        assert!(
+            FIELDS.iter().all(|f| f.key != "config-version" && f.title != "Configuration version"),
+            "Configuration version setting must not appear in Settings catalog"
+        );
     }
 }

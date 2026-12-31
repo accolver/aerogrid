@@ -128,6 +128,11 @@ pub(super) fn install(ctx: &egui::Context) {
             v.extreme_bg_color = p.surface;
             v.faint_bg_color = p.footer;
             v.hyperlink_color = p.accent;
+            v.warn_fg_color = if v.dark_mode {
+                rgb(0xf2_b1_5a)
+            } else {
+                rgb(0x9a_4a_00)
+            };
             v.selection.bg_fill = p.surface.lerp_to_gamma(p.accent, 0.18);
             v.selection.stroke = Stroke::new(1_f32, p.accent);
             v.window_stroke = Stroke::new(1_f32, p.border);

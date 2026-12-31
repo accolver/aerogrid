@@ -2,8 +2,8 @@
 config-version = 2
 
 after-startup-command = []
-start-at-login = false
-auto-reload-config = false
+start-at-login = true
+auto-reload-config = true
 
 enable-normalization-flatten-containers = true
 enable-normalization-opposite-orientation-for-nested-containers = true
@@ -134,3 +134,7 @@ gaps.outer.right =      0
 [os.windows.mode.main]
     # Keep native Windows Alt+Tab window switching unbound by default; Alt+Shift+Tab still moves workspaces across monitors.
     unbind = ['alt-tab']
+
+[os.linux.kde]
+    # KDE Plasma Wayland does not support pointer warping; avoid a startup/reload warning on fresh installs.
+    on-focused-monitor-changed = []

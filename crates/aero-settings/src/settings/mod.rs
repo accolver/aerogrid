@@ -254,6 +254,7 @@ struct Settings {
     shortcuts: shortcuts::Shortcuts,
     message: String,
     error: Option<String>,
+    warning: Option<String>,
     pending: Option<([u8; 32], Instant)>,
     poll: Instant,
     external_poll: Instant,
@@ -334,6 +335,7 @@ impl Settings {
             shortcuts: shortcuts::Shortcuts::default(),
             message: String::new(),
             error,
+            warning: None,
             pending: None,
             poll: now,
             external_poll: now,
@@ -482,11 +484,13 @@ impl Settings {
                         self.raw = Some(fresh.original.raw_toml.clone());
                     }
                     self.error = None;
+                    self.warning = None;
                 }
                 Err(e) => {
                     self.raw = Some(fresh.original.raw_toml.clone());
                     self.page = "Edit TOML";
                     self.error = Some(e.to_string());
+                    self.warning = None;
                 }
             }
             self.autosave
@@ -566,6 +570,7 @@ impl Settings {
         self.autosave.legacy_prompted = false;
         self.source = written;
         self.error = None;
+        self.warning = None;
         self.message = "Saved".into();
         for id in &parsed.active_config().persistent_workspaces {
             if !self.snapshot.workspaces.iter().any(|w| w == id.as_str()) {
@@ -581,21 +586,21 @@ impl Settings {
         } else {
             self.message = "Saved · Run aerogrid reload-config".into();
         }
-        if !parsed.warnings.is_empty() {
-            self.error = Some(
-                parsed
-                    .warnings
-                    .iter()
-                    .map(aero_config::ConfigDiagnostic::format_upstream)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
+        let active_warnings: Vec<String> = parsed
+            .warnings
+            .iter()
+            .filter(|w| w.profile.is_none() || w.profile == Some(self.snapshot.profile))
+            .map(aero_config::ConfigDiagnostic::format_upstream)
+            .collect();
+        if !active_warnings.is_empty() {
+            self.warning = Some(active_warnings.join("\n"));
         }
         Ok(())
     }
 
     fn try_save(&mut self, copy: bool) {
         if let Err(e) = self.save(copy) {
+            self.warning = None;
             self.error = Some(e);
         }
     }
@@ -609,8 +614,12 @@ impl Settings {
                     &parse_options(&self.snapshot),
                 );
                 self.error = None;
+                self.warning = None;
             }
-            Err(err) => self.error = Some(err),
+            Err(err) => {
+                self.warning = None;
+                self.error = Some(err);
+            }
         }
     }
 
@@ -697,6 +706,31 @@ impl Settings {
         }
     }
 
+    fn status_banner(
+        ui: &mut egui::Ui,
+        slot: &mut Option<String>,
+        id: &str,
+        color: egui::Color32,
+    ) {
+        let Some(text) = slot.as_deref() else {
+            return;
+        };
+        let mut close = false;
+        ui.horizontal_top(|ui| {
+            close = ui.small_button("Dismiss").clicked();
+            egui::ScrollArea::vertical()
+                .max_height(94.)
+                .auto_shrink([false, true])
+                .id_salt(id)
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
+                });
+        });
+        if close {
+            *slot = None;
+        }
+    }
+
     fn bottom(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status")
             .frame(
@@ -705,21 +739,10 @@ impl Settings {
                     .inner_margin(egui::Margin::symmetric(21, 14)),
             )
             .show(ctx, |ui| {
-                if let Some(error) = &self.error {
-                    let mut close = false;
-                    ui.horizontal_top(|ui| {
-                        close = ui.small_button("Dismiss").clicked();
-                        egui::ScrollArea::vertical()
-                            .max_height(94.)
-                            .id_salt("errors")
-                            .show(ui, |ui| {
-                                ui.colored_label(ui.visuals().error_fg_color, error);
-                            });
-                    });
-                    if close {
-                        self.error = None;
-                    }
-                }
+                let error_color = ui.visuals().error_fg_color;
+                let warn_color = ui.visuals().warn_fg_color;
+                Self::status_banner(ui, &mut self.error, "errors", error_color);
+                Self::status_banner(ui, &mut self.warning, "warnings", warn_color);
                 let text = self.text();
                 let dirty = text != self.source.original.raw_toml;
                 let needs_manual_save =

@@ -1,5 +1,5 @@
 use super::Kind::{
-    self, Choice, Labels, Layout, Link, List, Map, Number, Persistent, Toggle, Version,
+    self, Choice, Labels, Layout, Link, List, Map, Number, Persistent, Toggle,
 };
 
 pub(super) struct Field {
@@ -24,7 +24,6 @@ catalog! {
         "Startup & configuration" => {
             "start-at-login" => ("Start at login", "Launch AeroGrid when you sign in.", Toggle(false)),
             "auto-reload-config" => ("Reload automatically", "Apply valid changes when the file is edited elsewhere.", Toggle(false)),
-            "config-version" => ("Configuration version", "Version 1 configs automatically migrate to version 2 when saved in Settings.", Version),
         }
         "Focus" => {
             "focus-follows-mouse.enabled" => ("Focus follows mouse", "Focus the window under the pointer.", Toggle(false)),
