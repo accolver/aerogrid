@@ -211,6 +211,7 @@ fn seed_scenario_windows(
                 is_floating_default: w.floating.unwrap_or(false),
                 is_native_fullscreen: false,
                 is_minimized: false,
+                is_app_hidden: false,
                 is_xwayland: false,
             },
             at: now,

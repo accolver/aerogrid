@@ -1757,7 +1757,7 @@ fn handle_gnome_incoming_msg(
             token,
         } => {
             let parsed = match action.as_str() {
-                "EditConfig" | "AppSettings" => {
+                "EditConfig" | "OpenAppRules" | "AppSettings" => {
                     let Ok(g) = shared.lock() else { return };
                     let Some(state) = &g.cache.tray_state else {
                         return;
@@ -1775,6 +1775,9 @@ fn handle_gnome_incoming_msg(
                     match (action.as_str(), token) {
                         ("EditConfig", None) if active || !state.enabled => {
                             Some(aero_platform::TrayAction::EditConfig)
+                        }
+                        ("OpenAppRules", None) if active || !state.enabled => {
+                            Some(aero_platform::TrayAction::OpenAppRules)
                         }
                         ("AppSettings", Some(token))
                             if active

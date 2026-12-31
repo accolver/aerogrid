@@ -1263,6 +1263,7 @@ fn window_creation_info_from_enumerated(
         is_floating_default: matches!(decision, WindowDecision::Float | WindowDecision::Popup),
         is_native_fullscreen: classification.is_fullscreen,
         is_minimized: win.snapshot.iconic,
+        is_app_hidden: false,
         is_xwayland: false,
     }
 }
@@ -1395,7 +1396,7 @@ fn handle_tray_callback(state_ptr: *mut MessagePumpState, hwnd: HWND, l_param: L
 /// Starter TOML written only when neither `.aerogrid.toml` nor `.aerospace.toml` exists yet.
 const STARTER_WINDOWS_CONFIG: &str = "\
 # AeroGrid configuration file (Windows)
-# Edit bindings and workspace rules, then click \"Reload Config\" in the tray menu.
+# Edit bindings and workspace rules, then run `aerogrid reload-config` (or use Settings).
 
 [mode.main.binding]
 alt-h = 'focus left'

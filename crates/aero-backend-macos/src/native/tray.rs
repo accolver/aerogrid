@@ -142,50 +142,6 @@ fn editor_is_locked_until_an_authoritative_snapshot_arrives() {
     assert!(initial_menu().read_only);
 }
 
-// An open menu can outlive its snapshot. The Brain still validates the live
-// window identity, but don't forward a selection already known to be stale.
-fn app_selection(state: &TrayMenuState, value: &str) -> Option<TrayAction> {
-    let token = value.parse::<u64>().ok()?;
-    if state.read_only || token == 0 {
-        return None;
-    }
-    state
-        .mac
-        .by_workspace
-        .values()
-        .flatten()
-        .any(|app| app.token == token && !app.id.is_empty())
-        .then_some(TrayAction::AppSettings(token))
-}
-
-#[test]
-fn paused_app_selection_requires_a_live_authorized_token() {
-    let mut state = TrayMenuState::default();
-    let value = u64::MAX.to_string();
-    state.mac.by_workspace.insert(
-        "M".into(),
-        vec![TrayApp {
-            name: "Music".into(),
-            id: "org.example.Music".into(),
-            pid: 42,
-            count: 1,
-            token: u64::MAX,
-            floating: false,
-            workspace: None,
-        }],
-    );
-    assert_eq!(
-        app_selection(&state, &value),
-        Some(TrayAction::AppSettings(u64::MAX))
-    );
-    assert_eq!(app_selection(&state, "42"), None);
-    state.read_only = true;
-    assert_eq!(app_selection(&state, &value), None);
-    state.read_only = false;
-    state.mac.by_workspace.clear();
-    assert_eq!(app_selection(&state, &value), None);
-}
-
 struct TrayTargetIvars {
     state: RefCell<TrayMenuState>,
     secure_input_culprit: RefCell<Option<String>>,
@@ -248,18 +204,12 @@ define_class!(
             }));
         }
 
-        // SAFETY: AppKit supplies the live item on main. Copy its opaque token before
-        // checking authorization; no AppKit calls with state borrowed or panic across FFI.
-        #[unsafe(method(onAppSettings:))]
-        fn app_settings(&self, sender: Option<&NSMenuItem>) {
+        // SAFETY: AppKit dispatches the retained menu target on main. No borrowed state escapes.
+        #[unsafe(method(onOpenAppRules:))]
+        fn open_app_rules(&self, _sender: Option<&AnyObject>) {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let Some(item) = sender else { return };
-                let Some(obj) = item.representedObject() else { return };
-                let Ok(value) = obj.downcast::<NSString>() else { return };
-                let value = value.to_string();
-                let action = app_selection(&self.ivars().state.borrow(), &value);
-                if let Some(action) = action {
-                    (self.ivars().on_action)(action);
+                if !self.ivars().state.borrow().read_only {
+                    (self.ivars().on_action)(TrayAction::OpenAppRules);
                 }
             }));
         }
@@ -291,14 +241,6 @@ define_class!(
         fn on_toggle_enable(&self, _sender: Option<&AnyObject>) {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (self.ivars().on_action)(TrayAction::ToggleEnable);
-            }));
-        }
-
-        // SAFETY: `NSMenuItem` target-action ObjC selector on Main Thread; wrapped in `catch_unwind`.
-        #[unsafe(method(onReloadConfig:))]
-        fn on_reload_config(&self, _sender: Option<&AnyObject>) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (self.ivars().on_action)(TrayAction::ReloadConfig);
             }));
         }
 
@@ -500,7 +442,6 @@ impl TrayMenuTarget {
                     .collect::<Vec<_>>()
                     .join(", ");
                 item.setToolTip(Some(&NSString::from_str(&summary)));
-                self.add_applications(mtm, menu, &label, apps, state);
             }
         }
 
@@ -511,7 +452,7 @@ impl TrayMenuTarget {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         // 4. Operational controls routed strictly via Brain/PlanCoordinator (`C3`).
-        self.append_operational_items(mtm, menu, state, interactive);
+        self.append_operational_items(mtm, menu, state);
     }
 
     fn append_operational_items(
@@ -519,7 +460,6 @@ impl TrayMenuTarget {
         mtm: MainThreadMarker,
         menu: &NSMenu,
         state: &TrayMenuState,
-        interactive: bool,
     ) {
         self.add_action_item(
             mtm,
@@ -547,9 +487,9 @@ impl TrayMenuTarget {
             mtm,
             menu,
             MenuItemSpec {
-                title: "Reload Config",
-                action: sel!(onReloadConfig:),
-                enabled: interactive,
+                title: "App Rules…",
+                action: sel!(onOpenAppRules:),
+                enabled: !state.read_only,
                 checked: false,
                 represented: None,
             },

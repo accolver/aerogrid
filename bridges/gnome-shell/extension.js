@@ -470,20 +470,6 @@ export default class AeroGridGnomeBridge extends Extension {
                 empty.menu.addMenuItem(item);
             } else {
                 this._indicator.menu.addMenuItem(item);
-                // Named keyboard targets also cover missing icons and crowded workspaces.
-                if (apps && apps.length && hasTokens) {
-                    const list = new PopupMenu.PopupSubMenuMenuItem(`Applications on ${label}`);
-                    for (const { name: appName, total, token } of apps) {
-                        const target = new PopupMenu.PopupMenuItem(`${appName} ×${total}`);
-                        target.setSensitive(interactive && token !== 0);
-                        target.connect('activate', () => {
-                            if (interactive && token)
-                                this._send({ type: 'TrayAction', action: 'AppSettings', token });
-                        });
-                        list.menu.addMenuItem(target);
-                    }
-                    this._indicator.menu.addMenuItem(list);
-                }
             }
         }
         if (empty) {
@@ -508,13 +494,14 @@ export default class AeroGridGnomeBridge extends Extension {
                 if (allowed) this._send({ type: 'TrayAction', action: 'EditConfig' });
             });
             this._indicator.menu.addMenuItem(settingsItem);
+
+            const appRulesItem = new PopupMenu.PopupMenuItem('App Rules…');
+            appRulesItem.setSensitive(allowed);
+            appRulesItem.connect('activate', () => {
+                if (allowed) this._send({ type: 'TrayAction', action: 'OpenAppRules' });
+            });
+            this._indicator.menu.addMenuItem(appRulesItem);
         }
-        const reloadItem = new PopupMenu.PopupMenuItem('Reload Config');
-        reloadItem.setSensitive(interactive);
-        reloadItem.connect('activate', () =>
-            this._send({ type: 'TrayAction', action: 'ReloadConfig' })
-        );
-        this._indicator.menu.addMenuItem(reloadItem);
 
         const recoverItem = new PopupMenu.PopupMenuItem('Recover Windows');
         recoverItem.setSensitive(!state.read_only);

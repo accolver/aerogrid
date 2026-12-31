@@ -424,7 +424,8 @@ user gesture. Keep PID, config path and app metadata out of bridge snapshots. Re
 tray authorization, overflow access, recovery and quit. Missing icons never identify a rule.
 
 `[app-launch."<app-id>"]` is a shared opt-in exact-match table with optional
-`floating = true` and `workspace = "M"` for new eligible top-level windows. No embedded
+`floating = true` and `workspace = "M"` for eligible unseen top-level windows (both during
+initial startup adoption/discovery and on live interactive window creation). No embedded
 command construction. This is initial placement, **not** reordering or speculatively executing
 `on-window-detected`: when an `[app-launch."<app-id>"]` entry exists, it overrides simple
 `if.app-id`-only `[[on-window-detected]]` callbacks (unconditional `layout floating` and/or
@@ -434,15 +435,20 @@ window detection and `run-callback on-window-detected`, while preserving
 Complex/custom callbacks (such as title-matching or compound-command rules) remain active,
 still run once in order against the resulting snapshot, and may override initial placement.
 Surface that precedence to the user. Existing configurations without `[app-launch]` and
-non-simple callback semantics are unchanged. Do not apply quick preferences on reload to existing windows or
-reinterpret native fullscreen/hidden, ignored, transient, or restored windows as new tiles.
-Initial discovery must remain distinguishable from an interactive launch. Resolve placement
-before the first layout emission, through normal world insertion, focus, echo and WAL paths.
-Never issue a direct OS geometry operation from the editor. Never persist an inferred app ID.
-Follow the destination only on the first eligible interactive window of a launched
-application. Remember observed process lifetimes across last-window closure when
-available. Adoption, restoration, duplicate events, background/hidden windows,
-subsequent windows and reloads never initiate this switch. Use normal focus paths
+non-simple callback semantics are unchanged. Do not apply quick preferences on reload,
+`Recover Windows`, `enable on`, reconnect snapshots for already-tracked handles, or
+lock-screen/`closed_windows_cache` restoration, and never reinterpret native fullscreen,
+minimized, macOS `Cmd+H` hidden (`WindowCreationInfo.is_app_hidden`), ignored, transient, or
+default-floating windows as eligible targets. (On Windows, tray-restored `EVENT_OBJECT_SHOW`
+windows without a prior `EVENT_OBJECT_CREATE` emit `WindowDiscovered`, matching
+`on-window-detected` parity.) Initial discovery must remain distinguishable from an interactive
+launch for focus-following: resolve placement before the first layout emission, through normal
+world insertion, focus, echo and WAL paths. Never issue a direct OS geometry operation from the
+editor. Never persist an inferred app ID. Follow the destination only on the first eligible
+interactive window of a freshly launched application after startup. Remember observed process
+lifetimes across last-window closure when available. Adoption, restoration, duplicate events,
+background/hidden windows, subsequent windows and reloads never initiate this workspace switch.
+Use normal focus paths
 after insertion, before callbacks and first layout; preserve later callback overrides.
 
 ### 4.1 Discovery, Empty-File vs. Default-Config Semantics & Auto-Reload
@@ -989,7 +995,7 @@ Unify strictly on **`madsmtm/objc2`** (`objc2 0.6`, `block2 0.6`, `dispatch2 0.3
    - Wayland DEs ship `aerogrid.service` (`systemd --user`): `[Unit] PartOf=graphical-session.target`, **`StartLimitIntervalSec=60s`**, **`StartLimitBurst=3`** (strictly inside `[Unit]`, preventing infinite 5s crash-loops bypassing systemd's default 10s/5-burst window!), `[Service] Restart=on-failure`, `RestartSec=5s` (lets 3s bridge auto-restore complete deterministically before respawn). `set_login_item_async` NEVER passes `--now` (avoids self-`SIGTERM` on `start-at-login = false`!), systemd-escapes `%` → `%%` and quotes `ExecStart`, and bounds `systemctl --user` to 3s.
    - Tray: native `PanelMenu.Button` inside `bridges/gnome-shell/`, direct pure-`zbus` `org.kde.StatusNotifierItem` (big-endian ARGB32 `IconPixmap` + `NameOwnerChanged` watcher re-registration) + `com.canonical.dbusmenu` on KDE Plasma 6 (avoiding `Unlicense`-d `ksni`!), silent no-op on standalone X11.
    - **GNOME workspace menu.** Align optional workspace_window_counts and workspace_window_ids with workspaces. IDs are handles already supplied by Shell. Shell resolves tracked windows to application icons locally. Never serialize titles, process identity, app details or paths. Prefer counts when lookup fails or IDs exceed the line cap, then fall back to a flat menu. Old daemons omit the editor capability.
-   - **GNOME config editing.** Only the authenticated current GNOME stream after Hello can request EditConfig or OpenInEditor without a workspace payload. Require an active runtime and an enabled, writable, editor-capable snapshot. Keep the shared wire action parser and KWin input unchanged. The daemon admits one local dialog at a time and accepts no command, path or setting from the bridge. The user must explicitly save in Zenity or confirm an editor draft. As on Plasma an admitted local edit belongs to the user across lock, bridge restart or disable. Before replacing the source validate the active profile and recheck the original path, contents and symlinks. A disconnected bridge cannot initiate more edits.
+   - **GNOME config editing.** Only the authenticated current GNOME stream after Hello can request EditConfig, OpenAppRules, or AppSettings without a workspace payload. Require an active runtime and an enabled, writable, editor-capable snapshot (EditConfig and OpenAppRules remain allowed while paused). Keep the shared wire action parser and KWin input unchanged. The daemon admits one local dialog at a time and accepts no command, path or setting from the bridge. The user must explicitly save in Zenity or confirm an editor draft. As on Plasma an admitted local edit belongs to the user across lock, bridge restart or disable. Before replacing the source validate the active profile and recheck the original path, contents and symlinks. A disconnected bridge cannot initiate more edits.
    - **Plasma workspace and config menus.** Group occupied workspaces first. Resolve stable IDs against current state and restrict icons to theme names. Group empty workspaces in a submenu. Keep local config actions out of serialized bridge messages. Check the Plasma role, enabled state and read-only mode before dispatch. Run one editor off the Brain at a time. Edit a private draft, validate the active profile and recheck the source and symlink target before atomic replacement. Only request reload after a successful save.
    - **Plasma tray role (#168):** For SNI `Activate` and dbusmenu `Event("clicked")`, require the session bus's unique sender, freshly check `GetConnectionUnixUser(sender)` against the daemon effective UID, then compare `GetNameOwner("org.kde.plasmashell")` with that exact unique sender on the same bus. The final owner lookup is the admission point; no cached authorization, fallback to PID, watcher or host-prefix matching. Fail closed on missing identity, lookup error or 500 ms total timeout. This trusts the current same-user bus role, not executable identity: a same-user process acquiring a vacant role has that authority. Third-party panels and separate connections cannot activate actions. Public menu reads remain available. The KWin bridge's only tray-shaped input is the modal overlay's `ExitModeToMain`.
    - **Wayland Quit:** GNOME `Quit` from the authenticated Shell connection after `Hello` or a Plasma-authorized `Quit` latches a single daemon shutdown request independently of the bounded startup FIFO. Bound initial watcher registration so a stalled watcher cannot hold a published Quit. Require SIGTERM and SIGINT registration before binding IPC. A pending Quit preempts FIFO attachment (even during sustained overflow), IPC startup and submission of startup commands. Stop the actor, drain the coordinator and delegate to the same single bounded restore under `s.lock` as signal shutdown. KWin must count unresolved owned hides in `RestoreSummary.failed`. Retain the WAL on missing or failed confirmation. Read-only Plasma permits only authenticated Quit, skipping restoration and preserving the journal.

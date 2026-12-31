@@ -1361,7 +1361,7 @@ test('GNOME tray groups workspace counts and retains legacy state and mode escap
         update([0, 2, 0], extra);
         assert.equal(menu.items[0].sensitive, false);
         assert.equal(menu.items[1].menu.items[0].sensitive, false);
-        assert.equal(menu.items.find(item => item.label === 'Reload Config').sensitive, false);
+        assert.equal(menu.items.find(item => item.label === 'Reload Config'), undefined);
     }
     update([0, 0, 0], { active_mode: 'service', read_only: true });
     assert.equal(menu.items[0].sensitive, true);
@@ -1410,56 +1410,46 @@ test('Shell groups local icons and falls back on stale IDs, with guarded editor 
     assert.deepEqual(rows[0].children[0].children.map(x => x.text || x.accessible_name),
         ['Chrome', '2', 'Sublime Text']);
     const edit = () => rows.find(item => item.label === 'Settings…');
+    const appRules = () => rows.find(item => item.label === 'App Rules…');
     assert.equal(rows.find(item => item.label === 'Open in Editor'), undefined);
+    assert.equal(rows.find(item => item.label === 'Reload Config'), undefined);
     edit().activate();
+    appRules().activate();
     for (const state of [{ read_only: true }, { enabled: false }]) {
         draw(state);
         assert.equal(edit().sensitive, !state.read_only);
+        assert.equal(appRules().sensitive, !state.read_only);
         edit().activate();
+        appRules().activate();
     }
     const fields = { workspace_labels: { E: 'Editors' }, workspace_window_tokens: [[0, 72, 0]] };
     draw(fields);
     assert.equal(rows[0].label, '  [E] Editors');
     rows[0].activate();
     rows[0].children[0].children[0].activate();
-    assert.equal(rows[1].label, 'Applications on [E] Editors');
-    assert.equal(rows[1].children[0].label, 'Chrome ×2');
-    assert.equal(rows[1].children[1].sensitive, false);
-    rows[1].children[1].activate();
-    for (const extra of [{ read_only: true }, { enabled: false },
-        { workspace_window_tokens: [[72]] }, { workspace_window_tokens: [[0, 2 ** 53, 0]] }]) {
-        draw({ ...fields, ...extra });
-        assert.equal(rows[1].children[0].sensitive, false);
-        rows[1].children[0].activate();
-    }
+    assert.equal(rows.find(item => item.label?.startsWith('Applications on ')), undefined);
     chrome.get_icon = () => null;
     draw({ workspace_window_tokens: [[72, 0, 0]] });
     assert.equal(rows[0].label, '  E    3 windows');
-    rows[1].children[0].activate();
     chrome.get_icon = () => ({});
     const ids = Array.from({ length: 7 }, (_, i) => i + 10);
     for (const id of ids) bridge._trackedWindows.set(id, { win: { app: app(`App ${id}`) } });
     draw({ workspace_window_counts: [7], workspace_window_ids: [ids],
         workspace_window_tokens: [ids.map(id => id + 100)] });
     assert.equal(rows[0].label, '  E    7 windows');
-    rows[1].children[6].activate();
-    bridge._trackedWindows.set(20, { win: { get_wm_class: () => 'Game' } });
-    draw({ workspace_window_counts: [1], workspace_window_ids: [[20]],
-        workspace_window_tokens: [[310]] });
-    assert.equal(rows[1].children[0].label, 'Game ×1');
-    rows[1].children[0].activate();
+    assert.equal(rows.find(item => item.label?.startsWith('Applications on ')), undefined);
     for (const ids of [null, [[1, 1, 3]], [[1, 2, 4]], [[1, 2]], [[1, 2, 3], []]]) {
         draw({ workspace_window_ids: ids, config_editor: false });
         assert.equal(rows[0].label, '  E    3 windows');
         assert.equal(edit(), undefined);
+        assert.equal(appRules(), undefined);
     }
     assert.deepEqual(await drain(), [
         { type: 'TrayAction', action: 'EditConfig' },
+        { type: 'TrayAction', action: 'OpenAppRules' },
         { type: 'TrayAction', action: 'EditConfig' },
+        { type: 'TrayAction', action: 'OpenAppRules' },
         { type: 'TrayAction', action: 'SwitchWorkspace', workspace: 'E' },
         { type: 'TrayAction', action: 'AppSettings', token: 72 },
-        { type: 'TrayAction', action: 'AppSettings', token: 72 },
-        { type: 'TrayAction', action: 'AppSettings', token: 116 },
-        { type: 'TrayAction', action: 'AppSettings', token: 310 },
     ]);
 });

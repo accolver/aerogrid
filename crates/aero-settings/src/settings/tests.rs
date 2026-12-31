@@ -23,6 +23,7 @@ fn snapshot_for(path: std::path::PathBuf, profile: TargetProfile) -> Snapshot {
         monitors: Vec::new(),
         apps: Vec::new(),
         focus_app: None,
+        open_app_rules: false,
     }
 }
 
@@ -320,6 +321,7 @@ fn copy_to_native_quietly_migrates_discovered_v1_aerospace_toml_without_modifyin
             monitors: Vec::new(),
             apps: Vec::new(),
             focus_app: None,
+            open_app_rules: false,
         };
         let mut editor = Settings::open(snapshot.clone(), None)?;
         editor.save(false)?;
@@ -533,5 +535,61 @@ fn app_icon_decodes_embedded_png() -> Result<()> {
     assert_eq!(icon.width, 256);
     assert_eq!(icon.height, 256);
     assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    Ok(())
+}
+
+#[test]
+fn open_app_rules_flag_opens_app_rules_page_and_falls_back_on_broken_toml() -> Result<()> {
+    let dir = io(tempfile::tempdir())?;
+    let path = dir.path().join(".aerogrid.toml");
+    io(fs::write(&path, "config-version = 2\n"))?;
+    let mut snap = snapshot_for(path.clone(), TargetProfile::MacOs);
+    snap.open_app_rules = true;
+    let editor = Settings::open(snap.clone(), None)?;
+    assert_eq!(editor.page, "App rules");
+
+    // Live `selection` handoff on an already-open Settings window navigates to "App rules".
+    let session = dir.path().join("session");
+    io(fs::create_dir_all(&session))?;
+    let owner_lock = io(fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(session.join("owner")))?;
+    io(owner_lock.try_lock().map_err(std::io::Error::other))?;
+    let initial = snapshot_for(path.clone(), TargetProfile::MacOs);
+    let mut live = Settings::open(initial, Some(session.clone()))?;
+    assert_eq!(live.page, "General");
+    let ctx = super::egui::Context::default();
+    io(fs::write(
+        session.join("selection"),
+        serde_json::to_vec(&snap).map_err(|e| e.to_string())?,
+    ))?;
+    live.poll = Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .ok_or("clock underflow")?;
+    live.poll_session(&ctx);
+    assert_eq!(live.page, "App rules");
+    assert!(live.error.is_none(), "{:?}", live.error);
+
+    // Dirty invalid TOML draft blocks switching via `selection` and reports an error.
+    live.navigate("Edit TOML");
+    live.raw = Some("config-version = [broken\n".into());
+    io(fs::write(
+        session.join("selection"),
+        serde_json::to_vec(&snap).map_err(|e| e.to_string())?,
+    ))?;
+    live.poll = Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .ok_or("clock underflow")?;
+    live.poll_session(&ctx);
+    assert_eq!(live.page, "Edit TOML");
+    assert!(live.error.is_some());
+
+    // Broken TOML on cold start still lands on Edit TOML even when open_app_rules is requested.
+    io(fs::write(&path, "config-version = [broken\n"))?;
+    let broken = Settings::open(snap, None)?;
+    assert_eq!(broken.page, "Edit TOML");
     Ok(())
 }

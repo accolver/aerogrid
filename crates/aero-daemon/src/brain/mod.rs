@@ -3185,11 +3185,9 @@ impl DaemonBrain {
     fn initial_window_target(
         &mut self,
         info: &WindowCreationInfo,
-        launch_candidate: bool,
+        eligible: bool,
     ) -> (WorkspaceKey, bool, bool) {
-        if launch_candidate
-            && self.launch_placement_ready
-            && !self.during_startup
+        if eligible
             && self.enabled
             && !self.read_only_daemon
             && !self.world.is_lock_frozen()
@@ -3320,6 +3318,11 @@ impl DaemonBrain {
             }
         } else if info.is_minimized {
             WindowPlacement::NativeMinimized { restore_to }
+        } else if info.is_app_hidden {
+            WindowPlacement::NativeHiddenApp {
+                workspace: target_ws,
+                restore_to,
+            }
         } else {
             match decision {
                 WindowDecision::Ignore => return None,
@@ -3347,12 +3350,14 @@ impl DaemonBrain {
         interactive: bool,
         emit_immediately: bool,
     ) {
-        let launch_candidate = interactive
-            && !info.is_floating_default
+        let eligible = !info.is_floating_default
             && !info.is_native_fullscreen
             && !info.is_minimized
+            && !info.is_app_hidden
             && !self.hidden_handles.contains(&info.handle);
-        let (target_ws, floating, routed) = self.initial_window_target(&info, launch_candidate);
+        let is_adoption = !interactive || !self.launch_placement_ready || self.during_startup;
+        let interactive_launch = !is_adoption && eligible;
+        let (target_ws, floating, routed) = self.initial_window_target(&info, eligible);
         let Some(placement) = self.initial_window_placement(&info, target_ws, floating) else {
             return;
         };
@@ -3369,13 +3374,19 @@ impl DaemonBrain {
             detected_at: at,
         };
         let prev = self.world.global_focus();
-        let Some(wk) = self.world.insert_window(spec, placement, true) else {
+        let Some(wk) = self
+            .world
+            .insert_window(spec, placement, !info.is_app_hidden)
+        else {
             return;
         };
         // Adoption always establishes an existing process. Interactive windows
         // count only once eligible, even if no rule is configured yet.
-        if (!interactive || launch_candidate)
-            && self.observe_process(info.pid, info.process_start_time)
+        // Only a live interactive launch of a fresh process switches the active workspace.
+        let first_process_window =
+            (is_adoption || eligible) && self.observe_process(info.pid, info.process_start_time);
+        if interactive_launch
+            && first_process_window
             && routed
             && prev.workspace != target_ws
             && self.world.focus_window(wk, false)
@@ -4458,6 +4469,15 @@ impl DaemonBrain {
 
     #[must_use]
     pub fn settings_snapshot(&self, selection: Option<u64>) -> Option<crate::desktop::Snapshot> {
+        self.settings_snapshot_for(selection, false)
+    }
+
+    #[must_use]
+    pub fn settings_snapshot_for(
+        &self,
+        selection: Option<u64>,
+        open_app_rules: bool,
+    ) -> Option<crate::desktop::Snapshot> {
         use crate::desktop::{AppInfo, MonitorSnap, Snapshot};
         if self.read_only_daemon || self.world.is_lock_frozen() || self.is_shutdown_requested() {
             return None;
@@ -4530,6 +4550,7 @@ impl DaemonBrain {
                 })
                 .collect(),
             focus_app,
+            open_app_rules,
         })
     }
 
@@ -4583,13 +4604,14 @@ impl DaemonBrain {
             }
             TrayAction::ExitModeToMain => self.urgent_exit_mode_to_main(),
             TrayAction::ToggleEnable => self.handle_tray_toggle_enable(),
-            TrayAction::EditConfig | TrayAction::AppSettings(_) => {
-                let selection = match action {
-                    TrayAction::AppSettings(id) => Some(id),
-                    _ => None,
+            TrayAction::EditConfig | TrayAction::OpenAppRules | TrayAction::AppSettings(_) => {
+                let (selection, open_app_rules) = match action {
+                    TrayAction::AppSettings(id) => (Some(id), true),
+                    TrayAction::OpenAppRules => (None, true),
+                    _ => (None, false),
                 };
                 if let Some(editor) = &self.settings_editor
-                    && let Some(snapshot) = self.settings_snapshot(selection)
+                    && let Some(snapshot) = self.settings_snapshot_for(selection, open_app_rules)
                 {
                     editor.show(snapshot);
                 }
@@ -6984,6 +7006,7 @@ impl DaemonBrain {
             .global_focus()
             .window
             .and_then(|wk| self.world.windows().get(wk))
+            .filter(|w| !matches!(w.placement(), WindowPlacement::NativeHiddenApp { .. }))
             .and_then(aero_core::WindowNode::platform_handle);
         let mut carried_mac = false;
         if retry_hide
@@ -8565,6 +8588,59 @@ mod runtime_gaps_tests {
         }
     }
 
+    #[test]
+    fn tray_open_app_rules_dispatches_snapshot_when_enabled_or_paused_and_blocks_read_only_or_locked()
+     {
+        let mut brain = make_brain("", vec![test_monitor("one", 0, 1200)], false, None);
+        let (editor, requests) = crate::desktop::Editor::capture();
+        brain.settings_editor = Some(editor);
+
+        // Enabled: OpenAppRules emits snapshot with open_app_rules = true, focus_app = None.
+        brain.push_platform_event(PlatformEvent::TrayAction {
+            action: TrayAction::OpenAppRules,
+            at: SimInstant(10),
+        });
+        brain.drain_all(SimInstant(10));
+        let snap = requests
+            .try_recv()
+            .unwrap_or_else(|e| panic!("expected OpenAppRules snapshot while enabled: {e}"));
+        assert!(snap.open_app_rules);
+        assert!(snap.focus_app.is_none());
+
+        // Paused (enabled = false): OpenAppRules still works, matching Settings….
+        brain.enabled = false;
+        brain.push_platform_event(PlatformEvent::TrayAction {
+            action: TrayAction::OpenAppRules,
+            at: SimInstant(20),
+        });
+        brain.drain_all(SimInstant(20));
+        let paused_snap = requests
+            .try_recv()
+            .unwrap_or_else(|e| panic!("expected OpenAppRules snapshot while paused: {e}"));
+        assert!(paused_snap.open_app_rules);
+        assert!(paused_snap.focus_app.is_none());
+
+        // Read-only daemon: blocked.
+        brain.enabled = true;
+        brain.read_only_daemon = true;
+        brain.push_platform_event(PlatformEvent::TrayAction {
+            action: TrayAction::OpenAppRules,
+            at: SimInstant(30),
+        });
+        brain.drain_all(SimInstant(30));
+        assert!(requests.try_recv().is_err());
+
+        // Session locked: blocked.
+        brain.read_only_daemon = false;
+        brain.handle_session_locked(SimInstant(40));
+        brain.push_platform_event(PlatformEvent::TrayAction {
+            action: TrayAction::OpenAppRules,
+            at: SimInstant(40),
+        });
+        brain.drain_all(SimInstant(40));
+        assert!(requests.try_recv().is_err());
+    }
+
     fn run_shell_exit(brain: &mut DaemonBrain, line: &str) -> i32 {
         let aero_cli_args::ParsedCmd::Cmd(shell) =
             aero_cli_args::parse_shell_commands(line, false, false)
@@ -8967,6 +9043,7 @@ ctrl-alt-shift-0 = 'gaps inner +0'
                 is_floating_default: false,
                 is_native_fullscreen: false,
                 is_minimized: false,
+                is_app_hidden: false,
                 is_xwayland: false,
             },
             SimInstant(10),

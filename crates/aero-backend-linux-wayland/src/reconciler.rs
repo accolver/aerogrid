@@ -155,6 +155,7 @@ pub fn classify_gnome_wire_window(w: &GnomeWindowWire) -> Option<WindowCreationI
         is_floating_default,
         is_native_fullscreen: cls.is_fullscreen || w.is_fullscreen,
         is_minimized: w.is_minimized && w.hidden_by_aerogrid != Some(true),
+        is_app_hidden: false,
         is_xwayland: w.is_xwayland,
     })
 }
@@ -255,6 +256,7 @@ pub fn classify_kde_wire_window(
         is_floating_default,
         is_native_fullscreen: cls.is_fullscreen || w.full_screen,
         is_minimized: w.minimized && w.hidden_by_aerogrid != Some(true),
+        is_app_hidden: false,
         is_xwayland: w.is_xwayland,
     })
 }

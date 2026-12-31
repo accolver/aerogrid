@@ -51,6 +51,7 @@ fn test_window(handle: u64, pid: u32, title: &str) -> WindowCreationInfo {
         is_floating_default: false,
         is_native_fullscreen: false,
         is_minimized: false,
+        is_app_hidden: false,
         is_xwayland: false,
     }
 }
@@ -11607,6 +11608,7 @@ async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_resto
                 is_floating_default: false,
                 is_native_fullscreen: false,
                 is_minimized: false,
+                is_app_hidden: false,
                 is_xwayland: false,
             },
             at: SimInstant(1),
@@ -12850,6 +12852,7 @@ fn pending_close_not_cleared_by_window_state_changed_and_expiry_reemits_plan() {
                 is_floating_default: false,
                 is_native_fullscreen: false,
                 is_minimized: false,
+                is_app_hidden: false,
                 is_xwayland: false,
             },
             at: t,
@@ -13104,6 +13107,7 @@ esc = 'mode main'
                 is_floating_default: false,
                 is_native_fullscreen: false,
                 is_minimized: false,
+                is_app_hidden: false,
                 is_xwayland: false,
             },
             at: t,
@@ -17823,7 +17827,7 @@ workspace = 'M'
     };
     assert!(matches!(
         world.windows()[key(existing)].placement(),
-        aero_core::WindowPlacement::Tiling { .. }
+        aero_core::WindowPlacement::Floating { .. }
     ));
     assert!(matches!(
         world.windows()[key(launched)].placement(),
@@ -17843,7 +17847,7 @@ workspace = 'M'
     for dispatch in h.backend.dispatches() {
         if let MockDispatch::ShowAndMove { ops, .. } = dispatch {
             for op in ops {
-                if matches!(op.handle.0, 2 | 3) {
+                if matches!(op.handle.0, 1 | 2 | 3) {
                     assert!(op.is_floating && !op.is_native_fullscreen);
                     assert_eq!(op.target_rect, Rect::new(0, 0, 800, 600));
                     floats.insert(op.handle.0);
@@ -17851,7 +17855,7 @@ workspace = 'M'
             }
         }
     }
-    assert_eq!(floats, BTreeSet::from([2, 3]));
+    assert_eq!(floats, BTreeSet::from([1, 2, 3]));
     world.assert_invariants(true, true);
 }
 
@@ -18006,10 +18010,15 @@ run = 'move-node-to-workspace Z'
             .unwrap_or_else(|| panic!("missing {id}"));
         world.windows()[wk].placement()
     };
-    assert!(matches!(
-        placement(1),
-        aero_core::WindowPlacement::Tiling { .. }
-    ));
+    // Adopted window 1 receives [app-launch] placement (floating on M -> callback moves to Z)
+    // WITHOUT stealing active workspace focus, and establishes PID 100 so window 5 doesn't jump.
+    let aero_core::WindowPlacement::Floating {
+        workspace: adopted_ws,
+    } = placement(1)
+    else {
+        panic!("adopted window should inherit [app-launch] floating placement");
+    };
+    assert_eq!(world.workspaces()[adopted_ws].name.as_str(), "Z");
     assert!(matches!(
         placement(2),
         aero_core::WindowPlacement::NativeFullscreen { .. }
@@ -18029,6 +18038,225 @@ run = 'move-node-to-workspace Z'
     };
     assert_eq!(world.workspaces()[workspace].name.as_str(), "Z");
     world.assert_invariants(true, true);
+}
+
+#[test]
+fn app_launch_places_adopted_windows_on_startup_without_focus_jump_and_skips_hidden_apps() {
+    let mut h = L4Harness::with_execution(
+        r"
+config-version = 2
+[app-launch.'com.todoist.mac.Todoist']
+floating = true
+workspace = 'S'
+[app-launch.'com.mitchellh.ghostty']
+workspace = 'C'
+[app-launch.'com.spotify.client']
+workspace = 'M'
+",
+        TargetProfile::MacOs,
+        false,
+        false,
+    );
+
+    // 1. Existing open apps discovered on macOS restart (`MacWindowDiscovered`, before
+    //    `enqueue_after_startup_command`). Active workspace stays `1`.
+    let make_mac = |handle: u64, pid: u32, app_id: &str, app_hidden: bool| WindowCreationInfo {
+        handle: PlatformWindowHandle(handle),
+        pid,
+        process_start_time: 1000 + u64::from(pid),
+        app_id: app_id.to_owned(),
+        app_name: app_id.to_owned(),
+        title: "Main".to_owned(),
+        frame: Rect::new(40, 40, 800, 600),
+        is_floating_default: false,
+        is_native_fullscreen: false,
+        is_minimized: false,
+        is_app_hidden: app_hidden,
+        is_xwayland: false,
+    };
+
+    for (handle, pid, app_id, app_hidden) in [
+        (10, 100, "com.todoist.mac.Todoist", false),
+        (20, 200, "com.mitchellh.ghostty", false),
+        (30, 300, "com.spotify.client", true), // Cmd+H hidden at startup
+    ] {
+        let at = h.clock.advance_ms(5);
+        h.brain
+            .push_platform_event(PlatformEvent::MacWindowDiscovered {
+                info: Box::new(make_mac(handle, pid, app_id, app_hidden)),
+                lifetime: aero_platform::backend::OneShotPermit::default(),
+                at,
+            });
+        h.brain.drain_all(at);
+    }
+
+    // Active workspace MUST remain "1" (no focus jump during startup adoption).
+    let active_ws = h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
+        .name
+        .as_str()
+        .to_owned();
+    assert_eq!(active_ws, "1");
+
+    // Todoist is Floating on "S" and parked (hidden); Ghostty is Tiling on "C" and parked.
+    let todoist_wk = h
+        .brain
+        .world()
+        .window_by_handle(PlatformWindowHandle(10))
+        .unwrap_or_else(|| panic!("missing todoist"));
+    let ghostty_wk = h
+        .brain
+        .world()
+        .window_by_handle(PlatformWindowHandle(20))
+        .unwrap_or_else(|| panic!("missing ghostty"));
+    let spotify_wk = h
+        .brain
+        .world()
+        .window_by_handle(PlatformWindowHandle(30))
+        .unwrap_or_else(|| panic!("missing spotify"));
+
+    let todoist_ws = h.brain.world().window_workspace(todoist_wk);
+    assert_eq!(
+        todoist_ws.map(|ws| h.brain.world().workspaces()[ws].name.as_str()),
+        Some("S")
+    );
+    assert!(matches!(
+        h.brain.world().windows()[todoist_wk].placement(),
+        aero_core::WindowPlacement::Floating { .. }
+    ));
+    assert!(h.brain.is_window_hidden(PlatformWindowHandle(10)));
+
+    let ghostty_ws = h.brain.world().window_workspace(ghostty_wk);
+    assert_eq!(
+        ghostty_ws.map(|ws| h.brain.world().workspaces()[ws].name.as_str()),
+        Some("C")
+    );
+    assert!(matches!(
+        h.brain.world().windows()[ghostty_wk].placement(),
+        aero_core::WindowPlacement::Tiling { .. }
+    ));
+    assert!(h.brain.is_window_hidden(PlatformWindowHandle(20)));
+
+    // Cmd+H hidden Spotify MUST stay NativeHiddenApp on workspace "1", NEVER be corner-parked,
+    // and NEVER receive a FocusOp (which would forcibly unhide it on macOS).
+    assert!(matches!(
+        h.brain.world().windows()[spotify_wk].placement(),
+        aero_core::WindowPlacement::NativeHiddenApp { workspace, .. }
+            if h.brain.world().workspaces()[workspace].name.as_str() == "1"
+    ));
+    assert!(
+        !h.brain.is_window_hidden(PlatformWindowHandle(30)),
+        "Cmd+H hidden app must never be corner-parked into hidden_handles/WAL"
+    );
+    assert!(
+        !h.backend.dispatches().iter().any(|d| matches!(
+            d,
+            MockDispatch::HideAndFocus {
+                focus: Some(op),
+                ..
+            } if op.target == Some(PlatformWindowHandle(30))
+        )),
+        "Cmd+H hidden app on empty active workspace must never receive FocusOp"
+    );
+
+    // Adopting another Cmd+H hidden app when workspace "1" has a visible window MUST NOT
+    // overwrite global_focus().window or dispatch FocusOp to the hidden app.
+    let at = h.clock.advance_ms(5);
+    h.brain
+        .push_platform_event(PlatformEvent::MacWindowDiscovered {
+            info: Box::new(make_mac(40, 400, "com.apple.TextEdit", false)),
+            lifetime: aero_platform::backend::OneShotPermit::default(),
+            at,
+        });
+    h.brain.drain_all(at);
+    let visible_wk = h
+        .brain
+        .world()
+        .window_by_handle(PlatformWindowHandle(40))
+        .unwrap_or_else(|| panic!("missing visible window"));
+    assert_eq!(h.brain.world().global_focus().window, Some(visible_wk));
+
+    let at = h.clock.advance_ms(5);
+    h.brain
+        .push_platform_event(PlatformEvent::MacWindowDiscovered {
+            info: Box::new(make_mac(41, 401, "com.spotify.client", true)),
+            lifetime: aero_platform::backend::OneShotPermit::default(),
+            at,
+        });
+    h.brain.drain_all(at);
+    assert_eq!(
+        h.brain.world().global_focus().window,
+        Some(visible_wk),
+        "Cmd+H hidden adoption must not steal focus from visible window on workspace 1"
+    );
+    assert!(
+        !h.backend.dispatches().iter().any(|d| matches!(
+            d,
+            MockDispatch::HideAndFocus {
+                focus: Some(op),
+                ..
+            } if op.target == Some(PlatformWindowHandle(41))
+        )),
+        "Cmd+H hidden app alongside visible window must never receive FocusOp"
+    );
+
+    // 2. Startup completes. Reopening a second window of already-adopted Todoist (PID 100)
+    //    places it on "S" without jumping focus away from "1".
+    h.brain.enqueue_after_startup_command();
+    let at = h.clock.advance_ms(5);
+    h.brain
+        .push_platform_event(PlatformEvent::MacWindowCreated {
+            info: Box::new(make_mac(11, 100, "com.todoist.mac.Todoist", false)),
+            lifetime: aero_platform::backend::OneShotPermit::default(),
+            at,
+        });
+    h.brain.drain_all(at);
+    assert_eq!(
+        h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
+            .name
+            .as_str(),
+        "1"
+    );
+
+    // 3. Real `reload-config` after moving Ghostty to "1" MUST NOT move Ghostty back to "C".
+    assert_eq!(h.run_ipc_sync(&["workspace", "C"]).exit_code, 0);
+    assert_eq!(
+        h.run_ipc_sync(&["move-node-to-workspace", "1"]).exit_code,
+        0
+    );
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    h.send_ipc(&["reload-config"]);
+    let [reload] = &h.brain.take_pending_async_reloads()[..] else {
+        panic!("expected pending async reload-config");
+    };
+    let reloaded_toml = r"
+config-version = 2
+[app-launch.'com.todoist.mac.Todoist']
+floating = true
+workspace = 'S'
+[app-launch.'com.mitchellh.ghostty']
+workspace = 'C'
+[app-launch.'com.spotify.client']
+workspace = 'M'
+"
+    .to_owned();
+    h.brain.resume_config_reload(
+        reload.token,
+        Ok(aero_daemon::LoadedConfigSource {
+            content_hash: *blake3::hash(reloaded_toml.as_bytes()).as_bytes(),
+            raw_toml: reloaded_toml,
+            active_path: None,
+        }),
+        h.clock.advance_ms(5),
+    );
+    h.brain.drain_all(h.clock.advance_ms(5));
+    assert_eq!(
+        h.brain
+            .world()
+            .window_workspace(ghostty_wk)
+            .map(|ws| h.brain.world().workspaces()[ws].name.as_str()),
+        Some("1")
+    );
+    h.brain.world().assert_invariants(true, true);
 }
 
 #[test]
@@ -18509,12 +18737,20 @@ fn settings_snapshot_populates_monitors_excluding_virtual_fallback_and_focus_app
         ]
     );
     assert_eq!(snap.focus_app.as_deref(), Some("org.test.app100"));
+    assert!(!snap.open_app_rules);
 
-    // Legacy JSON with `"quick"` deserializes cleanly into `focus_app`.
+    let app_rules_snap = brain
+        .settings_snapshot_for(None, true)
+        .unwrap_or_else(|| panic!("expected open_app_rules snapshot"));
+    assert!(app_rules_snap.open_app_rules);
+    assert!(app_rules_snap.focus_app.is_none());
+
+    // Legacy JSON with `"quick"` deserializes cleanly into `focus_app` with `open_app_rules == false`.
     let legacy_json = r#"{"profile":"MacOs","path":null,"explicit":false,"native_tabs":false,"workspaces":["1"],"apps":[],"quick":"org.test.legacy"}"#;
     let decoded: aero_daemon::desktop::Snapshot =
         serde_json::from_str(legacy_json).unwrap_or_else(|e| panic!("deserialize legacy: {e}"));
     assert_eq!(decoded.focus_app.as_deref(), Some("org.test.legacy"));
+    assert!(!decoded.open_app_rules);
     assert!(decoded.monitors.is_empty());
 
     // 2. When all physical monitors unplug and WorldState inserts a virtual fallback,

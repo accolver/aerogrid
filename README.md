@@ -66,7 +66,7 @@ systemctl --user enable --now aerogrid.service
 
 ### Linux workspace menus
 
-Both Wayland menus put occupied workspaces first and collect empty ones under **Empty Workspaces**. GNOME groups windows by app icon and shows a count for repeated apps. It falls back to a window total when an icon is unavailable or more than six apps share a workspace. Plasma shows app names and counts alongside the workspace. When several apps share one workspace, open **Applications on …** for individual icons.
+Both Wayland menus put occupied workspaces first and collect empty ones under **Empty Workspaces**. GNOME groups windows by app icon and shows a count for repeated apps. It falls back to a window total when an icon is unavailable or more than six apps share a workspace. Plasma shows app names and counts alongside the workspace. Use **App Rules…** to open AeroGrid Settings directly to per-app launch rules.
 
 ### Build from Source (macOS & Linux)
 

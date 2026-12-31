@@ -161,6 +161,7 @@ fn run(dir: Option<PathBuf>, explicit: Option<&Path>) -> Result<()> {
             workspaces: Vec::new(),
             monitors: Vec::new(),
             focus_app: None,
+            open_app_rules: false,
         }
     };
     let mut viewport = egui::ViewportBuilder::default()
@@ -311,6 +312,8 @@ impl Settings {
             "Edit TOML"
         } else if let Some(app_id) = snapshot.focus_app.clone() {
             rules.focus(app_id);
+            "App rules"
+        } else if snapshot.open_app_rules {
             "App rules"
         } else {
             "General"
@@ -576,7 +579,7 @@ impl Settings {
             self.pending = Some((self.source.original.content_hash, Instant::now()));
             self.message = "Saved · Reloading…".into();
         } else {
-            self.message = "Saved · Use Reload Config in AeroGrid".into();
+            self.message = "Saved · Run aerogrid reload-config".into();
         }
         if !parsed.warnings.is_empty() {
             self.error = Some(
@@ -642,7 +645,7 @@ impl Settings {
             } else if since.elapsed() > Duration::from_secs(5) {
                 self.message = "Saved · Reload unconfirmed".into();
                 self.pending = None;
-                self.error = Some("AeroGrid has not confirmed this revision. If paused, enable it and choose Reload Config.".into());
+                self.error = Some("AeroGrid has not confirmed this revision. If paused, enable it or run `aerogrid reload-config`.".into());
             }
         }
         if dir.join("selection").is_file() {
@@ -653,10 +656,13 @@ impl Settings {
                 Ok(next) if !self.dirty() && !self.is_confirm_copy() => {
                     if next.path == self.snapshot.path {
                         let focus_app = next.focus_app.clone();
+                        let open_app_rules = next.open_app_rules;
                         self.snapshot = next;
                         if let Some(app_id) = focus_app {
                             self.navigate("App rules");
                             self.rules.focus(app_id);
+                        } else if open_app_rules {
+                            self.navigate("App rules");
                         }
                     } else {
                         match Self::open(next, self.session.clone()) {
@@ -670,7 +676,7 @@ impl Settings {
                 }
                 Ok(_) => {
                     self.error = Some(
-                        "Save or revert this draft before opening another app’s preferences."
+                        "Save or revert this draft before switching to another settings view."
                             .into(),
                     );
                 }

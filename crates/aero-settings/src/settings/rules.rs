@@ -1,7 +1,11 @@
 //! Launch preferences for the settings page and the focused tray editor.
 mod config;
 
+use aero_daemon::desktop::{
+    AppIcon, MAX_APP_ICON_PNG_SIDE, resolve_app_icon, validate_png_dimensions,
+};
 use eframe::egui;
+use std::collections::{HashMap, HashSet};
 use toml_edit::DocumentMut;
 
 use super::{Snapshot, design, shortcuts::workspace_shortcut};
@@ -12,12 +16,99 @@ pub(super) fn count(doc: &DocumentMut) -> usize {
     ids(doc).len()
 }
 
-#[derive(Debug, Default)]
+const MAX_CACHED_ICONS: usize = 128;
+
+#[derive(Default)]
 pub(super) struct Rules {
     adding: Option<Draft>,
     highlighted: Option<String>,
     scroll_to_highlighted: bool,
     invalid_table: bool,
+    icons: HashMap<String, Option<egui::TextureHandle>>,
+}
+
+impl std::fmt::Debug for Rules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rules")
+            .field("adding", &self.adding)
+            .field("highlighted", &self.highlighted)
+            .field("scroll_to_highlighted", &self.scroll_to_highlighted)
+            .field("invalid_table", &self.invalid_table)
+            .field("cached_icons", &self.icons.len())
+            .finish()
+    }
+}
+
+fn decode_app_icon_image(icon: AppIcon) -> Option<egui::ColorImage> {
+    match icon {
+        AppIcon::PremultipliedRgba {
+            width,
+            height,
+            pixels,
+        } => {
+            let w = usize::try_from(width).ok()?;
+            let h = usize::try_from(height).ok()?;
+            let expected = w.checked_mul(h)?.checked_mul(4)?;
+            (w > 0
+                && h > 0
+                && width <= MAX_APP_ICON_PNG_SIDE
+                && height <= MAX_APP_ICON_PNG_SIDE
+                && pixels.len() == expected)
+                .then(|| egui::ColorImage::from_rgba_premultiplied([w, h], &pixels))
+        }
+        AppIcon::Png(bytes) => {
+            validate_png_dimensions(&bytes, MAX_APP_ICON_PNG_SIDE)?;
+            let decoded = eframe::icon_data::from_png_bytes(&bytes).ok()?;
+            let w = usize::try_from(decoded.width).ok()?;
+            let h = usize::try_from(decoded.height).ok()?;
+            let expected = w.checked_mul(h)?.checked_mul(4)?;
+            (w > 0
+                && h > 0
+                && decoded.width <= MAX_APP_ICON_PNG_SIDE
+                && decoded.height <= MAX_APP_ICON_PNG_SIDE
+                && decoded.rgba.len() == expected)
+                .then(|| egui::ColorImage::from_rgba_unmultiplied([w, h], &decoded.rgba))
+        }
+    }
+}
+
+fn prune_icon_cache(icons: &mut HashMap<String, Option<egui::TextureHandle>>, active_ids: &[&str]) {
+    if icons.len() >= MAX_CACHED_ICONS {
+        let keep: HashSet<&str> = active_ids.iter().copied().collect();
+        icons.retain(|k, _| keep.contains(k.as_str()));
+    }
+}
+
+fn cached_app_icon<'a>(
+    icons: &'a mut HashMap<String, Option<egui::TextureHandle>>,
+    ctx: &egui::Context,
+    id: &str,
+) -> Option<&'a egui::TextureHandle> {
+    if !icons.contains_key(id) {
+        if icons.len() >= MAX_CACHED_ICONS {
+            return None;
+        }
+        let texture = resolve_app_icon(id, 64)
+            .and_then(decode_app_icon_image)
+            .map(|image| {
+                ctx.load_texture(
+                    format!("app-icon:{id}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+        icons.insert(id.to_owned(), texture);
+    }
+    icons.get(id).and_then(Option::as_ref)
+}
+
+fn fit_icon_rect(bounds: egui::Rect, tex_size: egui::Vec2) -> egui::Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
+        return bounds;
+    }
+    let scale = (bounds.width() / tex_size.x).min(bounds.height() / tex_size.y);
+    let fitted = tex_size * scale;
+    egui::Rect::from_center_size(bounds.center(), fitted)
 }
 
 impl Rules {
@@ -122,7 +213,12 @@ impl Picker {
 }
 
 impl View<'_> {
-    fn app(&self, ui: &mut egui::Ui, id: &str) {
+    fn app(
+        &self,
+        ui: &mut egui::Ui,
+        id: &str,
+        icons: &mut HashMap<String, Option<egui::TextureHandle>>,
+    ) {
         let name = self
             .snapshot
             .apps
@@ -134,19 +230,27 @@ impl View<'_> {
         let width = ui.available_width();
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(32.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 8, design::tint(ui));
-            let initial = name
-                .rsplit('.')
-                .next()
-                .and_then(|s| s.chars().next())
-                .unwrap_or('?');
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                initial.to_uppercase().to_string(),
-                egui::FontId::proportional(17.0),
-                design::accent(ui),
-            );
+            if let Some(texture) = cached_app_icon(icons, ui.ctx(), id) {
+                let target = fit_icon_rect(rect, texture.size_vec2());
+                egui::Image::from_texture(texture)
+                    .fit_to_exact_size(target.size())
+                    .corner_radius(6.0)
+                    .paint_at(ui, target);
+            } else {
+                ui.painter().rect_filled(rect, 8, design::tint(ui));
+                let initial = name
+                    .rsplit('.')
+                    .next()
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or('?');
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    initial.to_uppercase().to_string(),
+                    egui::FontId::proportional(17.0),
+                    design::accent(ui),
+                );
+            }
             let remaining = width - 32.0 - ui.spacing().item_spacing.x;
             ui.vertical(|ui| {
                 ui.set_width(remaining);
@@ -269,6 +373,7 @@ impl View<'_> {
         id: Option<&str>,
         highlighted: bool,
         has_rule: bool,
+        icons: &mut HashMap<String, Option<egui::TextureHandle>>,
     ) -> (Option<Rule>, egui::Response) {
         let height = if id.is_some() { 65.0 } else { 34.0 };
         let size = egui::vec2(ui.available_width(), height);
@@ -315,7 +420,7 @@ impl View<'_> {
                 let mut rule = original.clone();
                 ui.allocate_ui(egui::vec2(app_width, height), |ui| {
                     ui.set_width(app_width);
-                    self.app(ui, id);
+                    self.app(ui, id, icons);
                 });
                 ui.allocate_ui(egui::vec2(float_width, height), |ui| {
                     ui.set_width(float_width);
@@ -343,6 +448,7 @@ impl View<'_> {
         adding: &mut Option<Draft>,
         highlighted: Option<&str>,
         scroll_to_highlighted: &mut bool,
+        icons: &mut HashMap<String, Option<egui::TextureHandle>>,
     ) -> Option<(String, Rule)> {
         ui.set_max_width(ui.available_width().min(644.0));
         ui.spacing_mut().interact_size.y = 26.0;
@@ -394,6 +500,7 @@ impl View<'_> {
         {
             apps.insert(0, hi);
         }
+        prune_icon_cache(icons, &apps);
         let edit = design::card(ui)
             .inner_margin(0)
             .show(ui, |ui| {
@@ -410,8 +517,8 @@ impl View<'_> {
                     return None;
                 }
                 ui.spacing_mut().item_spacing.y = 0.0;
-                self.row(ui, None, false, false);
-                for id in apps {
+                self.row(ui, None, false, false, icons);
+                for &id in &apps {
                     let (line, _) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 1.0),
                         egui::Sense::hover(),
@@ -421,7 +528,7 @@ impl View<'_> {
                     let has_rule = existing.contains(&id);
                     let (edit, response) = ui
                         .push_id(("launch", id), |ui| {
-                            self.row(ui, Some(id), is_highlighted, has_rule)
+                            self.row(ui, Some(id), is_highlighted, has_rule, icons)
                         })
                         .inner;
                     if is_highlighted && *scroll_to_highlighted {
@@ -516,6 +623,7 @@ impl Rules {
                     &mut self.adding,
                     self.highlighted.as_deref(),
                     &mut self.scroll_to_highlighted,
+                    &mut self.icons,
                 )
             })
             .inner;
@@ -559,5 +667,74 @@ run = 'layout floating'
         .parse()?;
         assert_eq!(count(&doc), 2);
         Ok(())
+    }
+
+    #[test]
+    fn decode_app_icon_image_validates_dimensions_and_byte_lengths() {
+        assert!(
+            decode_app_icon_image(AppIcon::PremultipliedRgba {
+                width: 2,
+                height: 2,
+                pixels: vec![0; 16],
+            })
+            .is_some()
+        );
+        assert!(
+            decode_app_icon_image(AppIcon::PremultipliedRgba {
+                width: 2,
+                height: 2,
+                pixels: vec![0; 12],
+            })
+            .is_none()
+        );
+        assert!(
+            decode_app_icon_image(AppIcon::PremultipliedRgba {
+                width: 0,
+                height: 2,
+                pixels: Vec::new(),
+            })
+            .is_none()
+        );
+        assert!(
+            decode_app_icon_image(AppIcon::PremultipliedRgba {
+                width: MAX_APP_ICON_PNG_SIDE + 1,
+                height: 1,
+                pixels: vec![0; usize::try_from(MAX_APP_ICON_PNG_SIDE + 1).unwrap_or(0) * 4],
+            })
+            .is_none()
+        );
+        assert!(decode_app_icon_image(AppIcon::Png(b"not a png".to_vec())).is_none());
+        let decoded = decode_app_icon_image(AppIcon::Png(super::super::APP_ICON_PNG.to_vec()))
+            .unwrap_or_else(|| panic!("expected real embedded PNG to decode"));
+        assert_eq!(decoded.size, [256, 256]);
+    }
+
+    #[test]
+    fn icon_cache_prunes_stale_entries_and_caps_at_max_without_thrashing() {
+        let ctx = egui::Context::default();
+        let mut cache = HashMap::new();
+        for i in 0..MAX_CACHED_ICONS {
+            cache.insert(format!("stale.{i}"), None);
+        }
+        let active = ["com.example.kept"];
+        prune_icon_cache(&mut cache, &active);
+        let _ = cached_app_icon(&mut cache, &ctx, "com.example.kept");
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key("com.example.kept"));
+
+        // When all 128 cached entries are active, a 129th lookup returns None without clearing.
+        cache.clear();
+        let owned: Vec<String> = (0..MAX_CACHED_ICONS)
+            .map(|i| format!("active.{i}"))
+            .collect();
+        for id in &owned {
+            cache.insert(id.clone(), None);
+        }
+        let mut active_refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        active_refs.push("overflow.app");
+        prune_icon_cache(&mut cache, &active_refs);
+        assert!(cached_app_icon(&mut cache, &ctx, "overflow.app").is_none());
+        assert_eq!(cache.len(), MAX_CACHED_ICONS);
+        assert!(!cache.contains_key("overflow.app"));
     }
 }

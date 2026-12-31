@@ -2,6 +2,7 @@
 //! (`TDD.md §7, §10.2`, `AGENTS.md §4–§5`).
 
 pub mod app;
+pub mod app_icon;
 pub mod audio;
 pub mod ax;
 pub mod carbon;
@@ -21,6 +22,7 @@ pub use app::{
     MacOsLiveHandle, MacOsRuntimeStart, MacOsShutdownHooks, enumerate_nsscreens,
     read_macos_version, recover_macos_windows_from_wal, run_macos_main_loop,
 };
+pub use app_icon::resolve_bundle_icon_rgba;
 pub use ax::{
     AX_MESSAGING_TIMEOUT_SECS, cg_fallback_recovery_monitors, cg_query_pointer_position,
     cg_warp_pointer, cg_window_layer_snapshot, configure_system_wide_ax_timeout,

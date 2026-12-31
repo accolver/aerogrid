@@ -267,6 +267,9 @@ pub enum TrayAction {
     /// Local desktop actions, never accepted via serialized bridge commands.
     #[serde(skip)]
     EditConfig,
+    /// Open Settings directly to the App rules page.
+    #[serde(skip)]
+    OpenAppRules,
     /// Open an editor only. The daemon resolves this token against live windows.
     #[serde(skip)]
     AppSettings(u64),
@@ -459,6 +462,9 @@ pub struct WindowCreationInfo {
     pub is_floating_default: bool,
     pub is_native_fullscreen: bool,
     pub is_minimized: bool,
+    /// True when the owning application is natively hidden (macOS `Cmd+H`) and not auto-unhidden.
+    #[serde(default)]
+    pub is_app_hidden: bool,
     /// True when the window is running under `XWayland` inside a Wayland compositor (widens
     /// logical-coord geometry tolerance by `+ceil(max_monitor_scale)`, `TDD.md §6.3 B`).
     #[serde(default)]

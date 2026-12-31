@@ -1,5 +1,5 @@
 //! Workspace and application controls for the macOS status menu.
-use super::{MenuItemSpec, TrayActionSinkFn, TrayApp, TrayMenuTarget, app_label};
+use super::{MenuItemSpec, TrayActionSinkFn, TrayMenuTarget};
 use aero_platform::{TrayAction, TrayMenuState};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -151,51 +151,6 @@ fn submenu(mtm: MainThreadMarker, parent: &NSMenu, title: &str, enabled: bool) -
 }
 
 impl TrayMenuTarget {
-    pub(super) fn add_applications(
-        &self,
-        mtm: MainThreadMarker,
-        menu: &NSMenu,
-        workspace: &str,
-        apps: &[TrayApp],
-        state: &TrayMenuState,
-    ) {
-        let list = submenu(mtm, menu, &format!("Applications on {workspace}"), true);
-        for app in apps {
-            let name = app_label(app);
-            let title = if app.count > 1 {
-                format!("{name} ×{}", app.count)
-            } else {
-                name
-            };
-            if state.read_only || app.token == 0 || app.id.is_empty() {
-                Self::add_disabled_label(mtm, &list, &title);
-                continue;
-            }
-            let choices = submenu(mtm, &list, &title, true);
-            let token = app.token.to_string();
-            let destination = app.workspace.as_deref().map_or_else(
-                || "Current workspace".to_owned(),
-                |ws| state.workspace_label(ws),
-            );
-            for (title, checked) in [
-                ("Start floating…", app.floating),
-                (&format!("Open on {destination}…"), app.workspace.is_some()),
-            ] {
-                self.add_action_item(
-                    mtm,
-                    &choices,
-                    MenuItemSpec {
-                        title,
-                        action: sel!(onAppSettings:),
-                        enabled: true,
-                        checked,
-                        represented: Some(&token),
-                    },
-                );
-            }
-        }
-    }
-
     pub(super) fn add_empty_workspaces(
         &self,
         mtm: MainThreadMarker,

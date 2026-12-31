@@ -1638,11 +1638,14 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
         for (action, workspace, token) in [
             ("EditConfig", Some("E"), None),
             ("EditConfig", None, Some(93)),
+            ("OpenAppRules", Some("E"), None),
+            ("OpenAppRules", None, Some(93)),
             ("AppSettings", Some("E"), Some(93)),
             ("AppSettings", None, None),
             ("AppSettings", None, Some(0)),
             ("AppSettings", None, Some(6)),
             ("EditConfig", None, None),
+            ("OpenAppRules", None, None),
             ("OpenInEditor", None, None),
             ("AppSettings", None, Some(93)),
             ("ReloadConfig", None, None),
@@ -1658,6 +1661,13 @@ async fn gnome_replay_precedes_synchronous_updates_under_pressure() {
                 next().await,
                 PlatformEvent::TrayAction {
                     action: TrayAction::EditConfig,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                next().await,
+                PlatformEvent::TrayAction {
+                    action: TrayAction::OpenAppRules,
                     ..
                 }
             ));
@@ -3073,24 +3083,14 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     };
     let root = children(root_node);
     let prop = |node: &DbusMenuNode, key: &str| <&str>::try_from(&node.1[key]).unwrap().to_owned();
-    assert_eq!(root.len(), 15);
+    assert_eq!(root.len(), 14);
     assert_eq!(prop(&root[5], "label"), "2    Kate ×2, Not a theme key ×1");
     assert_eq!(prop(&root[5], "icon-name"), "org.kde.kate");
     assert_eq!(i32::try_from(&root[5].1["toggle-state"]).unwrap(), 1);
-    assert_eq!(prop(&root[6], "label"), "Applications on 2");
-    let apps = children(root[6].clone());
-    assert_eq!(
-        prop(&apps[0], "label"),
-        "Kate ×2 · Start floating · Open on [1] Music"
-    );
-    assert!(bool::try_from(&apps[0].1["enabled"]).unwrap());
-    assert_eq!(prop(&apps[0], "icon-name"), "org.kde.kate");
-    assert_eq!(prop(&apps[1], "icon-name"), "application-x-executable");
-    assert!(!bool::try_from(&apps[1].1["enabled"]).unwrap());
-    assert_eq!(prop(&root[7], "label"), "Empty Workspaces");
-    assert_eq!(prop(&root[7], "children-display"), "submenu");
+    assert_eq!(prop(&root[6], "label"), "Empty Workspaces");
+    assert_eq!(prop(&root[6], "children-display"), "submenu");
     let (_, empty): (u32, DbusMenuNode) = menu_proxy
-        .call("GetLayout", &(root[7].0, 1i32, vec!["label"]))
+        .call("GetLayout", &(root[6].0, 1i32, vec!["label"]))
         .await
         .unwrap();
     let empty = children(empty);
@@ -3103,8 +3103,9 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
         .await
         .unwrap();
     assert!(children(shallow).iter().all(|entry| entry.2.is_empty()));
-    assert_eq!(prop(&root[10], "label"), "Settings…");
-    assert_eq!(prop(&root[11], "label"), "Reload Config");
+    assert_eq!(prop(&root[9], "label"), "Settings…");
+    assert_eq!(prop(&root[10], "label"), "App Rules…");
+    assert_eq!(prop(&root[11], "label"), "Recover Windows");
 
     // `GetGroupProperties` MUST return real item properties (`R1-M6`)!
     let group_props: Vec<(i32, std::collections::HashMap<String, zbus::OwnedVariant>)> = menu_proxy
@@ -3159,7 +3160,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     denied(menu_proxy.call("Event", &click).await);
     panel.request_name(role).await.unwrap();
     denied(sni_proxy.call("Activate", &(0i32, 0i32)).await);
-    for id in [1, 2, 3, 4, 5, 14, 100, apps[0].0] {
+    for id in [1, 2, 4, 5, 14, 15, 100] {
         denied(
             menu_proxy
                 .call("Event", &(id, "clicked", Value::from(""), 0u32))
@@ -3195,34 +3196,7 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
             .unwrap();
     };
     send_click(14).await;
-    send_click(apps[0].0).await;
-    send_click(apps[1].0).await;
-    let app_rows = async || {
-        let (_, node): (u32, DbusMenuNode) = menu_proxy
-            .call("GetLayout", &(root[6].0, 1i32, Vec::<String>::new()))
-            .await
-            .unwrap();
-        children(node)
-    };
-    state
-        .mac
-        .by_workspace
-        .insert("2".into(), vec![app("one", "One", 1, 88)]);
-    handle.update_state(state.clone()).await;
-    send_click(apps[0].0).await;
-    let single = app_rows().await;
-    assert_eq!(single.len(), 1);
-    send_click(single[0].0).await;
-    state.mac.by_workspace.insert(
-        "2".into(),
-        (100..120)
-            .map(|token| app(&format!("app{token}"), "App", 1, token))
-            .collect(),
-    );
-    handle.update_state(state.clone()).await;
-    let crowded = app_rows().await;
-    assert_eq!(crowded.len(), 20);
-    send_click(crowded[19].0).await;
+    send_click(15).await;
     // A removed workspace's old ID must stay inert even after the menu refreshes.
     state.workspaces[1] = "3".into();
     handle.update_state(state.clone()).await;
@@ -3234,10 +3208,10 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
     state.enabled = false;
     handle.update_state(state).await;
     send_click(root[5].0).await;
-    send_click(crowded[19].0).await;
     send_click(1).await;
     send_click(3).await;
     send_click(14).await;
+    send_click(15).await;
     assert_eq!(
         actions.lock().unwrap().as_slice(),
         &[
@@ -3246,10 +3220,9 @@ async fn sni_tray_exports_argb32_pixmap_dbusmenu_and_forwards_clicks() {
             TrayAction::SwitchWorkspace("1".to_owned()),
             TrayAction::ExitModeToMain,
             TrayAction::EditConfig,
-            TrayAction::AppSettings(77),
-            TrayAction::AppSettings(88),
-            TrayAction::AppSettings(119),
+            TrayAction::OpenAppRules,
             TrayAction::EditConfig,
+            TrayAction::OpenAppRules,
         ]
     );
     drop(handle);

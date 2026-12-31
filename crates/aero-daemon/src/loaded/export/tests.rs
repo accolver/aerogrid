@@ -170,6 +170,7 @@ fn window(id: u32) -> WindowCreationInfo {
         is_floating_default: false,
         is_native_fullscreen: false,
         is_minimized: false,
+        is_app_hidden: false,
         is_xwayland: false,
     }
 }

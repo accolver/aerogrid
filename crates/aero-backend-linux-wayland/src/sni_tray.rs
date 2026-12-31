@@ -67,7 +67,6 @@ async fn authorize_plasma(conn: &Connection, header: &Header<'_>) -> fdo::Result
 const MENU_ID_ROOT: i32 = 0;
 const MENU_ID_EXIT_MODE: i32 = 1;
 const MENU_ID_TOGGLE_ENABLE: i32 = 2;
-const MENU_ID_RELOAD: i32 = 3;
 const MENU_ID_RECOVER: i32 = 4;
 const MENU_ID_QUIT: i32 = 5;
 const MENU_ID_WAL_WARNING: i32 = 6;
@@ -79,9 +78,9 @@ const MENU_ID_SEP_WARNINGS: i32 = 11;
 const MENU_ID_SEP_WORKSPACES: i32 = 12;
 const MENU_ID_SEP_QUIT: i32 = 13;
 const MENU_ID_EDIT_CONFIG: i32 = 14;
+const MENU_ID_APP_RULES: i32 = 15;
 const MENU_ID_WORKSPACE_BASE: i32 = 100;
-// Switch and apps submenu. Application rows have their own non-recycled IDs.
-const WORKSPACE_ID_STRIDE: i32 = 2;
+const WORKSPACE_ID_STRIDE: i32 = 1;
 
 /// Canonical `com.canonical.dbusmenu` layout node tuple `(id, props, children)`.
 pub type DbusMenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
@@ -91,7 +90,6 @@ struct SharedTrayData {
     state: TrayMenuState,
     revision: u32,
     workspace_ids: HashMap<String, i32>,
-    app_ids: HashMap<(i32, u64, usize), i32>,
     next_id: i32,
 }
 
@@ -105,7 +103,6 @@ impl SharedTrayData {
     // A delayed click must never select a different workspace after a reorder or removal.
     fn update_workspaces(&mut self, state: &TrayMenuState) {
         let mut previous = std::mem::take(&mut self.workspace_ids);
-        let mut previous_apps = std::mem::take(&mut self.app_ids);
         for name in &state.workspaces {
             let Some(id) = previous
                 .remove(name)
@@ -114,21 +111,8 @@ impl SharedTrayData {
                 continue;
             };
             self.workspace_ids.insert(name.clone(), id);
-            if let Some(apps) = state.mac.by_workspace.get(name) {
-                for (index, app) in apps.iter().enumerate() {
-                    let key = app_key(id, app, index);
-                    if let Some(row) = previous_apps.remove(&key).or_else(|| self.allocate(1)) {
-                        self.app_ids.insert(key, row);
-                    }
-                }
-            }
         }
     }
-}
-
-// Only disabled rows can use positional identity. Never retarget an old click.
-fn app_key(workspace: i32, app: &TrayApp, index: usize) -> (i32, u64, usize) {
-    (workspace, app.token, if app.token == 0 { index } else { 0 })
 }
 
 /// Returns a 5x7 monochrome glyph bitmap (7 rows of 5-bit masks, MSB = leftmost pixel).
@@ -650,29 +634,6 @@ fn add_workspaces(menu: &mut Menu, guard: &SharedTrayData, active: &str, interac
             make_checkable_item_props(&format!("{label}    {summary}"), interactive, ws == active);
         row.insert("icon-name".into(), owned_str(app_icon(first)));
         menu.root.push((id, row));
-
-        // Plasma supports just one icon per item. Keep the workspace itself one click away.
-        let mut rows = Vec::new();
-        for (index, app) in apps.iter().enumerate() {
-            let Some(&row_id) = guard.app_ids.get(&app_key(id, app, index)) else {
-                continue;
-            };
-            let mut text = app_label(app);
-            if app.floating {
-                text.push_str(" · Start floating");
-            }
-            if let Some(target) = &app.workspace {
-                let _ = write!(
-                    text,
-                    " · Open on {}",
-                    guard.state.workspace_label(target).replace('_', "__")
-                );
-            }
-            let mut props = make_menu_item_props(&text, interactive && app.token != 0);
-            props.insert("icon-name".into(), owned_str(app_icon(app)));
-            rows.push((row_id, props));
-        }
-        menu.add_submenu(id + 1, &format!("Applications on {label}"), true, rows);
     }
     if !empty.is_empty() {
         menu.add_submenu(MENU_ID_EMPTY, "Empty Workspaces", interactive, empty);
@@ -743,11 +704,8 @@ fn build_menu_entries(guard: &SharedTrayData) -> Menu {
     ));
     if !guard.state.read_only {
         items.push((MENU_ID_EDIT_CONFIG, make_menu_item_props("Settings…", true)));
+        items.push((MENU_ID_APP_RULES, make_menu_item_props("App Rules…", true)));
     }
-    items.push((
-        MENU_ID_RELOAD,
-        make_menu_item_props("Reload Config", interactive),
-    ));
     items.push((
         MENU_ID_RECOVER,
         make_menu_item_props("Recover Windows", !guard.state.read_only),
@@ -845,6 +803,7 @@ impl DbusMenuIface {
             MENU_ID_RECOVER => Some(TrayAction::RecoverWindows),
             MENU_ID_QUIT => Some(TrayAction::Quit),
             MENU_ID_EDIT_CONFIG => Some(TrayAction::EditConfig),
+            MENU_ID_APP_RULES => Some(TrayAction::OpenAppRules),
             _ if !guard.state.enabled => None,
             MENU_ID_EXIT_MODE
                 if guard
@@ -855,17 +814,11 @@ impl DbusMenuIface {
             {
                 Some(TrayAction::ExitModeToMain)
             }
-            MENU_ID_RELOAD => Some(TrayAction::ReloadConfig),
             other => guard
                 .workspace_ids
                 .iter()
                 .find(|(_, id)| **id == other)
-                .map(|(ws, _)| TrayAction::SwitchWorkspace(ws.clone()))
-                .or_else(|| {
-                    guard.app_ids.iter().find_map(|(&(_, token, _), &row)| {
-                        (row == other && token != 0).then_some(TrayAction::AppSettings(token))
-                    })
-                }),
+                .map(|(ws, _)| TrayAction::SwitchWorkspace(ws.clone())),
         };
         drop(guard);
         if let Some(action) = action {
@@ -920,7 +873,6 @@ impl SniTrayHandle {
             },
             revision: 1,
             workspace_ids: HashMap::new(),
-            app_ids: HashMap::new(),
             next_id: MENU_ID_WORKSPACE_BASE,
         }));
 

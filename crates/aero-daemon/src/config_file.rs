@@ -98,7 +98,10 @@ impl Document {
     pub fn open(path: Option<&Path>, explicit: bool, tabs: bool) -> Result<Self> {
         let original = load_config_source_blocking(if explicit { path } else { None })?;
         if original.active_path.as_deref() != path || explicit && path.is_none() {
-            return Err("The active config path changed. Reload Config and try again.".into());
+            return Err(
+                "The active config path changed. Run `aerogrid reload-config` and try again."
+                    .into(),
+            );
         }
         let (file, target) = if let Some(path) = path {
             (path.to_owned(), io(fs::canonicalize(path))?)

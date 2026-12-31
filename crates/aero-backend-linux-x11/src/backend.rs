@@ -1128,6 +1128,7 @@ fn register_inspected_window(
         is_floating_default: is_floating,
         is_native_fullscreen: info.classification.is_fullscreen,
         is_minimized,
+        is_app_hidden: false,
         is_xwayland: false,
     };
     (tracked, creation)

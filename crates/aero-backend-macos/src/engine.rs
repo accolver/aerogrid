@@ -942,10 +942,14 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
     /// emits `is_app_hidden: Some(true)` so Brain cleanly parks them into `NativeHiddenApp` (`M1`).
     pub fn on_app_hidden_state_changed(&self, pid: u32, is_app_hidden: bool) {
         let now = self.clock.now();
-        let handles: Vec<PlatformWindowHandle> = self
-            .state
-            .lock()
-            .map(|mut st| {
+        let (dispatch_unhide, tripped) = {
+            let Ok(_emit_guard) = self.lifecycle_emit_lock.lock() else {
+                return;
+            };
+            let (handles, outcome, tripped) = {
+                let Ok(mut st) = self.state.lock() else {
+                    return;
+                };
                 let owned: Vec<PlatformWindowHandle> = st
                     .handle_to_pid
                     .iter()
@@ -958,29 +962,44 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 } else {
                     st.hidden_pids.remove(&pid);
                 }
-                owned
-            })
-            .unwrap_or_default();
-        if handles.is_empty() {
-            return;
-        }
-        if is_app_hidden {
-            let outcome = self.maybe_unhide_pid(pid, now);
-            if matches!(
+                if owned.is_empty() {
+                    return;
+                }
+                let (outcome, tripped) = if is_app_hidden
+                    && !self.all_stopped.load(Ordering::SeqCst)
+                    && self.automatically_unhide.load(Ordering::Acquire)
+                {
+                    let breaker = st.unhide_breakers.entry(pid).or_default();
+                    breaker.check_and_record(now)
+                } else {
+                    (UnhideOutcome::DisabledOrUnmanaged, false)
+                };
+                (owned, outcome, tripped)
+            };
+            let unhide_active = matches!(
                 outcome,
                 UnhideOutcome::Dispatched | UnhideOutcome::Deduplicated
-            ) {
-                return;
+            );
+            if !is_app_hidden || !unhide_active {
+                for handle in handles {
+                    (self.event_sink)(PlatformEvent::WindowStateChanged {
+                        handle,
+                        is_native_fullscreen: None,
+                        is_minimized: None,
+                        is_app_hidden: Some(is_app_hidden),
+                        at: now,
+                    });
+                }
             }
+            (outcome == UnhideOutcome::Dispatched, tripped)
+        };
+        if tripped {
+            eprintln!(
+                "WARN: suppressing automatically-unhide-macos-hidden-apps for pid {pid} for 30s after repeated re-hide loop"
+            );
         }
-        for handle in handles {
-            (self.event_sink)(PlatformEvent::WindowStateChanged {
-                handle,
-                is_native_fullscreen: None,
-                is_minimized: None,
-                is_app_hidden: Some(is_app_hidden),
-                at: now,
-            });
+        if dispatch_unhide {
+            self.driver.unhide_app_on_main_thread_async(pid);
         }
     }
 
@@ -1126,13 +1145,19 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 classification.native_state,
                 MacosNativeWindowState::NativeMinimized
             ),
+            is_app_hidden: false,
             is_xwayland: false,
         };
-        {
+        let already_special = matches!(
+            classification.native_state,
+            MacosNativeWindowState::NativeFullscreen | MacosNativeWindowState::NativeMinimized
+        );
+        let (hidden_outcome, hidden_tripped) = {
             let Ok(_emit_guard) = self.lifecycle_emit_lock.lock() else {
                 return false;
             };
-            let (worker, lifetime, launch) = {
+            let mut info = info;
+            let (worker, lifetime, launch, hidden_outcome, hidden_tripped, emit_app_hidden) = {
                 let Ok(mut st) = self.state.lock() else {
                     return false;
                 };
@@ -1149,11 +1174,36 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                     st.hidden_pids.insert(win.pid);
                 }
                 let launch = created && fresh && !st.hidden_pids.contains(&win.pid);
+                let (hidden_outcome, hidden_tripped) = if win.app_is_hidden {
+                    if self.all_stopped.load(Ordering::SeqCst)
+                        || !self.automatically_unhide.load(Ordering::Acquire)
+                    {
+                        (UnhideOutcome::DisabledOrUnmanaged, false)
+                    } else {
+                        let breaker = st.unhide_breakers.entry(win.pid).or_default();
+                        breaker.check_and_record(now)
+                    }
+                } else {
+                    (UnhideOutcome::DisabledOrUnmanaged, false)
+                };
+                let unhide_active = matches!(
+                    hidden_outcome,
+                    UnhideOutcome::Dispatched | UnhideOutcome::Deduplicated
+                );
+                let emit_app_hidden = win.app_is_hidden && !already_special && !unhide_active;
+                info.is_app_hidden = emit_app_hidden;
                 let w = st
                     .workers
                     .entry(win.pid)
                     .or_insert_with(|| Arc::new(PidWorker::new(self.cfg.experimental_native_tabs)));
-                (Arc::clone(w), lifetime, launch)
+                (
+                    Arc::clone(w),
+                    lifetime,
+                    launch,
+                    hidden_outcome,
+                    hidden_tripped,
+                    emit_app_hidden,
+                )
             };
             if let Ok(mut wins) = worker.windows.lock() {
                 wins.insert(handle);
@@ -1175,42 +1225,29 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             } else {
                 PlatformEvent::MacWindowDiscovered { info, lifetime, at }
             });
-        }
+            if emit_app_hidden {
+                (self.event_sink)(PlatformEvent::WindowStateChanged {
+                    handle,
+                    is_native_fullscreen: None,
+                    is_minimized: None,
+                    is_app_hidden: Some(true),
+                    at: now,
+                });
+            }
+            (hidden_outcome, hidden_tripped)
+        };
         // Keep AX IPC strictly outside `lifecycle_emit_lock`.
         self.driver.ax_subscribe_window(win.pid, handle);
-        if win.app_is_hidden {
-            self.handle_discovered_hidden_app(win.pid, handle, classification.native_state, now);
+        if hidden_tripped {
+            eprintln!(
+                "WARN: suppressing automatically-unhide-macos-hidden-apps for pid {} for 30s after repeated re-hide loop",
+                win.pid
+            );
+        }
+        if hidden_outcome == UnhideOutcome::Dispatched {
+            self.driver.unhide_app_on_main_thread_async(win.pid);
         }
         true
-    }
-
-    fn handle_discovered_hidden_app(
-        &self,
-        pid: u32,
-        handle: PlatformWindowHandle,
-        native_state: MacosNativeWindowState,
-        now: SimInstant,
-    ) {
-        let outcome = self.maybe_unhide_pid(pid, now);
-        let unhide_active = matches!(
-            outcome,
-            UnhideOutcome::Dispatched | UnhideOutcome::Deduplicated
-        );
-        let already_special = matches!(
-            native_state,
-            MacosNativeWindowState::NativeFullscreen | MacosNativeWindowState::NativeMinimized
-        );
-        if !already_special
-            && (matches!(native_state, MacosNativeWindowState::HiddenApp) || !unhide_active)
-        {
-            (self.event_sink)(PlatformEvent::WindowStateChanged {
-                handle,
-                is_native_fullscreen: None,
-                is_minimized: None,
-                is_app_hidden: Some(true),
-                at: now,
-            });
-        }
     }
 
     /// Handles window destruction: cancels any Stage-0 deferred ghost window (`H4`), evicts
@@ -4601,6 +4638,14 @@ mod tests {
             1,
             "discovered already-hidden window with auto-unhide OFF MUST emit is_app_hidden=true (`M1`)"
         );
+        assert!(
+            events.lock().is_ok_and(|g| g.iter().any(|ev| matches!(
+                ev,
+                PlatformEvent::MacWindowDiscovered { info, .. }
+                    if info.handle == h && info.is_app_hidden
+            ))),
+            "MacWindowDiscovered MUST carry info.is_app_hidden == true when auto-unhide is OFF"
+        );
 
         // Live `reload-config` flips `automatically-unhide-macos-hidden-apps = true` -> immediately unhides PID 300 once!
         if let Ok(mut g) = events.lock() {
@@ -4661,6 +4706,30 @@ mod tests {
             "breaker-tripped hide MUST emit is_app_hidden=true so Brain parks window (`M1`)"
         );
 
+        // While breaker is tripped for `pid`, discovering another hidden window MUST set `info.is_app_hidden == true`.
+        let h_breaker = PlatformWindowHandle(7302);
+        if let Ok(mut g) = driver.frames.lock() {
+            g.insert(h_breaker, Rect::new(0, 25, 800, 600));
+        }
+        assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+            pid,
+            app_id: "com.apple.Safari".to_owned(),
+            app_name: "Safari".to_owned(),
+            title: "BreakerHidden".to_owned(),
+            frame: Rect::new(0, 25, 800, 600),
+            app_is_hidden: true,
+            snapshot: standard_snapshot(7302, "com.apple.Safari"),
+            tab_fingerprint: None,
+        }));
+        assert!(
+            events.lock().is_ok_and(|g| g.iter().any(|ev| matches!(
+                ev,
+                PlatformEvent::MacWindowDiscovered { info, .. }
+                    if info.handle == h_breaker && info.is_app_hidden
+            ))),
+            "MacWindowDiscovered MUST carry info.is_app_hidden == true while breaker is tripped"
+        );
+
         // After 31s cooldown, auto-unhide recovers; flipping config back to `false` pauses it again
         // and causes hides to emit `is_app_hidden=true`.
         let _ = clock.advance_ms(31_000);
@@ -4674,6 +4743,31 @@ mod tests {
             4
         );
         assert_eq!(count_hidden_events(), 1);
+
+        // Fresh hidden PID with auto-unhide ON sets `info.is_app_hidden == false`.
+        let pid_on = 301u32;
+        let h_on = PlatformWindowHandle(7301);
+        if let Ok(mut g) = driver.frames.lock() {
+            g.insert(h_on, Rect::new(0, 25, 800, 600));
+        }
+        assert!(engine.on_window_discovered(DiscoveredMacOsWindow {
+            pid: pid_on,
+            app_id: "com.apple.Safari".to_owned(),
+            app_name: "Safari".to_owned(),
+            title: "AutoUnhide".to_owned(),
+            frame: Rect::new(0, 25, 800, 600),
+            app_is_hidden: true,
+            snapshot: standard_snapshot(7301, "com.apple.Safari"),
+            tab_fingerprint: None,
+        }));
+        assert!(
+            events.lock().is_ok_and(|g| g.iter().any(|ev| matches!(
+                ev,
+                PlatformEvent::MacWindowDiscovered { info, .. }
+                    if info.handle == h_on && !info.is_app_hidden
+            ))),
+            "MacWindowDiscovered MUST carry info.is_app_hidden == false when auto-unhide is active"
+        );
         engine.on_runtime_config_changed(RuntimeBackendConfig {
             automatically_unhide_macos_hidden_apps: false,
             focus_follows_mouse: false,
@@ -4689,7 +4783,7 @@ mod tests {
                 .lock()
                 .map(|g| g.len())
                 .unwrap_or_default(),
-            4
+            5 // 4 for `pid` + 1 for `pid_on`
         );
         assert_eq!(count_hidden_events(), 2);
     }
