@@ -584,7 +584,7 @@ async fn run_actor_loop(
                         }
                     }
                     ActorMsg::TriggerManualWatcherReload => {
-                        if can_reload_config(&brain) {
+                        if can_reload_manual(&brain) {
                             watcher.request_reload(ReloadSource::Manual, brain.explicit_config_path(), &plan_feedback_tx);
                         }
                     }
@@ -611,7 +611,7 @@ async fn run_actor_loop(
                         watcher_epoch,
                         result,
                     } => {
-                        if can_reload_config(&brain) {
+                        if can_reload_manual(&brain) {
                             watcher.finish_reload(watcher_epoch, result, brain.explicit_config_path(), &plan_feedback_tx);
                             maybe_apply_deferred_watcher_reload(
                                 &mut brain,
@@ -665,11 +665,15 @@ async fn run_actor_loop(
 }
 
 fn should_run_config_watcher(brain: &DaemonBrain) -> bool {
-    can_reload_config(brain) && brain.auto_reload_config_enabled() && brain.config_path().is_some()
+    can_reload_watcher(brain) && brain.auto_reload_config_enabled() && brain.config_path().is_some()
 }
 
-fn can_reload_config(brain: &DaemonBrain) -> bool {
-    brain.is_enabled() && !brain.is_read_only_daemon() && !brain.is_shutdown_requested()
+fn can_reload_manual(brain: &DaemonBrain) -> bool {
+    !brain.is_read_only_daemon() && !brain.is_shutdown_requested()
+}
+
+fn can_reload_watcher(brain: &DaemonBrain) -> bool {
+    brain.is_enabled() && can_reload_manual(brain)
 }
 
 /// Synchronizes the `auto-reload-config` filesystem watcher strictly on `config_generation`
@@ -698,7 +702,7 @@ fn reconcile_config_watcher(
             source: ReloadSource::Manual,
             ..
         }
-    ) && can_reload_config(brain)
+    ) && can_reload_manual(brain)
     {
         watcher.request_reload(ReloadSource::Manual, brain.explicit_config_path(), tx);
     }
@@ -765,12 +769,17 @@ fn maybe_apply_deferred_watcher_reload(
         return;
     }
     if let ReloadState::Deferred { source, result } = std::mem::take(&mut watcher.reload)
-        && can_reload_config(brain)
-        && (source == ReloadSource::Manual || brain.auto_reload_config_enabled())
+        && match source {
+            ReloadSource::Manual => can_reload_manual(brain),
+            ReloadSource::Watcher => {
+                can_reload_watcher(brain) && brain.auto_reload_config_enabled()
+            }
+        }
     {
         apply_watcher_reload_result(
             brain,
             result,
+            source == ReloadSource::Manual,
             pending_replies,
             coord_dispatcher,
             plan_feedback_tx,
@@ -784,6 +793,7 @@ fn maybe_apply_deferred_watcher_reload(
 fn apply_watcher_reload_result(
     brain: &mut DaemonBrain,
     result: Result<LoadedConfigSource, String>,
+    allow_when_disabled: bool,
     pending_replies: &mut BTreeMap<u64, oneshot::Sender<ServerAnswer>>,
     coord_dispatcher: &CoordinatorDispatcher,
     plan_feedback_tx: &mpsc::Sender<ActorMsg>,
@@ -792,7 +802,7 @@ fn apply_watcher_reload_result(
 ) {
     match result {
         Ok(loaded) => {
-            let answer = brain.apply_background_config_reload(loaded);
+            let answer = brain.apply_background_config_reload(loaded, allow_when_disabled);
             if answer.exit_code != 0 && !answer.stdout.is_empty() {
                 eprintln!("WARN: auto-reload-config failed:\n{}", answer.stdout);
             }

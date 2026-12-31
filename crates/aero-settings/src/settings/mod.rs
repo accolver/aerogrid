@@ -578,7 +578,6 @@ impl Settings {
             }
         }
         if let Some(dir) = &self.session {
-            let _ = fs::remove_file(dir.join("accepted"));
             fs::write(dir.join("reload"), [])
                 .map_err(|e| format!("Saved, but could not request reload: {e}"))?;
             self.pending = Some((self.source.original.content_hash, Instant::now()));

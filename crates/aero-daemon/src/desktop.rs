@@ -103,7 +103,7 @@ pub fn resolve_app_icon(app_id: &str, size: u32) -> Option<AppIcon> {
 #[cfg(any(target_os = "linux", test))]
 mod linux_icons {
     use super::{MAX_APP_ICON_PNG_SIDE, validate_png_dimensions};
-    use std::fs::{self, File};
+    use std::fs;
     use std::io::Read;
     use std::path::{Component, Path, PathBuf};
 
@@ -475,6 +475,10 @@ impl Editor {
         )
     }
 
+    pub fn pid(&self) -> u32 {
+        self.pid.load(Ordering::Acquire)
+    }
+
     pub fn owns(&self, pid: u32) -> bool {
         pid != 0 && self.pid.load(Ordering::Acquire) == pid
     }
@@ -525,6 +529,14 @@ fn publish(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
     serde_json::to_writer(tmp.as_file_mut(), snapshot)?;
     tmp.flush()?;
     tmp.persist(path.join("selection"))?;
+    Ok(())
+}
+
+fn write_accepted(path: &Path, hash: &[u8; 32]) -> io::Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(path)?;
+    tmp.write_all(hash)?;
+    tmp.flush()?;
+    tmp.persist(path.join("accepted"))?;
     Ok(())
 }
 
@@ -628,7 +640,6 @@ fn session(
         pid.store(child.id(), Ordering::Release);
         child
     };
-    let mut requested = false;
     let mut recording_guard = RecordingGuard {
         recording: false,
         suspend_hotkeys,
@@ -637,12 +648,10 @@ fn session(
         recording_guard.set(dir.join("recording").is_file());
         // Check saves before exit: closing immediately after Save must still reload.
         if fs::remove_file(dir.join("reload")).is_ok() {
-            requested = true;
             reload();
         }
         if let Some(hash) = hashes.try_iter().last()
-            && requested
-            && let Err(e) = fs::write(dir.join("accepted"), hash)
+            && let Err(e) = write_accepted(dir, &hash)
         {
             eprintln!("Could not confirm AeroGrid configuration: {e}");
         }

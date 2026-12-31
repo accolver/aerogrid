@@ -1611,6 +1611,18 @@ impl PlatformBackend for KdeBackend {
         }
     }
 
+    fn activate_settings_window(&self, pid: u32, handle: Option<PlatformWindowHandle>) {
+        if pid == 0 {
+            return;
+        }
+        let mut g = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(p) => p.into_inner(),
+        };
+        let internal_id = handle.and_then(|h| g.handles.uuid_for(h).map(str::to_owned));
+        g.push_command(KWinCommand::ActivateWindow { internal_id, pid });
+    }
+
     fn restore_all_windows_blocking(
         &self,
         entries: &[RecoveryEntry],

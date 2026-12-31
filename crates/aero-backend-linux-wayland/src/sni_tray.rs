@@ -23,7 +23,7 @@ use zbus::{
     Connection, ObjectPath, OwnedVariant as OwnedValue, Proxy, Variant as Value, interface,
 };
 
-use aero_platform::backend::TrayApp;
+use aero_platform::backend::{TRAY_WARNING_MAX_CHARS, TrayApp, truncate_tray_label};
 use aero_platform::{PlatformEvent, SimInstant, TrayAction, TrayMenuState};
 
 /// Object path exported for `org.kde.StatusNotifierItem`.
@@ -663,14 +663,14 @@ fn build_menu_entries(guard: &SharedTrayData) -> Menu {
     // 2. Active health warnings (read-only informational rows).
     let mut any_warning = false;
     if let Some(warn) = guard.state.wal_warning.as_deref() {
-        items.push((
-            MENU_ID_WAL_WARNING,
-            make_menu_item_props(&format!("WAL warning: {warn}"), false),
-        ));
+        let label = truncate_tray_label(&format!("WAL warning: {warn}"), TRAY_WARNING_MAX_CHARS)
+            .replace('_', "__");
+        items.push((MENU_ID_WAL_WARNING, make_menu_item_props(&label, false)));
         any_warning = true;
     }
     if let Some(warn) = guard.state.login_item_warning.as_deref() {
-        items.push((MENU_ID_LOGIN_WARNING, make_menu_item_props(warn, false)));
+        let label = truncate_tray_label(warn, TRAY_WARNING_MAX_CHARS).replace('_', "__");
+        items.push((MENU_ID_LOGIN_WARNING, make_menu_item_props(&label, false)));
         any_warning = true;
     }
     if any_warning {
@@ -1048,5 +1048,53 @@ mod tests {
         // Disabled overrides mode_active: muted warm gray #44403C interior + #57534E border.
         assert_eq!(px(&disabled[0].2, 3, 3), [0xE0, 0x44, 0x40, 0x3C]);
         assert_eq!(px(&disabled[0].2, 12, 1), [0xFF, 0x57, 0x53, 0x4E]);
+    }
+
+    #[test]
+    fn warning_labels_truncate_before_mnemonic_escaping() {
+        let long_tail = "segment_with_underscores_".repeat(8);
+        let raw_warn = format!("start_at_login\r\nfailed_on_{long_tail}");
+        assert!(raw_warn.chars().count() >= 180);
+
+        let data = SharedTrayData {
+            state: TrayMenuState {
+                wal_warning: Some(raw_warn.clone()),
+                login_item_warning: Some(raw_warn.clone()),
+                active_workspace: "1".to_owned(),
+                workspaces: vec!["1".to_owned()],
+                enabled: true,
+                ..TrayMenuState::default()
+            },
+            ..SharedTrayData::default()
+        };
+
+        let menu = build_menu_entries(&data);
+        let label_for = |target_id: i32| -> Option<String> {
+            menu.root
+                .iter()
+                .find(|(id, _)| *id == target_id)
+                .and_then(|(_, props)| props.get("label"))
+                .and_then(|v| String::try_from(v.clone()).ok())
+        };
+
+        let wal_label = label_for(MENU_ID_WAL_WARNING);
+        let login_label = label_for(MENU_ID_LOGIN_WARNING);
+
+        for (raw, escaped) in [
+            (format!("WAL warning: {raw_warn}"), wal_label),
+            (raw_warn, login_label),
+        ] {
+            let expected_truncated = truncate_tray_label(&raw, TRAY_WARNING_MAX_CHARS);
+            assert!(expected_truncated.chars().count() <= TRAY_WARNING_MAX_CHARS);
+            assert!(expected_truncated.ends_with('…'));
+            let expected_escaped = expected_truncated.replace('_', "__");
+            assert_eq!(escaped.as_deref(), Some(expected_escaped.as_str()));
+            if let Some(escaped) = escaped {
+                assert!(!escaped.contains('\r') && !escaped.contains('\n'));
+                // Every `_` must be part of an escaped `__` pair (truncation never splits `__`).
+                assert!(!escaped.replace("__", "").contains('_'));
+                assert!(escaped.contains("__"));
+            }
+        }
     }
 }

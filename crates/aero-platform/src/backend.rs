@@ -244,6 +244,49 @@ pub struct TrayMenuState {
     pub login_item_warning: Option<String>,
 }
 
+/// Maximum Unicode scalar characters for tray/menubar warning items so long OS errors
+/// never stretch native popup menus across the screen.
+pub const TRAY_WARNING_MAX_CHARS: usize = 56;
+
+/// Normalizes whitespace/control runs to single spaces and truncates `text` to at most
+/// `max_chars` Unicode scalar values (appending `"…"` when truncated).
+///
+/// Always call this **before** platform mnemonic escaping (`_` -> `__`, `&` -> `&&`)
+/// so truncation can never split an escaped pair.
+#[must_use]
+pub fn truncate_tray_label(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    if normalized.ends_with(' ') {
+        normalized.pop();
+    }
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = normalized.chars().take(max_chars - 1).collect();
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out.push('…');
+    out
+}
+
 impl TrayMenuState {
     /// Display only. Always use the canonical name for action dispatch.
     #[must_use]
@@ -927,6 +970,10 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Pushes a coalesced tray/menubar UI snapshot off-Brain (`TDD.md §6.1, §7.3.4`).
     fn update_tray_state(&self, _state: TrayMenuState) {}
+
+    /// Unminimizes, raises, and focuses the unmanaged `AeroGrid` Settings window on the active
+    /// desktop/workspace. `pid` must be non-zero; `handle` is optional (e.g. X11 resolves by PID).
+    fn activate_settings_window(&self, _pid: u32, _handle: Option<PlatformWindowHandle>) {}
 
     /// Pushes an authoritative EWMH workspace/desktop/workarea snapshot off-Brain (`TDD.md §6.1, §8.2`).
     fn sync_ewmh_desktops(&self, _snapshot: WorkspaceDesktopSnapshot) {}

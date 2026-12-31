@@ -791,6 +791,7 @@ pub struct DaemonBrain {
     /// Last tray menu snapshot pushed to backend (dirty-diff avoids redundant main-thread updates, `M3`).
     pub(super) last_tray_state: Option<TrayMenuState>,
     pub(super) settings_editor: Option<crate::desktop::Editor>,
+    pub(super) settings_window_handle: Option<PlatformWindowHandle>,
     /// Last EWMH desktop/workarea snapshot pushed to Linux X11 backend (dirty-diff avoids redundant
     /// root/window property churn, `H1`, `M4`).
     pub(super) last_ewmh_desktops: Option<WorkspaceDesktopSnapshot>,
@@ -951,6 +952,7 @@ impl DaemonBrain {
             last_left_mouse_up_at: None,
             last_tray_state: None,
             settings_editor: None,
+            settings_window_handle: None,
             last_ewmh_desktops: None,
             plan_hidden_handles: BTreeMap::new(),
             pending_x11_hides: BTreeMap::new(),
@@ -2029,11 +2031,12 @@ impl DaemonBrain {
         self.drain_all(self.now);
     }
 
-    /// Applies an off-Brain `auto-reload-config` watcher reload when the daemon is enabled,
-    /// writable, live, and idle between Lane-2 transactions (`TDD.md §4.1, §6.2.2`).
+    /// Applies an off-Brain `auto-reload-config` watcher or manual Settings reload when writable,
+    /// live, and idle between Lane-2 transactions (`TDD.md §4.1, §6.2.2`).
     pub(super) fn apply_background_config_reload(
         &mut self,
         loaded: LoadedConfigSource,
+        allow_when_disabled: bool,
     ) -> ServerAnswer {
         if self.read_only_daemon {
             return ServerAnswer::fail(
@@ -2041,7 +2044,7 @@ impl DaemonBrain {
                 &self.server_version_and_hash,
             );
         }
-        if !self.enabled || self.shutdown_requested {
+        if self.shutdown_requested || (!self.enabled && !allow_when_disabled) {
             return ServerAnswer::fail(
                 "AeroGrid is disabled (run 'aerogrid enable on' to re-enable)",
                 &self.server_version_and_hash,
@@ -2834,6 +2837,13 @@ impl DaemonBrain {
         let live_handles: BTreeSet<PlatformWindowHandle> =
             live_windows.iter().map(|w| w.handle).collect();
 
+        if self
+            .settings_window_handle
+            .is_some_and(|h| !live_handles.contains(&h))
+        {
+            self.settings_window_handle = None;
+        }
+
         // Reconnect snapshot is authoritative: clear lock freeze via 3-way reconciliation so
         // `closed_windows_cache` restores surviving windows and prunes `Dead` tombstones (`R2-C1`).
         if !self.gnome_retries.locked {
@@ -3264,6 +3274,11 @@ impl DaemonBrain {
             .as_ref()
             .is_some_and(|editor| editor.owns(info.pid))
         {
+            self.settings_window_handle = Some(info.handle);
+            if interactive && info.pid > 0 {
+                self.backend
+                    .activate_settings_window(info.pid, Some(info.handle));
+            }
             return;
         }
         let handle = info.handle;
@@ -3655,6 +3670,9 @@ impl DaemonBrain {
     }
 
     fn handle_window_destroyed(&mut self, handle: PlatformWindowHandle) {
+        if self.settings_window_handle == Some(handle) {
+            self.settings_window_handle = None;
+        }
         if self.profile == TargetProfile::LinuxX11 {
             if self.pending_x11_hides.contains_key(&handle)
                 && self.handle_last_plan_id.get(&handle) == Some(&self.plan_id)
@@ -4458,6 +4476,11 @@ impl DaemonBrain {
             && let Some(snapshot) = self.settings_snapshot(None)
             && editor.show(snapshot)
         {
+            let pid = editor.pid();
+            if pid > 0 {
+                self.backend
+                    .activate_settings_window(pid, self.settings_window_handle);
+            }
             ServerAnswer::ok("", &self.server_version_and_hash)
         } else {
             ServerAnswer::fail(
@@ -4614,6 +4637,11 @@ impl DaemonBrain {
                     && let Some(snapshot) = self.settings_snapshot_for(selection, open_app_rules)
                 {
                     editor.show(snapshot);
+                    let pid = editor.pid();
+                    if pid > 0 {
+                        self.backend
+                            .activate_settings_window(pid, self.settings_window_handle);
+                    }
                 }
             }
             TrayAction::ReloadConfig => {
@@ -9056,5 +9084,286 @@ ctrl-alt-shift-0 = 'gaps inner +0'
         // Focus stays on DP-3 until the compositor reports WindowFocused for the new window.
         assert_eq!(brain.world.global_focus().workspace, ws3);
         Ok(())
+    }
+
+    #[test]
+    fn background_config_reload_allows_manual_when_paused_and_rejects_watcher() {
+        let mut brain = make_brain(
+            "config-version = 2\n",
+            vec![test_monitor("one", 0, 1200)],
+            false,
+            None,
+        );
+        brain.enabled = false;
+        let toml = "config-version = 2\n[gaps]\ninner.horizontal = 12\n".to_owned();
+        let hash = *blake3::hash(toml.as_bytes()).as_bytes();
+        let loaded = LoadedConfigSource {
+            raw_toml: toml,
+            active_path: None,
+            content_hash: hash,
+        };
+
+        let watcher_res = brain.apply_background_config_reload(loaded.clone(), false);
+        assert_ne!(
+            watcher_res.exit_code, 0,
+            "watcher reload must be rejected while paused"
+        );
+        assert_ne!(brain.last_loaded_config_hash, Some(hash));
+
+        let manual_res = brain.apply_background_config_reload(loaded.clone(), true);
+        assert_eq!(
+            manual_res.exit_code, 0,
+            "manual settings reload must succeed while paused: {manual_res:?}"
+        );
+        assert_eq!(brain.last_loaded_config_hash, Some(hash));
+
+        // Read-only and shutdown states must still reject manual reloads.
+        brain.read_only_daemon = true;
+        assert_ne!(
+            brain.apply_background_config_reload(loaded.clone(), true).exit_code,
+            0
+        );
+        brain.read_only_daemon = false;
+        brain.shutdown_requested = true;
+        assert_ne!(brain.apply_background_config_reload(loaded, true).exit_code, 0);
+    }
+
+    #[test]
+    fn settings_window_activation_tracks_handle_and_skips_noninteractive_replay() {
+        struct RecordingSettingsBackend {
+            inner: MockPlatformBackend,
+            activations: std::sync::Mutex<Vec<(u32, Option<PlatformWindowHandle>)>>,
+        }
+
+        impl PlatformBackend for RecordingSettingsBackend {
+            fn capabilities(&self) -> BackendCapabilities {
+                self.inner.capabilities()
+            }
+            fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>) {
+                self.inner.dispatch_show_and_move(plan_id, ops);
+            }
+            fn dispatch_hide_and_focus(
+                &self,
+                plan_id: u64,
+                hides: Vec<WindowHideOp>,
+                focus: Option<FocusOp>,
+            ) {
+                self.inner.dispatch_hide_and_focus(plan_id, hides, focus);
+            }
+            fn dispatch_warp_pointer(&self, plan_id: u64, point: Point) {
+                self.inner.dispatch_warp_pointer(plan_id, point);
+            }
+            fn set_active_bindings_async(
+                &self,
+                token: CommandToken,
+                mode: &str,
+                keymap: Arc<aero_platform::CompiledKeymap>,
+            ) {
+                self.inner.set_active_bindings_async(token, mode, keymap);
+            }
+            fn request_full_refresh(&self, epoch: u64) {
+                self.inner.request_full_refresh(epoch);
+            }
+            fn close_window_async(
+                &self,
+                token: CommandToken,
+                handle: PlatformWindowHandle,
+                quit_if_last: bool,
+            ) {
+                self.inner.close_window_async(token, handle, quit_if_last);
+            }
+            fn fetch_window_titles_async(
+                &self,
+                token: CommandToken,
+                handles: Vec<PlatformWindowHandle>,
+            ) {
+                self.inner.fetch_window_titles_async(token, handles);
+            }
+            fn dump_window_debug_info_async(
+                &self,
+                token: CommandToken,
+                handle: PlatformWindowHandle,
+            ) {
+                self.inner.dump_window_debug_info_async(token, handle);
+            }
+            fn query_pointer_position_async(&self, token: CommandToken) {
+                self.inner.query_pointer_position_async(token);
+            }
+            fn adjust_volume_async(
+                &self,
+                token: CommandToken,
+                op: aero_platform::backend::VolumeOp,
+            ) {
+                self.inner.adjust_volume_async(token, op);
+            }
+            fn set_login_item_async(&self, token: CommandToken, enabled: bool) {
+                self.inner.set_login_item_async(token, enabled);
+            }
+            fn set_native_window_state_async(
+                &self,
+                token: CommandToken,
+                handle: PlatformWindowHandle,
+                op: NativeWindowStateOp,
+            ) {
+                self.inner
+                    .set_native_window_state_async(token, handle, op);
+            }
+            fn activate_settings_window(&self, pid: u32, handle: Option<PlatformWindowHandle>) {
+                if let Ok(mut guard) = self.activations.lock() {
+                    guard.push((pid, handle));
+                }
+            }
+            fn restore_all_windows_blocking(
+                &self,
+                entries: &[RecoveryEntry],
+                timeout: std::time::Duration,
+            ) -> RestoreSummary {
+                self.inner.restore_all_windows_blocking(entries, timeout)
+            }
+        }
+
+        let backend = Arc::new(RecordingSettingsBackend {
+            inner: MockPlatformBackend::new(BackendCapabilities::DYNAMIC_HOTKEY_RELOAD),
+            activations: std::sync::Mutex::new(Vec::new()),
+        });
+        let parsed = parse_config_str(
+            "config-version = 2\n",
+            &ParseOptions {
+                active_profile: TargetProfile::LinuxKde,
+                ..ParseOptions::default()
+            },
+        );
+        let coord = Arc::new(PlanCoordinator::new(
+            backend.clone(),
+            Arc::new(FaultWalWriter::new()),
+            crate::PlanCoordinatorConfig::default(),
+        ));
+        let cfg = BrainConfig {
+            profile: TargetProfile::LinuxKde,
+            config: parsed.active_config().clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![test_monitor("one", 0, 1200)],
+            read_only: false,
+            server_version_and_hash: "test".to_owned(),
+            sync_plan_execution: true,
+        };
+        let mut brain = DaemonBrain::new(
+            cfg,
+            backend.clone(),
+            coord,
+            SubscriberHub::new(),
+            SimInstant(0),
+        );
+        let (editor, _requests) = crate::desktop::Editor::capture();
+        let pid_slot = editor.pid_slot();
+        brain.settings_editor = Some(editor);
+
+        let take_calls = || -> Vec<(u32, Option<PlatformWindowHandle>)> {
+            backend
+                .activations
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default()
+        };
+
+        // pid == 0: tray action and IPC activation must NOT call activate_settings_window.
+        brain.push_platform_event(PlatformEvent::TrayAction {
+            action: TrayAction::EditConfig,
+            at: SimInstant(1),
+        });
+        brain.drain_all(SimInstant(1));
+        let req = ClientRequest::new(
+            vec!["internal-open-settings".into()],
+            String::new(),
+            None,
+            None,
+        );
+        brain.submit_ipc_request(1, req, false, SimInstant(2));
+        assert!(
+            take_calls().is_empty(),
+            "must not activate settings window when editor pid == 0"
+        );
+
+        // Non-interactive WindowDiscovered records the handle but does NOT activate.
+        pid_slot.store(4242, Ordering::Release);
+        let settings_info = |handle: PlatformWindowHandle| WindowCreationInfo {
+            handle,
+            pid: 4242,
+            process_start_time: 1,
+            app_id: "org.aerogrid.Settings".to_owned(),
+            app_name: "AeroGrid Settings".to_owned(),
+            title: "AeroGrid Settings".to_owned(),
+            frame: Rect::new(50, 50, 955, 706),
+            is_floating_default: false,
+            is_native_fullscreen: false,
+            is_minimized: false,
+            is_app_hidden: false,
+            is_xwayland: false,
+        };
+        let h1 = PlatformWindowHandle(9001);
+        brain.push_platform_event(PlatformEvent::WindowDiscovered {
+            info: Box::new(settings_info(h1)),
+            at: SimInstant(3),
+        });
+        brain.drain_all(SimInstant(3));
+        assert_eq!(brain.settings_window_handle, Some(h1));
+        assert!(
+            take_calls().is_empty(),
+            "non-interactive WindowDiscovered must not activate settings window"
+        );
+
+        // Interactive WindowCreated activates with (pid, Some(handle)).
+        brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: settings_info(h1),
+            at: SimInstant(4),
+        });
+        brain.drain_all(SimInstant(4));
+        assert_eq!(take_calls(), vec![(4242, Some(h1))]);
+
+        // Tray action and IPC activation pass (pid, settings_window_handle).
+        brain.push_platform_event(PlatformEvent::TrayAction {
+            action: TrayAction::EditConfig,
+            at: SimInstant(5),
+        });
+        brain.drain_all(SimInstant(5));
+        assert_eq!(take_calls(), vec![(4242, Some(h1))]);
+
+        let req2 = ClientRequest::new(
+            vec!["internal-open-settings".into()],
+            String::new(),
+            None,
+            None,
+        );
+        brain.submit_ipc_request(2, req2, false, SimInstant(6));
+        assert_eq!(take_calls(), vec![(4242, Some(h1))]);
+
+        // WindowDestroyed clears settings_window_handle.
+        brain.push_platform_event(PlatformEvent::WindowDestroyed {
+            handle: h1,
+            at: SimInstant(7),
+        });
+        brain.drain_all(SimInstant(7));
+        assert_eq!(brain.settings_window_handle, None);
+
+        // KWinFullRefresh without the handle clears settings_window_handle and does not activate.
+        let h2 = PlatformWindowHandle(9002);
+        brain.push_platform_event(PlatformEvent::WindowCreated {
+            info: settings_info(h2),
+            at: SimInstant(8),
+        });
+        brain.drain_all(SimInstant(8));
+        assert_eq!(brain.settings_window_handle, Some(h2));
+        let _ = take_calls();
+        brain.push_platform_event(PlatformEvent::KWinFullRefresh {
+            monitors: vec![test_monitor("one", 0, 1200)],
+            live_windows: Vec::new(),
+            minimize_ownership_known: true,
+            at: SimInstant(9),
+        });
+        brain.drain_all(SimInstant(9));
+        assert_eq!(brain.settings_window_handle, None);
+        assert!(take_calls().is_empty());
     }
 }

@@ -648,3 +648,50 @@ fn save_separates_warnings_from_errors_and_filters_other_os_profiles() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn save_preserves_preexisting_accepted_hash_when_watcher_wins_race() -> Result<()> {
+    let dir = io(tempfile::tempdir())?;
+    let config_path = dir.path().join(".aerogrid.toml");
+    io(fs::write(&config_path, "config-version = 2\n"))?;
+    let session_dir = dir.path().join("session");
+    io(fs::create_dir(&session_dir))?;
+    let owner_lock = io(File::options()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(session_dir.join("owner")))?;
+    io(owner_lock.try_lock().map_err(std::io::Error::other))?;
+
+    let mut editor = Settings::open(
+        snapshot_for(config_path, TargetProfile::MacOs),
+        Some(session_dir.clone()),
+    )?;
+    editor.doc["start-at-login"] = toml_edit::value(true);
+
+    // Pre-populate `accepted` with the hash of the about-to-be-saved config, simulating
+    // `auto-reload-config` reloading and confirming the revision before `save()` finishes.
+    let preview_path = dir.path().join("preview.toml");
+    io(fs::write(&preview_path, editor.doc.to_string()))?;
+    let expected_hash = aero_daemon::load_config_source_blocking(Some(&preview_path))?.content_hash;
+    io(fs::write(session_dir.join("accepted"), expected_hash))?;
+
+    editor.save(false)?;
+    assert_eq!(
+        io(fs::read(session_dir.join("accepted")))?,
+        expected_hash,
+        "save() must not delete `accepted` already written by a concurrent reload"
+    );
+    assert!(editor.pending.is_some());
+
+    let ctx = super::egui::Context::default();
+    editor.poll = Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .ok_or("clock underflow")?;
+    editor.poll_session(&ctx);
+    assert!(editor.pending.is_none());
+    assert_eq!(editor.message, "Saved & reloaded");
+    assert!(editor.error.is_none(), "{:?}", editor.error);
+    Ok(())
+}

@@ -339,6 +339,10 @@ pub enum DaemonToGnomeBridge {
     RequestFullRefresh {
         epoch: u64,
     },
+    ActivateWindow {
+        window_id: Option<u64>,
+        pid: u32,
+    },
     RestoreAll {
         token: u64,
     },
@@ -692,6 +696,10 @@ pub enum KWinCommand {
     RequestFullRefresh {
         epoch: u64,
     },
+    ActivateWindow {
+        internal_id: Option<String>,
+        pid: u32,
+    },
     RestoreAll {
         token: u64,
     },
@@ -828,5 +836,43 @@ mod tests {
         };
         let warp_encoded = serde_json::to_string(&msg).expect("serialize");
         assert!(warp_encoded.contains("\"type\":\"WarpPointer\""));
+    }
+
+    #[test]
+    fn activate_window_commands_roundtrip_for_kwin_and_gnome() {
+        for kwin_cmd in [
+            KWinCommand::ActivateWindow {
+                internal_id: Some("{1234-5678}".to_owned()),
+                pid: 4242,
+            },
+            KWinCommand::ActivateWindow {
+                internal_id: None,
+                pid: 99,
+            },
+        ] {
+            let encoded = serde_json::to_string(&kwin_cmd).expect("serialize kwin ActivateWindow");
+            assert!(encoded.contains("\"type\":\"ActivateWindow\""));
+            let decoded: KWinCommand =
+                serde_json::from_str(&encoded).expect("deserialize kwin ActivateWindow");
+            assert_eq!(decoded, kwin_cmd);
+        }
+
+        for gnome_cmd in [
+            DaemonToGnomeBridge::ActivateWindow {
+                window_id: Some(77),
+                pid: 4242,
+            },
+            DaemonToGnomeBridge::ActivateWindow {
+                window_id: None,
+                pid: 99,
+            },
+        ] {
+            let encoded =
+                serde_json::to_string(&gnome_cmd).expect("serialize gnome ActivateWindow");
+            assert!(encoded.contains("\"type\":\"ActivateWindow\""));
+            let decoded: DaemonToGnomeBridge =
+                serde_json::from_str(&encoded).expect("deserialize gnome ActivateWindow");
+            assert_eq!(decoded, gnome_cmd);
+        }
     }
 }

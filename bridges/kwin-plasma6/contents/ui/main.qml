@@ -1838,6 +1838,53 @@ Item {
                 root.sendFullSnapshot();
                 break;
             }
+            case "ActivateWindow": {
+                const pid = Number(cmd.pid);
+                if (!pid || pid <= 0) {
+                    break;
+                }
+                const script = root.lifetime;
+                let win = cmd.internal_id ? root.trackedWindows[cmd.internal_id] : null;
+                if (!win || win.deleted || Number(win.pid) !== pid) {
+                    win = null;
+                    const list = typeof KWin.Workspace.windowList === "function"
+                        ? KWin.Workspace.windowList()
+                        : (KWin.Workspace.windows || []);
+                    for (let i = 0; i < list.length; i++) {
+                        const w = list[i];
+                        if (w && !w.deleted && Number(w.pid) === pid
+                                && !w.internalWindow && !w.popupWindow
+                                && !w.dock && !w.desktopWindow) {
+                            win = w;
+                            if (w.normalWindow) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (win && !win.deleted) {
+                    root.focusFence++;
+                    const fence = root.focusFence;
+                    try {
+                        if (win.minimized) {
+                            win.minimized = false;
+                        }
+                        const cur = KWin.Workspace.currentDesktop;
+                        if (cur && !win.onAllDesktops) {
+                            win.desktops = [cur];
+                        }
+                        KWin.Workspace.activeWindow = win;
+                        Qt.callLater(function() {
+                            if (script.live && fence === root.focusFence && !win.deleted && !win.minimized) {
+                                KWin.Workspace.activeWindow = win;
+                            }
+                        });
+                    } catch (err) {
+                        console.warn("AeroGrid ActivateWindow failed:", err);
+                    }
+                }
+                break;
+            }
             case "RestoreAll": {
                 const sameSession = root.recoveryFence();
                 root.wmActive = false;

@@ -19,7 +19,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use aero_platform::backend::TrayApp;
+use aero_platform::backend::{TRAY_WARNING_MAX_CHARS, TrayApp, truncate_tray_label};
 use aero_platform::{TrayAction, TrayMenuState};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -395,11 +395,13 @@ impl TrayMenuTarget {
             any_warning = true;
         }
         if let Some(ref wal) = state.wal_warning {
-            Self::add_disabled_label(mtm, menu, &format!("WAL warning: {wal}"));
+            let label = truncate_tray_label(&format!("WAL warning: {wal}"), TRAY_WARNING_MAX_CHARS);
+            Self::add_disabled_label(mtm, menu, &label);
             any_warning = true;
         }
         if let Some(ref login_warn) = state.login_item_warning {
-            Self::add_disabled_label(mtm, menu, login_warn);
+            let label = truncate_tray_label(login_warn, TRAY_WARNING_MAX_CHARS);
+            Self::add_disabled_label(mtm, menu, &label);
             any_warning = true;
         }
         if any_warning {

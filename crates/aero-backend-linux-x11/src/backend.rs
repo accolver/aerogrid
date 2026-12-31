@@ -156,6 +156,9 @@ enum X11Command {
     },
     UpdateRuntimeConfig(RuntimeBackendConfig),
     SyncEwmhDesktops(WorkspaceDesktopSnapshot),
+    ActivateSettingsWindow {
+        pid: u32,
+    },
     RestoreAndShutdown {
         entries: Vec<RecoveryEntry>,
         reply_tx: mpsc::SyncSender<RestoreSummary>,
@@ -437,6 +440,7 @@ impl X11Backend {
             wake_rx,
             stopped: Arc::clone(&stopped),
             settings_pid: Arc::clone(&settings_pid),
+            settings_window: None,
             teardown_summary: Arc::clone(&teardown_summary),
             done_tx,
             event_sink,
@@ -611,6 +615,19 @@ fn is_settings_window(slot: &OnceLock<Arc<AtomicU32>>, pid: u32) -> bool {
             .is_some_and(|editor| editor.load(Ordering::Acquire) == pid)
 }
 
+fn is_normal_settings_x11_window(info: &InspectedX11Window) -> bool {
+    if info.snapshot.override_redirect || info.snapshot.input_only {
+        return false;
+    }
+    !info.snapshot.window_types.iter().any(|wt| {
+        wt.is_ignored_overlay()
+            || matches!(
+                wt,
+                X11WindowType::Utility | X11WindowType::Splash | X11WindowType::Toolbar
+            )
+    })
+}
+
 #[test]
 fn settings_exclusion_follows_editor_launch_and_exit() {
     let slot = OnceLock::new();
@@ -768,6 +785,13 @@ impl PlatformBackend for X11Backend {
 
     fn sync_ewmh_desktops(&self, snapshot: WorkspaceDesktopSnapshot) {
         self.enqueue(X11Command::SyncEwmhDesktops(snapshot));
+    }
+
+    fn activate_settings_window(&self, pid: u32, _handle: Option<PlatformWindowHandle>) {
+        if pid == 0 {
+            return;
+        }
+        self.enqueue(X11Command::ActivateSettingsWindow { pid });
     }
 
     fn restore_all_windows_blocking(
@@ -1188,6 +1212,7 @@ struct X11Worker {
     wake_rx: std::os::unix::net::UnixStream,
     stopped: Arc<AtomicBool>,
     settings_pid: Arc<OnceLock<Arc<AtomicU32>>>,
+    settings_window: Option<(Window, u32)>,
     teardown_summary: Arc<Mutex<Option<RestoreSummary>>>,
     done_tx: mpsc::SyncSender<()>,
     event_sink: EventSink,
@@ -1540,34 +1565,13 @@ impl X11Worker {
                 self.handle_set_native_window_state(token, handle, op, lifetime);
             }
             X11Command::UpdateRuntimeConfig(cfg) => {
-                let changed = self.use_physical_preset != cfg.use_physical_preset;
-                self.use_physical_preset = cfg.use_physical_preset;
-                self.wm_active = cfg.wm_active;
-                if !self.wm_active && self.active_drag.is_some() {
-                    self.cancel_active_drag(true, false);
-                }
-                // Re-apply active grabs ONLY if `use_physical_preset` changed, bindings are active,
-                // and no `SetActiveBindings` is already queued right behind us (`H4`).
-                if changed
-                    && !self.active_keymap.bindings.is_empty()
-                    && !self.has_queued_set_active_bindings()
-                {
-                    self.held_keys.clear();
-                    let (grabs, warnings) = ActiveX11Grabs::apply(
-                        self.conn.as_ref(),
-                        self.screen.root,
-                        &self.live_keymap,
-                        self.active_keymap.as_ref(),
-                        self.use_physical_preset,
-                    );
-                    self.grabs = grabs;
-                    for warning in &warnings {
-                        eprintln!("WARN: X11 hotkey grab warning after config update: {warning}");
-                    }
-                }
+                self.handle_update_runtime_config(cfg);
             }
             X11Command::SyncEwmhDesktops(snapshot) => {
                 self.handle_sync_ewmh_desktops(&snapshot);
+            }
+            X11Command::ActivateSettingsWindow { pid } => {
+                self.handle_activate_settings_window(pid);
             }
             X11Command::RestoreAndShutdown { entries, reply_tx } => {
                 let summary = self.restore_hidden_and_teardown(&entries, false);
@@ -1580,6 +1584,34 @@ impl X11Worker {
             }
         }
         false
+    }
+
+    fn handle_update_runtime_config(&mut self, cfg: RuntimeBackendConfig) {
+        let changed = self.use_physical_preset != cfg.use_physical_preset;
+        self.use_physical_preset = cfg.use_physical_preset;
+        self.wm_active = cfg.wm_active;
+        if !self.wm_active && self.active_drag.is_some() {
+            self.cancel_active_drag(true, false);
+        }
+        // Re-apply active grabs ONLY if `use_physical_preset` changed, bindings are active,
+        // and no `SetActiveBindings` is already queued right behind us (`H4`).
+        if changed
+            && !self.active_keymap.bindings.is_empty()
+            && !self.has_queued_set_active_bindings()
+        {
+            self.held_keys.clear();
+            let (grabs, warnings) = ActiveX11Grabs::apply(
+                self.conn.as_ref(),
+                self.screen.root,
+                &self.live_keymap,
+                self.active_keymap.as_ref(),
+                self.use_physical_preset,
+            );
+            self.grabs = grabs;
+            for warning in &warnings {
+                eprintln!("WARN: X11 hotkey grab warning after config update: {warning}");
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2007,6 +2039,78 @@ impl X11Worker {
             self.focused_win = None;
             Some(applied.result)
         }
+    }
+
+    fn handle_activate_settings_window(&mut self, pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        if let Some((win, tracked_pid)) = self.settings_window
+            && tracked_pid == pid
+            && self.activate_settings_x11_window(win)
+        {
+            return;
+        }
+        let Some(tree) = self
+            .conn
+            .query_tree(self.screen.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return;
+        };
+        for win in tree.children.into_iter().rev() {
+            if win == self.ownership.wm_check_win || self.tracked.contains_key(&win) {
+                continue;
+            }
+            if let Ok(info) = inspect_window(self.conn.as_ref(), &self.screen, &self.atoms, win)
+                && info.pid == pid
+                && is_normal_settings_x11_window(&info)
+                && (info.map_state != MapState::UNMAPPED
+                    || info.wm_state_code == Some(WM_STATE_ICONIC))
+            {
+                self.settings_window = Some((win, pid));
+                self.activate_settings_x11_window(win);
+                return;
+            }
+        }
+    }
+
+    fn activate_settings_x11_window(&mut self, win: Window) -> bool {
+        let Ok(info) = inspect_window(self.conn.as_ref(), &self.screen, &self.atoms, win) else {
+            if self.settings_window.is_some_and(|(w, _)| w == win) {
+                self.settings_window = None;
+            }
+            return false;
+        };
+        let ts = self.fetch_live_timestamp();
+        let _ = self.conn.map_window(win);
+        set_wm_state(self.conn.as_ref(), &self.atoms, win, WM_STATE_NORMAL);
+        set_net_wm_state_hidden(self.conn.as_ref(), &self.atoms, win, false);
+        if let Some(prev) = self.focused_win.take()
+            && self.tracked.contains_key(&prev)
+        {
+            grab_click_to_focus(self.conn.as_ref(), prev);
+        }
+        self.clear_pending_globally_active(None);
+        let _ = self.conn.configure_window(
+            win,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        );
+        let applied = apply_icccm_focus(
+            self.conn.as_ref(),
+            self.screen.root,
+            &self.atoms,
+            self.ownership.wm_check_win,
+            Some((win, info.classification.focus_model)),
+            ts,
+            false,
+        );
+        if let Some(seq) = applied.request_seq {
+            self.last_focus_set_seq = self.last_focus_set_seq.max(seq);
+        }
+        let _ = self.conn.flush();
+        true
     }
 
     fn handle_warp_pointer(&mut self, point: Point) {
@@ -3272,6 +3376,26 @@ impl X11Worker {
         false
     }
 
+    fn handle_settings_map_request(
+        &mut self,
+        win: Window,
+        info: &InspectedX11Window,
+        guard: WindowGrab<'_>,
+    ) {
+        let track_settings = is_normal_settings_x11_window(info);
+        if track_settings {
+            self.settings_window = Some((win, info.pid));
+        }
+        let _ = self.conn.map_window(win);
+        drop(guard);
+        if track_settings {
+            self.activate_settings_x11_window(win);
+        }
+        if info.strut.is_some() {
+            self.refresh_monitors_and_emit(self.topology_epoch);
+        }
+    }
+
     fn handle_map_request(&mut self, win: Window) {
         self.deferred_maps.remove(&win);
         if win == self.ownership.wm_check_win {
@@ -3339,9 +3463,11 @@ impl X11Worker {
             }
         }
         // Leave Settings untracked so its ConfigureRequests pass through.
-        if is_settings_window(&self.settings_pid, info.pid)
-            || !is_managed_decision(info.classification.base_decision)
-        {
+        if is_settings_window(&self.settings_pid, info.pid) {
+            self.handle_settings_map_request(win, &info, guard);
+            return;
+        }
+        if !is_managed_decision(info.classification.base_decision) {
             let _ = self.conn.map_window(win);
             drop(guard);
             if info.strut.is_some() {
@@ -3502,6 +3628,9 @@ impl X11Worker {
     }
 
     fn handle_destroy_notify(&mut self, win: Window) {
+        if self.settings_window.is_some_and(|(w, _)| w == win) {
+            self.settings_window = None;
+        }
         if self.active_drag.as_ref().is_some_and(|d| d.window == win) {
             self.cancel_active_drag(false, false);
         }

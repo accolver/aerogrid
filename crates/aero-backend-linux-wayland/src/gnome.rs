@@ -974,6 +974,16 @@ impl PlatformBackend for GnomeBackend {
         }
     }
 
+    fn activate_settings_window(&self, pid: u32, handle: Option<PlatformWindowHandle>) {
+        if pid == 0 {
+            return;
+        }
+        let _ = self.send_to_bridge(DaemonToGnomeBridge::ActivateWindow {
+            window_id: handle.map(|h| h.0),
+            pid,
+        });
+    }
+
     fn restore_all_windows_blocking(
         &self,
         entries: &[RecoveryEntry],

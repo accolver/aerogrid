@@ -59,6 +59,22 @@ const DISCONNECT_RESTORE_MS = 3000;
 const MAX_WAITING_FRAMES = 256;
 const FIRST_FRAME_FALLBACK_MS = 250;
 const MODAL_ESCAPE_FAILSAFE_MS = 500;
+const TRAY_WARNING_MAX_CHARS = 56;
+
+function truncateTrayLabel(text, maxChars = TRAY_WARNING_MAX_CHARS) {
+    const cleaned = String(text ?? '').replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim();
+    const chars = Array.from(cleaned);
+    if (chars.length <= maxChars) {
+        return cleaned;
+    }
+    if (maxChars <= 0) {
+        return '';
+    }
+    if (maxChars === 1) {
+        return '…';
+    }
+    return `${chars.slice(0, maxChars - 1).join('').trimEnd()}…`;
+}
 
 export default class AeroGridGnomeBridge extends Extension {
     enable() {
@@ -417,13 +433,19 @@ export default class AeroGridGnomeBridge extends Extension {
 
         this._indicator.menu.removeAll();
         if (state.wal_warning) {
-            const walWarn = new PopupMenu.PopupMenuItem(`WAL Warning: ${state.wal_warning}`);
+            const walWarn = new PopupMenu.PopupMenuItem(
+                truncateTrayLabel(`WAL Warning: ${state.wal_warning}`)
+            );
             walWarn.setSensitive(false);
             this._indicator.menu.addMenuItem(walWarn);
         }
         if (state.login_item_warning) {
+            const detail = String(state.login_item_warning).replace(
+                /^start-at-login warning:\s*/i,
+                ''
+            );
             const loginWarn = new PopupMenu.PopupMenuItem(
-                `Autostart Warning: ${state.login_item_warning}`
+                truncateTrayLabel(`Autostart Warning: ${detail}`)
             );
             loginWarn.setSensitive(false);
             this._indicator.menu.addMenuItem(loginWarn);
@@ -1283,6 +1305,9 @@ export default class AeroGridGnomeBridge extends Extension {
                 this._send(this._snapshot(false));
                 break;
             }
+            case 'ActivateWindow':
+                this._cmdActivateWindow(msg);
+                break;
             case 'RestoreAll': {
                 const summary = this._recoverAllHiddenSync();
                 this._send({ type: 'RestoreSummary', token: msg.token, ...summary });
@@ -1388,6 +1413,51 @@ export default class AeroGridGnomeBridge extends Extension {
                 focus_gen: focus.focus_gen,
                 window_id: focus.window_id,
             });
+        }
+    }
+
+    _cmdActivateWindow(msg) {
+        const pid = Number(msg.pid);
+        if (!Number.isSafeInteger(pid) || pid <= 0) {
+            return;
+        }
+        let win =
+            msg.window_id !== null && msg.window_id !== undefined
+                ? this._trackedWindows.get(Number(msg.window_id))?.win || null
+                : null;
+        if (win && win.get_pid() !== pid) {
+            win = null;
+        }
+        if (!win) {
+            for (const actor of global.get_window_actors()) {
+                const w = actor.get_meta_window?.();
+                if (
+                    w &&
+                    w.get_pid() === pid &&
+                    !w.is_override_redirect() &&
+                    w.get_window_type() === Meta.WindowType.NORMAL
+                ) {
+                    win = w;
+                    break;
+                }
+            }
+        }
+        if (!win) {
+            return;
+        }
+        try {
+            if (!win.is_on_all_workspaces?.()) {
+                const activeWs = global.workspace_manager.get_active_workspace();
+                if (activeWs) {
+                    win.change_workspace(activeWs);
+                }
+            }
+            if (win.minimized) {
+                win.unminimize();
+            }
+            Main.activateWindow(win);
+        } catch (err) {
+            console.warn(`AeroGrid ActivateWindow failed for pid ${pid}: ${err.message}`);
         }
     }
 

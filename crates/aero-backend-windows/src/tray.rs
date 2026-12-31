@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use aero_platform::backend::TrayApp;
+use aero_platform::backend::{TRAY_WARNING_MAX_CHARS, TrayApp, truncate_tray_label};
 use aero_platform::{TrayAction, TrayMenuState};
 
 /// Width and height (in pixels) of the rendered BGRA32 workspace tray icon badge.
@@ -398,8 +398,10 @@ pub fn build_tray_menu_model(state: &TrayMenuState) -> TrayMenuModel {
     // 2. Active health warnings (disabled informational rows).
     let mut any_warning = false;
     if let Some(warn) = state.wal_warning.as_deref() {
+        let truncated =
+            truncate_tray_label(&format!("WAL warning: {warn}"), TRAY_WARNING_MAX_CHARS);
         items.push(TrayMenuItem::Item {
-            label: escape_win32_menu_label(&format!("WAL warning: {warn}")),
+            label: escape_win32_menu_label(&truncated),
             enabled: false,
             checked: false,
             action: None,
@@ -407,8 +409,9 @@ pub fn build_tray_menu_model(state: &TrayMenuState) -> TrayMenuModel {
         any_warning = true;
     }
     if let Some(warn) = state.login_item_warning.as_deref() {
+        let truncated = truncate_tray_label(warn, TRAY_WARNING_MAX_CHARS);
         items.push(TrayMenuItem::Item {
-            label: escape_win32_menu_label(warn),
+            label: escape_win32_menu_label(&truncated),
             enabled: false,
             checked: false,
             action: None,
@@ -1225,5 +1228,59 @@ mod tests {
         // SAFETY: `hicon` was created by `create_hicon_from_bgra32` above and is destroyed once here.
         let destroyed = unsafe { DestroyIcon(hicon) };
         assert_ne!(destroyed, 0, "DestroyIcon should succeed");
+    }
+
+    #[test]
+    fn warning_labels_truncate_before_win32_ampersand_escaping() {
+        let mut short_state = sample_state();
+        short_state.wal_warning = Some("disk & IO slow".to_owned());
+        let short_model = build_tray_menu_model(&short_state);
+        assert!(short_model.items.iter().any(|item| matches!(
+            item,
+            TrayMenuItem::Item { label, enabled: false, action: None, .. }
+                if label == "WAL warning: disk && IO slow"
+        )));
+
+        let long_raw = format!("R&D_sync\r\nfailed & {}", "token & detail ".repeat(15));
+        assert!(long_raw.chars().count() >= 180);
+
+        let mut long_state = sample_state();
+        long_state.wal_warning = Some(long_raw.clone());
+        long_state.login_item_warning = Some(long_raw.clone());
+        let long_model = build_tray_menu_model(&long_state);
+
+        let expected_wal = escape_win32_menu_label(&truncate_tray_label(
+            &format!("WAL warning: {long_raw}"),
+            TRAY_WARNING_MAX_CHARS,
+        ));
+        let expected_login =
+            escape_win32_menu_label(&truncate_tray_label(&long_raw, TRAY_WARNING_MAX_CHARS));
+
+        let warning_labels: Vec<&str> = long_model
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                TrayMenuItem::Item {
+                    label,
+                    enabled: false,
+                    action: None,
+                    ..
+                } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            warning_labels,
+            vec![expected_wal.as_str(), expected_login.as_str()]
+        );
+        for label in warning_labels {
+            assert!(!label.contains('\r') && !label.contains('\n'));
+            assert!(label.ends_with('…'));
+            // Every `&` must be escaped as `&&` (truncation never splits an escaped pair).
+            assert!(label.contains("&&"));
+            assert!(!label.replace("&&", "").contains('&'));
+            assert!(label.replace("&&", "&").chars().count() <= TRAY_WARNING_MAX_CHARS);
+        }
     }
 }
