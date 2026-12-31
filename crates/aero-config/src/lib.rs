@@ -209,6 +209,35 @@ cmd-h = []
     }
 
     #[test]
+    fn default_gap_bindings_adjust_inner_gaps_by_ten_across_all_profiles() {
+        use aero_cli_args::{
+            GapsTargetArg,
+            ResizeUnitsArg::{Add, Subtract},
+        };
+
+        let config = default_config(&mac_opts());
+        assert!(config.errors.is_empty(), "{:?}", config.errors);
+        for profile in TargetProfile::ALL {
+            let main = &config.profiles[&profile].modes["main"];
+            for (key, units) in [
+                ("alt-ctrl-shift-minus", Subtract(10)),
+                ("alt-ctrl-shift-equal", Add(10)),
+            ] {
+                let shell = &main.bindings[key].commands;
+                assert_eq!(
+                    shell,
+                    &Shell::Cmd(CmdArgs::Gaps {
+                        target: GapsTargetArg::Inner,
+                        units,
+                    }),
+                    "{profile:?} {key}"
+                );
+                assert!(keymap::is_relative_resize(shell));
+            }
+        }
+    }
+
+    #[test]
     fn empty_config_parses_as_v1_with_deprecation_warning_and_empty_modes() {
         let res = parse_config_str("", &mac_opts());
         assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
