@@ -209,7 +209,7 @@ cmd-h = []
     }
 
     #[test]
-    fn default_gap_bindings_adjust_inner_gaps_by_ten_across_all_profiles() {
+    fn default_gap_bindings_adjust_inner_gaps_by_five_across_all_profiles() {
         use aero_cli_args::{
             GapsTargetArg,
             ResizeUnitsArg::{Add, Subtract},
@@ -220,8 +220,8 @@ cmd-h = []
         for profile in TargetProfile::ALL {
             let main = &config.profiles[&profile].modes["main"];
             for (key, units) in [
-                ("alt-ctrl-shift-minus", Subtract(10)),
-                ("alt-ctrl-shift-equal", Add(10)),
+                ("alt-ctrl-shift-minus", Subtract(5)),
+                ("alt-ctrl-shift-equal", Add(5)),
             ] {
                 let shell = &main.bindings[key].commands;
                 assert_eq!(
