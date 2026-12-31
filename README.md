@@ -98,7 +98,9 @@ With no daemon running, the offline editor saves to disk.
 - **Layout & gaps** separates where new windows join a workspace from the
   starting layout for new workspaces, and configures unified Inner and Outer gaps.
 - Select a running app in a workspace’s tray menu to open **App rules** with
-  that app highlighted for **Start floating** and **Open on**. These can be
+  that app highlighted for **Start floating** and **Open on**. Simple
+  `if.app-id`-only `[[on-window-detected]]` rules appear here automatically;
+  App rules override them and replace or remove them on edit. These can be
   combined and apply to future eligible windows, before custom window-detection
   callbacks. Launching a routed app switches to its destination; additional
   windows do not trigger that switch. Use **Edit TOML** for custom callbacks.

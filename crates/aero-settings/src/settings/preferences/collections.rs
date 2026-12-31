@@ -7,7 +7,7 @@ use aero_daemon::desktop::MonitorSnap;
 use eframe::egui;
 use toml_edit::{Array, DocumentMut, Item, Value};
 
-use super::super::shortcuts::workspace_shortcut;
+use super::super::{rules::callback_workspaces, shortcuts::workspace_shortcut};
 use super::{
     Field, Preferences, TargetProfile, description, design, effective, get, help, layers, path,
     put, remove,
@@ -172,6 +172,11 @@ fn destinations(doc: &DocumentMut, scope: &[&str]) -> Vec<String> {
             }
         }
     }
+    if let Some(callbacks) = effective(doc, scope, "on-window-detected") {
+        for id in callback_workspaces(callbacks) {
+            add(&id);
+        }
+    }
     for key in [ASSIGNMENTS, LABELS] {
         for id in entries(doc, scope, key).keys() {
             add(id);
@@ -210,6 +215,27 @@ fn label_overrides_are_literal_and_do_not_rename_workspaces() -> Result<(), toml
     assert_eq!(entries(&doc, scope, LABELS)["M.1"].as_str(), Some(""));
     assert_eq!(entries(&doc, &[], LABELS)["M.1"].as_str(), Some("Music"));
     assert_eq!(destinations(&doc, scope), ["M.1"]);
+    Ok(())
+}
+
+#[test]
+fn destinations_include_simple_on_window_detected_workspaces_and_respect_masks()
+-> Result<(), toml_edit::TomlError> {
+    let doc: DocumentMut = r"config-version = 2
+[[on-window-detected]]
+if.app-id = 'com.spotify.client'
+run = 'move-node-to-workspace M'
+
+[[on-window-detected]]
+if.app-id = 'com.todoist.mac.Todoist'
+run = ['layout floating', 'move-node-to-workspace T']
+
+[os.windows]
+on-window-detected = []
+"
+    .parse()?;
+    assert_eq!(destinations(&doc, &["os", "macos"]), ["M", "T"]);
+    assert_eq!(destinations(&doc, &["os", "windows"]), Vec::<String>::new());
     Ok(())
 }
 

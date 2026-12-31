@@ -20,7 +20,7 @@ pub use schema::{
     ParseConfigResult, ParseOptions, PerMonitorValue, SourceSpan, SynthesizedConfig, TargetOs,
     TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
     WindowsHideStrategy, WindowsHotkeyBackend, compile_case_insensitive_regex,
-    resolve_monitor_description,
+    resolve_monitor_description, simple_app_launch_shell,
 };
 
 /// Embedded `AeroGrid` `default-config.toml` (`config-version = 2`).
@@ -1186,5 +1186,226 @@ esc = 'mode main'
             &mac_opts(),
         );
         assert_eq!(bad.errors.len(), 1);
+    }
+
+    #[test]
+    fn simple_app_launch_shell_accepts_simple_and_rejects_compound_or_flagged() {
+        let parse_run = |raw: &str| {
+            let res = parse_config_str(
+                &format!(
+                    "config-version = 2\n[[on-window-detected]]\nif.app-id = 'com.example.App'\nrun = {raw}\n"
+                ),
+                &mac_opts(),
+            );
+            assert!(res.errors.is_empty(), "errors for {raw}: {:?}", res.errors);
+            res.active_config().on_window_detected[0].run.clone()
+        };
+
+        let ws = |name: &str| {
+            LogicalWorkspaceName::parse(name).unwrap_or_else(|e| panic!("workspace {name}: {e}"))
+        };
+
+        // Accepted: single layout floating, single move-node-to-workspace, and Seq combining both.
+        assert_eq!(
+            simple_app_launch_shell(&parse_run("'layout floating'")),
+            Some(AppLaunchRule {
+                floating: true,
+                workspace: None,
+            })
+        );
+        assert_eq!(
+            simple_app_launch_shell(&parse_run("'move-node-to-workspace 2'")),
+            Some(AppLaunchRule {
+                floating: false,
+                workspace: Some(ws("2")),
+            })
+        );
+        assert_eq!(
+            simple_app_launch_shell(&parse_run(
+                "['layout floating', 'move-node-to-workspace S']"
+            )),
+            Some(AppLaunchRule {
+                floating: true,
+                workspace: Some(ws("S")),
+            })
+        );
+
+        // Rejected: empty shell.
+        assert_eq!(simple_app_launch_shell(&Shell::Empty), None);
+
+        // Rejected: compound Pipe / And / Or shells.
+        let float_cmd = parse_run("'layout floating'");
+        let move_cmd = parse_run("'move-node-to-workspace 2'");
+        assert_eq!(
+            simple_app_launch_shell(&Shell::Pipe(vec![float_cmd.clone(), move_cmd.clone()])),
+            None
+        );
+        assert_eq!(
+            simple_app_launch_shell(&Shell::And(vec![float_cmd.clone(), move_cmd.clone()])),
+            None
+        );
+        assert_eq!(
+            simple_app_launch_shell(&Shell::Or(vec![float_cmd, move_cmd])),
+            None
+        );
+
+        // Rejected: flags on move-node-to-workspace or layout.
+        for rejected in [
+            "'move-node-to-workspace --focus-follows-window 2'",
+            "'move-node-to-workspace --fail-if-noop 2'",
+            "'layout floating --for-next-detected-window'",
+            "'layout floating --fail-if-noop'",
+            "'layout tiling'",
+            "'layout floating tiling'",
+            "'layout floating && move-node-to-workspace 2'",
+            "'layout floating || move-node-to-workspace 2'",
+            "'layout floating | move-node-to-workspace 2'",
+        ] {
+            assert_eq!(
+                simple_app_launch_shell(&parse_run(rejected)),
+                None,
+                "expected {rejected} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn simple_app_launch_rule_checks_matchers_os_filter_and_app_id() {
+        let ws = |name: &str| {
+            LogicalWorkspaceName::parse(name).unwrap_or_else(|e| panic!("workspace {name}: {e}"))
+        };
+        let parsed = parse_config_str(
+            r"
+config-version = 2
+
+[[on-window-detected]]
+if.app-id = 'com.todoist.mac.Todoist'
+run = ['layout floating', 'move-node-to-workspace 2']
+
+[[on-window-detected]]
+if.app-id = 'com.todoist.mac.Todoist'
+if.window-title-regex-substring = 'Quick Add'
+run = 'move-node-to-workspace Q'
+
+[[on-window-detected]]
+if.app-id = 'com.todoist.mac.Todoist'
+os = ['macos']
+run = 'layout floating'
+
+[[on-window-detected]]
+if = 'true'
+run = 'move-node-to-workspace 5'
+",
+            &mac_opts(),
+        );
+        assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+        let cbs = &parsed.active_config().on_window_detected;
+        assert_eq!(cbs.len(), 4);
+
+        // 0: simple if.app-id-only rule accepted.
+        assert_eq!(
+            cbs[0].simple_app_launch_rule(),
+            Some((
+                "com.todoist.mac.Todoist",
+                AppLaunchRule {
+                    floating: true,
+                    workspace: Some(ws("2")),
+                }
+            ))
+        );
+        // 1: title regex rejected.
+        assert_eq!(cbs[1].simple_app_launch_rule(), None);
+        // 2: non-empty os_filter rejected.
+        assert_eq!(cbs[2].simple_app_launch_rule(), None);
+        // 3: modern command matcher rejected.
+        assert_eq!(cbs[3].simple_app_launch_rule(), None);
+
+        // Blank and control-character app_ids are rejected.
+        for bad_id in ["", "   ", "com.example\nApp", "com.example\tApp"] {
+            let cb = WindowDetectedCallback {
+                matcher: WindowDetectedMatcher::Legacy(LegacyWindowMatcher {
+                    app_id: Some(bad_id.to_owned()),
+                    workspace: None,
+                    app_name_regex_substring: None,
+                    window_title_regex_substring: None,
+                    during_aerospace_startup: None,
+                }),
+                check_further_callbacks: false,
+                run: cbs[0].run.clone(),
+                os_filter: Vec::new(),
+            };
+            assert_eq!(
+                cb.simple_app_launch_rule(),
+                None,
+                "expected app_id {bad_id:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_app_launch_rule_prefers_app_launch_and_respects_callback_barriers() {
+        let ws = |name: &str| {
+            LogicalWorkspaceName::parse(name).unwrap_or_else(|e| panic!("workspace {name}: {e}"))
+        };
+        let parsed = parse_config_str(
+            r"
+config-version = 2
+
+[app-launch.'com.override.App']
+floating = true
+workspace = '2'
+
+[[on-window-detected]]
+if.app-id = 'com.override.App'
+run = 'move-node-to-workspace S'
+
+[[on-window-detected]]
+if.app-id = 'com.combined.App'
+check-further-callbacks = true
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-id = 'com.combined.App'
+run = 'move-node-to-workspace C'
+
+[[on-window-detected]]
+if.app-id = 'com.combined.App'
+run = 'move-node-to-workspace IGNORED'
+
+[[on-window-detected]]
+if = 'true'
+run = 'move-node-to-workspace 9'
+
+[[on-window-detected]]
+if.app-id = 'com.blocked.App'
+run = 'layout floating'
+",
+            &mac_opts(),
+        );
+        assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+        let cfg = parsed.active_config();
+
+        // Explicit [app-launch] wins over simple [[on-window-detected]].
+        assert_eq!(
+            cfg.effective_app_launch_rule("com.override.App"),
+            Some(AppLaunchRule {
+                floating: true,
+                workspace: Some(ws("2")),
+            })
+        );
+
+        // Unmigrated simple callbacks combine when check-further-callbacks = true
+        // and stop when check-further-callbacks = false.
+        assert_eq!(
+            cfg.effective_app_launch_rule("com.combined.App"),
+            Some(AppLaunchRule {
+                floating: true,
+                workspace: Some(ws("C")),
+            })
+        );
+
+        // Preceding catch-all callback with check-further-callbacks = false acts as a barrier.
+        assert_eq!(cfg.effective_app_launch_rule("com.blocked.App"), None);
+        assert_eq!(cfg.effective_app_launch_rule("com.unknown.App"), None);
     }
 }

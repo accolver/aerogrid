@@ -5,7 +5,8 @@ use eframe::egui;
 use toml_edit::DocumentMut;
 
 use super::{Snapshot, design, shortcuts::workspace_shortcut};
-use config::{Rule, active_scope, effective, ids, label, write};
+pub(super) use config::callback_workspaces;
+use config::{Rule, active_scope, custom_callbacks_toml, effective, ids, label, write};
 
 pub(super) fn count(doc: &DocumentMut) -> usize {
     ids(doc).len()
@@ -448,19 +449,19 @@ impl View<'_> {
             ui.set_width(ui.available_width());
             let mut found = false;
             for scope in config::SCOPES {
-                if let Some(callbacks) = config::at(self.doc, scope).and_then(|t| t.get("on-window-detected")) {
+                if let Some(callbacks) = custom_callbacks_toml(self.doc, scope) {
                     found = true;
                     ui.push_id(scope, |ui| {
                         ui.collapsing("Window detection rules", |ui| {
-                            ui.label("These run after launch rules. Edit them in your configuration file.");
-                            ui.monospace(callbacks.to_string());
+                            ui.label("App rules override simple app-ID callbacks and replace them on edit. Custom rules below run after launch rules; edit them in your configuration file.");
+                            ui.monospace(callbacks);
                         });
                     });
                 }
             }
             if !found {
                 ui.collapsing("Window detection rules", |ui| {
-                    ui.label("Add on-window-detected callbacks in your configuration file to match specific windows. They run after launch rules.");
+                    ui.label("Add on-window-detected callbacks in your configuration file to match specific windows. Simple app-ID callbacks appear under Launch rules above and are replaced on edit.");
                 });
             }
         });
@@ -529,5 +530,34 @@ impl Rules {
                 "Check the app ID and app-launch table in your configuration.",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_deduplicates_app_launch_and_unifiable_callbacks() -> Result<(), toml_edit::TomlError> {
+        let doc: DocumentMut = r"config-version = 2
+[app-launch.'com.spotify.client']
+workspace = 'M'
+
+[[on-window-detected]]
+if.app-id = 'com.spotify.client'
+run = 'move-node-to-workspace M'
+
+[[on-window-detected]]
+if.app-id = 'com.apple.finder'
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-id = 'com.google.Chrome'
+if.window-title-regex-substring = 'Meet'
+run = 'layout floating'
+"
+        .parse()?;
+        assert_eq!(count(&doc), 2);
+        Ok(())
     }
 }

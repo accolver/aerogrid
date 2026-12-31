@@ -1432,10 +1432,13 @@ impl DaemonBrain {
                 };
                 let mut items = Vec::new();
                 for (wid, wk) in windows {
+                    let win_app_id = self.world.windows()[wk].app_id.as_str();
                     let mut runs = Vec::new();
                     for cb in &self.config.on_window_detected {
                         if super::format_eval::callback_matches_window(&ctx, cb, wk) {
-                            runs.push(cb.run.clone());
+                            if !self.window_detected_overridden_by_app_launch(cb, win_app_id) {
+                                runs.push(cb.run.clone());
+                            }
                             if !cb.check_further_callbacks {
                                 break;
                             }
@@ -1462,6 +1465,7 @@ impl DaemonBrain {
                     Err(err) => return fail_outcome(err),
                 };
                 let wid = self.world.windows()[wk].id;
+                let win_app_id = self.world.windows()[wk].app_id.as_str();
                 let ctx = FormatContext {
                     world: &self.world,
                     profile: self.profile,
@@ -1470,7 +1474,9 @@ impl DaemonBrain {
                 let mut runs = Vec::new();
                 for cb in &self.config.on_window_detected {
                     if super::format_eval::callback_matches_window(&ctx, cb, wk) {
-                        runs.push(cb.run.clone());
+                        if !self.window_detected_overridden_by_app_launch(cb, win_app_id) {
+                            runs.push(cb.run.clone());
+                        }
                         if !cb.check_further_callbacks {
                             break;
                         }

@@ -18534,3 +18534,250 @@ fn settings_snapshot_populates_monitors_excluding_virtual_fallback_and_focus_app
         fallback_snap.monitors
     );
 }
+
+#[test]
+fn app_launch_overrides_simple_window_detected_while_preserving_barriers_and_complex_rules() {
+    let toml = r"
+config-version = 2
+
+[app-launch.'com.todoist.mac.Todoist']
+floating = true
+workspace = '2'
+
+[[on-window-detected]]
+if.app-id = 'com.todoist.mac.Todoist'
+if.window-title-regex-substring = 'Quick Add'
+run = 'move-node-to-workspace Q'
+
+[[on-window-detected]]
+if.app-id = 'com.todoist.mac.Todoist'
+run = 'move-node-to-workspace S'
+
+[[on-window-detected]]
+if = 'true'
+run = 'move-node-to-workspace 5'
+";
+    let parsed = parse_config_str(
+        toml,
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            inherited_env: BTreeMap::new(),
+            running_experimental_native_tabs: None,
+        },
+    );
+    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+
+    let clock = SimClock::new(20_000);
+    let backend = Arc::new(MockPlatformBackend::new(
+        TargetProfile::MacOs.default_capabilities(),
+    ));
+    let wal = Arc::new(FaultWalWriter::new());
+    let coordinator = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        wal,
+        PlanCoordinatorConfig::default(),
+    ));
+    let hub = SubscriberHub::new();
+    let mut brain = DaemonBrain::new(
+        BrainConfig {
+            profile: TargetProfile::MacOs,
+            config: parsed.active_config().clone(),
+            explicit_config_path: None,
+            config_path: None,
+            initial_config_hash: None,
+            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
+            read_only: false,
+            server_version_and_hash: "0.1.0-l4".to_owned(),
+            sync_plan_execution: true,
+        },
+        backend,
+        coordinator,
+        hub,
+        clock.now(),
+    );
+    brain.enqueue_after_startup_command();
+    brain.drain_all(clock.advance_ms(1));
+
+    let workspace_of = |brain: &DaemonBrain, handle: u64| -> String {
+        let wk = brain
+            .world()
+            .window_by_handle(PlatformWindowHandle(handle))
+            .unwrap_or_else(|| panic!("missing window handle {handle}"));
+        let ws_key = brain
+            .world()
+            .window_workspace(wk)
+            .unwrap_or_else(|| panic!("missing workspace for window handle {handle}"));
+        brain.world().workspaces()[ws_key].name.as_str().to_owned()
+    };
+
+    // 1. Spawn a regular Todoist window ("Inbox").
+    //    `[app-launch]` places it floating on workspace "2" and overrides the simple
+    //    `if.app-id`-only `move-node-to-workspace S` callback, while the overridden
+    //    callback's `check-further-callbacks = false` STILL stops the trailing `if = 'true'`
+    //    catch-all callback from moving it to workspace "5".
+    let mut todoist_main = test_window(101, 500, "Inbox");
+    todoist_main.app_id = "com.todoist.mac.Todoist".to_owned();
+    todoist_main.app_name = "Todoist".to_owned();
+    let at = clock.advance_ms(10);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: todoist_main,
+        at,
+    });
+    brain.drain_all(at);
+
+    let wk_main = brain
+        .world()
+        .window_by_handle(PlatformWindowHandle(101))
+        .unwrap_or_else(|| panic!("expected Todoist main window"));
+    let wid_main = brain.world().windows()[wk_main].id;
+    assert!(
+        matches!(
+            brain.world().windows()[wk_main].placement(),
+            aero_core::WindowPlacement::Floating { .. }
+        ),
+        "Todoist main window must be floating from [app-launch]"
+    );
+    assert_eq!(
+        workspace_of(&brain, 101),
+        "2",
+        "[app-launch] must override simple on-window-detected and block trailing catch-all"
+    );
+
+    // 2. Spawn a Todoist window matching the non-simple title regex callback ("Quick Add").
+    //    Complex callbacks MUST still run and move it to workspace "Q".
+    let mut todoist_quick = test_window(102, 500, "Quick Add");
+    todoist_quick.app_id = "com.todoist.mac.Todoist".to_owned();
+    todoist_quick.app_name = "Todoist".to_owned();
+    let at = clock.advance_ms(10);
+    brain.push_platform_event(PlatformEvent::WindowCreated {
+        info: todoist_quick,
+        at,
+    });
+    brain.drain_all(at);
+
+    let wk_quick = brain
+        .world()
+        .window_by_handle(PlatformWindowHandle(102))
+        .unwrap_or_else(|| panic!("expected Todoist Quick Add window"));
+    let wid_quick = brain.world().windows()[wk_quick].id;
+    assert_eq!(
+        workspace_of(&brain, 102),
+        "Q",
+        "non-simple title-matching callback must still run for Quick Add"
+    );
+
+    // 3. Spawn an unrelated app window to prove the trailing `if = 'true'` catch-all IS active.
+    let mut other = test_window(103, 501, "Notes");
+    other.app_id = "com.example.Other".to_owned();
+    other.app_name = "Other".to_owned();
+    let at = clock.advance_ms(10);
+    brain.push_platform_event(PlatformEvent::WindowCreated { info: other, at });
+    brain.drain_all(at);
+    assert_eq!(
+        workspace_of(&brain, 103),
+        "5",
+        "trailing catch-all must fire for non-Todoist windows"
+    );
+
+    // 4. `run-callback on-window-detected --window-id <wid_main>` MUST also skip the
+    //    overridden simple callback and keep the stop-barrier intact (stays on "2").
+    let at = clock.advance_ms(10);
+    brain.submit_ipc_request(
+        1,
+        ClientRequest::new(
+            vec![
+                "run-callback".to_owned(),
+                "on-window-detected".to_owned(),
+                "--window-id".to_owned(),
+                wid_main.0.to_string(),
+            ],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        at,
+    );
+    brain.drain_all(at);
+    let reply = brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == 1)
+        .unwrap_or_else(|| panic!("missing single-window run-callback reply"));
+    assert_eq!(reply.answer.exit_code, 0, "stderr: {}", reply.answer.stderr);
+    assert_eq!(
+        workspace_of(&brain, 101),
+        "2",
+        "single-window run-callback must keep Todoist main window on workspace 2"
+    );
+
+    // 5. Move Quick Add back to workspace "2", then run `run-callback --for-every-window
+    //    on-window-detected`: Quick Add moves back to "Q", while Todoist main stays on "2".
+    let at = clock.advance_ms(10);
+    brain.submit_ipc_request(
+        2,
+        ClientRequest::new(
+            vec![
+                "move-node-to-workspace".to_owned(),
+                "--window-id".to_owned(),
+                wid_quick.0.to_string(),
+                "2".to_owned(),
+            ],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        at,
+    );
+    brain.drain_all(at);
+    let move_reply = brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == 2)
+        .unwrap_or_else(|| panic!("missing move-node-to-workspace reply"));
+    assert_eq!(
+        move_reply.answer.exit_code, 0,
+        "stderr: {}",
+        move_reply.answer.stderr
+    );
+    assert_eq!(workspace_of(&brain, 102), "2");
+
+    let at = clock.advance_ms(10);
+    brain.submit_ipc_request(
+        3,
+        ClientRequest::new(
+            vec![
+                "run-callback".to_owned(),
+                "--for-every-window".to_owned(),
+                "on-window-detected".to_owned(),
+            ],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        at,
+    );
+    brain.drain_all(at);
+    let all_reply = brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == 3)
+        .unwrap_or_else(|| panic!("missing --for-every-window run-callback reply"));
+    assert_eq!(
+        all_reply.answer.exit_code, 0,
+        "stderr: {}",
+        all_reply.answer.stderr
+    );
+    assert_eq!(
+        workspace_of(&brain, 101),
+        "2",
+        "--for-every-window run-callback must keep Todoist main on workspace 2"
+    );
+    assert_eq!(
+        workspace_of(&brain, 102),
+        "Q",
+        "--for-every-window run-callback must still execute non-simple Quick Add callback"
+    );
+}

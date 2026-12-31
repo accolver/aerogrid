@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use aero_cli_args::{CmdArgs, LogicalWorkspaceName, MonitorDescription, Shell};
+use aero_cli_args::{
+    CmdArgs, LayoutDescription, LogicalWorkspaceName, MonitorDescription, Shell, WorkspaceTarget,
+};
 use aero_platform::{BackendCapabilities, CompiledKeymap, MonitorInfo};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -407,6 +409,74 @@ pub struct WindowDetectedCallback {
     pub os_filter: Vec<TargetOs>,
 }
 
+/// Extracts an equivalent [`AppLaunchRule`] from a `run` shell when it consists
+/// exclusively of unconditional `layout floating` and/or direct
+/// `move-node-to-workspace <ws>` commands (no compound `&&`/`||`/`|`, no flags).
+#[must_use]
+pub fn simple_app_launch_shell(shell: &Shell<CmdArgs>) -> Option<AppLaunchRule> {
+    fn collect(shell: &Shell<CmdArgs>, rule: &mut AppLaunchRule, count: &mut usize) -> bool {
+        match shell {
+            Shell::Empty => true,
+            Shell::Seq(items) => items.iter().all(|item| collect(item, rule, count)),
+            Shell::Cmd(CmdArgs::Layout {
+                toggle_between,
+                window_id: None,
+                workspace: None,
+                root: false,
+                fail_if_noop: false,
+                for_next_detected_window: false,
+            }) if toggle_between.as_slice() == [LayoutDescription::Floating] => {
+                rule.floating = true;
+                *count += 1;
+                true
+            }
+            Shell::Cmd(CmdArgs::MoveNodeToWorkspace {
+                target: WorkspaceTarget::Direct(ws),
+                wrap_around: false,
+                fail_if_noop: false,
+                window_id: None,
+                focus_follows_window: false,
+                explicit_stdin: None,
+            }) => {
+                rule.workspace = Some(ws.clone());
+                *count += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let mut rule = AppLaunchRule::default();
+    let mut count = 0;
+    (collect(shell, &mut rule, &mut count) && count > 0).then_some(rule)
+}
+
+impl WindowDetectedCallback {
+    /// Returns `Some((app_id, rule))` when this callback is a simple,
+    /// `if.app-id`-only rule whose actions are equivalent to `[app-launch]`.
+    #[must_use]
+    pub fn simple_app_launch_rule(&self) -> Option<(&str, AppLaunchRule)> {
+        if !self.os_filter.is_empty() {
+            return None;
+        }
+        let WindowDetectedMatcher::Legacy(m) = &self.matcher else {
+            return None;
+        };
+        let app_id = m.app_id.as_deref()?;
+        if app_id.trim().is_empty()
+            || app_id.chars().any(char::is_control)
+            || m.workspace.is_some()
+            || m.app_name_regex_substring.is_some()
+            || m.window_title_regex_substring.is_some()
+            || m.during_aerospace_startup.is_some()
+        {
+            return None;
+        }
+        let rule = simple_app_launch_shell(&self.run)?;
+        Some((app_id, rule))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpcConfig {
     pub require_session_token: bool,
@@ -518,6 +588,46 @@ pub struct SynthesizedConfig {
     pub linux: LinuxConfig,
     pub windows: WindowsConfig,
     pub keymaps: Vec<CompiledKeymap>,
+}
+
+impl SynthesizedConfig {
+    /// Effective launch rule for `app_id`, preferring explicit `[app-launch]`
+    /// entries over simple `if.app-id`-only `[[on-window-detected]]` callbacks.
+    #[must_use]
+    pub fn effective_app_launch_rule(&self, app_id: &str) -> Option<AppLaunchRule> {
+        if let Some(rule) = self.app_launch.get(app_id) {
+            return Some(rule.clone());
+        }
+        let mut combined: Option<AppLaunchRule> = None;
+        for cb in &self.on_window_detected {
+            let Some((id, rule)) = cb.simple_app_launch_rule() else {
+                let could_match = match &cb.matcher {
+                    WindowDetectedMatcher::Command(_) => true,
+                    WindowDetectedMatcher::Legacy(m) => {
+                        m.app_id.as_deref().is_none_or(|other| other == app_id)
+                    }
+                };
+                if could_match && !cb.check_further_callbacks {
+                    break;
+                }
+                continue;
+            };
+            if id != app_id {
+                continue;
+            }
+            let entry = combined.get_or_insert_with(AppLaunchRule::default);
+            if rule.floating {
+                entry.floating = true;
+            }
+            if rule.workspace.is_some() {
+                entry.workspace = rule.workspace;
+            }
+            if !cb.check_further_callbacks {
+                break;
+            }
+        }
+        combined
+    }
 }
 
 impl Default for SynthesizedConfig {

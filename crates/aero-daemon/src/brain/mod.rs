@@ -1396,27 +1396,23 @@ impl DaemonBrain {
             };
             let entry = groups
                 .entry((name, win.app_id.as_str(), fallback, pid))
-                .or_insert_with(|| TrayApp {
-                    id: win.app_id.clone(),
-                    name: win.app_name.clone(),
-                    pid: win.pid,
-                    count: 0,
-                    token: if win.app_id.trim().is_empty() {
-                        0
-                    } else {
-                        win.id.0
-                    },
-                    floating: self
-                        .config
-                        .app_launch
-                        .get(&win.app_id)
-                        .is_some_and(|r| r.floating),
-                    workspace: self
-                        .config
-                        .app_launch
-                        .get(&win.app_id)
-                        .and_then(|r| r.workspace.as_ref())
-                        .map(|w| w.as_str().to_owned()),
+                .or_insert_with(|| {
+                    let rule = self.config.effective_app_launch_rule(&win.app_id);
+                    TrayApp {
+                        id: win.app_id.clone(),
+                        name: win.app_name.clone(),
+                        pid: win.pid,
+                        count: 0,
+                        token: if win.app_id.trim().is_empty() {
+                            0
+                        } else {
+                            win.id.0
+                        },
+                        floating: rule.as_ref().is_some_and(|r| r.floating),
+                        workspace: rule
+                            .and_then(|r| r.workspace)
+                            .map(|w| w.as_str().to_owned()),
+                    }
                 });
             entry.count += 1;
         }
@@ -5399,6 +5395,17 @@ impl DaemonBrain {
         }
     }
 
+    pub(super) fn window_detected_overridden_by_app_launch(
+        &self,
+        cb: &aero_config::WindowDetectedCallback,
+        app_id: &str,
+    ) -> bool {
+        self.config.app_launch.contains_key(app_id)
+            && cb
+                .simple_app_launch_rule()
+                .is_some_and(|(id, _)| id == app_id)
+    }
+
     fn enqueue_matching_window_detected_callbacks(
         &mut self,
         wk: WindowKey,
@@ -5411,28 +5418,41 @@ impl DaemonBrain {
             return;
         };
         let wid = win.id;
+        let win_app_id = win.app_id.clone();
         let ctx = FormatContext {
             world: &self.world,
             profile: self.profile,
             during_startup: self.during_startup,
         };
         let mut to_run: Vec<Shell<CmdArgs>> = Vec::new();
-        let fired_set = self.fired_window_callbacks.entry(wid).or_default();
+        let mut newly_fired: Vec<usize> = Vec::new();
 
         for (idx, cb) in self.config.on_window_detected.iter().enumerate() {
-            if fired_set.contains(&idx) {
+            if self
+                .fired_window_callbacks
+                .get(&wid)
+                .is_some_and(|s| s.contains(&idx))
+            {
                 continue;
             }
             if title_hydration_only && !callback_references_window_title(cb) {
                 continue;
             }
             if callback_matches_window(&ctx, cb, wk) {
-                fired_set.insert(idx);
-                to_run.push(cb.run.clone());
+                newly_fired.push(idx);
+                if !self.window_detected_overridden_by_app_launch(cb, &win_app_id) {
+                    to_run.push(cb.run.clone());
+                }
                 if !cb.check_further_callbacks {
                     break;
                 }
             }
+        }
+        if !newly_fired.is_empty() {
+            self.fired_window_callbacks
+                .entry(wid)
+                .or_default()
+                .extend(newly_fired);
         }
         for shell in to_run {
             self.lane2_tx_queue.push_back(QueuedTransaction {

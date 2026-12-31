@@ -426,9 +426,15 @@ tray authorization, overflow access, recovery and quit. Missing icons never iden
 `[app-launch."<app-id>"]` is a shared opt-in exact-match table with optional
 `floating = true` and `workspace = "M"` for new eligible top-level windows. No embedded
 command construction. This is initial placement, **not** reordering or speculatively executing
-`on-window-detected`: custom callbacks still run once in order against the resulting snapshot
-and may override it. Surface that precedence to the user. Existing configurations and callback
-semantics are unchanged. Do not apply quick preferences on reload to existing windows or
+`on-window-detected`: when an `[app-launch."<app-id>"]` entry exists, it overrides simple
+`if.app-id`-only `[[on-window-detected]]` callbacks (unconditional `layout floating` and/or
+direct `move-node-to-workspace <ws>` with no `os` filter or additional matchers) during both
+window detection and `run-callback on-window-detected`, while preserving
+`check-further-callbacks` stop-barrier semantics so later callbacks are not unblocked.
+Complex/custom callbacks (such as title-matching or compound-command rules) remain active,
+still run once in order against the resulting snapshot, and may override initial placement.
+Surface that precedence to the user. Existing configurations without `[app-launch]` and
+non-simple callback semantics are unchanged. Do not apply quick preferences on reload to existing windows or
 reinterpret native fullscreen/hidden, ignored, transient, or restored windows as new tiles.
 Initial discovery must remain distinguishable from an interactive launch. Resolve placement
 before the first layout emission, through normal world insertion, focus, echo and WAL paths.

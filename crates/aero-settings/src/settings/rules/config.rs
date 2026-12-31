@@ -1,5 +1,8 @@
-use aero_config::TargetProfile;
-use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, value};
+use std::collections::HashSet;
+
+use aero_cli_args::{ParsedCmd, Shell, parse_shell_commands};
+use aero_config::{TargetProfile, simple_app_launch_shell};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Rule {
@@ -26,12 +29,224 @@ pub(super) fn at<'a>(doc: &'a DocumentMut, scope: &[&str]) -> Option<&'a dyn Tab
         })
 }
 
+fn at_mut<'a>(doc: &'a mut DocumentMut, scope: &[&str]) -> Option<&'a mut dyn TableLike> {
+    scope
+        .iter()
+        .try_fold(doc.as_table_mut() as &mut dyn TableLike, |table, key| {
+            table.get_mut(key)?.as_table_like_mut()
+        })
+}
+
+fn callback_entries(item: &Item) -> Vec<Option<&dyn TableLike>> {
+    match item {
+        Item::ArrayOfTables(arr) => arr.iter().map(|t| Some(t as &dyn TableLike)).collect(),
+        Item::Value(Value::Array(arr)) => arr
+            .iter()
+            .map(|v| v.as_inline_table().map(|t| t as &dyn TableLike))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_run_shell(item: &Item) -> Option<Shell<aero_cli_args::CmdArgs>> {
+    if let Some(raw) = item.as_str() {
+        return match parse_shell_commands(raw, true, false) {
+            ParsedCmd::Cmd(shell) => Some(shell),
+            ParsedCmd::Help(_) | ParsedCmd::Failure { .. } => None,
+        };
+    }
+    let arr = item.as_array()?;
+    let mut seq = Vec::with_capacity(arr.len());
+    for elem in arr {
+        let raw = elem.as_str()?;
+        match parse_shell_commands(raw, true, false) {
+            ParsedCmd::Cmd(shell) => seq.push(shell),
+            ParsedCmd::Help(_) | ParsedCmd::Failure { .. } => return None,
+        }
+    }
+    Some(Shell::new_compound(seq, Shell::Seq))
+}
+
+fn parse_simple_callback(table: &dyn TableLike) -> Option<(&str, Rule, bool)> {
+    for (key, _) in table.iter() {
+        if !matches!(key, "if" | "run" | "check-further-callbacks") {
+            return None;
+        }
+    }
+    let if_table = table.get("if")?.as_table_like()?;
+    if if_table.len() != 1 {
+        return None;
+    }
+    let id = if_table.get("app-id")?.as_str()?;
+    if id.trim().is_empty() || id.chars().any(char::is_control) {
+        return None;
+    }
+    let check_further = match table.get("check-further-callbacks") {
+        Some(item) => item.as_bool()?,
+        None => false,
+    };
+    let shell = parse_run_shell(table.get("run")?)?;
+    let launch = simple_app_launch_shell(&shell)?;
+    Some((
+        id,
+        Rule {
+            floating: launch.floating,
+            workspace: launch.workspace.map(|ws| ws.as_str().to_owned()),
+        },
+        check_further,
+    ))
+}
+
+fn entry_could_match(entry: Option<&dyn TableLike>, id: &str) -> bool {
+    let Some(table) = entry else {
+        return true;
+    };
+    let Some(if_table) = table.get("if").and_then(Item::as_table_like) else {
+        return true;
+    };
+    !matches!(if_table.get("app-id").and_then(Item::as_str), Some(other) if other != id)
+}
+
+fn non_simple_could_match_and_stop(entry: Option<&dyn TableLike>, id: &str) -> bool {
+    let Some(table) = entry else {
+        return true;
+    };
+    if table.get("check-further-callbacks").and_then(Item::as_bool) == Some(true) {
+        return false;
+    }
+    entry_could_match(Some(table), id)
+}
+
+struct UnifiableEntry<'a> {
+    index: usize,
+    id: &'a str,
+    rule: Rule,
+    check_further: bool,
+}
+
+fn unifiable_entries(item: &Item) -> Vec<UnifiableEntry<'_>> {
+    let entries = callback_entries(item);
+    let parsed: Vec<Option<(&str, Rule, bool)>> = entries
+        .iter()
+        .map(|entry| entry.and_then(parse_simple_callback))
+        .collect();
+    let mut candidates = Vec::new();
+    let mut pinned_ids = HashSet::new();
+    for (i, maybe_simple) in parsed.iter().enumerate() {
+        let Some((id, rule, check_further)) = maybe_simple else {
+            continue;
+        };
+        let blocked_before =
+            (0..i).any(|j| parsed[j].is_none() && non_simple_could_match_and_stop(entries[j], id));
+        if blocked_before {
+            continue;
+        }
+        // If this rule stops further callbacks, deleting it would unblock any
+        // trailing non-simple callback that could match `id`.
+        let blocks_trailing = !check_further
+            && ((i + 1)..entries.len())
+                .any(|j| parsed[j].is_none() && entry_could_match(entries[j], id));
+        if blocks_trailing {
+            pinned_ids.insert(*id);
+            continue;
+        }
+        candidates.push(UnifiableEntry {
+            index: i,
+            id,
+            rule: rule.clone(),
+            check_further: *check_further,
+        });
+    }
+    // Never partially unify an `id` chain when a reachable entry for that `id`
+    // is pinned as a stop-barrier in the same scope.
+    candidates
+        .into_iter()
+        .filter(|entry| !pinned_ids.contains(entry.id))
+        .collect()
+}
+
+fn effective_from_callbacks(item: &Item, id: &str) -> Option<Rule> {
+    let mut combined: Option<Rule> = None;
+    for entry in unifiable_entries(item) {
+        if entry.id != id {
+            continue;
+        }
+        let rule = combined.get_or_insert_with(Rule::default);
+        if entry.rule.floating {
+            rule.floating = true;
+        }
+        if entry.rule.workspace.is_some() {
+            rule.workspace = entry.rule.workspace;
+        }
+        if !entry.check_further {
+            break;
+        }
+    }
+    combined
+}
+
+pub(in crate::settings) fn callback_workspaces(item: &Item) -> Vec<String> {
+    let mut stopped = HashSet::new();
+    let mut workspaces = Vec::new();
+    for entry in unifiable_entries(item) {
+        if stopped.contains(entry.id) {
+            continue;
+        }
+        if let Some(ws) = entry.rule.workspace {
+            workspaces.push(ws);
+        }
+        if !entry.check_further {
+            stopped.insert(entry.id);
+        }
+    }
+    workspaces
+}
+
+pub(super) fn custom_callbacks_toml(doc: &DocumentMut, scope: &[&str]) -> Option<String> {
+    let callbacks = at(doc, scope)?.get("on-window-detected")?;
+    let unifiable: HashSet<usize> = unifiable_entries(callbacks)
+        .into_iter()
+        .map(|entry| entry.index)
+        .collect();
+    let mut cloned = callbacks.clone();
+    match &mut cloned {
+        Item::ArrayOfTables(arr) => {
+            for idx in (0..arr.len()).rev() {
+                if unifiable.contains(&idx) {
+                    arr.remove(idx);
+                }
+            }
+            if arr.is_empty() {
+                return None;
+            }
+        }
+        Item::Value(Value::Array(arr)) => {
+            for idx in (0..arr.len()).rev() {
+                if unifiable.contains(&idx) {
+                    arr.remove(idx);
+                }
+            }
+            if arr.is_empty() {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(cloned.to_string())
+}
+
 pub(super) fn ids(doc: &DocumentMut) -> Vec<&str> {
-    let mut seen = std::collections::HashSet::new();
-    SCOPES
+    let mut seen = HashSet::new();
+    let app_launch_ids = SCOPES
         .iter()
         .filter_map(|scope| at(doc, scope)?.get("app-launch")?.as_table_like())
-        .flat_map(|apps| apps.iter().map(|(id, _)| id))
+        .flat_map(|apps| apps.iter().map(|(id, _)| id));
+    let callback_ids = SCOPES
+        .iter()
+        .filter_map(|scope| at(doc, scope)?.get("on-window-detected"))
+        .flat_map(|callbacks| unifiable_entries(callbacks).into_iter().map(|e| e.id));
+    app_launch_ids
+        .chain(callback_ids)
         .filter(|id| seen.insert(*id))
         .collect()
 }
@@ -59,19 +274,60 @@ fn layers(profile: TargetProfile) -> impl Iterator<Item = &'static [&'static str
     .flatten()
 }
 
-// Start with what the user sees locally. If an ID exists only on another
-// platform, expose its first rule too, without migrating anything on read.
+fn parent_layers(scope: &[&str]) -> Vec<&'static [&'static str]> {
+    let mut parents = Vec::new();
+    if scope.is_empty() {
+        return parents;
+    }
+    parents.push(&[][..]);
+    if scope.len() > 2 && scope[0] == "os" && scope[1] == "linux" {
+        parents.push(&["os", "linux"]);
+        if matches!(scope[2], "gnome" | "kde") {
+            parents.push(&["os", "linux", "wayland"]);
+        }
+    }
+    parents
+}
+
+fn rule_from_app_launch(item: &Item) -> Rule {
+    Rule {
+        floating: item.get("floating").and_then(Item::as_bool) == Some(true),
+        workspace: item
+            .get("workspace")
+            .and_then(Item::as_str)
+            .map(str::to_owned),
+    }
+}
+
+// Start with what the user sees locally: [app-launch] first, then the single
+// highest-precedence local on-window-detected layer. If an ID exists only on
+// another platform, expose its first rule too, without migrating on read.
 pub(super) fn effective(doc: &DocumentMut, profile: TargetProfile, id: &str) -> Rule {
-    layers(profile)
-        .chain(SCOPES.iter().copied())
+    let local: Vec<&[&str]> = layers(profile).collect();
+    if let Some(item) = local
+        .iter()
         .find_map(|layer| at(doc, layer)?.get("app-launch")?.get(id))
-        .map(|item| Rule {
-            floating: item.get("floating").and_then(Item::as_bool) == Some(true),
-            workspace: item
-                .get("workspace")
-                .and_then(Item::as_str)
-                .map(str::to_owned),
-        })
+    {
+        return rule_from_app_launch(item);
+    }
+    if let Some(callbacks) = local
+        .iter()
+        .find_map(|layer| at(doc, layer)?.get("on-window-detected"))
+        && let Some(rule) = effective_from_callbacks(callbacks, id)
+    {
+        return rule;
+    }
+    let other = || {
+        SCOPES
+            .iter()
+            .copied()
+            .filter(|scope| !local.contains(scope))
+    };
+    if let Some(item) = other().find_map(|scope| at(doc, scope)?.get("app-launch")?.get(id)) {
+        return rule_from_app_launch(item);
+    }
+    other()
+        .find_map(|scope| effective_from_callbacks(at(doc, scope)?.get("on-window-detected")?, id))
         .unwrap_or_default()
 }
 
@@ -123,15 +379,59 @@ pub(super) fn write(doc: &mut DocumentMut, id: &str, rule: &Rule) -> Option<()> 
     }
     // Every scoped entry replaces the whole shared rule, even an empty mask.
     for scope in SCOPES.iter().filter(|scope| clear || !scope.is_empty()) {
-        if let Some(apps) = scope
-            .iter()
-            .try_fold(doc.as_table_mut() as &mut dyn TableLike, |table, key| {
-                table.get_mut(key)?.as_table_like_mut()
-            })
+        if let Some(apps) = at_mut(doc, scope)
             .and_then(|table| table.get_mut("app-launch"))
             .and_then(Item::as_table_like_mut)
         {
             apps.remove(id);
+        }
+    }
+    // Remove unified simple on-window-detected callbacks across all scopes
+    // (parent layers first so child scopes know whether a replacement mask
+    // must be preserved).
+    for &scope in SCOPES {
+        let remove_indices: Vec<usize> = at(doc, scope)
+            .and_then(|table| table.get("on-window-detected"))
+            .map(|callbacks| {
+                unifiable_entries(callbacks)
+                    .into_iter()
+                    .filter(|entry| entry.id == id)
+                    .map(|entry| entry.index)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if remove_indices.is_empty() {
+            continue;
+        }
+        let preserve_mask = !scope.is_empty()
+            && parent_layers(scope).into_iter().any(|parent| {
+                at(doc, parent)
+                    .and_then(|t| t.get("on-window-detected"))
+                    .is_some()
+            });
+        if let Some(table) = at_mut(doc, scope) {
+            let now_empty = match table.get_mut("on-window-detected") {
+                Some(Item::ArrayOfTables(arr)) => {
+                    for &idx in remove_indices.iter().rev() {
+                        arr.remove(idx);
+                    }
+                    arr.is_empty()
+                }
+                Some(Item::Value(Value::Array(arr))) => {
+                    for &idx in remove_indices.iter().rev() {
+                        arr.remove(idx);
+                    }
+                    arr.is_empty()
+                }
+                _ => false,
+            };
+            if now_empty {
+                if preserve_mask {
+                    table.insert("on-window-detected", value(Array::new()));
+                } else {
+                    table.remove("on-window-detected");
+                }
+            }
         }
     }
     Some(())
@@ -209,6 +509,388 @@ app-launch = { Player = {}, Other = { floating = true } } # keep
         assert_eq!(effective(&parsed, TargetProfile::MacOs, id), rule);
         assert_eq!(write(&mut parsed, id, &Rule::default()), Some(()));
         assert_eq!(parsed.to_string(), source);
+        Ok(())
+    }
+
+    #[test]
+    fn simple_callbacks_unify_and_edit_or_clear_replaces_them_while_keeping_custom_rules()
+    -> Result<(), toml_edit::TomlError> {
+        let mut doc: DocumentMut = r"config-version = 2
+
+[[on-window-detected]]
+if.app-id = 'com.spotify.client'
+run = 'move-node-to-workspace M'
+
+[[on-window-detected]]
+if.app-id = 'com.todoist.mac.Todoist'
+run = 'move-node-to-workspace T'
+
+[[on-window-detected]]
+if.app-id = 'com.apple.finder'
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-id = 'com.bitwarden.desktop'
+check-further-callbacks = true
+run = ['layout floating', 'move-node-to-workspace B']
+
+[[on-window-detected]]
+if.app-id = 'com.bitwarden.desktop'
+if.window-title-regex-substring = 'Popup'
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-id = 'com.google.Chrome'
+if.window-title-regex-substring = 'Meet'
+run = 'layout floating'
+"
+        .parse()?;
+
+        assert_eq!(
+            ids(&doc),
+            [
+                "com.spotify.client",
+                "com.todoist.mac.Todoist",
+                "com.apple.finder",
+                "com.bitwarden.desktop",
+            ]
+        );
+        assert_eq!(
+            effective(&doc, TargetProfile::MacOs, "com.spotify.client"),
+            Rule {
+                floating: false,
+                workspace: Some("M".into()),
+            }
+        );
+        assert_eq!(
+            effective(&doc, TargetProfile::MacOs, "com.bitwarden.desktop"),
+            Rule {
+                floating: true,
+                workspace: Some("B".into()),
+            }
+        );
+
+        // Custom rules only show the two title-regex callbacks (zero duplication).
+        let Some(custom) = custom_callbacks_toml(&doc, &[]) else {
+            panic!("custom rules present");
+        };
+        assert!(!custom.contains("com.spotify.client"));
+        assert!(!custom.contains("com.todoist.mac.Todoist"));
+        assert!(!custom.contains("com.apple.finder"));
+        assert!(custom.contains("Popup"));
+        assert!(custom.contains("Meet"));
+
+        // Editing Spotify migrates it to [app-launch] and removes its callback.
+        assert_eq!(
+            write(
+                &mut doc,
+                "com.spotify.client",
+                &Rule {
+                    floating: true,
+                    workspace: Some("M".into()),
+                },
+            ),
+            Some(())
+        );
+        // Clearing Finder removes its callback without adding [app-launch].
+        assert_eq!(
+            write(&mut doc, "com.apple.finder", &Rule::default()),
+            Some(())
+        );
+
+        let source = doc.to_string();
+        assert!(!source.contains("com.apple.finder"));
+        assert!(source.contains("Popup"));
+        assert!(source.contains("Meet"));
+
+        let parsed = parse_config_str(&source, &ParseOptions::default());
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let mac = &parsed.profiles[&TargetProfile::MacOs];
+        assert!(mac.app_launch["com.spotify.client"].floating);
+        assert_eq!(
+            mac.app_launch["com.spotify.client"]
+                .workspace
+                .as_ref()
+                .map(aero_cli_args::LogicalWorkspaceName::as_str),
+            Some("M")
+        );
+        assert!(!mac.app_launch.contains_key("com.apple.finder"));
+        assert_eq!(mac.on_window_detected.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn inline_array_callbacks_unify_and_clear_cleanly() -> Result<(), toml_edit::TomlError> {
+        let mut doc: DocumentMut = r#"config-version = 2
+on-window-detected = [
+    { if = { app-id = "org.example.One" }, run = "layout floating" },
+    { if = { app-id = "org.example.Two" }, os = "macos", run = "layout floating" },
+]
+"#
+        .parse()?;
+        assert_eq!(ids(&doc), ["org.example.One"]);
+        assert!(effective(&doc, TargetProfile::MacOs, "org.example.One").floating);
+        let Some(custom) = custom_callbacks_toml(&doc, &[]) else {
+            panic!("os-filtered rule stays custom");
+        };
+        assert!(custom.contains("org.example.Two"));
+        assert!(!custom.contains("org.example.One"));
+
+        assert_eq!(
+            write(&mut doc, "org.example.One", &Rule::default()),
+            Some(())
+        );
+        assert_eq!(ids(&doc), Vec::<&str>::new());
+        assert!(doc.to_string().contains("org.example.Two"));
+        let parsed = parse_config_str(&doc.to_string(), &ParseOptions::default());
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        Ok(())
+    }
+
+    #[test]
+    fn os_overlay_replacement_mask_preserved_and_no_fallthrough() -> Result<(), toml_edit::TomlError>
+    {
+        let mut doc: DocumentMut = r"config-version = 2
+
+[[on-window-detected]]
+if.app-id = 'Player'
+run = 'move-node-to-workspace M'
+
+[[on-window-detected]]
+if.app-id = 'Other'
+run = 'layout floating'
+
+[[os.macos.on-window-detected]]
+if.app-id = 'Player'
+run = 'layout floating'
+"
+        .parse()?;
+
+        // macOS overrides on-window-detected; Other must NOT fall through to root!
+        assert_eq!(
+            effective(&doc, TargetProfile::MacOs, "Player"),
+            Rule {
+                floating: true,
+                workspace: None,
+            }
+        );
+        assert_eq!(
+            effective(&doc, TargetProfile::MacOs, "Other"),
+            Rule::default()
+        );
+        assert!(effective(&doc, TargetProfile::Windows, "Other").floating);
+
+        // Clearing Player empties [os.macos.on-window-detected], while root still has Other.
+        // The macOS replacement mask `on-window-detected = []` MUST be preserved!
+        assert_eq!(write(&mut doc, "Player", &Rule::default()), Some(()));
+        let source = doc.to_string();
+        let parsed = parse_config_str(&source, &ParseOptions::default());
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        assert!(
+            parsed.profiles[&TargetProfile::MacOs]
+                .on_window_detected
+                .is_empty(),
+            "macOS replacement mask lost:\n{source}"
+        );
+        assert_eq!(
+            parsed.profiles[&TargetProfile::Windows]
+                .on_window_detected
+                .len(),
+            1
+        );
+        assert_eq!(
+            effective(&doc, TargetProfile::MacOs, "Other"),
+            Rule::default()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catch_all_barrier_after_simple_rule_prevents_unsafe_unification()
+    -> Result<(), toml_edit::TomlError> {
+        let mut doc: DocumentMut = r#"config-version = 2
+
+[[on-window-detected]]
+if.app-id = 'com.example.Blocked'
+run = 'move-node-to-workspace M'
+
+[[on-window-detected]]
+if.app-id = 'com.example.Safe'
+check-further-callbacks = true
+run = 'move-node-to-workspace S'
+
+[[on-window-detected]]
+if = "true"
+run = 'layout floating'
+"#
+        .parse()?;
+
+        // Blocked has check-further-callbacks = false before a catch-all -> not unifiable.
+        // Safe has check-further-callbacks = true -> unifiable!
+        assert_eq!(ids(&doc), ["com.example.Safe"]);
+        let Some(custom) = custom_callbacks_toml(&doc, &[]) else {
+            panic!("blocked + catch-all stay custom");
+        };
+        assert!(custom.contains("com.example.Blocked"));
+        assert!(custom.contains("true"));
+        assert!(!custom.contains("com.example.Safe"));
+
+        // Clearing Blocked must NOT remove the non-unifiable callback.
+        assert_eq!(
+            write(&mut doc, "com.example.Blocked", &Rule::default()),
+            Some(())
+        );
+        assert!(doc.to_string().contains("com.example.Blocked"));
+        Ok(())
+    }
+
+    #[test]
+    fn cross_os_app_launch_does_not_shadow_active_callbacks() -> Result<(), toml_edit::TomlError> {
+        let doc: DocumentMut = r"config-version = 2
+
+[[on-window-detected]]
+if.app-id = 'Player'
+run = 'move-node-to-workspace M'
+
+[os.windows.app-launch.Player]
+floating = true
+"
+        .parse()?;
+
+        assert_eq!(
+            effective(&doc, TargetProfile::MacOs, "Player"),
+            Rule {
+                floating: false,
+                workspace: Some("M".into()),
+            }
+        );
+        assert_eq!(
+            effective(&doc, TargetProfile::Windows, "Player"),
+            Rule {
+                floating: true,
+                workspace: None,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn trailing_matching_callback_pins_stop_barrier_and_prevents_partial_unification()
+    -> Result<(), toml_edit::TomlError> {
+        // Trailing title-only or same-app-id callback must pin preceding stop-barriers
+        // and exclude the whole chain for that app-id from partial unification.
+        let mut doc: DocumentMut = r"config-version = 2
+
+[[on-window-detected]]
+if.app-id = 'com.example.App'
+check-further-callbacks = true
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-id = 'com.example.App'
+run = 'move-node-to-workspace 2'
+
+[[on-window-detected]]
+if.app-id = 'com.example.App'
+if.window-title-regex-substring = 'Popup'
+run = 'move-node-to-workspace Q'
+
+[[on-window-detected]]
+if.app-id = 'com.other.Safe'
+run = 'move-node-to-workspace 3'
+"
+        .parse()?;
+
+        assert_eq!(ids(&doc), ["com.other.Safe"]);
+        assert_eq!(
+            effective(&doc, TargetProfile::MacOs, "com.example.App"),
+            Rule::default()
+        );
+        // Clearing `com.example.App` must NOT delete its stop-barrier callbacks.
+        assert_eq!(
+            write(&mut doc, "com.example.App", &Rule::default()),
+            Some(())
+        );
+        let text = doc.to_string();
+        assert!(text.contains("move-node-to-workspace 2"), "{text}");
+        assert!(text.contains("Popup"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn preceding_matching_non_simple_callback_blocks_later_simple_unification()
+    -> Result<(), toml_edit::TomlError> {
+        let doc: DocumentMut = r"config-version = 2
+
+[[on-window-detected]]
+if.app-id = 'com.example.App'
+if.window-title-regex-substring = 'Popup'
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-id = 'com.example.App'
+run = 'move-node-to-workspace 2'
+"
+        .parse()?;
+
+        assert_eq!(ids(&doc), Vec::<&str>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn nested_linux_overlay_preserves_empty_callback_replacement_mask()
+    -> Result<(), toml_edit::TomlError> {
+        let mut doc: DocumentMut = r"config-version = 2
+
+[[os.linux.wayland.on-window-detected]]
+if.app-id = 'com.other.Wayland'
+run = 'exec-and-forget true'
+
+[[os.linux.gnome.on-window-detected]]
+if.app-id = 'com.example.Gnome'
+run = 'layout floating'
+"
+        .parse()?;
+
+        assert_eq!(
+            write(&mut doc, "com.example.Gnome", &Rule::default()),
+            Some(())
+        );
+        let parsed = parse_config_str(&doc.to_string(), &ParseOptions::default());
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        // GNOME must NOT resurrect Wayland's callback after clearing its only simple rule.
+        assert_eq!(
+            parsed.profiles[&TargetProfile::LinuxGnome]
+                .on_window_detected
+                .len(),
+            0
+        );
+        assert_eq!(
+            parsed.profiles[&TargetProfile::LinuxKde]
+                .on_window_detected
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn callback_workspaces_skips_shadowed_simple_entries() -> Result<(), toml_edit::TomlError> {
+        let doc: DocumentMut = r"config-version = 2
+
+[[on-window-detected]]
+if.app-id = 'com.example.App'
+run = 'move-node-to-workspace 2'
+
+[[on-window-detected]]
+if.app-id = 'com.example.App'
+run = 'move-node-to-workspace DEAD'
+"
+        .parse()?;
+        let Some(item) = doc.get("on-window-detected") else {
+            panic!("on-window-detected present");
+        };
+        assert_eq!(callback_workspaces(item), ["2"]);
         Ok(())
     }
 }
