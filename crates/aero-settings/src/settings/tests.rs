@@ -526,3 +526,12 @@ fn recording_signal_file_tracks_start_stop_page_switch_unfocus_and_drop() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn app_icon_decodes_embedded_png() -> Result<()> {
+    let icon = super::app_icon().ok_or("embedded AeroGrid PNG must decode")?;
+    assert_eq!(icon.width, 256);
+    assert_eq!(icon.height, 256);
+    assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    Ok(())
+}

@@ -138,6 +138,12 @@ fn activate_running_daemon() -> Result<bool> {
     }
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/aerogrid-icon.png");
+
+fn app_icon() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(APP_ICON_PNG).ok()
+}
+
 fn run(dir: Option<PathBuf>, explicit: Option<&Path>) -> Result<()> {
     if dir.is_none() && explicit.is_none() && activate_running_daemon()? {
         return Ok(());
@@ -157,13 +163,17 @@ fn run(dir: Option<PathBuf>, explicit: Option<&Path>) -> Result<()> {
             focus_app: None,
         }
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("org.aerogrid.Settings")
+        .with_inner_size(vec2(955., 706.))
+        .with_min_inner_size(vec2(780., 510.))
+        .with_active(true);
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id("org.aerogrid.Settings")
-            .with_inner_size(vec2(955., 706.))
-            .with_min_inner_size(vec2(780., 510.))
-            .with_active(true),
+        viewport,
         ..Default::default()
     };
     #[cfg(target_os = "macos")]
