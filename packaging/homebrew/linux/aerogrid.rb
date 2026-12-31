@@ -22,7 +22,9 @@ class Aerogrid < Formula
     launcher = (buildpath/"packaging/linux/org.aerogrid.Settings.desktop").read
     (share/"applications").mkpath
     (share/"applications/org.aerogrid.Settings.desktop").write(
-      launcher.sub("Exec=aerogrid-settings", "Exec=#{opt_bin}/aerogrid-settings"),
+      launcher
+        .sub("Exec=aerogrid-settings", "Exec=#{opt_bin}/aerogrid-settings")
+        .sub("Icon=aerogrid", "Icon=#{opt_share}/icons/hicolor/256x256/apps/aerogrid.png"),
     )
 
     service_template = (buildpath/"packaging/linux/aerogrid-user.service.in").read

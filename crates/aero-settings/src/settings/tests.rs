@@ -663,7 +663,7 @@ fn linux_desktop_integration_writes_icon_and_launcher_without_clobbering_existin
     let desktop = data_home.join("applications/org.aerogrid.Settings.desktop");
     assert_eq!(io(fs::read(&icon))?, super::APP_ICON_PNG);
     let entry = io(fs::read_to_string(&desktop))?;
-    assert!(entry.contains("Icon=aerogrid"), "{entry}");
+    assert!(entry.contains(&format!("Icon={}", icon.display())), "{entry}");
     assert!(entry.contains("StartupWMClass=org.aerogrid.Settings"), "{entry}");
     assert!(entry.contains(&format!("Exec=\"{}\"", exe.display())), "{entry}");
     // Second call is idempotent and does not overwrite existing files.

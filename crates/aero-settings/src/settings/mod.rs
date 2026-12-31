@@ -226,13 +226,17 @@ fn ensure_linux_desktop_integration_in(data_home: &Path, exe: Option<&Path>) -> 
             .and_then(Path::to_str)
             .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
             .map_or_else(|| "aerogrid-settings".to_owned(), desktop_exec_escape);
+        let icon_value = icon_path
+            .to_str()
+            .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
+            .unwrap_or("aerogrid");
         let entry = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
              Name=AeroGrid Settings\n\
              Comment=Configure AeroGrid layouts, shortcuts and window rules\n\
              Exec={exec}\n\
-             Icon=aerogrid\n\
+             Icon={icon_value}\n\
              StartupWMClass=org.aerogrid.Settings\n\
              Terminal=false\n\
              Categories=Settings;DesktopSettings;\n\
