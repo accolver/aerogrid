@@ -1,14 +1,16 @@
 //! Separate native editor: no compositor objects, hotkey hooks or daemon lock in this process.
+mod design;
 #[cfg(target_os = "linux")]
 mod linux_theme;
 mod preferences;
 mod rules;
+mod shared;
 mod shortcuts;
 
 use super::config_file::{Document, Result, io};
 use aero_config::{ParseOptions, TargetProfile, parse_config_str};
 use aero_daemon::desktop::Snapshot;
-use eframe::egui::{self, RichText, ViewportCommand, vec2};
+use eframe::egui::{self, ViewportCommand, vec2};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,28 +25,9 @@ const PAGES: &[&str] = &[
     "Shortcuts",
     "Automation",
     "Environment",
-    "Platform",
     "All settings",
     "Edit TOML",
 ];
-const SCOPES: &[(&str, &[&str])] = &[
-    ("All platforms", &[]),
-    ("macOS", &["os", "macos"]),
-    ("Windows", &["os", "windows"]),
-    ("Linux", &["os", "linux"]),
-    ("Linux · X11", &["os", "linux", "x11"]),
-    ("Linux · Wayland", &["os", "linux", "wayland"]),
-    ("Linux · GNOME", &["os", "linux", "gnome"]),
-    ("Linux · KDE", &["os", "linux", "kde"]),
-];
-
-fn platform_scope(profile: TargetProfile) -> usize {
-    match profile {
-        TargetProfile::MacOs => 1,
-        TargetProfile::Windows => 2,
-        _ => 3,
-    }
-}
 
 fn profile() -> TargetProfile {
     if cfg!(windows) {
@@ -206,36 +189,7 @@ fn run(dir: Option<PathBuf>, explicit: Option<&Path>) -> Result<()> {
         options,
         Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
-            ctx.set_theme(egui::ThemePreference::System);
-            for theme in [egui::Theme::Dark, egui::Theme::Light] {
-                ctx.style_mut_of(theme, |style| {
-                    style.spacing.item_spacing = vec2(9., 8.);
-                    style.spacing.button_padding = vec2(11., 6.);
-                    style.spacing.interact_size.y = 28.;
-                    style.spacing.icon_width = 17.;
-                    style
-                        .text_styles
-                        .insert(egui::TextStyle::Small, egui::FontId::proportional(12.5));
-                    style
-                        .text_styles
-                        .insert(egui::TextStyle::Body, egui::FontId::proportional(14.));
-                    style
-                        .text_styles
-                        .insert(egui::TextStyle::Button, egui::FontId::proportional(14.));
-                    style
-                        .text_styles
-                        .insert(egui::TextStyle::Heading, egui::FontId::proportional(22.));
-                    style.visuals.widgets.noninteractive.corner_radius = 6.into();
-                    let outline = style
-                        .visuals
-                        .panel_fill
-                        .lerp_to_gamma(style.visuals.strong_text_color(), 0.52);
-                    style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1_f32, outline);
-                    style.visuals.widgets.inactive.corner_radius = 4.into();
-                    style.visuals.widgets.hovered.corner_radius = 6.into();
-                    style.visuals.widgets.active.corner_radius = 6.into();
-                });
-            }
+            design::install(ctx);
             #[cfg(target_os = "linux")]
             linux_theme::follow(ctx);
             Ok(Box::new(
@@ -277,7 +231,6 @@ struct Settings {
     doc: DocumentMut,
     raw: Option<String>,
     page: &'static str,
-    scope: usize,
     search: String,
     preferences: preferences::Preferences,
     rules: rules::Rules,
@@ -339,7 +292,6 @@ impl Settings {
             doc,
             raw,
             page,
-            scope: 0,
             search: String::new(),
             preferences: preferences::Preferences::default(),
             rules: rules::Rules::default(),
@@ -377,9 +329,6 @@ impl Settings {
         }
         if page != "All settings" {
             self.search.clear();
-        }
-        if page == "App rules" && self.scope == 0 {
-            self.scope = platform_scope(self.snapshot.profile);
         }
         self.page = page;
     }
@@ -524,7 +473,6 @@ impl Settings {
     fn revert(&mut self) {
         match Self::open(self.snapshot.clone(), self.session.clone()) {
             Ok(mut fresh) => {
-                fresh.scope = self.scope;
                 if fresh.raw.is_none() {
                     fresh.navigate(self.page);
                 }
@@ -536,7 +484,11 @@ impl Settings {
 
     fn bottom(&mut self, ctx: &egui::Context, quick: bool) {
         egui::TopBottomPanel::bottom("status")
-            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(12))
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .fill(design::footer(ctx))
+                    .inner_margin(egui::Margin::symmetric(21, 14)),
+            )
             .show(ctx, |ui| {
                 if let Some(error) = &self.error {
                     let mut close = false;
@@ -557,11 +509,30 @@ impl Settings {
                 ui.horizontal(|ui| {
                     if !quick {
                         let path = self.source.file.display().to_string();
-                        ui.add_sized(
-                            [ui.available_width() * 0.44, 26.],
-                            egui::Label::new(RichText::new(&path).small()).truncate(),
-                        )
-                        .on_hover_text(&path);
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(15., 32.), egui::Sense::hover());
+                        design::icon(ui, "File", rect.center(), design::muted(ui));
+                        let short =
+                            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                                .and_then(|home| self.source.file.strip_prefix(home).ok())
+                                .map_or_else(
+                                    || path.clone(),
+                                    |name| format!("~/{}", name.display()),
+                                );
+                        ui.allocate_ui(vec2(ui.available_width() * 0.31, 32.), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(short).color(design::muted(ui)),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&path);
+                        });
+                    }
+                    if dirty {
+                        ui.colored_label(design::accent(ui), "Unsaved changes");
+                    } else if !self.message.is_empty() {
+                        ui.colored_label(design::muted(ui), &self.message);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !quick || dirty {
@@ -570,37 +541,61 @@ impl Settings {
                             } else {
                                 "Save"
                             };
-                            if ui.add_enabled(dirty, egui::Button::new(caption)).clicked() {
+                            let save =
+                                egui::Button::new(design::bold(caption, 13.).color(if dirty {
+                                    egui::Color32::WHITE
+                                } else {
+                                    ui.visuals().text_color()
+                                }))
+                                .min_size(vec2(119., 34.))
+                                .corner_radius(8)
+                                .fill(if dirty {
+                                    egui::Color32::from_rgb(188, 67, 4)
+                                } else {
+                                    design::border(ui)
+                                })
+                                .stroke(egui::Stroke::NONE);
+                            if ui.add_enabled(dirty, save).clicked() {
                                 self.try_save(false);
                             }
-                            if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
+                            if ui
+                                .add_enabled(
+                                    dirty,
+                                    egui::Button::new(design::bold("Revert", 13.)).frame(false),
+                                )
+                                .clicked()
+                            {
                                 self.revert();
                             }
                         }
-                        ui.small(if dirty {
-                            "Unsaved changes"
-                        } else {
-                            &self.message
-                        });
                     });
                 });
             });
     }
     fn sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("navigation")
-            .exact_width(206.)
+            .exact_width(if ctx.screen_rect().width() < 860. {
+                194.
+            } else {
+                224.
+            })
             .resizable(false)
-            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(14))
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .fill(design::rail(ctx))
+                    .inner_margin(15),
+            )
             .show(ctx, |ui| {
-                ui.add_space(5.);
+                ui.add_space(12.);
                 ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(vec2(32., 32.), egui::Sense::hover());
+                    ui.add_space(4.);
+                    let (rect, _) = ui.allocate_exact_size(vec2(34., 34.), egui::Sense::hover());
                     ui.painter()
                         .rect_filled(rect, 7, egui::Color32::from_rgb(37, 32, 29));
                     for (x, y, w, h, color) in [
-                        (5., 5., 12., 22., egui::Color32::from_rgb(250, 124, 41)),
-                        (19., 5., 8., 10., egui::Color32::from_gray(94)),
-                        (19., 17., 8., 10., egui::Color32::from_gray(79)),
+                        (5., 5., 13., 24., egui::Color32::from_rgb(247, 112, 24)),
+                        (20., 5., 9., 11., egui::Color32::from_gray(94)),
+                        (20., 18., 9., 11., egui::Color32::from_gray(79)),
                     ] {
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h)),
@@ -608,34 +603,42 @@ impl Settings {
                             color,
                         );
                     }
-                    ui.label(RichText::new("AeroGrid").strong().size(20.));
+                    ui.label(design::bold("AeroGrid", 18.));
                 });
-                ui.add_space(12.);
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("Search settings")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
+                ui.add_space(11.);
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .margin(egui::Margin {
+                            left: 30,
+                            right: 7,
+                            top: 9,
+                            bottom: 9,
+                        })
+                        .hint_text(egui::RichText::new("Search settings").color(design::muted(ui)))
+                        .desired_width(f32::INFINITY),
+                );
+                design::icon(
+                    ui,
+                    "Search",
+                    search.rect.left_center() - vec2(15., 0.),
+                    design::muted(ui),
+                );
+                if search.changed() {
                     self.navigate("All settings");
                 }
-                ui.add_space(7.);
+                ui.add_space(11.);
+                ui.spacing_mut().item_spacing.y = 3.;
                 egui::ScrollArea::vertical()
                     .id_salt("categories")
                     .show(ui, |ui| {
+                        let count = rules::count(&self.doc);
                         for (i, &page) in PAGES.iter().enumerate() {
-                            if i == 4 || i == 8 {
+                            if i == 4 || i == 7 {
+                                ui.add_space(8.);
                                 ui.separator();
+                                ui.add_space(8.);
                             }
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 33.],
-                                    egui::SelectableLabel::new(self.page == page, page),
-                                )
-                                .clicked()
-                            {
+                            if design::navigation(ui, page, self.page == page, count).clicked() {
                                 self.navigate(page);
                             }
                         }
@@ -644,31 +647,16 @@ impl Settings {
     }
     fn panel(&mut self, ctx: &egui::Context, quick: bool) {
         let frame =
-            egui::Frame::central_panel(&ctx.style()).inner_margin(if quick { 15 } else { 23 });
+            egui::Frame::central_panel(&ctx.style()).inner_margin(if quick { 15 } else { 30 });
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             if !quick {
-                ui.horizontal(|ui| {
-                    ui.heading(self.page);
-                    if self.page != "Edit TOML" && self.page != "Platform" {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            egui::ComboBox::from_id_salt("scope")
-                                .width(147.)
-                                .selected_text(SCOPES[self.scope].0)
-                                .show_ui(ui, |ui| {
-                                    for (i, (name, _)) in SCOPES.iter().enumerate() {
-                                        ui.selectable_value(&mut self.scope, i, *name);
-                                    }
-                                });
-                            ui.label("Editing");
-                        });
-                    }
-                });
-                ui.add_space(12.);
+                ui.heading(design::bold(self.page, 23.));
+                ui.add_space(15.);
             }
-            let scope = SCOPES[self.scope].1;
+            let scope = &[];
             let profile = self.snapshot.profile;
             let scroll = egui::ScrollArea::vertical()
-                .id_salt((self.page, self.scope, quick))
+                .id_salt((self.page, quick))
                 .auto_shrink([false, false]);
             scroll.show(ui, |ui| {
                 if quick || self.page == "App rules" {
@@ -687,8 +675,6 @@ impl Settings {
                         self.navigate("App rules");
                         self.resize(ctx);
                     }
-                } else if self.page == "Shortcuts" {
-                    self.shortcuts.ui(ui, &mut self.doc, scope, profile);
                 } else if let Some(raw) = &mut self.raw {
                     ui.label("Edit the full configuration, including custom callbacks.");
                     ui.add(
@@ -697,9 +683,22 @@ impl Settings {
                             .desired_width(f32::INFINITY)
                             .desired_rows(25),
                     );
+                } else if self.page == "Shortcuts" {
+                    let before = self.doc.clone();
+                    self.shortcuts.ui(ui, &mut self.doc, scope, profile);
+                    if before.to_string() != self.doc.to_string() {
+                        shared::reconcile(&before, &mut self.doc);
+                    }
                 } else {
+                    // Display what the current desktop actually uses. Copy only
+                    // explicit edits back so navigation never flattens overrides.
+                    let before = shared::active(&self.doc, profile);
+                    let mut edited = before.clone();
                     self.preferences
-                        .ui(ui, &mut self.doc, scope, self.page, &self.search, profile);
+                        .ui(ui, &mut edited, scope, self.page, &self.search, profile);
+                    if before.to_string() != edited.to_string() {
+                        shared::commit(&before, &edited, &mut self.doc);
+                    }
                     if let Some(page) = self.preferences.requested_page.take() {
                         self.navigate(page);
                     }

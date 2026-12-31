@@ -1,5 +1,8 @@
 mod catalog;
 mod collections;
+mod illustrations;
+
+use super::design;
 
 use aero_config::TargetProfile;
 use catalog::{FIELDS, Field};
@@ -14,7 +17,7 @@ pub(super) struct Preferences {
     new_variable: (String, String),
     new_assignment: (String, String),
     new_workspace: String,
-    layer: String,
+    adding_label: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -146,105 +149,185 @@ fn matches_search(field: &Field, query: &str) -> bool {
     query.split_whitespace().all(|word| text.contains(word))
 }
 
+fn help(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(13.).color(design::muted(ui)));
+}
+
+fn description(ui: &mut egui::Ui, title: &str, detail: &str) {
+    ui.label(design::bold(title, 13.));
+    help(ui, detail);
+}
+
+fn divider(ui: &mut egui::Ui) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.), egui::Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, (1_f32, design::border(ui)));
+}
+
+fn row(
+    ui: &mut egui::Ui,
+    title: &str,
+    detail: &str,
+    control_width: f32,
+    control: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        let label_width = ui.available_width() - control_width - ui.spacing().item_spacing.x;
+        ui.vertical(|ui| {
+            ui.set_width(label_width);
+            description(ui, title, detail);
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+    });
+}
+
+fn form(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    design::card(ui)
+        .inner_margin(egui::Margin::symmetric(15, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            contents(ui);
+        });
+}
+
 impl Preferences {
     pub(super) fn ui(
         &mut self,
         ui: &mut egui::Ui,
         doc: &mut DocumentMut,
-        scope: &[&str],
+        _scope: &[&str],
         page: &str,
         search: &str,
         profile: TargetProfile,
     ) {
-        let layer = scope.join(".");
-        if self.layer != layer {
-            *self = Self {
-                layer,
-                ..Self::default()
-            };
-        }
         let all = page == "All settings";
         let query = search.to_lowercase().replace(['-', '.', '_'], " ");
-        let mut group = "";
-        let mut owner = "";
-        ui.spacing_mut().interact_size.y = 28.0;
-        for field in FIELDS {
-            if (!all && page != field.page) || !matches_search(field, &query) {
+        let mut shown = false;
+        ui.spacing_mut().item_spacing = egui::vec2(8., 4.);
+        ui.spacing_mut().interact_size.y = 32.;
+        ui.spacing_mut().button_padding = egui::vec2(10., 5.);
+        let border = design::border(ui);
+        let surface = design::surface(ui);
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = surface;
+        widgets.inactive.bg_fill = surface;
+        widgets.inactive.bg_stroke = egui::Stroke::new(1_f32, border);
+        widgets.inactive.corner_radius = 6.into();
+        widgets.hovered.corner_radius = 6.into();
+        widgets.active.corner_radius = 6.into();
+        for group in FIELDS.chunk_by(|a, b| a.group == b.group && a.page == b.page) {
+            let fields: Vec<_> = group
+                .iter()
+                .filter(|f| {
+                    (all || page == f.page)
+                        && f.page != "Platform"
+                        && restricted(f, &[]).is_none()
+                        && matches_search(f, &query)
+                })
+                .collect();
+            let Some(first) = fields.first() else {
+                continue;
+            };
+            if shown {
+                ui.add_space(20.);
+            }
+            shown = true;
+            if !all && matches!(first.kind, Kind::Labels) {
+                self.labels(ui, doc, &[]);
                 continue;
             }
-            let compact_gaps = !all && query.trim().is_empty() && field.group == "Gaps";
-            if compact_gaps && field.key != "gaps.inner.horizontal" {
-                continue;
-            }
-            if field.group == group {
-                ui.separator();
+            let heading = if all && first.page != page {
+                format!("{}  /  {}", first.page, first.group)
             } else {
-                group = field.group;
-                ui.add_space(if owner.is_empty() { 6.0 } else { 16.0 });
-                owner = field.page;
-                if all && owner != page {
-                    ui.strong(format!("{owner}  /  {group}"));
-                } else if !matches!(field.kind, Kind::Labels) {
-                    ui.strong(group);
-                }
-                ui.add_space(4.0);
+                first.group.to_owned()
+            };
+            ui.label(design::bold(heading, 14.));
+            ui.add_space(5.);
+            let compact = !all && query.trim().is_empty();
+            let mut rows = fields.as_slice();
+            if compact && matches!(first.kind, Kind::Layout) {
+                help(ui, first.help);
+                ui.add_space(8.);
+                self.field(ui, doc, first, profile);
+                ui.add_space(6.);
+                rows = &rows[1..];
             }
-            if compact_gaps {
-                self.gap_rows(ui, doc, scope);
-                continue;
-            }
-            ui.push_id((scope, field.key), |ui| {
-                if all {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(field.key).monospace().weak()).wrap(),
-                    );
+            form(ui, |ui| {
+                if compact && first.group == "Gaps" {
+                    self.gap_rows(ui, doc, rows);
+                    return;
                 }
-                if let Some(target) = restricted(field, scope) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(field.title);
-                        ui.weak(format!("Select {target} to edit."));
+                for (i, field) in rows.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(8.);
+                        divider(ui);
+                        ui.add_space(8.);
+                    }
+                    ui.push_id(field.key, |ui| {
+                        if all {
+                            ui.label(
+                                egui::RichText::new(field.key)
+                                    .monospace()
+                                    .size(12.)
+                                    .color(design::muted(ui)),
+                            );
+                            if matches!(field.kind, Kind::Layout) {
+                                description(ui, field.title, field.help);
+                            }
+                        }
+                        self.field(ui, doc, field, profile);
                     });
-                } else {
-                    self.field(ui, doc, scope, field, profile, all);
                 }
             });
         }
-        if group.is_empty() {
-            ui.label("No matching settings. Try a different name or TOML key.");
+        if !shown {
+            help(
+                ui,
+                "No matching settings. Try a different name or TOML key.",
+            );
         }
-        ui.add_space(16.0);
+        ui.add_space(16.);
     }
 
-    fn gap_rows(&mut self, ui: &mut egui::Ui, doc: &mut DocumentMut, scope: &[&str]) {
-        for (prefix, title, help) in [
-            ("gaps.inner.", "Inner gaps", "Between windows"),
-            ("gaps.outer.", "Outer gaps", "At display edges"),
+    fn gap_rows(&mut self, ui: &mut egui::Ui, doc: &mut DocumentMut, fields: &[&Field]) {
+        for (inner, title, detail) in [
+            (true, "Inner gaps", "Between windows"),
+            (false, "Outer gaps", "At display edges"),
         ] {
-            ui.horizontal_wrapped(|ui| {
+            if !inner {
+                ui.add_space(8.);
+                divider(ui);
+                ui.add_space(8.);
+            }
+            let entries: Vec<_> = fields
+                .iter()
+                .filter(|f| f.key.starts_with("gaps.inner.") == inner)
+                .collect();
+            let (per_line, width) = if inner {
+                (2, 250.)
+            } else if ui.available_width() < 570. {
+                (2, 222.)
+            } else {
+                (4, 444.)
+            };
+            row(ui, title, detail, width, |ui| {
                 ui.vertical(|ui| {
-                    ui.set_width(135.0);
-                    ui.label(title);
-                    ui.label(help);
-                });
-                for field in FIELDS.iter().filter(|field| field.key.starts_with(prefix)) {
-                    ui.push_id(field.key, |ui| {
-                        ui.vertical(|ui| {
-                            ui.label(field.title);
-                            let keys = path(scope, field.key);
-                            let current = effective(doc, scope, field.key);
-                            if let Some(value) = self.scalar(ui, field, current) {
-                                put(doc, &keys, value);
-                            }
-                            if !scope.is_empty() {
-                                if get(doc, &keys).is_none() {
-                                    ui.weak("Inherited");
-                                } else if ui.small_button("Inherit").clicked() {
-                                    remove(doc.as_item_mut(), &keys);
-                                }
+                    ui.set_width(width);
+                    for group in entries.chunks(per_line) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            for field in group.iter().rev() {
+                                ui.push_id(field.key, |ui| {
+                                    let keys = path(&[], field.key);
+                                    if let Some(value) = self.scalar(ui, field, get(doc, &keys)) {
+                                        put(doc, &keys, value);
+                                    }
+                                    help(ui, field.title);
+                                });
                             }
                         });
-                    });
-                }
+                    }
+                });
             });
         }
     }
@@ -253,94 +336,122 @@ impl Preferences {
         &mut self,
         ui: &mut egui::Ui,
         doc: &mut DocumentMut,
-        scope: &[&str],
         field: &Field,
         profile: TargetProfile,
-        all: bool,
     ) {
-        let keys = path(scope, field.key);
-        let local = get(doc, &keys).is_some();
-        let current = effective(doc, scope, field.key);
-        let inherited = !scope.is_empty() && !local;
-        match field.kind {
-            Kind::Labels if !all => self.labels(ui, doc, scope),
+        if matches!(field.kind, Kind::Map) {
+            self.map(ui, doc, &[], field);
+            return;
+        }
+        let keys = path(&[], field.key);
+        let current = get(doc, &keys);
+        let mut change = None;
+        let mut reset = false;
+        let builder = egui::UiBuilder::new().sense(egui::Sense::click());
+        let version = doc.get("config-version").and_then(Item::as_integer);
+        let response = ui.scope_builder(builder, |ui| match field.kind {
             Kind::Labels => self.link(ui, field, "Workspaces"),
             Kind::Link(page) => self.link(ui, field, page),
-            Kind::Map => self.map(ui, doc, scope, field),
-            Kind::Persistent if doc.get("config-version").and_then(Item::as_integer) != Some(2) => {
-                ui.label("Version 1 keeps workspaces from shortcuts and display assignments. To edit this list, select version 2 in General.");
-                if ui.link("General").clicked() {
-                    self.requested_page = Some("General");
-                }
-            }
-            _ => {
-                let mut change = None;
-                let mut reset = false;
-                ui.horizontal(|ui| {
-                    if !matches!(field.kind, Kind::Toggle(_)) {
-                        ui.label(field.title);
-                    }
-                    if let Kind::Toggle(default) = field.kind {
-                        let mut v = current.and_then(Item::as_bool).unwrap_or(default);
-                        if ui.checkbox(&mut v, field.title).changed() {
-                            change = Some(v.into());
-                        }
-                    }
-                    if inherited {
-                        ui.weak("Inherited");
-                    }
-                    if local
-                        && ui
-                            .small_button(if scope.is_empty() { "Reset" } else { "Inherit" })
-                            .on_hover_text("Remove this setting from the selected layer")
-                            .clicked()
-                    {
-                        reset = true;
-                    }
-                    if matches!(
-                        field.kind,
-                        Kind::Choice(_) | Kind::Number(_) | Kind::Version
-                    ) {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            change = self.scalar(ui, field, current);
-                        });
+            Kind::Map => {}
+            Kind::Persistent if version != Some(2) => {
+                let detail = "Version 1 uses shortcuts and display assignments. Select version 2 to edit this list.";
+                row(ui, field.title, detail, 90., |ui| {
+                    if ui.link("General").clicked() {
+                        self.requested_page = Some("General");
                     }
                 });
-                let help = match (field.key, current.and_then(Item::as_str)) {
-                    ("new-window-placement", Some("root")) => {
-                        "Join the workspace root, even when a nested group has focus."
-                    }
-                    ("new-window-placement", _) => {
-                        "Use the focused group’s layout. If no tiled window is focused here, join the workspace root."
-                    }
-                    _ => field.help,
-                };
-                ui.label(help);
-                match field.kind {
-                    Kind::Layout => {
-                        change = layouts(ui, current.and_then(Item::as_str).unwrap_or("tiles"));
-                    }
-                    Kind::List => change = self.list(ui, field, current, profile),
-                    Kind::Persistent => change = self.persistent(ui, current),
-                    _ => {}
-                }
-                if reset {
-                    remove(doc.as_item_mut(), &keys);
-                } else if let Some(value) = change {
-                    put(doc, &keys, value);
-                }
             }
+            Kind::Persistent | Kind::List => {
+                description(ui, field.title, field.help);
+                ui.add_space(5.);
+                change = if matches!(field.kind, Kind::List) {
+                    self.list(ui, field, current, profile)
+                } else {
+                    self.persistent(ui, current)
+                };
+            }
+            Kind::Layout => {
+                let layout = current.and_then(Item::as_str).unwrap_or("tiles");
+                change = illustrations::layouts(ui, layout);
+            }
+            Kind::Toggle(default) => row(ui, field.title, field.help, 36., |ui| {
+                let mut v = current.and_then(Item::as_bool).unwrap_or(default);
+                if design::toggle(ui, &mut v).changed() {
+                    change = Some(v.into());
+                }
+            }),
+            _ if field.key == "new-window-placement" => {
+                change = self.placement(ui, field, current);
+            }
+            _ => row(ui, field.title, field.help, 118., |ui| {
+                change = self.scalar(ui, field, current);
+            }),
+        }).response;
+        if current.is_some() && !matches!(field.kind, Kind::Labels | Kind::Link(_)) {
+            response.context_menu(|ui| {
+                if ui.button("Reset to default").clicked() {
+                    reset = true;
+                    ui.close_menu();
+                }
+            });
+        }
+        if reset {
+            remove(doc.as_item_mut(), &keys);
+        } else if let Some(value) = change {
+            put(doc, &keys, value);
         }
     }
 
+    fn placement(
+        &mut self,
+        ui: &mut egui::Ui,
+        field: &Field,
+        current: Option<&Item>,
+    ) -> Option<Value> {
+        let focused = current.and_then(Item::as_str) != Some("root");
+        let (explanation, caption) = if focused {
+            (
+                "Use the focused group’s layout. If no tiled window is focused here, join the workspace root.",
+                "Here, the orange window joins the accordion.",
+            )
+        } else {
+            (
+                "Use the workspace’s top-level layout, even when a window in a nested group has focus.",
+                "Here, the orange window becomes a third tile.",
+            )
+        };
+        let mut change = None;
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() * 0.255).min(156.);
+            let start = ui.cursor().min;
+            ui.add_space(width + 20.);
+            let text = ui
+                .vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(design::bold(field.title, 13.));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            change = self.scalar(ui, field, current);
+                        });
+                    });
+                    ui.add_space(3.);
+                    help(ui, explanation);
+                    help(ui, caption);
+                })
+                .response
+                .rect;
+            illustrations::placement(ui, focused, width, egui::pos2(start.x, text.center().y));
+        });
+        ui.add_space(4.);
+        change
+    }
+
     fn link(&mut self, ui: &mut egui::Ui, field: &Field, page: &'static str) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(field.title);
+        row(ui, field.title, field.help, 120., |ui| {
             if ui.link(page).clicked() {
                 self.requested_page = Some(page);
             }
         });
-        ui.label(field.help);
     }
 
     fn raw(&mut self, ui: &mut egui::Ui) {
@@ -358,38 +469,45 @@ impl Preferences {
         match field.kind {
             Kind::Number(default) => {
                 if current.is_some_and(|item| !item.is_integer()) {
-                    self.raw(ui);
-                    ui.weak("Per display");
+                    if ui
+                        .link("TOML")
+                        .on_hover_text("Edit per-display values")
+                        .clicked()
+                    {
+                        self.requested_page = Some("Edit TOML");
+                    }
                     return None;
                 }
                 let mut v = current.and_then(Item::as_integer).unwrap_or(default);
-                let range = if field.key == "mask-key-vk" {
-                    0..=255
-                } else {
-                    i64::from(i32::MIN)..=i64::from(i32::MAX)
-                };
+                let range = i64::from(i32::MIN)..=i64::from(i32::MAX);
+                ui.spacing_mut().interact_size.x = 54.;
+                ui.spacing_mut().button_padding.x = 4.;
                 ui.add(egui::DragValue::new(&mut v).range(range))
                     .changed()
                     .then(|| v.into())
             }
             Kind::Version => {
-                let mut v = current.and_then(Item::as_integer).unwrap_or(1);
-                let before = v;
-                ui.selectable_value(&mut v, 2, "2");
-                ui.selectable_value(&mut v, 1, "1");
+                let before = current.and_then(Item::as_integer).unwrap_or(1);
+                let mut v = before;
+                picker(ui, 104., &before.to_string()).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut v, 1, "1");
+                    ui.selectable_value(&mut v, 2, "2");
+                });
                 (before != v).then(|| v.into())
             }
             Kind::Choice(options) => {
                 let before = current.and_then(Item::as_str).unwrap_or(options[0]);
                 let mut v = before;
-                egui::ComboBox::from_id_salt("choice")
-                    .width(158.0)
-                    .selected_text(display(v))
-                    .show_ui(ui, |ui| {
-                        for &choice in options {
-                            ui.selectable_value(&mut v, choice, display(choice));
-                        }
-                    });
+                let width = if field.key == "new-window-placement" {
+                    140.
+                } else {
+                    104.
+                };
+                picker(ui, width, &display(v)).show_ui(ui, |ui| {
+                    for &choice in options {
+                        ui.selectable_value(&mut v, choice, display(choice));
+                    }
+                });
                 (before != v).then(|| v.into())
             }
             _ => None,
@@ -397,12 +515,29 @@ impl Preferences {
     }
 }
 
+fn picker(ui: &mut egui::Ui, width: f32, text: &str) -> egui::ComboBox {
+    ui.spacing_mut().icon_width = 12.;
+    ui.spacing_mut().icon_spacing = 5.;
+    egui::ComboBox::from_id_salt("choice")
+        .width(width)
+        .selected_text(text)
+        .icon(|ui, r, _, _, _| {
+            let c = r.center();
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    c + egui::vec2(-4., -2.),
+                    c + egui::vec2(0., 2.),
+                    c + egui::vec2(4., -2.),
+                ],
+                (1.6_f32, ui.visuals().text_color()),
+            ));
+        })
+}
+
 fn display(value: &str) -> String {
     match value {
         "focused" => "Focused group".into(),
         "root" => "Workspace root".into(),
-        "register-hotkey" => "RegisterHotKey".into(),
-        "low-level-hook" => "Low-level hook".into(),
         _ => {
             let mut text = value.to_owned();
             if let Some(first) = text.get_mut(..1) {
@@ -410,67 +545,6 @@ fn display(value: &str) -> String {
             }
             text
         }
-    }
-}
-
-fn layouts(ui: &mut egui::Ui, current: &str) -> Option<Value> {
-    let mut change = None;
-    ui.columns(2, |columns| {
-        for (ui, (name, help)) in columns.iter_mut().zip([
-            ("tiles", "Fit windows side by side."),
-            ("accordion", "Stack windows with visible edges."),
-        ]) {
-            let selected = name == current;
-            let mut frame = egui::Frame::group(ui.style());
-            if selected {
-                frame.stroke = ui.visuals().selection.stroke;
-            }
-            let response = frame
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        if ui.available_width() > 220.0 {
-                            layout_preview(ui, name, selected);
-                        }
-                        ui.vertical(|ui| {
-                            if ui.radio(selected, display(name)).clicked() {
-                                change = Some(name.into());
-                            }
-                            ui.label(help);
-                        });
-                    });
-                })
-                .response;
-            if response.interact(egui::Sense::click()).clicked() {
-                change = Some(name.into());
-            }
-        }
-    });
-    change
-}
-
-fn layout_preview(ui: &mut egui::Ui, name: &str, selected: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(76.0, 52.0), egui::Sense::hover());
-    let accent = if selected {
-        ui.visuals().selection.stroke.color
-    } else {
-        ui.visuals().weak_text_color()
-    };
-    let tile = |x, y, w, h, fill| {
-        let r = egui::Rect::from_min_size(rect.min + egui::vec2(x, y), egui::vec2(w, h));
-        ui.painter().rect_filled(r, 4.0, fill);
-        ui.painter()
-            .rect_stroke(r, 4.0, (1.0, accent), egui::StrokeKind::Inside);
-    };
-    let bg = ui.visuals().extreme_bg_color;
-    if name == "tiles" {
-        tile(0.0, 0.0, 36.0, 52.0, accent);
-        tile(40.0, 0.0, 36.0, 24.0, bg);
-        tile(40.0, 28.0, 36.0, 24.0, bg);
-    } else {
-        tile(16.0, 0.0, 60.0, 52.0, bg);
-        tile(8.0, 0.0, 60.0, 52.0, bg);
-        tile(0.0, 0.0, 60.0, 52.0, accent);
     }
 }
 
@@ -548,6 +622,7 @@ mod tests {
         let mut doc: DocumentMut = aero_config::DEFAULT_CONFIG_TOML.parse()?;
         let before = doc.to_string();
         let ctx = egui::Context::default();
+        design::install(&ctx);
         let mut prefs = Preferences::default();
         for page in [
             "General",

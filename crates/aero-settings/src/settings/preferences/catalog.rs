@@ -66,7 +66,7 @@ catalog! {
             "persistent-workspaces" => ("Keep these workspaces available", "These workspaces exist even when empty.", Persistent),
         }
         "Display assignments" => {
-            "workspace-to-monitor-force-assignment" => ("Pin workspaces to displays", "Use main, secondary, a display number or a name pattern. This table replaces inherited assignments.", Map),
+            "workspace-to-monitor-force-assignment" => ("Pin workspaces to displays", "Use main, secondary, a display number or a name pattern.", Map),
         }
     }
     "App rules" => {
@@ -84,8 +84,6 @@ catalog! {
         "Modes & bindings" => {
             "mode.main.binding" => ("Main mode", "Shortcut keys and actions.", Link("Shortcuts")),
             "mode.service.binding" => ("Service mode", "Shortcuts in additional modes.", Link("Shortcuts")),
-            "mode.main.unbind" => ("Remove inherited shortcuts", "Platform overrides only.", Link("Shortcuts")),
-            "mode.main.clear-bindings" => ("Clear inherited bindings", "Start a platform mode without inherited shortcuts.", Link("Shortcuts")),
         }
     }
     "Automation" => {

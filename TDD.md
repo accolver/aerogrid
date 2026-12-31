@@ -48,6 +48,10 @@
 Desktop Settings adds optional `workspace-labels` and exact-ID `app-launch` tables
 as AeroGrid-only keys (§4). Legacy files require a separate AeroGrid copy before
 using either extension. Neither extension synthesizes shell commands or callbacks.
+Settings uses the shared configuration. A structured edit reconciles only that
+preference in existing overlays; explicit platform customization remains available
+in TOML. Legacy migration and first-file creation use the discovery home resolver,
+including its account lookup when HOME is missing, never a symlink target's parent.
 
 AeroGrid product names intentionally differ from the upstream AeroSpace oracle. Ship `aerogrid`, `aerogrid-daemon` and `aerogrid-watchdog`. Use AeroGridDaemon inside AeroGrid.app to avoid a case-insensitive filename collision with the CLI. Retain the upstream config grammar and legacy file lookup.
 
@@ -419,7 +423,7 @@ An action can only present an editor: changing the file requires a separate expl
 user gesture. Keep PID, config path and app metadata out of bridge snapshots. Retain native
 tray authorization, overflow access, recovery and quit. Missing icons never identify a rule.
 
-`[os.<platform>.app-launch."<app-id>"]` is an opt-in exact-match table with optional
+`[app-launch."<app-id>"]` is a shared opt-in exact-match table with optional
 `floating = true` and `workspace = "M"` for new eligible top-level windows. No embedded
 command construction. This is initial placement, **not** reordering or speculatively executing
 `on-window-detected`: custom callbacks still run once in order against the resulting snapshot
@@ -429,6 +433,11 @@ reinterpret native fullscreen/hidden, ignored, transient, or restored windows as
 Initial discovery must remain distinguishable from an interactive launch. Resolve placement
 before the first layout emission, through normal world insertion, focus, echo and WAL paths.
 Never issue a direct OS geometry operation from the editor. Never persist an inferred app ID.
+Follow the destination only on the first eligible interactive window of a launched
+application. Remember observed process lifetimes across last-window closure when
+available. Adoption, restoration, duplicate events, background/hidden windows,
+subsequent windows and reloads never initiate this switch. Use normal focus paths
+after insertion, before callbacks and first layout; preserve later callback overrides.
 
 ### 4.1 Discovery, Empty-File vs. Default-Config Semantics & Auto-Reload
 

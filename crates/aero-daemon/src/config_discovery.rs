@@ -4,7 +4,7 @@
 //! 1. Explicit `--config-path <path>` (always selected; caller fails fatally if unreadable).
 //! 2. Probe `AeroGrid` locations first, falling back to the legacy `AeroSpace` pair:
 //!    - Unix (macOS & Linux):
-//!      - `$HOME/.aerogrid.toml` (falling back to `getpwuid_r` when `HOME` is unset/empty)
+//!      - `$HOME/.aerogrid.toml` (falling back to `getpwuid_r` when `HOME` is missing or not absolute)
 //!      - `${XDG_CONFIG_HOME:-$HOME/.config}/aerogrid/aerogrid.toml` (relative `XDG_CONFIG_HOME` ignored per XDG spec)
 //!    - Windows:
 //!      - `%USERPROFILE%\.aerogrid.toml`
@@ -161,6 +161,21 @@ fn select_existing_candidates(existing: Vec<PathBuf>) -> ConfigDiscovery {
     }
 }
 
+/// Discovery and editor writes must agree even in a scrubbed Settings process.
+pub(crate) fn config_home_dir() -> Option<PathBuf> {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = std::env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    #[cfg(unix)]
+    let home = home.or_else(|| {
+        aero_ipc::unix_sec::resolve_current_user_home_dir()
+            .ok()
+            .filter(|p| p.is_absolute())
+    });
+    home
+}
+
 /// Discovers the configuration file using the live process environment (and POSIX `getpwuid_r`
 /// fallback on Unix when `HOME` is scrubbed by `launchd` / `systemd`).
 #[must_use]
@@ -169,34 +184,17 @@ pub fn discover_config_file_from_env(explicit: Option<&Path>) -> ConfigDiscovery
         return ConfigDiscovery::File(path.to_path_buf());
     }
 
+    let home = config_home_dir();
     #[cfg(windows)]
     {
-        let userprofile = std::env::var_os("USERPROFILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
         let appdata = std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        discover_config_file_windows(None, userprofile.as_deref(), appdata.as_deref())
+        discover_config_file_windows(None, home.as_deref(), appdata.as_deref())
     }
 
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
-        let home = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| aero_ipc::unix_sec::resolve_current_user_home_dir().ok());
-        let xdg = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        discover_config_file(None, home.as_deref(), xdg.as_deref())
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        let home = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
         let xdg = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);

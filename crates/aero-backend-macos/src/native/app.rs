@@ -1435,7 +1435,7 @@ fn register_workspace_app_observers(
                 && meta.app_id != LOCK_SCREEN_BUNDLE_ID
                 && meta.activation_policy == MacosActivationPolicy::Regular
             {
-                p1.enumerate_app(meta);
+                p1.on_app_launched(meta);
             }
         }
     }));

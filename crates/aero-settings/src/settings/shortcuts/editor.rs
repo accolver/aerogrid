@@ -2,7 +2,7 @@ use aero_config::TargetProfile;
 use eframe::egui;
 use toml_edit::{DocumentMut, Value};
 
-use super::{Binding, Model, describe, model, paint_caps, primary, title};
+use super::{Binding, Model, describe, design, model, paint_caps, primary, title};
 
 #[derive(Default)]
 pub(super) struct Editor {
@@ -75,7 +75,7 @@ impl Editor {
     }
 
     fn recorder(&mut self, ui: &mut egui::Ui, profile: TargetProfile) {
-        ui.strong("Shortcut");
+        ui.label(design::bold("Shortcut", 13.0));
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 94.0), egui::Sense::click());
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -85,12 +85,23 @@ impl Editor {
             "Click to record a shortcut"
         };
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
-        let style = ui.style().interact(&response);
+        let active = self.recording || response.hovered() || response.has_focus();
         ui.painter().rect(
             rect,
             10,
-            ui.visuals().extreme_bg_color,
-            style.bg_stroke,
+            if active {
+                design::tint(ui)
+            } else {
+                design::surface(ui)
+            },
+            (
+                1.0,
+                if active {
+                    design::accent(ui)
+                } else {
+                    design::border(ui)
+                },
+            ),
             egui::StrokeKind::Inside,
         );
         let key = if self.key.is_empty() {
@@ -108,7 +119,7 @@ impl Editor {
             egui::Align2::CENTER_CENTER,
             hint,
             egui::FontId::proportional(12.0),
-            ui.visuals().weak_text_color(),
+            design::muted(ui),
         );
         if response.clicked() {
             response.request_focus();
@@ -118,7 +129,7 @@ impl Editor {
             ui.painter().rect_stroke(
                 response.rect,
                 10,
-                ui.visuals().selection.stroke,
+                (2.0, design::accent(ui)),
                 egui::StrokeKind::Inside,
             );
         }
@@ -136,26 +147,20 @@ impl Editor {
         });
     }
 
-    fn header(&mut self, ui: &mut egui::Ui, scope: &[&str], mode: &str, model: &Model) {
-        ui.heading(if self.old.is_some() {
-            "Edit shortcut"
-        } else {
-            "Add shortcut"
-        });
-        let subtitle = self.old.as_ref().map_or_else(
-            || {
-                if scope.is_empty() {
-                    "All platforms".into()
-                } else {
-                    scope.join(" / ")
-                }
+    fn header(&mut self, ui: &mut egui::Ui, mode: &str, model: &Model) {
+        ui.label(design::bold(
+            if self.old.is_some() {
+                "Edit shortcut"
+            } else {
+                "Add shortcut"
             },
-            |r| describe(r.action(), model).1,
-        );
-        ui.weak(format!("{subtitle} · {} mode", title(mode)));
-        if self.old.as_ref().is_some_and(|r| r.inherited) {
-            ui.weak("Inherited · Changes apply only to this platform.");
+            18.0,
+        ));
+        let mut subtitle = format!("{} mode", title(mode));
+        if let Some(row) = &self.old {
+            subtitle = format!("{} · {subtitle}", describe(row.action(), model).1);
         }
+        ui.colored_label(design::muted(ui), subtitle);
         ui.add_space(10.0);
         let edit = |ui: &mut egui::Ui| {
             let field = if self.command.trim_start().starts_with('[') {
@@ -177,7 +182,7 @@ impl Editor {
         if self.old.is_some() {
             ui.collapsing("AeroGrid command", edit);
         } else {
-            ui.strong("AeroGrid command");
+            ui.label(design::bold("AeroGrid command", 13.0));
             ui.scope(edit);
         }
     }
@@ -209,7 +214,7 @@ impl Editor {
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(375.0_f32.min(ctx.screen_rect().width() - 64.0));
-                self.header(ui, scope, mode, model);
+                self.header(ui, mode, model);
                 ui.add_space(6.0);
                 self.recorder(ui, profile);
                 let valid = self.validate(model, mode, profile);
@@ -249,19 +254,21 @@ impl Editor {
                 });
             });
         if remove || apply {
-            let result = if remove {
-                model::change(doc, scope, mode, self.old.as_ref(), None, false)
-            } else {
-                self.value().and_then(|value| {
-                    model::change(
-                        doc,
-                        scope,
-                        mode,
-                        self.old.as_ref(),
-                        Some((self.key.trim(), value)),
+            let edit = |draft: &mut DocumentMut| {
+                let (new, same) = if remove {
+                    (None, false)
+                } else {
+                    (
+                        Some((self.key.trim(), self.value()?)),
                         self.validate(model, mode, profile)?,
                     )
-                })
+                };
+                model::change(draft, scope, mode, self.old.as_ref(), new, same)
+            };
+            let result = if scope.is_empty() {
+                model.edit_bindings(doc, mode, edit)
+            } else {
+                edit(doc)
             };
             match result {
                 Ok(()) => {

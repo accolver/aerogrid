@@ -2,6 +2,7 @@
 mod editor;
 mod mapping;
 mod model;
+mod symbols;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +13,7 @@ use aero_config::TargetProfile;
 use eframe::egui;
 use toml_edit::DocumentMut;
 
+use super::design;
 use editor::Editor;
 use model::{Binding, Model};
 
@@ -32,7 +34,7 @@ fn title(text: &str) -> String {
     })
 }
 
-// The parent passes the running backend even when editing another OS.
+// Resolve scoped workspace annotations against the corresponding key map.
 fn scope_profile(scope: &[&str], host: TargetProfile) -> TargetProfile {
     match scope {
         ["os", "macos"] => TargetProfile::MacOs,
@@ -82,7 +84,7 @@ impl Shortcuts {
         scope: &[&str],
         profile: TargetProfile,
     ) {
-        let profile = scope_profile(scope, profile);
+        ui.spacing_mut().item_spacing.y = 4.0;
         let source = doc.to_string();
         let layer = scope.join(".");
         if self
@@ -130,10 +132,10 @@ impl Shortcuts {
                     || format!("No shortcut assigned to enter {} mode.", title(&self.mode)),
                     |r| format!("Enter from Main with {}", caps(&r.key, profile).join(" + ")),
                 );
-            ui.weak(hint);
+            ui.colored_label(design::muted(ui), hint);
         }
         let groups = groups(model, &self.mode);
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         filters(ui, &mut self.query, &mut self.group, &groups);
         if let Some(row) = list(ui, profile, groups, self.group, &normalize(&self.query)) {
             self.editor = Some(Editor::new(Some(row)));
@@ -155,6 +157,8 @@ fn toolbar(ui: &mut egui::Ui, mode: &mut String, model: &Model) -> (bool, bool) 
     let mut add = false;
     let mut mapping = false;
     ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = 34.0;
+        ui.spacing_mut().item_spacing.x = 10.0;
         let custom = model
             .modes
             .keys()
@@ -176,16 +180,26 @@ fn toolbar(ui: &mut egui::Ui, mode: &mut String, model: &Model) -> (bool, bool) 
                 });
         } else {
             egui::Frame::new()
-                .fill(ui.visuals().faint_bg_color)
-                .corner_radius(8)
+                .fill(design::border(ui).gamma_multiply(0.6))
+                .corner_radius(9)
                 .inner_margin(3)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().interact_size.y = 29.0;
                     for name in ["main", "service"] {
                         let selected = mode == name;
-                        let button = egui::Button::new(title(name))
-                            .frame(selected)
-                            .min_size(egui::vec2(66.0, 28.0));
+                        let button = if selected {
+                            egui::Button::new(design::bold(title(name), 13.0))
+                                .fill(design::surface(ui))
+                                .stroke((1.0, design::border(ui)))
+                        } else {
+                            egui::Button::new(
+                                egui::RichText::new(title(name)).color(design::muted(ui)),
+                            )
+                            .frame(false)
+                        }
+                        .corner_radius(6)
+                        .min_size(egui::vec2(if name == "main" { 60.0 } else { 76.0 }, 29.0));
                         if ui.add(button).clicked() {
                             name.clone_into(mode);
                         }
@@ -193,15 +207,17 @@ fn toolbar(ui: &mut egui::Ui, mode: &mut String, model: &Model) -> (bool, bool) 
                 });
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = if ui.available_width() > 245.0 {
-                "+  Add shortcut"
-            } else {
-                "+ Add"
-            };
-            add = ui.add(primary(ui, label)).clicked();
-            mapping = ui
-                .add(egui::Button::new("Key mapping").frame(false))
+            add = ui
+                .add(primary(ui, "+  Add shortcut").min_size(egui::vec2(128.0, 34.0)))
                 .clicked();
+            let button = ui.add(
+                egui::Button::new(egui::RichText::new("      Key mapping").size(12.5))
+                    .frame(false)
+                    .min_size(egui::vec2(128.0, 34.0)),
+            );
+            let center = button.rect.left_center() + egui::vec2(20.0, 0.0);
+            design::icon(ui, "Shortcuts", center, design::muted(ui));
+            mapping = button.clicked();
         });
     });
     (add, mapping)
@@ -237,10 +253,10 @@ fn list<'a>(
             continue;
         }
         matches = true;
-        ui.add_space(14.0);
-        ui.strong(group);
-        ui.add_space(3.0);
-        panel(ui).show(ui, |ui| {
+        ui.add_space(16.0);
+        ui.label(design::bold(group, 13.0));
+        ui.add_space(5.0);
+        design::card(ui).inner_margin(0).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (index, (row, name)) in visible.enumerate() {
                 if shortcut_row(ui, row, &name, profile, index != 0) {
@@ -257,20 +273,16 @@ fn list<'a>(
 }
 
 fn primary(ui: &egui::Ui, label: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        egui::RichText::new(label.to_owned())
-            .strong()
-            .color(ui.visuals().selection.stroke.color),
-    )
-    .fill(ui.visuals().selection.bg_fill)
-    .min_size(egui::vec2(62.0, 33.0))
-}
-
-fn panel(ui: &egui::Ui) -> egui::Frame {
-    egui::Frame::new()
-        .fill(ui.visuals().extreme_bg_color)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(10)
+    let ink = if ui.visuals().dark_mode {
+        design::surface(ui)
+    } else {
+        egui::Color32::WHITE
+    };
+    egui::Button::new(design::bold(label, 12.5).color(ink))
+        .fill(design::accent(ui))
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(7)
+        .min_size(egui::vec2(72.0, 34.0))
 }
 
 fn caps(key: &str, profile: TargetProfile) -> Vec<String> {
@@ -286,6 +298,7 @@ fn caps(key: &str, profile: TargetProfile) -> Vec<String> {
             "semicolon" => ";".into(),
             "slash" => "/".into(),
             "comma" => ",".into(),
+            "period" => ".".into(),
             "equal" => "=".into(),
             "minus" => "−".into(),
             _ => title(k),
@@ -309,13 +322,22 @@ fn filters(ui: &mut egui::Ui, query: &mut String, group: &mut &'static str, grou
         *group = "";
     }
     ui.horizontal(|ui| {
-        ui.spacing_mut().interact_size.y = 34.0;
-        ui.add_sized(
-            [ui.available_width() - 170.0, 34.0],
+        ui.spacing_mut().interact_size.y = 35.0;
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let search = ui.add_sized(
+            [ui.available_width() - 170.0, 35.0],
             egui::TextEdit::singleline(query)
+                .margin(egui::Margin {
+                    left: 32,
+                    right: 10,
+                    top: 5,
+                    bottom: 5,
+                })
                 .hint_text("Search actions or keys")
                 .vertical_align(egui::Align::Center),
         );
+        let center = search.rect.left_center() - egui::vec2(16.0, 0.0);
+        design::icon(ui, "Search", center, design::muted(ui));
         egui::ComboBox::from_id_salt("shortcut-group")
             .width(160.0)
             .selected_text(if group.is_empty() {
@@ -402,38 +424,54 @@ fn paint_caps(
     centered: bool,
 ) -> f32 {
     let p = ui.painter().with_clip_rect(area);
-    let edge = ui.visuals().widgets.noninteractive.bg_stroke;
+    let edge = egui::Stroke::new(1.0_f32, design::border(ui));
     let text = ui.visuals().text_color();
     let size = if centered { 14.0 } else { 12.5 };
     let height = if centered { 32.0 } else { 26.0 };
     let keys: Vec<_> = caps(key, profile)
         .into_iter()
         .map(|cap| {
+            let symbol = profile == TargetProfile::MacOs
+                && matches!(cap.as_str(), "Option" | "Shift" | "Ctrl" | "Command");
             let galley = p.layout_no_wrap(cap, egui::FontId::proportional(size), text);
-            let width = (galley.size().x + 16.0).max(height + 1.0);
-            (galley, width)
+            let width = (galley.size().x + if symbol { 35.0 } else { 16.0 }).max(height + 2.0);
+            (galley, width, symbol)
         })
         .collect();
     let mut right = area.right();
     if centered {
-        let total = keys.iter().map(|(_, w)| w + 6.0).sum::<f32>() - 6.0;
+        let total = keys.iter().map(|(_, w, _)| w + 5.0).sum::<f32>() - 5.0;
         right = area.center().x + total / 2.0;
     }
-    for (galley, w) in keys.into_iter().rev() {
+    for (galley, w, symbol) in keys.into_iter().rev() {
         let rect = egui::Rect::from_center_size(
             egui::pos2(right - w / 2.0, area.center().y),
             egui::vec2(w, height),
         );
-        p.rect_filled(rect.translate(egui::vec2(0.0, 1.5)), 5, edge.color);
+        p.rect_filled(
+            rect.translate(egui::vec2(0.0, 1.0)),
+            6,
+            design::muted(ui).gamma_multiply(0.4),
+        );
         p.rect(
             rect,
-            5,
+            6,
             ui.visuals().panel_fill,
             edge,
             egui::StrokeKind::Inside,
         );
-        p.galley(rect.center() - galley.size() / 2.0, galley, text);
-        right -= w + 6.0;
+        let mut origin = rect.center() - galley.size() / 2.0;
+        if symbol {
+            symbols::modifier(
+                &p,
+                rect.left_center() + egui::vec2(15.0, 0.0),
+                galley.text(),
+                text,
+            );
+            origin.x += 9.5;
+        }
+        p.galley(origin, galley, text);
+        right -= w + 5.0;
     }
     right
 }
@@ -457,34 +495,35 @@ fn shortcut_row(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let visuals = ui.visuals();
-        let edge = visuals.widgets.noninteractive.bg_stroke;
         if divider {
-            p.hline(rect.x_range(), rect.top(), edge);
+            p.hline(
+                rect.x_range(),
+                rect.top(),
+                (1.0, design::border(ui).gamma_multiply(0.7)),
+            );
         }
-        if response.hovered() || response.has_focus() {
-            p.rect_filled(rect.shrink(2.0), 8, visuals.widgets.hovered.weak_bg_fill);
+        let active = response.hovered() || response.has_focus();
+        if active {
+            p.rect_filled(rect.shrink(1.0), 8, design::tint(ui));
         }
-        let y = rect.center().y;
-        let pen = rect.right_center() - egui::vec2(22.0, 0.0);
-        let ink = visuals.weak_text_color();
-        p.line_segment(
-            [pen + egui::vec2(-4.0, 4.0), pen + egui::vec2(4.0, -4.0)],
-            egui::Stroke::new(2.5_f32, ink),
-        );
-        p.circle_filled(pen + egui::vec2(-6.0, 6.0), 0.9, ink);
-        let arrow = match row.action().split_whitespace().last() {
-            Some("left") => "←",
-            Some("right") => "→",
-            Some("up") => "↑",
-            Some("down") => "↓",
-            _ if row.inherited => "↳",
-            _ => "·",
+        let ink = if active {
+            design::accent(ui)
+        } else {
+            design::muted(ui)
         };
-        p.text(
-            egui::pos2(rect.left() + 24.0, y),
-            egui::Align2::CENTER_CENTER,
-            arrow,
-            egui::FontId::proportional(18.0),
+        symbols::pencil(
+            p,
+            rect.right_center() - egui::vec2(22.0, 0.0),
+            if active {
+                ink
+            } else {
+                ink.gamma_multiply(0.65)
+            },
+        );
+        symbols::action(
+            p,
+            rect.left_center() + egui::vec2(24.0, 0.0),
+            row.action(),
             ink,
         );
         let left = rect.left() + 46.0;

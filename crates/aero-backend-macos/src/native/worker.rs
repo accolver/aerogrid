@@ -36,7 +36,9 @@ use objc2_core_foundation::{
     kCFRunLoopDefaultMode,
 };
 
-use crate::engine::{DiscoveredMacOsWindow, MacOsDiscoveryOutcome, PendingMacOsWindow};
+use crate::engine::{
+    AppScan, DiscoveredMacOsWindow, LaunchScan, MacOsDiscoveryOutcome, PendingMacOsWindow,
+};
 use crate::eui::{AxCallResult, AxErrorCode};
 use crate::native::ax::{
     ax_copy_bool_attr, ax_copy_focused_window_id, ax_copy_string_attr, ax_copy_windows,
@@ -136,7 +138,7 @@ unsafe impl Sync for SendRunLoopSource {}
 
 enum WorkerMsg {
     RegisterDeferred(PendingMacOsWindow),
-    EnumerateApp(AppMetadata),
+    EnumerateApp(AppMetadata, AppScan),
     AppActivated(AppMetadata),
     UpdateAppHidden(bool),
     SubscribeWindow(u32),
@@ -174,6 +176,7 @@ struct ThreadLocalAxState {
     subscribed_windows: HashSet<u32>,
     destroyed_only_windows: HashSet<u32>,
     app_meta: Option<AppMetadata>,
+    launch_scan: LaunchScan,
     eui_timer: Option<CFRetained<CFRunLoopTimer>>,
     maintenance_timer: Option<CFRetained<CFRunLoopTimer>>,
     accessory_idle_since: Option<Instant>,
@@ -394,11 +397,19 @@ impl PidWorkerPool {
     }
 
     pub(crate) fn enumerate_app(&self, meta: AppMetadata) {
+        self.queue_scan(meta, AppScan::Inventory);
+    }
+
+    pub(crate) fn on_app_launched(&self, meta: AppMetadata) {
+        self.queue_scan(meta, AppScan::Launch);
+    }
+
+    fn queue_scan(&self, meta: AppMetadata, source: AppScan) {
         if meta.app_id == LOCK_SCREEN_BUNDLE_ID {
             return;
         }
         if let Some(handle) = self.ensure_worker(meta.pid) {
-            handle.push_msg(WorkerMsg::EnumerateApp(meta));
+            handle.push_msg(WorkerMsg::EnumerateApp(meta, source));
         }
     }
 
@@ -725,6 +736,7 @@ fn pid_worker_thread_main(
             subscribed_windows: HashSet::new(),
             destroyed_only_windows: HashSet::new(),
             app_meta: None,
+            launch_scan: LaunchScan::default(),
             eui_timer,
             maintenance_timer,
             accessory_idle_since: None,
@@ -1308,14 +1320,21 @@ fn process_worker_msg(
                 verify_and_register_deferred_window(shared, win, eng);
             }
         }
-        WorkerMsg::EnumerateApp(meta) => {
-            enumerate_app_windows_on_worker(shared, &meta, engine, false);
+        WorkerMsg::EnumerateApp(meta, source) => {
+            if source == AppScan::Launch
+                && with_tls_state(shared.pid, |st| st.launch_scan.awaiting_scan()) == Some(true)
+            {
+                // A duplicate notification cannot extend the activation deadline.
+                return;
+            }
+            enumerate_app_windows_on_worker(shared, &meta, engine, source);
         }
         WorkerMsg::AppActivated(meta) => {
             handle_app_activated_on_worker(shared, &meta, engine);
         }
         WorkerMsg::UpdateAppHidden(is_hidden) => {
             let _ = with_tls_state(shared.pid, |st| {
+                st.launch_scan.visibility_changed();
                 if let Some(ref mut meta) = st.app_meta {
                     meta.is_hidden = is_hidden;
                 }
@@ -1386,6 +1405,7 @@ fn verify_and_register_deferred_window(
     win.snapshot = snapshot;
     win.tab_fingerprint = tab_fp;
 
+    pending.created &= shared.frontmost_pid.load(Ordering::Acquire) == shared.pid;
     if eng.register_deferred_window_on_worker_if_alive(pending, &|| {
         !shared.stop_requested.load(Ordering::Acquire)
     }) {
@@ -1453,23 +1473,25 @@ unsafe extern "C-unwind" fn worker_maintenance_timer_cb(
             for wid in pending_wids {
                 subscribe_window_in_tls(st, wid);
             }
-            let newly_installed_meta = if !was_installed && st.app_observer_installed {
+            let rescan = if (!was_installed && st.app_observer_installed)
+                || st.launch_scan.awaiting_scan()
+            {
                 st.app_meta.clone()
             } else {
                 None
             };
-            let reap = newly_installed_meta.is_none()
+            let reap = rescan.is_none()
                 && st.accessory_idle_since.is_some_and(|since| {
                     st.windows.is_empty()
                         && since.elapsed().as_secs_f64() >= IDLE_ACCESSORY_REAP_SECS
                 });
-            (newly_installed_meta, reap)
+            (rescan, reap)
         })
         .unwrap_or((None, false));
 
         if let Some(meta) = rescan_meta {
             let eng = shared.engine.upgrade();
-            enumerate_app_windows_on_worker(shared, &meta, eng.as_deref(), true);
+            enumerate_app_windows_on_worker(shared, &meta, eng.as_deref(), AppScan::Retry);
             return;
         }
 
@@ -1524,14 +1546,41 @@ fn enumerate_app_windows_on_worker(
     shared: &WorkerShared,
     meta: &AppMetadata,
     engine: Option<&dyn PidWorkerEngineCallbacks>,
-    skip_tracked: bool,
+    source: AppScan,
 ) {
-    let discovered: Vec<DiscoveredMacOsWindow> = with_tls_state(shared.pid, |st| {
+    let (discovered, created) = with_tls_state(shared.pid, |st| {
         st.app_meta = Some(meta.clone());
+        let hidden = meta.is_hidden
+            || ((source == AppScan::Launch || st.launch_scan.awaiting_scan())
+                && ax_copy_bool_attr(&st.app, "AXHidden").value == Ok(true));
+        let foreground = shared.frontmost_pid.load(Ordering::Acquire) == shared.pid;
+        let created = match st.launch_scan.begin(source, foreground, hidden) {
+            Some(created) => created,
+            // DidLaunch may precede DidActivate. Never block the worker or leave
+            // a background launch eligible for a later Cmd+Tab.
+            None if st.maintenance_timer.is_some() => {
+                arm_maintenance_timer_in_tls(st, OBS_RETRY_DELAYS_SECS[0]);
+                return (Vec::new(), false);
+            }
+            None => {
+                st.launch_scan = LaunchScan::Settled;
+                false
+            }
+        };
         let fresh = ax_copy_windows(&st.app);
+        // The foreground PID can be published before its activation message
+        // reaches this worker. An empty launch scan must not consume that scan.
+        if created
+            && source == AppScan::Launch
+            && fresh.is_empty()
+            && st.maintenance_timer.is_some()
+        {
+            st.launch_scan = LaunchScan::AwaitingActivation;
+            arm_maintenance_timer_in_tls(st, OBS_RETRY_DELAYS_SECS[0]);
+        }
         let mut out = Vec::with_capacity(fresh.len());
         for (wid, elem) in fresh {
-            if skip_tracked
+            if source != AppScan::Inventory
                 && engine.is_some_and(|e| e.is_window_tracked(PlatformWindowHandle(u64::from(wid))))
             {
                 st.windows.entry(wid).or_insert(elem);
@@ -1556,13 +1605,13 @@ fn enumerate_app_windows_on_worker(
                 app_name: meta.app_name.clone(),
                 title,
                 frame,
-                app_is_hidden: meta.is_hidden,
+                app_is_hidden: hidden,
                 snapshot,
                 tab_fingerprint: tab_fp,
             });
         }
         maybe_arm_accessory_idle_reap(st);
-        out
+        (out, created)
     })
     .unwrap_or_default();
 
@@ -1575,7 +1624,7 @@ fn enumerate_app_windows_on_worker(
             let outcome = eng.on_window_observed_if_alive(
                 PendingMacOsWindow {
                     window: win,
-                    created: false,
+                    created: created && shared.frontmost_pid.load(Ordering::Acquire) == shared.pid,
                 },
                 &|| !shared.stop_requested.load(Ordering::Acquire),
             );
@@ -1592,7 +1641,7 @@ fn handle_app_activated_on_worker(
     meta: &AppMetadata,
     engine: Option<&dyn PidWorkerEngineCallbacks>,
 ) {
-    enumerate_app_windows_on_worker(shared, meta, engine, true);
+    enumerate_app_windows_on_worker(shared, meta, engine, AppScan::Activation);
     let Some(eng) = engine else {
         return;
     };
@@ -1715,6 +1764,7 @@ fn handle_ax_notification(
         }
         "AXApplicationHidden" => {
             let _ = with_tls_state(shared.pid, |st| {
+                st.launch_scan.visibility_changed();
                 if let Some(ref mut meta) = st.app_meta {
                     meta.is_hidden = true;
                 }
@@ -1732,7 +1782,7 @@ fn handle_ax_notification(
             .flatten();
             eng.on_app_hidden_state_changed(shared.pid, false);
             if let Some(meta) = meta_opt {
-                enumerate_app_windows_on_worker(shared, &meta, Some(eng), true);
+                enumerate_app_windows_on_worker(shared, &meta, Some(eng), AppScan::Unhide);
             }
         }
         _ => {}
@@ -1748,13 +1798,12 @@ fn handle_ax_window_created(
         return;
     };
     let discovered = with_tls_state(shared.pid, |st| {
-        let meta = st.app_meta.clone().unwrap_or_else(|| AppMetadata {
-            pid: shared.pid,
-            app_id: String::new(),
-            app_name: String::new(),
-            activation_policy: MacosActivationPolicy::Regular,
-            is_hidden: false,
-        });
+        // The pending scan will read this window with authoritative metadata.
+        // Do not consume its first registration with an empty bundle identifier.
+        if st.launch_scan.awaiting_scan() {
+            return None;
+        }
+        let meta = st.app_meta.clone()?;
         let frame = ax_get_frame(elem_ref)
             .value
             .unwrap_or(Rect::new(0, 0, 0, 0));
@@ -1770,7 +1819,7 @@ fn handle_ax_window_created(
             st.last_fullscreen.insert(wid, is_fs);
         }
         st.windows.insert(wid, elem_ref.retain());
-        DiscoveredMacOsWindow {
+        Some(DiscoveredMacOsWindow {
             pid: meta.pid,
             app_id: meta.app_id,
             app_name: meta.app_name,
@@ -1781,13 +1830,14 @@ fn handle_ax_window_created(
                 || ax_copy_bool_attr(&st.app, "AXHidden").value == Ok(true),
             snapshot,
             tab_fingerprint: tab_fp,
-        }
-    });
+        })
+    })
+    .flatten();
     if let Some(win) = discovered {
         let outcome = eng.on_window_observed_if_alive(
             PendingMacOsWindow {
                 window: win,
-                created: true,
+                created: shared.frontmost_pid.load(Ordering::Acquire) == shared.pid,
             },
             &|| !shared.stop_requested.load(Ordering::Acquire),
         );

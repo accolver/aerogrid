@@ -5,7 +5,10 @@ use eframe::egui;
 use toml_edit::{Array, DocumentMut, Item, Value};
 
 use super::super::shortcuts::workspace_shortcut;
-use super::{Field, Preferences, TargetProfile, effective, get, layers, path, put, remove};
+use super::{
+    Field, Preferences, TargetProfile, description, design, effective, get, help, layers, path,
+    put, remove,
+};
 
 const LABELS: &str = "workspace-labels";
 const ASSIGNMENTS: &str = "workspace-to-monitor-force-assignment";
@@ -128,7 +131,7 @@ fn entry_row(
     values: &BTreeMap<String, Value>,
 ) -> bool {
     ui.horizontal(|ui| {
-        let w = (ui.available_width() - 80.0).max(140.0);
+        let w = (ui.available_width() - 98.0).max(140.0);
         ui.add(
             egui::TextEdit::singleline(&mut draft.0)
                 .hint_text(hints.0)
@@ -153,20 +156,119 @@ fn entry_row(
     .inner
 }
 
+fn cell(ui: &mut egui::Ui, rect: egui::Rect, text: egui::RichText) {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.add(egui::Label::new(text).truncate());
+}
+
+fn table_line(ui: &mut egui::Ui, header: bool) -> [egui::Rect; 4] {
+    let height = if header { 35. } else { 50. };
+    let (r, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    if header {
+        let fill = if ui.visuals().dark_mode {
+            egui::Color32::from_gray(52)
+        } else {
+            egui::Color32::from_rgb(241, 242, 244)
+        };
+        ui.painter().rect_filled(
+            r,
+            egui::CornerRadius {
+                nw: 9,
+                ne: 9,
+                sw: 0,
+                se: 0,
+            },
+            fill,
+        );
+    } else {
+        ui.painter()
+            .hline(r.x_range(), r.top(), (1_f32, design::border(ui)));
+    }
+    let stops = [
+        14.,
+        r.width() * 0.14,
+        r.width() * 0.365,
+        r.width() * 0.71,
+        r.width() - 2.,
+    ];
+    std::array::from_fn(|i| {
+        egui::Rect::from_min_max(
+            r.min + egui::vec2(stops[i], 0.),
+            egui::pos2(r.left() + stops[i + 1] - 12., r.bottom()),
+        )
+    })
+}
+
+fn label_input(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, label: &mut String) -> bool {
+    let rect = rect.shrink2(egui::vec2(0., 9.));
+    let focused = ui.memory(|m| m.has_focus(id));
+    let clear = focused && !label.is_empty();
+    let edit = egui::TextEdit::singleline(label)
+        .id(id)
+        .hint_text("Add label")
+        .margin(egui::Margin {
+            left: 9,
+            right: if clear { 26 } else { 9 },
+            top: 6,
+            bottom: 6,
+        })
+        .vertical_align(egui::Align::Center);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let mut changed = child.add_sized(rect.size(), edit).changed();
+    if clear {
+        let c = rect.right_center() - egui::vec2(15., 0.);
+        let button = egui::Rect::from_center_size(c, egui::vec2(22., 22.));
+        let response = ui.interact(button, id.with("clear"), egui::Sense::click());
+        for y in [-3., 3.] {
+            let delta = egui::vec2(3., y);
+            ui.painter()
+                .line_segment([c - delta, c + delta], (1.6, design::muted(ui)));
+        }
+        if response.on_hover_text("Clear label").clicked() {
+            label.clear();
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl Preferences {
     fn label_header(&mut self, ui: &mut egui::Ui) {
-        ui.weak("Add a label to show [M] Music in menus. Shortcuts and app rules still use M.");
-        ui.add_space(10.0);
+        help(
+            ui,
+            "Workspaces show their ID by default. Add a label to show [M] Music, for example. Shortcuts and app rules still use M.",
+        );
+        ui.add_space(14.);
         ui.horizontal(|ui| {
-            ui.strong("Workspace labels");
+            ui.label(design::bold("Workspace labels", 14.));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
+                let search = ui.add_sized(
+                    [172., 33.],
                     egui::TextEdit::singleline(&mut self.filter)
                         .hint_text("ID or label")
-                        .desired_width(170.0),
+                        .margin(egui::Margin {
+                            left: 30,
+                            right: 8,
+                            top: 6,
+                            bottom: 6,
+                        })
+                        .vertical_align(egui::Align::Center),
                 );
+                let c = search.rect.left_center() - egui::vec2(15., 1.);
+                let stroke = (1.2_f32, design::muted(ui));
+                ui.painter().circle_stroke(c, 5., stroke);
+                ui.painter()
+                    .line_segment([c + egui::vec2(3.5, 3.5), c + egui::vec2(7., 7.)], stroke);
             });
         });
+        ui.add_space(6.);
     }
 
     pub(super) fn labels(&mut self, ui: &mut egui::Ui, doc: &mut DocumentMut, scope: &[&str]) {
@@ -174,97 +276,134 @@ impl Preferences {
         let filter = self.filter.trim().to_lowercase();
         let labels = entries(doc, scope, LABELS);
         let ids = destinations(doc, scope);
-        let w = (ui.available_width() - 52.0).max(260.0);
-        let cell = |ui: &mut egui::Ui, text: &str, part: f32| {
-            ui.add_sized([w * part, 28.0], egui::Label::new(text).truncate())
-                .on_hover_text(text);
-        };
-        ui.horizontal(|ui| {
-            cell(ui, "ID", 0.12);
-            cell(ui, "Shortcut", 0.23);
-            cell(ui, "Label (optional)", 0.35);
-            cell(ui, "Menu preview", 0.30);
-        });
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .id_salt("workspace rows")
-            .max_height(224.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                let mut shown = false;
-                for id in &ids {
-                    let mut label = labels
-                        .get(id)
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let edit_id = ui.make_persistent_id(("label", id));
-                    if !id.to_lowercase().contains(&filter)
-                        && !label.to_lowercase().contains(&filter)
-                        && !ui.memory(|memory| memory.has_focus(edit_id))
-                    {
-                        continue;
-                    }
-                    shown = true;
-                    ui.horizontal(|ui| {
-                        cell(ui, id, 0.12);
+        design::card(ui).inner_margin(0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            let columns = table_line(ui, true);
+            for (rect, name) in
+                columns
+                    .into_iter()
+                    .zip(["ID", "Shortcut", "Label (optional)", "Menu preview"])
+            {
+                cell(
+                    ui,
+                    rect,
+                    egui::RichText::new(name)
+                        .size(12.5)
+                        .color(design::muted(ui)),
+                );
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("workspace rows")
+                .max_height(250.)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let mut shown = false;
+                    for id in &ids {
+                        let mut label = labels
+                            .get(id)
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let edit_id = ui.make_persistent_id(("label", id));
+                        if !id.to_lowercase().contains(&filter)
+                            && !label.to_lowercase().contains(&filter)
+                            && !ui.memory(|m| m.has_focus(edit_id))
+                        {
+                            continue;
+                        }
+                        shown = true;
+                        let [name, key, input, preview] = table_line(ui, false);
+                        if !ui.is_rect_visible(input) && !ui.memory(|m| m.has_focus(edit_id)) {
+                            continue;
+                        }
+                        cell(ui, name, design::bold(id, 13.));
                         let shortcut = workspace_shortcut(doc, scope, id);
+                        let shortcut = if shortcut.is_empty() {
+                            "Unbound"
+                        } else {
+                            &shortcut
+                        };
                         cell(
                             ui,
-                            if shortcut.is_empty() {
-                                "Unbound"
-                            } else {
-                                &shortcut
-                            },
-                            0.23,
+                            key,
+                            egui::RichText::new(shortcut)
+                                .size(12.5)
+                                .color(design::muted(ui)),
                         );
-                        let mut keys = path(scope, LABELS);
-                        keys.push(id);
-                        let reset = !scope.is_empty() && get(doc, &keys).is_some();
-                        let width = w * 0.35 - if reset { 62.0 } else { 0.0 };
-                        if ui
-                            .add_sized(
-                                [width, 28.0],
-                                egui::TextEdit::singleline(&mut label)
-                                    .id(edit_id)
-                                    .hint_text("Add label"),
-                            )
-                            .changed()
-                        {
+                        if label_input(ui, input, edit_id, &mut label) {
                             set_label(doc, scope, id, &label);
                         }
-                        if reset && ui.small_button("Inherit").clicked() {
-                            remove(doc.as_item_mut(), &keys);
-                        }
-                        let preview = if label.is_empty() {
-                            id.clone()
+                        let text = if label.is_empty() {
+                            egui::RichText::new(id)
                         } else {
-                            format!("[{id}] {label}")
+                            egui::RichText::new(format!("[{id}] {label}")).color(design::accent(ui))
                         };
-                        cell(ui, &preview, 0.30);
-                    });
-                    ui.separator();
-                }
-                if !shown {
-                    ui.weak("No matching workspaces.");
-                }
-            });
-        if entry_row(
-            ui,
-            &mut self.new_label,
-            ("Workspace ID", "New label"),
-            &labels,
-        ) {
-            set_label(doc, scope, &self.new_label.0, &self.new_label.1);
-            self.new_label = Default::default();
-            self.filter.clear();
-        }
+                        cell(ui, preview, text);
+                    }
+                    if !shown {
+                        ui.add_sized(
+                            [ui.available_width(), 50.],
+                            egui::Label::new("No matching workspaces."),
+                        );
+                    }
+                });
+        });
+        self.label_actions(ui, doc, scope, &labels);
+    }
+
+    fn label_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut DocumentMut,
+        scope: &[&str],
+        labels: &BTreeMap<String, Value>,
+    ) {
+        ui.add_space(5.);
         ui.horizontal_wrapped(|ui| {
-            ui.weak("Clear a label to show only the ID. To remap a key, open");
+            ui.spacing_mut().item_spacing.x = 4.;
+            let (icon, _) = ui.allocate_exact_size(egui::vec2(19., 16.), egui::Sense::hover());
+            let c = icon.center();
+            ui.painter().circle_stroke(c, 6.5, (1., design::muted(ui)));
+            ui.painter().text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                "i",
+                egui::FontId::proportional(11.),
+                design::muted(ui),
+            );
+            help(
+                ui,
+                "Clear a label to show only the ID. To remap a key, open",
+            );
             if ui.link("Shortcuts").clicked() {
                 self.requested_page = Some("Shortcuts");
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .link(if self.adding_label {
+                        "Cancel"
+                    } else {
+                        "Add label"
+                    })
+                    .clicked()
+                {
+                    self.adding_label = !self.adding_label;
+                }
+            });
         });
+        if self.adding_label
+            && entry_row(
+                ui,
+                &mut self.new_label,
+                ("Workspace ID", "New label"),
+                labels,
+            )
+        {
+            set_label(doc, scope, &self.new_label.0, &self.new_label.1);
+            self.new_label = Default::default();
+            self.adding_label = false;
+            self.filter.clear();
+        }
     }
 
     pub(super) fn persistent(
@@ -345,7 +484,7 @@ impl Preferences {
                 return None;
             };
             ui.horizontal(|ui| {
-                let width = (ui.available_width() - 76.0).max(100.0);
+                let width = (ui.available_width() - 108.0).max(100.0);
                 let input = if argv {
                     egui::TextEdit::singleline(&mut text)
                 } else {
@@ -355,7 +494,7 @@ impl Preferences {
                     list.replace(i, text);
                     changed = true;
                 }
-                if ui.small_button("Remove").clicked() {
+                if ui.button("Remove").clicked() {
                     delete = Some(i);
                 }
             });
@@ -363,7 +502,7 @@ impl Preferences {
         if let Some(i) = delete {
             list.remove(i);
         } else if ui
-            .small_button(if argv { "Add argument" } else { "Add command" })
+            .button(if argv { "Add argument" } else { "Add command" })
             .clicked()
         {
             list.push("");
@@ -387,30 +526,12 @@ impl Preferences {
         let assignments = field.key == ASSIGNMENTS;
         let keys = path(scope, field.key);
         let values = entries(doc, scope, field.key);
-        let local = get(doc, &keys).is_some();
-        ui.label(field.title);
-        ui.weak(field.help);
-        if local && !scope.is_empty() && ui.small_button("Inherit table").clicked() {
-            remove(doc.as_item_mut(), &keys);
-            return;
-        }
-        if assignments && !local && !values.is_empty() {
-            if ui.button("Copy assignments to this layer").clicked() {
-                for (id, value) in &values {
-                    let mut entry = keys.clone();
-                    entry.push(id);
-                    put(doc, &entry, value.clone());
-                }
-            }
-            for (id, value) in &values {
-                ui.weak(format!("{id}  →  {value}"));
-            }
-            return;
-        }
+        description(ui, field.title, field.help);
+        ui.add_space(5.);
         for (name, value) in &values {
             let mut entry = keys.clone();
             entry.push(name);
-            let inherited = get(doc, &entry).is_none();
+
             ui.push_id(name, |ui| {
                 ui.horizontal(|ui| {
                     let width = ui.available_width();
@@ -428,20 +549,8 @@ impl Preferences {
                         ui.add(egui::Label::new(value.to_string()).truncate());
                         self.raw(ui);
                     }
-                    if inherited {
-                        ui.weak("Inherited");
-                    } else if ui.small_button("Remove").clicked() {
-                        if assignments && !scope.is_empty() {
-                            if let Some(table) = keys
-                                .iter()
-                                .try_fold(doc.as_item_mut(), |item, key| item.get_mut(*key))
-                                .and_then(Item::as_table_like_mut)
-                            {
-                                table.remove(name);
-                            }
-                        } else {
-                            remove(doc.as_item_mut(), &entry);
-                        }
+                    if ui.button("Remove").clicked() {
+                        remove(doc.as_item_mut(), &entry);
                     }
                 });
             });

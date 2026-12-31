@@ -20,6 +20,12 @@ pub fn io<T>(result: std::io::Result<T>) -> Result<T> {
     result.map_err(|e| e.to_string())
 }
 
+fn native_destination() -> Result<PathBuf> {
+    crate::config_discovery::config_home_dir()
+        .map(|home| home.join(".aerogrid.toml"))
+        .ok_or_else(|| "No home directory".into())
+}
+
 impl Document {
     #[must_use]
     pub fn is_legacy(&self) -> bool {
@@ -39,11 +45,7 @@ impl Document {
         let (file, target) = if let Some(path) = path {
             (path.to_owned(), io(fs::canonicalize(path))?)
         } else {
-            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .ok_or("No home directory")?;
-            let file = home.join(".aerogrid.toml");
+            let file = native_destination()?;
             (file.clone(), file)
         };
         Ok(Self {
@@ -79,11 +81,7 @@ impl Document {
         if self.explicit {
             return Err("An explicit legacy path is active. Switch --config-path to an AeroGrid file before adding these settings.".into());
         }
-        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or("No home directory")?;
-        let path = home.join(".aerogrid.toml");
+        let path = native_destination()?;
         self.replace(raw, &path, false)?;
         Ok(path)
     }
@@ -128,6 +126,64 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn native_destination_without_home_uses_account_directory() -> Result<()> {
+        // Resolve only: the account directory is not a test sandbox.
+        if std::env::var_os("HOME").is_none() {
+            let home = io(aero_ipc::unix_sec::resolve_current_user_home_dir())?;
+            assert_eq!(native_destination()?, home.join(".aerogrid.toml"));
+            return Ok(());
+        }
+        let status = io(std::process::Command::new(io(std::env::current_exe())?)
+            .env_remove("HOME")
+            .args([
+                "--exact",
+                "config_file::tests::native_destination_without_home_uses_account_directory",
+            ])
+            .status())?;
+        assert!(status.success());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovered_legacy_copy_preserves_source_and_reopens_native() -> Result<()> {
+        const MARKER: &str = "AEROGRID_TEST_MIGRATION_HOME";
+        if let Some(dir) = std::env::var_os(MARKER) {
+            let home = PathBuf::from(dir);
+            let native = home.join(".aerogrid.toml");
+            assert_eq!(native_destination()?, native);
+            let doc = Document::open(None, false, false)?;
+            assert_eq!(doc.file, native);
+            let legacy = home.join(".aerospace.toml");
+            io(fs::File::create_new(&legacy))?;
+            let source = Document::open(Some(&legacy), false, false)?;
+            assert_eq!(source.copy_to_native("# migrated")?, native);
+            assert!(source.copy_to_native("# stale").is_err());
+            let reopened = Document::open(Some(&native), false, false)?;
+            assert_eq!(reopened.original.raw_toml, "# migrated");
+            assert_eq!(io(fs::read_to_string(legacy))?, "");
+            return Ok(());
+        }
+        let dir = io(tempfile::tempdir())?;
+        let status = io(std::process::Command::new(io(std::env::current_exe())?)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env(MARKER, dir.path())
+            .args([
+                "--exact",
+                "config_file::tests::discovered_legacy_copy_preserves_source_and_reopens_native",
+            ])
+            .status())?;
+        assert!(status.success());
+        assert_eq!(
+            io(fs::read_to_string(dir.path().join(".aerogrid.toml")))?,
+            "# migrated"
+        );
+        Ok(())
+    }
 
     #[test]
     fn competing_drafts_and_external_changes_never_overwrite_the_winner() -> Result<()> {

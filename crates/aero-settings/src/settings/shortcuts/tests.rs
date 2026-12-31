@@ -6,6 +6,153 @@ use super::{Model, model::change, workspace_shortcut};
 const GNOME: &[&str] = &["os", "linux", "gnome"];
 
 #[test]
+fn remove_only_platform_binding_without_creating_root_tables()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc: DocumentMut = r"
+[os.macos.mode.main.binding]
+alt-k = 'focus up'
+[os.linux.mode.main.binding]
+alt-k = 'focus left'
+alt-h = [] # unrelated
+"
+    .parse()?;
+    let before = doc.clone();
+    let view = Model::load(&doc, &[], TargetProfile::MacOs);
+    let row = view.rows("main").first().ok_or("missing host shortcut")?;
+    view.edit_bindings(&mut doc, "main", |draft| {
+        change(draft, &[], "main", Some(row), None, false)
+    })?;
+    super::super::shared::reconcile(&before, &mut doc);
+    assert!(!doc.contains_key("mode"));
+    assert!(doc.to_string().contains("alt-h = [] # unrelated"));
+    let parsed = parse_config_str(&doc.to_string(), &ParseOptions::default());
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    for cfg in parsed.profiles.values() {
+        assert!(
+            cfg.modes
+                .get("main")
+                .is_none_or(|m| !m.bindings.contains_key("alt-k"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_view_edits_only_the_visible_host_chords() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc: DocumentMut = r"
+config-version = 2
+[key-mapping.modifier-aliases]
+mod = 'alt'
+[mode.main.binding]
+mod-h = 'focus left'
+alt-j = 'focus down' # keep hidden
+[os.linux.mode.main]
+unbind = ['alt-j']
+[os.linux.wayland.mode.main.binding]
+alt-h = 'focus right'
+alt-g = ['workspace G', 'mode main']
+[os.linux.gnome.mode.main.binding]
+alt-k = 'focus up'
+[os.windows.mode.main]
+clear-bindings = true
+binding = { mod-g = 'workspace W', alt-k = 'focus right', alt-z = [] }
+[os.macos.mode.main]
+unbind = '*'
+"
+    .parse()?;
+    let profile = TargetProfile::LinuxGnome;
+    let view = Model::load(&doc, &[], profile);
+    let rows = view.rows("main");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.key == "alt-h")
+            .map(super::Binding::action),
+        Some("focus right")
+    );
+    let before = doc.clone();
+    view.edit_bindings(&mut doc, "main", |draft| {
+        let rows = draft["mode"]["main"]["binding"]
+            .as_table_like_mut()
+            .ok_or("missing bindings")?;
+        rows.remove("alt-k");
+        let renamed = rows.remove("alt-g").ok_or("missing platform shortcut")?;
+        rows.insert("alt-x", renamed);
+        rows.insert("alt-h", toml_edit::value("focus left"));
+        Ok(())
+    })?;
+    super::super::shared::reconcile(&before, &mut doc);
+    let text = doc.to_string();
+    assert!(text.contains("alt-j = 'focus down' # keep hidden"));
+    assert!(text.contains("unbind = ['alt-j']"));
+    let parsed = parse_config_str(&text, &ParseOptions::default());
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    for cfg in parsed.profiles.values() {
+        let bindings = &cfg.modes["main"].bindings;
+        assert!(!bindings.contains_key("alt-g"));
+        assert!(!bindings.contains_key("alt-k"));
+        assert!(
+            bindings["alt-h"]
+                .commands_description
+                .contains("focus left")
+        );
+        assert!(
+            bindings["alt-x"]
+                .commands_description
+                .contains("workspace G")
+        );
+    }
+    assert!(
+        parsed.profiles[&TargetProfile::Windows].modes["main"]
+            .bindings
+            .contains_key("alt-z")
+    );
+    Ok(())
+}
+
+#[test]
+fn host_only_alias_and_unchanged_root_value_are_shared() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc: DocumentMut = r"
+[mode.main.binding]
+alt-h = 'focus left'
+alt-j = 'focus down'
+[os.windows.key-mapping.modifier-aliases]
+leader = 'ctrl'
+[os.windows.mode.main]
+clear-bindings = true
+[os.windows.mode.main.binding]
+alt-h = 'focus right'
+leader-k = 'focus up'
+"
+    .parse()?;
+    let view = Model::load(&doc, &[], TargetProfile::Windows);
+    assert_eq!(view.rows("main").len(), 2);
+    let before = doc.clone();
+    view.edit_bindings(&mut doc, "main", |_| Ok(()))?;
+    assert_eq!(doc.to_string(), before.to_string());
+    view.edit_bindings(&mut doc, "main", |draft| {
+        draft["mode"]["main"]["binding"]["alt-h"] =
+            before["mode"]["main"]["binding"]["alt-h"].clone();
+        draft["mode"]["main"]["binding"]["leader-k"] = toml_edit::value("focus down");
+        Ok(())
+    })?;
+    super::super::shared::reconcile(&before, &mut doc);
+    let parsed = parse_config_str(&doc.to_string(), &ParseOptions::default());
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    for cfg in parsed.profiles.values() {
+        let keys = &cfg.modes["main"].bindings;
+        assert!(keys["alt-h"].commands_description.contains("focus left"));
+        assert!(keys["ctrl-k"].commands_description.contains("focus down"));
+    }
+    assert!(
+        !parsed.profiles[&TargetProfile::Windows].modes["main"]
+            .bindings
+            .contains_key("alt-j")
+    );
+    Ok(())
+}
+
+#[test]
 fn inherited_rebind_respects_wayland_and_preserves_other_profiles()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut doc: DocumentMut = r"

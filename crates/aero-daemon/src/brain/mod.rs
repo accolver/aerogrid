@@ -726,6 +726,9 @@ pub struct DaemonBrain {
     pub(super) during_startup: bool,
     // Independent of the callback matcher and whether after-startup-command is configured.
     launch_placement_ready: bool,
+    // Closing the last window is not process termination (notably on macOS).
+    // Keep one start time per observed PID, independently of config reloads.
+    observed_processes: BTreeMap<u32, u64>,
     pub(super) shutdown_requested: bool,
     /// When `true` (e.g. macOS `C4`), external clean-shutdown orchestration runs the single
     /// authoritative restore pass after `PlanCoordinator` quiesces and OS workers stop (`H9`).
@@ -884,12 +887,12 @@ impl DaemonBrain {
         let core_settings = build_core_settings(&cfg.config, &cfg.monitors);
         let world = WorldState::new(cfg.monitors, core_settings);
         let (initial_ws, initial_mon) = Self::initial_focus(&world);
-        let initial_mode = Self::initial_mode(&cfg.config);
 
         Self {
             loaded: coordinator.loaded.as_ref().and_then(Store::actor),
             world,
             profile: cfg.profile,
+            active_mode: Self::initial_mode(&cfg.config),
             config: cfg.config,
             runtime_gaps: RuntimeGaps::default(),
             explicit_config_path: cfg.explicit_config_path,
@@ -903,10 +906,10 @@ impl DaemonBrain {
             hub,
             focus_fsm: FocusEchoFsm::new(),
             geometry_fsm: GeometryEchoFsm::new(),
-            active_mode: initial_mode,
             enabled: true,
             during_startup: false,
             launch_placement_ready: false,
+            observed_processes: BTreeMap::new(),
             shutdown_requested: false,
             defer_shutdown_restore: false,
             last_restore_summary: None,
@@ -3162,23 +3165,34 @@ impl DaemonBrain {
         self.handle_window_created_inner(info, at, true, true);
     }
 
+    fn observe_process(&mut self, pid: u32, start: u64) -> bool {
+        // Without a PID we cannot distinguish a launch from a reopened window.
+        // A missing start time must neither erase known identity nor prove PID reuse.
+        if pid == 0 {
+            return false;
+        }
+        let Some(previous) = self.observed_processes.get_mut(&pid) else {
+            self.observed_processes.insert(pid, start);
+            return true;
+        };
+        let reused = *previous != 0 && start != 0 && *previous != start;
+        if start != 0 {
+            *previous = start;
+        }
+        reused
+    }
+
     fn initial_window_target(
         &mut self,
         info: &WindowCreationInfo,
-        interactive: bool,
-    ) -> (WorkspaceKey, bool) {
-        // Bridge snapshots use batched adoption, including reconnects after startup.
-        // Native dialogs/transients classified as floating retain their default placement.
-        if interactive
+        launch_candidate: bool,
+    ) -> (WorkspaceKey, bool, bool) {
+        if launch_candidate
             && self.launch_placement_ready
             && !self.during_startup
             && self.enabled
             && !self.read_only_daemon
             && !self.world.is_lock_frozen()
-            && !info.is_floating_default
-            && !info.is_native_fullscreen
-            && !info.is_minimized
-            && !self.hidden_handles.contains(&info.handle)
             && let Some(rule) = self.config.app_launch.get(&info.app_id)
         {
             let target_ws = if let Some(name) = &rule.workspace {
@@ -3187,11 +3201,12 @@ impl DaemonBrain {
             } else {
                 self.world.workspace_for_new_window(info.frame)
             };
-            return (target_ws, rule.floating);
+            return (target_ws, rule.floating, rule.workspace.is_some());
         }
         (
             self.world.workspace_for_new_window(info.frame),
             info.is_floating_default,
+            false,
         )
     }
 
@@ -3267,6 +3282,7 @@ impl DaemonBrain {
         if !self.x11_lifetimes.contains_key(&handle)
             && self.world.try_restore_from_closed_windows_cache(handle)
         {
+            self.observe_process(info.pid, info.process_start_time);
             if emit_immediately {
                 self.emit_layout_plan();
                 self.publish_state_diff_events();
@@ -3277,7 +3293,15 @@ impl DaemonBrain {
             return;
         }
 
-        let (target_ws, floating) = self.initial_window_target(&info, interactive);
+        self.insert_detected_window(info, at, interactive, emit_immediately);
+    }
+
+    fn initial_window_placement(
+        &mut self,
+        info: &WindowCreationInfo,
+        target_ws: WorkspaceKey,
+        floating: bool,
+    ) -> Option<WindowPlacement> {
         let root = self.world.workspaces()[target_ws].root_tiling();
         let decision = self.initial_window_decision(floating);
         // Preserve orthogonal `base_decision` (`Float` vs `Tile`) so fullscreen/minimized floating
@@ -3298,7 +3322,7 @@ impl DaemonBrain {
             WindowPlacement::NativeMinimized { restore_to }
         } else {
             match decision {
-                WindowDecision::Ignore => return,
+                WindowDecision::Ignore => return None,
                 WindowDecision::Popup => WindowPlacement::Popup,
                 WindowDecision::Float => WindowPlacement::Floating {
                     workspace: target_ws,
@@ -3313,6 +3337,26 @@ impl DaemonBrain {
             }
         };
 
+        Some(placement)
+    }
+
+    fn insert_detected_window(
+        &mut self,
+        info: WindowCreationInfo,
+        at: SimInstant,
+        interactive: bool,
+        emit_immediately: bool,
+    ) {
+        let launch_candidate = interactive
+            && !info.is_floating_default
+            && !info.is_native_fullscreen
+            && !info.is_minimized
+            && !self.hidden_handles.contains(&info.handle);
+        let (target_ws, floating, routed) = self.initial_window_target(&info, launch_candidate);
+        let Some(placement) = self.initial_window_placement(&info, target_ws, floating) else {
+            return;
+        };
+        let handle = info.handle;
         let title_empty = info.title.trim().is_empty();
         let spec = NewWindowSpec {
             handle,
@@ -3324,9 +3368,24 @@ impl DaemonBrain {
             initial_rect: info.frame,
             detected_at: at,
         };
+        let prev = self.world.global_focus();
         let Some(wk) = self.world.insert_window(spec, placement, true) else {
             return;
         };
+        // Adoption always establishes an existing process. Interactive windows
+        // count only once eligible, even if no rule is configured yet.
+        if (!interactive || launch_candidate)
+            && self.observe_process(info.pid, info.process_start_time)
+            && routed
+            && prev.workspace != target_ws
+            && self.world.focus_window(wk, false)
+        {
+            self.gnome_retries.pointer_generation += 1;
+            self.queue_platform_focus_hooks(
+                prev.window,
+                self.world.workspaces()[prev.workspace].monitor(),
+            );
+        }
         if !title_empty {
             self.world
                 .set_window_title_hydration(wk, TitleHydrationState::Hydrated);
@@ -3852,35 +3911,42 @@ impl DaemonBrain {
                 self.gnome_retries.pointer_generation += 1;
             }
             self.last_dispatched_focus = Some(h);
-            let new_focus = self.world.global_focus().window;
-            let new_mon = self.world.workspaces()[self.world.global_focus().workspace].monitor();
-            if self.enabled && !self.read_only_daemon {
-                if prev_mon != new_mon
-                    && !matches!(self.config.on_focused_monitor_changed, Shell::Empty)
-                {
-                    self.lane2_tx_queue.push_back(QueuedTransaction {
-                        hotkey_at: None,
-                        hotkey_epoch: None,
-                        origin: TransactionOrigin::Internal,
-                        shell: self.config.on_focused_monitor_changed.clone(),
-                        anchor_window: None,
-                        anchor_workspace: None,
-                    });
-                }
-                if prev_focus != new_focus && !matches!(self.config.on_focus_changed, Shell::Empty)
-                {
-                    self.lane2_tx_queue.push_back(QueuedTransaction {
-                        hotkey_at: None,
-                        hotkey_epoch: None,
-                        origin: TransactionOrigin::Internal,
-                        shell: self.config.on_focus_changed.clone(),
-                        anchor_window: None,
-                        anchor_workspace: None,
-                    });
-                }
-            }
+            self.queue_platform_focus_hooks(prev_focus, prev_mon);
             self.emit_layout_plan();
             self.publish_state_diff_events();
+        }
+    }
+
+    fn queue_platform_focus_hooks(
+        &mut self,
+        prev_focus: Option<WindowKey>,
+        prev_mon: aero_core::MonitorKey,
+    ) {
+        let new_focus = self.world.global_focus().window;
+        let new_mon = self.world.workspaces()[self.world.global_focus().workspace].monitor();
+        if self.enabled && !self.read_only_daemon {
+            if prev_mon != new_mon
+                && !matches!(self.config.on_focused_monitor_changed, Shell::Empty)
+            {
+                self.lane2_tx_queue.push_back(QueuedTransaction {
+                    hotkey_at: None,
+                    hotkey_epoch: None,
+                    origin: TransactionOrigin::Internal,
+                    shell: self.config.on_focused_monitor_changed.clone(),
+                    anchor_window: None,
+                    anchor_workspace: None,
+                });
+            }
+            if prev_focus != new_focus && !matches!(self.config.on_focus_changed, Shell::Empty) {
+                self.lane2_tx_queue.push_back(QueuedTransaction {
+                    hotkey_at: None,
+                    hotkey_epoch: None,
+                    origin: TransactionOrigin::Internal,
+                    shell: self.config.on_focus_changed.clone(),
+                    anchor_window: None,
+                    anchor_workspace: None,
+                });
+            }
         }
     }
 

@@ -148,6 +148,13 @@ fn session(
     command.arg("--settings-session").arg(dir);
     #[cfg(target_os = "macos")]
     let child = {
+        // Darwin's exec helper starts with an empty environment. Carry only the
+        // discovery inputs, so the editor sees the same file as its parent.
+        for key in ["HOME", "XDG_CONFIG_HOME"] {
+            if let Some(path) = std::env::var_os(key).filter(|v| Path::new(v).is_absolute()) {
+                command.env(key, path);
+            }
+        }
         let child = aero_backend_macos::native::spawn::spawn_exec(&command)?;
         pid.store(child.id().unwrap_or(0), Ordering::Release);
         child

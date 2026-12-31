@@ -17780,7 +17780,9 @@ fn kde_modal_chord_rejects_delayed_global_shortcut_with_same_ordinal() {
 }
 
 #[test]
-fn launch_preferences_precede_first_layout_and_route_without_focus() {
+fn launch_preferences_follow_into_populated_destination_before_first_layout() {
+    use std::collections::BTreeSet;
+
     let mut h = L4Harness::new(
         r"
 config-version = 2
@@ -17793,10 +17795,18 @@ workspace = 'M'
         TargetProfile::LinuxKde,
         false,
     );
+    assert_eq!(h.run_ipc_sync(&["workspace", "M"]).exit_code, 0);
+    h.spawn_window(4, 300, "Destination resident");
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
     let existing = h.spawn_window(1, 100, "Already running");
     assert!(!h.brain.enqueue_after_startup_command());
     let launched = h.spawn_window(2, 100, "New");
     let routed = h.spawn_window(3, 200, "Routed");
+    assert_eq!(kde_workspace(&h), "M");
+    assert_eq!(
+        h.brain.world().global_focus().window,
+        h.brain.world().window_by_id(routed)
+    );
     // An unsolicited activation commonly follows the native creation notification.
     let at = h.clock.advance_ms(1);
     h.brain.push_platform_event(PlatformEvent::WindowFocused {
@@ -17825,23 +17835,130 @@ workspace = 'M'
         panic!("expected floating destination");
     };
     assert_eq!(world.workspaces()[workspace].name.as_str(), "M");
-    assert!(!world.is_workspace_visible(workspace));
-    assert_eq!(world.global_focus().window, Some(key(launched)));
-    assert!(h.brain.is_window_hidden(PlatformWindowHandle(3)));
-    let mut saw_float = false;
+    assert!(world.is_workspace_visible(workspace));
+    assert_eq!(world.global_focus().window, Some(key(routed)));
+    assert!(!h.brain.is_window_hidden(PlatformWindowHandle(3)));
+    assert!(h.brain.is_window_hidden(PlatformWindowHandle(2)));
+    let mut floats = BTreeSet::new();
     for dispatch in h.backend.dispatches() {
         if let MockDispatch::ShowAndMove { ops, .. } = dispatch {
             for op in ops {
-                assert_ne!(op.handle, PlatformWindowHandle(3));
-                if op.handle == PlatformWindowHandle(2) {
+                if matches!(op.handle.0, 2 | 3) {
                     assert!(op.is_floating && !op.is_native_fullscreen);
                     assert_eq!(op.target_rect, Rect::new(0, 0, 800, 600));
-                    saw_float = true;
+                    floats.insert(op.handle.0);
                 }
             }
         }
     }
-    assert!(saw_float);
+    assert_eq!(floats, BTreeSet::from([2, 3]));
+    world.assert_invariants(true, true);
+}
+
+#[test]
+fn launch_preferences_follow_once_per_process_even_after_last_window_closes() {
+    let mut h = L4Harness::new(
+        "config-version = 2\n[app-launch.'org.test.app100']\nworkspace = 'M'\n",
+        TargetProfile::MacOs,
+        false,
+    );
+    h.brain.enqueue_after_startup_command();
+    h.spawn_window(1, 100, "Signal");
+    assert_eq!(kde_workspace(&h), "M");
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    h.spawn_window(1, 100, "Duplicate");
+    h.spawn_window(2, 100, "Second");
+    assert_eq!(kde_workspace(&h), "1");
+    assert!(h.brain.is_window_hidden(PlatformWindowHandle(2)));
+    for id in [1, 2] {
+        let at = h.clock.advance_ms(1);
+        h.brain.push_platform_event(PlatformEvent::WindowDestroyed {
+            handle: PlatformWindowHandle(id),
+            at,
+        });
+        h.brain.drain_all(at);
+    }
+    for (id, start, expected) in [(3, 0, "1"), (4, 1100, "1"), (5, 2200, "M")] {
+        let mut info = test_window(id, 100, "Reopened");
+        info.process_start_time = start;
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowCreated { info, at });
+        h.brain.drain_all(at);
+        assert_eq!(kde_workspace(&h), expected);
+        h.brain.world().assert_invariants(true, true);
+    }
+}
+
+#[test]
+fn launch_preferences_reload_cannot_turn_existing_or_unknown_processes_into_launches() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    h.brain.enqueue_after_startup_command();
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    let mut info = test_window(1, 100, "Already running");
+    info.process_start_time = 0;
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowDiscovered {
+            info: Box::new(info),
+            at,
+        });
+    h.brain.drain_all(at);
+    h.send_ipc(&["reload-config"]);
+    let [reload] = &h.brain.take_pending_async_reloads()[..] else {
+        panic!("missing reload");
+    };
+    let raw_toml =
+        String::from("config-version = 2\n[app-launch.'org.test.app100']\nworkspace = 'M'\n");
+    h.brain.resume_config_reload(
+        reload.token,
+        Ok(aero_daemon::LoadedConfigSource {
+            content_hash: *blake3::hash(raw_toml.as_bytes()).as_bytes(),
+            raw_toml,
+            active_path: None,
+        }),
+        h.clock.advance_ms(1),
+    );
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert_eq!(kde_workspace(&h), "1");
+    for (id, pid) in [(2, 100), (3, 0), (4, 101)] {
+        let mut info = test_window(id, 100, "Signal");
+        info.pid = pid;
+        info.process_start_time = if pid == 100 { 1100 } else { 0 };
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowCreated { info, at });
+        h.brain.drain_all(at);
+        assert_eq!(kde_workspace(&h), if pid == 101 { "M" } else { "1" });
+    }
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
+fn launch_preferences_wait_for_first_eligible_window_of_fresh_process() {
+    let mut h = L4Harness::new(
+        "config-version = 2\n[app-launch.'org.test.app100']\nworkspace = 'M'\n",
+        TargetProfile::MacOs,
+        false,
+    );
+    h.brain.enqueue_after_startup_command();
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    for id in 1..=3 {
+        let mut info = test_window(id, 100, "Not yet eligible");
+        info.is_minimized = id == 1;
+        info.is_native_fullscreen = id == 2;
+        info.is_floating_default = id == 3;
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowCreated { info, at });
+        h.brain.drain_all(at);
+        assert_eq!(kde_workspace(&h), "1");
+    }
+    let signal = h.spawn_window(4, 100, "Signal");
+    let world = h.brain.world();
+    assert_eq!(kde_workspace(&h), "M");
+    assert_eq!(world.global_focus().window, world.window_by_id(signal));
     world.assert_invariants(true, true);
 }
 
@@ -17869,6 +17986,7 @@ run = 'move-node-to-workspace Z'
         at,
     });
     h.brain.drain_all(at);
+    let adopted_workspace = h.brain.world().global_focus().workspace;
     for id in 2..=4 {
         let mut info = test_window(id, 100, "Native");
         info.is_native_fullscreen = id == 2;
@@ -17881,6 +17999,7 @@ run = 'move-node-to-workspace Z'
     }
     let _ = h.spawn_window(5, 100, "Interactive");
     let world = h.brain.world();
+    assert_eq!(world.global_focus().workspace, adopted_workspace);
     let placement = |id| {
         let wk = world
             .window_by_handle(PlatformWindowHandle(id))

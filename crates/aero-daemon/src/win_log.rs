@@ -75,9 +75,6 @@ pub fn format_log_line(uptime_ms: u128, level: &str, msg: &str) -> String {
 }
 
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -86,7 +83,7 @@ fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Appends `line` to `path`, rotating `path` -> `<path>.1` first if its size is `>= max_bytes`.
@@ -283,9 +280,11 @@ mod tests {
         let link = dir.path().join("aerogrid.log");
         symlink(&victim, &link)?;
 
-        let err = append_log_line_with_limit(&link, "[0] [INFO] test\n", MAX_LOG_FILE_BYTES)
-            .expect_err("symlink log file must be rejected");
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let result = append_log_line_with_limit(&link, "[0] [INFO] test\n", MAX_LOG_FILE_BYTES);
+        assert_eq!(
+            result.map_err(|err| err.kind()),
+            Err(io::ErrorKind::PermissionDenied)
+        );
         assert_eq!(fs::read_to_string(&victim)?, "keep");
         Ok(())
     }

@@ -270,8 +270,69 @@ pub struct DiscoveredMacOsWindow {
 #[derive(Debug, Clone)]
 pub struct PendingMacOsWindow {
     pub window: DiscoveredMacOsWindow,
-    /// Only a live `AXWindowCreated` notification can qualify for launch placement.
+    /// A live `AXWindowCreated` or a foreground launch scan, never adoption.
     pub created: bool,
+}
+
+/// A launch notification can precede activation, or arrive after AX already
+/// saw the first window. Keep evidence local to this worker generation.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LaunchScan {
+    #[default]
+    Unseen,
+    AwaitingActivation,
+    AwaitingAdoption,
+    Settled,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppScan {
+    Launch,
+    Inventory,
+    Activation,
+    Retry,
+    Unhide,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl LaunchScan {
+    pub(crate) fn awaiting_scan(self) -> bool {
+        matches!(self, Self::AwaitingActivation | Self::AwaitingAdoption)
+    }
+
+    pub(crate) fn visibility_changed(&mut self) {
+        *self = if self.awaiting_scan() {
+            Self::AwaitingAdoption
+        } else {
+            Self::Settled
+        };
+    }
+
+    /// `None` postpones enumeration until activation or one bounded worker retry.
+    /// A worker which has seen inventory cannot be promoted by a late launch.
+    pub(crate) fn begin(
+        &mut self,
+        source: AppScan,
+        foreground: bool,
+        hidden: bool,
+    ) -> Option<bool> {
+        let launch = matches!(
+            (*self, source),
+            (Self::Unseen, AppScan::Launch)
+                | (
+                    Self::AwaitingActivation,
+                    AppScan::Activation | AppScan::Retry
+                )
+        );
+        if launch && source == AppScan::Launch && !hidden && !foreground {
+            *self = Self::AwaitingActivation;
+            return None;
+        }
+        *self = Self::Settled;
+        Some(launch && foreground && !hidden)
+    }
 }
 
 struct DriverPidAxOps<'a, D: MacOsSystemDriver> {
@@ -4159,6 +4220,75 @@ mod tests {
             replies[0],
             vec![(h2, None), (h1, Some("Title-8010".to_owned()))]
         );
+    }
+
+    #[test]
+    fn launch_scan_requires_foreground_and_cannot_be_rearmed_by_adoption() {
+        for source in [
+            AppScan::Inventory,
+            AppScan::Activation,
+            AppScan::Unhide,
+            AppScan::Retry,
+        ] {
+            let mut scan = LaunchScan::default();
+            assert_eq!(scan.begin(source, true, false), Some(false));
+            assert_eq!(scan.begin(AppScan::Launch, true, false), Some(false));
+        }
+        let mut scan = LaunchScan::default();
+        assert_eq!(scan.begin(AppScan::Launch, false, false), None);
+        assert!(scan.awaiting_scan());
+        let mut hidden = scan;
+        hidden.visibility_changed();
+        assert!(hidden.awaiting_scan());
+        assert_eq!(hidden.begin(AppScan::Activation, true, false), Some(false));
+        assert_eq!(scan.begin(AppScan::Retry, false, false), Some(false));
+        assert_eq!(scan.begin(AppScan::Activation, true, false), Some(false));
+        let mut hidden = LaunchScan::default();
+        assert_eq!(hidden.begin(AppScan::Launch, true, true), Some(false));
+        assert_eq!(hidden.begin(AppScan::Unhide, true, false), Some(false));
+    }
+
+    #[test]
+    fn foreground_launch_scan_wins_ax_race_only_once() -> Result<(), &'static str> {
+        for activated in [false, true] {
+            let TestEngineHarness { engine, events, .. } = setup_test_engine();
+            let mut scan = LaunchScan::default();
+            let created = if activated {
+                assert_eq!(scan.begin(AppScan::Launch, false, false), None);
+                scan.begin(AppScan::Activation, true, false)
+            } else {
+                scan.begin(AppScan::Launch, true, false)
+            };
+            let window = DiscoveredMacOsWindow {
+                pid: 810,
+                app_id: "org.whispersystems.signal-desktop".into(),
+                app_name: "Signal".into(),
+                title: String::new(),
+                frame: Rect::new(0, 25, 800, 600),
+                app_is_hidden: false,
+                snapshot: standard_snapshot(8100, "org.whispersystems.signal-desktop"),
+                tab_fingerprint: None,
+            };
+            for created in [created.ok_or("launch did not settle")?, true] {
+                assert_eq!(
+                    engine.on_window_observed_if_alive(
+                        PendingMacOsWindow {
+                            window: window.clone(),
+                            created
+                        },
+                        &|| true,
+                    ),
+                    MacOsDiscoveryOutcome::Registered
+                );
+            }
+            let events = events.lock().map_err(|_| "events")?;
+            assert!(matches!(events.as_slice(), [
+                PlatformEvent::MacWindowCreated { lifetime: first, .. },
+                PlatformEvent::MacWindowDiscovered { lifetime: duplicate, .. },
+            ] if first == duplicate));
+            assert_eq!(scan.begin(AppScan::Launch, true, false), Some(false));
+        }
+        Ok(())
     }
 
     #[test]
