@@ -283,6 +283,10 @@ cmd-h = []
             Some("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin")
         );
         assert!(mac.modes["main"].bindings.contains_key("alt-tab"));
+        assert!(mac.modes["main"].bindings.contains_key("alt-shift-period"));
+        assert!(mac.modes["main"].bindings.contains_key("alt-shift-comma"));
+        assert!(!mac.modes["main"].bindings.contains_key("alt-slash"));
+        assert!(!mac.modes["main"].bindings.contains_key("alt-comma"));
         assert_eq!(mac.on_focused_monitor_changed.flatten().len(), 1);
 
         let gnome = &res.profiles[&TargetProfile::LinuxGnome];
