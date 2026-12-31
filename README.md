@@ -115,7 +115,9 @@ workspace = "M"
 ```
 
 Use the app’s exact ID. These tables are AeroGrid extensions; Settings offers
-to make an AeroGrid copy when editing a discovered AeroSpace file.
+to make an AeroGrid copy when editing a discovered AeroSpace file, and quietly
+migrates `config-version = 1` configs to `config-version = 2` on save while
+preserving their derived `persistent-workspaces`.
 
 ## Essential Shortcuts
 

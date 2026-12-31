@@ -4,14 +4,19 @@ mod illustrations;
 
 use super::design;
 
-use aero_config::TargetProfile;
+use aero_cli_args::LogicalWorkspaceName;
+use aero_config::{
+    ConfigVersion, ParseConfigResult, ParseOptions, TargetProfile, parse_config_str,
+};
 use catalog::{FIELDS, Field};
 use eframe::egui;
-use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
+use std::collections::BTreeSet;
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 #[derive(Debug, Default)]
 pub(super) struct Preferences {
     pub(super) requested_page: Option<&'static str>,
+    pub(super) upgrade_requested: bool,
     filter: String,
     new_label: (String, String),
     new_variable: (String, String),
@@ -124,6 +129,151 @@ fn remove(node: &mut Item, keys: &[&str]) {
         }
         table.remove(name);
     }
+}
+
+fn table_exists(doc: &DocumentMut, keys: &[&str]) -> bool {
+    get(doc, keys).and_then(Item::as_table_like).is_some()
+}
+
+fn ws_set(workspaces: &[LogicalWorkspaceName]) -> BTreeSet<LogicalWorkspaceName> {
+    workspaces.iter().cloned().collect()
+}
+
+fn ws_array(workspaces: &BTreeSet<LogicalWorkspaceName>) -> Value {
+    let mut array = Array::new();
+    for ws in workspaces {
+        array.push(ws.as_str());
+    }
+    Value::Array(array)
+}
+
+fn derived_set_with_stripped(
+    doc: &DocumentMut,
+    strip: &[&[&str]],
+    profile: TargetProfile,
+    opts: &ParseOptions,
+) -> BTreeSet<LogicalWorkspaceName> {
+    let mut stripped = doc.clone();
+    for keys in strip {
+        remove(stripped.as_item_mut(), keys);
+    }
+    let parsed = parse_config_str(&stripped.to_string(), opts);
+    ws_set(&parsed.profiles[&profile].persistent_workspaces)
+}
+
+/// Quietly upgrades a valid `config-version = 1` document to `config-version = 2`
+/// while preserving each profile's v1-derived `persistent-workspaces` without
+/// fabricating nonexistent `[os.*]` overlay tables.
+pub(super) fn migrate_v1_to_v2(
+    doc: &mut DocumentMut,
+    parsed: &ParseConfigResult,
+    opts: &ParseOptions,
+) -> bool {
+    if parsed.active_config().version != ConfigVersion::V1 {
+        return false;
+    }
+
+    // Compute the un-overlaid root workspace set deterministically, independent of
+    // which OS is running Settings.
+    let root_ws = derived_set_with_stripped(doc, &[&["os"]], opts.active_profile, opts);
+    let linux_exists = table_exists(doc, &["os", "linux"]);
+    let linux_ws = if linux_exists {
+        derived_set_with_stripped(
+            doc,
+            &[
+                &["os", "linux", "x11"],
+                &["os", "linux", "wayland"],
+                &["os", "linux", "gnome"],
+                &["os", "linux", "kde"],
+            ],
+            TargetProfile::LinuxX11,
+            opts,
+        )
+    } else {
+        root_ws.clone()
+    };
+    let wayland_exists = table_exists(doc, &["os", "linux", "wayland"]);
+    let wayland_ws = if wayland_exists {
+        derived_set_with_stripped(
+            doc,
+            &[&["os", "linux", "gnome"], &["os", "linux", "kde"]],
+            TargetProfile::LinuxGnome,
+            opts,
+        )
+    } else {
+        linux_ws.clone()
+    };
+
+    put(doc, &["config-version"], Value::from(2));
+    if !root_ws.is_empty() {
+        put(doc, &["persistent-workspaces"], ws_array(&root_ws));
+    }
+
+    if table_exists(doc, &["os", "macos"]) {
+        let mac_ws = ws_set(&parsed.profiles[&TargetProfile::MacOs].persistent_workspaces);
+        if mac_ws != root_ws {
+            put(
+                doc,
+                &["os", "macos", "persistent-workspaces"],
+                ws_array(&mac_ws),
+            );
+        }
+    }
+    if table_exists(doc, &["os", "windows"]) {
+        let win_ws = ws_set(&parsed.profiles[&TargetProfile::Windows].persistent_workspaces);
+        if win_ws != root_ws {
+            put(
+                doc,
+                &["os", "windows", "persistent-workspaces"],
+                ws_array(&win_ws),
+            );
+        }
+    }
+    if linux_exists && linux_ws != root_ws {
+        put(
+            doc,
+            &["os", "linux", "persistent-workspaces"],
+            ws_array(&linux_ws),
+        );
+    }
+    if table_exists(doc, &["os", "linux", "x11"]) {
+        let x11_ws = ws_set(&parsed.profiles[&TargetProfile::LinuxX11].persistent_workspaces);
+        if x11_ws != linux_ws {
+            put(
+                doc,
+                &["os", "linux", "x11", "persistent-workspaces"],
+                ws_array(&x11_ws),
+            );
+        }
+    }
+    if wayland_exists && wayland_ws != linux_ws {
+        put(
+            doc,
+            &["os", "linux", "wayland", "persistent-workspaces"],
+            ws_array(&wayland_ws),
+        );
+    }
+    if table_exists(doc, &["os", "linux", "gnome"]) {
+        let gnome_ws = ws_set(&parsed.profiles[&TargetProfile::LinuxGnome].persistent_workspaces);
+        if gnome_ws != wayland_ws {
+            put(
+                doc,
+                &["os", "linux", "gnome", "persistent-workspaces"],
+                ws_array(&gnome_ws),
+            );
+        }
+    }
+    if table_exists(doc, &["os", "linux", "kde"]) {
+        let kde_ws = ws_set(&parsed.profiles[&TargetProfile::LinuxKde].persistent_workspaces);
+        if kde_ws != wayland_ws {
+            put(
+                doc,
+                &["os", "linux", "kde", "persistent-workspaces"],
+                ws_array(&kde_ws),
+            );
+        }
+    }
+    true
 }
 
 fn restricted(field: &Field, scope: &[&str]) -> Option<&'static str> {
@@ -354,10 +504,10 @@ impl Preferences {
             Kind::Link(page) => self.link(ui, field, page),
             Kind::Map => {}
             Kind::Persistent if version != Some(2) => {
-                let detail = "Version 1 uses shortcuts and display assignments. Select version 2 to edit this list.";
-                row(ui, field.title, detail, 90., |ui| {
-                    if ui.link("General").clicked() {
-                        self.requested_page = Some("General");
+                let detail = "Version 1 derives workspaces automatically and upgrades to version 2 on save.";
+                row(ui, field.title, detail, 118., |ui| {
+                    if ui.button("Upgrade to 2").clicked() {
+                        self.upgrade_requested = true;
                     }
                 });
             }
@@ -387,7 +537,8 @@ impl Preferences {
                 change = self.scalar(ui, field, current);
             }),
         }).response;
-        if current.is_some() && !matches!(field.kind, Kind::Labels | Kind::Link(_)) {
+        if current.is_some() && !matches!(field.kind, Kind::Labels | Kind::Link(_) | Kind::Version)
+        {
             response.context_menu(|ui| {
                 if ui.button("Reset to default").clicked() {
                     reset = true;
@@ -488,12 +639,12 @@ impl Preferences {
             }
             Kind::Version => {
                 let before = current.and_then(Item::as_integer).unwrap_or(1);
-                let mut v = before;
-                picker(ui, 104., &before.to_string()).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut v, 1, "1");
-                    ui.selectable_value(&mut v, 2, "2");
-                });
-                (before != v).then(|| v.into())
+                if before == 2 {
+                    ui.label(egui::RichText::new("2").color(design::muted(ui)));
+                } else if ui.button("Upgrade to 2").clicked() {
+                    self.upgrade_requested = true;
+                }
+                None
             }
             Kind::Choice(options) => {
                 let before = current.and_then(Item::as_str).unwrap_or(options[0]);

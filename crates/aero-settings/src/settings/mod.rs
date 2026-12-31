@@ -200,17 +200,18 @@ fn run(dir: Option<PathBuf>, explicit: Option<&Path>) -> Result<()> {
     .map_err(|e| e.to_string())
 }
 
+fn parse_options(snapshot: &Snapshot) -> ParseOptions {
+    ParseOptions {
+        active_profile: snapshot.profile,
+        inherited_env: std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect(),
+        running_experimental_native_tabs: Some(snapshot.native_tabs),
+    }
+}
+
 fn validate(raw: &str, snapshot: &Snapshot) -> Result<aero_config::ParseConfigResult> {
-    let parsed = parse_config_str(
-        raw,
-        &ParseOptions {
-            active_profile: snapshot.profile,
-            inherited_env: std::env::vars_os()
-                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                .collect(),
-            running_experimental_native_tabs: Some(snapshot.native_tabs),
-        },
-    );
+    let parsed = parse_config_str(raw, &parse_options(snapshot));
     if parsed.errors.is_empty() {
         Ok(parsed)
     } else {
@@ -334,9 +335,9 @@ impl Settings {
     }
 
     fn save(&mut self, copy: bool) -> Result<()> {
-        let text = self.text();
-        let doc = text.parse::<DocumentMut>().map_err(|e| e.to_string())?;
-        let parsed = validate(&text, &self.snapshot)?;
+        let mut text = self.text();
+        let mut doc = text.parse::<DocumentMut>().map_err(|e| e.to_string())?;
+        let mut parsed = validate(&text, &self.snapshot)?;
         let legacy = self.source.is_legacy();
         // Even ordinary controls can introduce AeroGrid-specific syntax, e.g.
         // a shortcut under os.linux. Never edit a shared legacy file in place.
@@ -344,14 +345,18 @@ impl Settings {
             self.confirm_copy = true;
             return Ok(());
         }
+        if parsed.active_config().version == aero_config::ConfigVersion::V1
+            && preferences::migrate_v1_to_v2(&mut doc, &parsed, &parse_options(&self.snapshot))
+        {
+            text = doc.to_string();
+            parsed = validate(&text, &self.snapshot)?;
+        }
         let path = if legacy && copy {
             self.source.copy_to_native(&text)?
         } else {
             self.source.persist_validated(&text)?;
             self.source.file.clone()
         };
-        self.snapshot.path = Some(path.clone());
-        self.doc = doc;
         let written = Document::open(
             Some(&path),
             self.snapshot.explicit,
@@ -362,6 +367,11 @@ impl Settings {
                 "Another editor changed the file after saving. Review the file before retrying."
                     .into(),
             );
+        }
+        self.snapshot.path = Some(path);
+        self.doc = doc;
+        if self.raw.is_some() {
+            self.raw = Some(text);
         }
         self.source = written;
         self.error = None;
@@ -396,6 +406,20 @@ impl Settings {
     fn try_save(&mut self, copy: bool) {
         if let Err(e) = self.save(copy) {
             self.error = Some(e);
+        }
+    }
+
+    fn upgrade_v1(&mut self) {
+        match validate(&self.doc.to_string(), &self.snapshot) {
+            Ok(parsed) => {
+                preferences::migrate_v1_to_v2(
+                    &mut self.doc,
+                    &parsed,
+                    &parse_options(&self.snapshot),
+                );
+                self.error = None;
+            }
+            Err(err) => self.error = Some(err),
         }
     }
 
@@ -698,6 +722,10 @@ impl Settings {
                         .ui(ui, &mut edited, scope, self.page, &self.search, profile);
                     if before.to_string() != edited.to_string() {
                         shared::commit(&before, &edited, &mut self.doc);
+                    }
+                    if self.preferences.upgrade_requested {
+                        self.preferences.upgrade_requested = false;
+                        self.upgrade_v1();
                     }
                     if let Some(page) = self.preferences.requested_page.take() {
                         self.navigate(page);
