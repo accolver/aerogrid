@@ -605,6 +605,43 @@ esc = 'mode main'
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_screen_uses_live_randr_output_and_allows_manual_move() {
+    let xvfb = XvfbSession::start(3840, 1080).await;
+    xvfb.configure_dual_monitors();
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let sock = tmp.path().join("run/s.sock");
+    let wal = tmp.path().join("state/recovery.json");
+    let cfg = tmp.path().join("aerogrid.toml");
+    assert!(
+        std::fs::write(
+            &cfg,
+            "config-version = 2\nworkspace-default-monitor.M = 'RIGHT'\n"
+        )
+        .is_ok()
+    );
+    let _daemon = spawn_aerogrid_daemon(&xvfb.display, &sock, &wal, &cfg, &["--no-watchdog"]);
+    wait_for_socket(&sock).await;
+    let focused = || {
+        ipc_cmd(
+            &sock,
+            &["list-monitors", "--focused", "--format", "%{monitor-name}"],
+        )
+        .stdout
+    };
+    assert_eq!(ipc_cmd(&sock, &["workspace", "M"]).exit_code, 0);
+    assert_eq!(focused().trim(), "RIGHT");
+    assert_eq!(
+        ipc_cmd(&sock, &["move-workspace-to-monitor", "LEFT"]).exit_code,
+        0
+    );
+    assert_eq!(focused().trim(), "LEFT");
+    assert_eq!(ipc_cmd(&sock, &["reload-config"]).exit_code, 0);
+    assert_eq!(focused().trim(), "LEFT");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l5_x11_dual_monitor_struts_tiling_gtk_extents_xtest_hotkeys_and_synthetic_unmap() {
     let xvfb = XvfbSession::start(3840, 1080).await;
     xvfb.configure_dual_monitors();

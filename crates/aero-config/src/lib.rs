@@ -120,8 +120,40 @@ floating = true
     }
 
     #[test]
+    fn workspace_defaults_merge_by_id_across_profiles() {
+        let result = parse_config_str(
+            "config-version = 2\nworkspace-default-monitor.M = 'DP-1'\nworkspace-default-monitor.X = 'shared'\nos.linux.workspace-default-monitor.M = 'HDMI-1'\nos.linux.kde.workspace-default-monitor.M = ''",
+            &mac_opts(),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let defaults = TargetProfile::ALL.map(|profile| {
+            let map = &result.profiles[&profile].workspace_default_monitor;
+            assert!(
+                map.iter()
+                    .any(|(name, id)| name.as_str() == "X" && id == "shared")
+            );
+            map.iter()
+                .find(|(name, _)| name.as_str() == "M")
+                .map(|(_, id)| id)
+        });
+        insta::assert_json_snapshot!(defaults, @r###"
+        [
+          "DP-1",
+          "HDMI-1",
+          "HDMI-1",
+          "",
+          "DP-1"
+        ]
+        "###);
+    }
+
+    #[test]
     fn launch_and_label_diagnostics_reject_invalid_entries() {
         for invalid in [
+            "workspace-default-monitor = false",
+            "workspace-default-monitor.M = 1",
+            "workspace-default-monitor.'bad name' = 'DP-1'",
+            "workspace-default-monitor.M = \"D\\nP\"",
             "workspace-labels = false",
             "workspace-labels.M = 12",
             "workspace-labels.'bad name' = 'Music'",

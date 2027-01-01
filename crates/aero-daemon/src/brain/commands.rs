@@ -1743,6 +1743,7 @@ impl DaemonBrain {
                 .collect();
             let old_orient = self.world.settings.default_root_orientation;
             self.world.settings = build_core_settings(&new_cfg, &monitors);
+            self.world.sync_preferred_monitors();
             let new_orient = self.world.settings.default_root_orientation;
             self.runtime_gaps = super::RuntimeGaps::default();
             self.config = new_cfg;

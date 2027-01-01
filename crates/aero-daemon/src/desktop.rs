@@ -1,5 +1,5 @@
-//! Local settings helper. The actor only hands off owned data on explicit menu
-//! requests. No path, app metadata, write request or command crosses the tray bridge.
+//! Local settings helper. The actor hands off owned snapshots and topology changes.
+//! No path, app metadata, write request or command crosses the tray bridge.
 use aero_config::TargetProfile;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -19,6 +19,8 @@ pub struct AppInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorSnap {
+    #[serde(default)]
+    pub output_id: Option<String>,
     pub index: usize,
     pub name: String,
     pub is_primary: bool,
@@ -451,6 +453,7 @@ mod icon_tests {
 }
 
 pub(crate) struct Editor {
+    monitors: tokio::sync::watch::Sender<Arc<Vec<MonitorSnap>>>,
     open: SyncSender<Snapshot>,
     pid: Arc<AtomicU32>,
     accepted: SyncSender<[u8; 32]>,
@@ -467,6 +470,7 @@ impl Editor {
         let (accepted, _) = mpsc::sync_channel(1);
         (
             Self {
+                monitors: tokio::sync::watch::channel(Arc::default()).0,
                 open,
                 pid: Arc::default(),
                 accepted,
@@ -484,7 +488,12 @@ impl Editor {
     }
 
     pub fn show(&self, snapshot: Snapshot) -> bool {
+        self.update_monitors(snapshot.monitors.clone());
         self.open.try_send(snapshot).is_ok()
+    }
+
+    pub fn update_monitors(&self, monitors: Vec<MonitorSnap>) {
+        self.monitors.send_replace(Arc::new(monitors));
     }
 
     pub fn accepted(&self, hash: [u8; 32]) {
@@ -497,6 +506,7 @@ impl Editor {
     ) -> io::Result<Self> {
         let (open, requests) = mpsc::sync_channel(4);
         let (accepted, hashes) = mpsc::sync_channel(8);
+        let (monitors, mut outputs) = tokio::sync::watch::channel(Arc::default());
         let pid = Arc::new(AtomicU32::new(0));
         let child_pid = Arc::clone(&pid);
         std::thread::Builder::new()
@@ -507,6 +517,7 @@ impl Editor {
                         &snapshot,
                         &requests,
                         &hashes,
+                        &mut outputs,
                         &child_pid,
                         &reload,
                         &suspend_hotkeys,
@@ -517,6 +528,7 @@ impl Editor {
                 }
             })?;
         Ok(Self {
+            monitors,
             open,
             pid,
             accepted,
@@ -525,10 +537,14 @@ impl Editor {
 }
 
 fn publish(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
+    publish_data(path, "selection", snapshot)
+}
+
+fn publish_data(path: &Path, file: &str, data: &impl Serialize) -> io::Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path)?;
-    serde_json::to_writer(tmp.as_file_mut(), snapshot)?;
+    serde_json::to_writer(tmp.as_file_mut(), data)?;
     tmp.flush()?;
-    tmp.persist(path.join("selection"))?;
+    tmp.persist(path.join(file))?;
     Ok(())
 }
 
@@ -595,6 +611,7 @@ fn session(
     initial: &Snapshot,
     requests: &Receiver<Snapshot>,
     hashes: &Receiver<[u8; 32]>,
+    outputs: &mut tokio::sync::watch::Receiver<Arc<Vec<MonitorSnap>>>,
     pid: &AtomicU32,
     reload: &impl Fn(),
     suspend_hotkeys: &impl Fn(bool),
@@ -640,11 +657,21 @@ fn session(
         pid.store(child.id(), Ordering::Release);
         child
     };
+    let mut pending_outputs = None;
     let mut recording_guard = RecordingGuard {
         recording: false,
         suspend_hotkeys,
     };
     loop {
+        if outputs.has_changed().unwrap_or(false) {
+            // Never hold a watch borrow during serialization or disk I/O.
+            pending_outputs = Some(Arc::clone(&outputs.borrow_and_update()));
+        }
+        if let Some(list) = &pending_outputs
+            && publish_data(dir, "monitors", list.as_ref()).is_ok()
+        {
+            pending_outputs = None;
+        }
         recording_guard.set(dir.join("recording").is_file());
         // Check saves before exit: closing immediately after Save must still reload.
         if fs::remove_file(dir.join("reload")).is_ok() {

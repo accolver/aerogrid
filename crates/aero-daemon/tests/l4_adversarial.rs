@@ -329,6 +329,74 @@ impl L4Harness {
 }
 
 #[test]
+fn default_screen_reload_reorder_and_pin_precedence() {
+    let mut h =
+        L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
+    let mut left = test_monitor("m1", 0, 1280, 800, 1.0);
+    let mut right = test_monitor("m2", 1280, 1280, 800, 1.0);
+    left.name = "Identical".into();
+    right.name = left.name.clone();
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 1,
+            monitors: vec![left.clone(), right.clone()],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    assert_eq!(h.run_ipc_sync(&["workspace", "M"]).exit_code, 0);
+    h.spawn_window(1, 111, "Music");
+    let ws = h.brain.world().global_focus().workspace;
+    let check = |h: &L4Harness, expected: &str| {
+        let world = h.brain.world();
+        world.assert_invariants(true, true);
+        assert_eq!(
+            world.monitors()[world.workspaces()[ws].monitor()].info.id,
+            expected
+        );
+    };
+    let reload = |h: &mut L4Harness, pin: &str| {
+        let id = h.send_ipc(&["reload-config"]);
+        let pending = h.brain.take_pending_async_reloads();
+        let raw_toml = format!("config-version = 2\nworkspace-default-monitor.M = 'm2'\n{pin}");
+        h.brain.resume_config_reload(
+            pending[0].token,
+            Ok(aero_daemon::LoadedConfigSource {
+                content_hash: *blake3::hash(raw_toml.as_bytes()).as_bytes(),
+                raw_toml,
+                active_path: None,
+            }),
+            h.clock.advance_ms(1),
+        );
+        h.brain.drain_all(h.clock.advance_ms(1));
+        assert!(
+            h.brain
+                .take_completed_ipc()
+                .iter()
+                .any(|r| r.request_id == id && r.answer.exit_code == 0)
+        );
+    };
+    reload(&mut h, "");
+    check(&h, "m2");
+    assert_eq!(
+        h.run_ipc_sync(&["move-workspace-to-monitor", "main"])
+            .exit_code,
+        0
+    );
+    reload(&mut h, "workspace-labels.M = 'Audio'");
+    check(&h, "m1");
+    h.brain
+        .push_platform_event(PlatformEvent::MonitorTopologyChanged {
+            epoch: 2,
+            monitors: vec![right, left],
+        });
+    h.brain.drain_all(h.clock.advance_ms(1));
+    check(&h, "m1");
+    reload(&mut h, "workspace-to-monitor-force-assignment.M = 'main'");
+    check(&h, "m1");
+    reload(&mut h, "");
+    check(&h, "m2");
+}
+
+#[test]
 fn per_monitor_gaps_reload_hidden_workspace_with_dynamic_inner_spacing() {
     let mut h =
         L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);
@@ -18725,11 +18793,13 @@ fn settings_snapshot_populates_monitors_excluding_virtual_fallback_and_focus_app
         snap.monitors,
         vec![
             aero_daemon::desktop::MonitorSnap {
+                output_id: Some("Built-in".to_owned()),
                 index: 1,
                 name: "Built-in".to_owned(),
                 is_primary: true,
             },
             aero_daemon::desktop::MonitorSnap {
+                output_id: Some("External".to_owned()),
                 index: 2,
                 name: "External".to_owned(),
                 is_primary: false,

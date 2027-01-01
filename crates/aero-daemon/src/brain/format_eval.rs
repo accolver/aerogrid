@@ -118,6 +118,17 @@ pub fn build_core_settings(config: &SynthesizedConfig, monitors: &[MonitorInfo])
         monitor_gaps,
         persistent_workspaces: config.persistent_workspaces.clone(),
         force_assigned_workspaces: force_assigned,
+        preferred_outputs: config
+            .workspace_default_monitor
+            .iter()
+            .filter(|(name, id)| {
+                !id.is_empty()
+                    && !config
+                        .workspace_to_monitor_force_assignment
+                        .contains_key(*name)
+            })
+            .map(|(name, id)| (name.clone(), id.clone()))
+            .collect(),
     }
 }
 

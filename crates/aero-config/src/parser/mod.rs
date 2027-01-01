@@ -54,6 +54,7 @@ const ROOT_KEYS: &[&str] = &[
     "experimental-native-tabs",
     "persistent-workspaces",
     "workspace-labels",
+    "workspace-default-monitor",
     "app-launch",
     "workspace-to-monitor-force-assignment",
     "gaps",
@@ -88,6 +89,7 @@ const OVERLAY_COMMON_KEYS: &[&str] = &[
     "experimental-native-tabs",
     "persistent-workspaces",
     "workspace-labels",
+    "workspace-default-monitor",
     "app-launch",
     "workspace-to-monitor-force-assignment",
     "gaps",
@@ -149,6 +151,7 @@ struct RawLayerPatch {
     persistent_workspaces: Option<(Vec<LogicalWorkspaceName>, String, Option<SourceSpan>)>,
     persistent_workspaces_declared: Option<(String, Option<SourceSpan>)>,
     workspace_labels: BTreeMap<String, String>,
+    workspace_default_monitor: BTreeMap<LogicalWorkspaceName, String>,
     app_launch: BTreeMap<String, AppLaunchRule>,
     workspace_to_monitor_force_assignment:
         Option<BTreeMap<LogicalWorkspaceName, Vec<MonitorDescription>>>,
@@ -499,6 +502,9 @@ fn parse_common_field(
             }
         }
         "workspace-labels" => patch.workspace_labels = parse_workspace_labels(val, bt, ctx),
+        "workspace-default-monitor" => {
+            patch.workspace_default_monitor = fields::parse_workspace_defaults(val, bt, ctx);
+        }
         "app-launch" => patch.app_launch = parse_app_launch(val, bt, ctx),
         "workspace-to-monitor-force-assignment" => {
             patch.workspace_to_monitor_force_assignment =
@@ -868,6 +874,8 @@ fn apply_scalar_and_table_fields(
         cfg.persistent_workspaces.clone_from(list);
     }
     cfg.workspace_labels.extend(layer.workspace_labels.clone());
+    cfg.workspace_default_monitor
+        .extend(layer.workspace_default_monitor.clone());
     cfg.app_launch.extend(layer.app_launch.clone());
     if let Some(ref map) = layer.workspace_to_monitor_force_assignment {
         cfg.workspace_to_monitor_force_assignment = map.clone();

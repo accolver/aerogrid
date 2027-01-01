@@ -107,6 +107,12 @@ With no daemon running, the offline editor saves to disk.
   actions, and platform filters. Select **View documentation** for an example
   or open the configuration in **Edit TOML** to change the rules.
 
+In **Settings → Workspaces**, choose a **Default screen** for each workspace.
+**Automatic** follows normal placement. A disconnected screen is remembered
+and used again when it returns. You can still move a workspace manually.
+Explicit display pins override defaults. The `workspace-default-monitor` table
+stores OS output identifiers, which can change when you switch ports.
+
 For example, to label workspace `M` and open an app there floating:
 
 ```toml

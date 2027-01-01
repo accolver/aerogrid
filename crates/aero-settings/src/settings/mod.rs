@@ -804,7 +804,9 @@ impl Settings {
                     if next.path == self.snapshot.path {
                         let focus_app = next.focus_app.clone();
                         let open_app_rules = next.open_app_rules;
+                        let monitors = std::mem::take(&mut self.snapshot.monitors);
                         self.snapshot = next;
+                        self.snapshot.monitors = monitors;
                         if let Some(app_id) = focus_app {
                             self.navigate("App rules");
                             self.rules.focus(app_id);
@@ -829,6 +831,16 @@ impl Settings {
                 }
                 Err(e) => self.error = Some(e),
             }
+        }
+        // A topology refresh must never activate the editor or replace a draft.
+        let reading = dir.join("reading-monitors");
+        // A newer atomic snapshot supersedes a previously failed read.
+        if (fs::rename(dir.join("monitors"), &reading).is_ok() || reading.exists())
+            && let Ok(bytes) = fs::read(&reading)
+            && let Ok(monitors) = serde_json::from_slice(&bytes)
+        {
+            self.snapshot.monitors = monitors;
+            let _ = fs::remove_file(reading);
         }
     }
 
@@ -1047,7 +1059,7 @@ impl Settings {
         self.preferences.ui(
             ui,
             &mut edited,
-            &[],
+            &self.snapshot.workspaces,
             page,
             query,
             profile,

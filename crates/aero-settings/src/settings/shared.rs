@@ -92,7 +92,7 @@ pub(super) fn active(doc: &DocumentMut, profile: TargetProfile) -> DocumentMut {
                 "x11" | "wayland" | "gnome" | "kde" | "mode" | "key-mapping" | "app-launch"
                 | "on-window-detected" | "config-version" | "hide-strategy" | "hotkey-backend"
                 | "mask-key-vk" | "modal-overlay" | "os" => {}
-                "gaps" | "exec" | "workspace-labels" => {
+                "gaps" | "exec" | "workspace-labels" | "workspace-default-monitor" => {
                     let mut leaves = Vec::new();
                     changes(None, Some(item), &mut vec![key], &mut leaves);
                     for edit in leaves {
