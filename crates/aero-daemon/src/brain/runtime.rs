@@ -959,7 +959,7 @@ impl CoordinatorDispatcher {
             feedback_tx,
             started,
         ));
-        Self { tx, started }
+        Self { started, tx }
     }
 
     fn enqueue(&self, op: PendingCoordinatorOp) {
@@ -1723,8 +1723,8 @@ mod fifo_sink_tests {
         use crate::coordinator::RetirementReceipt;
         let (tx, rx) = mpsc::channel(1);
         let dispatcher = CoordinatorDispatcher {
-            tx,
             started: Instant::now(),
+            tx,
         };
         let receipt = RetirementReceipt {
             handle: aero_platform::PlatformWindowHandle(10),
