@@ -118,7 +118,7 @@ fn refuses_to_clear_or_import_a_protected_stop_barrier() -> Result<()> {
 #[test]
 fn adding_or_clearing_a_rule_cannot_toggle_a_callback_behind_a_title_stop() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
-    let path = dir.path().join("rules.toml");
+    let path = io(dir.path().canonicalize())?.join("rules.toml");
     for scope in ["", "os.linux.gnome."] {
         for (prefix, workspace) in [
             ("app-launch.'com.example.App'.workspace = 'M'\n", None),
