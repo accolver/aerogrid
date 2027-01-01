@@ -3,9 +3,10 @@ mod config;
 mod custom;
 
 use aero_daemon::desktop::{
-    AppIcon, MAX_APP_ICON_PNG_SIDE, resolve_app_icon, validate_png_dimensions,
+    AppIcon, AppInfo, MAX_APP_ICON_PNG_SIDE, resolve_app_icon, validate_png_dimensions,
 };
 use eframe::egui;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use toml_edit::DocumentMut;
 
@@ -216,6 +217,52 @@ impl Picker {
     }
 }
 
+fn title_case_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let mut at_word_start = true;
+    for ch in segment.chars() {
+        if ch == '-' || ch == '_' || ch.is_whitespace() {
+            out.push(ch);
+            at_word_start = true;
+        } else if at_word_start {
+            out.extend(ch.to_uppercase());
+            at_word_start = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn fallback_app_name(id: &str) -> String {
+    let trimmed = id.trim();
+    let stem = trimmed
+        .strip_suffix(".desktop")
+        .or_else(|| {
+            trimmed
+                .len()
+                .checked_sub(4)
+                .filter(|&split| {
+                    trimmed.is_char_boundary(split) && trimmed[split..].eq_ignore_ascii_case(".exe")
+                })
+                .map(|split| &trimmed[..split])
+        })
+        .filter(|prefix| !prefix.trim_matches('.').is_empty())
+        .unwrap_or(trimmed);
+    let Some(last) = stem.rsplit('.').find(|part| !part.trim().is_empty()) else {
+        return id.to_owned();
+    };
+    title_case_segment(last.trim())
+}
+
+fn app_display_name<'a>(apps: &'a [AppInfo], id: &str) -> Cow<'a, str> {
+    apps.iter()
+        .find(|a| a.id == id)
+        .map(|a| a.name.trim())
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| Cow::Owned(fallback_app_name(id)), Cow::Borrowed)
+}
+
 impl View<'_> {
     fn app_name<'a>(&'a self, id: &'a str) -> &'a str {
         self.snapshot
@@ -233,7 +280,8 @@ impl View<'_> {
         id: &str,
         icons: &mut HashMap<String, Option<egui::TextureHandle>>,
     ) {
-        let name = self.app_name(id);
+        let name = app_display_name(&self.snapshot.apps, id);
+        let name = name.as_ref();
         let width = ui.available_width();
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(32.0), egui::Sense::hover());
@@ -327,10 +375,15 @@ impl View<'_> {
                         ui.weak("No running apps");
                     }
                     for app in &self.snapshot.apps {
+                        let display = if app.name.trim().is_empty() {
+                            Cow::Owned(fallback_app_name(&app.id))
+                        } else {
+                            Cow::Borrowed(app.name.trim())
+                        };
                         if ui
                             .selectable_label(
                                 draft.id == app.id,
-                                format!("{}  ·  {}", app.name, app.id),
+                                format!("{display}  ·  {}", app.id),
                             )
                             .clicked()
                         {
@@ -726,5 +779,46 @@ run = 'layout floating'
         assert!(cached_app_icon(&mut cache, &ctx, "overflow.app").is_none());
         assert_eq!(cache.len(), MAX_CACHED_ICONS);
         assert!(!cache.contains_key("overflow.app"));
+    }
+
+    #[test]
+    fn app_display_name_uses_known_name_or_title_cased_final_id_segment() {
+        let apps = vec![
+            AppInfo {
+                id: "com.spotify.client".to_owned(),
+                name: "Spotify".to_owned(),
+            },
+            AppInfo {
+                id: "com.example.blank".to_owned(),
+                name: "   ".to_owned(),
+            },
+        ];
+
+        assert_eq!(app_display_name(&apps, "com.spotify.client"), "Spotify");
+        assert_eq!(app_display_name(&apps, "com.example.blank"), "Blank");
+        assert_eq!(
+            app_display_name(&apps, "com.google.antigravity"),
+            "Antigravity"
+        );
+        assert_eq!(app_display_name(&apps, "com.microsoft.VSCode"), "VSCode");
+        assert_eq!(app_display_name(&apps, "com.example.my-app"), "My-App");
+        assert_eq!(app_display_name(&apps, "com.example.my_app"), "My_App");
+        assert_eq!(
+            app_display_name(&apps, "org.gnome.Nautilus.desktop"),
+            "Nautilus"
+        );
+        assert_eq!(
+            app_display_name(&apps, "com.bitwarden.desktop"),
+            "Bitwarden"
+        );
+        assert_eq!(app_display_name(&apps, "notepad.exe"), "Notepad");
+        assert_eq!(app_display_name(&apps, "Code.EXE"), "Code");
+        assert_eq!(
+            app_display_name(&apps, "com.google.antigravity."),
+            "Antigravity"
+        );
+        assert_eq!(app_display_name(&apps, "antigravity"), "Antigravity");
+        assert_eq!(app_display_name(&apps, "..."), "...");
+        assert_eq!(app_display_name(&apps, ""), "");
     }
 }
