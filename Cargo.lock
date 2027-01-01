@@ -181,6 +181,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml_edit 0.22.27",
  "x11rb 0.14.0",
  "xkeysym",
  "zbus",

@@ -134,7 +134,18 @@ impl Document {
     }
 
     pub fn persist_validated(&self, raw: &str) -> Result<()> {
-        self.replace(raw, &self.target, self.original.active_path.is_some())
+        self.persist_guarded(raw, || true)
+    }
+
+    /// The one-shot permit must be nonblocking: it runs under the editor lock,
+    /// after staging and revalidating the source, immediately before replacement.
+    pub(crate) fn persist_guarded(&self, raw: &str, permit: impl FnOnce() -> bool) -> Result<()> {
+        self.replace(
+            raw,
+            &self.target,
+            self.original.active_path.is_some(),
+            permit,
+        )
     }
 
     /// Keep `AeroSpace`'s copy usable when the user opts into AeroGrid-only keys.
@@ -143,11 +154,17 @@ impl Document {
             return Err("An explicit legacy path is active. Switch --config-path to an AeroGrid file before adding these settings.".into());
         }
         let path = native_destination()?;
-        self.replace(raw, &path, false)?;
+        self.replace(raw, &path, false, || true)?;
         Ok(path)
     }
 
-    fn replace(&self, raw: &str, target: &Path, overwrite: bool) -> Result<()> {
+    fn replace(
+        &self,
+        raw: &str,
+        target: &Path,
+        overwrite: bool,
+        permit: impl FnOnce() -> bool,
+    ) -> Result<()> {
         // Lock a stable sibling, not the file being replaced. A stale lock file is
         // harmless: the OS releases the actual lock on close or process death.
         let mut lock_name = target.as_os_str().to_os_string();
@@ -175,6 +192,9 @@ impl Document {
         }
         io(temp.as_file().sync_all())?;
         self.check_source()?;
+        if !permit() {
+            return Err("Edit expired. Try again.".into());
+        }
         if overwrite {
             temp.persist(target).map_err(|e| e.to_string())?;
         } else {
@@ -187,6 +207,25 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revoked_permit_is_checked_with_writer_lock_held() -> Result<()> {
+        let dir = io(tempfile::tempdir())?;
+        let file = dir.path().join("config.toml");
+        io(fs::write(&file, "# original"))?;
+        let doc = Document::open(Some(&file), true, false)?;
+        let mut checked = false;
+        let result = doc.persist_guarded("# revoked", || {
+            checked = true;
+            assert!(doc.persist_validated("# competing").is_err());
+            false
+        });
+        assert!(checked && result.is_err());
+        assert_eq!(io(fs::read_to_string(&file))?, "# original");
+        doc.persist_validated("# permitted")?;
+        assert_eq!(io(fs::read_to_string(file))?, "# permitted");
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

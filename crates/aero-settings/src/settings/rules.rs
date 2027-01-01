@@ -1,8 +1,8 @@
 //! Launch preferences for the settings page and the focused tray editor.
-mod config;
 mod custom;
 mod running;
 
+use aero_daemon::app_rules::config;
 use aero_daemon::desktop::{
     AppIcon, AppInfo, MAX_APP_ICON_PNG_SIDE, resolve_app_icon, validate_png_dimensions,
 };

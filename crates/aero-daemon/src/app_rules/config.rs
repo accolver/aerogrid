@@ -5,12 +5,12 @@ use aero_config::{TargetProfile, simple_app_launch_shell};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Rule {
+pub struct Rule {
     pub floating: bool,
     pub workspace: Option<String>,
 }
 
-pub(super) const SCOPES: &[&[&str]] = &[
+const SCOPES: &[&[&str]] = &[
     &[],
     &["os", "macos"],
     &["os", "windows"],
@@ -21,7 +21,7 @@ pub(super) const SCOPES: &[&[&str]] = &[
     &["os", "linux", "kde"],
 ];
 
-pub(super) fn at<'a>(doc: &'a DocumentMut, scope: &[&str]) -> Option<&'a dyn TableLike> {
+fn at<'a>(doc: &'a DocumentMut, scope: &[&str]) -> Option<&'a dyn TableLike> {
     scope
         .iter()
         .try_fold(doc.as_table() as &dyn TableLike, |table, key| {
@@ -48,7 +48,7 @@ fn callback_entries(item: &Item) -> Vec<Option<&dyn TableLike>> {
     }
 }
 
-pub(super) fn parse_run_shell(item: &Item) -> Option<Shell<aero_cli_args::CmdArgs>> {
+pub fn parse_run_shell(item: &Item) -> Option<Shell<aero_cli_args::CmdArgs>> {
     if let Some(raw) = item.as_str() {
         return match parse_shell_commands(raw, true, false) {
             ParsedCmd::Cmd(shell) => Some(shell),
@@ -185,7 +185,7 @@ fn effective_from_callbacks(item: &Item, id: &str) -> Option<Rule> {
     combined
 }
 
-pub(in crate::settings) fn callback_workspaces(item: &Item) -> Vec<String> {
+pub fn callback_workspaces(item: &Item) -> Vec<String> {
     let mut stopped = HashSet::new();
     let mut workspaces = Vec::new();
     for entry in unifiable_entries(item) {
@@ -203,13 +203,22 @@ pub(in crate::settings) fn callback_workspaces(item: &Item) -> Vec<String> {
 }
 
 #[derive(Default)]
-pub(super) struct Callbacks<'a> {
+pub struct Callbacks<'a> {
     pub launch_ids: HashSet<&'a str>,
     pub custom: Vec<(&'static [&'static str], Option<&'a dyn TableLike>)>,
 }
 
+impl std::fmt::Debug for Callbacks<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Callbacks")
+            .field("launch_ids", &self.launch_ids)
+            .field("custom_count", &self.custom.len())
+            .finish()
+    }
+}
+
 // Use the writer's exact eligibility check, including rules pinned by callback order.
-pub(super) fn callbacks(doc: &DocumentMut) -> Callbacks<'_> {
+pub fn callbacks(doc: &DocumentMut) -> Callbacks<'_> {
     let mut result = Callbacks::default();
     for &scope in SCOPES {
         let Some(item) = at(doc, scope).and_then(|t| t.get("on-window-detected")) else {
@@ -227,7 +236,7 @@ pub(super) fn callbacks(doc: &DocumentMut) -> Callbacks<'_> {
     result
 }
 
-pub(super) fn ids(doc: &DocumentMut) -> Vec<&str> {
+pub fn ids(doc: &DocumentMut) -> Vec<&str> {
     let mut seen = HashSet::new();
     let app_launch_ids = SCOPES
         .iter()
@@ -243,7 +252,7 @@ pub(super) fn ids(doc: &DocumentMut) -> Vec<&str> {
         .collect()
 }
 
-pub(super) fn active_scope(profile: TargetProfile) -> &'static [&'static str] {
+pub fn active_scope(profile: TargetProfile) -> &'static [&'static str] {
     match profile {
         TargetProfile::MacOs => &["os", "macos"],
         TargetProfile::Windows => &["os", "windows"],
@@ -281,7 +290,7 @@ fn parent_layers(scope: &[&str]) -> Vec<&'static [&'static str]> {
     parents
 }
 
-pub(super) fn overridden(doc: &DocumentMut, scope: &[&str], table: &dyn TableLike) -> bool {
+pub fn overridden(doc: &DocumentMut, scope: &[&str], table: &dyn TableLike) -> bool {
     let Some((id, _, _)) = parse_simple_callback(table) else {
         return false;
     };
@@ -304,10 +313,30 @@ fn rule_from_app_launch(item: &Item) -> Rule {
     }
 }
 
+// The shared writer also removes shadowed entries that are not visible in
+// any synthesized profile (for example Linux overridden by X11 and Wayland).
+pub(super) fn distinct_override(doc: &DocumentMut, id: &str, active: &Rule) -> bool {
+    SCOPES.iter().any(|scope| {
+        let Some(table) = at(doc, scope) else {
+            return false;
+        };
+        let explicit = table.get("app-launch").and_then(|apps| apps.get(id));
+        if explicit.is_some_and(|item| rule_from_app_launch(item) != *active) {
+            return true;
+        }
+        // A shared explicit rule already supersedes a shared simple callback.
+        (!scope.is_empty() || explicit.is_none())
+            && table
+                .get("on-window-detected")
+                .and_then(|item| effective_from_callbacks(item, id))
+                .is_some_and(|rule| rule != *active)
+    })
+}
+
 // Start with what the user sees locally: [app-launch] first, then the single
 // highest-precedence local on-window-detected layer. If an ID exists only on
 // another platform, expose its first rule too, without migrating on read.
-pub(super) fn effective(doc: &DocumentMut, profile: TargetProfile, id: &str) -> Rule {
+pub fn effective(doc: &DocumentMut, profile: TargetProfile, id: &str) -> Rule {
     let local: Vec<&[&str]> = layers(profile).collect();
     if let Some(item) = local
         .iter()
@@ -336,7 +365,7 @@ pub(super) fn effective(doc: &DocumentMut, profile: TargetProfile, id: &str) -> 
         .unwrap_or_default()
 }
 
-pub(super) fn label(doc: &DocumentMut, profile: TargetProfile, id: &str) -> String {
+pub fn label(doc: &DocumentMut, profile: TargetProfile, id: &str) -> String {
     layers(profile)
         .find_map(|scope| at(doc, scope)?.get("workspace-labels")?.get(id)?.as_str())
         .map_or_else(|| id.to_owned(), |name| format!("{id} · {name}"))
@@ -374,7 +403,7 @@ fn set(table: &mut dyn TableLike, key: &str, new: Option<Item>) {
     }
 }
 
-pub(super) fn write(doc: &mut DocumentMut, id: &str, rule: &Rule) -> Option<()> {
+pub fn write(doc: &mut DocumentMut, id: &str, rule: &Rule) -> Option<()> {
     let clear = rule == &Rule::default();
     if !clear {
         let apps = child(doc.as_item_mut(), "app-launch", false)?;
