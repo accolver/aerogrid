@@ -131,8 +131,8 @@ async fn aerogrid_daemon_auto_discovers_default_config_and_rejects_ambiguous_con
         "<built-in default>"
     );
     for (binding, expected) in [
-        ("mode.main.binding.alt-minus", "resize smart -100"),
-        ("mode.main.binding.alt-equal", "resize smart +100"),
+        ("mode.main.binding.alt-minus", "resize smart -50"),
+        ("mode.main.binding.alt-equal", "resize smart +50"),
     ] {
         let value = ipc(&sock1, &["config", "--get", binding]).await;
         assert_eq!(value.exit_code, 0);

@@ -46,11 +46,13 @@ gaps.outer.right =      0
     alt-shift-l = 'move right'
 
     # Set the shrink and grow steps independently. Each repeat uses the same step.
-    alt-minus = 'resize smart -100'
-    alt-equal = 'resize smart +100'
-    # Adjust padding between windows. Use 'gaps all +/-5' to also include screen-edge padding.
-    ctrl-alt-shift-minus = 'gaps inner -5'
-    ctrl-alt-shift-equal = 'gaps inner +5'
+    alt-minus = 'resize smart -50'
+    alt-equal = 'resize smart +50'
+    # Shift adjusts spacing between windows. Add Ctrl for screen-edge padding instead.
+    alt-shift-minus = 'gaps inner -5'
+    alt-shift-equal = 'gaps inner +5'
+    ctrl-alt-shift-minus = 'gaps outer -5'
+    ctrl-alt-shift-equal = 'gaps outer +5'
 
     alt-1 = 'workspace 1'
     alt-2 = 'workspace 2'
