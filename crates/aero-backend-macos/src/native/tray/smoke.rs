@@ -1,17 +1,13 @@
 //! Opt-in, real `AppKit` smoke test. This process owns only its own status item;
 //! it never binds the daemon socket or writes a user's rules.
-use super::{MacOsTrayManager, TrayAction, TrayApp, TrayMenuState};
-use objc2::{MainThreadMarker, Message, rc::Retained};
+use super::{MacOsTrayManager, ProbeGate, TrayAction, TrayApp, TrayMenuState};
+use objc2::{DefinedClass, MainThreadMarker, Message, rc::Retained};
 use objc2_app_kit::{
-    NSAccessibility, NSAppearance, NSApplication, NSApplicationActivationPolicy,
-    NSBitmapImageFileType, NSControl, NSRunningApplication, NSView,
+    NSAccessibility, NSAppearance, NSAppearanceCustomization, NSApplication,
+    NSApplicationActivationPolicy, NSBitmapImageFileType, NSControl, NSRunningApplication, NSView,
 };
 use objc2_foundation::{NSDate, NSDictionary, NSRunLoop, NSString};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    mpsc,
-};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 fn app(id: &str, name: &str, token: u64) -> TrayApp {
@@ -142,21 +138,19 @@ pub fn run() -> Result<(), String> {
     let application = NSApplication::sharedApplication(mtm);
     application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     application.finishLaunching();
-    let open = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(ProbeGate::default());
     let (tx, rx) = mpsc::sync_channel(8);
     let tray = MacOsTrayManager::install(
         mtm,
-        Arc::clone(&open),
+        Arc::clone(&gate),
         Arc::new(move |event| {
             let _ = tx.try_send(event);
         }),
         Arc::new(|_| {}),
     );
-    let button = tray
-        .status_item
-        .button(mtm)
-        .ok_or("Missing status button")?;
-    if tray.status_item.menu(mtm).is_some() {
+    let status = &tray.target.ivars().status_item;
+    let button = status.button(mtm).ok_or("Missing status button")?;
+    if status.menu(mtm).is_some() {
         return Err("Expected popover, not a workspace menu".into());
     }
     for (theme, appearance) in [
@@ -168,9 +162,19 @@ pub fn run() -> Result<(), String> {
         application.setAppearance(Some(&appearance));
         let mut state = fixture();
         tray.update_state(mtm, state.clone());
+        wait("visible status item", || {
+            let window = button.window()?;
+            let frame = window.frame();
+            let screen = window.screen()?.frame();
+            (window.isVisible()
+                && button.visibleRect().size.width > 0.
+                && frame.origin.y >= screen.origin.y
+                && frame.origin.x >= screen.origin.x)
+                .then_some(())
+        })?;
         click(&button);
         let finder = control(&application, "Finder")?;
-        assert!(open.load(Ordering::Acquire));
+        assert!(gate.ticket().is_none());
         click(&finder);
         let toggle = control(&application, "Always float")?;
         assert!(
@@ -203,11 +207,12 @@ pub fn run() -> Result<(), String> {
             .window()
             .and_then(|w| w.contentView())
             .ok_or("Missing view")?;
+        root.setAppearance(Some(&appearance));
+        root.layoutSubtreeIfNeeded();
+        root.displayIfNeeded();
         capture(&root, theme)?;
         click(&button);
-        wait("dismissal", || {
-            (!open.load(Ordering::Acquire)).then_some(())
-        })?;
+        wait("dismissal", || gate.ticket())?;
     }
     tray.teardown();
     Ok(())

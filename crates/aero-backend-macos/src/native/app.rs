@@ -16,6 +16,7 @@
 
 use std::cell::RefCell;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -63,7 +64,7 @@ use crate::native::login_item::LoginItemManager;
 use crate::native::secure_input::{
     SECURE_INPUT_ACTIVE_POLL, SecureInputTracker, SecureInputUpdate,
 };
-use crate::native::tray::{MacOsTrayManager, run_post_restore_tcc_reset};
+use crate::native::tray::{MacOsTrayManager, ProbeGate, run_post_restore_tcc_reset};
 use crate::native::worker::{AppMetadata, PidWorkerEngineCallbacks, PidWorkerPool};
 use crate::recovery::{MacOsRecoveryMonitor, MacOsRecoveryOutcome};
 
@@ -204,21 +205,22 @@ impl MainThreadState {
 thread_local! {
     static MAIN_THREAD_STATE: RefCell<Option<MainThreadState>> = const { RefCell::new(None) };
     static HUD_MANAGER: RefCell<MacOsHudManager> = const { RefCell::new(MacOsHudManager::new()) };
-    static TRAY_MANAGER: RefCell<Option<MacOsTrayManager>> = const { RefCell::new(None) };
+    static TRAY_MANAGER: RefCell<Option<Rc<MacOsTrayManager>>> = const { RefCell::new(None) };
     static SECURE_INPUT_STATE: RefCell<SecureInputTracker> = RefCell::new(SecureInputTracker::default());
 }
 
+// Retain the owner, not the TLS borrow, across AppKit reentry (including Quit).
+fn tray_manager() -> Option<Rc<MacOsTrayManager>> {
+    TRAY_MANAGER.with(|cell| cell.borrow().clone())
+}
+
 fn teardown_all_main_thread_resources() {
-    MAIN_THREAD_STATE.with(|cell| {
-        if let Some(mut st) = cell.borrow_mut().take() {
-            st.teardown_all();
-        }
-    });
-    TRAY_MANAGER.with(|cell| {
-        if let Some(tray) = cell.borrow_mut().take() {
-            tray.teardown();
-        }
-    });
+    if let Some(tray) = TRAY_MANAGER.with(RefCell::take) {
+        tray.teardown();
+    }
+    if let Some(mut st) = MAIN_THREAD_STATE.with(RefCell::take) {
+        st.teardown_all();
+    }
     HUD_MANAGER.with(|cell| {
         cell.borrow_mut().teardown();
     });
@@ -257,7 +259,7 @@ fn current_mouse_point_top_left(primary_screen_height: &Arc<Mutex<f64>>) -> Poin
 
 #[derive(Default)]
 struct FfmProbeState {
-    latest_point: Option<Point>,
+    latest_point: Option<(Point, u64)>,
     scheduled: bool,
     last_dispatched_at: Option<Instant>,
     trailing_timer_armed: bool,
@@ -265,6 +267,7 @@ struct FfmProbeState {
 
 #[derive(Default)]
 struct FfmProbeMailbox {
+    gate: Arc<ProbeGate>,
     state: Mutex<FfmProbeState>,
 }
 
@@ -274,31 +277,36 @@ fn spawn_ffm_probe_worker(
     mailbox: &Arc<FfmProbeMailbox>,
     engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
 ) {
+    let (point, ticket) = {
+        let Ok(mut st) = mailbox.state.lock() else {
+            return;
+        };
+        let Some(next) = st
+            .latest_point
+            .take()
+            .filter(|(_, ticket)| mailbox.gate.accepts(*ticket))
+        else {
+            st.scheduled = false;
+            return;
+        };
+        st.last_dispatched_at = Some(Instant::now());
+        next
+    };
     let mb = Arc::clone(mailbox);
     let eng = Arc::clone(engine);
     let q = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
         DispatchQoS::UserInteractive,
     ));
     q.exec_async(move || {
-        loop {
-            let next_pt = {
-                let Ok(mut st) = mb.state.lock() else {
-                    return;
-                };
-                if let Some(pt) = st.latest_point.take() {
-                    st.last_dispatched_at = Some(Instant::now());
-                    Some(pt)
-                } else {
-                    st.scheduled = false;
-                    None
-                }
-            };
-            let Some(p) = next_pt else {
-                break;
-            };
-            let hit = ax_element_hit_test_at_point(p);
-            eng.on_pointer_moved(p, hit);
-        }
+        let hit = ax_element_hit_test_at_point(point);
+        // Serialize the final check and delivery with presentation, not just the
+        // AX query. Keep `scheduled` set until delivery: at most one queued hit.
+        DispatchQueue::main().exec_async(move || {
+            if mb.gate.accepts(ticket) {
+                eng.on_pointer_moved(point, hit);
+            }
+            spawn_ffm_probe_worker(&mb, &eng);
+        });
     });
 }
 
@@ -306,13 +314,17 @@ fn schedule_ffm_probe(
     mailbox: &Arc<FfmProbeMailbox>,
     engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
     pt: Point,
+    ticket: u64,
 ) {
+    if !mailbox.gate.accepts(ticket) {
+        return;
+    }
     let now = Instant::now();
     let (dispatch_now, arm_trailing) = {
         let Ok(mut st) = mailbox.state.lock() else {
             return;
         };
-        st.latest_point = Some(pt);
+        st.latest_point = Some((pt, ticket));
         if st.scheduled {
             (false, None)
         } else if let Some(prev) = st.last_dispatched_at {
@@ -363,37 +375,48 @@ fn reconcile_ffm_monitor_on_main(
     desired: &Arc<AtomicBool>,
     engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
     primary_screen_height: &Arc<Mutex<f64>>,
-    tray_menu_open: &Arc<AtomicBool>,
     ffm_mailbox: &Arc<FfmProbeMailbox>,
 ) {
     let want = desired.load(Ordering::Acquire);
-    let removed = MAIN_THREAD_STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let st = guard.as_mut()?;
-        if !want {
-            return st.mouse_moved_monitor.take();
+    let removed = if want {
+        let install = MAIN_THREAD_STATE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|st| st.mouse_moved_monitor.is_none())
+        });
+        if !install {
+            return;
         }
-        if st.mouse_moved_monitor.is_none() {
-            let eng_ref = Arc::clone(engine);
-            let height_ref = Arc::clone(primary_screen_height);
-            let menu_open = Arc::clone(tray_menu_open);
-            let mb = Arc::clone(ffm_mailbox);
-            let block = RcBlock::new(move |_ev: NonNull<NSEvent>| {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if is_left_mouse_button_down() || menu_open.load(Ordering::Acquire) {
-                        return;
-                    }
+        let eng_ref = Arc::clone(engine);
+        let height_ref = Arc::clone(primary_screen_height);
+        let mb = Arc::clone(ffm_mailbox);
+        let block = RcBlock::new(move |_ev: NonNull<NSEvent>| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Some(ticket) = mb.gate.ticket() else {
+                    return;
+                };
+                if !is_left_mouse_button_down() {
                     let pt = current_mouse_point_top_left(&height_ref);
-                    schedule_ffm_probe(&mb, &eng_ref, pt);
-                }));
-            });
-            st.mouse_moved_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
-                NSEventMask::MouseMoved,
-                &block,
-            );
-        }
-        None
-    });
+                    schedule_ffm_probe(&mb, &eng_ref, pt, ticket);
+                }
+            }));
+        });
+        let monitor =
+            NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::MouseMoved, &block);
+        MAIN_THREAD_STATE.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut()
+                && desired.load(Ordering::Acquire)
+                && st.mouse_moved_monitor.is_none()
+            {
+                st.mouse_moved_monitor = monitor;
+                None
+            } else {
+                monitor
+            }
+        })
+    } else {
+        MAIN_THREAD_STATE.with(|cell| cell.borrow_mut().as_mut()?.mouse_moved_monitor.take())
+    };
     if let Some(mon) = removed {
         // SAFETY: `mon` was returned by `NSEvent::addGlobalMonitorForEventsMatchingMask_handler`
         // and is removed on the macOS Main Thread outside `MAIN_THREAD_STATE` borrow (`C6`).
@@ -417,22 +440,18 @@ fn apply_secure_input_update_on_main(
                 cell.borrow_mut()
                     .show_secure_input(mtm, &culprit, mon_id.as_deref());
             });
-            TRAY_MANAGER.with(|cell| {
-                if let Some(ref tray) = *cell.borrow() {
-                    tray.update_secure_input(mtm, Some(culprit.display_name.clone()));
-                }
-            });
+            if let Some(tray) = tray_manager() {
+                tray.update_secure_input(mtm, Some(culprit.display_name.clone()));
+            }
             arm_secure_input_active_timer_on_main(Arc::clone(focused_monitor_id));
         }
         SecureInputUpdate::Deactivated => {
             HUD_MANAGER.with(|cell| {
                 cell.borrow().hide_secure_input();
             });
-            TRAY_MANAGER.with(|cell| {
-                if let Some(ref tray) = *cell.borrow() {
-                    tray.update_secure_input(mtm, None);
-                }
-            });
+            if let Some(tray) = tray_manager() {
+                tray.update_secure_input(mtm, None);
+            }
             cancel_secure_input_active_timer_on_main();
         }
     }
@@ -450,6 +469,9 @@ fn set_secure_input_screen_locked_on_main(
     locked: bool,
     focused_monitor_id: &Arc<Mutex<Option<String>>>,
 ) {
+    if let Some(tray) = tray_manager() {
+        tray.set_screen_locked(locked);
+    }
     if locked {
         super::repeat::cancel();
     }
@@ -464,6 +486,9 @@ fn set_secure_input_display_asleep_on_main(
     asleep: bool,
     focused_monitor_id: &Arc<Mutex<Option<String>>>,
 ) {
+    if let Some(tray) = tray_manager() {
+        tray.set_display_asleep(asleep);
+    }
     if asleep {
         super::repeat::cancel();
     }
@@ -787,7 +812,6 @@ struct LiveRuntimeShared {
     primary_screen_height: Arc<Mutex<f64>>,
     focused_monitor_id: Arc<Mutex<Option<String>>>,
     desired_ffm_monitor: Arc<AtomicBool>,
-    tray_menu_open: Arc<AtomicBool>,
     ffm_mailbox: Arc<FfmProbeMailbox>,
 }
 
@@ -818,20 +842,18 @@ fn build_tray_updater(
 ) -> Arc<dyn Fn(TrayMenuState) + Send + Sync> {
     let mon_for_tray_update = Arc::clone(focused_monitor_id);
     Arc::new(move |state: TrayMenuState| {
-        if let Some(ref mon_id) = state.focused_monitor_id {
-            if let Ok(mut slot) = mon_for_tray_update.lock() {
-                *slot = Some(mon_id.clone());
-            }
+        if let Some(ref mon_id) = state.focused_monitor_id
+            && let Ok(mut slot) = mon_for_tray_update.lock()
+        {
+            *slot = Some(mon_id.clone());
         }
         DispatchQueue::main().exec_async(move || {
             let Some(mtm_inner) = MainThreadMarker::new() else {
                 return;
             };
-            TRAY_MANAGER.with(|cell| {
-                if let Some(ref tray) = *cell.borrow() {
-                    tray.update_state(mtm_inner, state);
-                }
-            });
+            if let Some(tray) = tray_manager() {
+                tray.update_state(mtm_inner, state);
+            }
         });
     })
 }
@@ -908,18 +930,16 @@ fn build_live_engine(
     let ffm_flag = Arc::clone(&shared.desired_ffm_monitor);
     let eng_slot_for_ffm = Arc::clone(&engine_slot_for_refresh);
     let height_for_ffm = Arc::clone(&shared.primary_screen_height);
-    let menu_for_ffm = Arc::clone(&shared.tray_menu_open);
     let mb_for_ffm = Arc::clone(&shared.ffm_mailbox);
     let toggle_ffm_monitor = Arc::new(move |enabled: bool| {
         ffm_flag.store(enabled, Ordering::Release);
         let flag = Arc::clone(&ffm_flag);
         let eng_slot = Arc::clone(&eng_slot_for_ffm);
         let height = Arc::clone(&height_for_ffm);
-        let menu_open = Arc::clone(&menu_for_ffm);
         let mb = Arc::clone(&mb_for_ffm);
         DispatchQueue::main().exec_async(move || {
             if let Some(eng) = eng_slot.lock().ok().and_then(|g| g.clone()) {
-                reconcile_ffm_monitor_on_main(&flag, &eng, &height, &menu_open, &mb);
+                reconcile_ffm_monitor_on_main(&flag, &eng, &height, &mb);
             }
         });
     });
@@ -1018,7 +1038,6 @@ where
         .unwrap_or(0);
     let frontmost_pid = Arc::new(AtomicU32::new(initial_frontmost));
     let desired_ffm_monitor = Arc::new(AtomicBool::new(false));
-    let tray_menu_open = Arc::new(AtomicBool::new(false));
     let ffm_mailbox = Arc::new(FfmProbeMailbox::default());
     let pending_tcc_reset_bundle: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -1026,7 +1045,6 @@ where
         primary_screen_height: Arc::clone(&primary_screen_height),
         focused_monitor_id: Arc::clone(&focused_monitor_id),
         desired_ffm_monitor: Arc::clone(&desired_ffm_monitor),
-        tray_menu_open: Arc::clone(&tray_menu_open),
         ffm_mailbox: Arc::clone(&ffm_mailbox),
     };
 
@@ -1093,7 +1111,7 @@ where
     let tcc_shutdown = Arc::clone(&trigger_shutdown);
     let tray = MacOsTrayManager::install(
         mtm,
-        Arc::clone(&tray_menu_open),
+        Arc::clone(&ffm_mailbox.gate),
         Arc::new(move |action| {
             if action == TrayAction::Quit {
                 quit_from_tray();
@@ -1109,7 +1127,7 @@ where
         }),
     );
     TRAY_MANAGER.with(|cell| {
-        *cell.borrow_mut() = Some(tray);
+        *cell.borrow_mut() = Some(Rc::new(tray));
     });
 
     // 5. Hand live handle to `aero-daemon` BEFORE `ignore_termination_signals_for_gcd()` so the
@@ -1157,7 +1175,6 @@ where
         &desired_ffm_monitor,
         &engine,
         &primary_screen_height,
-        &tray_menu_open,
         &ffm_mailbox,
     );
 
@@ -1619,5 +1636,19 @@ mod tests {
     fn live_recover_macos_windows_from_wal_accepts_empty_entries_without_tcc() {
         let res = recover_macos_windows_from_wal(&[], &[], Duration::from_millis(10));
         assert_eq!(res, Ok(MacOsRecoveryOutcome::default()));
+    }
+
+    #[test]
+    fn queued_focus_probe_cannot_cross_an_open_and_close_cycle() {
+        let gate = ProbeGate::default();
+        let Some(queued) = gate.ticket() else {
+            panic!("initially suppressed")
+        };
+        gate.set_open(true);
+        assert_eq!(gate.ticket(), None);
+        assert!(!gate.accepts(queued));
+        gate.set_open(false);
+        assert!(!gate.accepts(queued));
+        assert!(gate.ticket().is_some_and(|ticket| gate.accepts(ticket)));
     }
 }

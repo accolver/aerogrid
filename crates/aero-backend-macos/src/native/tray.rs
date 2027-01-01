@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! macOS `NSStatusBar` menubar tray, lazy `NSMenuDelegate`, and safe post-restore
+//! macOS `NSStatusBar` menubar popover, fallback `NSMenuDelegate`, and safe post-restore
 //! allowlisted `/usr/bin/tccutil reset Accessibility` flow (`TDD.md §7.3.4`, `C2`, `C3`).
 //!
 //! Hard invariants enforced here:
@@ -14,31 +14,33 @@
 //!   tracking, executes clean 6-step `C4` shutdown FIRST, and invokes `/usr/bin/tccutil reset
 //!   Accessibility <bundle_id>` ONLY iff `outcome.all_restored()` (`C2`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aero_platform::backend::{TRAY_WARNING_MAX_CHARS, TrayApp, truncate_tray_label};
 use aero_platform::{TrayAction, TrayMenuState};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, sel};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, sel,
+};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication,
-    NSAttributedStringAttachmentConveniences, NSControlStateValueOff, NSControlStateValueOn,
-    NSFont, NSFontAttributeName, NSMenu, NSMenuDelegate, NSMenuItem, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSRunningApplication, NSStatusBar, NSStatusItem,
-    NSTextAlignment, NSTextAttachment, NSTextTab, NSVariableStatusItemLength,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSControl,
+    NSControlStateValueOff, NSControlStateValueOn, NSFont, NSFontAttributeName, NSMenu,
+    NSMenuDelegate, NSMenuItem, NSPopoverDelegate, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength,
 };
 
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSBundle, NSDictionary, NSMutableAttributedString, NSObject,
-    NSObjectProtocol, NSRange, NSString, ns_string,
+    NSBundle, NSMutableAttributedString, NSNotification, NSNumber, NSObject, NSObjectProtocol,
+    NSRange, NSString, ns_string,
 };
 
 mod grid;
+mod popover;
 #[cfg(feature = "popover-smoke")]
 pub mod smoke;
 
@@ -53,65 +55,29 @@ pub(crate) type RequestTccResetShutdownFn = Arc<dyn Fn(String) + Send + Sync>;
 /// Callback forwarding non-blocking [`TrayAction`]s to `MacOsEngine`.
 pub(crate) type TrayActionSinkFn = Arc<dyn Fn(TrayAction) + Send + Sync>;
 
-fn workspace_title(
-    name: &str,
-    apps: &[TrayApp],
-    column: f64,
-) -> Retained<NSMutableAttributedString> {
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    let title = NSMutableAttributedString::initWithString(
-        NSMutableAttributedString::alloc(),
-        &NSString::from_str(&format!("  {name}\t")),
-    );
-    let text = |s: &str| {
-        NSAttributedString::initWithString(NSAttributedString::alloc(), &NSString::from_str(s))
-    };
-    for (index, app) in apps.iter().enumerate() {
-        if index > 0 {
-            title.appendAttributedString(&text("  "));
-        }
-        let icon = i32::try_from(app.pid)
-            .ok()
-            .and_then(NSRunningApplication::runningApplicationWithProcessIdentifier)
-            .filter(|running| {
-                !app.id.is_empty()
-                    && running
-                        .bundleIdentifier()
-                        .is_some_and(|id| id.to_string() == app.id)
-            })
-            .and_then(|running| running.icon());
-        if let Some(icon) = icon {
-            let attachment = NSTextAttachment::new();
-            attachment.setImage(Some(&icon));
-            attachment.setBounds(CGRect::new(CGPoint::new(0., -4.), CGSize::new(18., 18.)));
-            title.appendAttributedString(&NSAttributedString::attributedStringWithAttachment(
-                &attachment,
-            ));
-        } else {
-            title.appendAttributedString(&text(&app_label(app)));
-        }
-        if app.count > 1 {
-            title.appendAttributedString(&text(&format!(" {}", app.count)));
-        }
+/// An odd generation suppresses pointer focus. A probe from before an open/close
+/// cycle must stay invalid even after focus tracking resumes.
+#[derive(Default)]
+pub(crate) struct ProbeGate(AtomicU64);
+
+impl ProbeGate {
+    pub(super) fn ticket(&self) -> Option<u64> {
+        let generation = self.0.load(Ordering::Acquire);
+        (generation.is_multiple_of(2)).then_some(generation)
     }
-    let style = NSMutableParagraphStyle::new();
-    // SAFETY: Main-thread AppKit, empty options are valid for a right tab.
-    // The style retains the stop and the title copies the paragraph style.
-    unsafe {
-        let tab = NSTextTab::initWithTextAlignment_location_options(
-            NSTextTab::alloc(),
-            NSTextAlignment::Right,
-            column,
-            &NSDictionary::new(),
-        );
-        style.setTabStops(Some(&NSArray::from_slice(&[&*tab])));
-        title.addAttribute_value_range(
-            NSParagraphStyleAttributeName,
-            &style,
-            NSRange::new(0, title.length()),
+
+    pub(super) fn accepts(&self, ticket: u64) -> bool {
+        self.ticket() == Some(ticket)
+    }
+
+    // Only the main thread changes the presentation generation.
+    pub(super) fn set_open(&self, open: bool) {
+        let generation = self.0.load(Ordering::Relaxed);
+        self.0.store(
+            (generation | 1).wrapping_add(u64::from(!open)),
+            Ordering::Release,
         );
     }
-    title
 }
 
 fn app_label(app: &TrayApp) -> String {
@@ -147,7 +113,13 @@ fn editor_is_locked_until_an_authoritative_snapshot_arrives() {
 struct TrayTargetIvars {
     state: RefCell<TrayMenuState>,
     secure_input_culprit: RefCell<Option<String>>,
-    menu_is_open: Arc<AtomicBool>,
+    gate: Arc<ProbeGate>,
+    popover: popover::Presentation,
+    status_item: Retained<NSStatusItem>,
+    fallback: Retained<NSMenu>,
+    locked: Cell<bool>,
+    asleep: Cell<bool>,
+    removed: Cell<bool>,
     tcc_modal_open: Arc<AtomicBool>,
     on_action: TrayActionSinkFn,
     on_tcc_reset_shutdown: RequestTccResetShutdownFn,
@@ -182,7 +154,7 @@ define_class!(
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, _menu: &NSMenu) {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.ivars().menu_is_open.store(true, Ordering::Release);
+                self.ivars().gate.set_open(true);
             }));
         }
 
@@ -190,12 +162,49 @@ define_class!(
         #[unsafe(method(menuDidClose:))]
         fn menu_did_close(&self, _menu: &NSMenu) {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.ivars().menu_is_open.store(false, Ordering::Release);
+                self.ivars().gate.set_open(false);
+            }));
+        }
+    }
+
+    // SAFETY: AppKit delivers close notifications on the main thread to the retained target.
+    unsafe impl NSPopoverDelegate for TrayMenuTarget {
+        // SAFETY: No reference escapes the main-thread callback or unwinds into AppKit.
+        #[unsafe(method(popoverDidClose:))]
+        fn did_close(&self, notification: &NSNotification) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.retain().popover_did_close(notification);
             }));
         }
     }
 
     impl TrayMenuTarget {
+        // SAFETY: Delayed main-runloop call with the retained numeric request ID.
+        #[unsafe(method(checkSubmission:))]
+        fn check_submission(&self, request: &NSNumber) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.retain().edit_timeout(request.unsignedLongLongValue());
+            }));
+        }
+
+        // SAFETY: Installed on the status button only. Retain self through nested AppKit calls.
+        #[unsafe(method(onStatusClick:))]
+        fn status_click(&self, _sender: Option<&AnyObject>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.retain().toggle_popover();
+            }));
+        }
+
+        // SAFETY: Main-thread controls use this selector; no borrowed sender escapes.
+        #[unsafe(method(onPopoverAction:))]
+        fn popover_action(&self, sender: Option<&NSControl>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(control) = sender {
+                    self.retain().activate_control(control);
+                }
+            }));
+        }
+
         // SAFETY: AppKit dispatches the retained menu target on main. No borrowed state escapes.
         #[unsafe(method(onEditConfig:))]
         fn edit(&self, _sender: Option<&AnyObject>) {
@@ -258,23 +267,7 @@ define_class!(
         #[unsafe(method(onResetAccessibility:))]
         fn on_reset_accessibility(&self, _sender: Option<&AnyObject>) {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let Some(bundle_id) = verified_current_tcc_bundle_id() else {
-                    return;
-                };
-                if self.ivars().tcc_modal_open.swap(true, Ordering::AcqRel) {
-                    return;
-                }
-                let modal_flag = Arc::clone(&self.ivars().tcc_modal_open);
-                let cb = Arc::clone(&self.ivars().on_tcc_reset_shutdown);
-                // Defer `NSAlert::runModal()` outside `NSMenu` tracking loop (`C2`, `C3`, `#8`).
-                DispatchQueue::main().exec_async(move || {
-                    let confirmed = MainThreadMarker::new()
-                        .is_some_and(|mtm| confirm_tcc_reset_modal(mtm, &bundle_id));
-                    modal_flag.store(false, Ordering::Release);
-                    if confirmed {
-                        cb(bundle_id);
-                    }
-                });
+                self.request_accessibility_reset();
             }));
         }
 
@@ -289,16 +282,43 @@ define_class!(
 );
 
 impl TrayMenuTarget {
+    fn request_accessibility_reset(&self) {
+        let Some(bundle_id) = verified_current_tcc_bundle_id() else {
+            return;
+        };
+        if self.ivars().tcc_modal_open.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let modal_flag = Arc::clone(&self.ivars().tcc_modal_open);
+        let cb = Arc::clone(&self.ivars().on_tcc_reset_shutdown);
+        // Defer `NSAlert::runModal()` outside `NSMenu` tracking loop (`C2`, `C3`, `#8`).
+        DispatchQueue::main().exec_async(move || {
+            let confirmed =
+                MainThreadMarker::new().is_some_and(|mtm| confirm_tcc_reset_modal(mtm, &bundle_id));
+            modal_flag.store(false, Ordering::Release);
+            if confirmed {
+                cb(bundle_id);
+            }
+        });
+    }
+
     fn new(
         mtm: MainThreadMarker,
-        menu_is_open: Arc<AtomicBool>,
+        gate: Arc<ProbeGate>,
+        status_item: Retained<NSStatusItem>,
         on_action: TrayActionSinkFn,
         on_tcc_reset_shutdown: RequestTccResetShutdownFn,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TrayTargetIvars {
             state: RefCell::new(initial_menu()),
             secure_input_culprit: RefCell::new(None),
-            menu_is_open,
+            gate,
+            status_item,
+            popover: popover::Presentation::default(),
+            fallback: NSMenu::new(mtm),
+            locked: Cell::new(false),
+            asleep: Cell::new(false),
+            removed: Cell::new(false),
             tcc_modal_open: Arc::new(AtomicBool::new(false)),
             on_action,
             on_tcc_reset_shutdown,
@@ -367,23 +387,22 @@ impl TrayMenuTarget {
         clear_menu_items_safely(menu);
 
         // 1. Prominent top escape hatch when trapped in a non-main binding mode (`C3`, `H8`).
-        if state.enabled {
-            if let Some(ref mode) = state.active_mode {
-                if mode != "main" {
-                    self.add_action_item(
-                        mtm,
-                        menu,
-                        MenuItemSpec {
-                            title: &format!("Exit '{mode}' mode -> main"),
-                            action: sel!(onExitMode:),
-                            enabled: true,
-                            checked: false,
-                            represented: None,
-                        },
-                    );
-                    menu.addItem(&NSMenuItem::separatorItem(mtm));
-                }
-            }
+        if state.enabled
+            && let Some(ref mode) = state.active_mode
+            && mode != "main"
+        {
+            self.add_action_item(
+                mtm,
+                menu,
+                MenuItemSpec {
+                    title: &format!("Exit '{mode}' mode -> main"),
+                    action: sel!(onExitMode:),
+                    enabled: true,
+                    checked: false,
+                    represented: None,
+                },
+            );
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
         }
 
         // 2. Active health / Secure Input warnings (read-only informational rows).
@@ -421,8 +440,6 @@ impl TrayMenuTarget {
         );
         let interactive = state.enabled && !state.read_only;
         let occupied = &state.mac.by_workspace;
-        let n = occupied.values().map(Vec::len).max().unwrap_or_default();
-        let column = (f64::from(u32::try_from(n).unwrap_or(6)) * 40. + 80.).max(205.);
         let (filled, empty) = grid::partition(state);
         for ws in filled {
             let label = state.workspace_label(ws);
@@ -439,7 +456,7 @@ impl TrayMenuTarget {
                 },
             );
             if let Some(apps) = occupied.get(ws) {
-                item.setAttributedTitle(Some(&workspace_title(&label, apps, column)));
+                // The fallback has no editor. Never show an app icon that switches workspace.
                 let summary = apps
                     .iter()
                     .map(|a| format!("{} × {}", app_label(a), a.count))
@@ -614,8 +631,6 @@ pub(crate) fn run_post_restore_tcc_reset(bundle_id: &str) {
 
 /// Main-Thread-confined owner of the `NSStatusItem`, `NSMenu`, and `TrayMenuTarget` (`C3`).
 pub(crate) struct MacOsTrayManager {
-    status_item: Retained<NSStatusItem>,
-    menu: Retained<NSMenu>,
     target: Retained<TrayMenuTarget>,
 }
 
@@ -629,36 +644,58 @@ impl MacOsTrayManager {
     #[must_use]
     pub(crate) fn install(
         mtm: MainThreadMarker,
-        menu_is_open: Arc<AtomicBool>,
+        gate: Arc<ProbeGate>,
         on_action: TrayActionSinkFn,
         on_tcc_reset_shutdown: RequestTccResetShutdownFn,
     ) -> Self {
         let bar = NSStatusBar::systemStatusBar();
         let status_item = bar.statusItemWithLength(NSVariableStatusItemLength);
-        let target = TrayMenuTarget::new(mtm, menu_is_open, on_action, on_tcc_reset_shutdown);
-        let menu = NSMenu::new(mtm);
+        let target = TrayMenuTarget::new(mtm, gate, status_item, on_action, on_tcc_reset_shutdown);
+        let menu = &target.ivars().fallback;
         menu.setAutoenablesItems(false);
         let delegate: &ProtocolObject<dyn NSMenuDelegate> = ProtocolObject::from_ref(&*target);
         menu.setDelegate(Some(delegate));
 
-        if let Some(button) = status_item.button(mtm) {
+        let status = &target.ivars().status_item;
+        if let Some(button) = status.button(mtm) {
+            // A status item with an attached menu ignores its button's action.
+            status.setMenu(None);
             button.setTitle(ns_string!("1"));
             button.setToolTip(Some(ns_string!("AeroGrid")));
+            // SAFETY: Main-thread target retained until button detachment in teardown.
+            unsafe {
+                button.setTarget(Some(target.as_ref()));
+                button.setAction(Some(sel!(onStatusClick:)));
+            }
+        } else {
+            status.setMenu(Some(menu));
         }
-        status_item.setMenu(Some(&menu));
+        Self { target }
+    }
 
-        Self {
-            status_item,
-            menu,
-            target,
+    pub(super) fn set_screen_locked(&self, locked: bool) {
+        self.target.ivars().locked.set(locked);
+        if locked {
+            self.target.dismiss();
+        }
+    }
+
+    pub(super) fn set_display_asleep(&self, asleep: bool) {
+        self.target.ivars().asleep.set(asleep);
+        if asleep {
+            self.target.dismiss();
         }
     }
 
     /// Updates cached menu state and refreshes the menubar button title (`C3`).
     pub(crate) fn update_state(&self, mtm: MainThreadMarker, state: TrayMenuState) {
+        if *self.target.ivars().state.borrow() == state {
+            return;
+        }
         let secure_active = self.target.ivars().secure_input_culprit.borrow().is_some();
         let title = tray_label(&state, secure_active);
         *self.target.ivars().state.borrow_mut() = state;
+        self.target.refresh();
         self.apply_button_title(mtm, title);
     }
 
@@ -669,6 +706,7 @@ impl MacOsTrayManager {
             tray_label(&state, culprit.is_some())
         };
         *self.target.ivars().secure_input_culprit.borrow_mut() = culprit;
+        self.target.refresh();
         self.apply_button_title(mtm, title);
     }
 
@@ -677,7 +715,7 @@ impl MacOsTrayManager {
         mtm: MainThreadMarker,
         (title, bold): (String, Option<(usize, usize)>),
     ) {
-        if let Some(button) = self.status_item.button(mtm) {
+        if let Some(button) = self.target.ivars().status_item.button(mtm) {
             let ns = NSString::from_str(&title);
             let label =
                 NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &ns);
@@ -706,10 +744,23 @@ impl MacOsTrayManager {
     }
 
     /// Detaches delegate, clears weak menu-item targets, and removes the status item cleanly (`C3`, `H2`).
-    pub(crate) fn teardown(self) {
-        self.menu.setDelegate(None);
-        clear_menu_items_safely(&self.menu);
-        self.status_item.setMenu(None);
-        NSStatusBar::systemStatusBar().removeStatusItem(&self.status_item);
+    pub(crate) fn teardown(&self) {
+        let ivars = self.target.ivars();
+        ivars.removed.set(true);
+        self.target.dismiss();
+        if let Some(button) = ivars
+            .status_item
+            .button(MainThreadMarker::from(&*self.target))
+        {
+            // SAFETY: Detach on main before releasing the manager's strong target reference.
+            unsafe {
+                button.setAction(None);
+                button.setTarget(None);
+            }
+        }
+        ivars.fallback.setDelegate(None);
+        clear_menu_items_safely(&ivars.fallback);
+        ivars.status_item.setMenu(None);
+        NSStatusBar::systemStatusBar().removeStatusItem(&ivars.status_item);
     }
 }
