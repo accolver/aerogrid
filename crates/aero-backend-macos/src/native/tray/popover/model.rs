@@ -113,19 +113,53 @@ enum Change {
 }
 
 #[derive(Debug)]
+enum SaveState {
+    Saving,
+    // The UI deadline doesn't cancel a write. Keep listening until a reply or explicit retry.
+    TimedOut { can_retry: bool },
+    Failed(String),
+    Unconfirmed { revision: Option<[u8; 32]> },
+}
+
+#[derive(Debug)]
 struct Submission {
     intent: Rc<Intent>,
     edit: TrayRuleEdit,
-    status: TrayRuleStatus,
+    status: SaveState,
 }
 
 impl Submission {
+    fn resolved(&mut self, state: &TrayMenuState) -> bool {
+        let revision = state.mac.rule_revision;
+        match self.status {
+            // A different revision on the reply itself isn't evidence of a subsequent reload.
+            SaveState::Unconfirmed { revision: reported } => {
+                return revision.is_some() && revision != reported;
+            }
+            SaveState::Failed(_) => return revision != Some(self.intent.revision),
+            SaveState::Saving | SaveState::TimedOut { .. } => {}
+        }
+        let Some(reply) = &state.mac.rule_feedback else {
+            return false;
+        };
+        if reply.request_id != self.edit.request_id || reply.token != self.edit.token {
+            return false;
+        }
+        self.status = match &reply.status {
+            TrayRuleStatus::Saving => return false,
+            TrayRuleStatus::Saved => return true,
+            TrayRuleStatus::Failed(reason) => SaveState::Failed(reason.clone()),
+            TrayRuleStatus::Unconfirmed => SaveState::Unconfirmed { revision },
+        };
+        false
+    }
+
     fn message(&self) -> &str {
         match &self.status {
-            TrayRuleStatus::Failed(reason) => reason,
-            TrayRuleStatus::Unconfirmed => "Saved, reload unconfirmed. Use Reload Config.",
-            TrayRuleStatus::Saving => "Saving…",
-            TrayRuleStatus::Saved => "Saved",
+            SaveState::Failed(reason) => reason,
+            SaveState::Unconfirmed { .. } => "Saved, reload unconfirmed. Use Reload Config.",
+            SaveState::Saving => "Saving…",
+            SaveState::TimedOut { .. } => "Save timed out. Check Settings before retrying.",
         }
     }
 }
@@ -151,12 +185,10 @@ impl Model {
     fn select(&mut self, selection: Option<Selection>) {
         self.chooser = None;
         self.selection = selection;
-        if self
-            .submission
-            .as_ref()
-            .is_some_and(|s| matches!(s.status, TrayRuleStatus::Failed(_)))
-        {
-            self.submission = None;
+        match self.submission.as_mut().map(|s| &mut s.status) {
+            Some(SaveState::Failed(_)) => self.submission = None,
+            Some(SaveState::TimedOut { can_retry }) => *can_retry = true,
+            _ => {}
         }
     }
 
@@ -174,11 +206,11 @@ impl Model {
     fn saving(&self) -> bool {
         self.submission
             .as_ref()
-            .is_some_and(|s| s.status == TrayRuleStatus::Saving)
+            .is_some_and(|s| matches!(s.status, SaveState::Saving))
     }
 
     fn intent(&self, state: &TrayMenuState) -> Option<Rc<Intent>> {
-        if state.read_only || state.mac.locked || state.mac.settings_open || self.saving() {
+        if state.read_only || state.mac.locked || state.mac.settings_open {
             return None;
         }
         let selection = self.selection.as_ref()?;
@@ -187,7 +219,11 @@ impl Model {
             selection: selection.clone(),
             revision: state.mac.rule_revision?,
         });
-        if self.submission.as_ref().is_some_and(|s| s.intent == intent) {
+        if self.submission.as_ref().is_some_and(|s| match s.status {
+            SaveState::Saving | SaveState::Unconfirmed { .. } => true,
+            SaveState::TimedOut { can_retry: true } => false,
+            SaveState::TimedOut { can_retry: false } | SaveState::Failed(_) => s.intent == intent,
+        }) {
             return None;
         }
         Some(intent)
@@ -204,20 +240,12 @@ impl Model {
         {
             self.select(None);
         }
-        if let Some(sub) = &mut self.submission {
-            if sub.status == TrayRuleStatus::Saving
-                && let Some(reply) = &state.mac.rule_feedback
-                && reply.request_id == sub.edit.request_id
-                && reply.token == sub.edit.token
-            {
-                sub.status = reply.status.clone();
-            }
-            if sub.status == TrayRuleStatus::Saved
-                || (sub.status != TrayRuleStatus::Saving
-                    && state.mac.rule_revision != Some(sub.intent.revision))
-            {
-                self.submission = None;
-            }
+        if self
+            .submission
+            .as_mut()
+            .is_some_and(|sub| sub.resolved(state))
+        {
+            self.submission = None;
         }
         let close_chooser = match &self.chooser {
             Some(Chooser::Overflow(ws)) => {
@@ -239,10 +267,9 @@ impl Model {
     pub(super) fn timeout(&mut self, request_id: u64) {
         if let Some(sub) = &mut self.submission
             && sub.edit.request_id == request_id
-            && sub.status == TrayRuleStatus::Saving
+            && matches!(sub.status, SaveState::Saving)
         {
-            sub.status =
-                TrayRuleStatus::Failed("Save timed out. Check Settings before retrying.".into());
+            sub.status = SaveState::TimedOut { can_retry: false };
         }
     }
 
@@ -315,7 +342,7 @@ impl Model {
         self.submission = Some(Submission {
             intent,
             edit: edit.clone(),
-            status: TrayRuleStatus::Saving,
+            status: SaveState::Saving,
         });
         Effect::Submit(TrayAction::EditAppRule(edit))
     }
@@ -407,6 +434,11 @@ impl Model {
                 .get(ws)
                 .filter(|apps| !apps.is_empty())
             else {
+                let label = if ws == &state.active_workspace {
+                    format!("✓ {label}")
+                } else {
+                    label
+                };
                 empty.push((label, switch));
                 continue;
             };
@@ -518,16 +550,24 @@ impl Model {
             .as_ref()
             .filter(|sub| sub.intent.selection == *selection);
         if let Some(sub) = submission
-            && sub.status == TrayRuleStatus::Saving
+            && matches!(sub.status, SaveState::Saving)
             && state.mac.rule_revision == Some(sub.intent.revision)
         {
             app.floating = sub.edit.floating;
             app.workspace.clone_from(&sub.edit.workspace);
         }
+        let destination_label = |ws: &str| {
+            let label = state.workspace_label(ws);
+            if label == "Current" {
+                format!("Workspace: {label}")
+            } else {
+                label
+            }
+        };
         let destination = app
             .workspace
             .as_deref()
-            .map_or_else(|| "Current".into(), |ws| state.workspace_label(ws));
+            .map_or_else(|| "Current".into(), destination_label);
         let workspace = app.workspace.clone();
         rows.push(Row::Editor {
             app,
@@ -548,7 +588,7 @@ impl Model {
             )];
             choices.extend(state.workspaces.iter().map(|ws| {
                 (
-                    state.workspace_label(ws),
+                    destination_label(ws),
                     workspace.as_ref() == Some(ws),
                     Action::Destination(intent.clone(), Some(ws.clone())),
                 )
@@ -794,6 +834,35 @@ mod tests {
     }
 
     #[test]
+    fn workspace_named_current_is_distinct_from_no_destination() {
+        let mut state = state(1);
+        state.workspaces.push("Current".into());
+        let mut model = Model::default();
+        select(&mut model, &state, 0);
+        let Row::Editor {
+            choose: Some(open), ..
+        } = editor(&model, &state)
+        else {
+            panic!()
+        };
+        assert_eq!(model.activate(open, &state), Effect::Render);
+        let Row::Choices(choices) = row(&model, &state, |r| matches!(r, Row::Choices(_))) else {
+            panic!()
+        };
+        assert_eq!(choices[0].0, "Current");
+        assert_eq!(choices[4].0, "Workspace: Current");
+        let Effect::Submit(TrayAction::EditAppRule(edit)) =
+            model.activate(choices[4].2.clone(), &state)
+        else {
+            panic!()
+        };
+        assert_eq!(edit.workspace.as_deref(), Some("Current"));
+        assert!(
+            matches!(editor(&model, &state), Row::Editor { destination, .. } if destination == choices[4].0)
+        );
+    }
+
+    #[test]
     fn destination_must_still_exist_and_manage_only_opens_settings() {
         let mut state = state(1);
         let mut model = Model::default();
@@ -854,7 +923,8 @@ mod tests {
 
     #[test]
     fn empty_workspaces_expand_in_original_order_with_exact_actions() {
-        let state = state(0);
+        let mut state = state(0);
+        state.active_workspace = "7".into();
         let mut model = Model::default();
         assert!(
             !model
@@ -880,7 +950,7 @@ mod tests {
         };
         assert_eq!(
             grid.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(),
-            ["G", "[7] Dev", "2"]
+            ["G", "✓ [7] Dev", "2"]
         );
         let Some(switch) = grid[1].1.clone() else {
             panic!()
@@ -1082,6 +1152,118 @@ mod tests {
         model.timeout(retry.request_id);
         assert!(!message(&model, &state, "Saving"));
         assert!(message(&model, &state, "timed out"));
+        assert!(
+            matches!(editor(&model, &state), Row::Editor { app, toggle: None, manage: Some(_), .. } if !app.floating)
+        );
+        state.mac.rule_feedback = Some(TrayRuleFeedback {
+            request_id: retry.request_id,
+            token: retry.token,
+            status: TrayRuleStatus::Unconfirmed,
+        });
+        model.reconcile(&state);
+        assert!(message(&model, &state, "Saved, reload unconfirmed"));
+        assert!(!message(&model, &state, "timed out"));
+    }
+
+    #[test]
+    fn timeout_keeps_matching_late_terminal_feedback_across_dismissal() {
+        for status in [
+            TrayRuleStatus::Saved,
+            TrayRuleStatus::Failed("Write rejected".into()),
+            TrayRuleStatus::Unconfirmed,
+        ] {
+            let mut state = state(1);
+            let mut model = Model::default();
+            select(&mut model, &state, 0);
+            let edit = submit(&mut model, &state);
+            model.timeout(edit.request_id);
+            model.reset();
+            select(&mut model, &state, 0);
+            assert!(matches!(
+                editor(&model, &state),
+                Row::Editor {
+                    toggle: Some(_),
+                    ..
+                }
+            ));
+            for (request_id, token, reply) in [
+                (edit.request_id, edit.token, TrayRuleStatus::Saving),
+                (edit.request_id + 1, edit.token, TrayRuleStatus::Saved),
+                (edit.request_id, edit.token + 1, TrayRuleStatus::Saved),
+            ] {
+                state.mac.rule_feedback = Some(TrayRuleFeedback {
+                    request_id,
+                    token,
+                    status: reply,
+                });
+                model.reconcile(&state);
+                assert!(message(&model, &state, "timed out"));
+            }
+            if status == TrayRuleStatus::Unconfirmed {
+                state.mac.rule_revision = Some([2; 32]);
+            }
+            state.mac.rule_feedback = Some(TrayRuleFeedback {
+                request_id: edit.request_id,
+                token: edit.token,
+                status: status.clone(),
+            });
+            model.reconcile(&state);
+            model.timeout(edit.request_id);
+            assert!(!message(&model, &state, "timed out"));
+            match status {
+                TrayRuleStatus::Saved => {
+                    assert!(matches!(
+                        editor(&model, &state),
+                        Row::Editor {
+                            toggle: Some(_),
+                            ..
+                        }
+                    ));
+                }
+                TrayRuleStatus::Failed(reason) => assert!(message(&model, &state, &reason)),
+                TrayRuleStatus::Unconfirmed => {
+                    assert!(message(&model, &state, "Saved, reload unconfirmed"));
+                }
+                TrayRuleStatus::Saving => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn reopening_on_another_app_cannot_replace_saving_or_unconfirmed_feedback() {
+        let mut state = state(2);
+        let mut model = Model::default();
+        select(&mut model, &state, 1);
+        let other = toggle(&model, &state);
+        select(&mut model, &state, 0);
+        let edit = submit(&mut model, &state);
+        for (status, text) in [
+            (TrayRuleStatus::Saving, "Saving"),
+            (TrayRuleStatus::Unconfirmed, "Saved, reload unconfirmed"),
+        ] {
+            state.mac.rule_feedback = Some(TrayRuleFeedback {
+                request_id: edit.request_id,
+                token: edit.token,
+                status,
+            });
+            model.reconcile(&state);
+            model.reset();
+            select(&mut model, &state, 1);
+            assert!(message(&model, &state, text));
+            assert!(matches!(
+                editor(&model, &state),
+                Row::Editor {
+                    toggle: None,
+                    choose: None,
+                    ..
+                }
+            ));
+            assert_eq!(model.activate(other.clone(), &state), Effect::Render);
+        }
+        assert_eq!(
+            model.activate(Action::Command(Box::new(TrayAction::ReloadConfig)), &state),
+            Effect::Dispatch(TrayAction::ReloadConfig)
+        );
     }
 
     #[test]
