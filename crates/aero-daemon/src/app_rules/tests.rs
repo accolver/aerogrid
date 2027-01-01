@@ -19,7 +19,7 @@ fn edit(source: &str, floating: bool, workspace: Option<&str>) -> TrayRuleEdit {
 #[test]
 fn edits_and_clears_shared_callback_without_changing_custom_rules() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
-    let path = dir.path().join("rules.toml");
+    let path = io(dir.path().canonicalize())?.join("rules.toml");
     let custom = r"# keep this rule
 [[on-window-detected]]
 if.window-title-regex-substring = 'Preferences'
@@ -61,7 +61,7 @@ workspace = 'W' # Windows only
 #[test]
 fn rejects_platform_choices_including_masks_and_shadowed_overrides() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
-    let path = dir.path().join("rules.toml");
+    let path = io(dir.path().canonicalize())?.join("rules.toml");
     for rules in [
         "os.windows.app-launch.App.workspace = 'W'",
         "os.windows.app-launch.App = {}",
@@ -95,7 +95,7 @@ fn rejects_platform_choices_including_masks_and_shadowed_overrides() -> Result<(
 #[test]
 fn refuses_to_clear_or_import_a_protected_stop_barrier() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
-    let path = dir.path().join("rules.toml");
+    let path = io(dir.path().canonicalize())?.join("rules.toml");
     for prefix in ["", "app-launch.App.workspace = 'M'\n"] {
         let source = format!(
             "{BASE}{prefix}[[on-window-detected]]\nif.app-id = 'App'\nrun = 'layout floating'\n[[on-window-detected]]\nif = 'true'\nrun = 'move-node-to-workspace B'\n"
@@ -154,7 +154,7 @@ run = 'move-node-to-workspace 2'
 #[test]
 fn editing_an_explicit_rule_keeps_overridden_stop_and_trailing_callback() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
-    let path = dir.path().join("rules.toml");
+    let path = io(dir.path().canonicalize())?.join("rules.toml");
     let callbacks = "[[on-window-detected]]\nif.app-id = 'App'\nrun = 'layout floating'\n[[on-window-detected]]\nif = 'true'\nrun = 'move-node-to-workspace B'\n";
     let source = format!("{BASE}app-launch.App.workspace = 'M'\n{callbacks}");
     io(fs::write(&path, &source))?;
@@ -174,7 +174,7 @@ fn editing_an_explicit_rule_keeps_overridden_stop_and_trailing_callback() -> Res
 #[test]
 fn rejects_missing_explicit_source_invalid_id_and_invalid_workspace() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
-    let path = dir.path().join("rules.toml");
+    let path = io(dir.path().canonicalize())?.join("rules.toml");
     let save = |id, workspace| {
         save_inline(
             Some(&path),
@@ -203,7 +203,7 @@ fn rejects_invalid_migration_required_changed_or_revoked_sources() -> Result<()>
         ("rules.toml", "unparseable", "unparseable"),
         ("rules.toml", "config-version = 2\n# changed", BASE),
     ] {
-        let path = dir.path().join(name);
+        let path = io(dir.path().canonicalize())?.join(name);
         io(fs::write(&path, raw))?;
         assert!(
             save_inline(
@@ -218,7 +218,7 @@ fn rejects_invalid_migration_required_changed_or_revoked_sources() -> Result<()>
         );
         assert_eq!(io(fs::read_to_string(path))?, raw);
     }
-    let path = dir.path().join("rules.toml");
+    let path = io(dir.path().canonicalize())?.join("rules.toml");
     io(fs::write(&path, BASE))?;
     let action = edit(BASE, true, None);
     assert!(save_inline(Some(&path), true, false, ID, &action, || false).is_err());
@@ -239,12 +239,13 @@ fn absent_source_requires_settings_even_for_a_matching_default_hash() {
 
 #[cfg(unix)]
 #[test]
-fn preserves_symlinks_and_rejects_retargeted_or_legacy_sources() -> Result<()> {
+fn settings_preserves_symlinks_and_rejects_retargeted_sources() -> Result<()> {
     use std::os::unix::fs::symlink;
     let dir = io(tempfile::tempdir())?;
-    let path = dir.path().join("rules.toml");
-    let target = dir.path().join("native.toml");
-    let legacy = dir.path().join(".aerospace.toml");
+    let root = io(dir.path().canonicalize())?;
+    let path = root.join("rules.toml");
+    let target = root.join("native.toml");
+    let legacy = root.join(".aerospace.toml");
     io(fs::write(&target, BASE))?;
     io(fs::write(&legacy, BASE))?;
     io(symlink(&target, &path))?;
@@ -261,8 +262,68 @@ fn preserves_symlinks_and_rejects_retargeted_or_legacy_sources() -> Result<()> {
     assert_eq!(io(fs::read_to_string(&target))?, BASE);
     io(fs::remove_file(&path))?;
     io(symlink(&target, &path))?;
-    save_inline(Some(&path), true, false, ID, &action, || true)?;
+    let settings = Document::open(Some(&path), true, false)?;
+    settings.persist_validated(&format!("{BASE}# {ID}\n"))?;
     assert_eq!(io(fs::read_link(&path))?, target);
     assert!(io(fs::read_to_string(&target))?.contains(ID));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_identical_native_retarget_before_inline_writer_opens() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = io(tempfile::tempdir())?;
+    let root = io(dir.path().canonicalize())?;
+    let path = root.join("rules.toml");
+    let first = root.join("first.toml");
+    let second = root.join("second.toml");
+    io(fs::write(&first, BASE))?;
+    io(fs::write(&second, BASE))?;
+    io(symlink(&first, &path))?;
+    let accepted = crate::load_config_source_blocking(Some(&path))?;
+    let action = edit(&accepted.raw_toml, true, None);
+    io(fs::remove_file(&path))?;
+    io(symlink(&second, &path))?;
+
+    let mut claimed = false;
+    let result = save_inline(
+        accepted.active_path.as_deref(),
+        true,
+        false,
+        ID,
+        &action,
+        || {
+            claimed = true;
+            true
+        },
+    );
+    assert_eq!(io(fs::read_link(&path))?, second);
+    assert_eq!(io(fs::read_to_string(&first))?, BASE);
+    assert_eq!(io(fs::read_to_string(&second))?, BASE);
+    assert!(!claimed);
+    assert!(result.is_err_and(|e| e.contains("Settings")));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_inline_edit_through_symlinked_parent() -> Result<()> {
+    let dir = io(tempfile::tempdir())?;
+    let root = io(dir.path().canonicalize())?;
+    let alias = root.join("alias");
+    io(std::os::unix::fs::symlink(&root, &alias))?;
+    let path = alias.join("rules.toml");
+    io(fs::write(&path, BASE))?;
+    let result = save_inline(
+        Some(&path),
+        true,
+        false,
+        ID,
+        &edit(BASE, true, None),
+        || panic!("unexpected write"),
+    );
+    assert!(result.is_err_and(|e| e.contains("Settings")));
+    assert_eq!(io(fs::read_to_string(&path))?, BASE);
     Ok(())
 }

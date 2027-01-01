@@ -112,6 +112,11 @@ pub fn save_inline(
     }
     let source = Document::open(Some(path), explicit, native_tabs)
         .map_err(|_| "Configuration unavailable. Reload and try again.")?;
+    // The gesture authorizes a path and content hash, not a symlink target.
+    // Compare the writer's captured destination, not a second filesystem lookup.
+    if !source.has_canonical_path() {
+        return Err("Symlink or noncanonical path. Edit in Settings.".into());
+    }
     if source.original.content_hash != edit.revision {
         return Err("Configuration changed. Reload and try again.".into());
     }

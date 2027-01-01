@@ -85,6 +85,10 @@ fn native_destination() -> Result<PathBuf> {
 }
 
 impl Document {
+    pub(crate) fn has_canonical_path(&self) -> bool {
+        self.file.as_os_str() == self.target.as_os_str()
+    }
+
     #[must_use]
     pub fn is_legacy(&self) -> bool {
         [&self.file, &self.target].iter().any(|path| {

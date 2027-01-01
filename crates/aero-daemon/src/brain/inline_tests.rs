@@ -85,7 +85,7 @@ fn action(action: TrayAction) -> PlatformEvent {
 #[tokio::test]
 async fn paused_edit_is_saved_and_confirmed_by_manual_reload() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("config.toml");
+    let path = dir.path().canonicalize()?.join("config.toml");
     std::fs::write(&path, CONFIG)?;
     let (cfg, backend, coord) = fixture(&path);
     let handle = runtime::DaemonHandle::spawn(cfg, backend.clone(), coord, SubscriberHub::new());
@@ -253,7 +253,7 @@ fn settings_startup_and_pending_writes_are_mutually_exclusive() -> Result<(), Bo
 #[test]
 fn invalidation_after_dispatch_stops_real_guarded_replace() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("config.toml");
+    let path = dir.path().canonicalize()?.join("config.toml");
     std::fs::write(&path, CONFIG)?;
     for case in [
         "lock",
@@ -313,7 +313,7 @@ fn invalidation_after_dispatch_stops_real_guarded_replace() -> Result<(), Box<dy
 fn save_requires_the_accepted_path_and_hash_in_either_completion_order()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("config.toml");
+    let path = dir.path().canonicalize()?.join("config.toml");
     for case in ["watcher first", "wrong path", "wrong hash", "read failed"] {
         std::fs::write(&path, CONFIG)?;
         let (mut brain, edit) = setup(&path)?;
@@ -374,7 +374,7 @@ fn save_requires_the_accepted_path_and_hash_in_either_completion_order()
 fn cli_pause_keeps_editor_revision_and_changed_file_is_not_overwritten()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("config.toml");
+    let path = dir.path().canonicalize()?.join("config.toml");
     std::fs::write(&path, CONFIG)?;
     let (mut brain, edit) = setup(&path)?;
     brain.submit_ipc_request(
