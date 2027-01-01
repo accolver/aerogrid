@@ -6,6 +6,20 @@ use super::{Model, model::change, workspace_shortcut};
 const GNOME: &[&str] = &["os", "linux", "gnome"];
 
 #[test]
+fn outer_padding_defaults_are_layout_shortcuts() -> Result<(), Box<dyn std::error::Error>> {
+    let doc: DocumentMut = DEFAULT_CONFIG_TOML.parse()?;
+    let view = Model::load(&doc, &[], TargetProfile::MacOs);
+    for (key, label) in [
+        ("ctrl-alt-shift-minus", "Decrease outer padding by 5"),
+        ("ctrl-alt-shift-equal", "Increase outer padding by 5"),
+    ] {
+        let action = doc["mode"]["main"]["binding"][key].as_str().ok_or(key)?;
+        assert_eq!(super::describe(action, &view), (2, label.into()));
+    }
+    Ok(())
+}
+
+#[test]
 fn remove_only_platform_binding_without_creating_root_tables()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut doc: DocumentMut = r"

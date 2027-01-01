@@ -404,12 +404,16 @@ fn describe(action: &str, model: &Model) -> (usize, String) {
     match action {
         "layout tiles horizontal vertical" => (2, "Toggle tile orientation".into()),
         "layout accordion horizontal vertical" => (2, "Toggle accordion orientation".into()),
+        "resize smart -50" => (2, "Shrink window by 50".into()),
+        "resize smart +50" => (2, "Grow window by 50".into()),
         "resize smart -100" => (2, "Shrink window by 100".into()),
         "resize smart +100" => (2, "Grow window by 100".into()),
         "gaps all -5" => (2, "Decrease all gaps by 5".into()),
         "gaps all +5" => (2, "Increase all gaps by 5".into()),
         "gaps inner -5" => (2, "Decrease inner gaps by 5".into()),
         "gaps inner +5" => (2, "Increase inner gaps by 5".into()),
+        "gaps outer -5" => (2, "Decrease outer padding by 5".into()),
+        "gaps outer +5" => (2, "Increase outer padding by 5".into()),
         "workspace-back-and-forth" => (3, "Return to previous workspace".into()),
         "move-workspace-to-monitor --wrap-around next" => {
             (3, "Move workspace to next display".into())

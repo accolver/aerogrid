@@ -350,10 +350,10 @@ cmd-h = []
         };
 
         let custom = parse_config_str(
-            "config-version = 2\n[mode.main.binding]\nalt-minus = 'resize smart -25'\nalt-equal = 'resize smart +50'\n",
+            "config-version = 2\n[mode.main.binding]\nalt-minus = 'resize smart -25'\nalt-equal = 'resize smart +75'\n",
             &mac_opts(),
         );
-        for (config, shrink, grow) in [(default_config(&mac_opts()), 100, 100), (custom, 25, 50)] {
+        for (config, shrink, grow) in [(default_config(&mac_opts()), 50, 50), (custom, 25, 75)] {
             assert!(config.errors.is_empty(), "{:?}", config.errors);
             for profile in TargetProfile::ALL {
                 let main = &config.profiles[&profile].modes["main"];
@@ -375,7 +375,7 @@ cmd-h = []
     }
 
     #[test]
-    fn default_gap_bindings_adjust_inner_gaps_by_five_across_all_profiles() {
+    fn default_gap_bindings_adjust_inner_and_outer_gaps_by_five_across_all_profiles() {
         use aero_cli_args::{
             GapsTargetArg,
             ResizeUnitsArg::{Add, Subtract},
@@ -385,17 +385,16 @@ cmd-h = []
         assert!(config.errors.is_empty(), "{:?}", config.errors);
         for profile in TargetProfile::ALL {
             let main = &config.profiles[&profile].modes["main"];
-            for (key, units) in [
-                ("alt-ctrl-shift-minus", Subtract(5)),
-                ("alt-ctrl-shift-equal", Add(5)),
+            for (key, target, units) in [
+                ("alt-shift-minus", GapsTargetArg::Inner, Subtract(5)),
+                ("alt-shift-equal", GapsTargetArg::Inner, Add(5)),
+                ("alt-ctrl-shift-minus", GapsTargetArg::Outer, Subtract(5)),
+                ("alt-ctrl-shift-equal", GapsTargetArg::Outer, Add(5)),
             ] {
                 let shell = &main.bindings[key].commands;
                 assert_eq!(
                     shell,
-                    &Shell::Cmd(CmdArgs::Gaps {
-                        target: GapsTargetArg::Inner,
-                        units,
-                    }),
+                    &Shell::Cmd(CmdArgs::Gaps { target, units }),
                     "{profile:?} {key}"
                 );
                 assert!(keymap::is_relative_resize(shell));

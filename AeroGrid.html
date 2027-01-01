@@ -624,10 +624,12 @@ alt-shift-h = "move left"
 alt-shift-j = "move down"
 alt-shift-k = "move up"
 alt-shift-l = "move right"
-alt-minus = "resize smart -100"
-alt-equal = "resize smart +100"
-ctrl-alt-shift-minus = "gaps all -5"
-ctrl-alt-shift-equal = "gaps all +5"
+alt-minus = "resize smart -50"
+alt-equal = "resize smart +50"
+alt-shift-minus = "gaps inner -5"
+alt-shift-equal = "gaps inner +5"
+ctrl-alt-shift-minus = "gaps outer -5"
+ctrl-alt-shift-equal = "gaps outer +5"
 ${defaultIDs.map(id=>`alt-${id.toLowerCase()} = "workspace ${id}"`).join('\n')}
 ${defaultIDs.map(id=>`alt-shift-${id.toLowerCase()} = "move-node-to-workspace ${id}"`).join('\n')}
 alt-tab = "workspace-back-and-forth"
@@ -1065,10 +1067,14 @@ function actionInfo(action){
   const named={
     'layout tiles horizontal vertical':['Layout & sizing','Toggle tile orientation','layout'],
     'layout accordion horizontal vertical':['Layout & sizing','Toggle accordion orientation','apps'],
+    'resize smart -50':['Layout & sizing','Shrink window by 50','left'],
+    'resize smart +50':['Layout & sizing','Grow window by 50','right'],
     'resize smart -100':['Layout & sizing','Shrink window by 100','left'],
     'resize smart +100':['Layout & sizing','Grow window by 100','right'],
-    'gaps all -5':['Layout & sizing','Decrease all gaps by 5','layout'],
-    'gaps all +5':['Layout & sizing','Increase all gaps by 5','layout'],
+    'gaps inner -5':['Layout & sizing','Decrease spacing between windows by 5','layout'],
+    'gaps inner +5':['Layout & sizing','Increase spacing between windows by 5','layout'],
+    'gaps outer -5':['Layout & sizing','Decrease outer padding by 5','layout'],
+    'gaps outer +5':['Layout & sizing','Increase outer padding by 5','layout'],
     'workspace-back-and-forth':['Workspace controls','Return to previous workspace','reset'],
     'move-workspace-to-monitor --wrap-around next':['Workspace controls','Move workspace to next display','display'],
     'enable toggle':['AeroGrid','Enable or disable AeroGrid','power'],
