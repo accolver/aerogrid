@@ -20,10 +20,16 @@ pub(super) struct RuleWrite {
     permit: OneShotPermit,
     lock_epoch: Arc<AtomicU64>,
     authorized_epoch: u64,
+    deadline: SimInstant,
 }
 
 impl RuleWrite {
+    #[cfg(test)]
     pub(super) fn save(&self) -> Result<[u8; 32], String> {
+        self.save_at(|| SimInstant(0))
+    }
+
+    pub(super) fn save_at(&self, now: impl FnOnce() -> SimInstant) -> Result<[u8; 32], String> {
         crate::app_rules::save_inline(
             Some(&self.path),
             self.explicit,
@@ -34,6 +40,7 @@ impl RuleWrite {
             // a lock at ingress wins even if its actor message is still buffered.
             || {
                 self.permit.claim()
+                    && now() < self.deadline
                     && self.lock_epoch.load(Ordering::Acquire) == self.authorized_epoch
             },
         )
@@ -228,6 +235,7 @@ impl DaemonBrain {
             permit: OneShotPermit::default(),
             lock_epoch: Arc::clone(&self.inline.lock_epoch),
             authorized_epoch: self.inline.unlocked_epoch,
+            deadline: self.now.plus_millis(5_000),
         })
     }
 
@@ -239,9 +247,9 @@ impl DaemonBrain {
         let status = match self.authorize_rule_write(edit) {
             Ok(job) => {
                 self.inline.pending = Some(Pending {
+                    deadline: Some(job.deadline),
                     job: Arc::new(job),
                     phase: Phase::Queued,
-                    deadline: Some(self.now.plus_millis(5_000)),
                 });
                 TrayRuleStatus::Saving
             }
@@ -284,7 +292,7 @@ impl DaemonBrain {
             if matches!(pending.phase, Phase::Queued) {
                 self.inline.pending = None;
             }
-            TrayRuleStatus::Failed("Save timed out. Check Settings before retrying.".into())
+            TrayRuleStatus::TimedOut
         };
         self.inline.report(&job.edit, status);
         self.sync_tray_state();

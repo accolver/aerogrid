@@ -374,6 +374,20 @@ fn settings_startup_and_pending_writes_are_mutually_exclusive() -> Result<(), Bo
 }
 
 #[test]
+fn overdue_writer_rechecks_time_before_the_next_brain_tick() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().canonicalize()?.join("config.toml");
+    std::fs::write(&path, CONFIG)?;
+    let (mut brain, edit) = setup(&path)?;
+    submit(&mut brain, &edit);
+    let job = brain.take_rule_write().ok_or("missing job")?;
+    let deadline = brain.now.plus_millis(5_000);
+    assert!(job.save_at(|| deadline).is_err());
+    assert_eq!(std::fs::read_to_string(path)?, CONFIG);
+    Ok(())
+}
+
+#[test]
 fn expired_write_releases_settings_but_keeps_one_worker_slot() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().canonicalize()?.join("config.toml");
@@ -400,7 +414,7 @@ fn expired_write_releases_settings_but_keeps_one_worker_slot() -> Result<(), Box
     let menu = brain.last_tray_state.as_ref().ok_or("missing menu")?;
     assert!(matches!(
         menu.mac.rule_feedback.as_ref().map(|f| &f.status),
-        Some(TrayRuleStatus::Failed(reason)) if reason.contains("timed out")
+        Some(TrayRuleStatus::TimedOut)
     ));
     brain.handle_tray_action(TrayAction::EditConfig);
     drop(requests.try_recv()?);

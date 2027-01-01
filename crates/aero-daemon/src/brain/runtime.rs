@@ -899,8 +899,9 @@ fn flush_outputs(
 ) {
     if let Some(job) = brain.take_rule_write() {
         let tx = plan_feedback_tx.clone();
+        let started = coord_dispatcher.started;
         tokio::task::spawn_blocking(move || {
-            let result = std::panic::catch_unwind(|| job.save())
+            let result = std::panic::catch_unwind(|| job.save_at(|| sim_now(started)))
                 .unwrap_or_else(|_| Err("Could not save app rule.".into()));
             let _ = tx.blocking_send(ActorMsg::RuleWriteCompleted { job, result });
         });
@@ -941,6 +942,7 @@ fn spawn_config_reload_load(req: PendingReloadRequest, feedback_tx: mpsc::Sender
 /// order so plans, WAL remaps, deferred native window states, and `enable off` WAL prunes can
 /// never overtake each other (`H2`, `M1`).
 struct CoordinatorDispatcher {
+    started: Instant,
     tx: mpsc::Sender<PendingCoordinatorOp>,
 }
 
@@ -957,7 +959,7 @@ impl CoordinatorDispatcher {
             feedback_tx,
             started,
         ));
-        Self { tx }
+        Self { tx, started }
     }
 
     fn enqueue(&self, op: PendingCoordinatorOp) {
@@ -1423,6 +1425,24 @@ impl FifoPlatformEventSink {
         )
     }
 
+    fn make_room(events: &mut VecDeque<(PlatformEvent, u64)>) {
+        if events.len() < MAX_FIFO_OVERFLOW_EVENTS {
+            return;
+        }
+        // A lock epoch survives eviction. Keep its latest acknowledgment too:
+        // when a lifecycle event reaches the front, evict the next ordinary
+        // event until a newer lifecycle event is adjacent. Both removals are O(1).
+        let lifecycle = |(event, _): &(PlatformEvent, u64)| {
+            matches!(
+                event,
+                PlatformEvent::SessionLocked { .. } | PlatformEvent::SessionUnlocked { .. }
+            )
+        };
+        let protect_front =
+            events.front().is_some_and(lifecycle) && !events.get(1).is_some_and(lifecycle);
+        events.remove(usize::from(protect_front));
+    }
+
     /// Pushes a [`PlatformEvent`] without blocking while preserving strict causal FIFO ordering (`H2`).
     pub fn push(self: &Arc<Self>, ev: PlatformEvent) {
         let is_shutdown = matches!(ev, PlatformEvent::ShutdownRequested);
@@ -1440,9 +1460,7 @@ impl FifoPlatformEventSink {
                         *lock_epoch = lock_epoch.wrapping_add(1);
                     }
                     if events.len() < MAX_FIFO_OVERFLOW_EVENTS || !Self::is_coalescable_noise(&ev) {
-                        if events.len() >= MAX_FIFO_OVERFLOW_EVENTS {
-                            let _ = events.pop_front();
-                        }
+                        Self::make_room(events);
                         events.push_back((ev, *lock_epoch));
                     }
                     return;
@@ -1461,9 +1479,7 @@ impl FifoPlatformEventSink {
                     // If any overflow events are already queued, NEVER bypass via `try_send` (`H2`)!
                     if !overflow.is_empty() || *drainer_active {
                         if !Self::is_coalescable_noise(&ev) {
-                            if overflow.len() >= MAX_FIFO_OVERFLOW_EVENTS {
-                                let _ = overflow.pop_front();
-                            }
+                            Self::make_room(overflow);
                             overflow.push_back((ev, epoch));
                         }
                         if !*drainer_active {
@@ -1706,7 +1722,10 @@ mod fifo_sink_tests {
     async fn x11_full_coordinator_does_not_acknowledge_lost_retirement() {
         use crate::coordinator::RetirementReceipt;
         let (tx, rx) = mpsc::channel(1);
-        let dispatcher = CoordinatorDispatcher { tx };
+        let dispatcher = CoordinatorDispatcher {
+            tx,
+            started: Instant::now(),
+        };
         let receipt = RetirementReceipt {
             handle: aero_platform::PlatformWindowHandle(10),
             lifetime: Some([1; 4]),
@@ -1864,6 +1883,30 @@ mod fifo_sink_tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn causal_overflow_preserves_the_latest_unlock_and_its_epoch() {
+        let sink = FifoPlatformEventSink::new();
+        sink.push(PlatformEvent::SessionLocked { at: SimInstant(1) });
+        sink.push(PlatformEvent::SessionUnlocked { at: SimInstant(2) });
+        for epoch in 0..MAX_FIFO_OVERFLOW_EVENTS {
+            sink.push(PlatformEvent::FullRefreshRequested {
+                epoch: epoch as u64,
+            });
+        }
+        let guard = sink
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let FifoSinkState::Buffering { events, .. } = &*guard else {
+            panic!("unexpected attached state")
+        };
+        assert_eq!(events.len(), MAX_FIFO_OVERFLOW_EVENTS);
+        assert!(matches!(
+            events.front(),
+            Some((PlatformEvent::SessionUnlocked { .. }, 1))
+        ));
     }
 
     #[test]

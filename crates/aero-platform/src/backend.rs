@@ -220,6 +220,8 @@ pub struct TrayRuleEdit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayRuleStatus {
     Saving,
+    /// Admission released, but the writer may still return a receipt.
+    TimedOut,
     Saved,
     Unconfirmed,
     Failed(String),

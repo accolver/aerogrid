@@ -148,6 +148,10 @@ impl Submission {
         }
         self.status = match &reply.status {
             TrayRuleStatus::Saving => return false,
+            TrayRuleStatus::TimedOut if matches!(self.status, SaveState::TimedOut { .. }) => {
+                return false;
+            }
+            TrayRuleStatus::TimedOut => SaveState::TimedOut { can_retry: false },
             TrayRuleStatus::Saved => return true,
             TrayRuleStatus::Failed(reason) => SaveState::Failed(reason.clone()),
             TrayRuleStatus::Unconfirmed => SaveState::Unconfirmed { revision },
@@ -1214,6 +1218,26 @@ mod tests {
     }
 
     #[test]
+    fn daemon_timeout_can_be_followed_by_a_persisted_write_while_closed() {
+        let mut state = state(1);
+        let mut model = Model::default();
+        select(&mut model, &state, 0);
+        let edit = submit(&mut model, &state);
+        let receipt = |status| TrayRuleFeedback {
+            request_id: edit.request_id,
+            token: edit.token,
+            status,
+        };
+        state.mac.rule_feedback = Some(receipt(TrayRuleStatus::TimedOut));
+        model.reconcile(&state);
+        model.reset();
+        state.mac.rule_feedback = Some(receipt(TrayRuleStatus::Unconfirmed));
+        model.reconcile(&state);
+        select(&mut model, &state, 0);
+        assert!(message(&model, &state, "Saved, reload unconfirmed"));
+    }
+
+    #[test]
     fn timeout_keeps_matching_late_terminal_feedback_across_dismissal() {
         for status in [
             TrayRuleStatus::Saved,
@@ -1272,7 +1296,7 @@ mod tests {
                 TrayRuleStatus::Unconfirmed => {
                     assert!(message(&model, &state, "Saved, reload unconfirmed"));
                 }
-                TrayRuleStatus::Saving => unreachable!(),
+                TrayRuleStatus::Saving | TrayRuleStatus::TimedOut => unreachable!(),
             }
         }
     }
