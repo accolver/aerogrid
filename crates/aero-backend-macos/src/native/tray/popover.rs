@@ -531,7 +531,11 @@ impl TrayMenuTarget {
         // SAFETY: Main-thread local monitor copies the block; callback only returns its original
         // event or nil, retains the weak target during delivery and catches Rust panics.
         unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler)
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                // SAST-ALLOW(macos-global-key-monitor): Local AppKit delivery only. key_down rejects every window except the key popover before reading keys; dismissal removes the monitor.
+                NSEventMask::KeyDown, // nosemgrep: aerospace.rust.macos-global-key-monitor
+                &handler,
+            )
         }
     }
 
