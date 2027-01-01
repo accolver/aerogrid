@@ -39,6 +39,8 @@ use objc2_foundation::{
 };
 
 mod grid;
+#[cfg(feature = "popover-smoke")]
+pub mod smoke;
 
 use crate::audio_math::{tray_label, validate_tcc_reset_bundle};
 use crate::native::spawn::tray_status;
