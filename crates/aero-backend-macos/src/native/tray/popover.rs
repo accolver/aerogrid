@@ -307,12 +307,7 @@ impl TrayMenuTarget {
         // Dismissal preserves the outstanding gesture. Its deadline must outlive
         // this presentation in case the action or its feedback never arrives.
         if iv.removed.get() {
-            ui.pending.set(None);
-            // SAFETY: Teardown owns this main-thread target. No references into
-            // AppKit or Rust state are borrowed across cancellation.
-            unsafe {
-                NSObject::cancelPreviousPerformRequestsWithTarget(self.as_ref());
-            }
+            self.cancel_timeout();
         }
         if let Some(panel) = panel {
             panel.popover.setDelegate(None);
@@ -329,7 +324,32 @@ impl TrayMenuTarget {
         }
     }
 
+    fn cancel_timeout(&self) {
+        self.ivars().popover.pending.set(None);
+        // SAFETY: The main-thread target only schedules checkSubmission:.
+        // No Rust borrows or AppKit references span cancellation.
+        unsafe { NSObject::cancelPreviousPerformRequestsWithTarget(self.as_ref()) };
+    }
+
+    #[cfg(feature = "popover-smoke")]
+    pub(super) fn pending_submission(&self) -> Option<(u64, u64)> {
+        self.ivars().popover.pending.get()
+    }
+
     pub(super) fn refresh(&self) {
+        let iv = self.ivars();
+        let ui = &iv.popover;
+        let terminal = {
+            let state = iv.state.borrow();
+            ui.model.borrow_mut().reconcile(&state);
+            state.mac.rule_feedback.as_ref().is_some_and(|reply| {
+                ui.pending.get() == Some((reply.request_id, reply.token))
+                    && reply.status != TrayRuleStatus::Saving
+            })
+        };
+        if terminal {
+            self.cancel_timeout();
+        }
         if !self.available() {
             self.dismiss();
             return;
@@ -379,15 +399,7 @@ impl TrayMenuTarget {
         let can_reset = verified_current_tcc_bundle_id().is_some();
         let rows = {
             let state = iv.state.borrow();
-            let mut model = ui.model.borrow_mut();
-            model.reconcile(&state);
-            if let Some(reply) = &state.mac.rule_feedback
-                && ui.pending.get() == Some((reply.request_id, reply.token))
-                && reply.status != TrayRuleStatus::Saving
-            {
-                ui.pending.set(None);
-            }
-            model.rows(
+            ui.model.borrow().rows(
                 &state,
                 iv.secure_input_culprit.borrow().as_deref(),
                 can_reset,

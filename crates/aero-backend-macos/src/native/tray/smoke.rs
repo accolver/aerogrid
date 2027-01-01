@@ -79,7 +79,7 @@ fn find(root: &NSView, label: &str) -> Option<Retained<NSControl>> {
 }
 
 fn wait<T>(description: &str, mut probe: impl FnMut() -> Option<T>) -> Result<T, String> {
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = Instant::now() + Duration::from_secs(7);
     loop {
         if let Some(value) = probe() {
             return Ok(value);
@@ -241,6 +241,7 @@ pub fn run() -> Result<(), String> {
             status: aero_platform::backend::TrayRuleStatus::Saved,
         });
         tray.update_state(mtm, state);
+        assert_eq!(tray.target.pending_submission(), None);
         let destination = control(&application, "Open on")?;
         let root = destination
             .window()
@@ -253,7 +254,7 @@ pub fn run() -> Result<(), String> {
         click(&button);
         wait("dismissal", || gate.ticket())?;
     }
-    // Drop the next receipt, dismiss and deliver the timer's selector while
+    // Drop the next receipt, dismiss and let the original AppKit timer fire while
     // closed. Reopening must not leave every edit control permanently disabled.
     click(&button);
     click(&*control(&application, "Finder")?);
@@ -263,7 +264,13 @@ pub fn run() -> Result<(), String> {
     };
     click(&button);
     wait("dismissal", || gate.ticket())?;
-    tray.target.edit_timeout(lost.request_id);
+    assert_eq!(
+        tray.target.pending_submission(),
+        Some((lost.request_id, lost.token))
+    );
+    wait("closed submission deadline", || {
+        tray.target.pending_submission().is_none().then_some(())
+    })?;
     click(&button);
     click(&*control(&application, "Finder")?);
     control(&application, "Always float")?;
