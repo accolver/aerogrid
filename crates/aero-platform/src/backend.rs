@@ -231,6 +231,10 @@ pub struct TrayRuleFeedback {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Independent source, tab, editor and session flags"
+)]
 pub struct MacTrayDetails {
     pub rule_revision: Option<[u8; 32]>,
     pub rule_feedback: Option<TrayRuleFeedback>,

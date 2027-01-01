@@ -10,18 +10,18 @@ use objc2::{
     runtime::{AnyObject, Sel},
 };
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSBox, NSBoxType, NSButton, NSColor, NSControl, NSControlSize,
-    NSControlStateValueOff, NSControlStateValueOn, NSFont, NSImage, NSImageScaling, NSImageView,
-    NSLineBreakMode, NSRunningApplication, NSScrollView, NSSwitch, NSTextAlignment, NSTextField,
-    NSTitlePosition, NSView, NSWorkspace,
+    NSAccessibility, NSAccessibilityCheckBoxRole, NSAccessibilitySwitchSubrole, NSApplication,
+    NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControl, NSControlStateValueOff,
+    NSControlStateValueOn, NSFont, NSImage, NSImageScaling, NSImageView, NSLineBreakMode,
+    NSRunningApplication, NSScrollView, NSTextAlignment, NSTextField, NSTitlePosition, NSView,
+    NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use super::model::{Action, Row};
-use layout::{ICON_SLOT, WIDTH, WORKSPACE, rect, reveal, workspace_regions};
+use layout::{ICON_SLOT, WIDTH, WORKSPACE, rect, workspace_regions};
 
 const EDITOR: f64 = 184.;
-const SWITCH_CENTER: f64 = 81.;
 const COMMAND: f64 = 35.;
 const CHOICE: f64 = 30.;
 
@@ -59,7 +59,8 @@ pub(super) fn render(
     selector: Sel,
     first_tag: isize,
     max_height: f64,
-) -> (Retained<NSView>, Vec<Action>) {
+    scroll_request: (f64, Option<&Action>),
+) -> (Retained<NSView>, Vec<Action>, f64) {
     let heights: Vec<_> = rows.iter().map(|row| height(mtm, row)).collect();
     let total = heights.iter().sum::<f64>() + 8.;
     let viewport = total.min(max_height.max(1.));
@@ -99,13 +100,18 @@ pub(super) fn render(
             None,
         );
     }
+    let offset = layout::opening_offset(
+        scroll_request.0,
+        viewport,
+        scroll_request.1,
+        rows.iter().zip(heights.iter().copied()),
+    );
     for (row, h) in rows.iter().zip(heights) {
         panel.row(row, h);
         panel.top -= h;
     }
     scroll.setDocumentView(Some(&document));
-    restore_scroll(&scroll, 0.);
-    (Retained::into_super(scroll), panel.actions)
+    (Retained::into_super(scroll), panel.actions, offset)
 }
 
 /// Offsets are measured down from the document top, so appending rows does
@@ -120,7 +126,7 @@ pub(super) fn scroll_offset(root: &NSView) -> f64 {
     })
 }
 
-pub(super) fn restore_scroll(root: &NSView, mut offset: f64) {
+pub(super) fn restore_scroll(root: &NSView, offset: f64) {
     let Some(scroll) = root.downcast_ref::<NSScrollView>() else {
         return;
     };
@@ -130,17 +136,6 @@ pub(super) fn restore_scroll(root: &NSView, mut offset: f64) {
     let clip = scroll.contentView();
     let viewport = clip.bounds().size.height;
     let total = doc.frame().size.height;
-    // The only NSSwitch belongs to the single expanded editor. Use its frame
-    // rather than reserving a tag that could collide with a controller action.
-    let views = doc.subviews();
-    if let Some(toggle) = (0..views.count())
-        .map(|i| views.objectAtIndex(i))
-        .find(|view| view.downcast_ref::<NSSwitch>().is_some())
-    {
-        let frame = toggle.frame();
-        let start = total - frame.origin.y - frame.size.height / 2. - SWITCH_CENTER;
-        offset = reveal(offset, viewport, start..start + EDITOR);
-    }
     let bottom = (total - viewport).max(0.);
     clip.scrollToPoint(NSPoint::new(0., bottom - offset.clamp(0., bottom)));
     scroll.reflectScrolledClipView(&clip);
@@ -508,6 +503,43 @@ impl Panel<'_> {
         self.divider(20., 57.);
     }
 
+    /// A full-row native toggle with a compact orange track. The thumb position
+    /// carries the state independently of color, including in increased contrast.
+    fn float_switch(&mut self, on: bool, action: Option<&Action>) {
+        let x = self.width - 57.;
+        let color = if action.is_none() {
+            NSColor::disabledControlTextColor()
+        } else if on {
+            self.accent.clone()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+        self.surface(rect(x, 71., 34., 20.), 10., &color, None);
+        self.surface(
+            rect(x + if on { 16. } else { 2. }, 73., 16., 16.),
+            8.,
+            &NSColor::whiteColor(),
+            None,
+        );
+        let frame = self.frame(rect(10., 59., self.width - 20., 39.));
+        let button = NSButton::initWithFrame(NSButton::alloc(self.mtm), frame);
+        button.setButtonType(NSButtonType::OnOff);
+        button.setBordered(false);
+        button.setTitle(ns_string!(""));
+        button.setState(if on {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        // SAFETY: Main thread, process-lifetime AppKit role constants. The live
+        // button copies these strings; neither setter dispatches an action.
+        unsafe {
+            button.setAccessibilityRole(Some(NSAccessibilityCheckBoxRole));
+            button.setAccessibilitySubrole(Some(NSAccessibilitySwitchSubrole));
+        }
+        self.control(&button, "Always float", action);
+    }
+
     fn editor(&mut self, row: &Row) {
         let Row::Editor {
             app,
@@ -535,22 +567,7 @@ impl Panel<'_> {
             14.,
             &text_color(toggle.as_ref()),
         );
-        let switch = NSSwitch::new(self.mtm);
-        switch.setControlSize(NSControlSize::Small);
-        switch.sizeToFit();
-        let size = switch.frame().size;
-        switch.setFrame(self.frame(rect(
-            width - 18. - size.width,
-            SWITCH_CENTER - size.height / 2.,
-            size.width,
-            size.height,
-        )));
-        switch.setState(if app.floating {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
-        self.control(&switch, "Always float", toggle.as_ref());
+        self.float_switch(app.floating, toggle.as_ref());
 
         self.symbol(
             "square.grid.2x2",

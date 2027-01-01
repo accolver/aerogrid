@@ -24,7 +24,42 @@ pub(super) fn workspace_regions(width: f64, slots: usize) -> Vec<NSRect> {
     areas
 }
 
-pub(super) fn reveal(offset: f64, viewport: f64, editor: Range<f64>) -> f64 {
+use super::super::model::{Action, Row};
+
+/// Only reveal on an explicit opening gesture. A passive snapshot refresh must
+/// not pull a user who has scrolled down a long destination list back to the editor.
+pub(super) fn opening_offset<'a>(
+    offset: f64,
+    viewport: f64,
+    action: Option<&Action>,
+    rows: impl Iterator<Item = (&'a Row, f64)>,
+) -> f64 {
+    let Some(action) = action else { return offset };
+    let mut start = 0.;
+    for (row, height) in rows {
+        let target = match (action, row) {
+            (Action::Select(_), Row::Editor { .. })
+            | (Action::Choose(_) | Action::Overflow(_), Row::Choices(_))
+            | (Action::Empty, Row::Grid(_)) => Some(start..start + height),
+            (
+                Action::More,
+                Row::Command {
+                    expanded: Some(true),
+                    action: Some(Action::More),
+                    ..
+                },
+            ) => Some(start..start + 4. * height),
+            _ => None,
+        };
+        if let Some(range) = target {
+            return reveal(offset, viewport, range);
+        }
+        start += height;
+    }
+    offset
+}
+
+fn reveal(offset: f64, viewport: f64, editor: Range<f64>) -> f64 {
     offset.max(editor.end - viewport).min(editor.start)
 }
 
@@ -51,6 +86,22 @@ mod tests {
                 assert_eq!(edge, width);
             }
         }
+    }
+
+    #[test]
+    fn short_screen_reveals_choices_instead_of_jumping_back_to_the_editor() {
+        let rows = [
+            (Row::Header { enabled: true }, 53.),
+            (Row::Divider, 11.),
+            (
+                Row::Choices(vec![("Finder".into(), false, Action::More)]),
+                320.,
+            ),
+        ];
+        let offset = |action| opening_offset(20., 110., action, rows.iter().map(|(r, h)| (r, *h)));
+        let overflow = Action::Overflow("G".into());
+        assert_eq!(offset(Some(&overflow)), 64.);
+        assert_eq!(offset(None), 20.);
     }
 
     #[test]

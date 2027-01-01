@@ -360,7 +360,7 @@ impl TrayMenuTarget {
         let ui = &iv.popover;
         let old = panel.host.subviews().firstObject();
         let offset = old.as_deref().map_or(0., view::scroll_offset);
-        let focused = preferred.or_else(|| {
+        let focused = preferred.clone().or_else(|| {
             let control = panel
                 .host
                 .window()?
@@ -393,13 +393,14 @@ impl TrayMenuTarget {
         if first == isize::MAX {
             return false;
         }
-        let (root, actions) = view::render(
+        let (root, actions, offset) = view::render(
             MainThreadMarker::from(self),
             &rows,
             self.as_ref(),
             sel!(onPopoverAction:),
             first,
             panel.max_height,
+            (offset, preferred.as_ref()),
         );
         let size = root.frame().size;
         if !size.width.is_finite()
