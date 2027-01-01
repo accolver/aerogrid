@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 245" fill="none" stroke="#2d3026" stroke-width="1.4" stroke-linejoin="round">
+<defs><pattern id="grid" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".8" fill="#b5b5a7" stroke="none"/></pattern></defs>
+<rect width="300" height="245" fill="url(#grid)" stroke="none"/>
+<path stroke-dasharray="4 4" d="M21 83v78M151 22v76M277 82v78M150 146v76"/>
+<path d="M21 161l130-63 126 62-127 64z" fill="#e3e2d7"/>
+<path d="M21 151l130-63 126 62-127 64z" fill="#fffdf5"/>
+<path d="M21 83l64-31 129 63-64 32z" fill="#ff792e"/>
+<path d="M21 83v8l129 64 64-32v-8l-64 32z" fill="#d95617"/>
+<path d="M150 147v8"/>
+<path d="M94 48l57-28 58 28-57 29zM161 81l57-28 59 29-56 29z" fill="#fffdf5"/>
+<path d="M94 48v7l58 29 57-29v-7l-57 29zM161 81v7l60 30 56-29v-7l-56 29z" fill="#deddd0"/>
+<g transform="translate(123 146) rotate(-10)"><rect x="3" y="5" width="153" height="37" rx="7" fill="#24261f"/><rect width="153" height="37" rx="7" fill="#fffdf5"/><circle cx="18" cy="17" r="6"/><path d="M22 21l5 5M37 11v15M137 13v8h-12m5-5-5 5 5 5"/></g></svg>

@@ -1,0 +1,16 @@
+{
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs && node offline.mjs",
+    "test": "npm run build && node test.mjs",
+    "start": "npm run build && python3 -m http.server 4173 --directory dist"
+  },
+  "dependencies": {
+    "@fontsource-variable/dm-sans": "^6.0.2",
+    "@fontsource-variable/jetbrains-mono": "^6.0.2",
+    "@fontsource-variable/source-serif-4": "^6.0.3",
+    "fumadocs-core": "^17.0.9",
+    "marked": "^18.4.5",
+    "marked-gfm-heading-id": "^4.1.5"
+  }
+}
