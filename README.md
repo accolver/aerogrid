@@ -64,6 +64,20 @@ systemctl --user daemon-reload
 systemctl --user enable --now aerogrid.service
 ```
 
+### macOS menu bar
+
+Click the workspace name in the menu bar. In the popover, click a workspace
+label to switch to it, or click an **app icon** to edit that app without
+switching workspaces. A badge counts multiple windows of the same app.
+
+- **Always float** and **Open on** apply to new windows, not existing ones.
+  Choose **Current** and turn off floating to clear a simple rule.
+- **Manage app rules…** opens Settings with the app selected. Close Settings
+  before editing directly in the popover. Use Settings for platform-specific
+  rules, protected callbacks or the first save of a new configuration.
+- Expand **Empty Workspaces** to choose an unused workspace. **More** contains
+  recovery and Accessibility controls.
+
 ### Linux workspace menus
 
 Both Wayland menus put occupied workspaces first and collect empty ones under **Empty Workspaces**. GNOME groups windows by app icon and shows a count for repeated apps. It falls back to a window total when an icon is unavailable or more than six apps share a workspace. Plasma shows app names and counts alongside the workspace. Use **App Rules…** to open AeroGrid Settings directly to per-app launch rules.
@@ -97,8 +111,8 @@ With no daemon running, the offline editor saves to disk.
   an existing binding, and edits its commands.
 - **Layout & gaps** separates where new windows join a workspace from the
   starting layout for new workspaces, and configures unified Inner and Outer gaps.
-- Select a running app in a workspace’s tray menu to open **App rules** with
-  that app highlighted for **Start floating** and **Open on**. Simple
+- In **App rules**, choose a running app or enter an app ID to set
+  **Start floating** and **Open on**. Simple
   `if.app-id`-only `[[on-window-detected]]` rules appear here automatically;
   App rules override them and replace or remove them on edit. These can be
   combined and apply to future eligible windows, before custom window-detection

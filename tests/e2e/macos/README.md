@@ -347,6 +347,40 @@ It does not prove that the live daemon kept a workspace hidden.
 Keep the same build available until all trial journals are cleared. An
 older reader cannot authenticate a journal containing `parked_size`.
 
+### Menu bar popover (#345)
+
+For the standalone control test, use a foreground macOS login. It creates its own
+status item and synthetic workspace list. It does not start a window manager,
+write preferences or capture any other application's window. The screenshot
+path is optional. Keep the popover in focus while the fixture runs.
+
+```sh
+captures=$(mktemp -d)
+AEROGRID_POPOVER_CAPTURES="$captures" cargo run --locked -p aero-backend-macos \
+  --features popover-smoke --example popover-smoke
+```
+
+Inspect the light and dark images for clipped labels, active check, icon selection,
+badge placement, button contrast and the position of the inline editor. This
+fixture does not authorize a write. For the complete signed-bundle walkthrough,
+use the disposable Aqua setup above with a private, explicit test configuration:
+
+1. Open Finder windows on two workspaces. Verify grouping, overflow and keyboard
+   access, including on a short screen. The workspace name switches workspaces;
+   clicking an app icon changes neither the active workspace nor the file.
+2. With Settings closed, toggle floating and choose a different destination.
+   Verify the accepted config, unchanged existing windows, placement of a new
+   Finder window and persistence after reopening. Clear the preference and
+   compare unrelated TOML and comments. Repeat while paused without enabling.
+3. Verify **Manage app rules** highlights Finder. Keep a dirty draft open. Confirm
+   the inline editor cannot override it. Repeat with a source change and a stale
+   icon after the last window closes. Check a failed save separately from a
+   successful save whose reload is unconfirmed.
+4. Check Tab, Shift-Tab, Space, Return, nested Escape, VoiceOver names, outside
+   dismissal, Secure Input warnings, mode exit and recovery access. Verify no
+   focus-follows-mouse switch while open. Lock and unlock with the editor open;
+   confirm stale actions cannot execute and pointer focus resumes afterward.
+
 ### Physical title-bar dragging
 
 Use the foreground disposable three-display setup with the laptop on the left.

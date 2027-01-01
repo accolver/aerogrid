@@ -1,6 +1,6 @@
 # AeroGrid macOS menu bar popover (#345)
 
-Alan selected the full popover. Design pending approval. Full review required because native AppKit events will initiate configuration edits. Baseline: bfe7afd. The current `NSMenu` treats each workspace title and its attached images as one switch target. The Settings picker fix does not change that behavior.
+Alan approved the full popover design. Full review required because native AppKit events will initiate configuration edits. Baseline: bfe7afd. The current `NSMenu` treats each workspace title and its attached images as one switch target. The Settings picker fix does not change that behavior.
 
 ## Approaches
 
