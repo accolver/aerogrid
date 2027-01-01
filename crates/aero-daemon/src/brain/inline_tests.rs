@@ -162,6 +162,83 @@ fn submit(brain: &mut DaemonBrain, edit: &TrayRuleEdit) {
     brain.drain_all(SimInstant(20));
 }
 
+#[tokio::test]
+async fn startup_flags_only_conflicting_choices_until_shared_reload() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    let raw = format!("{CONFIG}os.windows.app-launch.'{APP}' = {{}}\n");
+    std::fs::write(&path, &raw)?;
+    let (mut cfg, backend, coord) = fixture(&path);
+    let parsed = aero_config::parse_config_str(
+        &raw,
+        &aero_config::ParseOptions {
+            active_profile: cfg.profile,
+            ..Default::default()
+        },
+    );
+    assert!(parsed.allow_reload_config(), "{:?}", parsed.errors);
+    let profiles;
+    (cfg.config, profiles) = InlineRuleProfiles::split(parsed);
+    cfg.initial_config_hash = Some(*blake3::hash(raw.as_bytes()).as_bytes());
+    let handle = runtime::DaemonHandle::spawn_with_inline_profiles(
+        cfg,
+        backend.clone(),
+        coord,
+        SubscriberHub::new(),
+        std::time::Instant::now(),
+        false,
+        profiles,
+    );
+    handle.try_send_platform_event(window());
+    let menu = wait_for(&backend, |m| !m.mac.by_workspace.is_empty()).await?;
+    let edit = gesture(&menu)?;
+    assert_eq!(menu.mac.platform_specific_rules, [edit.token].into());
+
+    let shared = format!(
+        "{CONFIG}app-launch.'{APP}'.floating = true\nos.windows.app-launch.'{APP}'.floating = true\nos.linux.app-launch.Other = {{}}\n"
+    );
+    std::fs::write(&path, &shared)?;
+    let revision = *blake3::hash(shared.as_bytes()).as_bytes();
+    handle.try_send_platform_event(action(TrayAction::ReloadConfig));
+    let menu = wait_for(&backend, |m| m.mac.rule_revision == Some(revision)).await?;
+    handle.stop_actor_without_restore().await;
+    assert!(menu.mac.by_workspace[&edit.origin][0].floating);
+    assert!(menu.mac.platform_specific_rules.is_empty());
+    Ok(())
+}
+
+#[test]
+fn reload_rejects_platform_specific_rules_before_writer_admission() -> Result<(), Box<dyn Error>> {
+    let path = Path::new("config.toml");
+    for rules in [
+        "os.windows.app-launch.'org.example.Browser' = {}",
+        "os.macos.app-launch.'org.example.Browser'.floating = true",
+        "os.linux.x11.app-launch.'org.example.Browser'.workspace = '2'",
+        "os.linux.gnome.on-window-detected = [{ if.app-id = 'org.example.Browser', run = 'layout floating' }]",
+        "app-launch.'org.example.Browser'.floating = true\nos.linux.kde.app-launch.'org.example.Browser' = {}",
+    ] {
+        let (mut brain, _) = setup(path)?;
+        let raw_toml = format!("{CONFIG}{rules}\n");
+        let loaded = LoadedConfigSource {
+            content_hash: *blake3::hash(raw_toml.as_bytes()).as_bytes(),
+            raw_toml,
+            active_path: Some(path.into()),
+        };
+        let reply = brain.apply_background_config_reload(loaded, true);
+        assert_eq!(reply.exit_code, 0, "{rules}: {reply:?}");
+        let menu = brain.last_tray_state.as_ref().ok_or("missing menu")?;
+        let edit = gesture(menu)?;
+        assert!(
+            menu.mac.platform_specific_rules.contains(&edit.token),
+            "{rules}"
+        );
+        submit(&mut brain, &edit);
+        assert!(brain.take_rule_write().is_none(), "{rules}");
+    }
+    Ok(())
+}
+
 #[test]
 fn rejects_stale_or_unauthorized_gestures() -> Result<(), Box<dyn Error>> {
     for case in [

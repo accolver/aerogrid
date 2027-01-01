@@ -216,6 +216,9 @@ impl Model {
         }
         let selection = self.selection.as_ref()?;
         selection.app(state)?;
+        if state.mac.platform_specific_rules.contains(&selection.token) {
+            return None;
+        }
         let intent = Rc::new(Intent {
             selection: selection.clone(),
             rule_generation: state.mac.rule_generation,
@@ -600,6 +603,8 @@ impl Model {
         }
         let message = if state.mac.settings_open {
             "Close Settings to edit here"
+        } else if state.mac.platform_specific_rules.contains(&selection.token) {
+            "Platform-specific rule. Edit in Settings."
         } else if let Some(sub) = submission {
             sub.message()
         } else if state.mac.rule_revision.is_none() {
@@ -1072,6 +1077,33 @@ mod tests {
         let edit = submit(&mut model, &state);
         assert_eq!(edit.rule_generation, state.mac.rule_generation);
         assert_eq!(edit.request_id, 1);
+    }
+
+    #[test]
+    fn platform_specific_rule_blocks_only_its_editor_and_keeps_settings_available() {
+        let mut state = state(2);
+        let mut model = Model::default();
+        select(&mut model, &state, 0);
+        let stale = toggle(&model, &state);
+        state.mac.platform_specific_rules.insert(1);
+        model.reconcile(&state);
+        assert!(matches!(
+            editor(&model, &state),
+            Row::Editor {
+                toggle: None,
+                choose: None,
+                manage: Some(_),
+                ..
+            }
+        ));
+        assert!(message(
+            &model,
+            &state,
+            "Platform-specific rule. Edit in Settings."
+        ));
+        assert_eq!(model.activate(stale, &state), Effect::Render);
+        select(&mut model, &state, 1);
+        assert!(matches!(toggle(&model, &state), Action::Toggle(_)));
     }
 
     #[test]

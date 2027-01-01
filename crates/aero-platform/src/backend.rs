@@ -242,6 +242,8 @@ pub struct MacTrayDetails {
     pub rule_generation: u64,
     pub rule_revision: Option<[u8; 32]>,
     pub rule_feedback: Option<TrayRuleFeedback>,
+    /// Representative tokens whose launch choices differ across synthesized profiles.
+    pub platform_specific_rules: std::collections::BTreeSet<u64>,
     pub settings_open: bool,
     pub locked: bool,
     pub by_workspace: std::collections::BTreeMap<String, Vec<TrayApp>>,

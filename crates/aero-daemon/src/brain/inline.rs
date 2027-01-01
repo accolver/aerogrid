@@ -1,6 +1,7 @@
 //! Local-only macOS gestures. The Brain owns admission and revocation; the blocking
 //! writer can only consume a permit for the immutable request it received.
 use super::{DaemonBrain, SimInstant, TargetProfile};
+use aero_config::{AppLaunchRule, ParseConfigResult, SynthesizedConfig};
 use aero_platform::backend::{
     MacTrayDetails, OneShotPermit, TrayApp, TrayRuleEdit, TrayRuleFeedback, TrayRuleStatus,
 };
@@ -51,10 +52,49 @@ impl Drop for Pending {
     }
 }
 
+/// Only the launch-rule inputs of differing non-macOS profiles, never the full configs.
+#[derive(Debug, Clone, Default)]
+pub struct InlineRuleProfiles(Arc<[SynthesizedConfig]>);
+
+impl InlineRuleProfiles {
+    /// Use the same accepted parse at startup and reload. Fully shadowed raw layers
+    /// are absent from the synthesized profiles; the guarded save still checks them.
+    #[must_use]
+    pub fn split(parsed: ParseConfigResult) -> (SynthesizedConfig, Self) {
+        let active = parsed.active_config().clone();
+        if parsed.active_profile != TargetProfile::MacOs {
+            return (active, Self::default());
+        }
+        let profiles = parsed
+            .profiles
+            .into_values()
+            .filter(|cfg| {
+                cfg.app_launch != active.app_launch
+                    || cfg.on_window_detected != active.on_window_detected
+            })
+            .map(|cfg| SynthesizedConfig {
+                app_launch: cfg.app_launch,
+                on_window_detected: cfg.on_window_detected,
+                ..Default::default()
+            })
+            .collect();
+        (active, Self(profiles))
+    }
+
+    pub(super) fn conflicts(&self, id: &str, active: Option<&AppLaunchRule>) -> bool {
+        // None differs from an explicit empty mask, even when both display Off + Current.
+        self.0
+            .iter()
+            .any(|cfg| cfg.effective_app_launch_rule(id).as_ref() != active)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct InlineEditor {
     // Snapshot only on accepted reloads: pause also advances config_generation.
     pub(super) rule_generation: u64,
+    pub(super) profiles: InlineRuleProfiles,
+    // Unlike the watcher's race detector, the accepted revision survives pause.
     pub(super) revision: Option<[u8; 32]>,
     // IPC activity can thaw the world but cannot unlock a user session.
     pub(super) locked: bool,
@@ -149,6 +189,9 @@ impl DaemonBrain {
             .as_ref()
             .ok_or("Create a configuration in Settings first.")?;
         let app = representative(&mac, edit).ok_or(stale)?;
+        if mac.platform_specific_rules.contains(&edit.token) {
+            return Err("Platform-specific rule. Edit in Settings.");
+        }
         if !self.may_edit(&mac, edit)
             || previous.mac.config_path != mac.config_path
             || previous.mac.rule_generation != mac.rule_generation

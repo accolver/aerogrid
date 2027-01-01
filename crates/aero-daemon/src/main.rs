@@ -1229,6 +1229,7 @@ fn run_windows_tokio_daemon(flags: DaemonCliFlags, mode: WindowsRuntimeMode) -> 
 #[cfg(any(unix, windows))]
 struct LoadedStartupConfig {
     synthesized: aero_config::SynthesizedConfig,
+    inline_profiles: aero_daemon::brain::InlineRuleProfiles,
     resolved_path: Option<PathBuf>,
     content_hash: Option<[u8; 32]>,
 }
@@ -1239,7 +1240,7 @@ fn load_startup_config(
     profile: aero_config::TargetProfile,
 ) -> Result<LoadedStartupConfig, String> {
     use aero_config::{ParseOptions, default_config, parse_config_str};
-    use aero_daemon::{ConfigDiscovery, discover_config_file_from_env};
+    use aero_daemon::{ConfigDiscovery, brain::InlineRuleProfiles, discover_config_file_from_env};
 
     let opts = ParseOptions {
         active_profile: profile,
@@ -1249,8 +1250,10 @@ fn load_startup_config(
 
     let path = match discover_config_file_from_env(config_path) {
         ConfigDiscovery::DefaultEmbedded => {
+            let (synthesized, inline_profiles) = InlineRuleProfiles::split(default_config(&opts));
             return Ok(LoadedStartupConfig {
-                synthesized: default_config(&opts).active_config().clone(),
+                synthesized,
+                inline_profiles,
                 resolved_path: None,
                 content_hash: None,
             });
@@ -1297,8 +1300,10 @@ fn load_startup_config(
         eprintln!("WARN: {}", w.format_upstream());
     }
     let content_hash = *blake3::hash(raw.as_bytes()).as_bytes();
+    let (synthesized, inline_profiles) = InlineRuleProfiles::split(res);
     Ok(LoadedStartupConfig {
-        synthesized: res.active_config().clone(),
+        synthesized,
+        inline_profiles,
         resolved_path: Some(path),
         content_hash: Some(content_hash),
     })
@@ -1803,6 +1808,7 @@ async fn run_wayland_daemon_async(
         synthesized,
         resolved_path: resolved_config_path,
         content_hash: initial_config_hash,
+        ..
     }) = load_startup_config(flags.config_path.as_deref(), profile)
     else {
         return 2;
@@ -2106,6 +2112,7 @@ async fn run_x11_daemon_async(flags: DaemonCliFlags) -> u8 {
         synthesized,
         resolved_path: resolved_config_path,
         content_hash: initial_config_hash,
+        ..
     }) = load_startup_config(flags.config_path.as_deref(), profile)
     else {
         return 2;
@@ -2470,6 +2477,7 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
     let profile = default_host_profile();
     let Ok(LoadedStartupConfig {
         synthesized,
+        inline_profiles,
         resolved_path: resolved_config_path,
         content_hash: initial_config_hash,
     }) = load_startup_config(flags.config_path.as_deref(), profile)
@@ -2533,7 +2541,15 @@ async fn run_mock_daemon_async(flags: DaemonCliFlags) -> u8 {
         sync_plan_execution: false,
     };
 
-    let handle = DaemonHandle::spawn(brain_cfg, backend.clone(), coordinator, hub);
+    let handle = DaemonHandle::spawn_with_inline_profiles(
+        brain_cfg,
+        backend.clone(),
+        coordinator,
+        hub,
+        std::time::Instant::now(),
+        false,
+        inline_profiles,
+    );
     backend.attach_handle(handle.clone());
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -2815,6 +2831,7 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
     let profile = TargetProfile::MacOs;
     let LoadedStartupConfig {
         synthesized,
+        inline_profiles,
         resolved_path: resolved_config_path,
         content_hash: initial_config_hash,
     } = match load_startup_config(flags.config_path.as_deref(), profile) {
@@ -2887,6 +2904,7 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
         };
 
         let synthesized_attempt = synthesized.clone();
+        let inline_profiles_attempt = inline_profiles.clone();
         let explicit_config_path = flags.config_path.clone();
         let resolved_config_path_attempt = resolved_config_path.clone();
         let socket_path_attempt = socket_path.clone();
@@ -2983,7 +3001,7 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
             // Delegate clean-shutdown restoration strictly to `C4` Steps 4–5 (zero double-restore, `H9`).
             let handle = {
                 let _enter = rt.enter();
-                DaemonHandle::spawn_with_clock_origin_and_options(
+                DaemonHandle::spawn_with_inline_profiles(
                     BrainConfig {
                         profile,
                         config: synthesized_attempt,
@@ -3000,6 +3018,7 @@ fn run_macos_daemon(flags: DaemonCliFlags) -> u8 {
                     hub,
                     clock_origin,
                     true,
+                    inline_profiles_attempt,
                 )
             };
 
@@ -3398,6 +3417,7 @@ async fn run_windows_daemon_async(flags: DaemonCliFlags) -> u8 {
         synthesized,
         resolved_path: resolved_config_path,
         content_hash: initial_config_hash,
+        ..
     } = match load_startup_config(flags.config_path.as_deref(), profile) {
         Ok(loaded) => loaded,
         Err(msg) => {

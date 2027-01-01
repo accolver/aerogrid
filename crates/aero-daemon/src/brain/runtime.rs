@@ -160,12 +160,34 @@ impl DaemonHandle {
     /// restore delegation (`defer_shutdown_restore = true` on macOS `C4`, `H9`).
     #[must_use]
     pub fn spawn_with_clock_origin_and_options(
+        cfg: BrainConfig,
+        backend: Arc<dyn PlatformBackend>,
+        coordinator: Arc<PlanCoordinator>,
+        hub: Arc<SubscriberHub>,
+        started_at: Instant,
+        defer_shutdown_restore: bool,
+    ) -> Self {
+        Self::spawn_with_inline_profiles(
+            cfg,
+            backend,
+            coordinator,
+            hub,
+            started_at,
+            defer_shutdown_restore,
+            super::InlineRuleProfiles::default(),
+        )
+    }
+
+    /// Seed local rule eligibility before the actor can publish its first tray state.
+    #[must_use]
+    pub fn spawn_with_inline_profiles(
         mut cfg: BrainConfig,
         backend: Arc<dyn PlatformBackend>,
         coordinator: Arc<PlanCoordinator>,
         hub: Arc<SubscriberHub>,
         started_at: Instant,
         defer_shutdown_restore: bool,
+        profiles: super::InlineRuleProfiles,
     ) -> Self {
         cfg.sync_plan_execution = false;
         #[cfg(target_os = "linux")]
@@ -234,6 +256,7 @@ impl DaemonHandle {
             Arc::clone(&hub),
             SimInstant(0),
         );
+        brain.inline.profiles = profiles;
         if std::env::var("AEROGRID_EXPERIMENTAL_MINIMIZE").as_deref() == Ok("1") {
             brain.enable_experimental_minimize();
         }

@@ -18,6 +18,8 @@ mod inline;
 mod inline_tests;
 pub mod runtime;
 
+pub use inline::InlineRuleProfiles;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -1407,6 +1409,9 @@ impl DaemonBrain {
                 .entry((name, win.app_id.as_str(), fallback, pid))
                 .or_insert_with(|| {
                     let rule = self.config.effective_app_launch_rule(&win.app_id);
+                    if self.inline.profiles.conflicts(&win.app_id, rule.as_ref()) {
+                        details.platform_specific_rules.insert(win.id.0);
+                    }
                     TrayApp {
                         id: win.app_id.clone(),
                         name: win.app_name.clone(),
