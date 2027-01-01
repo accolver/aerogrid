@@ -7,6 +7,16 @@ use tempfile::NamedTempFile;
 
 pub type Result<T> = std::result::Result<T, String>;
 
+// On Unix a concurrently spawned child can still hold a duplicate of the
+// open file description between fork and exec. Release on every return path.
+struct WriterLock(fs::File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Debug)]
 pub struct Document {
     pub file: PathBuf,
@@ -170,7 +180,7 @@ impl Document {
         permit: impl FnOnce() -> bool,
     ) -> Result<()> {
         // Lock a stable sibling, not the file being replaced. A stale lock file is
-        // harmless: the OS releases the actual lock on close or process death.
+        // harmless: the OS releases the lock when the last descriptor closes.
         let mut lock_name = target.as_os_str().to_os_string();
         lock_name.push(".aerogrid.lock");
         let writer = io(fs::OpenOptions::new()
@@ -182,6 +192,7 @@ impl Document {
         writer
             .try_lock()
             .map_err(|e| format!("Another editor is saving this file: {e}"))?;
+        let _lock = WriterLock(writer);
         self.check_source()?;
         let mut temp = io(NamedTempFile::new_in(
             target.parent().ok_or("Missing config directory")?,
@@ -211,6 +222,17 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_descriptor_does_not_extend_the_save_lock() -> Result<()> {
+        let file = io(tempfile::NamedTempFile::new())?;
+        let writer = io(fs::File::open(file.path()))?;
+        writer.try_lock().map_err(|e| e.to_string())?;
+        let _duplicate = io(writer.try_clone())?;
+        drop(WriterLock(writer));
+        file.as_file().try_lock().map_err(|e| e.to_string())
+    }
 
     #[test]
     fn revoked_permit_is_checked_with_writer_lock_held() -> Result<()> {
@@ -302,7 +324,7 @@ mod tests {
         ))?;
         lock.try_lock().map_err(|e| e.to_string())?;
         assert!(first.persist_validated("# busy").is_err());
-        drop(lock);
+        io(lock.unlock())?;
         first.persist_validated("# saved")?;
         assert!(second.persist_validated("# stale").is_err());
         assert_eq!(io(fs::read_to_string(&path))?, "# saved");
