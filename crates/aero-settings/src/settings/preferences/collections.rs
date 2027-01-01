@@ -16,6 +16,37 @@ use super::{
 const LABELS: &str = "workspace-labels";
 const DEFAULTS: &str = "workspace-default-monitor";
 const ASSIGNMENTS: &str = "workspace-to-monitor-force-assignment";
+const KV_ROW_HEIGHT: f32 = 28.0;
+const KV_ACTION_WIDTH: f32 = 82.0;
+
+fn kv_columns(ui: &egui::Ui) -> (f32, f32, f32) {
+    let spacing = ui.spacing().item_spacing.x;
+    let content = (ui.available_width() - KV_ACTION_WIDTH - spacing * 2.0).max(140.0);
+    let key_w = (content * 0.30).floor();
+    let val_w = (content - key_w).max(80.0);
+    (key_w, val_w, KV_ACTION_WIDTH)
+}
+
+fn kv_key_label(ui: &mut egui::Ui, width: f32, text: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, KV_ROW_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.add(egui::Label::new(text).truncate())
+                .on_hover_text(text);
+        },
+    );
+}
+
+fn kv_text_input(ui: &mut egui::Ui, width: f32, text: &mut String, hint: &str) -> egui::Response {
+    ui.add_sized(
+        [width, KV_ROW_HEIGHT],
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .vertical_align(egui::Align::Center),
+    )
+}
 
 pub(super) fn escape_regex_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -247,27 +278,22 @@ fn entry_row(
     values: &BTreeMap<String, Value>,
 ) -> bool {
     ui.horizontal(|ui| {
-        let w = (ui.available_width() - 98.0).max(140.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.0)
-                .hint_text(hints.0)
-                .desired_width(w * 0.35),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.1)
-                .hint_text(hints.1)
-                .desired_width(w * 0.65),
-        );
+        let (key_w, val_w, action_w) = kv_columns(ui);
+        kv_text_input(ui, key_w, &mut draft.0, hints.0);
+        kv_text_input(ui, val_w, &mut draft.1, hints.1);
         let duplicate = values.contains_key(&draft.0);
         let valid =
             !draft.0.trim().is_empty() && (!draft.1.trim().is_empty() || hints.0 == "Variable");
-        ui.add_enabled(valid && !duplicate, egui::Button::new("Add"))
-            .on_disabled_hover_text(if duplicate {
-                "Already listed above"
-            } else {
-                "Fill in the new entry"
-            })
-            .clicked()
+        ui.add_enabled(
+            valid && !duplicate,
+            egui::Button::new("Add").min_size(egui::vec2(action_w, KV_ROW_HEIGHT)),
+        )
+        .on_disabled_hover_text(if duplicate {
+            "Already listed above"
+        } else {
+            "Fill in the new entry"
+        })
+        .clicked()
     })
     .inner
 }
@@ -737,28 +763,31 @@ impl Preferences {
             entry.push(name);
             ui.push_id(name, |ui| {
                 ui.horizontal(|ui| {
-                    let width = ui.available_width();
-                    ui.add_sized([width * 0.26, 28.0], egui::Label::new(name).truncate())
-                        .on_hover_text(name);
+                    let (key_w, val_w, action_w) = kv_columns(ui);
+                    kv_key_label(ui, key_w, name);
                     let scalar_text = value
                         .as_str()
                         .map(str::to_owned)
                         .or_else(|| value.as_integer().map(|n| n.to_string()));
                     if let Some(mut selected) = scalar_text {
-                        if display_picker(
-                            ui,
-                            ("assign", name),
-                            width * 0.52,
-                            &mut selected,
-                            monitors,
-                        ) {
+                        if display_picker(ui, ("assign", name), val_w, &mut selected, monitors) {
                             put(doc, &entry, selected.into());
                         }
                     } else {
-                        ui.add(egui::Label::new(value.to_string()).truncate());
-                        self.raw(ui);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(val_w, KV_ROW_HEIGHT),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_width(val_w);
+                                ui.add(egui::Label::new(value.to_string()).truncate());
+                                self.raw(ui);
+                            },
+                        );
                     }
-                    if ui.button("Remove").clicked() {
+                    if ui
+                        .add_sized([action_w, KV_ROW_HEIGHT], egui::Button::new("Remove"))
+                        .clicked()
+                    {
                         remove(doc.as_item_mut(), &entry);
                     }
                 });
@@ -767,16 +796,12 @@ impl Preferences {
         let mut ws_error: Option<String> = None;
         let add_clicked = ui
             .horizontal(|ui| {
-                let w = (ui.available_width() - 98.0).max(140.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_assignment.0)
-                        .hint_text("Workspace ID")
-                        .desired_width(w * 0.35),
-                );
+                let (key_w, val_w, action_w) = kv_columns(ui);
+                kv_text_input(ui, key_w, &mut self.new_assignment.0, "Workspace ID");
                 display_picker(
                     ui,
                     "new-assignment-display",
-                    w * 0.65,
+                    val_w,
                     &mut self.new_assignment.1,
                     monitors,
                 );
@@ -801,9 +826,12 @@ impl Preferences {
                 } else {
                     "Enter a workspace ID and choose a display"
                 };
-                ui.add_enabled(valid, egui::Button::new("Add"))
-                    .on_disabled_hover_text(hint)
-                    .clicked()
+                ui.add_enabled(
+                    valid,
+                    egui::Button::new("Add").min_size(egui::vec2(action_w, KV_ROW_HEIGHT)),
+                )
+                .on_disabled_hover_text(hint)
+                .clicked()
             })
             .inner;
         if let Some(err) = ws_error {
@@ -835,22 +863,28 @@ impl Preferences {
 
             ui.push_id(name, |ui| {
                 ui.horizontal(|ui| {
-                    let width = ui.available_width();
-                    ui.add_sized([width * 0.26, 28.0], egui::Label::new(name).truncate())
-                        .on_hover_text(name);
+                    let (key_w, val_w, action_w) = kv_columns(ui);
+                    kv_key_label(ui, key_w, name);
                     if let Some(text) = value.as_str() {
                         let mut text = text.to_owned();
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut text).desired_width(width * 0.52))
-                            .changed()
-                        {
+                        if kv_text_input(ui, val_w, &mut text, "").changed() {
                             put(doc, &entry, text.into());
                         }
                     } else {
-                        ui.add(egui::Label::new(value.to_string()).truncate());
-                        self.raw(ui);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(val_w, KV_ROW_HEIGHT),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_width(val_w);
+                                ui.add(egui::Label::new(value.to_string()).truncate());
+                                self.raw(ui);
+                            },
+                        );
                     }
-                    if ui.button("Remove").clicked() {
+                    if ui
+                        .add_sized([action_w, KV_ROW_HEIGHT], egui::Button::new("Remove"))
+                        .clicked()
+                    {
                         remove(doc.as_item_mut(), &entry);
                     }
                 });
@@ -936,5 +970,72 @@ mod assignment_tests {
         assert!(LogicalWorkspaceName::parse("M").is_ok());
         assert!(LogicalWorkspaceName::parse("").is_err());
         assert!(LogicalWorkspaceName::parse("focused").is_err());
+    }
+
+    #[test]
+    fn assignment_add_row_aligns_horizontally_with_existing_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc: DocumentMut =
+            "config-version = 2\n[workspace-to-monitor-force-assignment]\n1 = 'main'\n".parse()?;
+        let monitors = vec![MonitorSnap {
+            output_id: Some("cg-display-1".into()),
+            index: 1,
+            name: "Built-in Retina Display".into(),
+            is_primary: true,
+        }];
+        let field = super::super::catalog::FIELDS
+            .iter()
+            .find(|f| f.key == ASSIGNMENTS)
+            .ok_or("missing assignments field")?;
+        let mut prefs = Preferences::default();
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        // Two frames so egui settles widget sizing.
+        let _ = ctx.run(input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                prefs.assignments(ui, &mut doc, &[], field, &monitors);
+            });
+        });
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                prefs.assignments(ui, &mut doc, &[], field, &monitors);
+            });
+        });
+
+        let text_x = |needle: &str| -> Option<(f32, f32)> {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        let center_x = t.pos.x + t.galley.rect.center().x;
+                        Some((t.pos.x, center_x))
+                    }
+                    _ => None,
+                })
+        };
+
+        let (existing_combo_left, _) =
+            text_x("Main display").ok_or("missing existing display picker")?;
+        let (add_combo_left, _) = text_x("Choose display…").ok_or("missing add display picker")?;
+        assert!(
+            (existing_combo_left - add_combo_left).abs() < 0.5,
+            "display pickers misaligned: existing={existing_combo_left}, add={add_combo_left}"
+        );
+
+        let (_, remove_center_x) = text_x("Remove").ok_or("missing Remove button")?;
+        let (_, add_center_x) = text_x("Add").ok_or("missing Add button")?;
+        assert!(
+            (remove_center_x - add_center_x).abs() < 0.5,
+            "action buttons misaligned: remove={remove_center_x}, add={add_center_x}"
+        );
+        Ok(())
     }
 }
